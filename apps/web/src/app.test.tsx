@@ -1,0 +1,1129 @@
+// @vitest-environment jsdom
+
+import { undo } from "@codemirror/commands";
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import "./test/setup";
+import { App, type BrowserApi } from "./app";
+
+const tree = {
+  entries: [
+    { path: "notes", type: "directory" as const, hidden: false },
+    { path: "note.md", type: "file" as const, hidden: false, size: 10 },
+    {
+      path: "notes/day.md",
+      type: "file" as const,
+      hidden: false,
+      size: 8,
+    },
+  ],
+};
+
+const scan = {
+  status: "running" as const,
+  progress: { completed: 3, total: 5 },
+  issues: [{ code: "unreadable_entry", path: "private.md" }],
+  limitations: [],
+};
+
+function operationResult(
+  operationId: string,
+  kind:
+    | "save"
+    | "create_file"
+    | "create_directory"
+    | "move"
+    | "duplicate"
+    | "trash",
+  path: string,
+  revision?: string,
+) {
+  return {
+    operationId,
+    kind,
+    path,
+    replayed: false,
+    warnings: [],
+    revision,
+  };
+}
+
+function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
+  return {
+    getTree: async () => tree,
+    readFile: async () => ({
+      kind: "text",
+      content: "text",
+      revision: "revision-1",
+      size: 4,
+      encoding: "utf-8",
+      bom: false,
+      newline: "lf",
+    }),
+    getScanStatus: async () => ({ ...scan, status: "complete" }),
+    startScan: async () => ({ ...scan, status: "complete" }),
+    saveText: async (request) =>
+      operationResult(request.operationId, "save", request.path, "saved"),
+    createFile: async (request) =>
+      operationResult(request.operationId, "create_file", request.path),
+    createDirectory: async (request) =>
+      operationResult(request.operationId, "create_directory", request.path),
+    moveEntry: async (request) =>
+      operationResult(request.operationId, "move", request.destinationPath),
+    duplicateEntry: async (request) =>
+      operationResult(
+        request.operationId,
+        "duplicate",
+        request.destinationPath,
+      ),
+    trashEntry: async (request) =>
+      operationResult(request.operationId, "trash", request.path),
+    ...overrides,
+  };
+}
+
+async function settleEffects() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe("App", () => {
+  afterEach(() => vi.useRealTimers());
+
+  test("loads a file into CodeMirror, autosaves transactions, and retains conflicts", async () => {
+    vi.useFakeTimers();
+    const saveRequests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    let saveCount = 0;
+    let noteReadCount = 0;
+    const api: BrowserApi = {
+      getTree: async () => tree,
+      readFile: async (path) => {
+        if (path === "notes/day.md") {
+          return {
+            kind: "text",
+            content: "day document",
+            revision: "revision-day",
+            size: 12,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          };
+        }
+        noteReadCount += 1;
+        return {
+          kind: "text",
+          content: noteReadCount === 1 ? "# Initial" : "server latest text",
+          revision: noteReadCount === 1 ? "revision-1" : "revision-3",
+          size: 18,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      getScanStatus: async () => scan,
+      startScan: async () => scan,
+      saveText: async (request) => {
+        saveRequests.push(request);
+        saveCount += 1;
+        if (saveCount === 2) throw { status: 409 };
+        return operationResult(
+          request.operationId,
+          "save",
+          request.path,
+          "revision-2",
+        );
+      },
+      createFile: async (request) =>
+        operationResult(request.operationId, "create_file", request.path),
+      createDirectory: async (request) =>
+        operationResult(request.operationId, "create_directory", request.path),
+      moveEntry: async (request) =>
+        operationResult(request.operationId, "move", request.destinationPath),
+      duplicateEntry: async (request) =>
+        operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        ),
+      trashEntry: async (request) =>
+        operationResult(request.operationId, "trash", request.path),
+    };
+    render(<App api={api} />);
+    await settleEffects();
+
+    expect(screen.getByText("スキャン: 3 / 5")).toBeVisible();
+    expect(screen.getByText("問題: 1件")).toBeVisible();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    expect(view.state.doc.toString()).toBe("# Initial");
+
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "# Updated" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(saveRequests[0]).toMatchObject({
+      path: "note.md",
+      baseRevision: "revision-1",
+      content: "# Updated",
+    });
+    expect(screen.getByText("同期済み")).toBeVisible();
+
+    act(() => {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: "local conflict text",
+        },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(screen.getByText("競合")).toBeVisible();
+    expect(view.state.doc.toString()).toBe("local conflict text");
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "サーバー版を採用" }));
+    await settleEffects();
+    expect(view.state.doc.toString()).toBe("server latest text");
+    expect(screen.getByText("同期済み")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    expect(screen.getByText("notes/day.md")).toBeVisible();
+  });
+
+  test("retains the latest edit when a coalesced save fails", async () => {
+    vi.useFakeTimers();
+    const requests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    let finishFirst:
+      | ((result: ReturnType<typeof operationResult>) => void)
+      | undefined;
+    const api: BrowserApi = {
+      getTree: async () => tree,
+      readFile: async () => ({
+        kind: "text",
+        content: "initial",
+        revision: "revision-1",
+        size: 7,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      getScanStatus: async () => ({ ...scan, status: "complete" }),
+      startScan: async () => ({ ...scan, status: "complete" }),
+      saveText: (request) => {
+        requests.push(request);
+        if (requests.length === 1) {
+          return new Promise((resolve) => {
+            finishFirst = resolve;
+          });
+        }
+        return Promise.reject(new Error("save two failed"));
+      },
+      createFile: async (request) =>
+        operationResult(request.operationId, "create_file", request.path),
+      createDirectory: async (request) =>
+        operationResult(request.operationId, "create_directory", request.path),
+      moveEntry: async (request) =>
+        operationResult(request.operationId, "move", request.destinationPath),
+      duplicateEntry: async (request) =>
+        operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        ),
+      trashEntry: async (request) =>
+        operationResult(request.operationId, "trash", request.path),
+    };
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "first edit" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "second edit" },
+      });
+    });
+
+    await act(async () => {
+      finishFirst?.(
+        operationResult(
+          requests[0]?.operationId ?? "first",
+          "save",
+          "note.md",
+          "revision-2",
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      requests.map(({ content, baseRevision }) => ({ content, baseRevision })),
+    ).toEqual([
+      { content: "first edit", baseRevision: "revision-1" },
+      { content: "second edit", baseRevision: "revision-2" },
+    ]);
+    expect(view.state.doc.toString()).toBe("second edit");
+    expect(screen.getByText("保存エラー")).toBeVisible();
+  });
+
+  test("blocks Trash during conflict and explicitly overwrites from the latest revision", async () => {
+    vi.useFakeTimers();
+    const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];
+    let reads = 0;
+    const api = createApi({
+      readFile: async () => {
+        reads += 1;
+        return {
+          kind: "text",
+          content: reads === 1 ? "initial" : "server latest",
+          revision: reads === 1 ? "revision-1" : "revision-2",
+          size: 13,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText: async (request) => {
+        saves.push(request);
+        if (saves.length === 1) throw { status: 409 };
+        return operationResult(
+          request.operationId,
+          "save",
+          request.path,
+          "revision-3",
+        );
+      },
+      trashEntry: async (request) => {
+        trashes.push(request);
+        return operationResult(request.operationId, "trash", request.path);
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: "local retained",
+        },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+    await settleEffects();
+
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "note.md の操作" })).getByRole(
+        "menuitem",
+        { name: "Trashへ移動" },
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    await settleEffects();
+    expect(trashes).toHaveLength(0);
+    expect(screen.getByText("note.md", { selector: "strong" })).toBeVisible();
+    expect(
+      screen.getByText("未解決の編集があるため、Trashへの移動を中止しました。"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "ローカル版で上書き" }));
+    await settleEffects();
+
+    expect(
+      saves.map(({ baseRevision, content }) => ({ baseRevision, content })),
+    ).toEqual([
+      { baseRevision: "revision-1", content: "local retained" },
+      { baseRevision: "revision-2", content: "local retained" },
+    ]);
+    expect(view.state.doc.toString()).toBe("local retained");
+    expect(screen.getByText("同期済み")).toBeVisible();
+  });
+
+  test("retains edits made while a conflict overwrite is in flight", async () => {
+    vi.useFakeTimers();
+    const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
+    let reads = 0;
+    let finishOverwrite:
+      | ((result: ReturnType<typeof operationResult>) => void)
+      | undefined;
+    const api = createApi({
+      readFile: async () => {
+        reads += 1;
+        return {
+          kind: "text",
+          content: reads === 1 ? "initial" : "server latest",
+          revision: reads === 1 ? "revision-1" : "revision-2",
+          size: 13,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText: (request) => {
+        saves.push(request);
+        if (saves.length === 1) return Promise.reject({ status: 409 });
+        if (saves.length === 2) {
+          return new Promise((resolve) => {
+            finishOverwrite = resolve;
+          });
+        }
+        return Promise.reject(new Error("follow-up save failed"));
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "first local" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "ローカル版で上書き" }));
+    act(() => {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: "latest local",
+        },
+      });
+    });
+
+    await act(async () => {
+      finishOverwrite?.(
+        operationResult("overwrite", "save", "note.md", "revision-3"),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(
+      saves.map(({ baseRevision, content }) => ({ baseRevision, content })),
+    ).toEqual([
+      { baseRevision: "revision-1", content: "first local" },
+      { baseRevision: "revision-2", content: "first local" },
+      { baseRevision: "revision-3", content: "latest local" },
+    ]);
+    expect(view.state.doc.toString()).toBe("latest local");
+    expect(screen.getByText("保存エラー")).toBeVisible();
+  });
+
+  test("retries loading the server version before explicitly resolving a conflict", async () => {
+    vi.useFakeTimers();
+    let noteReads = 0;
+    const api = createApi({
+      readFile: async (path) => {
+        if (path === "notes/day.md") {
+          return {
+            kind: "text",
+            content: "next document",
+            revision: "revision-day",
+            size: 13,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          };
+        }
+        noteReads += 1;
+        if (noteReads === 2) throw new Error("temporary read failure");
+        return {
+          kind: "text",
+          content: noteReads === 1 ? "initial" : "recovered server text",
+          revision: noteReads === 1 ? "revision-1" : "revision-2",
+          size: 21,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText: async () => {
+        throw { status: 409 };
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "local text" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+    await settleEffects();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "サーバーの最新版を取得できませんでした。",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "サーバー版を再取得" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "サーバー版を採用" }));
+    await settleEffects();
+
+    expect(view.state.doc.toString()).toBe("recovered server text");
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    expect(screen.getByText("notes/day.md")).toBeVisible();
+  });
+
+  test("isolates CodeMirror history between canonical document paths", async () => {
+    vi.useFakeTimers();
+    const requests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const api: BrowserApi = {
+      getTree: async () => tree,
+      readFile: async (path) => ({
+        kind: "text",
+        content: path === "note.md" ? "document A" : "document B",
+        revision: path === "note.md" ? "revision-a" : "revision-b",
+        size: 10,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      getScanStatus: async () => ({ ...scan, status: "complete" }),
+      startScan: async () => ({ ...scan, status: "complete" }),
+      saveText: async (request) => {
+        requests.push(request);
+        return operationResult(
+          request.operationId,
+          "save",
+          request.path,
+          `${request.baseRevision}-saved`,
+        );
+      },
+      createFile: async (request) =>
+        operationResult(request.operationId, "create_file", request.path),
+      createDirectory: async (request) =>
+        operationResult(request.operationId, "create_directory", request.path),
+      moveEntry: async (request) =>
+        operationResult(request.operationId, "move", request.destinationPath),
+      duplicateEntry: async (request) =>
+        operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        ),
+      trashEntry: async (request) =>
+        operationResult(request.operationId, "trash", request.path),
+    };
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editorA = screen.getByRole("textbox", { name: "ソースエディター" });
+    const viewA = EditorView.findFromDOM(editorA);
+    if (!viewA) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      viewA.dispatch({
+        changes: { from: 0, to: viewA.state.doc.length, insert: "edited A" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const editorB = screen.getByRole("textbox", { name: "ソースエディター" });
+    const viewB = EditorView.findFromDOM(editorB);
+    if (!viewB) throw new Error("CodeMirror EditorView was not created");
+    expect(viewB.state.doc.toString()).toBe("document B");
+
+    act(() => {
+      undo(viewB);
+    });
+
+    expect(viewB.state.doc.toString()).toBe("document B");
+    expect(
+      requests.some(
+        ({ path, content }) =>
+          path === "notes/day.md" && content === "edited A",
+      ),
+    ).toBe(false);
+  });
+
+  test("loads the latest selection when an earlier read is slower", async () => {
+    let finishFirstRead:
+      | ((file: Awaited<ReturnType<BrowserApi["readFile"]>>) => void)
+      | undefined;
+    const api: BrowserApi = {
+      getTree: async () => tree,
+      readFile: (path) => {
+        if (path === "note.md") {
+          return new Promise((resolve) => {
+            finishFirstRead = resolve;
+          });
+        }
+        return Promise.resolve({
+          kind: "text",
+          content: "latest selection",
+          revision: "revision-b",
+          size: 16,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        });
+      },
+      getScanStatus: async () => ({ ...scan, status: "complete" }),
+      startScan: async () => ({ ...scan, status: "complete" }),
+      saveText: async (request) =>
+        operationResult(request.operationId, "save", request.path, "saved"),
+      createFile: async (request) =>
+        operationResult(request.operationId, "create_file", request.path),
+      createDirectory: async (request) =>
+        operationResult(request.operationId, "create_directory", request.path),
+      moveEntry: async (request) =>
+        operationResult(request.operationId, "move", request.destinationPath),
+      duplicateEntry: async (request) =>
+        operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        ),
+      trashEntry: async (request) =>
+        operationResult(request.operationId, "trash", request.path),
+    };
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    expect(screen.getByText("notes/day.md")).toBeVisible();
+    expect(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveTextContent("latest selection");
+
+    await act(async () => {
+      finishFirstRead?.({
+        kind: "text",
+        content: "stale selection",
+        revision: "revision-a",
+        size: 15,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("notes/day.md")).toBeVisible();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    expect(view?.state.doc.toString()).toBe("latest selection");
+  });
+
+  test("cancels an older read when the current file is selected again", async () => {
+    let finishDayRead:
+      | ((file: Awaited<ReturnType<BrowserApi["readFile"]>>) => void)
+      | undefined;
+    const api = createApi({
+      readFile: (path) => {
+        if (path === "notes/day.md") {
+          return new Promise((resolve) => {
+            finishDayRead = resolve;
+          });
+        }
+        return Promise.resolve({
+          kind: "text",
+          content: "current document",
+          revision: "revision-current",
+          size: 16,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        });
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await act(async () => {
+      finishDayRead?.({
+        kind: "text",
+        content: "stale document",
+        revision: "revision-day",
+        size: 14,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("note.md", { selector: "strong" })).toBeVisible();
+    expect(
+      EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      )?.state.doc.toString(),
+    ).toBe("current document");
+  });
+
+  test("wires labeled entry operations and requires confirmation for Trash", async () => {
+    const mutations: Array<{ kind: string; request: { operationId: string } }> =
+      [];
+    const api: BrowserApi = {
+      getTree: async () => tree,
+      readFile: async () => ({
+        kind: "text",
+        content: "text",
+        revision: "revision-1",
+        size: 4,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      getScanStatus: async () => ({ ...scan, status: "complete" }),
+      startScan: async () => ({ ...scan, status: "complete" }),
+      saveText: async (request) =>
+        operationResult(request.operationId, "save", request.path, "saved"),
+      createFile: async (request) => {
+        mutations.push({ kind: "create_file", request });
+        return operationResult(
+          request.operationId,
+          "create_file",
+          request.path,
+        );
+      },
+      createDirectory: async (request) => {
+        mutations.push({ kind: "create_directory", request });
+        return operationResult(
+          request.operationId,
+          "create_directory",
+          request.path,
+        );
+      },
+      moveEntry: async (request) => {
+        mutations.push({ kind: "move", request });
+        return operationResult(
+          request.operationId,
+          "move",
+          request.destinationPath,
+        );
+      },
+      duplicateEntry: async (request) => {
+        mutations.push({ kind: "duplicate", request });
+        return operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        );
+      },
+      trashEntry: async (request) => {
+        mutations.push({ kind: "trash", request });
+        return operationResult(request.operationId, "trash", request.path);
+      },
+    };
+    render(<App api={api} />);
+    await settleEffects();
+
+    const notesActions = within(
+      screen.getByRole("menu", { name: "notes の操作" }),
+    );
+    const createFileTrigger = notesActions.getByRole("menuitem", {
+      name: "ファイルを作成",
+    });
+    createFileTrigger.focus();
+    fireEvent.click(createFileTrigger);
+    const createDialog = screen.getByRole("dialog", {
+      name: "ファイルを作成",
+    });
+    expect(createDialog.tagName).toBe("DIALOG");
+    expect(createDialog).toHaveAttribute("open");
+    expect(
+      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+    ).toHaveFocus();
+    fireEvent.keyDown(createDialog, { key: "Escape" });
+    await settleEffects();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(createFileTrigger).toHaveFocus();
+
+    fireEvent.click(createFileTrigger);
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+      {
+        target: { value: "notes/new.md" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await settleEffects();
+
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
+        "menuitem",
+        { name: "ディレクトリを作成" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいディレクトリのパス" }),
+      { target: { value: "notes/archive" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await settleEffects();
+
+    const noteActions = () =>
+      within(screen.getByRole("menu", { name: "note.md の操作" }));
+    fireEvent.click(
+      noteActions().getByRole("menuitem", { name: "名前変更・移動" }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
+      target: { value: "renamed.md" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "移動" }));
+    await settleEffects();
+
+    fireEvent.click(noteActions().getByRole("menuitem", { name: "複製" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "複製先のパス" }), {
+      target: { value: "copy.md" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "複製" }));
+    await settleEffects();
+
+    fireEvent.click(
+      noteActions().getByRole("menuitem", { name: "Trashへ移動" }),
+    );
+    expect(
+      screen.getByRole("dialog", { name: "Trashへの移動を確認" }),
+    ).toBeVisible();
+    expect(mutations.map(({ kind }) => kind)).not.toContain("trash");
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    await settleEffects();
+
+    expect(mutations.map(({ kind }) => kind)).toEqual([
+      "create_file",
+      "create_directory",
+      "move",
+      "duplicate",
+      "trash",
+    ]);
+    expect(
+      new Set(mutations.map(({ request }) => request.operationId)).size,
+    ).toBe(5);
+  });
+
+  test("keeps the loaded tree usable when scan status is unavailable", async () => {
+    const api: BrowserApi = {
+      getTree: async () => tree,
+      readFile: async () => ({
+        kind: "text",
+        content: "available",
+        revision: "revision-1",
+        size: 9,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      getScanStatus: async () => {
+        throw new Error("scanner unavailable");
+      },
+      startScan: async () => scan,
+      saveText: async (request) =>
+        operationResult(request.operationId, "save", request.path, "saved"),
+      createFile: async (request) =>
+        operationResult(request.operationId, "create_file", request.path),
+      createDirectory: async (request) =>
+        operationResult(request.operationId, "create_directory", request.path),
+      moveEntry: async (request) =>
+        operationResult(request.operationId, "move", request.destinationPath),
+      duplicateEntry: async (request) =>
+        operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        ),
+      trashEntry: async (request) =>
+        operationResult(request.operationId, "trash", request.path),
+    };
+
+    render(<App api={api} />);
+    await settleEffects();
+
+    expect(screen.getByRole("treeitem", { name: "note.md" })).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "スキャン状態を確認できませんでした。",
+    );
+  });
+
+  test("shrinks the workspace grid when the status panel is collapsed", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+    const collapse = screen.getByRole("button", {
+      name: "状態パネルを折りたたむ",
+    });
+    const layout = collapse.closest(".workspace-layout");
+    if (!layout) throw new Error("workspace layout was not rendered");
+
+    fireEvent.click(collapse);
+
+    expect(layout).toHaveClass("status-collapsed");
+    expect(collapse.closest(".status-panel")).toHaveClass("panel-collapsed");
+  });
+
+  test("flushes a selected descendant before moving its directory and preserves the open document", async () => {
+    const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const moves: Parameters<BrowserApi["moveEntry"]>[0][] = [];
+    let finishSave:
+      | ((result: ReturnType<typeof operationResult>) => void)
+      | undefined;
+    const api = createApi({
+      readFile: async () => ({
+        kind: "text",
+        content: "before move",
+        revision: "revision-1",
+        size: 11,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      saveText: (request) => {
+        saves.push(request);
+        return new Promise((resolve) => {
+          finishSave = resolve;
+        });
+      },
+      moveEntry: async (request) => {
+        moves.push(request);
+        return operationResult(
+          request.operationId,
+          "move",
+          request.destinationPath,
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "dirty move" },
+      });
+    });
+
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
+        "menuitem",
+        { name: "名前変更・移動" },
+      ),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
+      target: { value: "archive" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "移動" }));
+    await settleEffects();
+
+    expect(saves).toHaveLength(1);
+    expect(moves).toHaveLength(0);
+    expect(screen.getByText("notes/day.md")).toBeVisible();
+
+    await act(async () => {
+      finishSave?.(
+        operationResult(
+          saves[0]?.operationId ?? "save",
+          "save",
+          "notes/day.md",
+          "revision-2",
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(moves).toHaveLength(1);
+    expect(screen.getByText("archive/day.md")).toBeVisible();
+    expect(
+      EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      )?.state.doc.toString(),
+    ).toBe("dirty move");
+  });
+
+  test("aborts Trash of a selected parent when its pending save errors", async () => {
+    const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];
+    const api = createApi({
+      saveText: async (request) => {
+        saves.push(request);
+        throw new Error("network unavailable");
+      },
+      trashEntry: async (request) => {
+        trashes.push(request);
+        return operationResult(request.operationId, "trash", request.path);
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "dirty trash" },
+      });
+    });
+
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
+        "menuitem",
+        { name: "Trashへ移動" },
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    await settleEffects();
+
+    expect(saves).toHaveLength(1);
+    expect(trashes).toHaveLength(0);
+    expect(screen.getByText("notes/day.md")).toBeVisible();
+    expect(
+      screen.getByText("保存できなかったため、Trashへの移動を中止しました。"),
+    ).toBeVisible();
+  });
+
+  test("closes a selected descendant only after its parent reaches Trash", async () => {
+    let finishTrash:
+      | ((result: ReturnType<typeof operationResult>) => void)
+      | undefined;
+    const api = createApi({
+      trashEntry: () =>
+        new Promise((resolve) => {
+          finishTrash = resolve;
+        }),
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
+        "menuitem",
+        { name: "Trashへ移動" },
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    await settleEffects();
+
+    expect(screen.getByText("notes/day.md")).toBeVisible();
+
+    await act(async () => {
+      finishTrash?.(operationResult("trash-operation", "trash", "notes"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("ファイルを選択してください")).toBeVisible();
+    expect(
+      screen.queryByRole("textbox", { name: "ソースエディター" }),
+    ).toBeNull();
+  });
+
+  test("continues scan polling after a transient failure and clears its error", async () => {
+    vi.useFakeTimers();
+    let polls = 0;
+    const api: BrowserApi = {
+      getTree: async () => tree,
+      readFile: async () => ({
+        kind: "text",
+        content: "available",
+        revision: "revision-1",
+        size: 9,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      getScanStatus: async () => {
+        polls += 1;
+        if (polls === 2) throw new Error("temporary scanner failure");
+        if (polls >= 3) {
+          return {
+            ...scan,
+            status: "complete",
+            progress: { completed: 5, total: 5 },
+            issues: [],
+          };
+        }
+        return scan;
+      },
+      startScan: async () => scan,
+      saveText: async (request) =>
+        operationResult(request.operationId, "save", request.path, "saved"),
+      createFile: async (request) =>
+        operationResult(request.operationId, "create_file", request.path),
+      createDirectory: async (request) =>
+        operationResult(request.operationId, "create_directory", request.path),
+      moveEntry: async (request) =>
+        operationResult(request.operationId, "move", request.destinationPath),
+      duplicateEntry: async (request) =>
+        operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        ),
+      trashEntry: async (request) =>
+        operationResult(request.operationId, "trash", request.path),
+    };
+    render(<App api={api} />);
+    await settleEffects();
+
+    await act(async () => vi.advanceTimersByTime(1_000));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "スキャン状態を更新できませんでした。",
+    );
+
+    await act(async () => vi.advanceTimersByTime(1_000));
+
+    expect(screen.getByText("スキャン: 5 / 5")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

@@ -1,0 +1,334 @@
+// @vitest-environment jsdom
+
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import "../../test/setup";
+import {
+  type AutosaveRequest,
+  type AutosaveResult,
+  useLogicalAutosave,
+} from "./use-logical-autosave";
+
+type Save = (request: AutosaveRequest) => Promise<AutosaveResult>;
+
+function Harness({ save, enabled = true }: { save: Save; enabled?: boolean }) {
+  const [value, setValue] = useState("initial");
+  const autosave = useLogicalAutosave({
+    value,
+    revision: "revision-1",
+    enabled,
+    path: "note.md",
+    save,
+  });
+
+  return (
+    <>
+      <input
+        aria-label="content"
+        onBlur={() => void autosave.flush()}
+        onChange={(event) => setValue(event.currentTarget.value)}
+        value={value}
+      />
+      <output aria-label="save status">{autosave.status}</output>
+    </>
+  );
+}
+
+function ControlledHarness({
+  value,
+  revision,
+  path,
+  save,
+}: {
+  value: string;
+  revision: string;
+  path: string;
+  save: Save;
+}) {
+  const autosave = useLogicalAutosave({
+    value,
+    revision,
+    enabled: true,
+    path,
+    save,
+  });
+  return <output aria-label="save status">{autosave.status}</output>;
+}
+
+describe("useLogicalAutosave", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  test("waits for 500 ms of idle time before saving", async () => {
+    const requests: AutosaveRequest[] = [];
+    render(
+      <Harness
+        save={async (request) => {
+          requests.push(request);
+          return { revision: "revision-2" };
+        }}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("textbox", { name: "content" }), {
+      target: { value: "changed" },
+    });
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("pending");
+    await act(async () => vi.advanceTimersByTime(499));
+    expect(requests).toHaveLength(0);
+
+    await act(async () => vi.advanceTimersByTime(1));
+
+    expect(requests).toEqual([{ value: "changed", revision: "revision-1" }]);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
+  test("saves by two seconds despite repeated changes", async () => {
+    const requests: AutosaveRequest[] = [];
+    render(
+      <Harness
+        save={async (request) => {
+          requests.push(request);
+          return { revision: "revision-2" };
+        }}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "content" });
+
+    for (const value of ["one", "two", "three", "four", "latest"]) {
+      fireEvent.change(input, { target: { value } });
+      await act(async () => vi.advanceTimersByTime(400));
+    }
+
+    expect(requests).toEqual([{ value: "latest", revision: "revision-1" }]);
+  });
+
+  test("flushes immediately on blur", async () => {
+    const requests: AutosaveRequest[] = [];
+    render(
+      <Harness
+        save={async (request) => {
+          requests.push(request);
+          return { revision: "revision-2" };
+        }}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "content" });
+    fireEvent.change(input, { target: { value: "blurred" } });
+
+    fireEvent.blur(input);
+    await act(async () => Promise.resolve());
+
+    expect(requests).toEqual([{ value: "blurred", revision: "revision-1" }]);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
+  test("coalesces changes behind one in-flight save and carries its revision", async () => {
+    const requests: AutosaveRequest[] = [];
+    let finishFirst: ((result: AutosaveResult) => void) | undefined;
+    let call = 0;
+    const save: Save = (request) => {
+      requests.push(request);
+      call += 1;
+      if (call === 1) {
+        return new Promise((resolve) => {
+          finishFirst = resolve;
+        });
+      }
+      return Promise.resolve({ revision: "revision-3" });
+    };
+    render(<Harness save={save} />);
+    const input = screen.getByRole("textbox", { name: "content" });
+
+    fireEvent.change(input, { target: { value: "first" } });
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("saving");
+    fireEvent.change(input, { target: { value: "second" } });
+    fireEvent.change(input, { target: { value: "latest" } });
+    await act(async () => vi.advanceTimersByTime(2_000));
+    expect(requests).toEqual([{ value: "first", revision: "revision-1" }]);
+
+    await act(async () => {
+      finishFirst?.({ revision: "revision-2" });
+      await Promise.resolve();
+    });
+
+    expect(requests).toEqual([
+      { value: "first", revision: "revision-1" },
+      { value: "latest", revision: "revision-2" },
+    ]);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
+  test("reports a conflict without replacing local text", async () => {
+    render(
+      <Harness
+        save={async () => {
+          throw { status: 409 };
+        }}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "content" });
+
+    fireEvent.change(input, { target: { value: "keep this local text" } });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(input).toHaveValue("keep this local text");
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("conflict");
+  });
+
+  test("does not retry a save error until a new explicit trigger", async () => {
+    const requests: AutosaveRequest[] = [];
+    render(
+      <Harness
+        save={async (request) => {
+          requests.push(request);
+          if (requests.length === 1) throw new Error("network unavailable");
+          return { revision: "revision-2" };
+        }}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "content" });
+
+    fireEvent.change(input, { target: { value: "retry on blur" } });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(requests).toHaveLength(1);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("error");
+    await act(async () => vi.advanceTimersByTime(10_000));
+    expect(requests).toHaveLength(1);
+
+    fireEvent.blur(input);
+    await act(async () => Promise.resolve());
+
+    expect(requests).toHaveLength(2);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
+  test("cancels a pending save when the document path changes", async () => {
+    const requests: AutosaveRequest[] = [];
+    const save: Save = async (request) => {
+      requests.push(request);
+      return { revision: "revision-next" };
+    };
+    const { rerender } = render(
+      <ControlledHarness
+        path="first.md"
+        revision="revision-1"
+        save={save}
+        value="first"
+      />,
+    );
+
+    rerender(
+      <ControlledHarness
+        path="first.md"
+        revision="revision-1"
+        save={save}
+        value="dirty first"
+      />,
+    );
+    rerender(
+      <ControlledHarness
+        path="second.md"
+        revision="revision-2"
+        save={save}
+        value="second"
+      />,
+    );
+    await act(async () => vi.advanceTimersByTime(2_000));
+
+    expect(requests).toHaveLength(0);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
+  test("stays disabled when an in-flight save completes", async () => {
+    let finishSave: ((result: AutosaveResult) => void) | undefined;
+    const save: Save = () =>
+      new Promise((resolve) => {
+        finishSave = resolve;
+      });
+    const { rerender } = render(<Harness enabled save={save} />);
+    const input = screen.getByRole("textbox", { name: "content" });
+
+    fireEvent.change(input, { target: { value: "saving value" } });
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("saving");
+
+    rerender(<Harness enabled={false} save={save} />);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("disabled");
+
+    await act(async () => {
+      finishSave?.({ revision: "revision-2" });
+      await Promise.resolve();
+    });
+
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("disabled");
+  });
+
+  test("resets from an external revision even when it matches the latest own save", async () => {
+    const requests: AutosaveRequest[] = [];
+    const save: Save = async (request) => {
+      requests.push(request);
+      return { revision: "revision-2" };
+    };
+    const { rerender } = render(
+      <ControlledHarness
+        path="note.md"
+        revision="revision-1"
+        save={save}
+        value="initial"
+      />,
+    );
+    rerender(
+      <ControlledHarness
+        path="note.md"
+        revision="revision-1"
+        save={save}
+        value="own edit"
+      />,
+    );
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(requests).toEqual([{ value: "own edit", revision: "revision-1" }]);
+
+    rerender(
+      <ControlledHarness
+        path="note.md"
+        revision="revision-2"
+        save={save}
+        value="external replacement"
+      />,
+    );
+    await act(async () => vi.advanceTimersByTime(2_000));
+
+    expect(requests).toHaveLength(1);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+});

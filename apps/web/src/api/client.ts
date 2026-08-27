@@ -1,0 +1,61 @@
+import type { BrowserApi } from "../app";
+import {
+  getApiV1Files,
+  getApiV1ScanStatus,
+  getApiV1Tree,
+  postApiV1OperationsCreateDirectory,
+  postApiV1OperationsCreateFile,
+  postApiV1OperationsDuplicate,
+  postApiV1OperationsMove,
+  postApiV1OperationsSave,
+  postApiV1OperationsTrash,
+  postApiV1Scan,
+} from "./generated";
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(code);
+    this.name = "ApiError";
+  }
+}
+
+const sameOrigin: RequestInit = {
+  credentials: "same-origin",
+  headers: { Accept: "application/json" },
+};
+
+function unwrap<T>(
+  response: { data: unknown; status: number },
+  successfulStatus: number,
+): T {
+  if (response.status === successfulStatus) return response.data as T;
+  const data = response.data;
+  const code =
+    data && typeof data === "object" && "code" in data
+      ? String(data.code)
+      : "api_request_failed";
+  throw new ApiError(response.status, code);
+}
+
+export const browserApi: BrowserApi = {
+  getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),
+  readFile: async (path) =>
+    unwrap(await getApiV1Files({ path }, sameOrigin), 200),
+  getScanStatus: async () => unwrap(await getApiV1ScanStatus(sameOrigin), 200),
+  startScan: async () => unwrap(await postApiV1Scan(sameOrigin), 202),
+  saveText: async (request) =>
+    unwrap(await postApiV1OperationsSave(request, sameOrigin), 200),
+  createFile: async (request) =>
+    unwrap(await postApiV1OperationsCreateFile(request, sameOrigin), 200),
+  createDirectory: async (request) =>
+    unwrap(await postApiV1OperationsCreateDirectory(request, sameOrigin), 200),
+  moveEntry: async (request) =>
+    unwrap(await postApiV1OperationsMove(request, sameOrigin), 200),
+  duplicateEntry: async (request) =>
+    unwrap(await postApiV1OperationsDuplicate(request, sameOrigin), 200),
+  trashEntry: async (request) =>
+    unwrap(await postApiV1OperationsTrash(request, sameOrigin), 200),
+};

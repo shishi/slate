@@ -1,6 +1,9 @@
 {
   "files": [],
-  "references": [{ "path": "./apps/server/tsconfig.json" }],
+  "references": [
+    { "path": "./apps/server/tsconfig.json" },
+    { "path": "./apps/web/tsconfig.json" }
+  ],
   "compilerOptions": {
     "composite": true,
     "skipLibCheck": true

@@ -8,6 +8,7 @@ import {
 } from "./change/runtime-lifecycle";
 import { startVaultWatcher, type VaultWatcher } from "./change/watcher";
 import { loadConfig } from "./config";
+import { registerStaticWeb } from "./static";
 import type { Ledger } from "./storage/ledger";
 
 const config = loadConfig();
@@ -26,8 +27,10 @@ try {
     vaultRoot: config.vaultRoot,
     ledger,
   });
+  const app = createApp(config, { coordinator, ledger });
+  await registerStaticWeb(app, process.env.SLATE_WEB_ROOT);
   const server = serve({
-    fetch: createApp(config, { coordinator, ledger }).fetch,
+    fetch: app.fetch,
     hostname: config.host,
     port: config.port,
   });
