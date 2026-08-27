@@ -1,0 +1,891 @@
+// @vitest-environment node
+
+import "fake-indexeddb/auto";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  deleteSlateDatabase,
+  openSlateDatabase,
+  type SlateDatabase,
+} from "../storage/database";
+import type { LocalVault } from "../storage/local-vault";
+import {
+  type RemoteEntry,
+  SyncEngine,
+  type SyncOperation,
+  type SyncTransport,
+} from "./sync-engine";
+
+const databaseName = "slate-sync-engine-test";
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+let database: SlateDatabase | undefined;
+
+class MemoryVault implements LocalVault {
+  readonly files = new Map<string, Uint8Array>();
+
+  async read(path: string) {
+    return this.files.get(path)?.slice();
+  }
+
+  async write(path: string, content: Uint8Array) {
+    this.files.set(path, content.slice());
+  }
+
+  async list() {
+    return [...this.files.keys()].sort();
+  }
+
+  async remove(path: string) {
+    this.files.delete(path);
+  }
+}
+
+class QuotaVault extends MemoryVault {
+  constructor(private readonly capacity: number) {
+    super();
+  }
+
+  override async write(path: string, content: Uint8Array) {
+    const currentSize = this.files.get(path)?.byteLength ?? 0;
+    const used = [...this.files.values()].reduce(
+      (total, value) => total + value.byteLength,
+      0,
+    );
+    if (used - currentSize + content.byteLength > this.capacity) {
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    }
+    await super.write(path, content);
+  }
+}
+
+function transport(overrides: Partial<SyncTransport> = {}): SyncTransport {
+  return {
+    listEntries: async () => [],
+    readEntry: async () => new Uint8Array(),
+    save: async (operation) => ({
+      status: "saved",
+      revision: `${operation.baseRevision}-next`,
+    }),
+    ...overrides,
+  };
+}
+
+async function createEngine(options: {
+  vault?: MemoryVault;
+  remote?: SyncTransport;
+}) {
+  database = await openSlateDatabase(databaseName);
+  const vault = options.vault ?? new MemoryVault();
+  const engine = new SyncEngine({
+    database,
+    vault,
+    transport: options.remote ?? transport(),
+    requestPersistence: async () => true,
+  });
+  return { engine, vault };
+}
+
+afterEach(async () => {
+  database?.close();
+  database = undefined;
+  await deleteSlateDatabase(databaseName);
+});
+
+describe("SyncEngine", () => {
+  test("requests persistence and replicates text before binaries", async () => {
+    const order: string[] = [];
+    const entries: RemoteEntry[] = [
+      {
+        path: "image.png",
+        kind: "binary",
+        revision: "binary-1",
+        size: 3,
+      },
+      {
+        path: "note.md",
+        kind: "text",
+        revision: "text-1",
+        size: 4,
+      },
+    ];
+    const { engine, vault } = await createEngine({
+      remote: transport({
+        listEntries: async () => {
+          order.push("metadata");
+          return entries;
+        },
+        readEntry: async (entry) => {
+          order.push(entry.path);
+          return entry.kind === "text" ? "note" : new Uint8Array([1, 2, 3]);
+        },
+      }),
+    });
+
+    await engine.initialize();
+
+    expect(order).toEqual(["metadata", "note.md", "image.png"]);
+    expect(decoder.decode(await vault.read("note.md"))).toBe("note");
+    expect(engine.state.persistentStorage).toBe(true);
+  });
+
+  test("survives engine recreation and reuses one operation ID across retries", async () => {
+    const attempts: SyncOperation[] = [];
+    const remote = transport({
+      save: async (operation) => {
+        attempts.push({ ...operation });
+        if (attempts.length === 1) {
+          return { status: "failed", kind: "network" };
+        }
+        return { status: "saved", revision: "server-2" };
+      },
+    });
+    const vault = new MemoryVault();
+    const first = await createEngine({ vault, remote });
+    await first.engine.initialize();
+    await database?.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "server-1",
+      size: 4,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: true,
+    });
+    const queued = await first.engine.enqueue({
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local edit",
+    });
+    await first.engine.synchronize();
+    expect(first.engine.state.status).toBe("offline");
+    database?.close();
+
+    database = await openSlateDatabase(databaseName);
+    const recreated = new SyncEngine({
+      database,
+      vault,
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+    await recreated.initialize();
+    await recreated.synchronize();
+
+    expect(attempts.map((attempt) => attempt.operationId)).toEqual([
+      queued.operationId,
+      queued.operationId,
+    ]);
+    expect(recreated.state.pendingCount).toBe(0);
+    expect(await database.get("replica", "note.md")).toMatchObject({
+      revision: "server-2",
+      synced: true,
+      entryType: "file",
+      hidden: true,
+    });
+  });
+
+  test("retains one operation ID across a typed network failure and retry", async () => {
+    const attempts: SyncOperation[] = [];
+    const { engine } = await createEngine({
+      remote: transport({
+        save: async (operation) => {
+          attempts.push({ ...operation });
+          return attempts.length === 1
+            ? { status: "failed", kind: "network" }
+            : { status: "saved", revision: "server-2" };
+        },
+      }),
+    });
+    await engine.initialize();
+    const operation = await engine.enqueue({
+      operationId: "stable-network-operation",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local literal",
+    });
+
+    await engine.synchronize();
+
+    expect(engine.state.status).toBe("offline");
+    expect(engine.state.pendingCount).toBe(1);
+    expect(
+      await database?.get("pendingOperations", operation.operationId),
+    ).toEqual(operation);
+
+    await engine.synchronize();
+
+    expect(attempts.map((attempt) => attempt.operationId)).toEqual([
+      "stable-network-operation",
+      "stable-network-operation",
+    ]);
+    expect(engine.state.status).toBe("synced");
+    expect(engine.state.pendingCount).toBe(0);
+  });
+
+  test.each([
+    {
+      name: "server",
+      save: async () => ({
+        status: "failed" as const,
+        kind: "server" as const,
+      }),
+    },
+    {
+      name: "protocol",
+      save: async () => ({
+        status: "failed" as const,
+        kind: "protocol" as const,
+      }),
+    },
+    {
+      name: "implementation",
+      save: async () => {
+        throw new Error("unexpected implementation failure");
+      },
+    },
+  ])(
+    "retains pending work and reports save_error for $name failure",
+    async ({ name, save }) => {
+      const { engine } = await createEngine({ remote: transport({ save }) });
+      await engine.initialize();
+      const operation = await engine.enqueue({
+        operationId: `stable-${name}-operation`,
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "local literal",
+      });
+
+      await engine.synchronize();
+
+      expect(engine.state.status).toBe("save_error");
+      expect(engine.state.pendingCount).toBe(1);
+      expect(
+        await database?.get("pendingOperations", operation.operationId),
+      ).toEqual(operation);
+    },
+  );
+
+  test("promotes a recovery draft to durable pending work during initialization", async () => {
+    const vault = new MemoryVault();
+    database = await openSlateDatabase(databaseName);
+    await vault.write("note.md", encoder.encode("server content"));
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "server-1",
+      size: 14,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("drafts", {
+      path: "note.md",
+      revision: 7,
+      baseRevision: "server-1",
+      content: "recovered literal draft",
+      updatedAt: 7,
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: transport(),
+      requestPersistence: async () => true,
+    });
+
+    await engine.initialize();
+
+    const pending = await database.getAll("pendingOperations");
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "recovered literal draft",
+    });
+    expect(engine.state.pendingCount).toBe(1);
+    expect(decoder.decode(await vault.read("note.md"))).toBe(
+      "recovered literal draft",
+    );
+  });
+
+  test("keeps a draft's original base revision when the server advanced", async () => {
+    const attempts: SyncOperation[] = [];
+    let remoteReads = 0;
+    const vault = new MemoryVault();
+    database = await openSlateDatabase(databaseName);
+    await vault.write("note.md", encoder.encode("server R1 literal"));
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "server-R1",
+      size: 17,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("drafts", {
+      path: "note.md",
+      revision: 8,
+      baseRevision: "server-R1",
+      content: "local draft literal",
+      updatedAt: 8,
+    });
+    const remote = transport({
+      listEntries: async () => [
+        {
+          path: "note.md",
+          kind: "text",
+          revision: "server-R2",
+          size: 17,
+          entryType: "file",
+          hidden: false,
+        },
+      ],
+      readEntry: async () => {
+        remoteReads += 1;
+        return "server R2 literal";
+      },
+      save: async (operation) => {
+        attempts.push({ ...operation });
+        if (operation.baseRevision === "server-R1") {
+          return {
+            status: "conflict",
+            serverValue: "server R2 literal",
+            serverRevision: "server-R2",
+          };
+        }
+        return { status: "saved", revision: "server-R3" };
+      },
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+
+    await engine.initialize();
+    await engine.synchronize();
+
+    expect(attempts).toHaveLength(1);
+    expect(remoteReads).toBe(0);
+    expect(attempts[0]?.baseRevision).toBe("server-R1");
+    expect(attempts[0]?.operationId).toBeTruthy();
+    expect(engine.state.conflicts).toEqual([
+      expect.objectContaining({
+        baseRevision: "server-R1",
+        localValue: "local draft literal",
+        serverValue: "server R2 literal",
+        serverRevision: "server-R2",
+      }),
+    ]);
+    expect(decoder.decode(await vault.read("note.md"))).toBe(
+      "local draft literal",
+    );
+  });
+
+  test("reconciles a cached-R1-equal draft against remote R2 instead of deleting it", async () => {
+    const attempts: SyncOperation[] = [];
+    const vault = new MemoryVault();
+    database = await openSlateDatabase(databaseName);
+    await vault.write("note.md", encoder.encode("server R1 literal"));
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "server-R1",
+      size: 17,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("drafts", {
+      path: "note.md",
+      revision: 9,
+      baseRevision: "server-R1",
+      content: "server R1 literal",
+      updatedAt: 9,
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: transport({
+        listEntries: async () => [
+          {
+            path: "note.md",
+            kind: "text",
+            revision: "server-R2",
+            size: 17,
+            entryType: "file",
+            hidden: false,
+          },
+        ],
+        save: async (operation) => {
+          attempts.push({ ...operation });
+          return {
+            status: "conflict",
+            serverValue: "server R2 literal",
+            serverRevision: "server-R2",
+          };
+        },
+      }),
+      requestPersistence: async () => true,
+    });
+
+    await engine.initialize();
+    await engine.synchronize();
+
+    expect(attempts).toEqual([
+      expect.objectContaining({
+        path: "note.md",
+        baseRevision: "server-R1",
+        content: "server R1 literal",
+      }),
+    ]);
+    expect(engine.state.status).toBe("conflict");
+    expect(engine.state.conflicts).toEqual([
+      expect.objectContaining({
+        localValue: "server R1 literal",
+        serverValue: "server R2 literal",
+        serverRevision: "server-R2",
+      }),
+    ]);
+    expect(await database.get("drafts", "note.md")).toBeUndefined();
+  });
+
+  test("resolves a cached-R1-equal draft normally when remote remains R1", async () => {
+    const attempts: SyncOperation[] = [];
+    const vault = new MemoryVault();
+    database = await openSlateDatabase(databaseName);
+    await vault.write("note.md", encoder.encode("server R1 literal"));
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "server-R1",
+      size: 17,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("drafts", {
+      path: "note.md",
+      revision: 10,
+      baseRevision: "server-R1",
+      content: "server R1 literal",
+      updatedAt: 10,
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: transport({
+        listEntries: async () => [
+          {
+            path: "note.md",
+            kind: "text",
+            revision: "server-R1",
+            size: 17,
+            entryType: "file",
+            hidden: false,
+          },
+        ],
+        save: async (operation) => {
+          attempts.push({ ...operation });
+          return { status: "saved", revision: "server-R1" };
+        },
+      }),
+      requestPersistence: async () => true,
+    });
+
+    await engine.initialize();
+    await engine.synchronize();
+
+    expect(attempts).toEqual([
+      expect.objectContaining({
+        path: "note.md",
+        baseRevision: "server-R1",
+        content: "server R1 literal",
+      }),
+    ]);
+    expect(engine.state.status).toBe("synced");
+    expect(engine.state.pendingCount).toBe(0);
+    expect(engine.state.conflicts).toEqual([]);
+    expect(await database.get("drafts", "note.md")).toBeUndefined();
+  });
+
+  test("preserves a legacy draft as a conflict instead of guessing its base", async () => {
+    let saveAttempts = 0;
+    const vault = new MemoryVault();
+    database = await openSlateDatabase(databaseName);
+    await vault.write("legacy.md", encoder.encode("cached server literal"));
+    await database.put("replica", {
+      path: "legacy.md",
+      kind: "text",
+      revision: "cached-revision",
+      size: 21,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("drafts", {
+      path: "legacy.md",
+      revision: 4,
+      content: "legacy local literal",
+      updatedAt: 4,
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: transport({
+        listEntries: async () => [
+          {
+            path: "legacy.md",
+            kind: "text",
+            revision: "server-current",
+            size: 21,
+            entryType: "file",
+            hidden: false,
+          },
+        ],
+        readEntry: async () => "current server literal",
+        save: async () => {
+          saveAttempts += 1;
+          return { status: "saved", revision: "unsafe-overwrite" };
+        },
+      }),
+      requestPersistence: async () => true,
+    });
+
+    await engine.initialize();
+    await engine.synchronize();
+
+    expect(saveAttempts).toBe(0);
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(engine.state.conflicts).toEqual([
+      expect.objectContaining({
+        path: "legacy.md",
+        localValue: "legacy local literal",
+        serverValue: "current server literal",
+        serverRevision: "server-current",
+      }),
+    ]);
+    expect(decoder.decode(await vault.read("legacy.md"))).toBe(
+      "legacy local literal",
+    );
+  });
+
+  test("preserves literal local and server values after a conflict", async () => {
+    const vault = new MemoryVault();
+    const { engine } = await createEngine({
+      vault,
+      remote: transport({
+        save: async () => ({
+          status: "conflict",
+          serverValue: "server literal\nvalue",
+          serverRevision: "server-3",
+        }),
+      }),
+    });
+    await engine.initialize();
+    const operation = await engine.enqueue({
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local literal\nvalue",
+    });
+
+    await engine.synchronize();
+
+    expect(decoder.decode(await vault.read("note.md"))).toBe(
+      "local literal\nvalue",
+    );
+    expect(await database?.get("conflicts", operation.operationId)).toEqual({
+      operationId: operation.operationId,
+      path: "note.md",
+      baseRevision: "server-1",
+      localValue: "local literal\nvalue",
+      serverValue: "server literal\nvalue",
+      serverRevision: "server-3",
+      createdAt: operation.createdAt,
+    });
+    expect(engine.state.status).toBe("conflict");
+    expect(engine.state.pendingCount).toBe(0);
+  });
+
+  test("retains a conflict until an explicit server or local choice", async () => {
+    const vault = new MemoryVault();
+    const { engine } = await createEngine({
+      vault,
+      remote: transport({
+        save: async () => ({
+          status: "conflict",
+          serverValue: "server choice",
+          serverRevision: "server-2",
+        }),
+      }),
+    });
+    await engine.initialize();
+    const serverChoice = await engine.enqueue({
+      path: "server.md",
+      baseRevision: "server-1",
+      content: "local discarded only by choice",
+    });
+    const localChoice = await engine.enqueue({
+      path: "local.md",
+      baseRevision: "server-1",
+      content: "local retained by choice",
+    });
+    await engine.synchronize();
+
+    await engine.resolveConflict(serverChoice.operationId, "server");
+    const replacement = await engine.resolveConflict(
+      localChoice.operationId,
+      "local",
+    );
+
+    expect(decoder.decode(await vault.read("server.md"))).toBe("server choice");
+    expect(
+      await database?.get("conflicts", serverChoice.operationId),
+    ).toBeUndefined();
+    expect(
+      await database?.get("conflicts", localChoice.operationId),
+    ).toBeUndefined();
+    expect(replacement).toMatchObject({
+      path: "local.md",
+      baseRevision: "server-2",
+      content: "local retained by choice",
+    });
+    expect(replacement?.operationId).not.toBe(localChoice.operationId);
+    expect(engine.state.pendingCount).toBe(1);
+  });
+
+  test("evicts only confirmed-synced binaries in least-recently-used order", async () => {
+    const vault = new MemoryVault();
+    const { engine } = await createEngine({ vault });
+    await engine.initialize();
+    const entries = [
+      {
+        path: "old.png",
+        kind: "binary" as const,
+        revision: "old",
+        size: 4,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+      },
+      {
+        path: "new.png",
+        kind: "binary" as const,
+        revision: "new",
+        size: 4,
+        synced: true,
+        lastAccessed: 2,
+        onlineOnly: false,
+      },
+      {
+        path: "pending.png",
+        kind: "binary" as const,
+        revision: "pending",
+        size: 4,
+        synced: false,
+        lastAccessed: 0,
+        onlineOnly: false,
+      },
+      {
+        path: "note.md",
+        kind: "text" as const,
+        revision: "text",
+        size: 4,
+        synced: true,
+        lastAccessed: 0,
+        onlineOnly: false,
+      },
+    ];
+    for (const entry of entries) {
+      await vault.write(entry.path, encoder.encode(entry.path));
+      await database?.put("replica", entry);
+    }
+
+    const evicted = await engine.evictSyncedBinaries(5);
+
+    expect(evicted).toEqual(["old.png", "new.png"]);
+    expect(await vault.list()).toEqual(["note.md", "pending.png"]);
+    expect(await database?.get("replica", "old.png")).toMatchObject({
+      onlineOnly: true,
+    });
+  });
+
+  test("evicts the least-recently-used unprotected binary and retries initial sync", async () => {
+    const vault = new QuotaVault(14);
+    database = await openSlateDatabase(databaseName);
+    const protectedEntries = [
+      { path: "draft.bin", lastAccessed: 0 },
+      { path: "conflict.bin", lastAccessed: 1 },
+      { path: "pending.bin", lastAccessed: 2 },
+    ];
+    const candidates = [
+      { path: "old.bin", lastAccessed: 10 },
+      { path: "new.bin", lastAccessed: 20 },
+    ];
+    for (const entry of protectedEntries) {
+      vault.files.set(entry.path, new Uint8Array([1]));
+      await database.put("replica", {
+        ...entry,
+        kind: "binary",
+        revision: entry.path,
+        size: 1,
+        synced: true,
+        onlineOnly: false,
+      });
+    }
+    for (const entry of candidates) {
+      vault.files.set(entry.path, new Uint8Array([1, 2, 3, 4]));
+      await database.put("replica", {
+        ...entry,
+        kind: "binary",
+        revision: entry.path,
+        size: 4,
+        synced: true,
+        onlineOnly: false,
+      });
+    }
+    await database.put("drafts", {
+      path: "draft.bin",
+      revision: 1,
+      baseRevision: "draft-base",
+      content: "d",
+      updatedAt: 1,
+    });
+    await database.put("conflicts", {
+      operationId: "conflict-operation",
+      path: "conflict.bin",
+      baseRevision: "conflict-base",
+      localValue: "local",
+      serverValue: "server",
+      serverRevision: "conflict-server",
+      createdAt: 1,
+    });
+    await database.put("pendingOperations", {
+      operationId: "pending-operation",
+      path: "pending.bin",
+      baseRevision: "pending-base",
+      content: "p",
+      createdAt: 1,
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: transport({
+        listEntries: async () => [
+          {
+            path: "incoming.bin",
+            kind: "binary",
+            revision: "incoming-1",
+            size: 4,
+            entryType: "file",
+            hidden: false,
+          },
+        ],
+        readEntry: async () => new Uint8Array([5, 6, 7, 8]),
+      }),
+      requestPersistence: async () => true,
+    });
+
+    await engine.initialize();
+
+    expect(await vault.list()).toEqual([
+      "conflict.bin",
+      "draft.bin",
+      "incoming.bin",
+      "new.bin",
+      "pending.bin",
+    ]);
+    expect(await database.get("replica", "old.bin")).toMatchObject({
+      onlineOnly: true,
+    });
+    expect(await database.get("replica", "new.bin")).toMatchObject({
+      onlineOnly: false,
+    });
+    expect(await database.get("replica", "incoming.bin")).toMatchObject({
+      onlineOnly: false,
+      revision: "incoming-1",
+    });
+  });
+
+  test("marks lower-priority entries online-only when quota retry still fails", async () => {
+    const vault = new QuotaVault(0);
+    const { engine } = await createEngine({
+      vault,
+      remote: transport({
+        listEntries: async () => [
+          {
+            path: "image.bin",
+            kind: "binary",
+            revision: "image-1",
+            size: 2,
+            entryType: "file",
+            hidden: false,
+          },
+          {
+            path: "archive.dat",
+            kind: "other",
+            revision: "archive-1",
+            size: 3,
+            entryType: "file",
+            hidden: false,
+          },
+        ],
+        readEntry: async (entry) =>
+          entry.path === "image.bin"
+            ? new Uint8Array([1, 2])
+            : new Uint8Array([3, 4, 5]),
+      }),
+    });
+
+    await engine.initialize();
+
+    expect(engine.state.status).toBe("synced");
+    expect(await vault.list()).toEqual([]);
+    expect(await database?.get("replica", "image.bin")).toMatchObject({
+      revision: "image-1",
+      onlineOnly: true,
+    });
+    expect(await database?.get("replica", "archive.dat")).toMatchObject({
+      revision: "archive-1",
+      onlineOnly: true,
+    });
+  });
+
+  test("surfaces quota failure without marking supported text synchronized", async () => {
+    const vault = new QuotaVault(0);
+    const { engine } = await createEngine({
+      vault,
+      remote: transport({
+        listEntries: async () => [
+          {
+            path: "note.md",
+            kind: "text",
+            revision: "note-1",
+            size: 12,
+            entryType: "file",
+            hidden: false,
+          },
+        ],
+        readEntry: async () => "text literal",
+      }),
+    });
+
+    await engine.initialize();
+
+    expect(engine.state.status).toBe("quota_error");
+    expect(await vault.list()).toEqual([]);
+    expect(await database?.get("replica", "note.md")).toBeUndefined();
+  });
+});

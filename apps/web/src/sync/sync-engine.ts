@@ -1,0 +1,501 @@
+import type {
+  ConflictRecord,
+  PendingOperationRecord,
+  ReplicaRecord,
+  SlateDatabase,
+} from "../storage/database";
+import type { LocalVault } from "../storage/local-vault";
+
+export type RemoteEntry = {
+  path: string;
+  kind: ReplicaRecord["kind"];
+  revision: string;
+  size: number;
+  entryType?: "directory" | "file";
+  hidden?: boolean;
+};
+
+export type SyncOperation = PendingOperationRecord;
+export type EnqueueOperation = Omit<
+  SyncOperation,
+  "operationId" | "createdAt"
+> & {
+  operationId?: string;
+  createdAt?: number;
+};
+
+export type SaveResult =
+  | { status: "saved"; revision: string }
+  | { status: "failed"; kind: "network" | "server" | "protocol" }
+  | {
+      status: "conflict";
+      serverValue: string;
+      serverRevision: string;
+    };
+
+export interface SyncTransport {
+  listEntries(): Promise<RemoteEntry[]>;
+  readEntry(entry: RemoteEntry): Promise<string | Uint8Array>;
+  save(operation: SyncOperation): Promise<SaveResult>;
+}
+
+export type SyncState = {
+  status:
+    | "idle"
+    | "syncing"
+    | "synced"
+    | "offline"
+    | "conflict"
+    | "quota_error"
+    | "save_error"
+    | "error";
+  persistentStorage: boolean | null;
+  pendingCount: number;
+  conflicts: ConflictRecord[];
+};
+
+export type SyncEngineOptions = {
+  database: SlateDatabase;
+  vault: LocalVault;
+  transport: SyncTransport;
+  requestPersistence?: () => Promise<boolean>;
+};
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function bytes(content: string | Uint8Array): Uint8Array {
+  return typeof content === "string" ? encoder.encode(content) : content;
+}
+
+function isQuotaExceeded(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "QuotaExceededError";
+}
+
+function initialPriority(kind: RemoteEntry["kind"]): number {
+  switch (kind) {
+    case "metadata":
+      return 0;
+    case "text":
+      return 1;
+    case "html":
+      return 2;
+    case "binary":
+      return 3;
+    case "other":
+      return 4;
+  }
+}
+
+function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
+  return (
+    left.createdAt - right.createdAt ||
+    left.operationId.localeCompare(right.operationId)
+  );
+}
+
+export class SyncEngine {
+  readonly #database: SlateDatabase;
+  readonly #vault: LocalVault;
+  readonly #transport: SyncTransport;
+  readonly #requestPersistence: () => Promise<boolean>;
+  readonly #listeners = new Set<(state: SyncState) => void>();
+  #state: SyncState = {
+    status: "idle",
+    persistentStorage: null,
+    pendingCount: 0,
+    conflicts: [],
+  };
+
+  constructor({
+    database,
+    vault,
+    transport,
+    requestPersistence = async () =>
+      (await navigator.storage.persist()) === true,
+  }: SyncEngineOptions) {
+    this.#database = database;
+    this.#vault = vault;
+    this.#transport = transport;
+    this.#requestPersistence = requestPersistence;
+  }
+
+  get state(): SyncState {
+    return {
+      ...this.#state,
+      conflicts: this.#state.conflicts.map((conflict) => ({ ...conflict })),
+    };
+  }
+
+  subscribe(listener: (state: SyncState) => void): () => void {
+    this.#listeners.add(listener);
+    listener(this.state);
+    return () => this.#listeners.delete(listener);
+  }
+
+  async initialize(): Promise<void> {
+    let persistentStorage = false;
+    try {
+      persistentStorage = await this.#requestPersistence();
+    } catch {
+      persistentStorage = false;
+    }
+    await this.#database.put("settings", {
+      key: "persistentStorage",
+      value: persistentStorage,
+    });
+
+    const pending = (await this.#database.getAll("pendingOperations")).sort(
+      byCreatedAt,
+    );
+    const drafts = await this.#database.getAll("drafts");
+    for (const operation of pending) {
+      await this.#vault.write(
+        operation.path,
+        encoder.encode(operation.content),
+      );
+    }
+    const conflicts = await this.#database.getAll("conflicts");
+    this.#update({
+      persistentStorage,
+      pendingCount: pending.length,
+      conflicts,
+      status: conflicts.length > 0 ? "conflict" : "idle",
+    });
+
+    let remoteEntries: RemoteEntry[] = [];
+    try {
+      remoteEntries = await this.#initialReplica(
+        new Set([
+          ...pending.map((operation) => operation.path),
+          ...conflicts.map((conflict) => conflict.path),
+          ...drafts.map((draft) => draft.path),
+        ]),
+      );
+      this.#update({ status: conflicts.length > 0 ? "conflict" : "synced" });
+    } catch (error) {
+      this.#update({
+        status: isQuotaExceeded(error)
+          ? "quota_error"
+          : pending.length > 0
+            ? "offline"
+            : "error",
+      });
+    }
+    await this.#recoverDrafts(remoteEntries);
+  }
+
+  async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
+    const operation: SyncOperation = {
+      operationId: input.operationId ?? crypto.randomUUID(),
+      path: input.path,
+      baseRevision: input.baseRevision,
+      content: input.content,
+      createdAt: input.createdAt ?? Date.now(),
+    };
+    await this.#database.put("pendingOperations", operation);
+    await this.#vault.write(operation.path, encoder.encode(operation.content));
+    const pendingCount = await this.#database.count("pendingOperations");
+    this.#update({ pendingCount, status: "offline" });
+    return operation;
+  }
+
+  async synchronize(): Promise<void> {
+    const pending = (await this.#database.getAll("pendingOperations")).sort(
+      byCreatedAt,
+    );
+    if (pending.length === 0) {
+      const conflicts = await this.#database.getAll("conflicts");
+      this.#update({
+        conflicts,
+        pendingCount: 0,
+        status: conflicts.length > 0 ? "conflict" : "synced",
+      });
+      return;
+    }
+    this.#update({ status: "syncing", pendingCount: pending.length });
+
+    for (const operation of pending) {
+      let result: SaveResult;
+      try {
+        result = await this.#transport.save(operation);
+      } catch {
+        this.#update({ status: "save_error" });
+        return;
+      }
+
+      if (result.status === "failed") {
+        this.#update({
+          status: result.kind === "network" ? "offline" : "save_error",
+        });
+        return;
+      }
+
+      if (result.status === "conflict") {
+        const { content, ...operationIdentity } = operation;
+        const conflict: ConflictRecord = {
+          ...operationIdentity,
+          localValue: content,
+          serverValue: result.serverValue,
+          serverRevision: result.serverRevision,
+        };
+        const transaction = this.#database.transaction(
+          ["pendingOperations", "conflicts"],
+          "readwrite",
+        );
+        await transaction.objectStore("conflicts").put(conflict);
+        await transaction
+          .objectStore("pendingOperations")
+          .delete(operation.operationId);
+        await transaction.done;
+        continue;
+      }
+
+      const current = await this.#database.get("replica", operation.path);
+      await this.#database.put("replica", {
+        path: operation.path,
+        kind: current?.kind === "html" ? "html" : "text",
+        revision: result.revision,
+        size: encoder.encode(operation.content).byteLength,
+        synced: true,
+        lastAccessed: Date.now(),
+        onlineOnly: false,
+        entryType: current?.entryType ?? "file",
+        hidden: current?.hidden,
+      });
+      await this.#database.delete("pendingOperations", operation.operationId);
+    }
+
+    const conflicts = await this.#database.getAll("conflicts");
+    const pendingCount = await this.#database.count("pendingOperations");
+    this.#update({
+      conflicts,
+      pendingCount,
+      status: conflicts.length > 0 ? "conflict" : "synced",
+    });
+  }
+
+  async resolveConflict(
+    operationId: string,
+    choice: "local" | "server",
+  ): Promise<SyncOperation | undefined> {
+    const conflict = await this.#database.get("conflicts", operationId);
+    if (!conflict) throw new Error("conflict_not_found");
+
+    let replacement: SyncOperation | undefined;
+    if (choice === "server") {
+      const content = encoder.encode(conflict.serverValue);
+      await this.#vault.write(conflict.path, content);
+      const current = await this.#database.get("replica", conflict.path);
+      const transaction = this.#database.transaction(
+        ["conflicts", "replica"],
+        "readwrite",
+      );
+      await transaction.objectStore("replica").put({
+        path: conflict.path,
+        kind: current?.kind === "html" ? "html" : "text",
+        revision: conflict.serverRevision,
+        size: content.byteLength,
+        synced: true,
+        lastAccessed: Date.now(),
+        onlineOnly: false,
+        entryType: "file",
+        hidden: current?.hidden,
+      });
+      await transaction.objectStore("conflicts").delete(operationId);
+      await transaction.done;
+    } else {
+      replacement = {
+        operationId: crypto.randomUUID(),
+        path: conflict.path,
+        baseRevision: conflict.serverRevision,
+        content: conflict.localValue,
+        createdAt: Date.now(),
+      };
+      const transaction = this.#database.transaction(
+        ["conflicts", "pendingOperations"],
+        "readwrite",
+      );
+      await transaction.objectStore("pendingOperations").put(replacement);
+      await transaction.objectStore("conflicts").delete(operationId);
+      await transaction.done;
+    }
+
+    const conflicts = await this.#database.getAll("conflicts");
+    const pendingCount = await this.#database.count("pendingOperations");
+    this.#update({
+      conflicts,
+      pendingCount,
+      status:
+        conflicts.length > 0
+          ? "conflict"
+          : pendingCount > 0
+            ? "offline"
+            : "synced",
+    });
+    return replacement;
+  }
+
+  async evictSyncedBinaries(bytesToFree: number): Promise<string[]> {
+    const protectedPaths = new Set([
+      ...(await this.#database.getAll("pendingOperations")).map(
+        (operation) => operation.path,
+      ),
+      ...(await this.#database.getAll("drafts")).map((draft) => draft.path),
+      ...(await this.#database.getAll("conflicts")).map(
+        (conflict) => conflict.path,
+      ),
+    ]);
+    const candidates = (await this.#database.getAll("replica"))
+      .filter(
+        (entry) =>
+          entry.kind === "binary" &&
+          entry.synced &&
+          !entry.onlineOnly &&
+          !protectedPaths.has(entry.path),
+      )
+      .sort(
+        (left, right) =>
+          left.lastAccessed - right.lastAccessed ||
+          left.path.localeCompare(right.path),
+      );
+    const evicted: string[] = [];
+    let freed = 0;
+    for (const entry of candidates) {
+      if (freed >= bytesToFree) break;
+      await this.#vault.remove(entry.path);
+      await this.#database.put("replica", { ...entry, onlineOnly: true });
+      evicted.push(entry.path);
+      freed += entry.size;
+    }
+    return evicted;
+  }
+
+  async #initialReplica(protectedPaths: Set<string>): Promise<RemoteEntry[]> {
+    const entries = await this.#transport.listEntries();
+    entries.sort(
+      (left, right) =>
+        initialPriority(left.kind) - initialPriority(right.kind) ||
+        left.path.localeCompare(right.path),
+    );
+    for (const entry of entries) {
+      if (protectedPaths.has(entry.path)) continue;
+      if (entry.kind !== "metadata") {
+        const content = bytes(await this.#transport.readEntry(entry));
+        try {
+          await this.#vault.write(entry.path, content);
+        } catch (error) {
+          if (!isQuotaExceeded(error)) throw error;
+          await this.evictSyncedBinaries(content.byteLength);
+          try {
+            await this.#vault.write(entry.path, content);
+          } catch (retryError) {
+            if (!isQuotaExceeded(retryError)) throw retryError;
+            if (entry.kind !== "binary" && entry.kind !== "other") {
+              throw retryError;
+            }
+            await this.#database.put("replica", {
+              ...entry,
+              synced: true,
+              lastAccessed: Date.now(),
+              onlineOnly: true,
+            });
+            continue;
+          }
+        }
+      }
+      await this.#database.put("replica", {
+        ...entry,
+        synced: true,
+        lastAccessed: Date.now(),
+        onlineOnly: false,
+      });
+    }
+    return entries;
+  }
+
+  async #recoverDrafts(remoteEntries: RemoteEntry[]): Promise<void> {
+    const protectedPaths = new Set([
+      ...(await this.#database.getAll("pendingOperations")).map(
+        (operation) => operation.path,
+      ),
+      ...(await this.#database.getAll("conflicts")).map(
+        (conflict) => conflict.path,
+      ),
+    ]);
+    for (const draft of await this.#database.getAll("drafts")) {
+      if (protectedPaths.has(draft.path)) continue;
+      const replica = await this.#database.get("replica", draft.path);
+      if (
+        !replica ||
+        (replica.kind !== "text" && replica.kind !== "html") ||
+        replica.onlineOnly
+      ) {
+        continue;
+      }
+      if (!draft.baseRevision) {
+        const remote = remoteEntries.find(
+          (entry) =>
+            entry.path === draft.path &&
+            (entry.kind === "text" || entry.kind === "html"),
+        );
+        if (!remote) continue;
+        const serverContent = decoder.decode(
+          bytes(await this.#transport.readEntry(remote)),
+        );
+        await this.#vault.write(draft.path, encoder.encode(draft.content));
+        const conflict: ConflictRecord = {
+          operationId: crypto.randomUUID(),
+          path: draft.path,
+          baseRevision: "legacy-draft-base-unknown",
+          localValue: draft.content,
+          serverValue: serverContent,
+          serverRevision: remote.revision,
+          createdAt: draft.updatedAt,
+        };
+        const transaction = this.#database.transaction(
+          ["conflicts", "drafts"],
+          "readwrite",
+        );
+        await transaction.objectStore("conflicts").put(conflict);
+        await transaction.objectStore("drafts").delete(draft.path);
+        await transaction.done;
+        protectedPaths.add(draft.path);
+        continue;
+      }
+      const operation: SyncOperation = {
+        operationId: crypto.randomUUID(),
+        path: draft.path,
+        baseRevision: draft.baseRevision,
+        content: draft.content,
+        createdAt: draft.updatedAt,
+      };
+      await this.#vault.write(draft.path, encoder.encode(draft.content));
+      const transaction = this.#database.transaction(
+        ["drafts", "pendingOperations"],
+        "readwrite",
+      );
+      await transaction.objectStore("pendingOperations").put(operation);
+      await transaction.objectStore("drafts").delete(draft.path);
+      await transaction.done;
+      protectedPaths.add(draft.path);
+    }
+    const conflicts = await this.#database.getAll("conflicts");
+    const pendingCount = await this.#database.count("pendingOperations");
+    this.#update({
+      conflicts,
+      pendingCount,
+      status:
+        conflicts.length > 0
+          ? "conflict"
+          : pendingCount > 0
+            ? "offline"
+            : this.#state.status,
+    });
+  }
+
+  #update(patch: Partial<SyncState>): void {
+    this.#state = { ...this.#state, ...patch };
+    for (const listener of this.#listeners) listener(this.state);
+  }
+}

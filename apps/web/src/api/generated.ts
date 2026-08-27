@@ -306,8 +306,9 @@ export const getGetApiV1StatusUrl = () => {
 
 export const getApiV1Status = async (
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<getApiV1StatusResponse> => {
-  const res = await fetch(getGetApiV1StatusUrl(), {
+  const res = await (fetchFn ?? fetch)(getGetApiV1StatusUrl(), {
     ...options,
     method: "GET",
   });
@@ -357,8 +358,9 @@ export const getGetApiV1TreeUrl = () => {
 
 export const getApiV1Tree = async (
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<getApiV1TreeResponse> => {
-  const res = await fetch(getGetApiV1TreeUrl(), {
+  const res = await (fetchFn ?? fetch)(getGetApiV1TreeUrl(), {
     ...options,
     method: "GET",
   });
@@ -421,8 +423,9 @@ export const getGetApiV1FilesUrl = (params: GetApiV1FilesParams) => {
 export const getApiV1Files = async (
   params: GetApiV1FilesParams,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<getApiV1FilesResponse> => {
-  const res = await fetch(getGetApiV1FilesUrl(params), {
+  const res = await (fetchFn ?? fetch)(getGetApiV1FilesUrl(params), {
     ...options,
     method: "GET",
   });
@@ -499,8 +502,9 @@ export const getGetApiV1ContentUrl = (params: GetApiV1ContentParams) => {
 export const getApiV1Content = async (
   params: GetApiV1ContentParams,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<getApiV1ContentResponse> => {
-  const res = await fetch(getGetApiV1ContentUrl(params), {
+  const res = await (fetchFn ?? fetch)(getGetApiV1ContentUrl(params), {
     ...options,
     method: "GET",
   });
@@ -533,8 +537,9 @@ export const getGetApiV1ScanStatusUrl = () => {
 
 export const getApiV1ScanStatus = async (
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<getApiV1ScanStatusResponse> => {
-  const res = await fetch(getGetApiV1ScanStatusUrl(), {
+  const res = await (fetchFn ?? fetch)(getGetApiV1ScanStatusUrl(), {
     ...options,
     method: "GET",
   });
@@ -576,8 +581,9 @@ export const getPostApiV1ScanUrl = () => {
 
 export const postApiV1Scan = async (
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1ScanResponse> => {
-  const res = await fetch(getPostApiV1ScanUrl(), {
+  const res = await (fetchFn ?? fetch)(getPostApiV1ScanUrl(), {
     ...options,
     method: "POST",
   });
@@ -653,6 +659,7 @@ export const getPostApiV1OperationsSaveUrl = () => {
 export const postApiV1OperationsSave = async (
   saveTextRequest: SaveTextRequest,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsSaveResponse> => {
   const getHeaders = (
     h?: NonNullable<RequestInit["headers"]>,
@@ -662,7 +669,7 @@ export const postApiV1OperationsSave = async (
     if (Array.isArray(h)) return Object.fromEntries(h);
     return h;
   };
-  const res = await fetch(getPostApiV1OperationsSaveUrl(), {
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsSaveUrl(), {
     ...options,
     method: "POST",
     headers: {
@@ -745,6 +752,7 @@ export const getPostApiV1OperationsCreateFileUrl = () => {
 export const postApiV1OperationsCreateFile = async (
   createFileRequest: CreateFileRequest,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsCreateFileResponse> => {
   const getHeaders = (
     h?: NonNullable<RequestInit["headers"]>,
@@ -754,7 +762,7 @@ export const postApiV1OperationsCreateFile = async (
     if (Array.isArray(h)) return Object.fromEntries(h);
     return h;
   };
-  const res = await fetch(getPostApiV1OperationsCreateFileUrl(), {
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsCreateFileUrl(), {
     ...options,
     method: "POST",
     headers: {
@@ -837,6 +845,7 @@ export const getPostApiV1OperationsCreateDirectoryUrl = () => {
 export const postApiV1OperationsCreateDirectory = async (
   createDirectoryRequest: CreateDirectoryRequest,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsCreateDirectoryResponse> => {
   const getHeaders = (
     h?: NonNullable<RequestInit["headers"]>,
@@ -846,15 +855,18 @@ export const postApiV1OperationsCreateDirectory = async (
     if (Array.isArray(h)) return Object.fromEntries(h);
     return h;
   };
-  const res = await fetch(getPostApiV1OperationsCreateDirectoryUrl(), {
-    ...options,
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsCreateDirectoryUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(createDirectoryRequest),
     },
-    body: JSON.stringify(createDirectoryRequest),
-  });
+  );
 
   const body = [204, 205, 304].includes(res.status) ? null : await res.text();
 
@@ -929,6 +941,7 @@ export const getPostApiV1OperationsMoveUrl = () => {
 export const postApiV1OperationsMove = async (
   moveEntryRequest: MoveEntryRequest,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsMoveResponse> => {
   const getHeaders = (
     h?: NonNullable<RequestInit["headers"]>,
@@ -938,7 +951,7 @@ export const postApiV1OperationsMove = async (
     if (Array.isArray(h)) return Object.fromEntries(h);
     return h;
   };
-  const res = await fetch(getPostApiV1OperationsMoveUrl(), {
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsMoveUrl(), {
     ...options,
     method: "POST",
     headers: {
@@ -1021,6 +1034,7 @@ export const getPostApiV1OperationsDuplicateUrl = () => {
 export const postApiV1OperationsDuplicate = async (
   duplicateEntryRequest: DuplicateEntryRequest,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsDuplicateResponse> => {
   const getHeaders = (
     h?: NonNullable<RequestInit["headers"]>,
@@ -1030,7 +1044,7 @@ export const postApiV1OperationsDuplicate = async (
     if (Array.isArray(h)) return Object.fromEntries(h);
     return h;
   };
-  const res = await fetch(getPostApiV1OperationsDuplicateUrl(), {
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsDuplicateUrl(), {
     ...options,
     method: "POST",
     headers: {
@@ -1113,6 +1127,7 @@ export const getPostApiV1OperationsTrashUrl = () => {
 export const postApiV1OperationsTrash = async (
   trashEntryRequest: TrashEntryRequest,
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<postApiV1OperationsTrashResponse> => {
   const getHeaders = (
     h?: NonNullable<RequestInit["headers"]>,
@@ -1122,7 +1137,7 @@ export const postApiV1OperationsTrash = async (
     if (Array.isArray(h)) return Object.fromEntries(h);
     return h;
   };
-  const res = await fetch(getPostApiV1OperationsTrashUrl(), {
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsTrashUrl(), {
     ...options,
     method: "POST",
     headers: {
@@ -1161,8 +1176,9 @@ export const getGetHealthzUrl = () => {
 
 export const getHealthz = async (
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<getHealthzResponse> => {
-  const res = await fetch(getGetHealthzUrl(), {
+  const res = await (fetchFn ?? fetch)(getGetHealthzUrl(), {
     ...options,
     method: "GET",
   });
@@ -1204,8 +1220,9 @@ export const getGetReadyzUrl = () => {
 
 export const getReadyz = async (
   options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
 ): Promise<getReadyzResponse> => {
-  const res = await fetch(getGetReadyzUrl(), {
+  const res = await (fetchFn ?? fetch)(getGetReadyzUrl(), {
     ...options,
     method: "GET",
   });

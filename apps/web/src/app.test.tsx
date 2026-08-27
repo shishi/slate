@@ -191,7 +191,15 @@ describe("App", () => {
     expect(screen.getByText("競合")).toBeVisible();
     expect(view.state.doc.toString()).toBe("local conflict text");
     await settleEffects();
-    fireEvent.click(screen.getByRole("button", { name: "サーバー版を採用" }));
+    expect(
+      screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
+        ?.textContent,
+    ).toBe("local conflict text");
+    expect(
+      screen.getByRole("region", { name: "サーバー版" }).querySelector("pre")
+        ?.textContent,
+    ).toBe("server latest text");
+    fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
     await settleEffects();
     expect(view.state.doc.toString()).toBe("server latest text");
     expect(screen.getByText("同期済み")).toBeVisible();
@@ -199,6 +207,120 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     expect(screen.getByText("notes/day.md")).toBeVisible();
+  });
+
+  test("queues recovery drafts and flushes them at every lifecycle boundary", async () => {
+    vi.useFakeTimers();
+    const api = createApi();
+    const enqueueDraft = vi.fn(async () => undefined);
+    const flushDrafts = vi.fn(async () => undefined);
+    render(
+      <App
+        api={api}
+        sync={{
+          draftStatus: "draft_saved",
+          enqueueDraft,
+          flushDrafts,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "draft value" },
+      });
+    });
+
+    expect(enqueueDraft).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "note.md",
+        baseRevision: "revision-1",
+        content: "draft value",
+      }),
+    );
+    expect(screen.getByText("下書き保存済み")).toBeVisible();
+
+    fireEvent.blur(editor);
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    fireEvent(document, new Event("visibilitychange"));
+    fireEvent(window, new Event("pagehide"));
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+
+    expect(flushDrafts).toHaveBeenCalledTimes(5);
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+  });
+
+  test("resolves a restored sync conflict only through an explicit choice", async () => {
+    const conflict = {
+      operationId: "restored-conflict",
+      path: "note.md",
+      baseRevision: "revision-1",
+      localValue: "literal restored local",
+      serverValue: "literal restored server",
+      serverRevision: "revision-2",
+      createdAt: 1,
+    };
+    const resolveConflict = vi.fn(async () => ({
+      value: conflict.serverValue,
+      revision: conflict.serverRevision,
+    }));
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: conflict.serverValue,
+            revision: conflict.serverRevision,
+            size: conflict.serverValue.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+        sync={{
+          draftStatus: null,
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          resolveConflict,
+          state: {
+            status: "conflict",
+            persistentStorage: true,
+            pendingCount: 0,
+            conflicts: [conflict],
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    expect(
+      screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
+        ?.textContent,
+    ).toBe(conflict.localValue);
+    expect(resolveConflict).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
+    await settleEffects();
+
+    expect(resolveConflict).toHaveBeenCalledWith(
+      conflict.operationId,
+      "server",
+    );
   });
 
   test("retains the latest edit when a coalesced save fails", async () => {
@@ -355,7 +477,7 @@ describe("App", () => {
     ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
 
-    fireEvent.click(screen.getByRole("button", { name: "ローカル版で上書き" }));
+    fireEvent.click(screen.getByRole("button", { name: "ローカル版を保持" }));
     await settleEffects();
 
     expect(
@@ -414,7 +536,7 @@ describe("App", () => {
     });
     await act(async () => vi.advanceTimersByTime(500));
     await settleEffects();
-    fireEvent.click(screen.getByRole("button", { name: "ローカル版で上書き" }));
+    fireEvent.click(screen.getByRole("button", { name: "ローカル版を保持" }));
     act(() => {
       view.dispatch({
         changes: {
@@ -498,7 +620,7 @@ describe("App", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "サーバー版を再取得" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("button", { name: "サーバー版を採用" }));
+    fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
     await settleEffects();
 
     expect(view.state.doc.toString()).toBe("recovered server text");
@@ -1125,5 +1247,88 @@ describe("App", () => {
 
     expect(screen.getByText("スキャン: 5 / 5")).toBeVisible();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("surfaces a quota failure separately from ordinary save states", async () => {
+    const api = createApi();
+    const view = render(
+      <App
+        api={api}
+        sync={{
+          draftStatus: "quota_error",
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "synced",
+            persistentStorage: false,
+            pendingCount: 0,
+            conflicts: [],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("容量エラー")).toBeVisible();
+
+    view.rerender(
+      <App
+        api={api}
+        sync={{
+          draftStatus: null,
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "offline",
+            persistentStorage: false,
+            pendingCount: 0,
+            conflicts: [],
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("オフライン")).toBeVisible();
+  });
+
+  test("surfaces an initial replica quota failure", () => {
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          draftStatus: null,
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "quota_error",
+            persistentStorage: false,
+            pendingCount: 0,
+            conflicts: [],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("容量エラー")).toBeVisible();
+  });
+
+  test("surfaces a server save failure while retaining pending work", () => {
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          draftStatus: null,
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "save_error",
+            persistentStorage: true,
+            pendingCount: 1,
+            conflicts: [],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("保存エラー")).toBeVisible();
+    expect(screen.queryByText("同期済み")).toBeNull();
   });
 });

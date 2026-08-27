@@ -22,6 +22,13 @@ export class ApiError extends Error {
   }
 }
 
+export class NetworkError extends Error {
+  constructor(readonly original: TypeError) {
+    super("network_request_failed");
+    this.name = "NetworkError";
+  }
+}
+
 const sameOrigin: RequestInit = {
   credentials: "same-origin",
   headers: { Accept: "application/json" },
@@ -40,14 +47,26 @@ function unwrap<T>(
   throw new ApiError(response.status, code);
 }
 
+const networkFetch: typeof globalThis.fetch = async (input, init) => {
+  try {
+    return await fetch(input, init);
+  } catch (error) {
+    if (error instanceof TypeError) throw new NetworkError(error);
+    throw error;
+  }
+};
+
 export const browserApi: BrowserApi = {
   getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),
   readFile: async (path) =>
-    unwrap(await getApiV1Files({ path }, sameOrigin), 200),
+    unwrap(await getApiV1Files({ path }, sameOrigin, networkFetch), 200),
   getScanStatus: async () => unwrap(await getApiV1ScanStatus(sameOrigin), 200),
   startScan: async () => unwrap(await postApiV1Scan(sameOrigin), 202),
   saveText: async (request) =>
-    unwrap(await postApiV1OperationsSave(request, sameOrigin), 200),
+    unwrap(
+      await postApiV1OperationsSave(request, sameOrigin, networkFetch),
+      200,
+    ),
   createFile: async (request) =>
     unwrap(await postApiV1OperationsCreateFile(request, sameOrigin), 200),
   createDirectory: async (request) =>

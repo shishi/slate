@@ -22,6 +22,8 @@ import {
   type SourceLanguage,
 } from "./features/workspace/source-editor";
 import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
+import { ConflictPanel } from "./sync/conflict-panel";
+import type { SyncServices } from "./sync/sync-provider";
 
 export type BrowserApi = {
   getTree: () => Promise<VaultTreeResponse>;
@@ -122,7 +124,18 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
   };
 }
 
-export function App({ api }: { api: BrowserApi }) {
+export function App({
+  api,
+  sync = null,
+}: {
+  api: BrowserApi;
+  sync?:
+    | (Pick<SyncServices, "enqueueDraft" | "flushDrafts"> &
+        Partial<
+          Pick<SyncServices, "draftStatus" | "resolveConflict" | "state">
+        >)
+    | null;
+}) {
   const [tree, setTree] = useState<VaultTreeResponse>({ entries: [] });
   const [scan, setScan] = useState<ScanStatusResponse | null>(null);
   const [document, setDocument] = useState<OpenDocument | null>(null);
@@ -143,9 +156,11 @@ export function App({ api }: { api: BrowserApi }) {
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [conflictResolving, setConflictResolving] = useState(false);
   const [conflictReload, setConflictReload] = useState(0);
+  const [conflictPanelClosed, setConflictPanelClosed] = useState(false);
   const selectionRequestRef = useRef(0);
   const operationDialogRef = useRef<HTMLDialogElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
+  const draftRevisionRef = useRef(0);
 
   const refreshTree = useCallback(async () => {
     const nextTree = await api.getTree();
@@ -254,6 +269,35 @@ export function App({ api }: { api: BrowserApi }) {
     save: saveDocument,
   });
 
+  const flushDocument = useCallback(async () => {
+    await sync?.flushDrafts();
+    return autosave.flush();
+  }, [autosave, sync]);
+
+  useEffect(() => {
+    const flush = () => void flushDocument();
+    const handleVisibility = () => {
+      if (globalThis.document.visibilityState === "hidden") flush();
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        flush();
+      }
+    };
+    globalThis.document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      globalThis.document.removeEventListener(
+        "visibilitychange",
+        handleVisibility,
+      );
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [flushDocument]);
+
   const openFile = useCallback(
     async (path: string) => {
       const request = selectionRequestRef.current + 1;
@@ -271,6 +315,7 @@ export function App({ api }: { api: BrowserApi }) {
             );
             return;
           }
+          await sync?.flushDrafts();
           const flushed = await autosave.flush();
           if (request !== selectionRequestRef.current) return;
           if (flushed.status === "error" || flushed.status === "conflict") {
@@ -293,16 +338,28 @@ export function App({ api }: { api: BrowserApi }) {
         if (request === selectionRequestRef.current) setFileLoading(false);
       }
     },
-    [api, autosave, document],
+    [api, autosave, document, sync],
   );
 
   const conflictPath = document?.path;
+  const syncConflict = sync?.state?.conflicts.find(
+    (conflict) => conflict.path === conflictPath,
+  );
+  const syncConflictId = syncConflict?.operationId;
 
   useEffect(() => {
+    if (syncConflictId) {
+      setConflictServer(null);
+      setConflictError(null);
+      setConflictLoading(false);
+      setConflictPanelClosed(false);
+      return;
+    }
     if (autosave.status !== "conflict" || !conflictPath) {
       setConflictServer(null);
       setConflictError(null);
       setConflictLoading(false);
+      setConflictPanelClosed(false);
       return;
     }
     let active = true;
@@ -316,6 +373,7 @@ export function App({ api }: { api: BrowserApi }) {
       .then((file) => {
         if (active && requestedReload === conflictReload) {
           setConflictServer(toOpenDocument(path, file));
+          setConflictPanelClosed(false);
         }
       })
       .catch(() => {
@@ -330,7 +388,7 @@ export function App({ api }: { api: BrowserApi }) {
     return () => {
       active = false;
     };
-  }, [api, autosave.status, conflictPath, conflictReload]);
+  }, [api, autosave.status, conflictPath, conflictReload, syncConflictId]);
 
   const adoptServerConflict = () => {
     if (!conflictServer) return;
@@ -377,6 +435,32 @@ export function App({ api }: { api: BrowserApi }) {
       } else {
         setConflictError("ローカル版を保存できませんでした。");
       }
+    } finally {
+      setConflictResolving(false);
+    }
+  };
+
+  const resolveSyncConflict = async (choice: "local" | "server") => {
+    if (!document || !syncConflict || !sync?.resolveConflict) return;
+    setConflictResolving(true);
+    setConflictError(null);
+    try {
+      const resolved = await sync.resolveConflict(
+        syncConflict.operationId,
+        choice,
+      );
+      const nextDocument = {
+        ...document,
+        value: resolved.value,
+        revision: resolved.revision,
+      };
+      setDocument(nextDocument);
+      autosave.resolveConflict(resolved);
+      setConflictPanelClosed(true);
+    } catch {
+      setConflictError(
+        "競合を解決できませんでした。もう一度選択してください。",
+      );
     } finally {
       setConflictResolving(false);
     }
@@ -578,11 +662,71 @@ export function App({ api }: { api: BrowserApi }) {
         <main className="editor-panel">
           <div className="editor-toolbar">
             <strong>{document?.path ?? "ファイルを選択してください"}</strong>
-            <SaveState status={autosave.status} />
+            {sync?.draftStatus === "quota_error" ||
+            sync?.state?.status === "quota_error" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-error"
+              >
+                容量エラー
+              </output>
+            ) : sync?.draftStatus === "draft_error" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-error"
+              >
+                下書き保存エラー
+              </output>
+            ) : sync?.draftStatus === "draft_saving" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-pending"
+              >
+                下書き保存中
+              </output>
+            ) : sync?.draftStatus === "draft_saved" &&
+              autosave.status === "pending" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-pending"
+              >
+                下書き保存済み
+              </output>
+            ) : sync?.state?.status === "save_error" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-error"
+              >
+                保存エラー
+              </output>
+            ) : sync?.state?.status === "conflict" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-error"
+              >
+                競合
+              </output>
+            ) : sync?.state && sync.state.pendingCount > 0 ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-pending"
+              >
+                ローカル保留
+              </output>
+            ) : sync?.state?.status === "offline" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-pending"
+              >
+                オフライン
+              </output>
+            ) : (
+              <SaveState status={autosave.status} />
+            )}
           </div>
           {fileLoading ? <p>ファイルを読み込み中</p> : null}
           {document?.warning ? <p role="status">{document.warning}</p> : null}
-          {autosave.status === "conflict" && document ? (
+          {(autosave.status === "conflict" || syncConflict) && document ? (
             <section
               aria-labelledby="conflict-resolution-title"
               className="conflict-resolution"
@@ -601,23 +745,32 @@ export function App({ api }: { api: BrowserApi }) {
                   サーバー版を再取得
                 </button>
               ) : null}
-              {conflictServer ? (
-                <div className="conflict-actions">
-                  <button
-                    disabled={conflictResolving}
-                    onClick={adoptServerConflict}
-                    type="button"
-                  >
-                    サーバー版を採用
-                  </button>
-                  <button
-                    disabled={conflictResolving || conflictServer.readOnly}
-                    onClick={() => void overwriteConflict()}
-                    type="button"
-                  >
-                    ローカル版で上書き
-                  </button>
-                </div>
+              {(syncConflict || conflictServer) && !conflictPanelClosed ? (
+                <fieldset disabled={conflictResolving || undefined}>
+                  <ConflictPanel
+                    conflict={
+                      syncConflict ?? {
+                        operationId: `${document.path}:${document.revision}:${conflictServer?.revision}`,
+                        path: document.path,
+                        baseRevision: document.revision,
+                        localValue: document.value,
+                        serverValue: conflictServer?.value ?? "",
+                        serverRevision: conflictServer?.revision ?? "",
+                        createdAt: 0,
+                      }
+                    }
+                    onClose={() => setConflictPanelClosed(true)}
+                    onKeepLocal={() => {
+                      if (syncConflict) void resolveSyncConflict("local");
+                      else if (!conflictServer?.readOnly)
+                        void overwriteConflict();
+                    }}
+                    onUseServer={() => {
+                      if (syncConflict) void resolveSyncConflict("server");
+                      else adoptServerConflict();
+                    }}
+                  />
+                </fieldset>
               ) : null}
             </section>
           ) : null}
@@ -626,12 +779,25 @@ export function App({ api }: { api: BrowserApi }) {
               documentKey={document.path}
               key={document.path}
               language={languageFor(document.path)}
-              onBlur={() => void autosave.flush()}
-              onChange={(value) =>
-                setDocument((current) =>
-                  current ? { ...current, value } : current,
-                )
-              }
+              onBlur={() => void flushDocument()}
+              onChange={(value) => {
+                if (sync) {
+                  draftRevisionRef.current += 1;
+                  void sync
+                    .enqueueDraft({
+                      path: document.path,
+                      revision: draftRevisionRef.current,
+                      baseRevision: autosave.revision,
+                      content: value,
+                      updatedAt: Date.now(),
+                    })
+                    .catch(() => undefined);
+                }
+                setDocument((current) => {
+                  if (!current) return current;
+                  return { ...current, value };
+                });
+              }}
               readOnly={document.readOnly}
               value={document.value}
             />
