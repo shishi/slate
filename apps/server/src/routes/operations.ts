@@ -1,0 +1,259 @@
+import { randomUUID } from "node:crypto";
+import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
+import type { Context } from "hono";
+import { z } from "zod";
+import {
+  type ChangeCoordinator,
+  ChangeError,
+  type ChangeResult,
+} from "../change/change-coordinator";
+
+const audit = {
+  operationId: z.string().min(1),
+  actor: z.string().min(1),
+  client: z.string().min(1),
+};
+const saveRequest = z
+  .object({
+    ...audit,
+    path: z.string().min(1),
+    baseRevision: z.string().min(1),
+    content: z.string(),
+  })
+  .openapi("SaveTextRequest");
+const createFileRequest = z
+  .object({ ...audit, path: z.string().min(1), content: z.string().optional() })
+  .openapi("CreateFileRequest");
+const createDirectoryRequest = z
+  .object({ ...audit, path: z.string().min(1) })
+  .openapi("CreateDirectoryRequest");
+const moveRequest = z
+  .object({
+    ...audit,
+    sourcePath: z.string().min(1),
+    destinationPath: z.string().min(1),
+    baseRevision: z.string().min(1).optional(),
+  })
+  .openapi("MoveEntryRequest");
+const duplicateRequest = z
+  .object({
+    ...audit,
+    sourcePath: z.string().min(1),
+    destinationPath: z.string().min(1),
+  })
+  .openapi("DuplicateEntryRequest");
+const trashRequest = z
+  .object({
+    ...audit,
+    path: z.string().min(1),
+    baseRevision: z.string().min(1).optional(),
+  })
+  .openapi("TrashEntryRequest");
+const operationResponse = z
+  .object({
+    operationId: z.string(),
+    kind: z.enum([
+      "save",
+      "create_file",
+      "create_directory",
+      "move",
+      "duplicate",
+      "trash",
+      "external",
+    ]),
+    path: z.string(),
+    replayed: z.boolean(),
+    warnings: z.array(z.string()),
+    revision: z.string().optional(),
+    content: z.string().optional(),
+    destinationPath: z.string().optional(),
+    originalPath: z.string().optional(),
+    trashId: z.string().optional(),
+  })
+  .openapi("OperationResult");
+const operationError = z
+  .object({ code: z.string() })
+  .openapi("OperationErrorResponse");
+
+const responseDefinitions = {
+  200: {
+    content: { "application/json": { schema: operationResponse } },
+    description: "Completed Vault operation",
+  },
+  400: {
+    content: { "application/json": { schema: operationError } },
+    description: "Invalid operation",
+  },
+  403: {
+    content: { "application/json": { schema: operationError } },
+    description: "Mutation origin rejected",
+  },
+  404: {
+    content: { "application/json": { schema: operationError } },
+    description: "Vault entry not found",
+  },
+  409: {
+    content: { "application/json": { schema: operationError } },
+    description: "Revision or destination conflict",
+  },
+  500: {
+    content: { "application/json": { schema: operationError } },
+    description: "Unexpected operation failure",
+  },
+  503: {
+    content: { "application/json": { schema: operationError } },
+    description: "Mutation service unavailable",
+  },
+} as const;
+
+const saveRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/save",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: saveRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const createFileRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/create-file",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: createFileRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const createDirectoryRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/create-directory",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: createDirectoryRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const moveRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/move",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: moveRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const duplicateRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/duplicate",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: duplicateRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const trashRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/trash",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: trashRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+
+function statusFor(error: ChangeError): 400 | 404 | 409 {
+  if (error.code === "vault_path_not_found") return 404;
+  if (
+    error.code === "revision_conflict" ||
+    error.code === "destination_exists" ||
+    error.code === "operation_id_conflict"
+  ) {
+    return 409;
+  }
+  return 400;
+}
+
+async function handle(
+  context: Context,
+  coordinator: ChangeCoordinator | undefined,
+  operation: (coordinator: ChangeCoordinator) => Promise<ChangeResult>,
+) {
+  if (!coordinator) {
+    return context.json({ code: "mutation_unavailable" }, 503);
+  }
+  try {
+    return context.json(await operation(coordinator), 200);
+  } catch (error) {
+    if (error instanceof ChangeError) {
+      return context.json({ code: error.code }, statusFor(error));
+    }
+    const requestId = context.req.header("x-request-id") ?? randomUUID();
+    console.error({
+      level: "error",
+      message: "unexpected mutation failure",
+      requestId,
+      error,
+    });
+    return context.json({ code: "internal_error" }, 500);
+  }
+}
+
+export function registerOperationRoutes(
+  app: OpenAPIHono,
+  allowedOrigin: string,
+  coordinator?: ChangeCoordinator,
+): void {
+  app.use("/api/v1/operations/*", async (context, next) => {
+    const origin = context.req.header("Origin");
+    const fetchSite = context.req.header("Sec-Fetch-Site");
+    if (origin !== undefined && origin !== allowedOrigin) {
+      return context.json({ code: "origin_forbidden" }, 403);
+    }
+    if (fetchSite?.toLowerCase() === "cross-site") {
+      return context.json({ code: "origin_forbidden" }, 403);
+    }
+    await next();
+  });
+  app.openapi(saveRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.saveText(context.req.valid("json")),
+    ),
+  );
+  app.openapi(createFileRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.createFile(context.req.valid("json")),
+    ),
+  );
+  app.openapi(createDirectoryRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.createDirectory(context.req.valid("json")),
+    ),
+  );
+  app.openapi(moveRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.moveEntry(context.req.valid("json")),
+    ),
+  );
+  app.openapi(duplicateRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.duplicateEntry(context.req.valid("json")),
+    ),
+  );
+  app.openapi(trashRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.trashEntry(context.req.valid("json")),
+    ),
+  );
+}

@@ -1,5 +1,13 @@
-import { lstat } from "node:fs/promises";
-import { relative, resolve } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { VaultError } from "./errors";
 
 export function validateVaultPath(path: string): string {
@@ -24,40 +32,103 @@ export function validateVaultPath(path: string): string {
   return path;
 }
 
-export async function resolveExistingVaultPath(
+function isContained(root: string, candidate: string): boolean {
+  const containment = relative(root, candidate);
+  return (
+    containment === "" ||
+    (!isAbsolute(containment) &&
+      containment !== ".." &&
+      !containment.startsWith(`..${sep}`))
+  );
+}
+
+async function canonicalizeWriteTarget(path: string): Promise<string> {
+  const absolute = resolve(path);
+  const unresolved: string[] = [];
+  let existing = absolute;
+  let existingStatus: Awaited<ReturnType<typeof lstat>>;
+
+  while (true) {
+    try {
+      existingStatus = await lstat(existing);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = dirname(existing);
+      if (parent === existing) throw error;
+      unresolved.unshift(basename(existing));
+      existing = parent;
+    }
+  }
+
+  const parsed = parse(existing);
+  let current = parsed.root;
+  const segments = relative(parsed.root, existing).split(sep).filter(Boolean);
+  for (const [index, segment] of segments.entries()) {
+    current = resolve(current, segment);
+    const status = await lstat(current);
+    if (status.isSymbolicLink()) {
+      throw new VaultError("symlink_unsupported");
+    }
+    if (index < segments.length - 1 && !status.isDirectory()) {
+      throw new VaultError("vault_path_not_found");
+    }
+  }
+  if (existingStatus.isSymbolicLink()) {
+    throw new VaultError("symlink_unsupported");
+  }
+  if (unresolved.length > 0 && !existingStatus.isDirectory()) {
+    throw new VaultError("vault_path_not_found");
+  }
+
+  return resolve(await realpath(existing), ...unresolved);
+}
+
+export async function resolveWriteSafePath(
   root: string,
   path: string,
 ): Promise<string> {
   const safePath = validateVaultPath(path);
-  const resolvedRoot = resolve(root);
-
-  let rootStatus: Awaited<ReturnType<typeof lstat>>;
-  try {
-    rootStatus = await lstat(resolvedRoot);
-  } catch {
-    throw new VaultError("vault_path_not_found");
+  const canonicalRoot = await canonicalizeWriteTarget(root);
+  const canonicalTarget = await canonicalizeWriteTarget(
+    resolve(root, safePath),
+  );
+  if (!isContained(canonicalRoot, canonicalTarget)) {
+    throw new VaultError("invalid_vault_path");
   }
-  if (rootStatus.isSymbolicLink()) throw new VaultError("symlink_unsupported");
+  return canonicalTarget;
+}
 
-  let current = resolvedRoot;
-  for (const segment of safePath.split("/")) {
-    current = resolve(current, segment);
-    const containment = relative(resolvedRoot, current);
-    if (
-      containment === "" ||
-      containment === ".." ||
-      containment.startsWith(`..${"/"}`)
-    ) {
-      throw new VaultError("invalid_vault_path");
-    }
-    let status: Awaited<ReturnType<typeof lstat>>;
-    try {
-      status = await lstat(current);
-    } catch {
+export async function resolveWriteSafeRoot(root: string): Promise<string> {
+  return canonicalizeWriteTarget(root);
+}
+
+export async function assertWriteRootsSeparated(
+  vaultRoot: string,
+  stateRoot: string,
+): Promise<void> {
+  const canonicalVault = await canonicalizeWriteTarget(vaultRoot);
+  const canonicalState = await canonicalizeWriteTarget(stateRoot);
+  if (
+    isContained(canonicalVault, canonicalState) ||
+    isContained(canonicalState, canonicalVault)
+  ) {
+    throw new Error("state_root_inside_vault");
+  }
+}
+
+export async function resolveExistingVaultPath(
+  root: string,
+  path: string,
+): Promise<string> {
+  const candidate = await resolveWriteSafePath(root, path);
+  try {
+    await lstat(candidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new VaultError("vault_path_not_found");
     }
-    if (status.isSymbolicLink()) throw new VaultError("symlink_unsupported");
+    throw error;
   }
-
-  return current;
+  return candidate;
 }

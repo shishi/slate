@@ -1,0 +1,398 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { LEDGER_SCHEMA } from "./schema";
+
+export type OperationKind =
+  | "save"
+  | "create_file"
+  | "create_directory"
+  | "move"
+  | "duplicate"
+  | "trash"
+  | "external";
+
+export type OperationState =
+  | "pending"
+  | "completed"
+  | "rolled_back"
+  | "conflict";
+
+export type PendingIntent = {
+  operationId: string;
+  kind: OperationKind;
+  sourcePath?: string;
+  destinationPath?: string;
+  tempPath?: string;
+  trashPath?: string;
+  baseRevision?: string;
+  intendedRevision?: string;
+  actor: string;
+  client: string;
+  observedAt: string;
+  payload?: Record<string, unknown>;
+};
+
+export type StoredOperation = Omit<PendingIntent, "payload"> & {
+  payload: Record<string, unknown>;
+  state: OperationState;
+  warnings: string[];
+  result?: Record<string, unknown>;
+};
+
+export type RevisionRecord = {
+  path: string;
+  revision: string;
+  operationId: string;
+  actor: string;
+  client: string;
+  observedAt: string;
+};
+
+type OperationRow = {
+  operation_id: string;
+  kind: OperationKind;
+  state: OperationState;
+  source_path: string | null;
+  destination_path: string | null;
+  temp_path: string | null;
+  trash_path: string | null;
+  base_revision: string | null;
+  intended_revision: string | null;
+  actor: string;
+  client: string;
+  observed_at: string;
+  payload_json: string;
+  warnings_json: string;
+  result_json: string | null;
+};
+
+type RevisionRow = {
+  path: string;
+  revision: string;
+  operation_id: string;
+  actor: string;
+  client: string;
+  observed_at: string;
+};
+
+function parseObject(value: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(value);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("invalid_ledger_json");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseStrings(value: string): string[] {
+  const parsed: unknown = JSON.parse(value);
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.every((item) => typeof item === "string")
+  ) {
+    throw new Error("invalid_ledger_json");
+  }
+  return parsed;
+}
+
+function operationFromRow(row: OperationRow): StoredOperation {
+  return {
+    operationId: row.operation_id,
+    kind: row.kind,
+    state: row.state,
+    sourcePath: row.source_path ?? undefined,
+    destinationPath: row.destination_path ?? undefined,
+    tempPath: row.temp_path ?? undefined,
+    trashPath: row.trash_path ?? undefined,
+    baseRevision: row.base_revision ?? undefined,
+    intendedRevision: row.intended_revision ?? undefined,
+    actor: row.actor,
+    client: row.client,
+    observedAt: row.observed_at,
+    payload: parseObject(row.payload_json),
+    warnings: parseStrings(row.warnings_json),
+    result: row.result_json ? parseObject(row.result_json) : undefined,
+  };
+}
+
+function revisionFromRow(row: RevisionRow): RevisionRecord {
+  return {
+    path: row.path,
+    revision: row.revision,
+    operationId: row.operation_id,
+    actor: row.actor,
+    client: row.client,
+    observedAt: row.observed_at,
+  };
+}
+
+export class Ledger {
+  private isOpen = true;
+
+  private constructor(private readonly database: Database) {}
+
+  static open(path: string): Ledger {
+    mkdirSync(dirname(path), { recursive: true });
+    const database = new Database(path, { create: true });
+    try {
+      database.exec("PRAGMA journal_mode = WAL");
+      database.exec("PRAGMA synchronous = FULL");
+      database.exec("PRAGMA foreign_keys = ON");
+      database.exec(LEDGER_SCHEMA);
+      return new Ledger(database);
+    } catch (error) {
+      database.close(false);
+      throw error;
+    }
+  }
+
+  health(): {
+    open: boolean;
+    journalMode: string;
+    synchronous: number;
+    foreignKeys: boolean;
+  } {
+    if (!this.isOpen) {
+      return {
+        open: false,
+        journalMode: "closed",
+        synchronous: 0,
+        foreignKeys: false,
+      };
+    }
+    const journal = this.database
+      .query<{ journal_mode: string }, []>("PRAGMA journal_mode")
+      .get();
+    const synchronous = this.database
+      .query<{ synchronous: number }, []>("PRAGMA synchronous")
+      .get();
+    const foreignKeys = this.database
+      .query<{ foreign_keys: number }, []>("PRAGMA foreign_keys")
+      .get();
+    return {
+      open: true,
+      journalMode: journal?.journal_mode ?? "unknown",
+      synchronous: synchronous?.synchronous ?? -1,
+      foreignKeys: foreignKeys?.foreign_keys === 1,
+    };
+  }
+
+  recordPending(intent: PendingIntent): void {
+    if (!intent.operationId) throw new Error("invalid_operation_id");
+    try {
+      this.database
+        .query(
+          `INSERT INTO operations (
+            operation_id, kind, state, source_path, destination_path,
+            temp_path, trash_path, base_revision, intended_revision,
+            actor, client, observed_at, payload_json, created_at
+          ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          intent.operationId,
+          intent.kind,
+          intent.sourcePath ?? null,
+          intent.destinationPath ?? null,
+          intent.tempPath ?? null,
+          intent.trashPath ?? null,
+          intent.baseRevision ?? null,
+          intent.intendedRevision ?? null,
+          intent.actor,
+          intent.client,
+          intent.observedAt,
+          JSON.stringify(intent.payload ?? {}),
+          new Date().toISOString(),
+        );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.includes(
+          "UNIQUE constraint failed: operations.operation_id",
+        )
+      ) {
+        throw new Error("operation_id_conflict");
+      }
+      throw error;
+    }
+  }
+
+  getOperation(operationId: string): StoredOperation | undefined {
+    const row = this.database
+      .query<OperationRow, [string]>(
+        `SELECT operation_id, kind, state, source_path, destination_path,
+          temp_path, trash_path, base_revision, intended_revision, actor,
+          client, observed_at, payload_json, warnings_json, result_json
+         FROM operations WHERE operation_id = ?`,
+      )
+      .get(operationId);
+    return row ? operationFromRow(row) : undefined;
+  }
+
+  listPending(): StoredOperation[] {
+    return this.database
+      .query<OperationRow, []>(
+        `SELECT operation_id, kind, state, source_path, destination_path,
+          temp_path, trash_path, base_revision, intended_revision, actor,
+          client, observed_at, payload_json, warnings_json, result_json
+         FROM operations WHERE state = 'pending' ORDER BY created_at, operation_id`,
+      )
+      .all()
+      .map(operationFromRow);
+  }
+
+  completedResult<T extends Record<string, unknown>>(
+    operationId: string,
+  ): T | undefined {
+    const row = this.database
+      .query<{ state: OperationState; result_json: string | null }, [string]>(
+        "SELECT state, result_json FROM operations WHERE operation_id = ?",
+      )
+      .get(operationId);
+    if (row?.state !== "completed" || !row.result_json) return undefined;
+    return parseObject(row.result_json) as T;
+  }
+
+  complete(
+    operationId: string,
+    result: Record<string, unknown>,
+    revision?: Omit<RevisionRecord, "operationId">,
+  ): void {
+    this.transaction(() => {
+      const warnings = Array.isArray(result.warnings)
+        ? result.warnings.filter(
+            (warning): warning is string => typeof warning === "string",
+          )
+        : [];
+      const update = this.database
+        .query(
+          `UPDATE operations
+           SET state = 'completed', result_json = ?, warnings_json = ?, completed_at = ?
+           WHERE operation_id = ? AND state = 'pending'`,
+        )
+        .run(
+          JSON.stringify(result),
+          JSON.stringify(warnings),
+          new Date().toISOString(),
+          operationId,
+        );
+      if (update.changes !== 1) throw new Error("operation_not_pending");
+      if (revision) this.insertRevision({ ...revision, operationId });
+    });
+  }
+
+  updatePendingPayload(
+    operationId: string,
+    payload: Record<string, unknown>,
+  ): void {
+    this.transaction(() => {
+      const update = this.database
+        .query(
+          `UPDATE operations SET payload_json = ?
+           WHERE operation_id = ? AND state = 'pending'`,
+        )
+        .run(JSON.stringify(payload), operationId);
+      if (update.changes !== 1) throw new Error("operation_not_pending");
+    });
+  }
+
+  recordRevision(revision: RevisionRecord): void {
+    this.insertRevision(revision);
+  }
+
+  latestRevision(path: string): RevisionRecord | undefined {
+    const row = this.database
+      .query<RevisionRow, [string]>(
+        `SELECT path, revision, operation_id, actor, client, observed_at
+         FROM revisions WHERE path = ? ORDER BY id DESC LIMIT 1`,
+      )
+      .get(path);
+    return row ? revisionFromRow(row) : undefined;
+  }
+
+  knowsRevision(path: string, revision: string): boolean {
+    const row = this.database
+      .query<{ known: number }, [string, string, string, string]>(
+        `SELECT 1 AS known FROM revisions
+         WHERE id = (
+           SELECT id FROM revisions WHERE path = ? ORDER BY id DESC LIMIT 1
+         ) AND revision = ?
+         UNION ALL
+         SELECT 1 AS known FROM operations
+         WHERE destination_path = ? AND intended_revision = ?
+           AND state = 'pending'
+         LIMIT 1`,
+      )
+      .get(path, revision, path, revision);
+    return row?.known === 1;
+  }
+
+  revisionCount(path?: string): number {
+    const row = path
+      ? this.database
+          .query<{ count: number }, [string]>(
+            "SELECT count(*) AS count FROM revisions WHERE path = ?",
+          )
+          .get(path)
+      : this.database
+          .query<{ count: number }, []>(
+            "SELECT count(*) AS count FROM revisions",
+          )
+          .get();
+    return row?.count ?? 0;
+  }
+
+  markRolledBack(operationId: string): void {
+    this.markTerminal(operationId, "rolled_back");
+  }
+
+  markConflict(operationId: string): void {
+    this.markTerminal(operationId, "conflict");
+  }
+
+  close(): void {
+    if (!this.isOpen) return;
+    this.isOpen = false;
+    this.database.close(false);
+  }
+
+  private insertRevision(revision: RevisionRecord): void {
+    this.database
+      .query(
+        `INSERT INTO revisions (
+          path, revision, operation_id, actor, client, observed_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        revision.path,
+        revision.revision,
+        revision.operationId,
+        revision.actor,
+        revision.client,
+        revision.observedAt,
+      );
+  }
+
+  private markTerminal(
+    operationId: string,
+    state: "rolled_back" | "conflict",
+  ): void {
+    const result = this.database
+      .query(
+        `UPDATE operations SET state = ?, completed_at = ?
+         WHERE operation_id = ? AND state = 'pending'`,
+      )
+      .run(state, new Date().toISOString(), operationId);
+    if (result.changes !== 1) throw new Error("operation_not_pending");
+  }
+
+  private transaction(run: () => void): void {
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      run();
+      this.database.exec("COMMIT");
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}

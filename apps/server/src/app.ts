@@ -1,10 +1,14 @@
 import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
+import type { ChangeCoordinator } from "./change/change-coordinator";
 import type { ServerConfig } from "./config";
 import {
   registerVaultReadRoutes,
   registerVaultScanRoutes,
 } from "./routes/files";
+import { registerHealthRoutes } from "./routes/health";
+import { registerOperationRoutes } from "./routes/operations";
+import type { Ledger } from "./storage/ledger";
 import { VaultReader } from "./vault/vault-reader";
 import { VaultScanner } from "./vault/vault-scanner";
 
@@ -28,8 +32,19 @@ const statusRoute = createRoute({
   },
 });
 
-export function createApp(config: ServerConfig) {
-  const app = new OpenAPIHono();
+export type AppServices = {
+  coordinator?: ChangeCoordinator;
+  ledger?: Ledger;
+};
+
+export function createApp(config: ServerConfig, services: AppServices = {}) {
+  const app = new OpenAPIHono({
+    defaultHook: (result, context) => {
+      if (!result.success) {
+        return context.json({ code: "invalid_request" }, 400);
+      }
+    },
+  });
   app.openapi(statusRoute, (c) =>
     c.json(
       {
@@ -44,5 +59,7 @@ export function createApp(config: ServerConfig) {
   const reader = new VaultReader(config.vaultRoot);
   registerVaultReadRoutes(app, reader);
   registerVaultScanRoutes(app, new VaultScanner(reader));
+  registerOperationRoutes(app, config.allowedOrigin, services.coordinator);
+  registerHealthRoutes(app, config.vaultRoot, services.ledger);
   return app;
 }

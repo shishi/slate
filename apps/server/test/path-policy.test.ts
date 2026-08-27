@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  assertWriteRootsSeparated,
   resolveExistingVaultPath,
+  resolveWriteSafePath,
   validateVaultPath,
 } from "../src/domain/path-policy";
 
@@ -52,6 +54,42 @@ describe("Vault path policy", () => {
       await expect(resolveExistingVaultPath(root, "link.md")).rejects.toThrow(
         "symlink_unsupported",
       );
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves a missing write target only through non-symlink ancestors", async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), "slate-path-write-"));
+    const root = join(sandbox, "vault");
+    const outside = join(sandbox, "outside");
+    await mkdir(join(root, "notes"), { recursive: true });
+    await mkdir(outside);
+    await symlink(outside, join(root, "escape"), "dir");
+    try {
+      expect(await resolveWriteSafePath(root, "notes/new.md")).toBe(
+        join(root, "notes", "new.md"),
+      );
+      await expect(resolveWriteSafePath(root, "escape/new.md")).rejects.toThrow(
+        "symlink_unsupported",
+      );
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects a state-root symlink chain into the Vault", async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), "slate-root-policy-"));
+    const vaultRoot = join(sandbox, "vault");
+    const stateAlias = join(sandbox, "state-alias");
+    await mkdir(vaultRoot);
+    await symlink(vaultRoot, stateAlias, "dir");
+    const stateRoot = join(stateAlias, "state");
+    try {
+      await expect(
+        assertWriteRootsSeparated(vaultRoot, stateRoot),
+      ).rejects.toThrow("symlink_unsupported");
+      expect(await Bun.file(join(vaultRoot, "state")).exists()).toBe(false);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }
