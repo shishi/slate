@@ -1,0 +1,35 @@
+{
+  "name": "slate",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "bun@1.3.13",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "bun --filter '*' dev",
+    "test": "bun test apps/server/test && bun --bun vitest run --config apps/web/vite.config.ts",
+    "typecheck": "tsc -b",
+    "lint": "biome check .",
+    "build": "bun run generate:api && bun --filter '*' build",
+    "generate:api": "bun apps/server/scripts/write-openapi.ts && bun --bun orval --config orval.config.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.10",
+    "@playwright/test": "1.62.1",
+    "@testing-library/jest-dom": "7.0.1",
+    "@testing-library/react": "16.3.3",
+    "@testing-library/user-event": "14.6.6",
+    "@types/bun": "1.4.0",
+    "@types/node": "26.4.0",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.5",
+    "@vitejs/plugin-react": "6.1.0",
+    "fake-indexeddb": "6.2.5",
+    "jsdom": "30.0.1",
+    "orval": "8.26.0",
+    "typescript": "7.0.2",
+    "vite": "8.2.2",
+    "vitest": "4.1.11"
+  }
+}

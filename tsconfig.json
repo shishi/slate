@@ -1,0 +1,8 @@
+{
+  "files": [],
+  "references": [{ "path": "./apps/server/tsconfig.json" }],
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true
+  }
+}

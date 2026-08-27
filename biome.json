@@ -1,0 +1,6 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.5.10/schema.json",
+  "files": { "includes": ["**/*", "!bun.lock", "!openapi/openapi.json"] },
+  "formatter": { "enabled": true, "indentStyle": "space" },
+  "linter": { "enabled": true }
+}
