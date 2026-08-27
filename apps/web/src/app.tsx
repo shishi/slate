@@ -15,7 +15,11 @@ import {
   FileTree,
   type FileTreeOperation,
 } from "./features/explorer/file-tree";
+import { HtmlSafePreview } from "./features/preview/html-safe-preview";
+import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { StatusPage } from "./features/status/status-page";
+import { ImageViewer } from "./features/viewers/image-viewer";
+import { PdfViewer } from "./features/viewers/pdf-viewer";
 import { SaveState } from "./features/workspace/save-state";
 import {
   SourceEditor,
@@ -45,8 +49,11 @@ type OpenDocument = {
   value: string;
   revision: string;
   readOnly: boolean;
+  mediaType?: string;
   warning?: string;
 };
+
+type ViewMode = "source" | "safe";
 
 const audit = { actor: "user", client: "slate-web" } as const;
 
@@ -59,6 +66,17 @@ function languageFor(path: string): SourceLanguage {
   if (extension === "md" || extension === "markdown") return "markdown";
   if (extension === "html" || extension === "htm") return "html";
   return "plain";
+}
+
+function viewerFor(mediaType: string | undefined): "image" | "pdf" | null {
+  const normalized = mediaType?.split(";", 1)[0]?.trim().toLowerCase();
+  if (normalized?.startsWith("image/")) return "image";
+  if (normalized === "application/pdf") return "pdf";
+  return null;
+}
+
+function contentUrl(path: string): string {
+  return `/api/v1/content?path=${encodeURIComponent(path)}`;
 }
 
 function operationTitle(operation: FileTreeOperation): string {
@@ -117,10 +135,13 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
     value: "",
     revision: file.revision,
     readOnly: true,
+    mediaType: file.mediaType,
     warning:
       file.reason === "file_too_large"
         ? "ファイルが大きすぎるため読み取り専用です。"
-        : "このファイル形式はソース編集できません。",
+        : viewerFor(file.mediaType)
+          ? undefined
+          : "このファイル形式はソース編集できません。",
   };
 }
 
@@ -139,6 +160,7 @@ export function App({
   const [tree, setTree] = useState<VaultTreeResponse>({ entries: [] });
   const [scan, setScan] = useState<ScanStatusResponse | null>(null);
   const [document, setDocument] = useState<OpenDocument | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>("source");
   const [treeLoading, setTreeLoading] = useState(true);
   const [fileLoading, setFileLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -330,6 +352,7 @@ export function App({
         const file = await api.readFile(path);
         if (request !== selectionRequestRef.current) return;
         setDocument(toOpenDocument(path, file));
+        setViewMode("source");
       } catch {
         if (request === selectionRequestRef.current) {
           setError("ファイルを読み込めませんでした。");
@@ -619,6 +642,15 @@ export function App({
     }
   };
 
+  const documentLanguage = document ? languageFor(document.path) : "plain";
+  const documentViewer = viewerFor(document?.mediaType);
+  const safePreviewAvailable = Boolean(
+    document &&
+      !document.readOnly &&
+      (documentLanguage === "markdown" || documentLanguage === "html"),
+  );
+  const documentContentUrl = document ? contentUrl(document.path) : "";
+
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -662,6 +694,24 @@ export function App({
         <main className="editor-panel">
           <div className="editor-toolbar">
             <strong>{document?.path ?? "ファイルを選択してください"}</strong>
+            {safePreviewAvailable ? (
+              <fieldset aria-label="表示モード" className="view-mode-switch">
+                <button
+                  aria-pressed={viewMode === "source"}
+                  onClick={() => setViewMode("source")}
+                  type="button"
+                >
+                  ソース
+                </button>
+                <button
+                  aria-pressed={viewMode === "safe"}
+                  onClick={() => setViewMode("safe")}
+                  type="button"
+                >
+                  Safeプレビュー
+                </button>
+              </fieldset>
+            ) : null}
             {sync?.draftStatus === "quota_error" ||
             sync?.state?.status === "quota_error" ? (
               <output
@@ -774,11 +824,25 @@ export function App({
               ) : null}
             </section>
           ) : null}
-          {document ? (
+          {documentViewer === "image" && document ? (
+            <ImageViewer
+              contentUrl={documentContentUrl}
+              key={document.path}
+              path={document.path}
+            />
+          ) : documentViewer === "pdf" && document ? (
+            <PdfViewer contentUrl={documentContentUrl} path={document.path} />
+          ) : document &&
+            viewMode === "safe" &&
+            documentLanguage === "markdown" ? (
+            <MarkdownPreview path={document.path} source={document.value} />
+          ) : document && viewMode === "safe" && documentLanguage === "html" ? (
+            <HtmlSafePreview path={document.path} source={document.value} />
+          ) : document ? (
             <SourceEditor
               documentKey={document.path}
               key={document.path}
-              language={languageFor(document.path)}
+              language={documentLanguage}
               onBlur={() => void flushDocument()}
               onChange={(value) => {
                 if (sync) {

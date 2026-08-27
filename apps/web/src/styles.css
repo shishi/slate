@@ -26,7 +26,8 @@ body {
 }
 
 button,
-input {
+input,
+.viewer-toolbar a {
   font: inherit;
 }
 
@@ -41,6 +42,7 @@ button {
 
 button:focus-visible,
 input:focus-visible,
+[href]:focus-visible,
 [role="treeitem"]:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
@@ -119,6 +121,25 @@ input:focus-visible,
   border-bottom: 1px solid var(--border);
 }
 
+.view-mode-switch,
+.viewer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.view-mode-switch {
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.view-mode-switch button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .save-state {
   color: var(--muted);
 }
@@ -147,6 +168,66 @@ input:focus-visible,
 
 .source-editor .cm-content {
   padding-block: 0.75rem;
+}
+
+.safe-preview {
+  min-height: calc(100vh - 6.25rem);
+  overflow: auto;
+  padding: 1.5rem clamp(1rem, 4vw, 3rem);
+}
+
+.safe-preview table {
+  border-collapse: collapse;
+}
+
+.safe-preview th,
+.safe-preview td {
+  border: 1px solid var(--border);
+  padding: 0.4rem 0.6rem;
+}
+
+.safe-preview a,
+.viewer-toolbar a {
+  color: var(--accent);
+}
+
+.html-safe-preview {
+  display: block;
+  width: 100%;
+  min-height: calc(100vh - 6.25rem);
+  border: 0;
+  background: white;
+}
+
+.media-viewer {
+  min-height: calc(100vh - 6.25rem);
+}
+
+.viewer-toolbar {
+  min-height: 3rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.image-stage {
+  display: grid;
+  min-height: calc(100vh - 9.25rem);
+  place-items: center;
+  overflow: auto;
+  padding: 1rem;
+}
+
+.image-stage img {
+  transform-origin: center;
+}
+
+.pdf-object {
+  display: block;
+  width: 100%;
+  min-height: calc(100vh - 9.25rem);
+  border: 0;
+  background: white;
 }
 
 .hidden-toggle {

@@ -16,6 +16,50 @@ export default async function globalSetup(): Promise<void> {
     resolve(vaultRoot, "note.md"),
     "---\ncreated_at: 2026-08-28T00:00:00.000Z\nupdated_at: 2026-08-28T00:00:00.000Z\n---\nseed\n",
   );
+  await writeFile(
+    resolve(vaultRoot, "preview.md"),
+    [
+      "# Markdown Safe fixture",
+      "",
+      "| viewer | state |",
+      "| --- | --- |",
+      "| Markdown | safe |",
+      "",
+      "<script>window.__slateMarkdownExecuted = true</script>",
+    ].join("\n"),
+  );
+
+  const pixel = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5vYAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await writeFile(resolve(vaultRoot, "image.png"), pixel);
+  await mkdir(resolve(vaultRoot, "web/assets"), { recursive: true });
+  await writeFile(resolve(vaultRoot, "web/assets/pixel.png"), pixel);
+  await writeFile(
+    resolve(vaultRoot, "web/index.html"),
+    [
+      '<h1 class="safe-card">HTML Safe fixture</h1>',
+      "<script>parent.__slateHtmlExecuted = true</script>",
+      '<img alt="相対ピクセル" src="./assets/pixel.png">',
+      '<a href="./next.html">HTML relative link</a>',
+    ].join("\n"),
+  );
+  await writeFile(
+    resolve(vaultRoot, "web/next.html"),
+    "<h1>Relative destination</h1>\n",
+  );
+  await writeFile(
+    resolve(vaultRoot, "guide.pdf"),
+    Buffer.concat([
+      Buffer.from("%PDF-1.4\n%", "ascii"),
+      Buffer.from([0xe2, 0xe3, 0xcf, 0xd3]),
+      Buffer.from(
+        "\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0/Kids[]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n",
+        "ascii",
+      ),
+    ]),
+  );
 }
 
 if (import.meta.main) await globalSetup();

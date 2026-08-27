@@ -1331,4 +1331,131 @@ describe("App", () => {
     expect(screen.getByText("保存エラー")).toBeVisible();
     expect(screen.queryByText("同期済み")).toBeNull();
   });
+
+  test("switches Markdown and HTML between source and Safe preview without changing source", async () => {
+    const markdownSource = "# 安全\n\n<script>globalThis.bad = true</script>";
+    const htmlSource =
+      "<h1>HTML安全</h1><script>globalThis.bad = true</script>";
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          {
+            path: "note.md",
+            type: "file",
+            hidden: false,
+            size: markdownSource.length,
+          },
+          {
+            path: "page.html",
+            type: "file",
+            hidden: false,
+            size: htmlSource.length,
+          },
+        ],
+      }),
+      readFile: async (path) => ({
+        kind: "text",
+        content: path === "note.md" ? markdownSource : htmlSource,
+        revision: `${path}-revision`,
+        size: path === "note.md" ? markdownSource.length : htmlSource.length,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    expect(
+      screen.getByRole("region", { name: "Markdown Safeプレビュー" }),
+    ).toBeVisible();
+    expect(screen.queryByText("globalThis.bad = true")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "ソース" }));
+    const markdownEditor = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    expect(markdownEditor?.state.doc.toString()).toBe(markdownSource);
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "page.html" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    const frame = screen.getByTitle("HTML Safeプレビュー");
+    expect(frame.getAttribute("srcdoc")).toContain("HTML安全");
+    expect(frame.getAttribute("srcdoc")).not.toContain("<script");
+    expect(screen.queryByRole("button", { name: /Run/i })).toBeNull();
+  });
+
+  test("routes standalone image and PDF viewers from server media type", async () => {
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "media/photo.pdf", type: "file", hidden: false, size: 10 },
+          { path: "media/scan.png", type: "file", hidden: false, size: 20 },
+        ],
+      }),
+      readFile: async (path) => ({
+        kind: "binary",
+        revision: `${path}-revision`,
+        size: path === "media/photo.pdf" ? 10 : 20,
+        mediaType: path === "media/photo.pdf" ? "image/png" : "application/pdf",
+        reason: "unsupported_encoding",
+      }),
+    });
+    const { container } = render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "photo.pdf" }));
+    await settleEffects();
+    expect(
+      screen.getByRole("region", { name: "画像ビューアー" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("img", { name: "media/photo.pdf" }),
+    ).toHaveAttribute("src", "/api/v1/content?path=media%2Fphoto.pdf");
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "scan.png" }));
+    await settleEffects();
+    expect(screen.getByRole("region", { name: "PDFビューアー" })).toBeVisible();
+    expect(container.querySelector("object")).toHaveAttribute(
+      "data",
+      "/api/v1/content?path=media%2Fscan.png",
+    );
+  });
+
+  test("resets image transforms when a different image opens", async () => {
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "media/a.png", type: "file", hidden: false, size: 10 },
+          { path: "media/b.png", type: "file", hidden: false, size: 20 },
+        ],
+      }),
+      readFile: async (path) => ({
+        kind: "binary",
+        revision: `${path}-revision`,
+        size: path === "media/a.png" ? 10 : 20,
+        mediaType: "image/png",
+        reason: "unsupported_encoding",
+      }),
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "a.png" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "拡大" }));
+    fireEvent.click(screen.getByRole("button", { name: "右回転" }));
+    expect(screen.getByRole("img", { name: "media/a.png" })).toHaveStyle({
+      transform: "rotate(90deg) scale(1.25)",
+    });
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "b.png" }));
+    await settleEffects();
+    const image = screen.getByRole("img", { name: "media/b.png" });
+    expect(image).toHaveStyle({ transform: "rotate(0deg) scale(1)" });
+    expect(image).toHaveAttribute("data-sizing", "fit");
+  });
 });

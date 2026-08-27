@@ -1,0 +1,134 @@
+const scheme = /^[a-z][a-z\d+.-]*:/i;
+const absoluteHttpUrl = /^https?:\/\//i;
+const linkBaseFallback = "https://slate.invalid/";
+
+function hasControlCharacter(value: string): boolean {
+  return [...value].some((character) => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint <= 0x1f || codePoint === 0x7f;
+  });
+}
+
+function safeVaultSegments(path: string): string[] | null {
+  const segments = path.split("/");
+  if (
+    segments.length === 0 ||
+    segments.some(
+      (segment) =>
+        !segment ||
+        segment === "." ||
+        segment === ".." ||
+        segment.includes("\\") ||
+        hasControlCharacter(segment),
+    )
+  ) {
+    return null;
+  }
+  return segments;
+}
+
+export function vaultContentUrl(
+  documentPath: string,
+  rawUrl: string,
+): string | null {
+  if (
+    !rawUrl ||
+    rawUrl !== rawUrl.trim() ||
+    rawUrl.includes("\\") ||
+    hasControlCharacter(rawUrl)
+  ) {
+    return null;
+  }
+
+  const rawPath = rawUrl.split(/[?#]/, 1)[0];
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (
+    !decodedPath ||
+    decodedPath.startsWith("/") ||
+    scheme.test(decodedPath) ||
+    decodedPath.includes("\\") ||
+    hasControlCharacter(decodedPath)
+  ) {
+    return null;
+  }
+
+  const documentSegments = safeVaultSegments(documentPath);
+  if (!documentSegments) return null;
+  const canonical = documentSegments.slice(0, -1);
+  for (const segment of decodedPath.split("/")) {
+    if (segment === ".") continue;
+    if (!segment || segment === "..") return null;
+    canonical.push(segment);
+  }
+  if (canonical.length === 0) return null;
+  return `/api/v1/content?path=${encodeURIComponent(canonical.join("/"))}`;
+}
+
+export type SafeLink = {
+  href: string;
+  external: boolean;
+};
+
+function linkBase(): URL {
+  try {
+    const origin = globalThis.location?.origin;
+    if (origin) {
+      const parsed = new URL(origin);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return new URL("/", parsed);
+      }
+    }
+  } catch {
+    // Fall through to the inert parsing origin.
+  }
+  return new URL(linkBaseFallback);
+}
+
+export function safeLink(rawUrl: string): SafeLink | null {
+  if (
+    !rawUrl ||
+    rawUrl !== rawUrl.trim() ||
+    rawUrl.includes("\\") ||
+    hasControlCharacter(rawUrl)
+  ) {
+    return null;
+  }
+
+  let decodedUrl: string;
+  try {
+    decodedUrl = decodeURIComponent(rawUrl);
+  } catch {
+    return null;
+  }
+  if (
+    decodedUrl !== decodedUrl.trim() ||
+    decodedUrl.includes("\\") ||
+    hasControlCharacter(decodedUrl) ||
+    (scheme.test(decodedUrl) && !scheme.test(rawUrl)) ||
+    (decodedUrl.startsWith("//") && !rawUrl.startsWith("//"))
+  ) {
+    return null;
+  }
+
+  const base = linkBase();
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl, base);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    if (scheme.test(rawUrl) && !absoluteHttpUrl.test(rawUrl)) return null;
+    return { href: rawUrl, external: parsed.origin !== base.origin };
+  }
+  if (parsed.protocol === "mailto:" && /^mailto:/i.test(rawUrl)) {
+    return { href: rawUrl, external: true };
+  }
+  return null;
+}
