@@ -36,4 +36,25 @@ describe("GET /api/v1/status", () => {
       status: "ok",
     });
   });
+
+  test("maps missing and empty file paths to a stable error", async () => {
+    const app = createApp({
+      host: "127.0.0.1",
+      port: 8787,
+      vaultRoot: "/does/not/exist",
+      stateRoot: "/does/not/exist",
+      allowedOrigin: "http://localhost:5173",
+      version: "0.1.0",
+    });
+    for (const url of [
+      "/api/v1/files",
+      "/api/v1/files?path=",
+      "/api/v1/content",
+      "/api/v1/content?path=",
+    ]) {
+      const response = await app.request(url);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ code: "invalid_vault_path" });
+    }
+  });
 });

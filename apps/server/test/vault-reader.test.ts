@@ -1,0 +1,283 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readlink,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp } from "../src/app";
+import { VaultReader } from "../src/vault/vault-reader";
+
+async function withVault(run: (root: string) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "slate-reader-"));
+  try {
+    await mkdir(join(root, ".git"));
+    await mkdir(join(root, ".obsidian"));
+    await mkdir(join(root, "Alpha"));
+    await writeFile(join(root, ".git", "config"), "excluded");
+    await writeFile(join(root, ".obsidian", "app.json"), "{}");
+    await writeFile(join(root, "Alpha", "note.md"), "hello\n");
+    await writeFile(join(root, "zeta.txt"), "zeta");
+    await writeFile(join(root, "binary.bin"), new Uint8Array([0, 255, 1, 2]));
+    await writeFile(join(root, "empty.bin"), new Uint8Array());
+    await writeFile(join(root, "large.txt"), new Uint8Array(11 * 1024 * 1024));
+    await writeFile(
+      join(root, "too-large.txt"),
+      new Uint8Array(51 * 1024 * 1024),
+    );
+    await run(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+async function openDescriptorCount(
+  target: string,
+): Promise<number | undefined> {
+  let descriptors: string[];
+  try {
+    descriptors = await readdir("/proc/self/fd");
+  } catch {
+    return undefined;
+  }
+  const targets = await Promise.all(
+    descriptors.map(async (descriptor) => {
+      try {
+        return await readlink(`/proc/self/fd/${descriptor}`);
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  return targets.filter((openTarget) => openTarget === target).length;
+}
+
+describe("VaultReader", () => {
+  test("lists a deterministic tree while hiding rather than excluding .obsidian", async () => {
+    await withVault(async (root) => {
+      const entries = await new VaultReader(root).listTree();
+
+      expect(entries.map((entry) => entry.path)).toEqual([
+        ".obsidian",
+        "Alpha",
+        ".obsidian/app.json",
+        "Alpha/note.md",
+        "binary.bin",
+        "empty.bin",
+        "large.txt",
+        "too-large.txt",
+        "zeta.txt",
+      ]);
+      expect(entries.find((entry) => entry.path === ".obsidian")).toMatchObject(
+        {
+          type: "directory",
+          hidden: true,
+        },
+      );
+      expect(entries.some((entry) => entry.path.startsWith(".git"))).toBe(
+        false,
+      );
+    });
+  });
+
+  test("returns editable text metadata and enforces file-size limits", async () => {
+    await withVault(async (root) => {
+      const reader = new VaultReader(root);
+      const note = await reader.read("Alpha/note.md");
+      const large = await reader.read("large.txt");
+      const tooLarge = await reader.read("too-large.txt");
+
+      expect(note).toMatchObject({
+        kind: "text",
+        content: "hello\n",
+        revision: createHash("sha256").update("hello\n").digest("hex"),
+      });
+      expect(large).toMatchObject({ kind: "text", warning: "large_file" });
+      expect(tooLarge).toMatchObject({
+        kind: "binary",
+        reason: "file_too_large",
+      });
+    });
+  });
+
+  test("serves exactly one valid binary byte range", async () => {
+    await withVault(async (root) => {
+      const app = createApp({
+        host: "127.0.0.1",
+        port: 8787,
+        vaultRoot: root,
+        stateRoot: root,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      });
+      const ranged = await app.request("/api/v1/content?path=binary.bin", {
+        headers: { Range: "bytes=1-2" },
+      });
+      const invalid = await app.request("/api/v1/content?path=binary.bin", {
+        headers: { Range: "bytes=8-9" },
+      });
+      const empty = await app.request("/api/v1/content?path=empty.bin", {
+        headers: { Range: "bytes=-1" },
+      });
+      const multiple = await app.request("/api/v1/content?path=binary.bin", {
+        headers: { Range: "bytes=0-1,2-3" },
+      });
+      const full = await app.request("/api/v1/content?path=binary.bin");
+      const suffix = await app.request("/api/v1/content?path=binary.bin", {
+        headers: { Range: "bytes=-2" },
+      });
+      const openEnded = await app.request("/api/v1/content?path=binary.bin", {
+        headers: { Range: "bytes=2-" },
+      });
+
+      expect(ranged.status).toBe(206);
+      expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(
+        new Uint8Array([255, 1]),
+      );
+      expect(ranged.headers.get("content-range")).toBe("bytes 1-2/4");
+      expect(invalid.status).toBe(416);
+      expect(empty.status).toBe(416);
+      expect(multiple.status).toBe(416);
+      expect(full.headers.get("etag")).toBe(
+        `"${createHash("sha256")
+          .update(new Uint8Array([0, 255, 1, 2]))
+          .digest("hex")}"`,
+      );
+      expect(full.headers.get("content-type")).toBe("application/octet-stream");
+      expect(new Uint8Array(await full.arrayBuffer())).toEqual(
+        new Uint8Array([0, 255, 1, 2]),
+      );
+      for (const response of [suffix, openEnded]) {
+        expect(response.status).toBe(206);
+        expect(response.headers.get("accept-ranges")).toBe("bytes");
+        expect(response.headers.get("content-length")).toBe("2");
+        expect(response.headers.get("content-range")).toBe("bytes 2-3/4");
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+          new Uint8Array([1, 2]),
+        );
+      }
+    });
+  });
+
+  test("keeps ETag, length, and streamed bytes on the inode opened for the response", async () => {
+    await withVault(async (root) => {
+      const target = join(root, "atomic.md");
+      const replacement = join(root, "replacement.md");
+      await writeFile(target, "AAAA");
+      await writeFile(replacement, "BBBB");
+      const app = createApp({
+        host: "127.0.0.1",
+        port: 8787,
+        vaultRoot: root,
+        stateRoot: root,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      });
+
+      const response = await app.request("/api/v1/content?path=atomic.md");
+      await rename(replacement, target);
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("etag")).toBe(
+        `"${createHash("sha256").update("AAAA").digest("hex")}"`,
+      );
+      expect(response.headers.get("content-length")).toBe("4");
+      expect(await response.text()).toBe("AAAA");
+    });
+  });
+
+  test("serves UTF-16 raw bytes without claiming UTF-8", async () => {
+    await withVault(async (root) => {
+      const utf16le = new Uint8Array([0xff, 0xfe, 0x41, 0x00]);
+      const utf16be = new Uint8Array([0xfe, 0xff, 0x00, 0x41]);
+      await writeFile(join(root, "little-endian.md"), utf16le);
+      await writeFile(join(root, "big-endian.md"), utf16be);
+      await writeFile(join(root, "image.png"), new Uint8Array([1]));
+      await writeFile(join(root, "document.pdf"), new Uint8Array([2]));
+      const app = createApp({
+        host: "127.0.0.1",
+        port: 8787,
+        vaultRoot: root,
+        stateRoot: root,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      });
+
+      const full = await app.request("/api/v1/content?path=little-endian.md");
+      const ranged = await app.request("/api/v1/content?path=big-endian.md", {
+        headers: { Range: "bytes=2-3" },
+      });
+
+      expect(full.headers.get("content-type")).toBe("application/octet-stream");
+      expect(new Uint8Array(await full.arrayBuffer())).toEqual(utf16le);
+      expect(ranged.status).toBe(206);
+      expect(ranged.headers.get("content-type")).toBe(
+        "application/octet-stream",
+      );
+      expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(
+        new Uint8Array([0x00, 0x41]),
+      );
+      expect(
+        (await app.request("/api/v1/content?path=image.png")).headers.get(
+          "content-type",
+        ),
+      ).toBe("image/png");
+      expect(
+        (await app.request("/api/v1/content?path=document.pdf")).headers.get(
+          "content-type",
+        ),
+      ).toBe("application/pdf");
+    });
+  });
+
+  test("closes opened content descriptors on cancellation, EOF, and invalid Range", async () => {
+    await withVault(async (root) => {
+      const target = join(root, "large.txt");
+      if ((await openDescriptorCount(target)) === undefined) return;
+      const content = await new VaultReader(root).openContent("large.txt");
+      expect(await openDescriptorCount(target)).toBe(1);
+      const stream = content.stream().getReader();
+      expect((await stream.read()).done).toBe(false);
+
+      await stream.cancel();
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        if ((await openDescriptorCount(target)) === 0) break;
+        await Bun.sleep(5);
+      }
+
+      expect(await openDescriptorCount(target)).toBe(0);
+
+      const binaryTarget = join(root, "binary.bin");
+      const complete = await new VaultReader(root).openContent("binary.bin");
+      await new Response(complete.stream()).arrayBuffer();
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        if ((await openDescriptorCount(binaryTarget)) === 0) break;
+        await Bun.sleep(5);
+      }
+      expect(await openDescriptorCount(binaryTarget)).toBe(0);
+
+      const app = createApp({
+        host: "127.0.0.1",
+        port: 8787,
+        vaultRoot: root,
+        stateRoot: root,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      });
+      expect(
+        (
+          await app.request("/api/v1/content?path=binary.bin", {
+            headers: { Range: "bytes=99-100" },
+          })
+        ).status,
+      ).toBe(416);
+      expect(await openDescriptorCount(binaryTarget)).toBe(0);
+    });
+  });
+});

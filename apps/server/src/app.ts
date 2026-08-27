@@ -1,6 +1,12 @@
 import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 import type { ServerConfig } from "./config";
+import {
+  registerVaultReadRoutes,
+  registerVaultScanRoutes,
+} from "./routes/files";
+import { VaultReader } from "./vault/vault-reader";
+import { VaultScanner } from "./vault/vault-scanner";
 
 const statusResponse = z
   .object({
@@ -35,5 +41,8 @@ export function createApp(config: ServerConfig) {
       200,
     ),
   );
+  const reader = new VaultReader(config.vaultRoot);
+  registerVaultReadRoutes(app, reader);
+  registerVaultScanRoutes(app, new VaultScanner(reader));
   return app;
 }

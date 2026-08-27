@@ -1,0 +1,271 @@
+import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
+import { z } from "zod";
+import { VaultError } from "../domain/errors";
+import type { VaultReader } from "../vault/vault-reader";
+import type { VaultScanner } from "../vault/vault-scanner";
+
+const pathQuery = z
+  .object({ path: z.string().min(1) })
+  .openapi("VaultPathQuery");
+const errorResponse = z
+  .object({ code: z.string() })
+  .openapi("VaultErrorResponse");
+const treeEntry = z
+  .object({
+    path: z.string(),
+    type: z.enum(["directory", "file"]),
+    hidden: z.boolean(),
+    size: z.number().optional(),
+  })
+  .openapi("VaultEntry");
+const treeResponse = z
+  .object({ entries: z.array(treeEntry) })
+  .openapi("VaultTreeResponse");
+const fileResponse = z
+  .object({
+    kind: z.enum(["text", "binary"]),
+    content: z.string().optional(),
+    revision: z.string(),
+    size: z.number(),
+    mediaType: z.string().optional(),
+    reason: z.enum(["file_too_large", "unsupported_encoding"]).optional(),
+    encoding: z.enum(["utf-8", "utf-16le", "utf-16be"]).optional(),
+    bom: z.boolean().optional(),
+    newline: z.enum(["lf", "crlf"]).optional(),
+    warning: z.literal("large_file").optional(),
+  })
+  .openapi("VaultFileResponse");
+const scanIssue = z
+  .object({ code: z.string(), path: z.string() })
+  .openapi("ScanIssue");
+const scanState = z
+  .object({
+    status: z.enum(["idle", "running", "complete"]),
+    progress: z.object({ completed: z.number(), total: z.number() }),
+    issues: z.array(scanIssue),
+    limitations: z.array(z.string()),
+  })
+  .openapi("ScanStatusResponse");
+
+const treeRoute = createRoute({
+  method: "get",
+  path: "/api/v1/tree",
+  responses: {
+    200: {
+      content: { "application/json": { schema: treeResponse } },
+      description: "Vault tree",
+    },
+    400: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault error",
+    },
+    404: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault path not found",
+    },
+  },
+});
+const fileRoute = createRoute({
+  method: "get",
+  path: "/api/v1/files",
+  request: { query: pathQuery },
+  responses: {
+    200: {
+      content: { "application/json": { schema: fileResponse } },
+      description: "File metadata and editable text",
+    },
+    400: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault error",
+    },
+    404: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault path not found",
+    },
+  },
+});
+const contentRoute = createRoute({
+  method: "get",
+  path: "/api/v1/content",
+  request: { query: pathQuery },
+  responses: {
+    200: {
+      content: {
+        "application/octet-stream": {
+          schema: z.string().openapi({ format: "binary" }),
+        },
+      },
+      description: "Complete file bytes",
+    },
+    206: {
+      content: {
+        "application/octet-stream": {
+          schema: z.string().openapi({ format: "binary" }),
+        },
+      },
+      description: "Single byte range",
+    },
+    400: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault error",
+    },
+    404: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault path not found",
+    },
+    416: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Invalid byte range",
+    },
+  },
+});
+const scanStatusRoute = createRoute({
+  method: "get",
+  path: "/api/v1/scan/status",
+  responses: {
+    200: {
+      content: { "application/json": { schema: scanState } },
+      description: "Current initial scan state",
+    },
+  },
+});
+const scanRoute = createRoute({
+  method: "post",
+  path: "/api/v1/scan",
+  responses: {
+    202: {
+      content: { "application/json": { schema: scanState } },
+      description: "Initial scan started",
+    },
+    409: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "A scan is already running",
+    },
+  },
+});
+
+function errorStatus(error: unknown): 400 | 404 {
+  return error instanceof VaultError && error.code === "vault_path_not_found"
+    ? 404
+    : 400;
+}
+
+function rangeFor(
+  header: string | undefined,
+  size: number,
+): [number, number] | null | undefined {
+  if (!header) return undefined;
+  if (size === 0) return null;
+  const match = header.match(/^bytes=(\d*)-(\d*)$/);
+  if (!match || (!match[1] && !match[2])) return null;
+  if (!match[1]) {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix < 1) return null;
+    return [Math.max(0, size - suffix), size - 1];
+  }
+  const start = Number(match[1]);
+  const end = match[2] ? Number(match[2]) : size - 1;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    end < start ||
+    start >= size
+  ) {
+    return null;
+  }
+  return [start, Math.min(end, size - 1)];
+}
+
+export function registerVaultReadRoutes(
+  app: OpenAPIHono,
+  reader: VaultReader,
+): void {
+  app.use("/api/v1/files", async (context, next) => {
+    if (!context.req.query("path"))
+      return context.json({ code: "invalid_vault_path" }, 400);
+    await next();
+  });
+  app.use("/api/v1/content", async (context, next) => {
+    if (!context.req.query("path"))
+      return context.json({ code: "invalid_vault_path" }, 400);
+    await next();
+  });
+  app.openapi(treeRoute, async (context) => {
+    try {
+      return context.json({ entries: await reader.listTree() }, 200);
+    } catch (error) {
+      return context.json(
+        {
+          code: error instanceof VaultError ? error.code : "vault_unavailable",
+        },
+        errorStatus(error),
+      );
+    }
+  });
+  app.openapi(fileRoute, async (context) => {
+    const { path } = context.req.valid("query");
+    try {
+      return context.json(await reader.read(path), 200);
+    } catch (error) {
+      return context.json(
+        {
+          code: error instanceof VaultError ? error.code : "vault_unavailable",
+        },
+        errorStatus(error),
+      );
+    }
+  });
+  app.openapi(contentRoute, async (context) => {
+    const { path } = context.req.valid("query");
+    let content: Awaited<ReturnType<VaultReader["openContent"]>> | undefined;
+    try {
+      content = await reader.openContent(path);
+      const range = rangeFor(context.req.header("Range"), content.size);
+      if (context.req.header("Range") && !range) {
+        await content.close();
+        return context.json({ code: "invalid_byte_range" }, 416, {
+          "Content-Range": `bytes */${content.size}`,
+        });
+      }
+      if (range) {
+        const [start, end] = range;
+        return context.body(content.stream(range), 206, {
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(end - start + 1),
+          "Content-Range": `bytes ${start}-${end}/${content.size}`,
+          "Content-Type": content.mediaType,
+          ETag: `"${content.revision}"`,
+        });
+      }
+      return context.body(content.stream(), 200, {
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(content.size),
+        "Content-Type": content.mediaType,
+        ETag: `"${content.revision}"`,
+      });
+    } catch (error) {
+      await content?.close();
+      return context.json(
+        {
+          code: error instanceof VaultError ? error.code : "vault_unavailable",
+        },
+        errorStatus(error),
+      );
+    }
+  });
+}
+
+export function registerVaultScanRoutes(
+  app: OpenAPIHono,
+  scanner: VaultScanner,
+): void {
+  app.openapi(scanStatusRoute, (context) => context.json(scanner.state, 200));
+  app.openapi(scanRoute, (context) => {
+    if (scanner.state.status === "running") {
+      return context.json({ code: "scan_in_progress" }, 409);
+    }
+    void scanner.start();
+    return context.json(scanner.state, 202);
+  });
+}
