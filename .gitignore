@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.superpowers/
+.worktrees/
+coverage/
+data/
+dist/
+docs/superpowers/
+node_modules/
+*.tsbuildinfo
+
