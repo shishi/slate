@@ -1185,6 +1185,11 @@ describe("App", () => {
         },
       });
     });
+    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    expect(beforeMoveView.dom.closest(".document-workspace")).toHaveAttribute(
+      "data-mobile-view",
+      "safe",
+    );
 
     fireEvent.click(
       within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
@@ -1224,6 +1229,10 @@ describe("App", () => {
       throw new Error("CodeMirror EditorView was not created");
 
     expect(afterMoveView).toBe(beforeMoveView);
+    expect(afterMoveView.dom.closest(".document-workspace")).toHaveAttribute(
+      "data-mobile-view",
+      "safe",
+    );
     expect(afterMoveView.state.doc.toString()).toBe("dirty move");
     expect(undo(afterMoveView)).toBe(true);
     expect(afterMoveView.state.doc.toString()).toBe("before move");
@@ -2125,6 +2134,11 @@ describe("App", () => {
         changes: { from: 0, to: view.state.doc.length, insert: "value 2" },
       });
     });
+    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    expect(view.dom.closest(".document-workspace")).toHaveAttribute(
+      "data-mobile-view",
+      "safe",
+    );
 
     await act(async () => {
       firstSave.resolve(
@@ -2149,6 +2163,10 @@ describe("App", () => {
       screen.getByRole("textbox", { name: "ソースエディター" }),
     );
     expect(retargetedView).toBe(view);
+    expect(retargetedView?.dom.closest(".document-workspace")).toHaveAttribute(
+      "data-mobile-view",
+      "safe",
+    );
     expect(retargetedView?.state.doc.toString()).toBe("value 2");
     expect(undo(retargetedView as EditorView)).toBe(true);
     expect(retargetedView?.state.doc.toString()).toBe("value 1");
@@ -2290,10 +2308,11 @@ describe("App", () => {
     expect(screen.queryByText("同期済み")).toBeNull();
   });
 
-  test("switches Markdown and HTML between source and Safe preview without changing source", async () => {
+  test("renders source and preview together while preserving the mobile editor", async () => {
     const markdownSource = "# 安全\n\n<script>globalThis.bad = true</script>";
     const htmlSource =
       "<h1>HTML安全</h1><script>globalThis.bad = true</script>";
+    const plainSource = "plain literal";
     const api = createApi({
       getTree: async () => ({
         entries: [
@@ -2309,41 +2328,106 @@ describe("App", () => {
             hidden: false,
             size: htmlSource.length,
           },
+          {
+            path: "plain.txt",
+            type: "file",
+            hidden: false,
+            size: plainSource.length,
+          },
         ],
       }),
       readFile: async (path) => ({
         kind: "text",
-        content: path === "note.md" ? markdownSource : htmlSource,
+        content:
+          path === "note.md"
+            ? markdownSource
+            : path === "page.html"
+              ? htmlSource
+              : plainSource,
         revision: `${path}-revision`,
-        size: path === "note.md" ? markdownSource.length : htmlSource.length,
+        size:
+          path === "note.md"
+            ? markdownSource.length
+            : path === "page.html"
+              ? htmlSource.length
+              : plainSource.length,
         encoding: "utf-8",
         bom: false,
         newline: "lf",
       }),
     });
-    render(<App api={api} />);
+    const { container } = render(<App api={api} />);
     await settleEffects();
 
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    const markdownWorkspace = container.querySelector(".document-workspace");
+    expect(markdownWorkspace).toHaveAttribute("data-mobile-view", "source");
+    const markdownPreview = screen.getByRole("region", {
+      name: "Markdown Safeプレビュー",
+    });
+    expect(markdownPreview).toBeVisible();
     expect(
-      screen.getByRole("region", { name: "Markdown Safeプレビュー" }),
-    ).toBeVisible();
-    expect(screen.queryByText("globalThis.bad = true")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "ソース" }));
+      within(markdownPreview).queryByText("globalThis.bad = true"),
+    ).toBeNull();
     const markdownEditor = EditorView.findFromDOM(
       screen.getByRole("textbox", { name: "ソースエディター" }),
     );
     expect(markdownEditor?.state.doc.toString()).toBe(markdownSource);
+    if (!markdownEditor)
+      throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      markdownEditor.dispatch({
+        changes: {
+          from: 0,
+          to: markdownEditor.state.doc.length,
+          insert: "# 即時更新",
+        },
+      });
+    });
+    expect(
+      within(markdownPreview).getByRole("heading", { name: "即時更新" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    expect(markdownWorkspace).toHaveAttribute("data-mobile-view", "safe");
+    expect(
+      EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      ),
+    ).toBe(markdownEditor);
+    fireEvent.click(screen.getByRole("button", { name: "ソース" }));
+    expect(markdownWorkspace).toHaveAttribute("data-mobile-view", "source");
+    expect(
+      EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      ),
+    ).toBe(markdownEditor);
 
     fireEvent.click(screen.getByRole("treeitem", { name: "page.html" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    const htmlWorkspace = container.querySelector(".document-workspace");
+    expect(htmlWorkspace).toHaveAttribute("data-mobile-view", "safe");
+    expect(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    ).toBeVisible();
     const frame = screen.getByTitle("HTML Safeプレビュー");
     expect(frame.getAttribute("srcdoc")).toContain("HTML安全");
     expect(frame.getAttribute("srcdoc")).not.toContain("<script");
     expect(screen.queryByRole("button", { name: /Run/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "plain.txt" }));
+    await settleEffects();
+    expect(container.querySelector(".document-workspace")).toHaveAttribute(
+      "data-mobile-view",
+      "source",
+    );
+    expect(container.querySelector(".document-preview-pane")).toBeNull();
+    expect(
+      EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      )?.state.doc.toString(),
+    ).toBe(plainSource);
   });
 
   test("routes standalone image and PDF viewers from server media type", async () => {
@@ -2373,6 +2457,7 @@ describe("App", () => {
     expect(
       screen.getByRole("img", { name: "media/photo.pdf" }),
     ).toHaveAttribute("src", "/api/v1/content?path=media%2Fphoto.pdf");
+    expect(container.querySelector(".document-preview-pane")).toBeNull();
 
     fireEvent.click(screen.getByRole("treeitem", { name: "scan.png" }));
     await settleEffects();
@@ -2381,6 +2466,7 @@ describe("App", () => {
       "data",
       "/api/v1/content?path=media%2Fscan.png",
     );
+    expect(container.querySelector(".document-preview-pane")).toBeNull();
   });
 
   test("resets image transforms when a different image opens", async () => {

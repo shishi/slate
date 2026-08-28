@@ -59,7 +59,7 @@ type OpenDocument = {
 
 type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 
-type ViewMode = "source" | "safe";
+type MobileViewMode = "source" | "safe";
 
 const audit = { actor: "user", client: "slate-web" } as const;
 const STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT = 512;
@@ -80,6 +80,10 @@ function languageFor(path: string): SourceLanguage {
   if (extension === "md" || extension === "markdown") return "markdown";
   if (extension === "html" || extension === "htm") return "html";
   return "plain";
+}
+
+function initialMobileViewMode(path: string): MobileViewMode {
+  return languageFor(path) === "html" ? "safe" : "source";
 }
 
 function viewerFor(mediaType: string | undefined): "image" | "pdf" | null {
@@ -208,7 +212,8 @@ export function App({
   const [tree, setTree] = useState<VaultTreeResponse>({ entries: [] });
   const [scan, setScan] = useState<ScanStatusResponse | null>(null);
   const [document, setDocument] = useState<OpenDocument | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>("source");
+  const [mobileViewMode, setMobileViewMode] =
+    useState<MobileViewMode>("source");
   const [treeLoading, setTreeLoading] = useState(true);
   const [fileLoading, setFileLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -470,7 +475,7 @@ export function App({
         const nextDocument = toOpenDocument(path, file);
         currentDocumentRef.current = nextDocument;
         setDocument(nextDocument);
-        setViewMode("source");
+        setMobileViewMode(initialMobileViewMode(nextDocument.path));
       } catch {
         if (
           request === selectionRequestRef.current &&
@@ -790,7 +795,7 @@ export function App({
     };
     currentDocumentRef.current = nextDocument;
     setDocument(nextDocument);
-    setViewMode("source");
+    setMobileViewMode(initialMobileViewMode(nextDocument.path));
     setNotice(`${recovered.path} に復旧内容を適用しました。`);
   };
 
@@ -887,6 +892,34 @@ export function App({
       (documentLanguage === "markdown" || documentLanguage === "html"),
   );
   const documentContentUrl = document ? contentUrl(document.path) : "";
+  const sourceEditor = document ? (
+    <SourceEditor
+      documentKey={document.sessionId}
+      key={document.sessionId}
+      language={documentLanguage}
+      onBlur={() => void flushDocument()}
+      onChange={(value) => {
+        if (sync) {
+          draftRevisionRef.current += 1;
+          void sync
+            .enqueueDraft({
+              path: document.path,
+              revision: draftRevisionRef.current,
+              baseRevision: autosave.revision,
+              content: value,
+              updatedAt: Date.now(),
+            })
+            .catch(() => undefined);
+        }
+        setDocument((current) => {
+          if (!current) return current;
+          return { ...current, value };
+        });
+      }}
+      readOnly={document.readOnly}
+      value={document.value}
+    />
+  ) : null;
 
   return (
     <div className="app-shell">
@@ -1055,15 +1088,15 @@ export function App({
             {safePreviewAvailable ? (
               <fieldset aria-label="表示モード" className="view-mode-switch">
                 <button
-                  aria-pressed={viewMode === "source"}
-                  onClick={() => setViewMode("source")}
+                  aria-pressed={mobileViewMode === "source"}
+                  onClick={() => setMobileViewMode("source")}
                   type="button"
                 >
                   ソース
                 </button>
                 <button
-                  aria-pressed={viewMode === "safe"}
-                  onClick={() => setViewMode("safe")}
+                  aria-pressed={mobileViewMode === "safe"}
+                  onClick={() => setMobileViewMode("safe")}
                   type="button"
                 >
                   Safeプレビュー
@@ -1197,39 +1230,32 @@ export function App({
             />
           ) : documentViewer === "pdf" && document ? (
             <PdfViewer contentUrl={documentContentUrl} path={document.path} />
-          ) : document &&
-            viewMode === "safe" &&
-            documentLanguage === "markdown" ? (
-            <MarkdownPreview path={document.path} source={document.value} />
-          ) : document && viewMode === "safe" && documentLanguage === "html" ? (
-            <HtmlSafePreview path={document.path} source={document.value} />
           ) : document ? (
-            <SourceEditor
-              documentKey={document.sessionId}
-              key={document.sessionId}
-              language={documentLanguage}
-              onBlur={() => void flushDocument()}
-              onChange={(value) => {
-                if (sync) {
-                  draftRevisionRef.current += 1;
-                  void sync
-                    .enqueueDraft({
-                      path: document.path,
-                      revision: draftRevisionRef.current,
-                      baseRevision: autosave.revision,
-                      content: value,
-                      updatedAt: Date.now(),
-                    })
-                    .catch(() => undefined);
-                }
-                setDocument((current) => {
-                  if (!current) return current;
-                  return { ...current, value };
-                });
-              }}
-              readOnly={document.readOnly}
-              value={document.value}
-            />
+            <section
+              className={`document-workspace ${
+                safePreviewAvailable
+                  ? "document-workspace-split"
+                  : "document-workspace-single"
+              }`}
+              data-mobile-view={mobileViewMode}
+            >
+              <div className="document-source-pane">{sourceEditor}</div>
+              {safePreviewAvailable ? (
+                <div className="document-preview-pane">
+                  {documentLanguage === "markdown" ? (
+                    <MarkdownPreview
+                      path={document.path}
+                      source={document.value}
+                    />
+                  ) : (
+                    <HtmlSafePreview
+                      path={document.path}
+                      source={document.value}
+                    />
+                  )}
+                </div>
+              ) : null}
+            </section>
           ) : (
             <p className="empty-workspace">
               Explorerからファイルを選択してください。
