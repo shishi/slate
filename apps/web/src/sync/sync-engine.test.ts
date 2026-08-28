@@ -11,6 +11,7 @@ import {
 import type { LocalVault } from "../storage/local-vault";
 import {
   type RemoteEntry,
+  type SaveResult,
   SyncEngine,
   type SyncOperation,
   type SyncTransport,
@@ -427,6 +428,139 @@ describe("SyncEngine", () => {
         expect(engine.state.conflicts).toEqual([]);
       } finally {
         releaseSave.resolve();
+        firstDatabase.close();
+        secondDatabase.close();
+        database = undefined;
+      }
+    },
+  );
+
+  test.each([
+    {
+      name: "conflict",
+      settleOld: async (): Promise<SaveResult> => ({
+        status: "conflict",
+        serverValue: "old server literal",
+        serverRevision: "server-2",
+      }),
+    },
+    {
+      name: "saved",
+      settleOld: async (): Promise<SaveResult> => ({
+        status: "saved",
+        revision: "old-saved-2",
+      }),
+    },
+    {
+      name: "failed",
+      settleOld: async (): Promise<SaveResult> => ({
+        status: "failed",
+        kind: "network",
+      }),
+    },
+    {
+      name: "transport throw",
+      settleOld: async (): Promise<SaveResult> => {
+        throw new Error("old transport crashed");
+      },
+    },
+  ])(
+    "does not return an old same-ID $name outcome to a replacement caller",
+    async ({ settleOld }) => {
+      vi.stubGlobal("navigator", {});
+      const firstDatabase = await openSlateDatabase(databaseName);
+      const secondDatabase = await openSlateDatabase(databaseName);
+      database = firstDatabase;
+      const oldSaveStarted = Promise.withResolvers<void>();
+      const releaseOldSave = Promise.withResolvers<void>();
+      const followUpRequested = Promise.withResolvers<void>();
+      const oldOperation = {
+        operationId: "reused-operation",
+        path: "old.md",
+        baseRevision: "old-1",
+        content: "old literal",
+        createdAt: 1,
+        confirmationRequired: true,
+      };
+      const blocker = {
+        operationId: "earlier-blocker",
+        path: "blocker.md",
+        baseRevision: "blocker-1",
+        content: "blocker literal",
+        createdAt: 2,
+      };
+      const replacement = {
+        ...oldOperation,
+        path: "replacement.md",
+        baseRevision: "replacement-1",
+        content: "replacement literal",
+        createdAt: 3,
+        confirmationRequired: false,
+      };
+      const attempts: string[] = [];
+      try {
+        await firstDatabase.put("pendingOperations", oldOperation);
+        const engine = new SyncEngine({
+          database: firstDatabase,
+          vault: new MemoryVault(),
+          transport: transport({
+            save: async (operation) => {
+              attempts.push(operation.content);
+              if (operation.content === oldOperation.content) {
+                oldSaveStarted.resolve();
+                await releaseOldSave.promise;
+                return settleOld();
+              }
+              if (operation.operationId === blocker.operationId) {
+                return { status: "failed", kind: "protocol" };
+              }
+              return { status: "saved", revision: "replacement-saved-2" };
+            },
+          }),
+          requestPersistence: async () => true,
+        });
+
+        const oldSynchronization = engine.synchronize();
+        await oldSaveStarted.promise;
+        const synchronize = engine.synchronize.bind(engine);
+        const synchronizeSpy = vi
+          .spyOn(engine, "synchronize")
+          .mockImplementation(() => {
+            followUpRequested.resolve();
+            return synchronize();
+          });
+        await Promise.all([
+          secondDatabase.put("pendingOperations", blocker),
+          secondDatabase.put("pendingOperations", replacement),
+        ]);
+        const replacementSynchronization = engine.synchronizeOperation(
+          replacement.operationId,
+        );
+        await followUpRequested.promise;
+        synchronizeSpy.mockRestore();
+        releaseOldSave.resolve();
+
+        await expect(replacementSynchronization).resolves.toEqual({
+          status: "retryable",
+          operationId: replacement.operationId,
+          kind: "deferred",
+        });
+        await oldSynchronization;
+        expect(attempts).toEqual([oldOperation.content, blocker.content]);
+        expect(
+          await firstDatabase.get("pendingOperations", replacement.operationId),
+        ).toEqual(replacement);
+        expect(
+          await firstDatabase.get("conflicts", replacement.operationId),
+        ).toBeUndefined();
+        expect(
+          await firstDatabase.get(
+            "settings",
+            "syncOperationOutcome:reused-operation",
+          ),
+        ).toBeUndefined();
+      } finally {
+        releaseOldSave.resolve();
         firstDatabase.close();
         secondDatabase.close();
         database = undefined;

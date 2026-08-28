@@ -23,6 +23,7 @@ import {
 } from "../storage/browser-mutation";
 import {
   DatabaseUpgradeBlockedError,
+  type DraftMutationClaim,
   type MoveIntentRecord,
   type MutationClaim,
   openSlateDatabase,
@@ -205,32 +206,89 @@ function isSameMutationClaim(
   );
 }
 
+function isMutationErrorCode(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === "move_reconciliation_pending" ||
+    value === "move_reconciliation_conflict" ||
+    value === "stale_mutation_path"
+  );
+}
+
+function isPendingMutationClaim(value: unknown): value is PendingMutationClaim {
+  if (!value || typeof value !== "object") return false;
+  const claim = value as Record<string, unknown>;
+  const payload = claim.payload;
+  if (!payload || typeof payload !== "object") return false;
+  const operation = payload as Record<string, unknown>;
+  return (
+    claim.kind === "pending" &&
+    typeof claim.claimId === "string" &&
+    typeof claim.requestedPath === "string" &&
+    typeof claim.effectivePath === "string" &&
+    typeof claim.baseRevision === "string" &&
+    (claim.moveIntentId === undefined ||
+      typeof claim.moveIntentId === "string") &&
+    isMutationErrorCode(claim.errorCode) &&
+    typeof operation.operationId === "string" &&
+    typeof operation.path === "string" &&
+    typeof operation.baseRevision === "string" &&
+    typeof operation.content === "string" &&
+    typeof operation.createdAt === "number" &&
+    (operation.confirmationRequired === undefined ||
+      typeof operation.confirmationRequired === "boolean")
+  );
+}
+
+function isDraftMutationClaim(value: unknown): value is DraftMutationClaim {
+  if (!value || typeof value !== "object") return false;
+  const claim = value as Record<string, unknown>;
+  const payload = claim.payload;
+  if (!payload || typeof payload !== "object") return false;
+  const draft = payload as Record<string, unknown>;
+  return (
+    claim.kind === "draft" &&
+    typeof claim.claimId === "string" &&
+    (claim.generation === undefined || typeof claim.generation === "number") &&
+    typeof claim.requestedPath === "string" &&
+    typeof claim.effectivePath === "string" &&
+    (claim.baseRevision === undefined ||
+      typeof claim.baseRevision === "string") &&
+    (claim.moveIntentId === undefined ||
+      typeof claim.moveIntentId === "string") &&
+    isMutationErrorCode(claim.errorCode) &&
+    typeof draft.path === "string" &&
+    typeof draft.revision === "number" &&
+    (draft.baseRevision === undefined ||
+      typeof draft.baseRevision === "string") &&
+    typeof draft.content === "string" &&
+    typeof draft.updatedAt === "number"
+  );
+}
+
 function storedMutationClaim(
   settings: SettingRecord[],
   expected: MutationClaim,
 ): MutationClaim | undefined {
-  const valueAt = (key: string) =>
+  const valueAt = (key: string): unknown =>
     settings.find((record) => record.key === key)?.value;
   if (expected.kind === "draft") {
     const value = valueAt(`mutationClaim:${expected.claimId}`);
-    return value && typeof value === "object" && value.kind === "draft"
-      ? value
-      : undefined;
+    return isDraftMutationClaim(value) ? value : undefined;
   }
   const namespaced = valueAt(
     `mutationClaim:pending:${encodeURIComponent(expected.claimId)}`,
   );
+  if (isPendingMutationClaim(namespaced)) return namespaced;
   if (
     namespaced &&
     typeof namespaced === "object" &&
+    "kind" in namespaced &&
     namespaced.kind === "pending"
-  ) {
-    return namespaced;
-  }
+  )
+    return undefined;
   const legacy = valueAt(`mutationClaim:${expected.claimId}`);
-  return legacy && typeof legacy === "object" && legacy.kind === "pending"
-    ? legacy
-    : undefined;
+  return isPendingMutationClaim(legacy) ? legacy : undefined;
 }
 
 async function retireSupersededStaleRecoveryAttempts(

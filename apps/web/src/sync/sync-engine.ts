@@ -58,6 +58,16 @@ export type OperationSynchronizationOutcome =
     }
   | { status: "pending"; operationId: string };
 
+type SettledOperationSynchronizationOutcome = Exclude<
+  OperationSynchronizationOutcome,
+  { status: "pending" }
+>;
+
+type TransientOperationOutcome = {
+  operation: PendingOperationRecord;
+  outcome: SettledOperationSynchronizationOutcome;
+};
+
 export interface SyncTransport {
   listEntries(): Promise<RemoteEntry[]>;
   readEntry(entry: RemoteEntry): Promise<string | Uint8Array>;
@@ -241,10 +251,7 @@ export class SyncEngine {
   #moveRecoveryBlocked = false;
   #synchronizing: Promise<void> | null = null;
   #synchronizationRequested = false;
-  readonly #operationOutcomes = new Map<
-    string,
-    OperationSynchronizationOutcome
-  >();
+  readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
   #state: SyncState = {
     status: "idle",
     persistentStorage: null,
@@ -406,6 +413,13 @@ export class SyncEngine {
   async operationOutcome(
     operationId: string,
   ): Promise<OperationSynchronizationOutcome | undefined> {
+    return (await this.#operationSnapshot(operationId)).outcome;
+  }
+
+  async #operationSnapshot(operationId: string): Promise<{
+    outcome: OperationSynchronizationOutcome | undefined;
+    pending: PendingOperationRecord | undefined;
+  }> {
     const transaction = this.#database.transaction(
       ["settings", "pendingOperations", "conflicts"],
       "readonly",
@@ -418,21 +432,26 @@ export class SyncEngine {
     await transaction.done;
     const saved = parseOperationReceipt(receipt?.value);
     if (saved?.operationId === operationId) {
-      return { status: "saved", ...saved };
+      return { outcome: { status: "saved", ...saved }, pending };
     }
-    if (conflict) return { status: "conflict", operationId };
-    if (pending) return { status: "pending", operationId };
-    return undefined;
+    if (conflict) {
+      return { outcome: { status: "conflict", operationId }, pending };
+    }
+    if (pending) {
+      return { outcome: { status: "pending", operationId }, pending };
+    }
+    return { outcome: undefined, pending: undefined };
   }
 
   async synchronizeOperation(
     operationId: string,
   ): Promise<Exclude<OperationSynchronizationOutcome, { status: "pending" }>> {
-    const before = await this.operationOutcome(operationId);
+    const { outcome: before, pending: expectedOperation } =
+      await this.#operationSnapshot(operationId);
     if (before?.status === "saved" || before?.status === "conflict") {
       return before;
     }
-    if (!before) {
+    if (!before || !expectedOperation) {
       return { status: "retryable", operationId, kind: "deferred" };
     }
 
@@ -442,9 +461,10 @@ export class SyncEngine {
       return after;
     }
     const explicit = this.#operationOutcomes.get(operationId);
-    return explicit?.status === "pending" || !explicit
+    return !explicit ||
+      !isSameOperationIdentity(expectedOperation, explicit.operation)
       ? { status: "retryable", operationId, kind: "deferred" }
-      : explicit;
+      : explicit.outcome;
   }
 
   async retireOperationOutcome(operationId: string): Promise<void> {
@@ -521,9 +541,12 @@ export class SyncEngine {
         result = await this.#transport.save(operation);
       } catch {
         this.#operationOutcomes.set(operation.operationId, {
-          status: "retryable",
-          operationId: operation.operationId,
-          kind: "transport",
+          operation,
+          outcome: {
+            status: "retryable",
+            operationId: operation.operationId,
+            kind: "transport",
+          },
         });
         this.#update({ status: "save_error" });
         return;
@@ -531,9 +554,12 @@ export class SyncEngine {
 
       if (result.status === "failed") {
         this.#operationOutcomes.set(operation.operationId, {
-          status: "retryable",
-          operationId: operation.operationId,
-          kind: result.kind,
+          operation,
+          outcome: {
+            status: "retryable",
+            operationId: operation.operationId,
+            kind: result.kind,
+          },
         });
         this.#update({
           status: result.kind === "network" ? "offline" : "save_error",
@@ -543,8 +569,11 @@ export class SyncEngine {
 
       if (result.status === "conflict") {
         this.#operationOutcomes.set(operation.operationId, {
-          status: "conflict",
-          operationId: operation.operationId,
+          operation,
+          outcome: {
+            status: "conflict",
+            operationId: operation.operationId,
+          },
         });
         const { content, ...operationIdentity } = operation;
         const conflict: ConflictRecord = {
@@ -620,10 +649,13 @@ export class SyncEngine {
         await transaction.done;
       });
       this.#operationOutcomes.set(operation.operationId, {
-        status: "saved",
-        operationId: operation.operationId,
-        path: operation.path,
-        revision: result.revision,
+        operation,
+        outcome: {
+          status: "saved",
+          operationId: operation.operationId,
+          path: operation.path,
+          revision: result.revision,
+        },
       });
     }
 

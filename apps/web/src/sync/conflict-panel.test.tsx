@@ -14,10 +14,15 @@ import { NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
 import {
   DatabaseUpgradeBlockedError,
+  type DraftMutationClaim,
   deleteSlateDatabase,
+  type MutationClaim,
   openSlateDatabase,
+  type PendingMutationClaim,
+  type SettingRecord,
 } from "../storage/database";
 import { ConflictPanel } from "./conflict-panel";
+import { SyncEngine } from "./sync-engine";
 import {
   BrowserSyncTransport,
   StoragePersistenceStatus,
@@ -117,6 +122,308 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
     }),
   };
 }
+
+function pendingRetirementClaim(): PendingMutationClaim {
+  return {
+    claimId: "pending-retirement-claim",
+    kind: "pending",
+    requestedPath: "pending-source.md",
+    effectivePath: "pending-effective.md",
+    baseRevision: "pending-1",
+    moveIntentId: "pending-move-1",
+    errorCode: "stale_mutation_path",
+    payload: {
+      operationId: "pending-retirement-claim",
+      path: "pending-source.md",
+      baseRevision: "pending-1",
+      content: "pending recovery literal",
+      createdAt: 17,
+      confirmationRequired: true,
+    },
+  };
+}
+
+function draftRetirementClaim(): DraftMutationClaim {
+  return {
+    claimId: "draft-retirement-claim",
+    kind: "draft",
+    generation: 17,
+    requestedPath: "draft-source.md",
+    effectivePath: "draft-effective.md",
+    baseRevision: "draft-1",
+    moveIntentId: "draft-move-1",
+    errorCode: "stale_mutation_path",
+    payload: {
+      path: "draft-source.md",
+      revision: 17,
+      baseRevision: "draft-1",
+      content: "draft recovery literal",
+      updatedAt: 17,
+    },
+  };
+}
+
+async function expectSupersededRecoveryArtifactsRetained(
+  originalClaim: MutationClaim,
+  storedClaim: unknown,
+): Promise<void> {
+  const databaseName = `slate-provider-retirement-identity-${crypto.randomUUID()}`;
+  const claimKey =
+    originalClaim.kind === "pending"
+      ? (`mutationClaim:pending:${encodeURIComponent(originalClaim.claimId)}` as const)
+      : (`mutationClaim:${originalClaim.claimId}` as const);
+  const artifactId = `stale-reapply:${originalClaim.kind}:${encodeURIComponent(originalClaim.claimId)}:superseded-artifact`;
+  const artifactPending = {
+    operationId: artifactId,
+    path: "superseded.md",
+    baseRevision: "artifact-1",
+    content: "superseded artifact literal",
+    createdAt: 1,
+    confirmationRequired: true,
+  };
+  const artifactConflict = {
+    operationId: artifactId,
+    path: artifactPending.path,
+    baseRevision: artifactPending.baseRevision,
+    localValue: artifactPending.content,
+    serverValue: "server literal",
+    serverRevision: "artifact-2",
+    createdAt: artifactPending.createdAt,
+    confirmationRequired: true,
+  };
+  const artifactReceipt = {
+    key: `syncOperationOutcome:${encodeURIComponent(artifactId)}` as const,
+    value: JSON.stringify({
+      operationId: artifactId,
+      path: artifactPending.path,
+      revision: "artifact-2",
+    }),
+  };
+  const database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: claimKey, value: originalClaim });
+  database.close();
+  vi.stubGlobal("navigator", {
+    onLine: true,
+    storage: { persist: async () => true },
+    serviceWorker: {
+      controller: {},
+      addEventListener: vi.fn(),
+      register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+    },
+  });
+  const digestStarted = Promise.withResolvers<void>();
+  const releaseDigest = Promise.withResolvers<void>();
+  const originalDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const digestSpy = vi
+    .spyOn(crypto.subtle, "digest")
+    .mockImplementation(async (algorithm, data) => {
+      digestStarted.resolve();
+      await releaseDigest.promise;
+      return originalDigest(algorithm, data);
+    });
+  const baseApi = transportApi(async () => {
+    throw new Error("unexpected save");
+  });
+  const api: BrowserApi = {
+    ...baseApi,
+    readFile: async () => {
+      throw new NetworkError(new TypeError("offline"));
+    },
+  };
+  capturedSyncServices = null;
+  const view = render(
+    <SyncProvider
+      api={api}
+      openDatabase={() => openSlateDatabase(databaseName)}
+    >
+      <RecoveryProbe />
+    </SyncProvider>,
+  );
+  const inspector = await openSlateDatabase(databaseName);
+  let recovery!: Promise<unknown>;
+  try {
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const services = capturedSyncServices as SyncServices | null;
+    if (!services) throw new Error("sync services unavailable");
+    recovery = services.recoverStaleMutation({
+      claimId: originalClaim.claimId,
+      kind: originalClaim.kind,
+      mode: "reapply",
+      destinationPath: "recovered.md",
+    });
+    await digestStarted.promise;
+    await Promise.all([
+      inspector.put("settings", {
+        key: claimKey,
+        value: storedClaim,
+      } as unknown as SettingRecord),
+      inspector.put("pendingOperations", artifactPending),
+      inspector.put("conflicts", artifactConflict),
+      inspector.put("settings", artifactReceipt),
+    ]);
+    releaseDigest.resolve();
+
+    await expect(recovery).rejects.toThrow("offline_file_unavailable");
+    expect(await inspector.get("pendingOperations", artifactId)).toEqual(
+      artifactPending,
+    );
+    expect(await inspector.get("conflicts", artifactId)).toEqual(
+      artifactConflict,
+    );
+    expect(await inspector.get("settings", artifactReceipt.key)).toEqual(
+      artifactReceipt,
+    );
+  } finally {
+    releaseDigest.resolve();
+    await Promise.allSettled([recovery ?? Promise.resolve()]);
+    digestSpy.mockRestore();
+    inspector.close();
+    view.unmount();
+    await deleteSlateDatabase(databaseName);
+  }
+}
+
+const pendingClaimIdentityChanges: ReadonlyArray<
+  readonly [string, (claim: PendingMutationClaim) => unknown]
+> = [
+  ["claimId", (claim) => ({ ...claim, claimId: "new-pending-claim" })],
+  ["kind", (claim) => ({ ...claim, kind: "draft" })],
+  [
+    "requestedPath",
+    (claim) => ({ ...claim, requestedPath: "new-requested.md" }),
+  ],
+  [
+    "effectivePath",
+    (claim) => ({ ...claim, effectivePath: "new-effective.md" }),
+  ],
+  ["baseRevision", (claim) => ({ ...claim, baseRevision: "pending-2" })],
+  ["moveIntentId", (claim) => ({ ...claim, moveIntentId: undefined })],
+  [
+    "errorCode",
+    (claim) => ({ ...claim, errorCode: "move_reconciliation_conflict" }),
+  ],
+  [
+    "payload.operationId",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, operationId: "new-operation" },
+    }),
+  ],
+  [
+    "payload.path",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, path: "new-payload.md" },
+    }),
+  ],
+  [
+    "payload.baseRevision",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, baseRevision: "payload-2" },
+    }),
+  ],
+  [
+    "payload.content",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, content: "new pending literal" },
+    }),
+  ],
+  [
+    "payload.createdAt",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, createdAt: 18 },
+    }),
+  ],
+  [
+    "payload.confirmationRequired",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, confirmationRequired: false },
+    }),
+  ],
+];
+
+const draftClaimIdentityChanges: ReadonlyArray<
+  readonly [string, (claim: DraftMutationClaim) => unknown]
+> = [
+  ["claimId", (claim) => ({ ...claim, claimId: "new-draft-claim" })],
+  ["kind", (claim) => ({ ...claim, kind: "pending" })],
+  ["generation", (claim) => ({ ...claim, generation: undefined })],
+  [
+    "requestedPath",
+    (claim) => ({ ...claim, requestedPath: "new-requested.md" }),
+  ],
+  [
+    "effectivePath",
+    (claim) => ({ ...claim, effectivePath: "new-effective.md" }),
+  ],
+  ["baseRevision", (claim) => ({ ...claim, baseRevision: undefined })],
+  ["moveIntentId", (claim) => ({ ...claim, moveIntentId: undefined })],
+  [
+    "errorCode",
+    (claim) => ({ ...claim, errorCode: "move_reconciliation_pending" }),
+  ],
+  [
+    "payload.path",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, path: "new-payload.md" },
+    }),
+  ],
+  [
+    "payload.revision",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, revision: 18 },
+    }),
+  ],
+  [
+    "payload.baseRevision",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, baseRevision: "payload-2" },
+    }),
+  ],
+  [
+    "payload.content",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, content: "new draft literal" },
+    }),
+  ],
+  [
+    "payload.updatedAt",
+    (claim) => ({
+      ...claim,
+      payload: { ...claim.payload, updatedAt: 18 },
+    }),
+  ],
+];
+
+const malformedClaimChanges: ReadonlyArray<
+  readonly [string, (claim: MutationClaim) => unknown]
+> = [
+  [
+    "required payload is missing",
+    (claim) => {
+      const { payload: _, ...withoutPayload } = claim;
+      return withoutPayload;
+    },
+  ],
+  [
+    "required payload has the wrong type",
+    (claim) => ({ ...claim, payload: 17 }),
+  ],
+  [
+    "required metadata has the wrong type",
+    (claim) => ({ ...claim, requestedPath: 17 }),
+  ],
+];
 
 describe("ConflictPanel", () => {
   test("shows both literal values without selecting a resolution", () => {
@@ -222,6 +529,35 @@ describe("StoragePersistenceStatus", () => {
 });
 
 describe("SyncProvider", () => {
+  test.each(pendingClaimIdentityChanges)(
+    "retains superseded pending recovery artifacts when only %s changed",
+    async (_field, change) => {
+      const claim = pendingRetirementClaim();
+      await expectSupersededRecoveryArtifactsRetained(claim, change(claim));
+    },
+  );
+
+  test.each(draftClaimIdentityChanges)(
+    "retains superseded draft recovery artifacts when only %s changed",
+    async (_field, change) => {
+      const claim = draftRetirementClaim();
+      await expectSupersededRecoveryArtifactsRetained(claim, change(claim));
+    },
+  );
+
+  describe.each([
+    ["pending", pendingRetirementClaim] as const,
+    ["draft", draftRetirementClaim] as const,
+  ])("malformed %s claim retirement", (_kind, createClaim) => {
+    test.each(malformedClaimChanges)(
+      "fails closed without retiring artifacts when %s",
+      async (_malformation, change) => {
+        const claim = createClaim();
+        await expectSupersededRecoveryArtifactsRetained(claim, change(claim));
+      },
+    );
+  });
+
   test("shows a blocked-upgrade recovery action and retries database initialization", async () => {
     let attempts = 0;
     const databaseName = `slate-provider-retry-${crypto.randomUUID()}`;
@@ -1032,6 +1368,172 @@ describe("SyncProvider", () => {
         secondRecovery ?? Promise.resolve(),
       ]);
       inspector.close();
+      view.unmount();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
+  test("does not consume a stale claim from an old same-ID saved outcome", async () => {
+    const databaseName = `slate-provider-outcome-identity-${crypto.randomUUID()}`;
+    const claimId = "draft:outcome-race.md";
+    const destinationPath = "recovered.md";
+    const destinationDigest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(destinationPath),
+    );
+    const destinationFingerprint = Array.from(
+      new Uint8Array(destinationDigest),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const recoveryOperationId = `stale-reapply:draft:${encodeURIComponent(claimId)}:17:${destinationFingerprint}`;
+    const staleClaim = {
+      claimId,
+      kind: "draft" as const,
+      generation: 17,
+      requestedPath: "outcome-race.md",
+      effectivePath: "outcome-race.md",
+      baseRevision: "stale-1",
+      errorCode: "stale_mutation_path" as const,
+      payload: {
+        path: "outcome-race.md",
+        revision: 17,
+        baseRevision: "stale-1",
+        content: "replacement recovery literal",
+        updatedAt: 17,
+      },
+    };
+    const oldOperation = {
+      operationId: recoveryOperationId,
+      path: destinationPath,
+      baseRevision: "target-old-1",
+      content: "old unrelated literal",
+      createdAt: 1,
+      confirmationRequired: true,
+    };
+    const blocker = {
+      operationId: "provider-outcome-blocker",
+      path: "blocker.md",
+      baseRevision: "blocker-1",
+      content: "blocker literal",
+      createdAt: 2,
+    };
+    const replacement = {
+      ...oldOperation,
+      baseRevision: "target-new-1",
+      content: staleClaim.payload.content,
+      createdAt: 3,
+    };
+    const database = await openSlateDatabase(databaseName);
+    await Promise.all([
+      database.put("settings", {
+        key: `mutationClaim:${claimId}`,
+        value: staleClaim,
+      }),
+      database.put("pendingOperations", oldOperation),
+    ]);
+    database.close();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      },
+    });
+    const oldSaveStarted = Promise.withResolvers<void>();
+    const releaseOldSave = Promise.withResolvers<void>();
+    const recoverySynchronizationStarted = Promise.withResolvers<void>();
+    const synchronizeOperation = SyncEngine.prototype.synchronizeOperation;
+    const synchronizeOperationSpy = vi
+      .spyOn(SyncEngine.prototype, "synchronizeOperation")
+      .mockImplementation(function (this: SyncEngine, operationId) {
+        if (operationId === recoveryOperationId) {
+          recoverySynchronizationStarted.resolve();
+        }
+        return synchronizeOperation.call(this, operationId);
+      });
+    const requests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const baseApi = transportApi(async (request) => {
+      requests.push(request);
+      if (request.content === oldOperation.content) {
+        oldSaveStarted.resolve();
+        await releaseOldSave.promise;
+        return {
+          operationId: request.operationId,
+          kind: "save",
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "old-saved-2",
+        };
+      }
+      if (request.operationId === blocker.operationId) {
+        throw { status: 503 };
+      }
+      return {
+        operationId: request.operationId,
+        kind: "save",
+        path: request.path,
+        replayed: false,
+        warnings: [],
+        revision: "replacement-saved-2",
+      };
+    });
+    const api: BrowserApi = {
+      ...baseApi,
+      getTree: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+    };
+    capturedSyncServices = null;
+    const view = render(
+      <SyncProvider
+        api={api}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    let recovery!: Promise<unknown>;
+    const competingDatabase = await openSlateDatabase(databaseName);
+    try {
+      await waitFor(() =>
+        expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+      );
+      const services = capturedSyncServices as SyncServices | null;
+      if (!services) throw new Error("sync services unavailable");
+      window.dispatchEvent(new Event("online"));
+      await oldSaveStarted.promise;
+      await Promise.all([
+        competingDatabase.put("pendingOperations", blocker),
+        competingDatabase.put("pendingOperations", replacement),
+      ]);
+      recovery = services.recoverStaleMutation({
+        claimId,
+        kind: "draft",
+        mode: "reapply",
+        destinationPath,
+      });
+      await recoverySynchronizationStarted.promise;
+      releaseOldSave.resolve();
+
+      await expect(recovery).rejects.toThrow("sync_save_failed");
+      expect(requests.map((request) => request.content)).toEqual([
+        oldOperation.content,
+        blocker.content,
+      ]);
+      expect(
+        await competingDatabase.get("pendingOperations", recoveryOperationId),
+      ).toEqual(replacement);
+      expect(
+        await competingDatabase.get("settings", `mutationClaim:${claimId}`),
+      ).toEqual({ key: `mutationClaim:${claimId}`, value: staleClaim });
+    } finally {
+      releaseOldSave.resolve();
+      await Promise.allSettled([recovery ?? Promise.resolve()]);
+      synchronizeOperationSpy.mockRestore();
+      competingDatabase.close();
       view.unmount();
       await deleteSlateDatabase(databaseName);
     }
