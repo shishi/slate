@@ -193,6 +193,43 @@ function parseOperationReceipt(
   }
 }
 
+async function mutationEpoch(database: SlateDatabase): Promise<number> {
+  const record = await database.get("settings", "mutationEpoch");
+  return typeof record?.value === "number" ? record.value : 0;
+}
+
+function isSameReplica(
+  left: ReplicaRecord | undefined,
+  right: ReplicaRecord | undefined,
+): boolean {
+  if (!left || !right) return left === right;
+  return (
+    left.path === right.path &&
+    left.kind === right.kind &&
+    left.revision === right.revision &&
+    left.size === right.size &&
+    left.synced === right.synced &&
+    left.lastAccessed === right.lastAccessed &&
+    left.onlineOnly === right.onlineOnly &&
+    left.entryType === right.entryType &&
+    left.hidden === right.hidden
+  );
+}
+
+function isSameOperationIdentity(
+  left: PendingOperationRecord,
+  right: PendingOperationRecord | undefined,
+): boolean {
+  return Boolean(
+    right &&
+      left.operationId === right.operationId &&
+      left.path === right.path &&
+      left.baseRevision === right.baseRevision &&
+      left.content === right.content &&
+      left.createdAt === right.createdAt,
+  );
+}
+
 export class SyncEngine {
   readonly #database: SlateDatabase;
   readonly #vault: LocalVault;
@@ -539,6 +576,14 @@ export class SyncEngine {
           ["replica", "pendingOperations", "settings"],
           "readwrite",
         );
+        const pendingOperations = transaction.objectStore("pendingOperations");
+        const currentPending = await pendingOperations.get(
+          operation.operationId,
+        );
+        const sameOperation = isSameOperationIdentity(
+          operation,
+          currentPending,
+        );
         const requests: Array<PromiseLike<unknown>> = [
           transaction.objectStore("replica").put({
             path: operation.path,
@@ -551,11 +596,11 @@ export class SyncEngine {
             entryType: current?.entryType ?? "file",
             hidden: current?.hidden,
           }),
-          transaction
-            .objectStore("pendingOperations")
-            .delete(operation.operationId),
         ];
-        if (operation.confirmationRequired) {
+        if (sameOperation) {
+          requests.push(pendingOperations.delete(operation.operationId));
+        }
+        if (sameOperation && currentPending?.confirmationRequired === true) {
           requests.push(
             transaction.objectStore("settings").put({
               key: operationOutcomeKey(operation.operationId),
@@ -725,35 +770,52 @@ export class SyncEngine {
     );
     for (const entry of entries) {
       if (protectedPaths.has(entry.path)) continue;
-      if (entry.kind !== "metadata") {
-        const content = bytes(await this.#transport.readEntry(entry));
-        try {
-          await this.#vault.write(entry.path, content);
-        } catch (error) {
-          if (!isQuotaExceeded(error)) throw error;
-          await this.evictSyncedBinaries(content.byteLength);
+      const snapshot = await this.#mutationGate.runExclusive(async () => ({
+        epoch: await mutationEpoch(this.#database),
+        replica: await this.#database.get("replica", entry.path),
+      }));
+      const content =
+        entry.kind === "metadata"
+          ? undefined
+          : bytes(await this.#transport.readEntry(entry));
+      await this.#mutationGate.runExclusive(async () => {
+        const currentEpoch = await mutationEpoch(this.#database);
+        const currentReplica = await this.#database.get("replica", entry.path);
+        if (
+          currentEpoch !== snapshot.epoch ||
+          !isSameReplica(currentReplica, snapshot.replica)
+        ) {
+          return;
+        }
+        if (content) {
           try {
             await this.#vault.write(entry.path, content);
-          } catch (retryError) {
-            if (!isQuotaExceeded(retryError)) throw retryError;
-            if (entry.kind !== "binary" && entry.kind !== "other") {
-              throw retryError;
+          } catch (error) {
+            if (!isQuotaExceeded(error)) throw error;
+            await this.evictSyncedBinaries(content.byteLength);
+            try {
+              await this.#vault.write(entry.path, content);
+            } catch (retryError) {
+              if (!isQuotaExceeded(retryError)) throw retryError;
+              if (entry.kind !== "binary" && entry.kind !== "other") {
+                throw retryError;
+              }
+              await this.#database.put("replica", {
+                ...entry,
+                synced: true,
+                lastAccessed: Date.now(),
+                onlineOnly: true,
+              });
+              return;
             }
-            await this.#database.put("replica", {
-              ...entry,
-              synced: true,
-              lastAccessed: Date.now(),
-              onlineOnly: true,
-            });
-            continue;
           }
         }
-      }
-      await this.#database.put("replica", {
-        ...entry,
-        synced: true,
-        lastAccessed: Date.now(),
-        onlineOnly: false,
+        await this.#database.put("replica", {
+          ...entry,
+          synced: true,
+          lastAccessed: Date.now(),
+          onlineOnly: false,
+        });
       });
     }
     return entries;

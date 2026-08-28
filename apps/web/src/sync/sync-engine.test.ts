@@ -2,6 +2,7 @@
 
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { createBrowserMutationGate } from "../storage/browser-mutation";
 import {
   deleteSlateDatabase,
   openSlateDatabase,
@@ -282,6 +283,82 @@ describe("SyncEngine", () => {
       operationId: "expected-operation",
     });
   });
+
+  test.each(["deleted", "replaced"] as const)(
+    "does not create a receipt or remove a %s current pending record after a stale success snapshot",
+    async (currentRecord) => {
+      vi.stubGlobal("navigator", {});
+      const firstDatabase = await openSlateDatabase(databaseName);
+      const secondDatabase = await openSlateDatabase(databaseName);
+      database = firstDatabase;
+      const saveStarted = Promise.withResolvers<void>();
+      const releaseSave = Promise.withResolvers<void>();
+      const mutationGate = createBrowserMutationGate();
+      const original = {
+        operationId: "stale-success-snapshot",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "original literal",
+        createdAt: 1,
+        confirmationRequired: true,
+      };
+      const replacement = {
+        ...original,
+        content: "replacement literal",
+        createdAt: 2,
+      };
+      try {
+        await firstDatabase.put("pendingOperations", original);
+        const engine = new SyncEngine({
+          database: firstDatabase,
+          vault: new MemoryVault(),
+          transport: transport({
+            save: async () => {
+              saveStarted.resolve();
+              await releaseSave.promise;
+              return { status: "saved", revision: "server-2" };
+            },
+          }),
+          requestPersistence: async () => true,
+          mutationGate,
+        });
+
+        const synchronize = engine.synchronize();
+        await saveStarted.promise;
+        await mutationGate.runExclusive(async () => {
+          if (currentRecord === "deleted") {
+            await secondDatabase.delete(
+              "pendingOperations",
+              original.operationId,
+            );
+          } else {
+            await secondDatabase.put("pendingOperations", replacement);
+          }
+        });
+        releaseSave.resolve();
+        await synchronize;
+
+        expect(
+          await firstDatabase.get(
+            "settings",
+            "syncOperationOutcome:stale-success-snapshot",
+          ),
+        ).toBeUndefined();
+        expect(
+          await firstDatabase.get("pendingOperations", original.operationId),
+        ).toEqual(currentRecord === "deleted" ? undefined : replacement);
+        expect(await firstDatabase.get("replica", "note.md")).toMatchObject({
+          revision: "server-2",
+          synced: true,
+        });
+      } finally {
+        releaseSave.resolve();
+        firstDatabase.close();
+        secondDatabase.close();
+        database = undefined;
+      }
+    },
+  );
 
   test.each([
     {
@@ -817,6 +894,73 @@ describe("SyncEngine", () => {
     expect(order).toEqual(["metadata", "note.md", "image.png"]);
     expect(decoder.decode(await vault.read("note.md"))).toBe("note");
     expect(engine.state.persistentStorage).toBe(true);
+  });
+
+  test("does not let a paused initial replica read overwrite a newer cross-engine synchronization", async () => {
+    const firstReadStarted = Promise.withResolvers<void>();
+    const releaseFirstRead = Promise.withResolvers<void>();
+    const vault = new MemoryVault();
+    const firstDatabase = await openSlateDatabase(databaseName);
+    const secondDatabase = await openSlateDatabase(databaseName);
+    database = firstDatabase;
+    try {
+      const firstEngine = new SyncEngine({
+        database: firstDatabase,
+        vault,
+        transport: transport({
+          listEntries: async () => [
+            {
+              path: "note.md",
+              kind: "text",
+              revision: "remote-1",
+              size: 3,
+              entryType: "file",
+              hidden: false,
+            },
+          ],
+          readEntry: async () => {
+            firstReadStarted.resolve();
+            await releaseFirstRead.promise;
+            return "old";
+          },
+        }),
+        requestPersistence: async () => true,
+      });
+      const secondEngine = new SyncEngine({
+        database: secondDatabase,
+        vault,
+        transport: transport({
+          save: async () => ({ status: "saved", revision: "remote-2" }),
+        }),
+        requestPersistence: async () => true,
+      });
+
+      const firstInitialization = firstEngine.initialize();
+      await firstReadStarted.promise;
+      await secondEngine.initialize();
+      await secondEngine.enqueue({
+        operationId: "newer-cross-engine-save",
+        path: "note.md",
+        baseRevision: "remote-1",
+        content: "new",
+      });
+      await secondEngine.synchronize();
+      expect(await secondDatabase.getAll("pendingOperations")).toEqual([]);
+
+      releaseFirstRead.resolve();
+      await firstInitialization;
+
+      expect(decoder.decode(await vault.read("note.md"))).toBe("new");
+      expect(await firstDatabase.get("replica", "note.md")).toMatchObject({
+        revision: "remote-2",
+        size: 3,
+      });
+    } finally {
+      releaseFirstRead.resolve();
+      firstDatabase.close();
+      secondDatabase.close();
+      database = undefined;
+    }
   });
 
   test("survives engine recreation and reuses one operation ID across retries", async () => {

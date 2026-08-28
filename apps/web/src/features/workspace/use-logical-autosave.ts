@@ -124,9 +124,8 @@ export function useLogicalAutosave({
           revisionRef.current = result.revision;
           if (mountedRef.current) setCurrentRevision(result.revision);
           baselineValueRef.current = savingValue;
-          if (pendingValueRef.current === savingValue) {
-            pendingValueRef.current = null;
-          }
+          pendingValueRef.current =
+            valueRef.current === savingValue ? null : valueRef.current;
         } catch (error) {
           if (generation !== generationRef.current) return statusRef.current;
           pendingValueRef.current =

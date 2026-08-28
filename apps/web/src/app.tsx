@@ -49,6 +49,7 @@ export type BrowserApi = {
 
 type OpenDocument = {
   path: string;
+  contentKey: string;
   value: string;
   revision: string;
   readOnly: boolean;
@@ -134,6 +135,7 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
   if (file.kind === "text" && file.content !== undefined) {
     return {
       path,
+      contentKey: path,
       value: file.content,
       revision: file.revision,
       readOnly: false,
@@ -145,6 +147,7 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
   }
   return {
     path,
+    contentKey: path,
     value: "",
     revision: file.revision,
     readOnly: true,
@@ -354,14 +357,13 @@ export function App({
         return { revision: result.revision };
       }
       effectiveSavePathRef.current = result.path;
-      if (result.path !== displayedPath) {
+      if (result.path !== current.path) {
+        currentDocumentRef.current = { ...current, path: result.path };
+        displayedDocumentPathRef.current = result.path;
         setDocument((current) =>
-          current?.path === displayedPath && current.value === value
-            ? {
-                ...current,
-                path: result.path,
-                revision: result.revision as string,
-              }
+          current?.path === identity.path &&
+          current.revision === identity.revision
+            ? { ...current, path: result.path }
             : current,
         );
       }
@@ -379,7 +381,7 @@ export function App({
         !fileLoading &&
         Object.keys(recoveryBusy).length === 0,
     ),
-    path: document?.path,
+    path: document?.contentKey,
     save: saveDocument,
   });
 
@@ -772,6 +774,7 @@ export function App({
     draftRevisionRef.current = 0;
     const nextDocument = {
       path: recovered.path,
+      contentKey: recovered.path,
       value: recovered.content,
       revision: recovered.revision,
       readOnly: false,
@@ -1193,8 +1196,8 @@ export function App({
             <HtmlSafePreview path={document.path} source={document.value} />
           ) : document ? (
             <SourceEditor
-              documentKey={document.path}
-              key={document.path}
+              documentKey={document.contentKey}
+              key={document.contentKey}
               language={documentLanguage}
               onBlur={() => void flushDocument()}
               onChange={(value) => {

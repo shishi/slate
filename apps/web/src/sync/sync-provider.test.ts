@@ -2083,6 +2083,118 @@ describe("createOfflineApi", () => {
     ).toBeUndefined();
   });
 
+  test("does not create a receipt from a stale confirmation snapshot after another engine accepts the operation locally", async () => {
+    vi.stubGlobal("navigator", {});
+    database = await openSlateDatabase(databaseName);
+    secondDatabase = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const gateCoordinator = new TestMutationGateCoordinator();
+    const firstSaveStarted = deferred<void>();
+    const releaseFirstSave = deferred<void>();
+    const secondSaveStarted = deferred<void>();
+    const releaseSecondSave = deferred<void>();
+    const firstGate = gateCoordinator.client();
+    const secondCommitGate = gateCoordinator.client();
+    let secondGateCalls = 0;
+    const secondGate = {
+      runExclusive: async <T>(operation: () => Promise<T>): Promise<T> => {
+        secondGateCalls += 1;
+        if (secondGateCalls === 1) return operation();
+        return secondCommitGate.runExclusive(operation);
+      },
+    };
+    const firstRemote = {
+      saveText: async () => {
+        firstSaveStarted.resolve();
+        await releaseFirstSave.promise;
+        throw new NetworkError(new TypeError("offline"));
+      },
+    } as unknown as BrowserApi;
+    const firstEngine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(firstRemote),
+      requestPersistence: async () => true,
+      mutationGate: firstGate,
+    });
+    const secondEngine = new SyncEngine({
+      database: secondDatabase,
+      vault,
+      transport: {
+        listEntries: async () => [],
+        readEntry: async () => "",
+        save: async () => {
+          secondSaveStarted.resolve();
+          await releaseSecondSave.promise;
+          return { status: "saved", revision: "server-2" };
+        },
+      },
+      requestPersistence: async () => true,
+      mutationGate: secondGate,
+    });
+    const firstApi = createOfflineApi(
+      firstRemote,
+      database,
+      vault,
+      firstEngine,
+      new DraftQueue({ database, mutationGate: firstGate }),
+      firstGate,
+    );
+
+    const localAccept = firstApi.saveText({
+      operationId: "cross-engine-confirmation",
+      actor: "user",
+      client: "slate-web",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local literal",
+    });
+    await firstSaveStarted.promise;
+    const blockerStarted = deferred<void>();
+    const releaseBlocker = deferred<void>();
+    const blocker = gateCoordinator.client().runExclusive(async () => {
+      blockerStarted.resolve();
+      await releaseBlocker.promise;
+    });
+    await blockerStarted.promise;
+    const remoteConfirmation = secondEngine.synchronize();
+    releaseFirstSave.resolve();
+    await secondSaveStarted.promise;
+
+    releaseBlocker.resolve();
+    await blocker;
+    await expect(localAccept).resolves.toMatchObject({
+      operationId: "cross-engine-confirmation",
+      revision: "server-1",
+    });
+    expect(
+      await secondDatabase.get(
+        "pendingOperations",
+        "cross-engine-confirmation",
+      ),
+    ).not.toHaveProperty("confirmationRequired");
+
+    releaseSecondSave.resolve();
+    await remoteConfirmation;
+
+    expect(
+      await secondDatabase.get(
+        "settings",
+        "syncOperationOutcome:cross-engine-confirmation",
+      ),
+    ).toBeUndefined();
+    expect(await secondDatabase.get("replica", "note.md")).toMatchObject({
+      revision: "server-2",
+      synced: true,
+    });
+    expect(
+      await secondDatabase.get(
+        "pendingOperations",
+        "cross-engine-confirmation",
+      ),
+    ).toBeUndefined();
+  });
+
   test("resumes a crash-persisted save receipt without recreating its pending operation", async () => {
     database = await openSlateDatabase(databaseName);
     await database.put("settings", {

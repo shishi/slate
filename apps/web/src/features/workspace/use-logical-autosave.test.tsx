@@ -171,6 +171,35 @@ describe("useLogicalAutosave", () => {
     ).toHaveTextContent("synced");
   });
 
+  test("resaves the old baseline when editing back to it during an in-flight save", async () => {
+    const requests: AutosaveRequest[] = [];
+    const firstSave = Promise.withResolvers<AutosaveResult>();
+    const save: Save = (request) => {
+      requests.push(request);
+      if (requests.length === 1) return firstSave.promise;
+      return Promise.resolve({ revision: "revision-3" });
+    };
+    render(<Harness save={save} />);
+    const input = screen.getByRole("textbox", { name: "content" });
+
+    fireEvent.change(input, { target: { value: "changed" } });
+    await act(async () => vi.advanceTimersByTime(500));
+    fireEvent.change(input, { target: { value: "initial" } });
+
+    await act(async () => {
+      firstSave.resolve({ revision: "revision-2" });
+      await firstSave.promise;
+    });
+
+    expect(requests).toEqual([
+      { value: "changed", revision: "revision-1" },
+      { value: "initial", revision: "revision-2" },
+    ]);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
   test("reports a conflict without replacing local text", async () => {
     render(
       <Harness

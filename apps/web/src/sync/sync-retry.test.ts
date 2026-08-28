@@ -194,7 +194,6 @@ describe("startAutomaticSync", () => {
     await engine.synchronize();
     expect(engine.state.status).toBe("offline");
     expect(attempts).toBe(1);
-    vi.useFakeTimers();
 
     stopAutomaticSync = startAutomaticSync(engine, () => true, window);
     window.dispatchEvent(new Event("online"));

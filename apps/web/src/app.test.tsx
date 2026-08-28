@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { undo } from "@codemirror/commands";
+import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -1966,6 +1966,98 @@ describe("App", () => {
       "note.md",
       "renamed.md",
     ]);
+  });
+
+  test("retargets a redirected in-flight save while preserving the following edit and editor history", async () => {
+    vi.useFakeTimers();
+    const saveRequests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const firstSave =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["saveText"]>>>();
+    const secondSave =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["saveText"]>>>();
+    const api = createApi({
+      saveText: (request) => {
+        saveRequests.push(request);
+        return saveRequests.length === 1
+          ? firstSave.promise
+          : secondSave.promise;
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "value 1" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "value 2" },
+      });
+    });
+
+    await act(async () => {
+      firstSave.resolve(
+        operationResult(
+          saveRequests[0]?.operationId ?? "missing",
+          "save",
+          "renamed.md",
+          "revision-2",
+        ),
+      );
+      await firstSave.promise;
+    });
+
+    expect(
+      screen.getByText("renamed.md", { selector: "strong" }),
+    ).toBeVisible();
+    expect(screen.getByRole("treeitem", { name: "note.md" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+    const retargetedView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    expect(retargetedView).toBe(view);
+    expect(retargetedView?.state.doc.toString()).toBe("value 2");
+    expect(undo(retargetedView as EditorView)).toBe(true);
+    expect(retargetedView?.state.doc.toString()).toBe("value 1");
+    expect(redo(retargetedView as EditorView)).toBe(true);
+    expect(retargetedView?.state.doc.toString()).toBe("value 2");
+    expect(saveRequests).toEqual([
+      expect.objectContaining({
+        path: "note.md",
+        baseRevision: "revision-1",
+        content: "value 1",
+      }),
+      expect.objectContaining({
+        path: "renamed.md",
+        baseRevision: "revision-2",
+        content: "value 2",
+      }),
+    ]);
+
+    await act(async () => {
+      secondSave.resolve(
+        operationResult(
+          saveRequests[1]?.operationId ?? "missing",
+          "save",
+          "renamed.md",
+          "revision-3",
+        ),
+      );
+      await secondSave.promise;
+    });
+
+    expect(view.state.doc.toString()).toBe("value 2");
+    expect(screen.getByText("同期済み")).toBeVisible();
   });
 
   test("surfaces an initial replica quota failure", () => {
