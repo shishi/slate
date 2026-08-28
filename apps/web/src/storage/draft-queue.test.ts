@@ -73,6 +73,45 @@ describe("DraftQueue", () => {
     database.close();
   });
 
+  test("durably registers literal draft content before waiting for the browser-wide lock", async () => {
+    const database = await openTestDatabase();
+    const lockRequested = Promise.withResolvers<void>();
+    const lockFinished = Promise.withResolvers<void>();
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: () => {
+          lockRequested.resolve();
+          return lockFinished.promise;
+        },
+      },
+    });
+    const queue = new DraftQueue({ database });
+    const draft = {
+      ...snapshot(1),
+      baseRevision: "revision-1",
+      content: "recoverable literal",
+    };
+
+    const write = queue.enqueue(draft);
+    await lockRequested.promise;
+
+    expect(await database.getAll("settings")).toEqual([
+      expect.objectContaining({
+        key: expect.stringMatching(/^mutationClaim:/),
+        value: expect.objectContaining({
+          kind: "draft",
+          requestedPath: "note.md",
+          effectivePath: "note.md",
+          payload: draft,
+        }),
+      }),
+    ]);
+
+    lockFinished.reject(new Error("stop after claim assertion"));
+    await expect(write).rejects.toThrow("stop after claim assertion");
+    database.close();
+  });
+
   test("fallback clients serialize drafts and release the gate after a throw", async () => {
     vi.stubGlobal("navigator", {});
     const database = await openTestDatabase();
@@ -142,6 +181,91 @@ describe("DraftQueue", () => {
     database.close();
   });
 
+  test("retires a legacy completed redirect when the old path is recreated with identical content", async () => {
+    vi.stubGlobal("navigator", {});
+    const database = await openTestDatabase();
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "same-content-hash",
+      size: 12,
+      synced: true,
+      lastAccessed: 2,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("moveIntents", {
+      operationId: "legacy-completed-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "same-content-hash",
+      createdAt: 1,
+      status: "completed",
+      mappings: [
+        {
+          sourcePath: "note.md",
+          destinationPath: "renamed.md",
+          baseRevision: "same-content-hash",
+        },
+      ],
+    });
+    const queue = new DraftQueue({ database });
+    const recreated = {
+      ...snapshot(2),
+      baseRevision: "same-content-hash",
+      content: "identical bytes",
+    };
+
+    await queue.enqueue(recreated);
+
+    expect(await database.get("drafts", "note.md")).toEqual(recreated);
+    expect(await database.get("drafts", "renamed.md")).toBeUndefined();
+    expect(
+      await database.get("moveIntents", "legacy-completed-move"),
+    ).toBeUndefined();
+    database.close();
+  });
+
+  test("keeps a post-move stale writer recoverable without recreating the old path", async () => {
+    vi.stubGlobal("navigator", {});
+    const database = await openTestDatabase();
+    await database.put("settings", { key: "mutationEpoch", value: 2 });
+    const statuses: DraftStatus[] = [];
+    const queue = new DraftQueue({
+      database,
+      onStatus: (status) => statuses.push(status),
+    });
+
+    await expect(
+      queue.enqueue({
+        ...snapshot(2),
+        baseRevision: "same-content-hash",
+        content: "literal from a stale tab",
+      }),
+    ).rejects.toThrow("stale_mutation_path");
+
+    expect(await database.get("drafts", "note.md")).toBeUndefined();
+    expect(statuses).toEqual(["draft_saving", "stale_path_error"]);
+    expect(
+      (await database.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({
+          requestedPath: "note.md",
+          payload: expect.objectContaining({
+            content: "literal from a stale tab",
+          }),
+        }),
+      }),
+    ]);
+    database.close();
+  });
+
   test("commits the active revision and coalesced latest revision with one writer", async () => {
     const database = await openTestDatabase();
     const committed: number[] = [];
@@ -207,6 +331,8 @@ describe("DraftQueue", () => {
   test("distinguishes a quota failure from other draft errors", async () => {
     const database = await openTestDatabase();
     const statuses: DraftStatus[] = [];
+    const existing = { ...snapshot(0), content: "existing recovery draft" };
+    await database.put("drafts", existing);
     const queue = new DraftQueue({
       database,
       onStatus: (status) => statuses.push(status),
@@ -220,6 +346,7 @@ describe("DraftQueue", () => {
     });
 
     expect(statuses).toEqual(["draft_saving", "quota_error"]);
+    expect(await database.get("drafts", "note.md")).toEqual(existing);
     database.close();
   });
 });

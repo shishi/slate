@@ -725,6 +725,13 @@ export function App({
               >
                 容量エラー
               </output>
+            ) : sync?.draftStatus === "stale_path_error" ? (
+              <output
+                aria-live="polite"
+                className="save-state save-state-error"
+              >
+                移動前の編集を復旧用に保持しました。ファイルを開き直してください。
+              </output>
             ) : sync?.draftStatus === "draft_error" ? (
               <output
                 aria-live="polite"

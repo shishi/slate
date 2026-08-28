@@ -33,10 +33,49 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
   serverRevision: string;
 };
 
-export type SettingRecord = {
-  key: "persistentStorage";
-  value: boolean;
+export type DraftMutationClaim = {
+  claimId: string;
+  kind: "draft";
+  requestedPath: string;
+  effectivePath: string;
+  baseRevision?: string;
+  moveIntentId?: string;
+  errorCode?:
+    | "move_reconciliation_pending"
+    | "move_reconciliation_conflict"
+    | "stale_mutation_path";
+  payload: DraftSnapshot;
 };
+
+export type PendingMutationClaim = {
+  claimId: string;
+  kind: "pending";
+  requestedPath: string;
+  effectivePath: string;
+  baseRevision: string;
+  moveIntentId?: string;
+  errorCode?:
+    | "move_reconciliation_pending"
+    | "move_reconciliation_conflict"
+    | "stale_mutation_path";
+  payload: PendingOperationRecord;
+};
+
+export type MutationClaim = DraftMutationClaim | PendingMutationClaim;
+
+export type SettingRecord =
+  | {
+      key: "persistentStorage";
+      value: boolean;
+    }
+  | {
+      key: `mutationClaim:${string}`;
+      value: MutationClaim;
+    }
+  | {
+      key: "mutationEpoch";
+      value: number;
+    };
 
 export type MoveRedirectMapping = {
   sourcePath: string;
@@ -85,8 +124,19 @@ export interface SlateDatabaseSchema extends DBSchema {
 
 export type SlateDatabase = IDBPDatabase<SlateDatabaseSchema>;
 
+export class DatabaseUpgradeBlockedError extends Error {
+  constructor() {
+    super("database_upgrade_blocked");
+  }
+}
+
 export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
-  return openDB<SlateDatabaseSchema>(name, 3, {
+  let blockedError: DatabaseUpgradeBlockedError | undefined;
+  let rejectBlocked!: (error: DatabaseUpgradeBlockedError) => void;
+  const blocked = new Promise<never>((_resolve, reject) => {
+    rejectBlocked = reject;
+  });
+  const opening = openDB<SlateDatabaseSchema>(name, 3, {
     upgrade(database, oldVersion) {
       if (oldVersion < 1) {
         database.createObjectStore("drafts", { keyPath: "path" });
@@ -103,7 +153,21 @@ export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
         database.createObjectStore("moveIntents", { keyPath: "operationId" });
       }
     },
+    blocked() {
+      blockedError = new DatabaseUpgradeBlockedError();
+      rejectBlocked(blockedError);
+    },
+    blocking(_currentVersion, _blockedVersion, event) {
+      (event.target as IDBDatabase | null)?.close();
+    },
   });
+  void opening.then(
+    (database) => {
+      if (blockedError) database.close();
+    },
+    () => undefined,
+  );
+  return Promise.race([opening, blocked]);
 }
 
 export async function deleteSlateDatabase(name = "slate"): Promise<void> {

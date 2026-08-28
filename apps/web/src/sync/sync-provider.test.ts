@@ -4,6 +4,7 @@ import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { browserApi, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
+import { registerDraftMutationClaim } from "../storage/browser-mutation";
 import {
   deleteSlateDatabase,
   openSlateDatabase,
@@ -177,6 +178,78 @@ describe("createOfflineApi", () => {
     ).toBeUndefined();
   });
 
+  test("refuses a move when an earlier writer has registered a durable claim before acquiring the gate", async () => {
+    database = await openSlateDatabase(databaseName);
+    secondDatabase = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const gateCoordinator = new TestMutationGateCoordinator();
+    let moveCalls = 0;
+    const remote = {
+      moveEntry: async () => {
+        moveCalls += 1;
+        return {
+          operationId: "must-be-blocked",
+          kind: "move" as const,
+          path: "note.md",
+          destinationPath: "renamed.md",
+          replayed: false,
+          warnings: [],
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "revision-1",
+      size: 12,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    const moveGate = gateCoordinator.client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: moveGate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: moveGate }),
+      moveGate,
+    );
+    const claim = await registerDraftMutationClaim(secondDatabase, {
+      path: "note.md",
+      revision: 2,
+      baseRevision: "revision-1",
+      content: "registered before move",
+      updatedAt: 2,
+    });
+
+    await expect(
+      api.moveEntry({
+        operationId: "must-be-blocked",
+        actor: "user",
+        client: "slate-web",
+        sourcePath: "note.md",
+        destinationPath: "renamed.md",
+        baseRevision: "revision-1",
+      }),
+    ).rejects.toThrow("move_blocked_by_unsynced_work");
+    expect(moveCalls).toBe(0);
+    expect(
+      await secondDatabase.get("settings", `mutationClaim:${claim.claimId}`),
+    ).toMatchObject({
+      value: { payload: { content: "registered before move" } },
+    });
+  });
+
   test("serializes a cross-tab move with draft and pending writers and redirects recoverable content", async () => {
     database = await openSlateDatabase(databaseName);
     secondDatabase = await openSlateDatabase(databaseName);
@@ -327,6 +400,149 @@ describe("createOfflineApi", () => {
     expect(new TextDecoder().decode(await vault.read("renamed.md"))).toBe(
       "pending during move",
     );
+  });
+
+  test("hands multiple directory descendants to the destination without matching a sibling prefix", async () => {
+    database = await openSlateDatabase(databaseName);
+    secondDatabase = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const moveStarted = deferred<void>();
+    const finishMove = deferred<void>();
+    const remote = {
+      moveEntry: async () => {
+        moveStarted.resolve();
+        await finishMove.promise;
+        return {
+          operationId: "directory-handoff",
+          kind: "move" as const,
+          path: "notes",
+          destinationPath: "archive",
+          replayed: false,
+          warnings: [],
+        };
+      },
+    } as unknown as BrowserApi;
+    for (const replica of [
+      {
+        path: "notes",
+        kind: "metadata" as const,
+        revision: "directory",
+        size: 0,
+        entryType: "directory" as const,
+      },
+      {
+        path: "notes/a.md",
+        kind: "text" as const,
+        revision: "revision-a",
+        size: 1,
+        entryType: "file" as const,
+      },
+      {
+        path: "notes/deep/b.md",
+        kind: "text" as const,
+        revision: "revision-b",
+        size: 1,
+        entryType: "file" as const,
+      },
+      {
+        path: "notes-old/sibling.md",
+        kind: "text" as const,
+        revision: "revision-sibling",
+        size: 1,
+        entryType: "file" as const,
+      },
+    ]) {
+      await database.put("replica", {
+        ...replica,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        hidden: false,
+      });
+    }
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+
+    const move = api.moveEntry({
+      operationId: "directory-handoff",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "notes",
+      destinationPath: "archive",
+    });
+    await moveStarted.promise;
+    const claims = await Promise.all([
+      registerDraftMutationClaim(secondDatabase, {
+        path: "notes/a.md",
+        revision: 2,
+        baseRevision: "revision-a",
+        content: "literal a",
+        updatedAt: 2,
+      }),
+      registerDraftMutationClaim(secondDatabase, {
+        path: "notes/deep/b.md",
+        revision: 3,
+        baseRevision: "revision-b",
+        content: "literal b",
+        updatedAt: 3,
+      }),
+      registerDraftMutationClaim(secondDatabase, {
+        path: "notes-old/sibling.md",
+        revision: 4,
+        baseRevision: "revision-sibling",
+        content: "literal sibling",
+        updatedAt: 4,
+      }),
+    ]);
+
+    expect(claims.map((claim) => claim.effectivePath)).toEqual([
+      "archive/a.md",
+      "archive/deep/b.md",
+      "notes-old/sibling.md",
+    ]);
+    finishMove.resolve();
+    await move;
+
+    database.close();
+    secondDatabase.close();
+    database = undefined;
+    secondDatabase = await openSlateDatabase(databaseName);
+    const recreated = new SyncEngine({
+      database: secondDatabase,
+      vault,
+      transport: {
+        listEntries: async () => [],
+        readEntry: async () => "",
+        save: async () => ({ status: "saved", revision: "unused" }),
+      },
+      requestPersistence: async () => true,
+    });
+    await recreated.initialize();
+
+    expect(
+      (await secondDatabase.getAll("pendingOperations"))
+        .map((operation) => operation.path)
+        .sort(),
+    ).toEqual(["archive/a.md", "archive/deep/b.md", "notes-old/sibling.md"]);
+    expect(
+      (await secondDatabase.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([]);
   });
 
   test("releases the cross-tab gate and removes a redirect intent when the remote move fails", async () => {
@@ -523,7 +739,7 @@ describe("createOfflineApi", () => {
     expect(moveCalls).toBe(2);
     expect(
       await secondDatabase.get("moveIntents", "ambiguous-move"),
-    ).toMatchObject({ status: "completed" });
+    ).toBeUndefined();
 
     database.close();
     secondDatabase.close();
@@ -549,6 +765,11 @@ describe("createOfflineApi", () => {
     expect(new TextDecoder().decode(await vault.read("renamed.md"))).toBe(
       "literal during disconnect",
     );
+    expect(
+      (await secondDatabase.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([]);
   });
 
   test("replays a source-only moving intent with the same operation ID", async () => {
@@ -647,9 +868,9 @@ describe("createOfflineApi", () => {
     expect(moveRequests).toEqual([
       { operationId: "interrupted-move", sourcePath: "note.md" },
     ]);
-    expect(await database.get("moveIntents", "interrupted-move")).toMatchObject(
-      { status: "completed" },
-    );
+    expect(
+      await database.get("moveIntents", "interrupted-move"),
+    ).toBeUndefined();
     expect(await database.get("replica", "note.md")).toBeUndefined();
     expect(await database.get("replica", "renamed.md")).toMatchObject({
       revision: "revision-1",
@@ -727,7 +948,7 @@ describe("createOfflineApi", () => {
     expect(moveCalls).toBe(0);
     expect(
       await database.get("moveIntents", "cache-interrupted"),
-    ).toMatchObject({ status: "completed" });
+    ).toBeUndefined();
     expect(await vault.read("note.md")).toBeUndefined();
     expect(new TextDecoder().decode(await vault.read("renamed.md"))).toBe(
       "cached value",
@@ -821,6 +1042,21 @@ describe("createOfflineApi", () => {
         content: "literal conflict recovery",
       });
       expect(await database.get("drafts", "renamed.md")).toBeUndefined();
+      expect(
+        (await database.getAll("settings")).filter((record) =>
+          record.key.startsWith("mutationClaim:"),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          value: expect.objectContaining({
+            requestedPath: "note.md",
+            effectivePath: "note.md",
+            payload: expect.objectContaining({
+              content: "literal conflict recovery",
+            }),
+          }),
+        }),
+      ]);
     },
   );
 
@@ -1234,6 +1470,359 @@ describe("createOfflineApi", () => {
     await expect(api.readFile("journey.md")).rejects.toThrow(
       "offline_file_unavailable",
     );
+  });
+
+  test("refetches a tree response that became stale while another tab moved its path", async () => {
+    database = await openSlateDatabase(databaseName);
+    secondDatabase = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const gates = new TestMutationGateCoordinator();
+    const staleTreeStarted = deferred<void>();
+    const releaseStaleTree = deferred<void>();
+    let remotePath = "note.md";
+    let firstTree = true;
+    const remote = {
+      getTree: async () => {
+        if (firstTree) {
+          firstTree = false;
+          staleTreeStarted.resolve();
+          await releaseStaleTree.promise;
+          return {
+            entries: [
+              {
+                path: "note.md",
+                type: "file" as const,
+                hidden: false,
+                size: 12,
+              },
+            ],
+          };
+        }
+        return {
+          entries: [
+            {
+              path: remotePath,
+              type: "file" as const,
+              hidden: false,
+              size: 12,
+            },
+          ],
+        };
+      },
+      moveEntry: async (request: { destinationPath: string }) => {
+        remotePath = request.destinationPath;
+        return {
+          operationId: "tree-race-move",
+          kind: "move" as const,
+          path: "note.md",
+          destinationPath: remotePath,
+          replayed: false,
+          warnings: [],
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "revision-1",
+      size: 12,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await vault.write("note.md", new TextEncoder().encode("server value"));
+    const readerGate = gates.client();
+    const moverGate = gates.client();
+    const readerEngine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: readerGate,
+    });
+    const moverEngine = new SyncEngine({
+      database: secondDatabase,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: moverGate,
+    });
+    const reader = createOfflineApi(
+      remote,
+      database,
+      vault,
+      readerEngine,
+      new DraftQueue({ database, mutationGate: readerGate }),
+      readerGate,
+    );
+    const mover = createOfflineApi(
+      remote,
+      secondDatabase,
+      vault,
+      moverEngine,
+      new DraftQueue({ database: secondDatabase, mutationGate: moverGate }),
+      moverGate,
+    );
+
+    const staleRead = reader.getTree();
+    await staleTreeStarted.promise;
+    await mover.moveEntry({
+      operationId: "tree-race-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "revision-1",
+    });
+    releaseStaleTree.resolve();
+
+    await expect(staleRead).resolves.toEqual({
+      entries: [
+        {
+          path: "renamed.md",
+          type: "file",
+          hidden: false,
+          size: 12,
+        },
+      ],
+    });
+    expect(await database.get("replica", "note.md")).toBeUndefined();
+    expect(await database.get("replica", "renamed.md")).toBeDefined();
+    expect(await vault.read("note.md")).toBeUndefined();
+    expect(await vault.read("renamed.md")).toBeDefined();
+  });
+
+  test("discards a stale file response instead of resurrecting a moved source path", async () => {
+    database = await openSlateDatabase(databaseName);
+    secondDatabase = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const gates = new TestMutationGateCoordinator();
+    const staleFileStarted = deferred<void>();
+    const releaseStaleFile = deferred<void>();
+    let remotePath = "note.md";
+    let firstFile = true;
+    const remote = {
+      getTree: async () => ({
+        entries: [
+          {
+            path: remotePath,
+            type: "file" as const,
+            hidden: false,
+            size: 12,
+          },
+        ],
+      }),
+      readFile: async (path: string) => {
+        if (firstFile) {
+          firstFile = false;
+          staleFileStarted.resolve();
+          await releaseStaleFile.promise;
+          return {
+            kind: "text" as const,
+            content: "stale response",
+            revision: "revision-1",
+            size: 14,
+            encoding: "utf-8" as const,
+            bom: false,
+            newline: "lf" as const,
+          };
+        }
+        if (path !== remotePath) throw new Error("not_found");
+        throw new Error("second response not needed");
+      },
+      moveEntry: async (request: { destinationPath: string }) => {
+        remotePath = request.destinationPath;
+        return {
+          operationId: "file-race-move",
+          kind: "move" as const,
+          path: "note.md",
+          destinationPath: remotePath,
+          replayed: false,
+          warnings: [],
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "revision-1",
+      size: 12,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await vault.write("note.md", new TextEncoder().encode("server value"));
+    const readerGate = gates.client();
+    const moverGate = gates.client();
+    const readerEngine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: readerGate,
+    });
+    const moverEngine = new SyncEngine({
+      database: secondDatabase,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: moverGate,
+    });
+    const reader = createOfflineApi(
+      remote,
+      database,
+      vault,
+      readerEngine,
+      new DraftQueue({ database, mutationGate: readerGate }),
+      readerGate,
+    );
+    const mover = createOfflineApi(
+      remote,
+      secondDatabase,
+      vault,
+      moverEngine,
+      new DraftQueue({ database: secondDatabase, mutationGate: moverGate }),
+      moverGate,
+    );
+
+    const staleRead = reader.readFile("note.md");
+    await staleFileStarted.promise;
+    await mover.moveEntry({
+      operationId: "file-race-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "revision-1",
+    });
+    releaseStaleFile.resolve();
+
+    await expect(staleRead).rejects.toThrow("offline_file_unavailable");
+    expect(await database.get("replica", "note.md")).toBeUndefined();
+    expect(await database.get("replica", "renamed.md")).toBeDefined();
+    expect(await vault.read("note.md")).toBeUndefined();
+    expect(await vault.read("renamed.md")).toBeDefined();
+  });
+
+  test("cleans up and reports the effective destination after saving through a completed move redirect", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const savedPaths: string[] = [];
+    const remote = {
+      getTree: async () => ({
+        entries: [
+          {
+            path: "renamed.md",
+            type: "file" as const,
+            hidden: false,
+            size: 15,
+          },
+        ],
+      }),
+      readFile: async () => ({
+        kind: "text" as const,
+        content: "edited literal",
+        revision: "revision-2",
+        size: 15,
+        encoding: "utf-8" as const,
+        bom: false,
+        newline: "lf" as const,
+      }),
+      saveText: async (request: { operationId: string; path: string }) => {
+        savedPaths.push(request.path);
+        return {
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "revision-2",
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "renamed.md",
+      kind: "text",
+      revision: "revision-1",
+      size: 12,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("drafts", {
+      path: "renamed.md",
+      revision: 2,
+      baseRevision: "revision-1",
+      content: "edited literal",
+      updatedAt: 2,
+    });
+    await database.put("moveIntents", {
+      operationId: "completed-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "revision-1",
+      createdAt: 1,
+      status: "completed",
+      mappings: [
+        {
+          sourcePath: "note.md",
+          destinationPath: "renamed.md",
+          baseRevision: "revision-1",
+        },
+      ],
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(
+      api.saveText({
+        operationId: "save-after-move",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "revision-1",
+        content: "edited literal",
+      }),
+    ).resolves.toMatchObject({
+      path: "renamed.md",
+      revision: "revision-2",
+    });
+    expect(savedPaths).toEqual(["renamed.md"]);
+    expect(await database.get("drafts", "note.md")).toBeUndefined();
+    expect(await database.get("drafts", "renamed.md")).toBeUndefined();
+    expect(await database.get("moveIntents", "completed-move")).toBeUndefined();
+
+    database.close();
+    database = await openSlateDatabase(databaseName);
+    const recreated = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    await recreated.initialize();
+
+    expect(recreated.state.pendingCount).toBe(0);
+    expect(await database.getAll("pendingOperations")).toEqual([]);
   });
 
   test("rejects a server save failure without losing pending work or its operation ID", async () => {

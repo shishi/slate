@@ -2,14 +2,20 @@
 
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { BrowserApi } from "../app";
 import {
   deleteSlateDatabase,
   openSlateDatabase,
   type SlateDatabase,
 } from "../storage/database";
+import { DraftQueue } from "../storage/draft-queue";
 import type { LocalVault } from "../storage/local-vault";
 import { SyncEngine, type SyncTransport } from "./sync-engine";
-import { startAutomaticSync } from "./sync-provider";
+import {
+  BrowserSyncTransport,
+  createOfflineApi,
+  startAutomaticSync,
+} from "./sync-provider";
 
 const databaseName = "slate-sync-retry-test";
 let database: SlateDatabase | undefined;
@@ -159,5 +165,91 @@ describe("startAutomaticSync", () => {
     expect(attempts).toBe(0);
     expect(engine.state.pendingCount).toBe(1);
     expect(engine.state.status).toBe("save_error");
+  });
+
+  test("retries pending work after move reconciliation clears its save_error", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let saveAttempts = 0;
+    const remote = {
+      getTree: async () => ({
+        entries: [
+          {
+            path: "renamed.md",
+            type: "file" as const,
+            hidden: false,
+            size: 17,
+          },
+        ],
+      }),
+      readFile: async () => ({
+        kind: "text" as const,
+        content: "server literal",
+        revision: "server-1",
+        size: 14,
+        encoding: "utf-8" as const,
+        bom: false,
+        newline: "lf" as const,
+      }),
+      saveText: async (request: { operationId: string; path: string }) => {
+        saveAttempts += 1;
+        return {
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-2",
+        };
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    await engine.initialize();
+    await engine.enqueue({
+      operationId: "retry-after-recovery",
+      path: "renamed.md",
+      baseRevision: "server-1",
+      content: "recoverable literal",
+    });
+    await database.put("moveIntents", {
+      operationId: "recover-before-retry",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "server-1",
+      createdAt: 1,
+      status: "moving",
+      mappings: [
+        {
+          sourcePath: "note.md",
+          destinationPath: "renamed.md",
+          baseRevision: "server-1",
+        },
+      ],
+    });
+    await engine.synchronize();
+    expect(engine.state.status).toBe("save_error");
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await api.getTree();
+    vi.useFakeTimers();
+    stopAutomaticSync = startAutomaticSync(engine, () => true, window);
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(saveAttempts).toBe(1);
+    expect(engine.state).toMatchObject({ status: "synced", pendingCount: 0 });
   });
 });

@@ -18,8 +18,11 @@ import {
   createBrowserMutationGate,
 } from "../storage/browser-mutation";
 import {
+  DatabaseUpgradeBlockedError,
   type MoveIntentRecord,
+  type MutationClaim,
   openSlateDatabase,
+  type SettingRecord,
   type SlateDatabase,
 } from "../storage/database";
 import {
@@ -174,6 +177,20 @@ async function cacheTree(
     ),
     ...(await database.getAll("conflicts")).map((conflict) => conflict.path),
   ]);
+  for (const record of await database.getAll("settings")) {
+    const claim = mutationClaim(record);
+    if (!claim) continue;
+    protectedPaths.add(claim.requestedPath);
+    protectedPaths.add(claim.effectivePath);
+  }
+  for (const intent of await database.getAll("moveIntents")) {
+    protectedPaths.add(intent.sourcePath);
+    protectedPaths.add(intent.destinationPath);
+    for (const mapping of intent.mappings) {
+      protectedPaths.add(mapping.sourcePath);
+      protectedPaths.add(mapping.destinationPath);
+    }
+  }
   for (const path of [...protectedPaths]) {
     const segments = path.split("/");
     for (let index = 1; index < segments.length; index += 1) {
@@ -249,30 +266,53 @@ async function moveCachedEntries(
   }
 }
 
-async function hasUnsyncedWorkAtOrBelow(
-  database: SlateDatabase,
-  source: string,
-): Promise<boolean> {
-  const transaction = database.transaction(
-    ["drafts", "pendingOperations", "conflicts"],
-    "readonly",
-  );
-  const [drafts, pendingOperations, conflicts] = await Promise.all([
-    transaction.objectStore("drafts").getAll(),
-    transaction.objectStore("pendingOperations").getAll(),
-    transaction.objectStore("conflicts").getAll(),
-  ]);
-  await transaction.done;
-  return [...drafts, ...pendingOperations, ...conflicts].some((record) =>
-    isPathAtOrBelow(record.path, source),
-  );
+function mutationClaim(record: SettingRecord): MutationClaim | undefined {
+  return record.key.startsWith("mutationClaim:") &&
+    typeof record.value === "object"
+    ? record.value
+    : undefined;
 }
 
 async function createMoveIntent(
   database: SlateDatabase,
   request: Parameters<BrowserApi["moveEntry"]>[0],
 ): Promise<MoveIntentRecord> {
-  const mappings = (await database.getAll("replica"))
+  const transaction = database.transaction(
+    [
+      "drafts",
+      "pendingOperations",
+      "conflicts",
+      "settings",
+      "replica",
+      "moveIntents",
+    ],
+    "readwrite",
+  );
+  const [drafts, pendingOperations, conflicts, settings, replicas] =
+    await Promise.all([
+      transaction.objectStore("drafts").getAll(),
+      transaction.objectStore("pendingOperations").getAll(),
+      transaction.objectStore("conflicts").getAll(),
+      transaction.objectStore("settings").getAll(),
+      transaction.objectStore("replica").getAll(),
+    ]);
+  const claims = settings.flatMap((record) => {
+    const claim = mutationClaim(record);
+    return claim ? [claim] : [];
+  });
+  const hasUnsyncedWork = [
+    ...drafts.map((record) => record.path),
+    ...pendingOperations.map((record) => record.path),
+    ...conflicts.map((record) => record.path),
+    ...claims.flatMap((claim) => [claim.requestedPath, claim.effectivePath]),
+  ].some((path) => isPathAtOrBelow(path, request.sourcePath));
+  if (hasUnsyncedWork) {
+    await transaction.done;
+    throw new Error("move_blocked_by_unsynced_work");
+  }
+  const epoch = settings.find((record) => record.key === "mutationEpoch");
+  const nextEpoch = typeof epoch?.value === "number" ? epoch.value + 1 : 1;
+  const mappings = replicas
     .filter(
       (entry) =>
         entry.entryType === "file" &&
@@ -287,7 +327,7 @@ async function createMoveIntent(
       ),
       baseRevision: entry.revision,
     }));
-  return {
+  const intent: MoveIntentRecord = {
     operationId: request.operationId,
     actor: request.actor,
     client: request.client,
@@ -298,6 +338,69 @@ async function createMoveIntent(
     status: "moving",
     mappings,
   };
+  await transaction
+    .objectStore("settings")
+    .put({ key: "mutationEpoch", value: nextEpoch });
+  await transaction.objectStore("moveIntents").put(intent);
+  await transaction.done;
+  return intent;
+}
+
+async function completeMoveIntent(
+  database: SlateDatabase,
+  intent: MoveIntentRecord,
+): Promise<void> {
+  const completion = database.transaction(
+    ["settings", "moveIntents"],
+    "readwrite",
+  );
+  const epoch = await completion.objectStore("settings").get("mutationEpoch");
+  await completion.objectStore("settings").put({
+    key: "mutationEpoch",
+    value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+  });
+  await completion
+    .objectStore("moveIntents")
+    .put({ ...intent, status: "completed" });
+  await completion.done;
+  const transaction = database.transaction(
+    ["settings", "moveIntents"],
+    "readwrite",
+  );
+  await transaction.objectStore("settings").getAll();
+  await transaction.objectStore("moveIntents").delete(intent.operationId);
+  await transaction.done;
+}
+
+async function rollBackMoveClaims(
+  database: SlateDatabase,
+  intent: MoveIntentRecord,
+): Promise<void> {
+  const transaction = database.transaction(
+    ["settings", "moveIntents"],
+    "readwrite",
+  );
+  const settings = transaction.objectStore("settings");
+  const epoch = await settings.get("mutationEpoch");
+  await settings.put({
+    key: "mutationEpoch",
+    value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+  });
+  for (const record of await settings.getAll()) {
+    const claim = mutationClaim(record);
+    if (claim?.moveIntentId !== intent.operationId) continue;
+    await settings.put({
+      key: `mutationClaim:${claim.claimId}`,
+      value: {
+        ...claim,
+        effectivePath: claim.requestedPath,
+        moveIntentId: undefined,
+        errorCode: undefined,
+      },
+    });
+  }
+  await transaction.objectStore("moveIntents").delete(intent.operationId);
+  await transaction.done;
 }
 
 function treeContainsPath(tree: VaultTreeResponse, path: string): boolean {
@@ -343,10 +446,7 @@ async function reconcileMoveIntents(
         intent.sourcePath,
         intent.destinationPath,
       );
-      await database.put("moveIntents", {
-        ...intent,
-        status: "completed",
-      });
+      await completeMoveIntent(database, intent);
     }
   });
 }
@@ -375,6 +475,29 @@ async function cacheFile(
   });
 }
 
+async function mutationEpoch(database: SlateDatabase): Promise<number> {
+  const record = await database.get("settings", "mutationEpoch");
+  return typeof record?.value === "number" ? record.value : 0;
+}
+
+async function fetchAndCacheCoherently<T>(
+  database: SlateDatabase,
+  mutationGate: BrowserMutationGate,
+  fetchRemote: () => Promise<T>,
+  commitCache: (value: T) => Promise<void>,
+): Promise<T> {
+  for (;;) {
+    const before = await mutationEpoch(database);
+    const value = await fetchRemote();
+    const committed = await mutationGate.runExclusive(async () => {
+      if ((await mutationEpoch(database)) !== before) return false;
+      await commitCache(value);
+      return true;
+    });
+    if (committed) return value;
+  }
+}
+
 function operationResult(
   request: Parameters<BrowserApi["saveText"]>[0],
   revision: string,
@@ -401,10 +524,14 @@ export function createOfflineApi(
     ...remote,
     getTree: async () => {
       await reconcileMoveIntents(remote, database, vault, mutationGate);
+      await engine.resumeAfterMoveRecovery();
       try {
-        const tree = await remote.getTree();
-        await cacheTree(database, vault, tree);
-        return tree;
+        return await fetchAndCacheCoherently(
+          database,
+          mutationGate,
+          () => remote.getTree(),
+          (tree) => cacheTree(database, vault, tree),
+        );
       } catch {
         const entries = (await database.getAll("replica"))
           .filter((entry) => entry.entryType !== undefined)
@@ -420,9 +547,12 @@ export function createOfflineApi(
     },
     readFile: async (path) => {
       try {
-        const file = await remote.readFile(path);
-        await cacheFile(database, vault, path, file);
-        return file;
+        return await fetchAndCacheCoherently(
+          database,
+          mutationGate,
+          () => remote.readFile(path),
+          (file) => cacheFile(database, vault, path, file),
+        );
       } catch {
         const replica = await database.get("replica", path);
         const content = await vault.read(path);
@@ -442,13 +572,13 @@ export function createOfflineApi(
     },
     saveText: async (request) => {
       await queue.flush();
-      await engine.enqueue({
+      const operation = await engine.enqueue({
         operationId: request.operationId,
         path: request.path,
         baseRevision: request.baseRevision,
         content: request.content,
       });
-      await database.delete("drafts", request.path);
+      await database.delete("drafts", operation.path);
       await engine.synchronize();
       if (
         engine.state.conflicts.some(
@@ -460,27 +590,24 @@ export function createOfflineApi(
       if (engine.state.status === "save_error") {
         throw new Error("sync_save_failed");
       }
-      const replica = await database.get("replica", request.path);
+      const replica = await database.get("replica", operation.path);
       return operationResult(
-        request,
+        { ...request, path: operation.path },
         replica?.revision ?? request.baseRevision,
       );
     },
     moveEntry: async (request) => {
       await reconcileMoveIntents(remote, database, vault, mutationGate);
+      await engine.resumeAfterMoveRecovery();
       await queue.flush();
       return mutationGate.runExclusive(async () => {
-        if (await hasUnsyncedWorkAtOrBelow(database, request.sourcePath)) {
-          throw new Error("move_blocked_by_unsynced_work");
-        }
         const intent = await createMoveIntent(database, request);
-        await database.put("moveIntents", intent);
         let result: Awaited<ReturnType<BrowserApi["moveEntry"]>>;
         try {
           result = await remote.moveEntry(request);
         } catch (error) {
           if (!(error instanceof NetworkError)) {
-            await database.delete("moveIntents", intent.operationId);
+            await rollBackMoveClaims(database, intent);
           }
           throw error;
         }
@@ -490,10 +617,7 @@ export function createOfflineApi(
           request.sourcePath,
           request.destinationPath,
         );
-        await database.put("moveIntents", {
-          ...intent,
-          status: "completed",
-        });
+        await completeMoveIntent(database, intent);
         return result;
       });
     },
@@ -571,9 +695,11 @@ export function startAutomaticSync(
 export function SyncProvider({
   api,
   children,
+  openDatabase = openSlateDatabase,
 }: {
   api: BrowserApi;
   children: ReactNode;
+  openDatabase?: typeof openSlateDatabase;
 }) {
   const [services, setServices] = useState<SyncServices | null>(null);
   const [syncState, setSyncState] = useState<SyncState | null>(null);
@@ -581,12 +707,17 @@ export function SyncProvider({
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [registration, setRegistration] =
     useState<ServiceWorkerRegistration | null>(null);
+  const [initializationError, setInitializationError] = useState<
+    "blocked" | "other" | null
+  >(null);
+  const [initializationAttempt, setInitializationAttempt] = useState(0);
 
   useEffect(() => {
     let active = true;
     let close: (() => void) | undefined;
-    void (async () => {
-      const database = await openSlateDatabase();
+    setInitializationError(null);
+    void (async (_attempt: number) => {
+      const database = await openDatabase();
       const vault = await createLocalVault();
       const mutationGate = createBrowserMutationGate();
       let moveRecoveryFailed = false;
@@ -618,7 +749,7 @@ export function SyncProvider({
         return;
       }
       if (moveRecoveryFailed) {
-        setSyncState({ ...engine.state, status: "save_error" });
+        engine.markMoveRecoveryBlocked();
       }
       const stopAutomaticSync = startAutomaticSync(engine);
       close = () => {
@@ -665,20 +796,18 @@ export function SyncProvider({
           };
         },
       });
-    })().catch(() => {
-      if (active)
-        setSyncState({
-          status: "error",
-          persistentStorage: false,
-          pendingCount: 0,
-          conflicts: [],
-        });
+    })(initializationAttempt).catch((error) => {
+      if (active) {
+        setInitializationError(
+          error instanceof DatabaseUpgradeBlockedError ? "blocked" : "other",
+        );
+      }
     });
     return () => {
       active = false;
       close?.();
     };
-  }, [api]);
+  }, [api, openDatabase, initializationAttempt]);
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
@@ -726,6 +855,23 @@ export function SyncProvider({
     worker.postMessage({ type: "SKIP_WAITING" });
   };
 
+  if (initializationError) {
+    return (
+      <div role="alert">
+        <p>
+          {initializationError === "blocked"
+            ? "別の Slate タブを閉じてから再試行してください。"
+            : "ローカルデータを準備できませんでした。再試行してください。"}
+        </p>
+        <button
+          onClick={() => setInitializationAttempt((attempt) => attempt + 1)}
+          type="button"
+        >
+          再試行
+        </button>
+      </div>
+    );
+  }
   if (!value) return <p role="status">ローカルデータを準備中</p>;
   return (
     <SyncContext.Provider value={value}>

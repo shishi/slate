@@ -92,6 +92,223 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("durably registers one pending operation before waiting for the mutation gate", async () => {
+    database = await openSlateDatabase(databaseName);
+    const gateRequested = Promise.withResolvers<void>();
+    const releaseGate = Promise.withResolvers<void>();
+    const engine = new SyncEngine({
+      database,
+      vault: new MemoryVault(),
+      transport: transport(),
+      requestPersistence: async () => true,
+      mutationGate: {
+        runExclusive: async (operation) => {
+          gateRequested.resolve();
+          await releaseGate.promise;
+          return operation();
+        },
+      },
+    });
+
+    const enqueue = engine.enqueue({
+      operationId: "one-durable-operation",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "recoverable literal",
+      createdAt: 1,
+    });
+    await gateRequested.promise;
+
+    expect(await database.getAll("settings")).toContainEqual(
+      expect.objectContaining({
+        key: "mutationClaim:one-durable-operation",
+        value: expect.objectContaining({
+          claimId: "one-durable-operation",
+          kind: "pending",
+          requestedPath: "note.md",
+          effectivePath: "note.md",
+          payload: expect.objectContaining({
+            operationId: "one-durable-operation",
+            content: "recoverable literal",
+          }),
+        }),
+      }),
+    );
+    expect(
+      await database.get("pendingOperations", "one-durable-operation"),
+    ).toBeUndefined();
+
+    releaseGate.resolve();
+    await enqueue;
+    expect(
+      await database.get("pendingOperations", "one-durable-operation"),
+    ).toMatchObject({ content: "recoverable literal" });
+  });
+
+  test("uses one durable claim and one remote save for a repeated operation ID", async () => {
+    database = await openSlateDatabase(databaseName);
+    const attempts: SyncOperation[] = [];
+    const engine = new SyncEngine({
+      database,
+      vault: new MemoryVault(),
+      transport: transport({
+        save: async (operation) => {
+          attempts.push(operation);
+          return { status: "saved", revision: "server-2" };
+        },
+      }),
+      requestPersistence: async () => true,
+    });
+    const input = {
+      operationId: "one-idempotent-operation",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "same literal",
+      createdAt: 1,
+    };
+
+    const outcomes = await Promise.allSettled([
+      engine.enqueue(input),
+      engine.enqueue(input),
+    ]);
+    await engine.synchronize();
+
+    expect(
+      outcomes.filter((outcome) => outcome.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      outcomes.filter((outcome) => outcome.status === "rejected"),
+    ).toHaveLength(1);
+    expect(attempts).toEqual([
+      expect.objectContaining({ operationId: "one-idempotent-operation" }),
+    ]);
+  });
+
+  test("does not automatically resend a recoverable stale-path claim after engine recreation", async () => {
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "mutationEpoch", value: 2 });
+    const vault = new MemoryVault();
+    let attempts = 0;
+    const remote = transport({
+      save: async () => {
+        attempts += 1;
+        return { status: "saved", revision: "server-2" };
+      },
+    });
+    const first = new SyncEngine({
+      database,
+      vault,
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+
+    await expect(
+      first.enqueue({
+        operationId: "stale-path-operation",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "literal from a stale tab",
+      }),
+    ).rejects.toThrow("stale_mutation_path");
+    database.close();
+
+    database = await openSlateDatabase(databaseName);
+    const recreated = new SyncEngine({
+      database,
+      vault,
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+    await recreated.initialize();
+    await recreated.synchronize();
+
+    expect(attempts).toBe(0);
+    expect(recreated.state.pendingCount).toBe(0);
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(
+      (await database.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        key: "mutationClaim:stale-path-operation",
+        value: expect.objectContaining({
+          payload: expect.objectContaining({
+            content: "literal from a stale tab",
+          }),
+        }),
+      }),
+    ]);
+  });
+
+  test("recovers and retires a legacy completed redirect claim after engine recreation", async () => {
+    database = await openSlateDatabase(databaseName);
+    await database.put("replica", {
+      path: "renamed.md",
+      kind: "text",
+      revision: "server-1",
+      size: 17,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("moveIntents", {
+      operationId: "legacy-completed-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "server-1",
+      createdAt: 1,
+      status: "completed",
+      mappings: [
+        {
+          sourcePath: "note.md",
+          destinationPath: "renamed.md",
+          baseRevision: "server-1",
+        },
+      ],
+    });
+    await database.put("settings", {
+      key: "mutationClaim:save-after-crash",
+      value: {
+        claimId: "save-after-crash",
+        kind: "pending",
+        requestedPath: "note.md",
+        effectivePath: "renamed.md",
+        baseRevision: "server-1",
+        moveIntentId: "legacy-completed-move",
+        payload: {
+          operationId: "save-after-crash",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "recoverable literal",
+          createdAt: 2,
+        },
+      },
+    });
+    const engine = new SyncEngine({
+      database,
+      vault: new MemoryVault(),
+      transport: transport(),
+      requestPersistence: async () => true,
+    });
+
+    await engine.initialize();
+
+    expect(
+      await database.get("pendingOperations", "save-after-crash"),
+    ).toMatchObject({ path: "renamed.md", content: "recoverable literal" });
+    expect(
+      await database.get("settings", "mutationClaim:save-after-crash"),
+    ).toBeUndefined();
+    expect(
+      await database.get("moveIntents", "legacy-completed-move"),
+    ).toBeUndefined();
+  });
+
   test("requests persistence and replicates text before binaries", async () => {
     const order: string[] = [];
     const entries: RemoteEntry[] = [

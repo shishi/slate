@@ -1,7 +1,10 @@
 import {
   type BrowserMutationGate,
+  consumeMutationClaim,
   createBrowserMutationGate,
-  resolveMutationPath,
+  MutationPathError,
+  readMutationClaim,
+  registerDraftMutationClaim,
 } from "./browser-mutation";
 import type { SlateDatabase } from "./database";
 import { writeDraft } from "./database";
@@ -18,6 +21,7 @@ export type DraftStatus =
   | "draft_saving"
   | "draft_saved"
   | "draft_error"
+  | "stale_path_error"
   | "quota_error";
 
 type Deferred = {
@@ -95,17 +99,35 @@ export class DraftQueue {
       this.#pending = null;
       this.#onStatus("draft_saving");
       try {
+        const registered = await registerDraftMutationClaim(
+          this.#database,
+          current.snapshot,
+        );
         await this.#mutationGate.runExclusive(async () => {
-          const resolution = await resolveMutationPath(
+          const claim = await readMutationClaim(
             this.#database,
-            current.snapshot.path,
-            current.snapshot.baseRevision,
+            registered.claimId,
           );
+          if (claim?.kind !== "draft") {
+            throw new Error("mutation_claim_unavailable");
+          }
+          if (claim.errorCode === "stale_mutation_path") {
+            throw new MutationPathError("stale_mutation_path");
+          }
           await this.#write(this.#database, {
-            ...current.snapshot,
-            path: resolution.path,
+            ...claim.payload,
+            path: claim.effectivePath,
           });
-          if (resolution.error) throw resolution.error;
+          const intent = claim.moveIntentId
+            ? await this.#database.get("moveIntents", claim.moveIntentId)
+            : undefined;
+          if (intent?.status === "moving") {
+            throw new MutationPathError("move_reconciliation_pending");
+          }
+          if (intent?.status === "conflict") {
+            throw new MutationPathError("move_reconciliation_conflict");
+          }
+          await consumeMutationClaim(this.#database, claim);
         });
         this.#onStatus("draft_saved");
         for (const waiter of current.waiters) waiter.resolve();
@@ -114,7 +136,10 @@ export class DraftQueue {
         this.#onStatus(
           error instanceof DOMException && error.name === "QuotaExceededError"
             ? "quota_error"
-            : "draft_error",
+            : error instanceof MutationPathError &&
+                error.code === "stale_mutation_path"
+              ? "stale_path_error"
+              : "draft_error",
         );
         for (const waiter of current.waiters) waiter.reject(error);
         return;

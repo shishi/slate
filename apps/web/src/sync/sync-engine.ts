@@ -1,10 +1,14 @@
 import {
   type BrowserMutationGate,
+  consumeMutationClaim,
   createBrowserMutationGate,
-  resolveMutationPath,
+  MutationPathError,
+  readMutationClaim,
+  registerPendingMutationClaim,
 } from "../storage/browser-mutation";
 import type {
   ConflictRecord,
+  MutationClaim,
   PendingOperationRecord,
   ReplicaRecord,
   SlateDatabase,
@@ -107,6 +111,7 @@ export class SyncEngine {
   readonly #requestPersistence: () => Promise<boolean>;
   readonly #mutationGate: BrowserMutationGate;
   readonly #listeners = new Set<(state: SyncState) => void>();
+  #moveRecoveryBlocked = false;
   #state: SyncState = {
     status: "idle",
     persistentStorage: null,
@@ -154,6 +159,8 @@ export class SyncEngine {
       value: persistentStorage,
     });
 
+    await this.#recoverMutationClaims();
+
     const pending = (await this.#database.getAll("pendingOperations")).sort(
       byCreatedAt,
     );
@@ -197,18 +204,25 @@ export class SyncEngine {
   }
 
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
+    const operationId = input.operationId ?? crypto.randomUUID();
+    const registered = await registerPendingMutationClaim(this.#database, {
+      operationId,
+      path: input.path,
+      baseRevision: input.baseRevision,
+      content: input.content,
+      createdAt: input.createdAt ?? Date.now(),
+    });
     return this.#mutationGate.runExclusive(async () => {
-      const resolution = await resolveMutationPath(
-        this.#database,
-        input.path,
-        input.baseRevision,
-      );
+      const claim = await readMutationClaim(this.#database, registered.claimId);
+      if (claim?.kind !== "pending") {
+        throw new Error("mutation_claim_unavailable");
+      }
+      if (claim.errorCode === "stale_mutation_path") {
+        throw new MutationPathError("stale_mutation_path");
+      }
       const operation: SyncOperation = {
-        operationId: input.operationId ?? crypto.randomUUID(),
-        path: resolution.path,
-        baseRevision: input.baseRevision,
-        content: input.content,
-        createdAt: input.createdAt ?? Date.now(),
+        ...claim.payload,
+        path: claim.effectivePath,
       };
       await this.#database.put("pendingOperations", operation);
       await this.#vault.write(
@@ -217,7 +231,16 @@ export class SyncEngine {
       );
       const pendingCount = await this.#database.count("pendingOperations");
       this.#update({ pendingCount, status: "offline" });
-      if (resolution.error) throw resolution.error;
+      const intent = claim.moveIntentId
+        ? await this.#database.get("moveIntents", claim.moveIntentId)
+        : undefined;
+      if (intent?.status === "moving") {
+        throw new MutationPathError("move_reconciliation_pending");
+      }
+      if (intent?.status === "conflict") {
+        throw new MutationPathError("move_reconciliation_conflict");
+      }
+      await consumeMutationClaim(this.#database, claim);
       return operation;
     });
   }
@@ -230,6 +253,7 @@ export class SyncEngine {
         ),
     );
     if (moveRecoveryUnresolved) {
+      this.#moveRecoveryBlocked = true;
       this.#update({ status: "save_error" });
       return;
     }
@@ -306,6 +330,32 @@ export class SyncEngine {
       conflicts,
       pendingCount,
       status: conflicts.length > 0 ? "conflict" : "synced",
+    });
+  }
+
+  markMoveRecoveryBlocked(): void {
+    this.#moveRecoveryBlocked = true;
+    this.#update({ status: "save_error" });
+  }
+
+  async resumeAfterMoveRecovery(): Promise<void> {
+    if (!this.#moveRecoveryBlocked) return;
+    const unresolved = (await this.#database.getAll("moveIntents")).some(
+      (intent) => intent.status !== "completed",
+    );
+    if (unresolved) return;
+    this.#moveRecoveryBlocked = false;
+    const conflicts = await this.#database.getAll("conflicts");
+    const pendingCount = await this.#database.count("pendingOperations");
+    this.#update({
+      conflicts,
+      pendingCount,
+      status:
+        conflicts.length > 0
+          ? "conflict"
+          : pendingCount > 0
+            ? "offline"
+            : "synced",
     });
   }
 
@@ -528,6 +578,66 @@ export class SyncEngine {
             ? "offline"
             : this.#state.status,
     });
+  }
+
+  async #recoverMutationClaims(): Promise<void> {
+    const transaction = this.#database.transaction(
+      ["settings", "moveIntents", "drafts", "pendingOperations"],
+      "readwrite",
+    );
+    const settings = transaction.objectStore("settings");
+    const moveIntents = transaction.objectStore("moveIntents");
+    for (const record of await settings.getAll()) {
+      if (
+        !record.key.startsWith("mutationClaim:") ||
+        typeof record.value !== "object"
+      ) {
+        continue;
+      }
+      const claim: MutationClaim = record.value;
+      const intent = claim.moveIntentId
+        ? await moveIntents.get(claim.moveIntentId)
+        : undefined;
+      if (
+        intent?.status === "moving" ||
+        intent?.status === "conflict" ||
+        claim.errorCode === "stale_mutation_path"
+      ) {
+        continue;
+      }
+      if (claim.kind === "draft") {
+        const drafts = transaction.objectStore("drafts");
+        const existing = await drafts.get(claim.effectivePath);
+        if (!existing || existing.updatedAt <= claim.payload.updatedAt) {
+          await drafts.put({
+            ...claim.payload,
+            path: claim.effectivePath,
+          });
+        }
+      } else {
+        const pending = transaction.objectStore("pendingOperations");
+        if (!(await pending.get(claim.payload.operationId))) {
+          await pending.put({
+            ...claim.payload,
+            path: claim.effectivePath,
+          });
+        }
+      }
+      if (intent?.status === "completed") {
+        const mappings = intent.mappings.filter(
+          (mapping) =>
+            mapping.sourcePath !== claim.requestedPath ||
+            mapping.destinationPath !== claim.effectivePath,
+        );
+        if (mappings.length === 0) {
+          await moveIntents.delete(intent.operationId);
+        } else {
+          await moveIntents.put({ ...intent, mappings });
+        }
+      }
+      await settings.delete(record.key);
+    }
+    await transaction.done;
   }
 
   #update(patch: Partial<SyncState>): void {

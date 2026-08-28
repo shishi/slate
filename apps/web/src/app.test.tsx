@@ -1315,6 +1315,31 @@ describe("App", () => {
     expect(screen.getByText("オフライン")).toBeVisible();
   });
 
+  test("explains how a stale-path draft remains recoverable", () => {
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          draftStatus: "stale_path_error",
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "synced",
+            persistentStorage: true,
+            pendingCount: 0,
+            conflicts: [],
+          },
+        }}
+      />,
+    );
+
+    expect(
+      screen.getByText(
+        "移動前の編集を復旧用に保持しました。ファイルを開き直してください。",
+      ),
+    ).toBeVisible();
+  });
+
   test("surfaces an initial replica quota failure", () => {
     render(
       <App

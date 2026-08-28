@@ -1,14 +1,20 @@
 // @vitest-environment jsdom
 
 import { fireEvent, render, screen } from "@testing-library/react";
+import "fake-indexeddb/auto";
 import { describe, expect, test, vi } from "vitest";
 import "../test/setup";
 import { NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
+import {
+  DatabaseUpgradeBlockedError,
+  openSlateDatabase,
+} from "../storage/database";
 import { ConflictPanel } from "./conflict-panel";
 import {
   BrowserSyncTransport,
   StoragePersistenceStatus,
+  SyncProvider,
   UpdateBanner,
 } from "./sync-provider";
 
@@ -189,6 +195,35 @@ describe("StoragePersistenceStatus", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "永続ストレージ: 有効",
     );
+  });
+});
+
+describe("SyncProvider", () => {
+  test("shows a blocked-upgrade recovery action and retries database initialization", async () => {
+    let attempts = 0;
+    const databaseName = `slate-provider-retry-${crypto.randomUUID()}`;
+    const openDatabase = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new DatabaseUpgradeBlockedError();
+      return openSlateDatabase(databaseName);
+    };
+    const view = render(
+      <SyncProvider
+        api={transportApi(async () => Promise.reject())}
+        openDatabase={openDatabase}
+      >
+        <p>同期サービス準備完了</p>
+      </SyncProvider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "別の Slate タブを閉じてから再試行してください。",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+
+    expect(await screen.findByText("同期サービス準備完了")).toBeVisible();
+    expect(attempts).toBe(2);
+    view.unmount();
   });
 });
 
