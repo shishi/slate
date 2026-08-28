@@ -950,6 +950,7 @@ describe("SyncProvider", () => {
       },
     });
     const reapplyContents: string[] = [];
+    const reapplyOperationIds: string[] = [];
     capturedSyncServices = null;
     const view = render(
       <SyncProvider
@@ -958,6 +959,7 @@ describe("SyncProvider", () => {
             throw { status: 503 };
           }
           reapplyContents.push(request.content);
+          reapplyOperationIds.push(request.operationId);
           if (reapplyContents.length === 1) {
             const competingDatabase = await openSlateDatabase(databaseName);
             await competingDatabase.put(
@@ -997,6 +999,19 @@ describe("SyncProvider", () => {
         mode: "reapply",
         destinationPath: "current.md",
       });
+    });
+    const afterFirstRecovery = await openSlateDatabase(databaseName);
+    const pendingAfterFirstRecovery = await afterFirstRecovery.get(
+      "pendingOperations",
+      sourceOperation.operationId,
+    );
+    const claimAfterFirstRecovery = await afterFirstRecovery.get(
+      "settings",
+      "mutationClaim:pending:crash-persisted-source",
+    );
+    afterFirstRecovery.close();
+
+    await act(async () => {
       await services.recoverStaleMutation({
         claimId: sourceOperation.operationId,
         kind: "pending",
@@ -1004,6 +1019,19 @@ describe("SyncProvider", () => {
         destinationPath: "current.md",
       });
     });
+    const reopened = await openSlateDatabase(databaseName);
+    const recoveryReceipts = (await reopened.getAll("settings")).filter(
+      (record) => record.key.startsWith("syncOperationOutcome:"),
+    );
+    const pendingAfterSecondRecovery = await reopened.get(
+      "pendingOperations",
+      sourceOperation.operationId,
+    );
+    const claimAfterSecondRecovery = await reopened.get(
+      "settings",
+      "mutationClaim:pending:crash-persisted-source",
+    );
+    reopened.close();
     view.unmount();
     await deleteSlateDatabase(databaseName);
 
@@ -1011,6 +1039,15 @@ describe("SyncProvider", () => {
       "stale literal",
       "newer unsynced literal",
     ]);
+    expect(new Set(reapplyOperationIds).size).toBe(2);
+    expect(pendingAfterFirstRecovery).toEqual(newerSourceOperation);
+    expect(claimAfterFirstRecovery).toEqual({
+      key: "mutationClaim:pending:crash-persisted-source",
+      value: newerClaim,
+    });
+    expect(recoveryReceipts).toEqual([]);
+    expect(pendingAfterSecondRecovery).toBeUndefined();
+    expect(claimAfterSecondRecovery).toBeUndefined();
   });
 
   test("retains a replaced pending source when its stale claim is unchanged", async () => {

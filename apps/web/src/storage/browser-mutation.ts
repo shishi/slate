@@ -495,16 +495,16 @@ export async function consumeMutationClaim(
         isSamePendingClaim(current.value, claim)
       : current.value.kind === "draft" &&
         sameDraftGenerationOrLegacyIdentity(current.value, claim));
-  if (!canConsume) {
-    await transaction.done;
-    return;
-  }
-  await settings.delete(key);
   if (options.relatedOperationId) {
     await settings.delete(
       `syncOperationOutcome:${encodeURIComponent(options.relatedOperationId)}`,
     );
   }
+  if (!canConsume) {
+    await transaction.done;
+    return;
+  }
+  await settings.delete(key);
   if (options.retirePendingOperation && claim.kind === "pending") {
     const pendingOperations = transaction.objectStore("pendingOperations");
     const currentPending = await pendingOperations.get(
