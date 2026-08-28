@@ -148,16 +148,66 @@ async function staleRecoveryOperationId(
   mode: RecoverStaleMutationRequest["mode"],
   destinationPath: string,
 ): Promise<string> {
+  const prefix = staleRecoveryOperationPrefix(claim, mode);
   if (claim.kind === "pending") {
     const fingerprint = await pendingClaimFingerprint(claim, destinationPath);
-    return `stale-${mode}:pending:${encodeURIComponent(claim.claimId)}:${fingerprint}`;
+    return `${prefix}${fingerprint}`;
   }
   const generation =
     typeof claim.generation === "number"
       ? claim.generation
       : `legacy-${claim.payload.updatedAt}-${claim.payload.revision}`;
   const destinationFingerprint = await sha256Fingerprint(destinationPath);
-  return `stale-${mode}:draft:${encodeURIComponent(claim.claimId)}:${generation}:${destinationFingerprint}`;
+  return `${prefix}${generation}:${destinationFingerprint}`;
+}
+
+function staleRecoveryOperationPrefix(
+  claim: MutationClaim,
+  mode: RecoverStaleMutationRequest["mode"],
+): string {
+  return `stale-${mode}:${claim.kind}:${encodeURIComponent(claim.claimId)}:`;
+}
+
+async function retireSupersededStaleRecoveryAttempts(
+  database: SlateDatabase,
+  claim: MutationClaim,
+  mode: RecoverStaleMutationRequest["mode"],
+  currentOperationId: string,
+): Promise<void> {
+  const recoveryPrefix = staleRecoveryOperationPrefix(claim, mode);
+  const receiptPrefix = `syncOperationOutcome:${encodeURIComponent(recoveryPrefix)}`;
+  const currentReceiptKey = `syncOperationOutcome:${encodeURIComponent(currentOperationId)}`;
+  const transaction = database.transaction(
+    ["pendingOperations", "conflicts", "settings"],
+    "readwrite",
+  );
+  const pendingOperations = transaction.objectStore("pendingOperations");
+  const conflicts = transaction.objectStore("conflicts");
+  const settings = transaction.objectStore("settings");
+  const [pending, existingConflicts, existingSettings] = await Promise.all([
+    pendingOperations.getAll(),
+    conflicts.getAll(),
+    settings.getAll(),
+  ]);
+  const isSupersededOperation = (operationId: string) =>
+    operationId !== currentOperationId &&
+    operationId.startsWith(recoveryPrefix);
+  await Promise.all([
+    ...pending
+      .filter((operation) => isSupersededOperation(operation.operationId))
+      .map((operation) => pendingOperations.delete(operation.operationId)),
+    ...existingConflicts
+      .filter((conflict) => isSupersededOperation(conflict.operationId))
+      .map((conflict) => conflicts.delete(conflict.operationId)),
+    ...existingSettings
+      .filter(
+        (record) =>
+          record.key.startsWith(receiptPrefix) &&
+          record.key !== currentReceiptKey,
+      )
+      .map((record) => settings.delete(record.key)),
+  ]);
+  await transaction.done;
 }
 
 async function retireMatchingStaleSourceOperation(
@@ -1021,6 +1071,14 @@ export function SyncProvider({
             claim,
             mode,
             destinationPath,
+          );
+          await mutationGate.runExclusive(() =>
+            retireSupersededStaleRecoveryAttempts(
+              database,
+              claim,
+              mode,
+              operationId,
+            ),
           );
           if (mode === "copy") {
             const created = await offlineApi.createFile({

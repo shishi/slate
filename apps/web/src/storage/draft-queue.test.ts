@@ -4,12 +4,14 @@ import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   consumeMutationClaim,
+  isSamePendingOperation,
   registerDraftMutationClaim,
   registerPendingMutationClaim,
 } from "./browser-mutation";
 import {
   deleteSlateDatabase,
   openSlateDatabase,
+  type PendingOperationRecord,
   type SlateDatabase,
   writeDraft,
 } from "./database";
@@ -45,6 +47,66 @@ afterEach(async () => {
 });
 
 describe("DraftQueue", () => {
+  test.each([
+    [
+      "operationId",
+      (operation: PendingOperationRecord) => ({
+        ...operation,
+        operationId: "other-operation",
+      }),
+    ],
+    [
+      "path",
+      (operation: PendingOperationRecord) => ({
+        ...operation,
+        path: "other.md",
+      }),
+    ],
+    [
+      "baseRevision",
+      (operation: PendingOperationRecord) => ({
+        ...operation,
+        baseRevision: "other-revision",
+      }),
+    ],
+    [
+      "content",
+      (operation: PendingOperationRecord) => ({
+        ...operation,
+        content: "other literal",
+      }),
+    ],
+    [
+      "createdAt",
+      (operation: PendingOperationRecord) => ({
+        ...operation,
+        createdAt: 2,
+      }),
+    ],
+    [
+      "confirmationRequired",
+      (operation: PendingOperationRecord) => ({
+        ...operation,
+        confirmationRequired: false,
+      }),
+    ],
+  ])(
+    "compares complete pending operation identity when %s differs",
+    (_field, change) => {
+      const operation: PendingOperationRecord = {
+        operationId: "operation-1",
+        path: "note.md",
+        baseRevision: "revision-1",
+        content: "literal",
+        createdAt: 1,
+        confirmationRequired: true,
+      };
+
+      expect(isSamePendingOperation(operation, operation)).toBe(true);
+      expect(isSamePendingOperation(operation, change(operation))).toBe(false);
+    },
+  );
+
   test("assigns every same-path enqueue a new durable generation across database connections", async () => {
     const firstDatabase = await openTestDatabase();
     const secondDatabase = await openTestDatabase();

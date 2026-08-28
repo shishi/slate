@@ -766,6 +766,11 @@ describe("SyncProvider", () => {
       ]);
     });
     firstView.unmount();
+    const firstOperationId = reapplyRequests.find(
+      (request) => request.path === "first.md",
+    )?.operationId;
+    if (!firstOperationId)
+      throw new Error("first recovery operation unavailable");
 
     capturedSyncServices = null;
     const secondView = render(
@@ -776,6 +781,7 @@ describe("SyncProvider", () => {
             path: request.path,
             content: request.content,
           });
+          if (request.path === "first.md") throw { status: 503 };
           return {
             operationId: request.operationId,
             kind: "save",
@@ -795,19 +801,75 @@ describe("SyncProvider", () => {
     );
     const secondServices = capturedSyncServices as SyncServices | null;
     if (!secondServices) throw new Error("second sync services unavailable");
-    let recovered: unknown;
     await act(async () => {
-      recovered = await secondServices.recoverStaleMutation({
-        claimId: "draft:restart.md",
-        kind: "draft",
-        mode: "reapply",
-        destinationPath: "second.md",
-      });
+      await expect(
+        secondServices.api.saveText({
+          operationId: firstOperationId,
+          actor: "user",
+          client: "slate-web",
+          path: "first.md",
+          baseRevision: "stale-1",
+          content: "literal across restart",
+        }),
+      ).rejects.toThrow("sync_save_failed");
     });
+    const staleAttemptDatabase = await openSlateDatabase(databaseName);
+    const stalePending = await staleAttemptDatabase.get(
+      "pendingOperations",
+      firstOperationId,
+    );
+    if (!stalePending) throw new Error("stale recovery pending unavailable");
+    await Promise.all([
+      staleAttemptDatabase.put("conflicts", {
+        operationId: stalePending.operationId,
+        path: stalePending.path,
+        baseRevision: stalePending.baseRevision,
+        createdAt: stalePending.createdAt,
+        confirmationRequired: stalePending.confirmationRequired,
+        localValue: stalePending.content,
+        serverValue: "server literal",
+        serverRevision: "server-2",
+      }),
+      staleAttemptDatabase.put("settings", {
+        key: `syncOperationOutcome:${encodeURIComponent(firstOperationId)}`,
+        value: JSON.stringify({
+          operationId: firstOperationId,
+          path: stalePending.path,
+          revision: "server-2",
+        }),
+      }),
+    ]);
+    staleAttemptDatabase.close();
+    let recovered: unknown;
+    let secondSettlement: PromiseSettledResult<unknown> | undefined;
+    await act(async () => {
+      [secondSettlement] = await Promise.allSettled([
+        secondServices.recoverStaleMutation({
+          claimId: "draft:restart.md",
+          kind: "draft",
+          mode: "reapply",
+          destinationPath: "second.md",
+        }),
+      ]);
+    });
+    if (secondSettlement?.status === "fulfilled") {
+      recovered = secondSettlement.value;
+    }
+    const reopened = await openSlateDatabase(databaseName);
+    const [oldPending, oldConflict, oldReceipt] = await Promise.all([
+      reopened.get("pendingOperations", firstOperationId),
+      reopened.get("conflicts", firstOperationId),
+      reopened.get(
+        "settings",
+        `syncOperationOutcome:${encodeURIComponent(firstOperationId)}`,
+      ),
+    ]);
+    reopened.close();
     secondView.unmount();
     await deleteSlateDatabase(databaseName);
 
     expect(firstSettlement?.status).toBe("rejected");
+    expect(secondSettlement).toMatchObject({ status: "fulfilled" });
     expect(recovered).toMatchObject({
       path: "second.md",
       content: "literal across restart",
@@ -826,8 +888,14 @@ describe("SyncProvider", () => {
       ]),
     );
     expect(
+      reapplyRequests.filter((request) => request.path === "first.md"),
+    ).toHaveLength(2);
+    expect(
       new Set(reapplyRequests.map((request) => request.operationId)).size,
     ).toBe(2);
+    expect(oldPending).toBeUndefined();
+    expect(oldConflict).toBeUndefined();
+    expect(oldReceipt).toBeUndefined();
   });
 
   test("retires only the exact crash-persisted source operation before reapplying its stale claim", async () => {
