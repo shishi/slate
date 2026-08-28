@@ -5,6 +5,34 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "codemirror-languages",
+              test: /node_modules[\\/]@codemirror[\\/]lang-(?:html|markdown)[\\/]/,
+              priority: 1,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "codemirror",
+              test: /node_modules[\\/](?:@codemirror|@lezer|crelt|style-mod|w3c-keyname)[\\/]/,
+            },
+            {
+              name: "preview",
+              test: /node_modules[\\/](?:dompurify|hast-util|mdast-util|micromark|react-markdown|rehype-|remark-|unified|unist-util|vfile)/,
+            },
+            {
+              name: "react",
+              test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
+  },
   plugins: [
     react(),
     VitePWA({

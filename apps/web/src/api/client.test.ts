@@ -37,6 +37,24 @@ describe("browserApi", () => {
     });
   });
 
+  test("marks an ambiguous move connectivity failure with the same network error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockRejectedValue(new TypeError("fetch failed")),
+    );
+
+    await expect(
+      browserApi.moveEntry({
+        operationId: "stable-move",
+        actor: "user",
+        client: "slate-web",
+        sourcePath: "note.md",
+        destinationPath: "renamed.md",
+        baseRevision: "server-1",
+      }),
+    ).rejects.toMatchObject({ name: "NetworkError" });
+  });
+
   test("does not mark response-processing TypeError as a network failure", async () => {
     vi.stubGlobal(
       "fetch",

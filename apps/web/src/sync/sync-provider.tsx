@@ -13,7 +13,15 @@ import type {
   VaultTreeResponse,
 } from "../api/generated";
 import type { BrowserApi } from "../app";
-import { openSlateDatabase, type SlateDatabase } from "../storage/database";
+import {
+  type BrowserMutationGate,
+  createBrowserMutationGate,
+} from "../storage/browser-mutation";
+import {
+  type MoveIntentRecord,
+  openSlateDatabase,
+  type SlateDatabase,
+} from "../storage/database";
 import {
   DraftQueue,
   type DraftSnapshot,
@@ -155,8 +163,45 @@ export class BrowserSyncTransport implements SyncTransport {
 
 async function cacheTree(
   database: SlateDatabase,
+  vault: LocalVault,
   tree: VaultTreeResponse,
 ): Promise<void> {
+  const remotePaths = new Set(tree.entries.map((entry) => entry.path));
+  const protectedPaths = new Set([
+    ...(await database.getAll("drafts")).map((draft) => draft.path),
+    ...(await database.getAll("pendingOperations")).map(
+      (operation) => operation.path,
+    ),
+    ...(await database.getAll("conflicts")).map((conflict) => conflict.path),
+  ]);
+  for (const path of [...protectedPaths]) {
+    const segments = path.split("/");
+    for (let index = 1; index < segments.length; index += 1) {
+      protectedPaths.add(segments.slice(0, index).join("/"));
+    }
+  }
+  for (const cached of await database.getAll("replica")) {
+    const neededLegacyAncestor =
+      cached.entryType === undefined &&
+      [...remotePaths, ...protectedPaths].some((path) =>
+        isPathAtOrBelow(path, cached.path),
+      );
+    if (
+      remotePaths.has(cached.path) ||
+      protectedPaths.has(cached.path) ||
+      neededLegacyAncestor
+    ) {
+      continue;
+    }
+    if (cached.entryType === "file") {
+      await vault.remove(cached.path);
+    } else if (cached.entryType === undefined) {
+      for (const path of await vault.list()) {
+        if (isPathAtOrBelow(path, cached.path)) await vault.remove(path);
+      }
+    }
+    await database.delete("replica", cached.path);
+  }
   for (const entry of tree.entries) {
     const current = await database.get("replica", entry.path);
     await database.put("replica", {
@@ -171,6 +216,139 @@ async function cacheTree(
       hidden: entry.hidden,
     });
   }
+}
+
+function isPathAtOrBelow(path: string, ancestor: string): boolean {
+  return path === ancestor || path.startsWith(`${ancestor}/`);
+}
+
+function movedPath(path: string, source: string, destination: string): string {
+  return path === source
+    ? destination
+    : `${destination}${path.slice(source.length)}`;
+}
+
+async function moveCachedEntries(
+  database: SlateDatabase,
+  vault: LocalVault,
+  source: string,
+  destination: string,
+): Promise<void> {
+  const cachedEntries = (await database.getAll("replica")).filter((entry) =>
+    isPathAtOrBelow(entry.path, source),
+  );
+  for (const cached of cachedEntries) {
+    const nextPath = movedPath(cached.path, source, destination);
+    if (cached.entryType === "file") {
+      const content = await vault.read(cached.path);
+      if (content) await vault.write(nextPath, content);
+      await vault.remove(cached.path);
+    }
+    await database.put("replica", { ...cached, path: nextPath });
+    await database.delete("replica", cached.path);
+  }
+}
+
+async function hasUnsyncedWorkAtOrBelow(
+  database: SlateDatabase,
+  source: string,
+): Promise<boolean> {
+  const transaction = database.transaction(
+    ["drafts", "pendingOperations", "conflicts"],
+    "readonly",
+  );
+  const [drafts, pendingOperations, conflicts] = await Promise.all([
+    transaction.objectStore("drafts").getAll(),
+    transaction.objectStore("pendingOperations").getAll(),
+    transaction.objectStore("conflicts").getAll(),
+  ]);
+  await transaction.done;
+  return [...drafts, ...pendingOperations, ...conflicts].some((record) =>
+    isPathAtOrBelow(record.path, source),
+  );
+}
+
+async function createMoveIntent(
+  database: SlateDatabase,
+  request: Parameters<BrowserApi["moveEntry"]>[0],
+): Promise<MoveIntentRecord> {
+  const mappings = (await database.getAll("replica"))
+    .filter(
+      (entry) =>
+        entry.entryType === "file" &&
+        isPathAtOrBelow(entry.path, request.sourcePath),
+    )
+    .map((entry) => ({
+      sourcePath: entry.path,
+      destinationPath: movedPath(
+        entry.path,
+        request.sourcePath,
+        request.destinationPath,
+      ),
+      baseRevision: entry.revision,
+    }));
+  return {
+    operationId: request.operationId,
+    actor: request.actor,
+    client: request.client,
+    sourcePath: request.sourcePath,
+    destinationPath: request.destinationPath,
+    baseRevision: request.baseRevision,
+    createdAt: Date.now(),
+    status: "moving",
+    mappings,
+  };
+}
+
+function treeContainsPath(tree: VaultTreeResponse, path: string): boolean {
+  return tree.entries.some((entry) => isPathAtOrBelow(entry.path, path));
+}
+
+async function reconcileMoveIntents(
+  remote: BrowserApi,
+  database: SlateDatabase,
+  vault: LocalVault,
+  mutationGate: BrowserMutationGate,
+): Promise<void> {
+  await mutationGate.runExclusive(async () => {
+    const intents = await database.getAll("moveIntents");
+    if (intents.some((intent) => intent.status === "conflict")) {
+      throw new Error("move_reconciliation_conflict");
+    }
+    for (const intent of intents) {
+      if (intent.status !== "moving") continue;
+      const tree = await remote.getTree();
+      const sourceExists = treeContainsPath(tree, intent.sourcePath);
+      const destinationExists = treeContainsPath(tree, intent.destinationPath);
+      if (sourceExists === destinationExists) {
+        await database.put("moveIntents", {
+          ...intent,
+          status: "conflict",
+        });
+        throw new Error("move_reconciliation_conflict");
+      }
+      if (sourceExists) {
+        await remote.moveEntry({
+          operationId: intent.operationId,
+          actor: intent.actor,
+          client: intent.client,
+          sourcePath: intent.sourcePath,
+          destinationPath: intent.destinationPath,
+          baseRevision: intent.baseRevision,
+        });
+      }
+      await moveCachedEntries(
+        database,
+        vault,
+        intent.sourcePath,
+        intent.destinationPath,
+      );
+      await database.put("moveIntents", {
+        ...intent,
+        status: "completed",
+      });
+    }
+  });
 }
 
 async function cacheFile(
@@ -217,13 +395,15 @@ export function createOfflineApi(
   vault: LocalVault,
   engine: SyncEngine,
   queue: DraftQueue,
+  mutationGate: BrowserMutationGate = createBrowserMutationGate(),
 ): BrowserApi {
   return {
     ...remote,
     getTree: async () => {
+      await reconcileMoveIntents(remote, database, vault, mutationGate);
       try {
         const tree = await remote.getTree();
-        await cacheTree(database, tree);
+        await cacheTree(database, vault, tree);
         return tree;
       } catch {
         const entries = (await database.getAll("replica"))
@@ -285,6 +465,37 @@ export function createOfflineApi(
         request,
         replica?.revision ?? request.baseRevision,
       );
+    },
+    moveEntry: async (request) => {
+      await reconcileMoveIntents(remote, database, vault, mutationGate);
+      await queue.flush();
+      return mutationGate.runExclusive(async () => {
+        if (await hasUnsyncedWorkAtOrBelow(database, request.sourcePath)) {
+          throw new Error("move_blocked_by_unsynced_work");
+        }
+        const intent = await createMoveIntent(database, request);
+        await database.put("moveIntents", intent);
+        let result: Awaited<ReturnType<BrowserApi["moveEntry"]>>;
+        try {
+          result = await remote.moveEntry(request);
+        } catch (error) {
+          if (!(error instanceof NetworkError)) {
+            await database.delete("moveIntents", intent.operationId);
+          }
+          throw error;
+        }
+        await moveCachedEntries(
+          database,
+          vault,
+          request.sourcePath,
+          request.destinationPath,
+        );
+        await database.put("moveIntents", {
+          ...intent,
+          status: "completed",
+        });
+        return result;
+      });
     },
   };
 }
@@ -377,13 +588,22 @@ export function SyncProvider({
     void (async () => {
       const database = await openSlateDatabase();
       const vault = await createLocalVault();
+      const mutationGate = createBrowserMutationGate();
+      let moveRecoveryFailed = false;
+      try {
+        await reconcileMoveIntents(api, database, vault, mutationGate);
+      } catch {
+        moveRecoveryFailed = true;
+      }
       const engine = new SyncEngine({
         database,
         vault,
         transport: new BrowserSyncTransport(api),
+        mutationGate,
       });
       const queue = new DraftQueue({
         database,
+        mutationGate,
         onStatus: (status) => {
           if (active) setDraftStatus(status);
         },
@@ -397,6 +617,9 @@ export function SyncProvider({
         database.close();
         return;
       }
+      if (moveRecoveryFailed) {
+        setSyncState({ ...engine.state, status: "save_error" });
+      }
       const stopAutomaticSync = startAutomaticSync(engine);
       close = () => {
         stopAutomaticSync();
@@ -404,7 +627,14 @@ export function SyncProvider({
         database.close();
       };
       setServices({
-        api: createOfflineApi(api, database, vault, engine, queue),
+        api: createOfflineApi(
+          api,
+          database,
+          vault,
+          engine,
+          queue,
+          mutationGate,
+        ),
         state: engine.state,
         draftStatus: null,
         enqueueDraft: (snapshot) => queue.enqueue(snapshot),

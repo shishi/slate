@@ -38,6 +38,24 @@ export type SettingRecord = {
   value: boolean;
 };
 
+export type MoveRedirectMapping = {
+  sourcePath: string;
+  destinationPath: string;
+  baseRevision: string;
+};
+
+export type MoveIntentRecord = {
+  operationId: string;
+  actor: string;
+  client: string;
+  sourcePath: string;
+  destinationPath: string;
+  baseRevision?: string;
+  createdAt: number;
+  status: "moving" | "completed" | "conflict";
+  mappings: MoveRedirectMapping[];
+};
+
 export interface SlateDatabaseSchema extends DBSchema {
   drafts: {
     key: string;
@@ -59,12 +77,16 @@ export interface SlateDatabaseSchema extends DBSchema {
     key: string;
     value: SettingRecord;
   };
+  moveIntents: {
+    key: string;
+    value: MoveIntentRecord;
+  };
 }
 
 export type SlateDatabase = IDBPDatabase<SlateDatabaseSchema>;
 
 export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
-  return openDB<SlateDatabaseSchema>(name, 2, {
+  return openDB<SlateDatabaseSchema>(name, 3, {
     upgrade(database, oldVersion) {
       if (oldVersion < 1) {
         database.createObjectStore("drafts", { keyPath: "path" });
@@ -76,6 +98,9 @@ export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
         });
         database.createObjectStore("conflicts", { keyPath: "operationId" });
         database.createObjectStore("settings", { keyPath: "key" });
+      }
+      if (oldVersion < 3) {
+        database.createObjectStore("moveIntents", { keyPath: "operationId" });
       }
     },
   });

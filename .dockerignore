@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.git
+.superpowers
+.worktrees
+apps/server/dist
+apps/web/dist
+coverage
+data
+docs/superpowers
+e2e
+node_modules
+playwright-report
+test-results
+*.tsbuildinfo

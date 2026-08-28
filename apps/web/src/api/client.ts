@@ -72,7 +72,10 @@ export const browserApi: BrowserApi = {
   createDirectory: async (request) =>
     unwrap(await postApiV1OperationsCreateDirectory(request, sameOrigin), 200),
   moveEntry: async (request) =>
-    unwrap(await postApiV1OperationsMove(request, sameOrigin), 200),
+    unwrap(
+      await postApiV1OperationsMove(request, sameOrigin, networkFetch),
+      200,
+    ),
   duplicateEntry: async (request) =>
     unwrap(await postApiV1OperationsDuplicate(request, sameOrigin), 200),
   trashEntry: async (request) =>

@@ -1108,6 +1108,32 @@ describe("App", () => {
     ).toBe("dirty move");
   });
 
+  test("explains when unresolved local work blocks a move", async () => {
+    const api = createApi({
+      moveEntry: async () => {
+        throw new Error("move_blocked_by_unsynced_work");
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "note.md の操作" })).getByRole(
+        "menuitem",
+        { name: "名前変更・移動" },
+      ),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
+      target: { value: "moved.md" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "移動" }));
+    await settleEffects();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "未解決のローカル編集があるため、移動を中止しました。",
+    );
+  });
+
   test("aborts Trash of a selected parent when its pending save errors", async () => {
     const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
     const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];

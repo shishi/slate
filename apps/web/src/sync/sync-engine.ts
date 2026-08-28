@@ -1,3 +1,8 @@
+import {
+  type BrowserMutationGate,
+  createBrowserMutationGate,
+  resolveMutationPath,
+} from "../storage/browser-mutation";
 import type {
   ConflictRecord,
   PendingOperationRecord,
@@ -59,6 +64,7 @@ export type SyncEngineOptions = {
   vault: LocalVault;
   transport: SyncTransport;
   requestPersistence?: () => Promise<boolean>;
+  mutationGate?: BrowserMutationGate;
 };
 
 const encoder = new TextEncoder();
@@ -99,6 +105,7 @@ export class SyncEngine {
   readonly #vault: LocalVault;
   readonly #transport: SyncTransport;
   readonly #requestPersistence: () => Promise<boolean>;
+  readonly #mutationGate: BrowserMutationGate;
   readonly #listeners = new Set<(state: SyncState) => void>();
   #state: SyncState = {
     status: "idle",
@@ -113,11 +120,13 @@ export class SyncEngine {
     transport,
     requestPersistence = async () =>
       (await navigator.storage.persist()) === true,
+    mutationGate = createBrowserMutationGate(),
   }: SyncEngineOptions) {
     this.#database = database;
     this.#vault = vault;
     this.#transport = transport;
     this.#requestPersistence = requestPersistence;
+    this.#mutationGate = mutationGate;
   }
 
   get state(): SyncState {
@@ -182,25 +191,48 @@ export class SyncEngine {
             : "error",
       });
     }
-    await this.#recoverDrafts(remoteEntries);
+    await this.#mutationGate.runExclusive(() =>
+      this.#recoverDrafts(remoteEntries),
+    );
   }
 
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
-    const operation: SyncOperation = {
-      operationId: input.operationId ?? crypto.randomUUID(),
-      path: input.path,
-      baseRevision: input.baseRevision,
-      content: input.content,
-      createdAt: input.createdAt ?? Date.now(),
-    };
-    await this.#database.put("pendingOperations", operation);
-    await this.#vault.write(operation.path, encoder.encode(operation.content));
-    const pendingCount = await this.#database.count("pendingOperations");
-    this.#update({ pendingCount, status: "offline" });
-    return operation;
+    return this.#mutationGate.runExclusive(async () => {
+      const resolution = await resolveMutationPath(
+        this.#database,
+        input.path,
+        input.baseRevision,
+      );
+      const operation: SyncOperation = {
+        operationId: input.operationId ?? crypto.randomUUID(),
+        path: resolution.path,
+        baseRevision: input.baseRevision,
+        content: input.content,
+        createdAt: input.createdAt ?? Date.now(),
+      };
+      await this.#database.put("pendingOperations", operation);
+      await this.#vault.write(
+        operation.path,
+        encoder.encode(operation.content),
+      );
+      const pendingCount = await this.#database.count("pendingOperations");
+      this.#update({ pendingCount, status: "offline" });
+      if (resolution.error) throw resolution.error;
+      return operation;
+    });
   }
 
   async synchronize(): Promise<void> {
+    const moveRecoveryUnresolved = await this.#mutationGate.runExclusive(
+      async () =>
+        (await this.#database.getAll("moveIntents")).some(
+          (intent) => intent.status !== "completed",
+        ),
+    );
+    if (moveRecoveryUnresolved) {
+      this.#update({ status: "save_error" });
+      return;
+    }
     const pending = (await this.#database.getAll("pendingOperations")).sort(
       byCreatedAt,
     );
@@ -239,15 +271,17 @@ export class SyncEngine {
           serverValue: result.serverValue,
           serverRevision: result.serverRevision,
         };
-        const transaction = this.#database.transaction(
-          ["pendingOperations", "conflicts"],
-          "readwrite",
-        );
-        await transaction.objectStore("conflicts").put(conflict);
-        await transaction
-          .objectStore("pendingOperations")
-          .delete(operation.operationId);
-        await transaction.done;
+        await this.#mutationGate.runExclusive(async () => {
+          const transaction = this.#database.transaction(
+            ["pendingOperations", "conflicts"],
+            "readwrite",
+          );
+          await transaction.objectStore("conflicts").put(conflict);
+          await transaction
+            .objectStore("pendingOperations")
+            .delete(operation.operationId);
+          await transaction.done;
+        });
         continue;
       }
 
@@ -279,61 +313,63 @@ export class SyncEngine {
     operationId: string,
     choice: "local" | "server",
   ): Promise<SyncOperation | undefined> {
-    const conflict = await this.#database.get("conflicts", operationId);
-    if (!conflict) throw new Error("conflict_not_found");
+    return this.#mutationGate.runExclusive(async () => {
+      const conflict = await this.#database.get("conflicts", operationId);
+      if (!conflict) throw new Error("conflict_not_found");
 
-    let replacement: SyncOperation | undefined;
-    if (choice === "server") {
-      const content = encoder.encode(conflict.serverValue);
-      await this.#vault.write(conflict.path, content);
-      const current = await this.#database.get("replica", conflict.path);
-      const transaction = this.#database.transaction(
-        ["conflicts", "replica"],
-        "readwrite",
-      );
-      await transaction.objectStore("replica").put({
-        path: conflict.path,
-        kind: current?.kind === "html" ? "html" : "text",
-        revision: conflict.serverRevision,
-        size: content.byteLength,
-        synced: true,
-        lastAccessed: Date.now(),
-        onlineOnly: false,
-        entryType: "file",
-        hidden: current?.hidden,
+      let replacement: SyncOperation | undefined;
+      if (choice === "server") {
+        const content = encoder.encode(conflict.serverValue);
+        await this.#vault.write(conflict.path, content);
+        const current = await this.#database.get("replica", conflict.path);
+        const transaction = this.#database.transaction(
+          ["conflicts", "replica"],
+          "readwrite",
+        );
+        await transaction.objectStore("replica").put({
+          path: conflict.path,
+          kind: current?.kind === "html" ? "html" : "text",
+          revision: conflict.serverRevision,
+          size: content.byteLength,
+          synced: true,
+          lastAccessed: Date.now(),
+          onlineOnly: false,
+          entryType: "file",
+          hidden: current?.hidden,
+        });
+        await transaction.objectStore("conflicts").delete(operationId);
+        await transaction.done;
+      } else {
+        replacement = {
+          operationId: crypto.randomUUID(),
+          path: conflict.path,
+          baseRevision: conflict.serverRevision,
+          content: conflict.localValue,
+          createdAt: Date.now(),
+        };
+        const transaction = this.#database.transaction(
+          ["conflicts", "pendingOperations"],
+          "readwrite",
+        );
+        await transaction.objectStore("pendingOperations").put(replacement);
+        await transaction.objectStore("conflicts").delete(operationId);
+        await transaction.done;
+      }
+
+      const conflicts = await this.#database.getAll("conflicts");
+      const pendingCount = await this.#database.count("pendingOperations");
+      this.#update({
+        conflicts,
+        pendingCount,
+        status:
+          conflicts.length > 0
+            ? "conflict"
+            : pendingCount > 0
+              ? "offline"
+              : "synced",
       });
-      await transaction.objectStore("conflicts").delete(operationId);
-      await transaction.done;
-    } else {
-      replacement = {
-        operationId: crypto.randomUUID(),
-        path: conflict.path,
-        baseRevision: conflict.serverRevision,
-        content: conflict.localValue,
-        createdAt: Date.now(),
-      };
-      const transaction = this.#database.transaction(
-        ["conflicts", "pendingOperations"],
-        "readwrite",
-      );
-      await transaction.objectStore("pendingOperations").put(replacement);
-      await transaction.objectStore("conflicts").delete(operationId);
-      await transaction.done;
-    }
-
-    const conflicts = await this.#database.getAll("conflicts");
-    const pendingCount = await this.#database.count("pendingOperations");
-    this.#update({
-      conflicts,
-      pendingCount,
-      status:
-        conflicts.length > 0
-          ? "conflict"
-          : pendingCount > 0
-            ? "offline"
-            : "synced",
+      return replacement;
     });
-    return replacement;
   }
 
   async evictSyncedBinaries(bytesToFree: number): Promise<string[]> {

@@ -1,8 +1,17 @@
+import { type DBSchema, type IDBPDatabase, openDB } from "idb";
+
 export interface LocalVault {
   read(path: string): Promise<Uint8Array | undefined>;
   write(path: string, content: Uint8Array): Promise<void>;
   list(): Promise<string[]>;
   remove(path: string): Promise<void>;
+}
+
+interface IndexedDbLocalVaultSchema extends DBSchema {
+  files: {
+    key: string;
+    value: { path: string; content: Uint8Array };
+  };
 }
 
 type DirectoryHandle = FileSystemDirectoryHandle & {
@@ -97,9 +106,46 @@ export class OpfsLocalVault implements LocalVault {
   }
 }
 
-export async function createLocalVault(): Promise<LocalVault> {
-  const storage = navigator.storage as StorageManager & {
-    getDirectory(): Promise<FileSystemDirectoryHandle>;
-  };
-  return new OpfsLocalVault(await storage.getDirectory());
+export class IndexedDbLocalVault implements LocalVault {
+  constructor(
+    private readonly database: IDBPDatabase<IndexedDbLocalVaultSchema>,
+  ) {}
+
+  async read(path: string): Promise<Uint8Array | undefined> {
+    pathSegments(path);
+    return (await this.database.get("files", path))?.content.slice();
+  }
+
+  async write(path: string, content: Uint8Array): Promise<void> {
+    pathSegments(path);
+    await this.database.put("files", { path, content: content.slice() });
+  }
+
+  async list(): Promise<string[]> {
+    return (await this.database.getAllKeys("files")).sort();
+  }
+
+  async remove(path: string): Promise<void> {
+    pathSegments(path);
+    await this.database.delete("files", path);
+  }
+}
+
+export async function createLocalVault(
+  indexedDbName = "slate-local-vault",
+): Promise<LocalVault> {
+  const storage = navigator.storage as
+    | (StorageManager & {
+        getDirectory?: () => Promise<FileSystemDirectoryHandle>;
+      })
+    | undefined;
+  if (typeof storage?.getDirectory === "function") {
+    return new OpfsLocalVault(await storage.getDirectory());
+  }
+  const database = await openDB<IndexedDbLocalVaultSchema>(indexedDbName, 1, {
+    upgrade(nextDatabase) {
+      nextDatabase.createObjectStore("files", { keyPath: "path" });
+    },
+  });
+  return new IndexedDbLocalVault(database);
 }

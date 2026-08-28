@@ -8,7 +8,7 @@
   ],
   "scripts": {
     "dev": "bun --filter '*' dev",
-    "test": "bun test apps/server/test && bun --bun vitest run --config apps/web/vite.config.ts",
+    "test": "bun test apps/server/test e2e/outage-marker.test.ts && bun --bun vitest run --config apps/web/vite.config.ts",
     "typecheck": "tsc -b",
     "lint": "biome check .",
     "build": "bun run generate:api && bun --filter '*' build",

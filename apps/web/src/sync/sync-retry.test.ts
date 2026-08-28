@@ -115,4 +115,49 @@ describe("startAutomaticSync", () => {
     expect(attempts).toBe(2);
     expect(engine.state.pendingCount).toBe(0);
   });
+
+  test("does not synchronize while move recovery is unresolved", async () => {
+    let attempts = 0;
+    const engine = await engineWith({
+      listEntries: async () => [],
+      readEntry: async () => new Uint8Array(),
+      save: async () => {
+        attempts += 1;
+        return { status: "saved", revision: "server-2" };
+      },
+    });
+    await engine.initialize();
+    await engine.enqueue({
+      operationId: "blocked-by-move-recovery",
+      path: "renamed.md",
+      baseRevision: "server-1",
+      content: "recoverable literal",
+    });
+    await database?.put("moveIntents", {
+      operationId: "unresolved-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "server-1",
+      createdAt: 1,
+      status: "moving",
+      mappings: [
+        {
+          sourcePath: "note.md",
+          destinationPath: "renamed.md",
+          baseRevision: "server-1",
+        },
+      ],
+    });
+    vi.useFakeTimers();
+
+    stopAutomaticSync = startAutomaticSync(engine, () => true, window);
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(attempts).toBe(0);
+    expect(engine.state.pendingCount).toBe(1);
+    expect(engine.state.status).toBe("save_error");
+  });
 });

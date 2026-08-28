@@ -1,0 +1,259 @@
+import { readdir, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { expect, test } from "@playwright/test";
+import { removeOutageMarker } from "./outage-marker";
+
+const stateRoot = resolve(process.cwd(), "data/e2e-state");
+const outageMarker = process.env.SLATE_E2E_OUTAGE_MARKER;
+if (!outageMarker) throw new Error("SLATE_E2E_OUTAGE_MARKER is required");
+
+async function createMarkdown(page, path) {
+  await page
+    .getByRole("menu", { name: "note.md の操作" })
+    .getByRole("menuitem", { name: "ファイルを作成" })
+    .click();
+  await page.getByRole("textbox", { name: "新しいファイルのパス" }).fill(path);
+  await page.getByRole("button", { name: "作成" }).click();
+  await expect(
+    page.getByRole("dialog", { name: "ファイルを作成" }),
+  ).toBeHidden();
+  await expect(page.getByRole("treeitem", { name: path })).toBeVisible();
+}
+
+async function openFile(page, path) {
+  await page.getByRole("treeitem", { name: path }).press("Enter");
+  await expect(
+    page.getByRole("textbox", { name: "ソースエディター" }),
+  ).toBeVisible();
+}
+
+async function readRemote(page, path) {
+  const response = await page.request.get(
+    `/api/v1/files?path=${encodeURIComponent(path)}`,
+  );
+  expect(response.ok()).toBe(true);
+  const file = await response.json();
+  expect(file.content).toBeDefined();
+  return { content: file.content ?? "", revision: file.revision };
+}
+
+async function waitForRemoteContent(page, path, marker) {
+  await expect
+    .poll(async () => (await readRemote(page, path)).content, {
+      timeout: 15_000,
+    })
+    .toContain(marker);
+}
+
+async function expectOfflineShellReady(page) {
+  await expect
+    .poll(
+      () => page.evaluate(() => Boolean(navigator.serviceWorker?.controller)),
+      {
+        timeout: 10_000,
+      },
+    )
+    .toBe(true);
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const cacheNames = await caches.keys();
+        const requests = await Promise.all(
+          cacheNames.map(async (cacheName) =>
+            (await (await caches.open(cacheName)).keys()).map(
+              (request) => request.url,
+            ),
+          ),
+        );
+        return requests
+          .flat()
+          .some((url) => new URL(url).pathname === "/index.html");
+      }),
+    )
+    .toBe(true);
+}
+
+test("@chromium completes the first usable Vault journey", async ({
+  context,
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByRole("treeitem", { name: "note.md" })).toBeVisible();
+
+  await createMarkdown(page, "journey.md");
+  await openFile(page, "journey.md");
+
+  const created = await readRemote(page, "journey.md");
+  const createdAt = created.content.match(
+    /^created_at: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/m,
+  )?.[1];
+  const initialUpdatedAt = created.content.match(
+    /^updated_at: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/m,
+  )?.[1];
+  expect(createdAt).toBeDefined();
+  expect(initialUpdatedAt).toBeDefined();
+
+  await page
+    .getByRole("textbox", { name: "ソースエディター" })
+    .fill("# Journey\n\nonline edit");
+  await waitForRemoteContent(page, "journey.md", "online edit");
+  const edited = await readRemote(page, "journey.md");
+  expect(edited.content).toContain(`created_at: ${createdAt}`);
+  expect(edited.content).toMatch(
+    /^updated_at: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/m,
+  );
+  expect(edited.content).not.toContain(`updated_at: ${initialUpdatedAt}`);
+
+  await page.reload();
+  await openFile(page, "journey.md");
+  await expect(
+    page.getByRole("textbox", { name: "ソースエディター" }),
+  ).toContainText("online edit");
+
+  await page
+    .getByRole("menu", { name: "journey.md の操作" })
+    .getByRole("menuitem", { name: "名前変更・移動" })
+    .click();
+  await page.getByRole("textbox", { name: "移動先のパス" }).fill("renamed.md");
+  await page.getByRole("button", { name: "移動" }).click();
+  await expect(
+    page.getByRole("treeitem", { name: "renamed.md" }),
+  ).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: "journey.md" })).toHaveCount(
+    0,
+  );
+
+  await page
+    .getByRole("menu", { name: "renamed.md の操作" })
+    .getByRole("menuitem", { name: "複製" })
+    .click();
+  await page.getByRole("textbox", { name: "複製先のパス" }).fill("copy.md");
+  await page.getByRole("button", { name: "複製" }).click();
+  await expect(page.getByRole("treeitem", { name: "copy.md" })).toBeVisible();
+  const duplicated = await readRemote(page, "copy.md");
+  expect(duplicated.content).toContain("# Journey");
+  expect(duplicated.content).toMatch(/^created_at: .*Z$/m);
+  expect(duplicated.content).toMatch(/^updated_at: .*Z$/m);
+
+  await page
+    .getByRole("menu", { name: "copy.md の操作" })
+    .getByRole("menuitem", { name: "Trashへ移動" })
+    .click();
+  await page.getByRole("button", { name: "Trashへ移動する" }).click();
+  await expect(page.getByRole("treeitem", { name: "copy.md" })).toHaveCount(0);
+  await expect
+    .poll(async () => readdir(resolve(stateRoot, "trash")))
+    .toEqual([expect.stringMatching(/-copy\.md$/)]);
+
+  await page.getByRole("button", { name: "Safeプレビュー" }).click();
+  await expect(
+    page.getByRole("region", { name: "Markdown Safeプレビュー" }),
+  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Journey" })).toBeVisible();
+  await page.getByRole("button", { name: "ソース" }).click();
+
+  await openFile(page, "index.html");
+  await page.getByRole("button", { name: "Safeプレビュー" }).click();
+  const htmlFrame = page.getByTitle("HTML Safeプレビュー");
+  await expect(htmlFrame).toHaveAttribute("sandbox", "");
+  const htmlSource = await htmlFrame.getAttribute("srcdoc");
+  expect(htmlSource).toContain("HTML Safe fixture");
+  expect(htmlSource).not.toContain("<script");
+
+  await expectOfflineShellReady(page);
+  await context.setOffline(true);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
+  await openFile(page, "renamed.md");
+  await page
+    .getByRole("textbox", { name: "ソースエディター" })
+    .fill("# Journey\n\noffline queued edit");
+  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+
+  await context.setOffline(false);
+  await waitForRemoteContent(page, "renamed.md", "offline queued edit");
+  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+
+  const staleBase = await readRemote(page, "renamed.md");
+  const external = await page.request.post("/api/v1/operations/save", {
+    data: {
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "playwright",
+      path: "renamed.md",
+      baseRevision: staleBase.revision,
+      content: "# Journey\n\nserver external value",
+    },
+  });
+  expect(external.ok()).toBe(true);
+
+  await page
+    .getByRole("textbox", { name: "ソースエディター" })
+    .fill("# Journey\n\nlocal stale value");
+  const conflict = page.getByRole("region", { name: "同期競合: renamed.md" });
+  await expect(conflict).toBeVisible({ timeout: 15_000 });
+  await expect(
+    conflict.getByText("local stale value", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    conflict.getByText("server external value", { exact: false }),
+  ).toBeVisible();
+});
+
+test("@webkit-only loads, persists a recovery draft, and keeps the offline shell", async ({
+  context,
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
+  await createMarkdown(page, "webkit-draft.md");
+  await openFile(page, "webkit-draft.md");
+
+  await expectOfflineShellReady(page);
+  await writeFile(outageMarker, "offline\n", "utf8");
+  try {
+    const offlinePage = await context.newPage();
+    await offlinePage.goto("/");
+    await expect(
+      offlinePage.getByRole("heading", { name: "Slate" }),
+    ).toBeVisible();
+    await expect(
+      offlinePage.evaluate(async () => {
+        const response = await fetch("/api/v1/tree?offline-check", {
+          cache: "no-store",
+        });
+        return response.status;
+      }),
+    ).resolves.toBe(503);
+    await openFile(offlinePage, "webkit-draft.md");
+    await offlinePage
+      .getByRole("textbox", { name: "ソースエディター" })
+      .fill("webkit recovery draft");
+    await expect(
+      offlinePage.getByText("下書き保存済み", { exact: true }),
+    ).toBeVisible();
+    await expect
+      .poll(() =>
+        offlinePage.evaluate(async () => {
+          const request = indexedDB.open("slate");
+          const database = await new Promise((resolveOpen, reject) => {
+            request.onerror = () => reject(request.error);
+            request.onsuccess = () => resolveOpen(request.result);
+          });
+          const transaction = database.transaction("drafts", "readonly");
+          const draftRequest = transaction
+            .objectStore("drafts")
+            .get("webkit-draft.md");
+          const draft = await new Promise((resolveDraft, reject) => {
+            draftRequest.onerror = () => reject(draftRequest.error);
+            draftRequest.onsuccess = () => resolveDraft(draftRequest.result);
+          });
+          database.close();
+          return draft?.content;
+        }),
+      )
+      .toBe("webkit recovery draft");
+  } finally {
+    await removeOutageMarker(outageMarker);
+  }
+});

@@ -637,8 +637,13 @@ export function App({
       }
       closeOperation();
       await refreshTree();
-    } catch {
-      setError("操作を完了できませんでした。");
+    } catch (operationError) {
+      setError(
+        operationError instanceof Error &&
+          operationError.message === "move_blocked_by_unsynced_work"
+          ? "未解決のローカル編集があるため、移動を中止しました。"
+          : "操作を完了できませんでした。",
+      );
     }
   };
 

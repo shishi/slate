@@ -1,0 +1,18 @@
+services:
+  slate:
+    build:
+      context: .
+      dockerfile: Containerfile
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8787"
+      SLATE_ALLOWED_ORIGIN: http://127.0.0.1:8787
+      SLATE_STATE_ROOT: /state
+      SLATE_VAULT_ROOT: /vault
+      SLATE_VERSION: 0.1.0
+      SLATE_WEB_ROOT: /app/apps/web/dist
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./example-vault:/vault
+      - ./example-state:/state

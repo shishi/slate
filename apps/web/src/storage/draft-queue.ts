@@ -1,3 +1,8 @@
+import {
+  type BrowserMutationGate,
+  createBrowserMutationGate,
+  resolveMutationPath,
+} from "./browser-mutation";
 import type { SlateDatabase } from "./database";
 import { writeDraft } from "./database";
 
@@ -27,6 +32,7 @@ type PendingWrite = {
 
 export type DraftQueueOptions = {
   database: SlateDatabase;
+  mutationGate?: BrowserMutationGate;
   onStatus?: (status: DraftStatus) => void;
   write?: (database: SlateDatabase, snapshot: DraftSnapshot) => Promise<void>;
 };
@@ -35,16 +41,19 @@ export class DraftQueue {
   readonly #database: SlateDatabase;
   readonly #onStatus: (status: DraftStatus) => void;
   readonly #write: NonNullable<DraftQueueOptions["write"]>;
+  readonly #mutationGate: BrowserMutationGate;
   #pending: PendingWrite | null = null;
   #running: Promise<void> | null = null;
   #lastError: unknown = null;
 
   constructor({
     database,
+    mutationGate = createBrowserMutationGate(),
     onStatus = () => undefined,
     write = writeDraft,
   }: DraftQueueOptions) {
     this.#database = database;
+    this.#mutationGate = mutationGate;
     this.#onStatus = onStatus;
     this.#write = write;
   }
@@ -86,7 +95,18 @@ export class DraftQueue {
       this.#pending = null;
       this.#onStatus("draft_saving");
       try {
-        await this.#write(this.#database, current.snapshot);
+        await this.#mutationGate.runExclusive(async () => {
+          const resolution = await resolveMutationPath(
+            this.#database,
+            current.snapshot.path,
+            current.snapshot.baseRevision,
+          );
+          await this.#write(this.#database, {
+            ...current.snapshot,
+            path: resolution.path,
+          });
+          if (resolution.error) throw resolution.error;
+        });
         this.#onStatus("draft_saved");
         for (const waiter of current.waiters) waiter.resolve();
       } catch (error) {
