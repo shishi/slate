@@ -775,12 +775,12 @@ describe("SyncProvider", () => {
     view.unmount();
     await deleteSlateDatabase(databaseName);
 
-    expect({ attemptedOperationIds, remainingPending }).toEqual({
-      attemptedOperationIds: [
-        "stale-reapply:pending:crash-persisted-source:legacy-1",
-      ],
-      remainingPending: [],
-    });
+    expect(attemptedOperationIds).toEqual([
+      expect.stringMatching(
+        /^stale-reapply:pending:crash-persisted-source:[a-f0-9]{64}$/,
+      ),
+    ]);
+    expect(remainingPending).toEqual([]);
     expect(settlement).toMatchObject({
       status: "fulfilled",
       value: {
@@ -904,6 +904,205 @@ describe("SyncProvider", () => {
       key: "mutationClaim:pending:crash-persisted-source",
       value: newerClaim,
     });
+  });
+
+  test("reapplies a replaced pending claim with the same ID and creation time", async () => {
+    const databaseName = `slate-provider-reapply-fingerprint-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    const sourceOperation = {
+      operationId: "crash-persisted-source",
+      path: "stale.md",
+      baseRevision: "stale-1",
+      content: "stale literal",
+      createdAt: 1,
+      confirmationRequired: true,
+    };
+    const newerSourceOperation = {
+      ...sourceOperation,
+      content: "newer unsynced literal",
+    };
+    const staleClaim = {
+      claimId: sourceOperation.operationId,
+      kind: "pending" as const,
+      requestedPath: sourceOperation.path,
+      effectivePath: sourceOperation.path,
+      baseRevision: sourceOperation.baseRevision,
+      errorCode: "stale_mutation_path" as const,
+      payload: sourceOperation,
+    };
+    const newerClaim = {
+      ...staleClaim,
+      payload: newerSourceOperation,
+    };
+    await database.put("settings", {
+      key: "mutationClaim:pending:crash-persisted-source",
+      value: staleClaim,
+    });
+    await database.put("pendingOperations", sourceOperation);
+    database.close();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      },
+    });
+    const reapplyContents: string[] = [];
+    capturedSyncServices = null;
+    const view = render(
+      <SyncProvider
+        api={transportApi(async (request) => {
+          if (request.operationId === sourceOperation.operationId) {
+            throw { status: 503 };
+          }
+          reapplyContents.push(request.content);
+          if (reapplyContents.length === 1) {
+            const competingDatabase = await openSlateDatabase(databaseName);
+            await competingDatabase.put(
+              "pendingOperations",
+              newerSourceOperation,
+            );
+            await competingDatabase.put("settings", {
+              key: "mutationClaim:pending:crash-persisted-source",
+              value: newerClaim,
+            });
+            competingDatabase.close();
+          }
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision: `reapplied-${reapplyContents.length}`,
+          };
+        })}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const services = capturedSyncServices as SyncServices | null;
+    if (!services) throw new Error("sync services unavailable");
+
+    await act(async () => {
+      await services.recoverStaleMutation({
+        claimId: sourceOperation.operationId,
+        kind: "pending",
+        mode: "reapply",
+        destinationPath: "current.md",
+      });
+      await services.recoverStaleMutation({
+        claimId: sourceOperation.operationId,
+        kind: "pending",
+        mode: "reapply",
+        destinationPath: "current.md",
+      });
+    });
+    view.unmount();
+    await deleteSlateDatabase(databaseName);
+
+    expect(reapplyContents).toEqual([
+      "stale literal",
+      "newer unsynced literal",
+    ]);
+  });
+
+  test("retains a replaced pending source when its stale claim is unchanged", async () => {
+    const databaseName = `slate-provider-reapply-pending-only-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    const sourceOperation = {
+      operationId: "crash-persisted-source",
+      path: "stale.md",
+      baseRevision: "stale-1",
+      content: "stale literal",
+      createdAt: 1,
+      confirmationRequired: true,
+    };
+    const newerSourceOperation = {
+      ...sourceOperation,
+      content: "newer unsynced literal",
+    };
+    const staleClaim = {
+      claimId: sourceOperation.operationId,
+      kind: "pending" as const,
+      requestedPath: sourceOperation.path,
+      effectivePath: sourceOperation.path,
+      baseRevision: sourceOperation.baseRevision,
+      errorCode: "stale_mutation_path" as const,
+      payload: sourceOperation,
+    };
+    await database.put("settings", {
+      key: "mutationClaim:pending:crash-persisted-source",
+      value: staleClaim,
+    });
+    await database.put("pendingOperations", sourceOperation);
+    database.close();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      },
+    });
+    capturedSyncServices = null;
+    const view = render(
+      <SyncProvider
+        api={transportApi(async (request) => {
+          if (request.operationId === sourceOperation.operationId) {
+            throw { status: 503 };
+          }
+          const competingDatabase = await openSlateDatabase(databaseName);
+          await competingDatabase.put(
+            "pendingOperations",
+            newerSourceOperation,
+          );
+          competingDatabase.close();
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision: "reapplied-1",
+          };
+        })}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const services = capturedSyncServices as SyncServices | null;
+    if (!services) throw new Error("sync services unavailable");
+
+    await act(async () => {
+      await services.recoverStaleMutation({
+        claimId: sourceOperation.operationId,
+        kind: "pending",
+        mode: "reapply",
+        destinationPath: "current.md",
+      });
+    });
+    const reopened = await openSlateDatabase(databaseName);
+    const remainingPending = await reopened.get(
+      "pendingOperations",
+      sourceOperation.operationId,
+    );
+    reopened.close();
+    view.unmount();
+    await deleteSlateDatabase(databaseName);
+
+    expect(remainingPending).toEqual(newerSourceOperation);
   });
 
   test("retains failed copy and discard recoveries across restart and reuses the copy operation ID", async () => {

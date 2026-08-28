@@ -26,6 +26,7 @@ import {
   type MoveIntentRecord,
   type MutationClaim,
   openSlateDatabase,
+  type PendingMutationClaim,
   type SettingRecord,
   type SlateDatabase,
 } from "../storage/database";
@@ -89,6 +90,7 @@ export type RecoveredStaleDocument = {
 
 const SyncContext = createContext<SyncServices | null>(null);
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 const MAX_AUTOMATIC_SYNCHRONIZATION_PASSES = 2;
 
 async function staleMutationRecoveries(
@@ -108,17 +110,48 @@ async function staleMutationRecoveries(
   }));
 }
 
-function staleRecoveryOperationId(
+async function pendingClaimFingerprint(
+  claim: PendingMutationClaim,
+): Promise<string> {
+  const identity = JSON.stringify({
+    claimId: claim.claimId,
+    kind: claim.kind,
+    requestedPath: claim.requestedPath,
+    effectivePath: claim.effectivePath,
+    baseRevision: claim.baseRevision,
+    moveIntentId: claim.moveIntentId ?? null,
+    errorCode: claim.errorCode ?? null,
+    payload: {
+      operationId: claim.payload.operationId,
+      path: claim.payload.path,
+      baseRevision: claim.payload.baseRevision,
+      content: claim.payload.content,
+      createdAt: claim.payload.createdAt,
+      confirmationRequired: claim.payload.confirmationRequired ?? null,
+    },
+  });
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    encoder.encode(identity),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+async function staleRecoveryOperationId(
   claim: MutationClaim,
   mode: RecoverStaleMutationRequest["mode"],
-): string {
+): Promise<string> {
+  if (claim.kind === "pending") {
+    const fingerprint = await pendingClaimFingerprint(claim);
+    return `stale-${mode}:pending:${encodeURIComponent(claim.claimId)}:${fingerprint}`;
+  }
   const generation =
-    claim.kind === "draft" && typeof claim.generation === "number"
+    typeof claim.generation === "number"
       ? claim.generation
-      : claim.kind === "draft"
-        ? `legacy-${claim.payload.updatedAt}-${claim.payload.revision}`
-        : `legacy-${claim.payload.createdAt}`;
-  return `stale-${mode}:${claim.kind}:${encodeURIComponent(claim.claimId)}:${generation}`;
+      : `legacy-${claim.payload.updatedAt}-${claim.payload.revision}`;
+  return `stale-${mode}:draft:${encodeURIComponent(claim.claimId)}:${generation}`;
 }
 
 async function retireMatchingStaleSourceOperation(
@@ -978,7 +1011,7 @@ export function SyncProvider({
         }) => {
           const claim = await staleClaim(claimId, kind);
           const content = claim.payload.content;
-          const operationId = staleRecoveryOperationId(claim, mode);
+          const operationId = await staleRecoveryOperationId(claim, mode);
           if (mode === "copy") {
             const created = await offlineApi.createFile({
               operationId,
