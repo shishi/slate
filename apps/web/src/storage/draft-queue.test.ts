@@ -3,6 +3,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
+  consumeMutationClaim,
   registerDraftMutationClaim,
   registerPendingMutationClaim,
 } from "./browser-mutation";
@@ -44,6 +45,105 @@ afterEach(async () => {
 });
 
 describe("DraftQueue", () => {
+  test("assigns every same-path enqueue a new durable generation across database connections", async () => {
+    const firstDatabase = await openTestDatabase();
+    const secondDatabase = await openTestDatabase();
+    const firstSnapshot = {
+      ...snapshot(7),
+      content: "first tab literal",
+      updatedAt: 1_000,
+    };
+    const secondSnapshot = {
+      ...firstSnapshot,
+      content: "second tab later literal",
+    };
+
+    const firstClaim = await registerDraftMutationClaim(
+      firstDatabase,
+      firstSnapshot,
+    );
+    const secondClaim = await registerDraftMutationClaim(
+      secondDatabase,
+      secondSnapshot,
+    );
+
+    expect(firstClaim).toMatchObject({ generation: 1, payload: firstSnapshot });
+    expect(secondClaim).toMatchObject({
+      generation: 2,
+      payload: secondSnapshot,
+    });
+    await consumeMutationClaim(firstDatabase, firstClaim);
+    expect(
+      await secondDatabase.get("settings", "mutationClaim:draft:note.md"),
+    ).toMatchObject({
+      value: { generation: 2, payload: secondSnapshot },
+    });
+  });
+
+  test("allocates independent monotonic draft generations per path", async () => {
+    const database = await openTestDatabase();
+
+    const firstNote = await registerDraftMutationClaim(database, snapshot(1));
+    const other = await registerDraftMutationClaim(database, {
+      ...snapshot(1),
+      path: "other.md",
+      content: "other literal",
+    });
+    const secondNote = await registerDraftMutationClaim(database, {
+      ...snapshot(1),
+      content: "same metadata, later enqueue",
+    });
+
+    expect(firstNote).toMatchObject({ generation: 1 });
+    expect(other).toMatchObject({ generation: 1 });
+    expect(secondNote).toMatchObject({ generation: 2 });
+  });
+
+  test("migrates a legacy draft claim even when its tab-local metadata compares equal", async () => {
+    const database = await openTestDatabase();
+    const legacy = snapshot(3);
+    await database.put("settings", {
+      key: "mutationClaim:draft:note.md",
+      value: {
+        claimId: "draft:note.md",
+        kind: "draft",
+        requestedPath: "note.md",
+        effectivePath: "note.md",
+        payload: legacy,
+      },
+    });
+    const replacement = { ...legacy, content: "later legacy-tab literal" };
+
+    const claim = await registerDraftMutationClaim(database, replacement);
+
+    expect(claim).toMatchObject({ generation: 1, payload: replacement });
+    expect(
+      await database.get("settings", "mutationClaimGeneration:note.md"),
+    ).toEqual({ key: "mutationClaimGeneration:note.md", value: 1 });
+  });
+
+  test.each([Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects an exhausted or unsafe draft generation %s without replacing the recoverable literal",
+    async (counter) => {
+      const database = await openTestDatabase();
+      const existing = await registerDraftMutationClaim(database, snapshot(1));
+      await database.put("settings", {
+        key: "mutationClaimGeneration:note.md",
+        value: counter,
+      });
+
+      await expect(
+        registerDraftMutationClaim(database, {
+          ...snapshot(1),
+          content: "must not overwrite at exhaustion",
+        }),
+      ).rejects.toThrow("mutation_claim_generation_exhausted");
+      expect(
+        await database.get("settings", "mutationClaim:draft:note.md"),
+      ).toMatchObject({ value: existing });
+    },
+  );
+
   test("keeps draft and pending claims distinct when an operation ID matches a draft claim ID", async () => {
     const database = await openTestDatabase();
     const draft = await registerDraftMutationClaim(database, snapshot(1));
@@ -170,7 +270,11 @@ describe("DraftQueue", () => {
     const write = queue.enqueue(draft);
     await lockRequested.promise;
 
-    expect(await database.getAll("settings")).toEqual([
+    expect(
+      (await database.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([
       expect.objectContaining({
         key: expect.stringMatching(/^mutationClaim:/),
         value: expect.objectContaining({
@@ -640,6 +744,14 @@ describe("DraftQueue", () => {
 
     expect(statuses).toEqual(["draft_saving", "draft_error"]);
     expect(await database.get("drafts", "note.md")).toBeUndefined();
+    expect(
+      await database.get("settings", "mutationClaim:draft:note.md"),
+    ).toMatchObject({
+      value: {
+        generation: 1,
+        payload: expect.objectContaining({ content: snapshot(1).content }),
+      },
+    });
     database.close();
   });
 
@@ -662,6 +774,14 @@ describe("DraftQueue", () => {
 
     expect(statuses).toEqual(["draft_saving", "quota_error"]);
     expect(await database.get("drafts", "note.md")).toEqual(existing);
+    expect(
+      await database.get("settings", "mutationClaim:draft:note.md"),
+    ).toMatchObject({
+      value: {
+        generation: 1,
+        payload: expect.objectContaining({ content: snapshot(1).content }),
+      },
+    });
     database.close();
   });
 });

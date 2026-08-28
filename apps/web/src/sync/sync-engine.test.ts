@@ -93,6 +93,267 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("runs a requested follow-up pass for an operation enqueued outside the active snapshot", async () => {
+    const firstSaveStarted = Promise.withResolvers<void>();
+    const releaseFirstSave = Promise.withResolvers<void>();
+    const attempts: string[] = [];
+    const { engine } = await createEngine({
+      remote: transport({
+        save: async (operation) => {
+          attempts.push(operation.operationId);
+          if (operation.operationId === "first-snapshot-operation") {
+            firstSaveStarted.resolve();
+            await releaseFirstSave.promise;
+          }
+          return {
+            status: "saved",
+            revision: `${operation.operationId}-saved`,
+          };
+        },
+      }),
+    });
+    await engine.enqueue({
+      operationId: "first-snapshot-operation",
+      path: "first.md",
+      baseRevision: "first-1",
+      content: "first literal",
+    });
+
+    const first = engine.synchronize();
+    await firstSaveStarted.promise;
+    await engine.enqueue({
+      operationId: "late-operation",
+      path: "late.md",
+      baseRevision: "late-1",
+      content: "late literal",
+    });
+    const followUp = engine.synchronize();
+    releaseFirstSave.resolve();
+    await Promise.all([first, followUp]);
+
+    expect(attempts).toEqual(["first-snapshot-operation", "late-operation"]);
+    expect(engine.state).toMatchObject({ status: "synced", pendingCount: 0 });
+    expect(await database?.getAll("pendingOperations")).toEqual([]);
+  });
+
+  test.each([
+    {
+      name: "server result",
+      firstResult: { status: "failed" as const, kind: "server" as const },
+    },
+    { name: "transport throw", firstResult: new Error("transport crashed") },
+  ])(
+    "honors a synchronize request made during a $name failure",
+    async ({ firstResult }) => {
+      const firstSaveStarted = Promise.withResolvers<void>();
+      const releaseFirstSave = Promise.withResolvers<void>();
+      let attempts = 0;
+      const { engine } = await createEngine({
+        remote: transport({
+          save: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              firstSaveStarted.resolve();
+              await releaseFirstSave.promise;
+              if (firstResult instanceof Error) throw firstResult;
+              return firstResult;
+            }
+            return { status: "saved", revision: "server-2" };
+          },
+        }),
+      });
+      await engine.enqueue({
+        operationId: "retry-during-pass",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "literal",
+      });
+
+      const first = engine.synchronize();
+      await firstSaveStarted.promise;
+      const requestedRetry = engine.synchronize();
+      releaseFirstSave.resolve();
+      await Promise.all([first, requestedRetry]);
+
+      expect(attempts).toBe(2);
+      expect(engine.state).toMatchObject({ status: "synced", pendingCount: 0 });
+    },
+  );
+
+  test("caps a continuously extended synchronization flight at four passes and leaves residual work retryable", async () => {
+    const attempts: string[] = [];
+    let engine!: SyncEngine;
+    const created = await createEngine({
+      remote: transport({
+        save: async (operation) => {
+          attempts.push(operation.operationId);
+          const next = attempts.length + 1;
+          await engine.enqueue({
+            operationId: `continuous-${next}`,
+            path: `continuous-${next}.md`,
+            baseRevision: `server-${next}`,
+            content: `literal ${next}`,
+          });
+          void engine.synchronize();
+          return {
+            status: "saved",
+            revision: `${operation.operationId}-saved`,
+          };
+        },
+      }),
+    });
+    engine = created.engine;
+    await engine.enqueue({
+      operationId: "continuous-1",
+      path: "continuous-1.md",
+      baseRevision: "server-1",
+      content: "literal 1",
+    });
+
+    await engine.synchronize();
+
+    expect(attempts).toEqual([
+      "continuous-1",
+      "continuous-2",
+      "continuous-3",
+      "continuous-4",
+    ]);
+    expect(engine.state).toMatchObject({ status: "offline", pendingCount: 1 });
+    expect(await database?.getAll("pendingOperations")).toEqual([
+      expect.objectContaining({ operationId: "continuous-5" }),
+    ]);
+  });
+
+  test("returns an operation-ID-specific saved outcome after confirmed remote persistence", async () => {
+    const { engine } = await createEngine({ remote: transport() });
+    const operation = await engine.enqueue({
+      operationId: "confirmed-save",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "literal",
+      confirmationRequired: true,
+    });
+
+    const outcome = await engine.synchronizeOperation(operation.operationId);
+
+    expect(outcome).toEqual({
+      status: "saved",
+      operationId: "confirmed-save",
+      path: "note.md",
+      revision: "server-1-next",
+    });
+    expect(
+      await database?.get("pendingOperations", "confirmed-save"),
+    ).toBeUndefined();
+    expect(
+      await database?.get("settings", "syncOperationOutcome:confirmed-save"),
+    ).toMatchObject({
+      value: JSON.stringify({
+        operationId: "confirmed-save",
+        path: "note.md",
+        revision: "server-1-next",
+      }),
+    });
+  });
+
+  test("does not accept a persisted receipt whose operation ID differs from its settings key", async () => {
+    const { engine } = await createEngine({ remote: transport() });
+    await database?.put("pendingOperations", {
+      operationId: "expected-operation",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "literal",
+      createdAt: 1,
+      confirmationRequired: true,
+    });
+    await database?.put("settings", {
+      key: "syncOperationOutcome:expected-operation",
+      value: JSON.stringify({
+        operationId: "different-operation",
+        path: "other.md",
+        revision: "other-revision",
+      }),
+    });
+
+    await expect(
+      engine.operationOutcome("expected-operation"),
+    ).resolves.toEqual({
+      status: "pending",
+      operationId: "expected-operation",
+    });
+  });
+
+  test.each([
+    {
+      name: "network",
+      save: async () => ({
+        status: "failed" as const,
+        kind: "network" as const,
+      }),
+      expected: { status: "retryable", kind: "network" },
+    },
+    {
+      name: "server",
+      save: async () => ({
+        status: "failed" as const,
+        kind: "server" as const,
+      }),
+      expected: { status: "retryable", kind: "server" },
+    },
+    {
+      name: "protocol",
+      save: async () => ({
+        status: "failed" as const,
+        kind: "protocol" as const,
+      }),
+      expected: { status: "retryable", kind: "protocol" },
+    },
+    {
+      name: "transport throw",
+      save: async () => {
+        throw new Error("transport crashed");
+      },
+      expected: { status: "retryable", kind: "transport" },
+    },
+    {
+      name: "conflict",
+      save: async () => ({
+        status: "conflict" as const,
+        serverValue: "server literal",
+        serverRevision: "server-2",
+      }),
+      expected: { status: "conflict" },
+    },
+  ])(
+    "returns an explicit $name outcome without guessing from aggregate state",
+    async ({ name, save, expected }) => {
+      const { engine } = await createEngine({ remote: transport({ save }) });
+      const operation = await engine.enqueue({
+        operationId: `confirmed-${name}`,
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "literal",
+        confirmationRequired: true,
+      });
+
+      const outcome = await engine.synchronizeOperation(operation.operationId);
+
+      expect(outcome).toMatchObject({
+        operationId: operation.operationId,
+        ...expected,
+      });
+      if (expected.status === "retryable") {
+        expect(
+          await database?.get("pendingOperations", operation.operationId),
+        ).toEqual(operation);
+      } else {
+        expect(
+          await database?.get("conflicts", operation.operationId),
+        ).toMatchObject({ localValue: "literal" });
+      }
+    },
+  );
+
   test("single-flights concurrent synchronize calls on one engine", async () => {
     const { engine } = await createEngine({
       remote: transport({

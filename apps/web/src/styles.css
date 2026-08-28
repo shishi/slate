@@ -172,6 +172,13 @@ input:focus-visible,
   min-block-size: 8rem;
 }
 
+.stale-recovery-preview {
+  max-block-size: 6rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .source-editor {
   min-height: calc(100vh - 6.25rem);
 }

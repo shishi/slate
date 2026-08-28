@@ -25,6 +25,13 @@ export type PendingOperationRecord = {
   baseRevision: string;
   content: string;
   createdAt: number;
+  confirmationRequired?: boolean;
+};
+
+export type SyncOperationReceipt = {
+  operationId: string;
+  path: string;
+  revision: string;
 };
 
 export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
@@ -36,6 +43,8 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
 export type DraftMutationClaim = {
   claimId: string;
   kind: "draft";
+  /** Absent only on claims written by schema versions before generations. */
+  generation?: number;
   requestedPath: string;
   effectivePath: string;
   baseRevision?: string;
@@ -71,6 +80,14 @@ export type SettingRecord =
   | {
       key: `mutationClaim:${string}`;
       value: MutationClaim;
+    }
+  | {
+      key: `mutationClaimGeneration:${string}`;
+      value: number;
+    }
+  | {
+      key: `syncOperationOutcome:${string}`;
+      value: string;
     }
   | {
       key: "mutationEpoch";

@@ -56,12 +56,22 @@ type OpenDocument = {
   warning?: string;
 };
 
+type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
+
 type ViewMode = "source" | "safe";
 
 const audit = { actor: "user", client: "slate-web" } as const;
+const STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT = 512;
 
 function operationId(): string {
   return globalThis.crypto.randomUUID();
+}
+
+function staleRecoveryIdentity(
+  claimId: string,
+  kind: "draft" | "pending",
+): string {
+  return `${kind}:${claimId}`;
 }
 
 function languageFor(path: string): SourceLanguage {
@@ -148,6 +158,29 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
   };
 }
 
+function documentIdentity(
+  document: OpenDocument | null,
+): DocumentIdentity | null {
+  return document
+    ? {
+        path: document.path,
+        value: document.value,
+        revision: document.revision,
+      }
+    : null;
+}
+
+function isSameDocumentIdentity(
+  document: OpenDocument | null,
+  identity: DocumentIdentity | null,
+): boolean {
+  return document === null || identity === null
+    ? document === null && identity === null
+    : document.path === identity.path &&
+        document.value === identity.value &&
+        document.revision === identity.revision;
+}
+
 export function App({
   api,
   sync = null,
@@ -193,14 +226,20 @@ export function App({
   const [recoveryDestinations, setRecoveryDestinations] = useState<
     Record<string, string>
   >({});
-  const [recoveryBusy, setRecoveryBusy] = useState<string | null>(null);
+  const [expandedRecoveries, setExpandedRecoveries] = useState<
+    Record<string, boolean>
+  >({});
+  const [recoveryBusy, setRecoveryBusy] = useState<Record<string, true>>({});
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const selectionRequestRef = useRef(0);
+  const documentGenerationRef = useRef(0);
+  const currentDocumentRef = useRef<OpenDocument | null>(null);
   const operationDialogRef = useRef<HTMLDialogElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
   const effectiveSavePathRef = useRef<string | null>(null);
+  currentDocumentRef.current = document;
   displayedDocumentPathRef.current = document?.path ?? null;
 
   useEffect(() => {
@@ -291,6 +330,8 @@ export function App({
 
   const saveDocument = useCallback(
     async ({ value, revision }: { value: string; revision: string }) => {
+      const generation = documentGenerationRef.current;
+      const identity = documentIdentity(currentDocumentRef.current);
       const displayedPath = displayedDocumentPathRef.current;
       const path = effectiveSavePathRef.current ?? displayedPath;
       if (!path) throw new Error("missing_document_path");
@@ -302,6 +343,16 @@ export function App({
         content: value,
       });
       if (!result.revision) throw new Error("missing_saved_revision");
+      const current = currentDocumentRef.current;
+      if (
+        generation !== documentGenerationRef.current ||
+        !current ||
+        !identity ||
+        current.path !== identity.path ||
+        current.revision !== identity.revision
+      ) {
+        return { revision: result.revision };
+      }
       effectiveSavePathRef.current = result.path;
       if (result.path !== displayedPath) {
         setDocument((current) =>
@@ -322,7 +373,12 @@ export function App({
   const autosave = useLogicalAutosave({
     value: document?.value ?? "",
     revision: document?.revision ?? "unavailable",
-    enabled: Boolean(document && !document.readOnly && !fileLoading),
+    enabled: Boolean(
+      document &&
+        !document.readOnly &&
+        !fileLoading &&
+        Object.keys(recoveryBusy).length === 0,
+    ),
     path: document?.path,
     save: saveDocument,
   });
@@ -364,6 +420,9 @@ export function App({
         setFileLoading(false);
         return;
       }
+      const generation = documentGenerationRef.current + 1;
+      documentGenerationRef.current = generation;
+      setRecoveryBusy({});
       setNotice(null);
       try {
         if (document) {
@@ -375,7 +434,12 @@ export function App({
           }
           await sync?.flushDrafts();
           const flushed = await autosave.flush();
-          if (request !== selectionRequestRef.current) return;
+          if (
+            request !== selectionRequestRef.current ||
+            generation !== documentGenerationRef.current
+          ) {
+            return;
+          }
           if (flushed.status === "error" || flushed.status === "conflict") {
             setNotice(
               "未解決の編集があるため、ファイルを切り替えませんでした。",
@@ -383,18 +447,38 @@ export function App({
             return;
           }
         }
-        if (request !== selectionRequestRef.current) return;
+        if (
+          request !== selectionRequestRef.current ||
+          generation !== documentGenerationRef.current
+        ) {
+          return;
+        }
         setFileLoading(true);
         const file = await api.readFile(path);
-        if (request !== selectionRequestRef.current) return;
-        setDocument(toOpenDocument(path, file));
+        if (
+          request !== selectionRequestRef.current ||
+          generation !== documentGenerationRef.current
+        ) {
+          return;
+        }
+        const nextDocument = toOpenDocument(path, file);
+        currentDocumentRef.current = nextDocument;
+        setDocument(nextDocument);
         setViewMode("source");
       } catch {
-        if (request === selectionRequestRef.current) {
+        if (
+          request === selectionRequestRef.current &&
+          generation === documentGenerationRef.current
+        ) {
           setError("ファイルを読み込めませんでした。");
         }
       } finally {
-        if (request === selectionRequestRef.current) setFileLoading(false);
+        if (
+          request === selectionRequestRef.current &&
+          generation === documentGenerationRef.current
+        ) {
+          setFileLoading(false);
+        }
       }
     },
     [api, autosave, document, sync],
@@ -684,15 +768,16 @@ export function App({
   };
 
   const adoptRecoveredDocument = (recovered: RecoveredStaleDocument) => {
-    selectionRequestRef.current += 1;
     effectiveSavePathRef.current = recovered.path;
     draftRevisionRef.current = 0;
-    setDocument({
+    const nextDocument = {
       path: recovered.path,
       value: recovered.content,
       revision: recovered.revision,
       readOnly: false,
-    });
+    };
+    currentDocumentRef.current = nextDocument;
+    setDocument(nextDocument);
     setViewMode("source");
     setNotice(`${recovered.path} に復旧内容を適用しました。`);
   };
@@ -704,7 +789,16 @@ export function App({
     destinationPath: string,
   ) => {
     if (!sync?.recoverStaleMutation || !destinationPath.trim()) return;
-    setRecoveryBusy(claimId);
+    const recoveryIdentity = staleRecoveryIdentity(claimId, kind);
+    const generation = documentGenerationRef.current + 1;
+    documentGenerationRef.current = generation;
+    selectionRequestRef.current += 1;
+    const identity = documentIdentity(currentDocumentRef.current);
+    setFileLoading(false);
+    setRecoveryBusy((current) => ({
+      ...current,
+      [recoveryIdentity]: true,
+    }));
     setRecoveryError(null);
     try {
       const recovered = await sync.recoverStaleMutation({
@@ -713,14 +807,30 @@ export function App({
         mode,
         destinationPath: destinationPath.trim(),
       });
+      if (
+        generation !== documentGenerationRef.current ||
+        !isSameDocumentIdentity(currentDocumentRef.current, identity)
+      ) {
+        return;
+      }
       adoptRecoveredDocument(recovered);
       await refreshTree();
     } catch {
-      setRecoveryError(
-        "復旧内容を適用できませんでした。対象パスと接続状態を確認してください。",
-      );
+      if (
+        generation === documentGenerationRef.current &&
+        isSameDocumentIdentity(currentDocumentRef.current, identity)
+      ) {
+        setRecoveryError(
+          "復旧内容を適用できませんでした。対象パスと接続状態を確認してください。",
+        );
+      }
     } finally {
-      setRecoveryBusy(null);
+      setRecoveryBusy((current) => {
+        if (!current[recoveryIdentity]) return current;
+        const next = { ...current };
+        delete next[recoveryIdentity];
+        return next;
+      });
     }
   };
 
@@ -736,7 +846,11 @@ export function App({
     ) {
       return;
     }
-    setRecoveryBusy(claimId);
+    const recoveryIdentity = staleRecoveryIdentity(claimId, kind);
+    setRecoveryBusy((current) => ({
+      ...current,
+      [recoveryIdentity]: true,
+    }));
     setRecoveryError(null);
     try {
       await sync.discardStaleMutation(claimId, kind);
@@ -744,7 +858,12 @@ export function App({
     } catch {
       setRecoveryError("復旧用の編集内容を破棄できませんでした。");
     } finally {
-      setRecoveryBusy(null);
+      setRecoveryBusy((current) => {
+        if (!current[recoveryIdentity]) return current;
+        const next = { ...current };
+        delete next[recoveryIdentity];
+        return next;
+      });
     }
   };
 
@@ -787,21 +906,55 @@ export function App({
           </p>
           {recoveryError ? <p role="alert">{recoveryError}</p> : null}
           {sync.staleRecoveries.map((recovery) => {
-            const destination = recoveryDestinations[recovery.claimId] ?? "";
-            const busy = recoveryBusy === recovery.claimId;
+            const recoveryIdentity = staleRecoveryIdentity(
+              recovery.claimId,
+              recovery.kind,
+            );
+            const destination = recoveryDestinations[recoveryIdentity] ?? "";
+            const busy = recoveryBusy[recoveryIdentity] === true;
+            const expanded = expandedRecoveries[recoveryIdentity] === true;
+            const truncated =
+              recovery.content.length > STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT;
+            const preview = truncated
+              ? `${recovery.content.slice(
+                  0,
+                  STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT,
+                )}…`
+              : recovery.content;
             return (
               <section
                 aria-label={`移動前の編集 ${recovery.requestedPath}`}
                 className="stale-recovery-item"
-                key={recovery.claimId}
+                key={recoveryIdentity}
               >
                 <p>
                   元のパス: <code>{recovery.requestedPath}</code>
                 </p>
-                <label>
-                  復旧内容
-                  <textarea readOnly value={recovery.content} />
-                </label>
+                <p
+                  aria-label="復旧内容のプレビュー"
+                  className="stale-recovery-preview"
+                  role="note"
+                >
+                  {preview}
+                </p>
+                <button
+                  aria-expanded={expanded}
+                  onClick={() =>
+                    setExpandedRecoveries((current) => ({
+                      ...current,
+                      [recoveryIdentity]: !expanded,
+                    }))
+                  }
+                  type="button"
+                >
+                  {expanded ? "復旧内容を閉じる" : "復旧内容をすべて表示"}
+                </button>
+                {expanded ? (
+                  <label>
+                    復旧内容
+                    <textarea readOnly value={recovery.content} />
+                  </label>
+                ) : null}
                 <fieldset disabled={busy || undefined}>
                   <button
                     disabled={!document || busy}
@@ -822,12 +975,13 @@ export function App({
                   <label>
                     コピー先のパス
                     <input
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        const value = event.currentTarget.value;
                         setRecoveryDestinations((current) => ({
                           ...current,
-                          [recovery.claimId]: event.currentTarget.value,
-                        }))
-                      }
+                          [recoveryIdentity]: value,
+                        }));
+                      }}
                       value={destination}
                     />
                   </label>

@@ -200,19 +200,12 @@ function draftClaimKey(path: string): `mutationClaim:${string}` {
   return `mutationClaim:draft:${encodeURIComponent(path)}`;
 }
 
-function pendingClaimKey(claimId: string): `mutationClaim:${string}` {
-  return `mutationClaim:pending:${encodeURIComponent(claimId)}`;
+function draftGenerationKey(path: string): `mutationClaimGeneration:${string}` {
+  return `mutationClaimGeneration:${encodeURIComponent(path)}`;
 }
 
-function isNewerDraft(
-  candidate: DraftSnapshot,
-  current: DraftSnapshot,
-): boolean {
-  return (
-    candidate.updatedAt > current.updatedAt ||
-    (candidate.updatedAt === current.updatedAt &&
-      candidate.revision > current.revision)
-  );
+function pendingClaimKey(claimId: string): `mutationClaim:${string}` {
+  return `mutationClaim:pending:${encodeURIComponent(claimId)}`;
 }
 
 export async function registerDraftMutationClaim(
@@ -226,12 +219,42 @@ export async function registerDraftMutationClaim(
   );
   const settings = transaction.objectStore("settings");
   const key = draftClaimKey(snapshot.path);
-  const [existing, intents, replicas, epochRecord] = await Promise.all([
-    settings.get(key),
-    transaction.objectStore("moveIntents").getAll(),
-    transaction.objectStore("replica").getAll(),
-    settings.get("mutationEpoch"),
-  ]);
+  const generationKey = draftGenerationKey(snapshot.path);
+  const [existing, generationRecord, intents, replicas, epochRecord] =
+    await Promise.all([
+      settings.get(key),
+      settings.get(generationKey),
+      transaction.objectStore("moveIntents").getAll(),
+      transaction.objectStore("replica").getAll(),
+      settings.get("mutationEpoch"),
+    ]);
+  const storedGeneration = generationRecord
+    ? typeof generationRecord.value === "number" &&
+      Number.isSafeInteger(generationRecord.value) &&
+      generationRecord.value >= 0
+      ? generationRecord.value
+      : Number.MAX_SAFE_INTEGER
+    : 0;
+  const rawClaimGeneration =
+    existing &&
+    typeof existing.value === "object" &&
+    existing.value.kind === "draft"
+      ? existing.value.generation
+      : undefined;
+  const claimGeneration =
+    rawClaimGeneration === undefined
+      ? 0
+      : typeof rawClaimGeneration === "number" &&
+          Number.isSafeInteger(rawClaimGeneration) &&
+          rawClaimGeneration >= 0
+        ? rawClaimGeneration
+        : Number.MAX_SAFE_INTEGER;
+  const currentGeneration = Math.max(storedGeneration, claimGeneration);
+  if (currentGeneration >= Number.MAX_SAFE_INTEGER) {
+    await transaction.done;
+    throw new Error("mutation_claim_generation_exhausted");
+  }
+  const generation = currentGeneration + 1;
   if (
     existing &&
     typeof existing.value === "object" &&
@@ -249,15 +272,6 @@ export async function registerDraftMutationClaim(
     if (!namespaced) {
       await settings.put({ key: namespacedKey, value: existing.value });
     }
-  }
-  if (
-    existing &&
-    typeof existing.value === "object" &&
-    existing.value.kind === "draft" &&
-    !isNewerDraft(snapshot, existing.value.payload)
-  ) {
-    await transaction.done;
-    return existing.value;
   }
   const activeIntents = await retireRecreatedCompletedMappings(
     intents,
@@ -280,6 +294,7 @@ export async function registerDraftMutationClaim(
   const claim: DraftMutationClaim = {
     claimId,
     kind: "draft",
+    generation,
     requestedPath: snapshot.path,
     effectivePath: resolution.path,
     baseRevision: snapshot.baseRevision,
@@ -287,6 +302,7 @@ export async function registerDraftMutationClaim(
     errorCode: error?.code,
     payload: snapshot,
   };
+  await settings.put({ key: generationKey, value: generation });
   await settings.put({ key, value: claim });
   await transaction.done;
   return claim;
@@ -404,9 +420,13 @@ export async function listStaleMutationClaims(
 export async function consumeMutationClaim(
   database: SlateDatabase,
   claim: MutationClaim,
+  options: {
+    relatedOperationId?: string;
+    retirePendingOperation?: boolean;
+  } = {},
 ): Promise<void> {
   const transaction = database.transaction(
-    ["settings", "moveIntents"],
+    ["settings", "moveIntents", "pendingOperations"],
     "readwrite",
   );
   const settings = transaction.objectStore("settings");
@@ -430,13 +450,26 @@ export async function consumeMutationClaim(
     current.value.kind === claim.kind &&
     (claim.kind === "pending" ||
       (current.value.kind === "draft" &&
-        current.value.payload.updatedAt === claim.payload.updatedAt &&
-        current.value.payload.revision === claim.payload.revision));
+        (typeof claim.generation === "number" ||
+        typeof current.value.generation === "number"
+          ? claim.generation === current.value.generation
+          : current.value.payload.updatedAt === claim.payload.updatedAt &&
+            current.value.payload.revision === claim.payload.revision)));
   if (!canConsume) {
     await transaction.done;
     return;
   }
   await settings.delete(key);
+  if (options.relatedOperationId) {
+    await settings.delete(
+      `syncOperationOutcome:${encodeURIComponent(options.relatedOperationId)}`,
+    );
+  }
+  if (options.retirePendingOperation && claim.kind === "pending") {
+    await transaction
+      .objectStore("pendingOperations")
+      .delete(claim.payload.operationId);
+  }
   if (claim.moveIntentId) {
     const moveIntents = transaction.objectStore("moveIntents");
     const intent = await moveIntents.get(claim.moveIntentId);

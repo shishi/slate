@@ -61,6 +61,88 @@ afterEach(async () => {
 });
 
 describe("startAutomaticSync", () => {
+  test("requests a follow-up pass when an online event arrives during synchronization", async () => {
+    const firstSaveStarted = Promise.withResolvers<void>();
+    const releaseFirstSave = Promise.withResolvers<void>();
+    const attempts: string[] = [];
+    const engine = await engineWith({
+      listEntries: async () => [],
+      readEntry: async () => new Uint8Array(),
+      save: async (operation) => {
+        attempts.push(operation.operationId);
+        if (operation.operationId === "automatic-first") {
+          firstSaveStarted.resolve();
+          await releaseFirstSave.promise;
+        }
+        return { status: "saved", revision: `${operation.operationId}-saved` };
+      },
+    });
+    await engine.initialize();
+    await engine.enqueue({
+      operationId: "automatic-first",
+      path: "first.md",
+      baseRevision: "first-1",
+      content: "first literal",
+    });
+    stopAutomaticSync = startAutomaticSync(engine, () => true, window);
+
+    window.dispatchEvent(new Event("online"));
+    await firstSaveStarted.promise;
+    await engine.enqueue({
+      operationId: "automatic-late",
+      path: "late.md",
+      baseRevision: "late-1",
+      content: "late literal",
+    });
+    window.dispatchEvent(new Event("online"));
+    releaseFirstSave.resolve();
+    await vi.waitFor(() => expect(engine.state.pendingCount).toBe(0));
+
+    expect(attempts).toEqual(["automatic-first", "automatic-late"]);
+    expect(engine.state.status).toBe("synced");
+  });
+
+  test("caps one automatic trigger at its initial pass plus one requested follow-up", async () => {
+    const attempts: string[] = [];
+    let engine!: SyncEngine;
+    engine = await engineWith({
+      listEntries: async () => [],
+      readEntry: async () => new Uint8Array(),
+      save: async (operation) => {
+        attempts.push(operation.operationId);
+        if (attempts.length <= 2) {
+          const next = attempts.length + 1;
+          await engine.enqueue({
+            operationId: `automatic-chain-${next}`,
+            path: `automatic-chain-${next}.md`,
+            baseRevision: `server-${next}`,
+            content: `literal ${next}`,
+          });
+          window.dispatchEvent(new Event("online"));
+        }
+        return { status: "saved", revision: `${operation.operationId}-saved` };
+      },
+    });
+    await engine.initialize();
+    await engine.enqueue({
+      operationId: "automatic-chain-1",
+      path: "automatic-chain-1.md",
+      baseRevision: "server-1",
+      content: "literal 1",
+    });
+    stopAutomaticSync = startAutomaticSync(engine, () => true, window);
+
+    window.dispatchEvent(new Event("online"));
+    await vi.waitFor(() => expect(attempts.length).toBeGreaterThanOrEqual(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(attempts).toEqual(["automatic-chain-1", "automatic-chain-2"]);
+    expect(engine.state).toMatchObject({ status: "offline", pendingCount: 1 });
+    expect(await database?.getAll("pendingOperations")).toEqual([
+      expect.objectContaining({ operationId: "automatic-chain-3" }),
+    ]);
+  });
+
   test("does not retry save_error pending work on the interval", async () => {
     let attempts = 0;
     const engine = await engineWith({

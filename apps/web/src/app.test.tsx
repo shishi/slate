@@ -1382,6 +1382,11 @@ describe("App", () => {
       name: "移動前の編集 note.md",
     });
 
+    fireEvent.click(
+      within(recovery).getByRole("button", {
+        name: "復旧内容をすべて表示",
+      }),
+    );
     expect(
       within(recovery).getByRole("textbox", { name: "復旧内容" }),
     ).toHaveValue("literal kept across restart");
@@ -1417,6 +1422,490 @@ describe("App", () => {
       "復旧用に保持した編集内容を完全に破棄します。この操作は取り消せません。",
     );
     expect(discardStaleMutation).toHaveBeenCalledWith("draft:note.md", "draft");
+  });
+
+  test("keeps destinations independent when draft and pending recoveries share a claim ID", async () => {
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          staleRecoveries: [
+            {
+              claimId: "shared-claim",
+              kind: "draft",
+              requestedPath: "draft.md",
+              effectivePath: "draft.md",
+              content: "draft literal",
+              updatedAt: 1,
+            },
+            {
+              claimId: "shared-claim",
+              kind: "pending",
+              requestedPath: "pending.md",
+              effectivePath: "pending.md",
+              content: "pending literal",
+              updatedAt: 2,
+            },
+          ],
+        }}
+      />,
+    );
+    const draftRecovery = screen.getByRole("region", {
+      name: "移動前の編集 draft.md",
+    });
+    const pendingRecovery = screen.getByRole("region", {
+      name: "移動前の編集 pending.md",
+    });
+
+    fireEvent.change(
+      within(draftRecovery).getByRole("textbox", { name: "コピー先のパス" }),
+      { target: { value: "draft-copy.md" } },
+    );
+
+    expect(
+      within(draftRecovery).getByRole("textbox", { name: "コピー先のパス" }),
+    ).toHaveValue("draft-copy.md");
+    expect(
+      within(pendingRecovery).getByRole("textbox", {
+        name: "コピー先のパス",
+      }),
+    ).toHaveValue("");
+  });
+
+  test("keeps busy state and actions independent for equal claim IDs of different kinds", async () => {
+    const recovery = Promise.withResolvers<{
+      path: string;
+      content: string;
+      revision: string;
+    }>();
+    const discard = Promise.withResolvers<void>();
+    const recoverStaleMutation = vi.fn(() => recovery.promise);
+    const discardStaleMutation = vi.fn(() => discard.promise);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          discardStaleMutation,
+          recoverStaleMutation,
+          staleRecoveries: [
+            {
+              claimId: "shared-claim",
+              kind: "draft",
+              requestedPath: "draft.md",
+              effectivePath: "draft.md",
+              content: "draft literal",
+              updatedAt: 1,
+            },
+            {
+              claimId: "shared-claim",
+              kind: "pending",
+              requestedPath: "pending.md",
+              effectivePath: "pending.md",
+              content: "pending literal",
+              updatedAt: 2,
+            },
+          ],
+        }}
+      />,
+    );
+    const draftRecovery = screen.getByRole("region", {
+      name: "移動前の編集 draft.md",
+    });
+    const pendingRecovery = screen.getByRole("region", {
+      name: "移動前の編集 pending.md",
+    });
+    const destination = within(draftRecovery).getByRole("textbox", {
+      name: "コピー先のパス",
+    });
+    fireEvent.change(destination, { target: { value: "draft-copy.md" } });
+    fireEvent.click(
+      within(draftRecovery).getByRole("button", { name: "指定先へコピー" }),
+    );
+
+    expect(
+      within(draftRecovery).getByRole("button", { name: "破棄" }),
+    ).toBeDisabled();
+    expect(
+      within(pendingRecovery).getByRole("button", { name: "破棄" }),
+    ).toBeEnabled();
+    expect(recoverStaleMutation).toHaveBeenCalledWith(
+      expect.objectContaining({ claimId: "shared-claim", kind: "draft" }),
+    );
+
+    fireEvent.click(
+      within(pendingRecovery).getByRole("button", { name: "破棄" }),
+    );
+    expect(
+      within(draftRecovery).getByRole("button", { name: "破棄" }),
+    ).toBeDisabled();
+    expect(
+      within(pendingRecovery).getByRole("button", { name: "破棄" }),
+    ).toBeDisabled();
+    discard.resolve();
+    await settleEffects();
+    expect(
+      within(draftRecovery).getByRole("button", { name: "破棄" }),
+    ).toBeDisabled();
+    expect(discardStaleMutation).toHaveBeenCalledWith(
+      "shared-claim",
+      "pending",
+    );
+
+    recovery.resolve({
+      path: "draft-copy.md",
+      content: "draft literal",
+      revision: "saved",
+    });
+    await settleEffects();
+    confirm.mockRestore();
+  });
+
+  test("keeps only a 512-character safe preview in the DOM until full recovery content is requested", async () => {
+    const attack = `<img src=x onerror="globalThis.compromised=true">`;
+    const content = `${"あ".repeat(700)}${attack}END-OF-LITERAL`;
+    const { container } = render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          staleRecoveries: [
+            {
+              claimId: "large-claim",
+              kind: "draft",
+              requestedPath: "large.md",
+              effectivePath: "large.md",
+              content,
+              updatedAt: 1,
+            },
+          ],
+        }}
+      />,
+    );
+    const recovery = screen.getByRole("region", {
+      name: "移動前の編集 large.md",
+    });
+    const preview = within(recovery).getByLabelText("復旧内容のプレビュー");
+
+    expect(preview.textContent).toHaveLength(513);
+    expect(preview.textContent).toBe(`${"あ".repeat(512)}…`);
+    expect(preview).not.toHaveTextContent("END-OF-LITERAL");
+    expect(
+      within(recovery).queryByRole("textbox", { name: "復旧内容" }),
+    ).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+
+    fireEvent.click(
+      within(recovery).getByRole("button", { name: "復旧内容をすべて表示" }),
+    );
+    expect(
+      within(recovery).getByRole("textbox", { name: "復旧内容" }),
+    ).toHaveValue(content);
+    expect(container.querySelector("img")).toBeNull();
+
+    fireEvent.click(
+      within(recovery).getByRole("button", { name: "復旧内容を閉じる" }),
+    );
+    expect(
+      within(recovery).queryByRole("textbox", { name: "復旧内容" }),
+    ).toBeNull();
+  });
+
+  test("does not let an old in-flight autosave retarget edits after stale recovery adopts another document", async () => {
+    vi.useFakeTimers();
+    const firstSave =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["saveText"]>>>();
+    const saveRequests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const api = createApi({
+      saveText: (request) => {
+        saveRequests.push(request);
+        if (saveRequests.length === 1) return firstSave.promise;
+        return Promise.resolve(
+          operationResult(
+            request.operationId,
+            "save",
+            request.path,
+            "revision-recovered-next",
+          ),
+        );
+      },
+    });
+    render(
+      <App
+        api={api}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          staleRecoveries: [
+            {
+              claimId: "draft:old.md",
+              kind: "draft",
+              requestedPath: "old.md",
+              effectivePath: "old.md",
+              content: "recovered literal",
+              baseRevision: "revision-old",
+              updatedAt: 1,
+            },
+          ],
+          recoverStaleMutation: async () => ({
+            path: "recovered.md",
+            content: "recovered literal",
+            revision: "revision-recovered",
+          }),
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const initialView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!initialView) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      initialView.dispatch({
+        changes: {
+          from: 0,
+          to: initialView.state.doc.length,
+          insert: "old in-flight edit",
+        },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "現在のファイルへ再適用" }),
+    );
+    await settleEffects();
+    expect(
+      screen.getByText("recovered.md", { selector: "strong" }),
+    ).toBeVisible();
+
+    firstSave.resolve(
+      operationResult(
+        saveRequests[0].operationId,
+        "save",
+        "old-effective.md",
+        "revision-old-saved",
+      ),
+    );
+    await settleEffects();
+    const recoveredView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!recoveredView) throw new Error("Recovered editor was not created");
+    act(() => {
+      recoveredView.dispatch({
+        changes: {
+          from: 0,
+          to: recoveredView.state.doc.length,
+          insert: "edit recovered document",
+        },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(saveRequests.map((request) => request.path)).toEqual([
+      "note.md",
+      "recovered.md",
+    ]);
+  });
+
+  test("ignores a stale recovery completion after a later manual document selection", async () => {
+    const recovery = Promise.withResolvers<{
+      path: string;
+      content: string;
+      revision: string;
+    }>();
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          staleRecoveries: [
+            {
+              claimId: "draft:stale.md",
+              kind: "draft",
+              requestedPath: "stale.md",
+              effectivePath: "stale.md",
+              content: "stale recovery",
+              updatedAt: 1,
+            },
+          ],
+          recoverStaleMutation: () => recovery.promise,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(
+      screen.getByRole("button", { name: "現在のファイルへ再適用" }),
+    );
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    expect(
+      screen.getByText("notes/day.md", { selector: "strong" }),
+    ).toBeVisible();
+
+    recovery.resolve({
+      path: "stale-recovered.md",
+      content: "stale recovery",
+      revision: "revision-stale",
+    });
+    await settleEffects();
+
+    expect(
+      screen.getByText("notes/day.md", { selector: "strong" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("stale-recovered.md", { selector: "strong" }),
+    ).toBeNull();
+  });
+
+  test("lets only the latest overlapping recovery adopt its document", async () => {
+    const first = Promise.withResolvers<{
+      path: string;
+      content: string;
+      revision: string;
+    }>();
+    const second = Promise.withResolvers<{
+      path: string;
+      content: string;
+      revision: string;
+    }>();
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          staleRecoveries: [
+            {
+              claimId: "draft:first.md",
+              kind: "draft",
+              requestedPath: "first.md",
+              effectivePath: "first.md",
+              content: "first literal",
+              updatedAt: 1,
+            },
+            {
+              claimId: "draft:second.md",
+              kind: "draft",
+              requestedPath: "second.md",
+              effectivePath: "second.md",
+              content: "second literal",
+              updatedAt: 2,
+            },
+          ],
+          recoverStaleMutation: ({ claimId }) =>
+            claimId === "draft:first.md" ? first.promise : second.promise,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const firstRegion = screen.getByRole("region", {
+      name: "移動前の編集 first.md",
+    });
+    const secondRegion = screen.getByRole("region", {
+      name: "移動前の編集 second.md",
+    });
+    fireEvent.click(
+      within(firstRegion).getByRole("button", {
+        name: "現在のファイルへ再適用",
+      }),
+    );
+    fireEvent.click(
+      within(secondRegion).getByRole("button", {
+        name: "現在のファイルへ再適用",
+      }),
+    );
+
+    second.resolve({
+      path: "second-recovered.md",
+      content: "second literal",
+      revision: "revision-second",
+    });
+    await settleEffects();
+    first.resolve({
+      path: "first-recovered.md",
+      content: "first literal",
+      revision: "revision-first",
+    });
+    await settleEffects();
+
+    expect(
+      screen.getByText("second-recovered.md", { selector: "strong" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("first-recovered.md", { selector: "strong" }),
+    ).toBeNull();
+  });
+
+  test("does not surface an obsolete autosave error after recovery starts", async () => {
+    vi.useFakeTimers();
+    const save =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["saveText"]>>>();
+    const recovery = Promise.withResolvers<{
+      path: string;
+      content: string;
+      revision: string;
+    }>();
+    render(
+      <App
+        api={createApi({ saveText: () => save.promise })}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          staleRecoveries: [
+            {
+              claimId: "draft:stale.md",
+              kind: "draft",
+              requestedPath: "stale.md",
+              effectivePath: "stale.md",
+              content: "recover me",
+              updatedAt: 1,
+            },
+          ],
+          recoverStaleMutation: () => recovery.promise,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "saving" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+    fireEvent.click(
+      screen.getByRole("button", { name: "現在のファイルへ再適用" }),
+    );
+
+    save.reject(new Error("obsolete network error"));
+    await settleEffects();
+
+    expect(screen.queryByText("保存エラー")).toBeNull();
+    recovery.resolve({
+      path: "recovered.md",
+      content: "recover me",
+      revision: "revision-recovered",
+    });
+    await settleEffects();
   });
 
   test("adopts an effective save path before sending a following edit", async () => {

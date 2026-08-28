@@ -35,6 +35,7 @@ import {
 } from "../storage/draft-queue";
 import { createLocalVault, type LocalVault } from "../storage/local-vault";
 import {
+  type OperationSynchronizationOutcome,
   type RemoteEntry,
   type SaveResult,
   SyncEngine,
@@ -87,6 +88,7 @@ export type RecoveredStaleDocument = {
 
 const SyncContext = createContext<SyncServices | null>(null);
 const decoder = new TextDecoder();
+const MAX_AUTOMATIC_SYNCHRONIZATION_PASSES = 2;
 
 async function staleMutationRecoveries(
   database: SlateDatabase,
@@ -103,6 +105,27 @@ async function staleMutationRecoveries(
         ? claim.payload.updatedAt
         : claim.payload.createdAt,
   }));
+}
+
+function staleRecoveryOperationId(
+  claim: MutationClaim,
+  mode: RecoverStaleMutationRequest["mode"],
+): string {
+  const generation =
+    claim.kind === "draft" && typeof claim.generation === "number"
+      ? claim.generation
+      : claim.kind === "draft"
+        ? `legacy-${claim.payload.updatedAt}-${claim.payload.revision}`
+        : `legacy-${claim.payload.createdAt}`;
+  return `stale-${mode}:${claim.kind}:${encodeURIComponent(claim.claimId)}:${generation}`;
+}
+
+function requireSavedOutcome(
+  outcome: Exclude<OperationSynchronizationOutcome, { status: "pending" }>,
+): Extract<OperationSynchronizationOutcome, { status: "saved" }> {
+  if (outcome.status === "saved") return outcome;
+  if (outcome.status === "conflict") throw { status: 409 };
+  throw new Error("sync_save_failed");
 }
 
 function isConflict(error: unknown): boolean {
@@ -637,29 +660,65 @@ export function createOfflineApi(
     },
     saveText: async (request) => {
       await queue.flush();
-      const operation = await engine.enqueue({
-        operationId: request.operationId,
-        path: request.path,
-        baseRevision: request.baseRevision,
-        content: request.content,
-      });
-      await database.delete("drafts", operation.path);
-      await engine.synchronize();
-      if (
-        engine.state.conflicts.some(
-          (conflict) => conflict.operationId === request.operationId,
-        )
-      ) {
-        throw { status: 409 };
+      let outcome = await engine.operationOutcome(request.operationId);
+      let effectivePath = request.path;
+      if (!outcome) {
+        const operation = await engine.enqueue({
+          operationId: request.operationId,
+          path: request.path,
+          baseRevision: request.baseRevision,
+          content: request.content,
+          confirmationRequired: true,
+        });
+        effectivePath = operation.path;
+        await database.delete("drafts", operation.path);
+        outcome = { status: "pending", operationId: operation.operationId };
+      } else {
+        await database.delete("drafts", request.path);
+        if (outcome.status === "pending") {
+          const pending = await database.get(
+            "pendingOperations",
+            request.operationId,
+          );
+          effectivePath = pending?.path ?? request.path;
+          if (effectivePath !== request.path) {
+            await database.delete("drafts", effectivePath);
+          }
+        }
       }
-      if (engine.state.status === "save_error") {
+      const settled =
+        outcome.status === "pending"
+          ? await engine.synchronizeOperation(request.operationId)
+          : outcome;
+      if (settled.status === "conflict") throw { status: 409 };
+      if (settled.status === "retryable") {
+        if (settled.kind === "network") {
+          await mutationGate.runExclusive(async () => {
+            const transaction = database.transaction(
+              "pendingOperations",
+              "readwrite",
+            );
+            const pending = await transaction.store.get(request.operationId);
+            if (pending?.confirmationRequired) {
+              const { confirmationRequired: _, ...withoutConfirmation } =
+                pending;
+              await transaction.store.put(withoutConfirmation);
+            }
+            await transaction.done;
+          });
+          return operationResult(
+            { ...request, path: effectivePath },
+            request.baseRevision,
+          );
+        }
         throw new Error("sync_save_failed");
       }
-      const replica = await database.get("replica", operation.path);
-      return operationResult(
-        { ...request, path: operation.path },
-        replica?.revision ?? request.baseRevision,
-      );
+      const saved = settled;
+      await engine.retireOperationOutcome(request.operationId);
+      if (saved.path !== request.path) {
+        await database.delete("drafts", saved.path);
+      }
+      return operationResult({ ...request, path: saved.path }, saved.revision);
     },
     moveEntry: async (request) => {
       await reconcileMoveIntents(remote, database, vault, mutationGate);
@@ -728,26 +787,43 @@ export function startAutomaticSync(
   isOnline = () => navigator.onLine,
   browserWindow: Window = window,
 ): () => void {
-  let synchronizing = false;
-  const synchronize = async () => {
+  let synchronizing: Promise<void> | null = null;
+  let rerunRequested = false;
+  const canSynchronize = () => {
     const state = engine.state;
-    if (
-      synchronizing ||
+    return !(
       state.pendingCount === 0 ||
-      state.status !== "offline"
-    ) {
+      (state.status !== "offline" && state.status !== "syncing")
+    );
+  };
+  const synchronize = () => {
+    if (!canSynchronize()) return;
+    if (synchronizing) {
+      rerunRequested = true;
       return;
     }
-    synchronizing = true;
-    try {
-      await engine.synchronize();
-    } finally {
-      synchronizing = false;
-    }
+    const running = (async () => {
+      let passes = 0;
+      do {
+        rerunRequested = false;
+        passes += 1;
+        await engine.synchronize();
+      } while (
+        rerunRequested &&
+        canSynchronize() &&
+        passes < MAX_AUTOMATIC_SYNCHRONIZATION_PASSES
+      );
+      rerunRequested = false;
+    })();
+    synchronizing = running;
+    const clear = () => {
+      if (synchronizing === running) synchronizing = null;
+    };
+    void running.then(clear, clear);
   };
-  const handleOnline = () => void synchronize();
+  const handleOnline = () => synchronize();
   const retryTimer = browserWindow.setInterval(() => {
-    if (isOnline()) void synchronize();
+    if (isOnline()) synchronize();
   }, 1_000);
   browserWindow.addEventListener("online", handleOnline);
 
@@ -859,7 +935,9 @@ export function SyncProvider({
       ) => {
         const claim = await staleClaim(claimId, kind);
         await mutationGate.runExclusive(() =>
-          consumeMutationClaim(database, claim),
+          consumeMutationClaim(database, claim, {
+            retirePendingOperation: true,
+          }),
         );
         await refreshStaleRecoveries();
       };
@@ -879,9 +957,10 @@ export function SyncProvider({
         }) => {
           const claim = await staleClaim(claimId, kind);
           const content = claim.payload.content;
+          const operationId = staleRecoveryOperationId(claim, mode);
           if (mode === "copy") {
             const created = await offlineApi.createFile({
-              operationId: crypto.randomUUID(),
+              operationId,
               actor: "user",
               client: "slate-web",
               path: destinationPath,
@@ -892,7 +971,9 @@ export function SyncProvider({
               throw new Error("stale_recovery_target_not_text");
             }
             await mutationGate.runExclusive(() =>
-              consumeMutationClaim(database, claim),
+              consumeMutationClaim(database, claim, {
+                retirePendingOperation: true,
+              }),
             );
             await refreshStaleRecoveries();
             return {
@@ -901,25 +982,40 @@ export function SyncProvider({
               revision: file.revision,
             };
           }
-          const target = await offlineApi.readFile(destinationPath);
-          if (target.kind !== "text" || target.content === undefined) {
-            throw new Error("stale_recovery_target_not_text");
+          let outcome = await engine.operationOutcome(operationId);
+          if (!outcome) {
+            const target = await offlineApi.readFile(destinationPath);
+            if (target.kind !== "text" || target.content === undefined) {
+              throw new Error("stale_recovery_target_not_text");
+            }
+            await engine.enqueue({
+              operationId,
+              path: destinationPath,
+              baseRevision: target.revision,
+              content,
+              confirmationRequired: true,
+            });
+            outcome = { status: "pending", operationId };
           }
-          const operation = await engine.enqueue({
-            path: destinationPath,
-            baseRevision: target.revision,
-            content,
-          });
+          const saved =
+            outcome.status === "saved"
+              ? outcome
+              : requireSavedOutcome(
+                  outcome.status === "conflict"
+                    ? outcome
+                    : await engine.synchronizeOperation(operationId),
+                );
           await mutationGate.runExclusive(() =>
-            consumeMutationClaim(database, claim),
+            consumeMutationClaim(database, claim, {
+              relatedOperationId: operationId,
+              retirePendingOperation: true,
+            }),
           );
-          await engine.synchronize();
-          const replica = await database.get("replica", operation.path);
           await refreshStaleRecoveries();
           return {
-            path: operation.path,
+            path: saved.path,
             content,
-            revision: replica?.revision ?? target.revision,
+            revision: saved.revision,
           };
         },
         resolveConflict: async (operationId, choice) => {

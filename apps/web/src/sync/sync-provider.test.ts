@@ -2018,6 +2018,124 @@ describe("createOfflineApi", () => {
     });
   });
 
+  test("accepts a durably queued offline save while retaining it for automatic synchronization", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let online = false;
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+        if (!online) throw new NetworkError(new TypeError("offline"));
+        return {
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-2",
+        };
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(
+      api.saveText({
+        operationId: "durable-offline-operation",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "offline literal",
+      }),
+    ).resolves.toMatchObject({
+      operationId: "durable-offline-operation",
+      path: "note.md",
+      revision: "server-1",
+    });
+    expect(engine.state).toMatchObject({ status: "offline", pendingCount: 1 });
+    const pending = await database.get(
+      "pendingOperations",
+      "durable-offline-operation",
+    );
+    expect(pending).toMatchObject({ content: "offline literal" });
+    expect(pending).not.toHaveProperty("confirmationRequired");
+
+    online = true;
+    await engine.synchronize();
+
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(
+      await database.get(
+        "settings",
+        "syncOperationOutcome:durable-offline-operation",
+      ),
+    ).toBeUndefined();
+  });
+
+  test("resumes a crash-persisted save receipt without recreating its pending operation", async () => {
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", {
+      key: "syncOperationOutcome:crash-confirmed-operation",
+      value: JSON.stringify({
+        operationId: "crash-confirmed-operation",
+        path: "renamed.md",
+        revision: "server-confirmed",
+      }),
+    });
+    const saveText = vi.fn(async () => {
+      throw new Error("confirmed operation must not be saved twice");
+    });
+    const remote = { saveText } as unknown as BrowserApi;
+    const vault = new MemoryVault();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(
+      api.saveText({
+        operationId: "crash-confirmed-operation",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "confirmed literal",
+      }),
+    ).resolves.toMatchObject({
+      operationId: "crash-confirmed-operation",
+      path: "renamed.md",
+      revision: "server-confirmed",
+    });
+    expect(saveText).not.toHaveBeenCalled();
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(
+      await database.get(
+        "settings",
+        "syncOperationOutcome:crash-confirmed-operation",
+      ),
+    ).toBeUndefined();
+  });
+
   test("reports response-processing TypeError as save_error instead of offline", async () => {
     vi.stubGlobal(
       "fetch",

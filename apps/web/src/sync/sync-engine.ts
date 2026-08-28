@@ -12,6 +12,7 @@ import type {
   PendingOperationRecord,
   ReplicaRecord,
   SlateDatabase,
+  SyncOperationReceipt,
 } from "../storage/database";
 import type { LocalVault } from "../storage/local-vault";
 
@@ -41,6 +42,21 @@ export type SaveResult =
       serverValue: string;
       serverRevision: string;
     };
+
+export type OperationSynchronizationOutcome =
+  | {
+      status: "saved";
+      operationId: string;
+      path: string;
+      revision: string;
+    }
+  | { status: "conflict"; operationId: string }
+  | {
+      status: "retryable";
+      operationId: string;
+      kind: "network" | "server" | "protocol" | "transport" | "deferred";
+    }
+  | { status: "pending"; operationId: string };
 
 export interface SyncTransport {
   listEntries(): Promise<RemoteEntry[]>;
@@ -74,6 +90,7 @@ export type SyncEngineOptions = {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const synchronizationLockName = "slate-browser-sync";
+const MAX_SYNCHRONIZATION_PASSES = 4;
 let synchronizationFallbackTail: Promise<void> = Promise.resolve();
 
 type SynchronizationGate = {
@@ -145,6 +162,37 @@ function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
   );
 }
 
+function operationOutcomeKey(
+  operationId: string,
+): `syncOperationOutcome:${string}` {
+  return `syncOperationOutcome:${encodeURIComponent(operationId)}`;
+}
+
+function parseOperationReceipt(
+  value: unknown,
+): SyncOperationReceipt | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const receipt: unknown = JSON.parse(value);
+    return receipt &&
+      typeof receipt === "object" &&
+      "operationId" in receipt &&
+      typeof receipt.operationId === "string" &&
+      "path" in receipt &&
+      typeof receipt.path === "string" &&
+      "revision" in receipt &&
+      typeof receipt.revision === "string"
+      ? {
+          operationId: receipt.operationId,
+          path: receipt.path,
+          revision: receipt.revision,
+        }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class SyncEngine {
   readonly #database: SlateDatabase;
   readonly #vault: LocalVault;
@@ -155,6 +203,11 @@ export class SyncEngine {
   readonly #listeners = new Set<(state: SyncState) => void>();
   #moveRecoveryBlocked = false;
   #synchronizing: Promise<void> | null = null;
+  #synchronizationRequested = false;
+  readonly #operationOutcomes = new Map<
+    string,
+    OperationSynchronizationOutcome
+  >();
   #state: SyncState = {
     status: "idle",
     persistentStorage: null,
@@ -255,6 +308,7 @@ export class SyncEngine {
       baseRevision: input.baseRevision,
       content: input.content,
       createdAt: input.createdAt ?? Date.now(),
+      confirmationRequired: input.confirmationRequired,
     });
     return this.#mutationGate.runExclusive(async () => {
       const claim = await readMutationClaim(
@@ -294,9 +348,11 @@ export class SyncEngine {
   }
 
   synchronize(): Promise<void> {
+    this.#synchronizationRequested = true;
     if (this.#synchronizing) return this.#synchronizing;
+    this.#operationOutcomes.clear();
     const running = this.#synchronizationGate.runExclusive(() =>
-      this.#synchronizeOnce(),
+      this.#drainSynchronizationRequests(),
     );
     this.#synchronizing = running;
     void running.then(
@@ -308,6 +364,92 @@ export class SyncEngine {
       },
     );
     return running;
+  }
+
+  async operationOutcome(
+    operationId: string,
+  ): Promise<OperationSynchronizationOutcome | undefined> {
+    const transaction = this.#database.transaction(
+      ["settings", "pendingOperations", "conflicts"],
+      "readonly",
+    );
+    const [receipt, conflict, pending] = await Promise.all([
+      transaction.objectStore("settings").get(operationOutcomeKey(operationId)),
+      transaction.objectStore("conflicts").get(operationId),
+      transaction.objectStore("pendingOperations").get(operationId),
+    ]);
+    await transaction.done;
+    const saved = parseOperationReceipt(receipt?.value);
+    if (saved?.operationId === operationId) {
+      return { status: "saved", ...saved };
+    }
+    if (conflict) return { status: "conflict", operationId };
+    if (pending) return { status: "pending", operationId };
+    return undefined;
+  }
+
+  async synchronizeOperation(
+    operationId: string,
+  ): Promise<Exclude<OperationSynchronizationOutcome, { status: "pending" }>> {
+    const before = await this.operationOutcome(operationId);
+    if (before?.status === "saved" || before?.status === "conflict") {
+      return before;
+    }
+    if (!before) {
+      return { status: "retryable", operationId, kind: "deferred" };
+    }
+
+    await this.synchronize();
+    const after = await this.operationOutcome(operationId);
+    if (after?.status === "saved" || after?.status === "conflict") {
+      return after;
+    }
+    const explicit = this.#operationOutcomes.get(operationId);
+    return explicit?.status === "pending" || !explicit
+      ? { status: "retryable", operationId, kind: "deferred" }
+      : explicit;
+  }
+
+  async retireOperationOutcome(operationId: string): Promise<void> {
+    const transaction = this.#database.transaction(
+      ["settings", "pendingOperations"],
+      "readwrite",
+    );
+    const deleteReceipt = transaction
+      .objectStore("settings")
+      .delete(operationOutcomeKey(operationId));
+    const deletePending = transaction
+      .objectStore("pendingOperations")
+      .delete(operationId);
+    await Promise.all([deleteReceipt, deletePending]);
+    await transaction.done;
+  }
+
+  async #drainSynchronizationRequests(): Promise<void> {
+    let passes = 0;
+    while (
+      this.#synchronizationRequested &&
+      passes < MAX_SYNCHRONIZATION_PASSES
+    ) {
+      this.#synchronizationRequested = false;
+      passes += 1;
+      await this.#synchronizeOnce();
+    }
+    if (!this.#synchronizationRequested) return;
+
+    this.#synchronizationRequested = false;
+    const conflicts = await this.#database.getAll("conflicts");
+    const pendingCount = await this.#database.count("pendingOperations");
+    this.#update({
+      conflicts,
+      pendingCount,
+      status:
+        conflicts.length > 0
+          ? "conflict"
+          : pendingCount > 0
+            ? "offline"
+            : "synced",
+    });
   }
 
   async #synchronizeOnce(): Promise<void> {
@@ -341,11 +483,21 @@ export class SyncEngine {
       try {
         result = await this.#transport.save(operation);
       } catch {
+        this.#operationOutcomes.set(operation.operationId, {
+          status: "retryable",
+          operationId: operation.operationId,
+          kind: "transport",
+        });
         this.#update({ status: "save_error" });
         return;
       }
 
       if (result.status === "failed") {
+        this.#operationOutcomes.set(operation.operationId, {
+          status: "retryable",
+          operationId: operation.operationId,
+          kind: result.kind,
+        });
         this.#update({
           status: result.kind === "network" ? "offline" : "save_error",
         });
@@ -353,6 +505,10 @@ export class SyncEngine {
       }
 
       if (result.status === "conflict") {
+        this.#operationOutcomes.set(operation.operationId, {
+          status: "conflict",
+          operationId: operation.operationId,
+        });
         const { content, ...operationIdentity } = operation;
         const conflict: ConflictRecord = {
           ...operationIdentity,
@@ -365,28 +521,61 @@ export class SyncEngine {
             ["pendingOperations", "conflicts"],
             "readwrite",
           );
-          await transaction.objectStore("conflicts").put(conflict);
-          await transaction
+          const putConflict = transaction
+            .objectStore("conflicts")
+            .put(conflict);
+          const deletePending = transaction
             .objectStore("pendingOperations")
             .delete(operation.operationId);
+          await Promise.all([putConflict, deletePending]);
           await transaction.done;
         });
         continue;
       }
 
-      const current = await this.#database.get("replica", operation.path);
-      await this.#database.put("replica", {
-        path: operation.path,
-        kind: current?.kind === "html" ? "html" : "text",
-        revision: result.revision,
-        size: encoder.encode(operation.content).byteLength,
-        synced: true,
-        lastAccessed: Date.now(),
-        onlineOnly: false,
-        entryType: current?.entryType ?? "file",
-        hidden: current?.hidden,
+      await this.#mutationGate.runExclusive(async () => {
+        const current = await this.#database.get("replica", operation.path);
+        const transaction = this.#database.transaction(
+          ["replica", "pendingOperations", "settings"],
+          "readwrite",
+        );
+        const requests: Array<PromiseLike<unknown>> = [
+          transaction.objectStore("replica").put({
+            path: operation.path,
+            kind: current?.kind === "html" ? "html" : "text",
+            revision: result.revision,
+            size: encoder.encode(operation.content).byteLength,
+            synced: true,
+            lastAccessed: Date.now(),
+            onlineOnly: false,
+            entryType: current?.entryType ?? "file",
+            hidden: current?.hidden,
+          }),
+          transaction
+            .objectStore("pendingOperations")
+            .delete(operation.operationId),
+        ];
+        if (operation.confirmationRequired) {
+          requests.push(
+            transaction.objectStore("settings").put({
+              key: operationOutcomeKey(operation.operationId),
+              value: JSON.stringify({
+                operationId: operation.operationId,
+                path: operation.path,
+                revision: result.revision,
+              }),
+            }),
+          );
+        }
+        await Promise.all(requests);
+        await transaction.done;
       });
-      await this.#database.delete("pendingOperations", operation.operationId);
+      this.#operationOutcomes.set(operation.operationId, {
+        status: "saved",
+        operationId: operation.operationId,
+        path: operation.path,
+        revision: result.revision,
+      });
     }
 
     const conflicts = await this.#database.getAll("conflicts");
@@ -394,7 +583,12 @@ export class SyncEngine {
     this.#update({
       conflicts,
       pendingCount,
-      status: conflicts.length > 0 ? "conflict" : "synced",
+      status:
+        conflicts.length > 0
+          ? "conflict"
+          : pendingCount > 0
+            ? "offline"
+            : "synced",
     });
   }
 
