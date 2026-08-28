@@ -249,14 +249,260 @@ describe("SyncEngine", () => {
     ).toBeUndefined();
     expect(
       await database?.get("settings", "syncOperationOutcome:confirmed-save"),
-    ).toMatchObject({
+    ).toMatchObject({ key: "syncOperationOutcome:confirmed-save" });
+    const receipt = await database?.get(
+      "settings",
+      "syncOperationOutcome:confirmed-save",
+    );
+    expect(receipt?.value).toEqual(expect.any(String));
+    const parsedReceipt = JSON.parse(receipt?.value as string);
+    expect(parsedReceipt).toEqual({
+      operationId: "confirmed-save",
+      path: "note.md",
+      revision: "server-1-next",
+      operationFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(parsedReceipt).not.toHaveProperty("content");
+  });
+
+  test.each([
+    { name: "legacy", receiptIdentity: {} },
+    {
+      name: "malformed-identity",
+      receiptIdentity: { operationFingerprint: "not-a-sha-256-digest" },
+    },
+  ])(
+    "does not let a stale $name receipt suppress a different same-ID pending operation",
+    async ({ receiptIdentity }) => {
+      const attempts: SyncOperation[] = [];
+      const { engine } = await createEngine({
+        remote: transport({
+          save: async (operation) => {
+            attempts.push(operation);
+            return { status: "saved", revision: "replacement-2" };
+          },
+        }),
+      });
+      const replacement = {
+        operationId: "reused-persisted-receipt",
+        path: "replacement.md",
+        baseRevision: "replacement-1",
+        content: "replacement literal",
+        createdAt: 2,
+        confirmationRequired: true,
+      };
+      await database?.put("pendingOperations", replacement);
+      await database?.put("settings", {
+        key: "syncOperationOutcome:reused-persisted-receipt",
+        value: JSON.stringify({
+          operationId: replacement.operationId,
+          path: "old.md",
+          revision: "old-2",
+          ...receiptIdentity,
+        }),
+      });
+
+      await expect(
+        engine.operationOutcome(replacement.operationId),
+      ).resolves.toEqual({
+        status: "pending",
+        operationId: replacement.operationId,
+      });
+      await expect(
+        engine.synchronizeOperation(replacement.operationId),
+      ).resolves.toEqual({
+        status: "saved",
+        operationId: replacement.operationId,
+        path: replacement.path,
+        revision: "replacement-2",
+      });
+      expect(attempts).toEqual([replacement]);
+    },
+  );
+
+  test("keeps a legacy saved receipt visible when no pending identity exists", async () => {
+    const { engine } = await createEngine({ remote: transport() });
+    await database?.put("settings", {
+      key: "syncOperationOutcome:legacy-completed",
       value: JSON.stringify({
-        operationId: "confirmed-save",
-        path: "note.md",
-        revision: "server-1-next",
+        operationId: "legacy-completed",
+        path: "renamed.md",
+        revision: "legacy-2",
       }),
     });
+
+    await expect(engine.operationOutcome("legacy-completed")).resolves.toEqual({
+      status: "saved",
+      operationId: "legacy-completed",
+      path: "renamed.md",
+      revision: "legacy-2",
+    });
   });
+
+  test("keeps a persisted conflict visible when no pending identity exists", async () => {
+    const { engine } = await createEngine({ remote: transport() });
+    await database?.put("conflicts", {
+      operationId: "completed-conflict",
+      path: "note.md",
+      baseRevision: "server-1",
+      localValue: "local literal",
+      serverValue: "server literal",
+      serverRevision: "server-2",
+      createdAt: 1,
+    });
+
+    await expect(
+      engine.operationOutcome("completed-conflict"),
+    ).resolves.toEqual({
+      status: "conflict",
+      operationId: "completed-conflict",
+    });
+  });
+
+  test.each([
+    ["path", { path: "replacement.md" }],
+    ["baseRevision", { baseRevision: "replacement-1" }],
+    ["content", { content: "replacement literal" }],
+    ["createdAt", { createdAt: 2 }],
+  ] as const)(
+    "does not match a persisted receipt when only operation %s differs",
+    async (_field, change) => {
+      const attempts: SyncOperation[] = [];
+      const { engine } = await createEngine({
+        remote: transport({
+          save: async (operation) => {
+            attempts.push(operation);
+            return {
+              status: "saved",
+              revision: `server-${attempts.length + 1}`,
+            };
+          },
+        }),
+      });
+      const original = {
+        operationId: "receipt-field-identity",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "original literal",
+        createdAt: 1,
+        confirmationRequired: true,
+      };
+      await database?.put("pendingOperations", original);
+      await engine.synchronizeOperation(original.operationId);
+      const replacement = { ...original, ...change };
+      await database?.put("pendingOperations", replacement);
+
+      await expect(
+        engine.synchronizeOperation(replacement.operationId),
+      ).resolves.toMatchObject({
+        status: "saved",
+        operationId: replacement.operationId,
+        path: replacement.path,
+        revision: "server-3",
+      });
+      expect(attempts).toEqual([original, replacement]);
+    },
+  );
+
+  test("does not let a stale conflict suppress a different same-ID pending operation", async () => {
+    const attempts: SyncOperation[] = [];
+    const { engine } = await createEngine({
+      remote: transport({
+        save: async (operation) => {
+          attempts.push(operation);
+          return {
+            status: "conflict",
+            serverValue: "replacement server literal",
+            serverRevision: "replacement-server-2",
+          };
+        },
+      }),
+    });
+    const replacement = {
+      operationId: "reused-persisted-conflict",
+      path: "replacement.md",
+      baseRevision: "replacement-1",
+      content: "replacement local literal",
+      createdAt: 2,
+      confirmationRequired: true,
+    };
+    await database?.put("pendingOperations", replacement);
+    await database?.put("conflicts", {
+      operationId: replacement.operationId,
+      path: "old.md",
+      baseRevision: "old-1",
+      localValue: "old local literal",
+      serverValue: "old server literal",
+      serverRevision: "old-server-2",
+      createdAt: 1,
+    });
+
+    await expect(
+      engine.synchronizeOperation(replacement.operationId),
+    ).resolves.toEqual({
+      status: "conflict",
+      operationId: replacement.operationId,
+    });
+    expect(attempts).toEqual([replacement]);
+    expect(
+      await database?.get("conflicts", replacement.operationId),
+    ).toMatchObject({
+      path: replacement.path,
+      baseRevision: replacement.baseRevision,
+      localValue: replacement.content,
+      createdAt: replacement.createdAt,
+      serverRevision: "replacement-server-2",
+    });
+  });
+
+  test.each([
+    ["path", { path: "replacement.md" }],
+    ["baseRevision", { baseRevision: "replacement-1" }],
+    ["content", { content: "replacement literal" }],
+    ["createdAt", { createdAt: 2 }],
+  ] as const)(
+    "does not match a persisted conflict when only operation %s differs",
+    async (_field, change) => {
+      const attempts: SyncOperation[] = [];
+      const { engine } = await createEngine({
+        remote: transport({
+          save: async (operation) => {
+            attempts.push(operation);
+            return { status: "saved", revision: "replacement-saved-2" };
+          },
+        }),
+      });
+      const original = {
+        operationId: "conflict-field-identity",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "original literal",
+        createdAt: 1,
+        confirmationRequired: true,
+      };
+      const replacement = { ...original, ...change };
+      await database?.put("pendingOperations", replacement);
+      await database?.put("conflicts", {
+        operationId: original.operationId,
+        path: original.path,
+        baseRevision: original.baseRevision,
+        localValue: original.content,
+        serverValue: "server literal",
+        serverRevision: "server-2",
+        createdAt: original.createdAt,
+      });
+
+      await expect(
+        engine.synchronizeOperation(replacement.operationId),
+      ).resolves.toMatchObject({
+        status: "saved",
+        operationId: replacement.operationId,
+        path: replacement.path,
+        revision: "replacement-saved-2",
+      });
+      expect(attempts).toEqual([replacement]);
+    },
+  );
 
   test("does not accept a persisted receipt whose operation ID differs from its settings key", async () => {
     const { engine } = await createEngine({ remote: transport() });
@@ -567,6 +813,164 @@ describe("SyncEngine", () => {
       }
     },
   );
+
+  test.each([
+    {
+      name: "saved receipt",
+      settleReplacement: async (): Promise<SaveResult> => ({
+        status: "saved",
+        revision: "replacement-saved-2",
+      }),
+      replacementOutcome: {
+        status: "saved" as const,
+        path: "replacement.md",
+        revision: "replacement-saved-2",
+      },
+    },
+    {
+      name: "conflict",
+      settleReplacement: async (): Promise<SaveResult> => ({
+        status: "conflict",
+        serverValue: "replacement server literal",
+        serverRevision: "replacement-server-2",
+      }),
+      replacementOutcome: { status: "conflict" as const },
+    },
+  ])(
+    "does not return a replacement's persisted $name to an old same-ID caller",
+    async ({ settleReplacement, replacementOutcome }) => {
+      vi.stubGlobal("navigator", {});
+      const firstDatabase = await openSlateDatabase(databaseName);
+      const secondDatabase = await openSlateDatabase(databaseName);
+      database = firstDatabase;
+      const oldSaveStarted = Promise.withResolvers<void>();
+      const releaseOldSave = Promise.withResolvers<void>();
+      const replacementSaveStarted = Promise.withResolvers<void>();
+      const oldOperation = {
+        operationId: "persisted-replacement-operation",
+        path: "old.md",
+        baseRevision: "old-1",
+        content: "old literal",
+        createdAt: 1,
+        confirmationRequired: true,
+      };
+      const replacement = {
+        ...oldOperation,
+        path: "replacement.md",
+        baseRevision: "replacement-1",
+        content: "replacement literal",
+        createdAt: 2,
+      };
+      try {
+        await firstDatabase.put("pendingOperations", oldOperation);
+        const engine = new SyncEngine({
+          database: firstDatabase,
+          vault: new MemoryVault(),
+          transport: transport({
+            save: async (operation) => {
+              if (operation.content === oldOperation.content) {
+                oldSaveStarted.resolve();
+                await releaseOldSave.promise;
+                return { status: "saved", revision: "old-saved-2" };
+              }
+              replacementSaveStarted.resolve();
+              return settleReplacement();
+            },
+          }),
+          requestPersistence: async () => true,
+        });
+
+        const oldCaller = engine.synchronizeOperation(oldOperation.operationId);
+        await oldSaveStarted.promise;
+        await secondDatabase.put("pendingOperations", replacement);
+        const replacementCaller = engine.synchronizeOperation(
+          replacement.operationId,
+        );
+        releaseOldSave.resolve();
+        await replacementSaveStarted.promise;
+
+        await expect(replacementCaller).resolves.toMatchObject({
+          operationId: replacement.operationId,
+          ...replacementOutcome,
+        });
+        await expect(oldCaller).resolves.toEqual({
+          status: "retryable",
+          operationId: oldOperation.operationId,
+          kind: "deferred",
+        });
+      } finally {
+        releaseOldSave.resolve();
+        firstDatabase.close();
+        secondDatabase.close();
+        database = undefined;
+      }
+    },
+  );
+
+  test("lets a second engine confirm the exact content operation after the confirmation flag changes", async () => {
+    vi.stubGlobal("navigator", {});
+    const firstDatabase = await openSlateDatabase(databaseName);
+    const secondDatabase = await openSlateDatabase(databaseName);
+    database = firstDatabase;
+    const saveStarted = Promise.withResolvers<void>();
+    const releaseSave = Promise.withResolvers<void>();
+    let attempts = 0;
+    const operation = {
+      operationId: "cross-engine-persisted-outcome",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "exact literal",
+      createdAt: 1,
+      confirmationRequired: false,
+    };
+    try {
+      await firstDatabase.put("pendingOperations", operation);
+      const remote = transport({
+        save: async () => {
+          attempts += 1;
+          saveStarted.resolve();
+          await releaseSave.promise;
+          return { status: "saved", revision: "server-2" };
+        },
+      });
+      const firstEngine = new SyncEngine({
+        database: firstDatabase,
+        vault: new MemoryVault(),
+        transport: remote,
+        requestPersistence: async () => true,
+      });
+      const secondEngine = new SyncEngine({
+        database: secondDatabase,
+        vault: new MemoryVault(),
+        transport: remote,
+        requestPersistence: async () => true,
+      });
+
+      const first = firstEngine.synchronizeOperation(operation.operationId);
+      await saveStarted.promise;
+      await secondDatabase.put("pendingOperations", {
+        ...operation,
+        confirmationRequired: true,
+      });
+      const second = secondEngine.synchronizeOperation(operation.operationId);
+      releaseSave.resolve();
+
+      await expect(first).resolves.toMatchObject({
+        status: "saved",
+        revision: "server-2",
+      });
+      await expect(second).resolves.toMatchObject({
+        status: "saved",
+        revision: "server-2",
+      });
+      expect(attempts).toBe(1);
+    } finally {
+      releaseSave.resolve();
+      firstDatabase.close();
+      secondDatabase.close();
+      database = undefined;
+    }
+  });
 
   test.each([
     {

@@ -289,7 +289,6 @@ const pendingClaimIdentityChanges: ReadonlyArray<
   readonly [string, (claim: PendingMutationClaim) => unknown]
 > = [
   ["claimId", (claim) => ({ ...claim, claimId: "new-pending-claim" })],
-  ["kind", (claim) => ({ ...claim, kind: "draft" })],
   [
     "requestedPath",
     (claim) => ({ ...claim, requestedPath: "new-requested.md" }),
@@ -352,7 +351,6 @@ const draftClaimIdentityChanges: ReadonlyArray<
   readonly [string, (claim: DraftMutationClaim) => unknown]
 > = [
   ["claimId", (claim) => ({ ...claim, claimId: "new-draft-claim" })],
-  ["kind", (claim) => ({ ...claim, kind: "pending" })],
   ["generation", (claim) => ({ ...claim, generation: undefined })],
   [
     "requestedPath",
@@ -529,6 +527,29 @@ describe("StoragePersistenceStatus", () => {
 });
 
 describe("SyncProvider", () => {
+  test.each([
+    [
+      "pending",
+      () => {
+        const claim = pendingRetirementClaim();
+        return [claim, { ...claim, kind: "draft" }] as const;
+      },
+    ],
+    [
+      "draft",
+      () => {
+        const claim = draftRetirementClaim();
+        return [claim, { ...claim, kind: "pending" }] as const;
+      },
+    ],
+  ] as const)(
+    "retains superseded %s recovery artifacts when the stored claim has a different union kind",
+    async (_kind, createScenario) => {
+      const [claim, storedClaim] = createScenario();
+      await expectSupersededRecoveryArtifactsRetained(claim, storedClaim);
+    },
+  );
+
   test.each(pendingClaimIdentityChanges)(
     "retains superseded pending recovery artifacts when only %s changed",
     async (_field, change) => {

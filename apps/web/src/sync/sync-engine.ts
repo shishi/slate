@@ -184,20 +184,30 @@ function parseOperationReceipt(
   if (typeof value !== "string") return undefined;
   try {
     const receipt: unknown = JSON.parse(value);
-    return receipt &&
-      typeof receipt === "object" &&
-      "operationId" in receipt &&
-      typeof receipt.operationId === "string" &&
-      "path" in receipt &&
-      typeof receipt.path === "string" &&
-      "revision" in receipt &&
-      typeof receipt.revision === "string"
-      ? {
-          operationId: receipt.operationId,
-          path: receipt.path,
-          revision: receipt.revision,
-        }
-      : undefined;
+    if (
+      !receipt ||
+      typeof receipt !== "object" ||
+      !("operationId" in receipt) ||
+      typeof receipt.operationId !== "string" ||
+      !("path" in receipt) ||
+      typeof receipt.path !== "string" ||
+      !("revision" in receipt) ||
+      typeof receipt.revision !== "string"
+    ) {
+      return undefined;
+    }
+    const operationFingerprint =
+      "operationFingerprint" in receipt &&
+      typeof receipt.operationFingerprint === "string" &&
+      /^[0-9a-f]{64}$/.test(receipt.operationFingerprint)
+        ? receipt.operationFingerprint
+        : undefined;
+    return {
+      operationId: receipt.operationId,
+      path: receipt.path,
+      revision: receipt.revision,
+      ...(operationFingerprint ? { operationFingerprint } : {}),
+    };
   } catch {
     return undefined;
   }
@@ -237,6 +247,48 @@ function isSameOperationIdentity(
       left.baseRevision === right.baseRevision &&
       left.content === right.content &&
       left.createdAt === right.createdAt,
+  );
+}
+
+function isConflictForOperation(
+  operation: PendingOperationRecord,
+  conflict: ConflictRecord,
+): boolean {
+  return (
+    operation.operationId === conflict.operationId &&
+    operation.path === conflict.path &&
+    operation.baseRevision === conflict.baseRevision &&
+    operation.content === conflict.localValue &&
+    operation.createdAt === conflict.createdAt
+  );
+}
+
+async function operationIdentityFingerprint(
+  operation: PendingOperationRecord,
+): Promise<string> {
+  const serialized = JSON.stringify([
+    "slate-content-operation-v1",
+    ["operationId", "string", operation.operationId],
+    ["path", "string", operation.path],
+    ["baseRevision", "string", operation.baseRevision],
+    ["content", "string", operation.content],
+    ["createdAt", "number", operation.createdAt],
+  ]);
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", encoder.encode(serialized)),
+  );
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function isReceiptForOperation(
+  receipt: SyncOperationReceipt,
+  operation: PendingOperationRecord,
+): Promise<boolean> {
+  return (
+    receipt.operationId === operation.operationId &&
+    receipt.operationFingerprint !== undefined &&
+    receipt.operationFingerprint ===
+      (await operationIdentityFingerprint(operation))
   );
 }
 
@@ -416,7 +468,10 @@ export class SyncEngine {
     return (await this.#operationSnapshot(operationId)).outcome;
   }
 
-  async #operationSnapshot(operationId: string): Promise<{
+  async #operationSnapshot(
+    operationId: string,
+    expectedOperation?: PendingOperationRecord,
+  ): Promise<{
     outcome: OperationSynchronizationOutcome | undefined;
     pending: PendingOperationRecord | undefined;
   }> {
@@ -431,10 +486,22 @@ export class SyncEngine {
     ]);
     await transaction.done;
     const saved = parseOperationReceipt(receipt?.value);
-    if (saved?.operationId === operationId) {
-      return { outcome: { status: "saved", ...saved }, pending };
+    const identity = expectedOperation ?? pending;
+    if (
+      saved?.operationId === operationId &&
+      (!identity || (await isReceiptForOperation(saved, identity)))
+    ) {
+      return {
+        outcome: {
+          status: "saved",
+          operationId: saved.operationId,
+          path: saved.path,
+          revision: saved.revision,
+        },
+        pending,
+      };
     }
-    if (conflict) {
+    if (conflict && (!identity || isConflictForOperation(identity, conflict))) {
       return { outcome: { status: "conflict", operationId }, pending };
     }
     if (pending) {
@@ -456,7 +523,9 @@ export class SyncEngine {
     }
 
     await this.synchronize();
-    const after = await this.operationOutcome(operationId);
+    const after = (
+      await this.#operationSnapshot(operationId, expectedOperation)
+    ).outcome;
     if (after?.status === "saved" || after?.status === "conflict") {
       return after;
     }
@@ -536,6 +605,8 @@ export class SyncEngine {
     this.#update({ status: "syncing", pendingCount: pending.length });
 
     for (const operation of pending) {
+      const operationFingerprint =
+        await operationIdentityFingerprint(operation);
       let result: SaveResult;
       try {
         result = await this.#transport.save(operation);
@@ -641,6 +712,7 @@ export class SyncEngine {
                 operationId: operation.operationId,
                 path: operation.path,
                 revision: result.revision,
+                operationFingerprint,
               }),
             }),
           );

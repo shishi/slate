@@ -32,6 +32,7 @@ export type SyncOperationReceipt = {
   operationId: string;
   path: string;
   revision: string;
+  operationFingerprint?: string;
 };
 
 export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
