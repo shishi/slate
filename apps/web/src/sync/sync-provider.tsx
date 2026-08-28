@@ -110,48 +110,54 @@ async function staleMutationRecoveries(
   }));
 }
 
-async function pendingClaimFingerprint(
-  claim: PendingMutationClaim,
-): Promise<string> {
-  const identity = JSON.stringify({
-    claimId: claim.claimId,
-    kind: claim.kind,
-    requestedPath: claim.requestedPath,
-    effectivePath: claim.effectivePath,
-    baseRevision: claim.baseRevision,
-    moveIntentId: claim.moveIntentId ?? null,
-    errorCode: claim.errorCode ?? null,
-    payload: {
-      operationId: claim.payload.operationId,
-      path: claim.payload.path,
-      baseRevision: claim.payload.baseRevision,
-      content: claim.payload.content,
-      createdAt: claim.payload.createdAt,
-      confirmationRequired: claim.payload.confirmationRequired ?? null,
-    },
-  });
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    encoder.encode(identity),
-  );
+async function sha256Fingerprint(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
 }
 
+async function pendingClaimFingerprint(
+  claim: PendingMutationClaim,
+  destinationPath: string,
+): Promise<string> {
+  return sha256Fingerprint(
+    JSON.stringify({
+      claimId: claim.claimId,
+      kind: claim.kind,
+      requestedPath: claim.requestedPath,
+      effectivePath: claim.effectivePath,
+      baseRevision: claim.baseRevision,
+      moveIntentId: claim.moveIntentId ?? null,
+      errorCode: claim.errorCode ?? null,
+      destinationPath,
+      payload: {
+        operationId: claim.payload.operationId,
+        path: claim.payload.path,
+        baseRevision: claim.payload.baseRevision,
+        content: claim.payload.content,
+        createdAt: claim.payload.createdAt,
+        confirmationRequired: claim.payload.confirmationRequired ?? null,
+      },
+    }),
+  );
+}
+
 async function staleRecoveryOperationId(
   claim: MutationClaim,
   mode: RecoverStaleMutationRequest["mode"],
+  destinationPath: string,
 ): Promise<string> {
   if (claim.kind === "pending") {
-    const fingerprint = await pendingClaimFingerprint(claim);
+    const fingerprint = await pendingClaimFingerprint(claim, destinationPath);
     return `stale-${mode}:pending:${encodeURIComponent(claim.claimId)}:${fingerprint}`;
   }
   const generation =
     typeof claim.generation === "number"
       ? claim.generation
       : `legacy-${claim.payload.updatedAt}-${claim.payload.revision}`;
-  return `stale-${mode}:draft:${encodeURIComponent(claim.claimId)}:${generation}`;
+  const destinationFingerprint = await sha256Fingerprint(destinationPath);
+  return `stale-${mode}:draft:${encodeURIComponent(claim.claimId)}:${generation}:${destinationFingerprint}`;
 }
 
 async function retireMatchingStaleSourceOperation(
@@ -1011,7 +1017,11 @@ export function SyncProvider({
         }) => {
           const claim = await staleClaim(claimId, kind);
           const content = claim.payload.content;
-          const operationId = await staleRecoveryOperationId(claim, mode);
+          const operationId = await staleRecoveryOperationId(
+            claim,
+            mode,
+            destinationPath,
+          );
           if (mode === "copy") {
             const created = await offlineApi.createFile({
               operationId,

@@ -696,6 +696,140 @@ describe("SyncProvider", () => {
     expect(remainingPending).toEqual([]);
   });
 
+  test("reapplies a network-failed recovery to a new destination after restart", async () => {
+    const databaseName = `slate-provider-reapply-destination-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    await database.put("settings", {
+      key: "mutationClaim:draft:restart.md",
+      value: {
+        claimId: "draft:restart.md",
+        kind: "draft",
+        generation: 11,
+        requestedPath: "restart.md",
+        effectivePath: "restart.md",
+        baseRevision: "stale-1",
+        errorCode: "stale_mutation_path",
+        payload: {
+          path: "restart.md",
+          revision: 11,
+          baseRevision: "stale-1",
+          content: "literal across restart",
+          updatedAt: 11,
+        },
+      },
+    });
+    database.close();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      },
+    });
+    const reapplyRequests: Array<{
+      operationId: string;
+      path: string;
+      content: string;
+    }> = [];
+    capturedSyncServices = null;
+    const firstView = render(
+      <SyncProvider
+        api={transportApi(async (request) => {
+          reapplyRequests.push({
+            operationId: request.operationId,
+            path: request.path,
+            content: request.content,
+          });
+          throw new NetworkError(new TypeError("offline"));
+        })}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const firstServices = capturedSyncServices as SyncServices | null;
+    if (!firstServices) throw new Error("first sync services unavailable");
+    let firstSettlement: PromiseSettledResult<unknown> | undefined;
+    await act(async () => {
+      [firstSettlement] = await Promise.allSettled([
+        firstServices.recoverStaleMutation({
+          claimId: "draft:restart.md",
+          kind: "draft",
+          mode: "reapply",
+          destinationPath: "first.md",
+        }),
+      ]);
+    });
+    firstView.unmount();
+
+    capturedSyncServices = null;
+    const secondView = render(
+      <SyncProvider
+        api={transportApi(async (request) => {
+          reapplyRequests.push({
+            operationId: request.operationId,
+            path: request.path,
+            content: request.content,
+          });
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision: "saved-after-restart",
+          };
+        })}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const secondServices = capturedSyncServices as SyncServices | null;
+    if (!secondServices) throw new Error("second sync services unavailable");
+    let recovered: unknown;
+    await act(async () => {
+      recovered = await secondServices.recoverStaleMutation({
+        claimId: "draft:restart.md",
+        kind: "draft",
+        mode: "reapply",
+        destinationPath: "second.md",
+      });
+    });
+    secondView.unmount();
+    await deleteSlateDatabase(databaseName);
+
+    expect(firstSettlement?.status).toBe("rejected");
+    expect(recovered).toMatchObject({
+      path: "second.md",
+      content: "literal across restart",
+      revision: "saved-after-restart",
+    });
+    expect(reapplyRequests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: "first.md",
+          content: "literal across restart",
+        }),
+        expect.objectContaining({
+          path: "second.md",
+          content: "literal across restart",
+        }),
+      ]),
+    );
+    expect(
+      new Set(reapplyRequests.map((request) => request.operationId)).size,
+    ).toBe(2);
+  });
+
   test("retires only the exact crash-persisted source operation before reapplying its stale claim", async () => {
     const databaseName = `slate-provider-reapply-starvation-${crypto.randomUUID()}`;
     const database = await openSlateDatabase(databaseName);
