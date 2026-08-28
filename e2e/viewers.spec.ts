@@ -1,12 +1,96 @@
 import { expect, test } from "@playwright/test";
 
+test("switches the stable editor only at the 800px mobile boundary", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 801, height: 720 });
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
+
+  const workspace = page.locator(".document-workspace");
+  const sourcePane = workspace.locator(".document-source-pane");
+  const previewPane = workspace.locator(".document-preview-pane");
+  const modeGroup = page.getByRole("group", { name: "表示モード" });
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+
+  await expect(editor).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Markdown Safeプレビュー" }),
+  ).toBeVisible();
+  await expect(modeGroup).toBeHidden();
+  expect(
+    await workspace.evaluate((element) => {
+      const source = element.querySelector<HTMLElement>(
+        ".document-source-pane",
+      );
+      const preview = element.querySelector<HTMLElement>(
+        ".document-preview-pane",
+      );
+      if (!source || !preview) {
+        throw new Error("document workspace panes are missing");
+      }
+
+      const sourceStyle = getComputedStyle(source);
+      const previewStyle = getComputedStyle(preview);
+      return {
+        display: getComputedStyle(element).display,
+        previewMinInlineSize: previewStyle.minInlineSize,
+        previewOverflow: previewStyle.overflow,
+        sourceMinInlineSize: sourceStyle.minInlineSize,
+        sourceOverflow: sourceStyle.overflow,
+      };
+    }),
+  ).toEqual({
+    display: "grid",
+    previewMinInlineSize: "0px",
+    previewOverflow: "auto",
+    sourceMinInlineSize: "0px",
+    sourceOverflow: "auto",
+  });
+
+  const originalEditor = await editor.elementHandle();
+  if (!originalEditor) {
+    throw new Error("source editor is missing");
+  }
+
+  await page.setViewportSize({ width: 800, height: 720 });
+  await expect(modeGroup).toBeVisible();
+  await expect(sourcePane).toBeVisible();
+  await expect(previewPane).toBeHidden();
+
+  await modeGroup.getByRole("button", { name: "Safeプレビュー" }).click();
+  await expect(sourcePane).toBeHidden();
+  await expect(previewPane).toBeVisible();
+  const editorAfterSafe = await sourcePane
+    .locator('[aria-label="ソースエディター"]')
+    .elementHandle();
+  expect(editorAfterSafe).not.toBeNull();
+  expect(
+    await originalEditor.evaluate(
+      (element, currentEditor) => element === currentEditor,
+      editorAfterSafe,
+    ),
+  ).toBe(true);
+
+  await modeGroup.getByRole("button", { name: "ソース" }).click();
+  await expect(sourcePane).toBeVisible();
+  await expect(previewPane).toBeHidden();
+  const editorAfterSource = await editor.elementHandle();
+  expect(editorAfterSource).not.toBeNull();
+  expect(
+    await originalEditor.evaluate(
+      (element, currentEditor) => element === currentEditor,
+      editorAfterSource,
+    ),
+  ).toBe(true);
+});
+
 test("uses Safe previews and semantic standalone media viewers", async ({
   page,
 }) => {
   await page.goto("/");
 
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
-  await page.getByRole("button", { name: "Safeプレビュー" }).click();
   const markdownPreview = page.getByRole("region", {
     name: "Markdown Safeプレビュー",
   });
@@ -20,7 +104,6 @@ test("uses Safe previews and semantic standalone media viewers", async ({
   );
 
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
-  await page.getByRole("button", { name: "Safeプレビュー" }).click();
   const htmlFrame = page.getByTitle("HTML Safeプレビュー");
   await expect(htmlFrame).toHaveAttribute("sandbox", "");
   const srcDoc = (await htmlFrame.getAttribute("srcdoc")) ?? "";

@@ -130,6 +130,7 @@ input:focus-visible,
 }
 
 .view-mode-switch {
+  display: none;
   margin: 0;
   border: 0;
   padding: 0;
@@ -409,6 +410,10 @@ input:focus-visible,
 }
 
 @media (max-width: 800px) {
+  .view-mode-switch {
+    display: flex;
+  }
+
   .app-header nav {
     display: flex;
   }

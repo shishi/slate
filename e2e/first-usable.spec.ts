@@ -145,15 +145,12 @@ test("@chromium completes the first usable Vault journey", async ({
     .poll(async () => readdir(resolve(stateRoot, "trash")))
     .toEqual([expect.stringMatching(/-copy\.md$/)]);
 
-  await page.getByRole("button", { name: "Safeプレビュー" }).click();
   await expect(
     page.getByRole("region", { name: "Markdown Safeプレビュー" }),
   ).toBeVisible();
   await expect(page.getByRole("heading", { name: "Journey" })).toBeVisible();
-  await page.getByRole("button", { name: "ソース" }).click();
 
   await openFile(page, "index.html");
-  await page.getByRole("button", { name: "Safeプレビュー" }).click();
   const htmlFrame = page.getByTitle("HTML Safeプレビュー");
   await expect(htmlFrame).toHaveAttribute("sandbox", "");
   const htmlSource = await htmlFrame.getAttribute("srcdoc");
