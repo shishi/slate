@@ -1062,11 +1062,16 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const editor = screen.getByRole("textbox", { name: "ソースエディター" });
-    const view = EditorView.findFromDOM(editor);
-    if (!view) throw new Error("CodeMirror EditorView was not created");
+    const beforeMoveView = EditorView.findFromDOM(editor);
+    if (!beforeMoveView)
+      throw new Error("CodeMirror EditorView was not created");
     act(() => {
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: "dirty move" },
+      beforeMoveView.dispatch({
+        changes: {
+          from: 0,
+          to: beforeMoveView.state.doc.length,
+          insert: "dirty move",
+        },
       });
     });
 
@@ -1101,11 +1106,18 @@ describe("App", () => {
 
     expect(moves).toHaveLength(1);
     expect(screen.getByText("archive/day.md")).toBeVisible();
-    expect(
-      EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
-      )?.state.doc.toString(),
-    ).toBe("dirty move");
+    const afterMoveView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!afterMoveView)
+      throw new Error("CodeMirror EditorView was not created");
+
+    expect(afterMoveView).toBe(beforeMoveView);
+    expect(afterMoveView.state.doc.toString()).toBe("dirty move");
+    expect(undo(afterMoveView)).toBe(true);
+    expect(afterMoveView.state.doc.toString()).toBe("before move");
+    expect(redo(afterMoveView)).toBe(true);
+    expect(afterMoveView.state.doc.toString()).toBe("dirty move");
   });
 
   test("explains when unresolved local work blocks a move", async () => {
