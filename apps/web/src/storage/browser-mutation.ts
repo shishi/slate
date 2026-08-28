@@ -417,6 +417,48 @@ export async function listStaleMutationClaims(
   );
 }
 
+export function isSamePendingOperation(
+  left: PendingOperationRecord,
+  right: PendingOperationRecord | undefined,
+): boolean {
+  return Boolean(
+    right &&
+      right.operationId === left.operationId &&
+      right.path === left.path &&
+      right.baseRevision === left.baseRevision &&
+      right.content === left.content &&
+      right.createdAt === left.createdAt &&
+      right.confirmationRequired === left.confirmationRequired,
+  );
+}
+
+function isSamePendingClaim(
+  left: PendingMutationClaim,
+  right: PendingMutationClaim,
+): boolean {
+  return (
+    left.claimId === right.claimId &&
+    left.kind === right.kind &&
+    left.requestedPath === right.requestedPath &&
+    left.effectivePath === right.effectivePath &&
+    left.baseRevision === right.baseRevision &&
+    left.moveIntentId === right.moveIntentId &&
+    left.errorCode === right.errorCode &&
+    isSamePendingOperation(left.payload, right.payload)
+  );
+}
+
+function sameDraftGenerationOrLegacyIdentity(
+  left: DraftMutationClaim,
+  right: DraftMutationClaim,
+): boolean {
+  return typeof left.generation === "number" ||
+    typeof right.generation === "number"
+    ? left.generation === right.generation
+    : left.payload.updatedAt === right.payload.updatedAt &&
+        left.payload.revision === right.payload.revision;
+}
+
 export async function consumeMutationClaim(
   database: SlateDatabase,
   claim: MutationClaim,
@@ -448,13 +490,11 @@ export async function consumeMutationClaim(
     current &&
     typeof current.value === "object" &&
     current.value.kind === claim.kind &&
-    (claim.kind === "pending" ||
-      (current.value.kind === "draft" &&
-        (typeof claim.generation === "number" ||
-        typeof current.value.generation === "number"
-          ? claim.generation === current.value.generation
-          : current.value.payload.updatedAt === claim.payload.updatedAt &&
-            current.value.payload.revision === claim.payload.revision)));
+    (claim.kind === "pending"
+      ? current.value.kind === "pending" &&
+        isSamePendingClaim(current.value, claim)
+      : current.value.kind === "draft" &&
+        sameDraftGenerationOrLegacyIdentity(current.value, claim));
   if (!canConsume) {
     await transaction.done;
     return;
@@ -466,9 +506,13 @@ export async function consumeMutationClaim(
     );
   }
   if (options.retirePendingOperation && claim.kind === "pending") {
-    await transaction
-      .objectStore("pendingOperations")
-      .delete(claim.payload.operationId);
+    const pendingOperations = transaction.objectStore("pendingOperations");
+    const currentPending = await pendingOperations.get(
+      claim.payload.operationId,
+    );
+    if (isSamePendingOperation(claim.payload, currentPending)) {
+      await pendingOperations.delete(claim.payload.operationId);
+    }
   }
   if (claim.moveIntentId) {
     const moveIntents = transaction.objectStore("moveIntents");

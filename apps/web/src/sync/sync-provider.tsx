@@ -17,6 +17,7 @@ import {
   type BrowserMutationGate,
   consumeMutationClaim,
   createBrowserMutationGate,
+  isSamePendingOperation,
   listStaleMutationClaims,
   readMutationClaim,
 } from "../storage/browser-mutation";
@@ -25,7 +26,6 @@ import {
   type MoveIntentRecord,
   type MutationClaim,
   openSlateDatabase,
-  type PendingOperationRecord,
   type SettingRecord,
   type SlateDatabase,
 } from "../storage/database";
@@ -121,22 +121,6 @@ function staleRecoveryOperationId(
   return `stale-${mode}:${claim.kind}:${encodeURIComponent(claim.claimId)}:${generation}`;
 }
 
-function isSamePendingOperation(
-  left: MutationClaim & { kind: "pending" },
-  right: PendingOperationRecord | undefined,
-): boolean {
-  const expected = left.payload;
-  return Boolean(
-    right &&
-      right.operationId === expected.operationId &&
-      right.path === expected.path &&
-      right.baseRevision === expected.baseRevision &&
-      right.content === expected.content &&
-      right.createdAt === expected.createdAt &&
-      right.confirmationRequired === expected.confirmationRequired,
-  );
-}
-
 async function retireMatchingStaleSourceOperation(
   database: SlateDatabase,
   claim: MutationClaim,
@@ -151,7 +135,7 @@ async function retireMatchingStaleSourceOperation(
   }
   const transaction = database.transaction("pendingOperations", "readwrite");
   const current = await transaction.store.get(claim.payload.operationId);
-  if (isSamePendingOperation(claim, current)) {
+  if (isSamePendingOperation(claim.payload, current)) {
     await transaction.store.delete(claim.payload.operationId);
   }
   await transaction.done;
