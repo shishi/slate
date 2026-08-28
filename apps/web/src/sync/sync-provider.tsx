@@ -472,7 +472,14 @@ export class BrowserSyncTransport implements SyncTransport {
         return transportFailure(readError);
       }
     }
-    if (!result.revision) return { status: "failed", kind: "protocol" };
+    if (
+      result.operationId !== operation.operationId ||
+      result.kind !== "save" ||
+      result.path !== operation.path ||
+      !result.revision
+    ) {
+      return { status: "failed", kind: "protocol" };
+    }
     return { status: "saved", revision: result.revision };
   }
 }

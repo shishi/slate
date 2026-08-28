@@ -30,6 +30,7 @@ export type PendingIntent = {
   actor: string;
   client: string;
   observedAt: string;
+  requestFingerprint?: string;
   payload?: Record<string, unknown>;
 };
 
@@ -62,6 +63,7 @@ type OperationRow = {
   actor: string;
   client: string;
   observed_at: string;
+  request_fingerprint: string | null;
   payload_json: string;
   warnings_json: string;
   result_json: string | null;
@@ -109,6 +111,7 @@ function operationFromRow(row: OperationRow): StoredOperation {
     actor: row.actor,
     client: row.client,
     observedAt: row.observed_at,
+    requestFingerprint: row.request_fingerprint ?? undefined,
     payload: parseObject(row.payload_json),
     warnings: parseStrings(row.warnings_json),
     result: row.result_json ? parseObject(row.result_json) : undefined,
@@ -139,6 +142,18 @@ export class Ledger {
       database.exec("PRAGMA synchronous = FULL");
       database.exec("PRAGMA foreign_keys = ON");
       database.exec(LEDGER_SCHEMA);
+      const operationColumns = database
+        .query<{ name: string }, []>("PRAGMA table_info(operations)")
+        .all();
+      if (
+        !operationColumns.some(
+          (column) => column.name === "request_fingerprint",
+        )
+      ) {
+        database.exec(
+          "ALTER TABLE operations ADD COLUMN request_fingerprint TEXT",
+        );
+      }
       return new Ledger(database);
     } catch (error) {
       database.close(false);
@@ -185,8 +200,9 @@ export class Ledger {
           `INSERT INTO operations (
             operation_id, kind, state, source_path, destination_path,
             temp_path, trash_path, base_revision, intended_revision,
-            actor, client, observed_at, payload_json, created_at
-          ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            actor, client, observed_at, request_fingerprint, payload_json,
+            created_at
+          ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           intent.operationId,
@@ -200,6 +216,7 @@ export class Ledger {
           intent.actor,
           intent.client,
           intent.observedAt,
+          intent.requestFingerprint ?? null,
           JSON.stringify(intent.payload ?? {}),
           new Date().toISOString(),
         );
@@ -221,7 +238,8 @@ export class Ledger {
       .query<OperationRow, [string]>(
         `SELECT operation_id, kind, state, source_path, destination_path,
           temp_path, trash_path, base_revision, intended_revision, actor,
-          client, observed_at, payload_json, warnings_json, result_json
+          client, observed_at, request_fingerprint, payload_json,
+          warnings_json, result_json
          FROM operations WHERE operation_id = ?`,
       )
       .get(operationId);
@@ -233,7 +251,8 @@ export class Ledger {
       .query<OperationRow, []>(
         `SELECT operation_id, kind, state, source_path, destination_path,
           temp_path, trash_path, base_revision, intended_revision, actor,
-          client, observed_at, payload_json, warnings_json, result_json
+          client, observed_at, request_fingerprint, payload_json,
+          warnings_json, result_json
          FROM operations WHERE state = 'pending' ORDER BY created_at, operation_id`,
       )
       .all()

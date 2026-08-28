@@ -2333,6 +2333,39 @@ describe("SyncProvider", () => {
 
 describe("BrowserSyncTransport", () => {
   test.each([
+    ["operation ID", { operationId: "different-operation" }],
+    ["kind", { kind: "move" as const }],
+    ["path", { path: "different.md" }],
+    ["missing revision", { revision: undefined }],
+    ["empty revision", { revision: "" }],
+  ] as const)(
+    "rejects a successful response with mismatched %s",
+    async (_field, mismatch) => {
+      const transport = new BrowserSyncTransport(
+        transportApi(async (request) => ({
+          operationId: request.operationId,
+          kind: "save",
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-2",
+          ...mismatch,
+        })),
+      );
+
+      await expect(
+        transport.save({
+          operationId: "stable-operation",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "local literal",
+          createdAt: 1,
+        }),
+      ).resolves.toEqual({ status: "failed", kind: "protocol" });
+    },
+  );
+
+  test.each([
     {
       name: "network",
       saveText: async () => {

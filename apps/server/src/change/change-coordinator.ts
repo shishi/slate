@@ -90,6 +90,14 @@ export type TrashEntryInput = AuditInput & {
   baseRevision?: string;
 };
 
+type MutationRequest =
+  | { kind: "save"; input: SaveTextInput }
+  | { kind: "create_file"; input: CreateFileInput }
+  | { kind: "create_directory"; input: CreateDirectoryInput }
+  | { kind: "move"; input: MoveEntryInput }
+  | { kind: "duplicate"; input: DuplicateEntryInput }
+  | { kind: "trash"; input: TrashEntryInput };
+
 export type ChangeResult = Record<string, unknown> & {
   operationId: string;
   kind: OperationKind;
@@ -149,6 +157,56 @@ function hashBytes(bytes: Uint8Array): string {
 
 function operationToken(operationId: string): string {
   return createHash("sha256").update(operationId).digest("hex").slice(0, 24);
+}
+
+function requestFingerprint(request: MutationRequest): string {
+  const { kind, input } = request;
+  const fields: Array<readonly [string, string, string | null]> = [
+    ["kind", "string", kind],
+    ["operationId", "string", input.operationId],
+    ["actor", "string", input.actor],
+    ["client", "string", input.client],
+  ];
+  switch (kind) {
+    case "save":
+      fields.push(
+        ["path", "string", input.path],
+        ["baseRevision", "string", input.baseRevision],
+        ["content", "string", input.content],
+      );
+      break;
+    case "create_file":
+      fields.push(
+        ["path", "string", input.path],
+        ["content", "string|null", input.content ?? null],
+      );
+      break;
+    case "create_directory":
+      fields.push(["path", "string", input.path]);
+      break;
+    case "move":
+      fields.push(
+        ["sourcePath", "string", input.sourcePath],
+        ["destinationPath", "string", input.destinationPath],
+        ["baseRevision", "string|null", input.baseRevision ?? null],
+      );
+      break;
+    case "duplicate":
+      fields.push(
+        ["sourcePath", "string", input.sourcePath],
+        ["destinationPath", "string", input.destinationPath],
+      );
+      break;
+    case "trash":
+      fields.push(
+        ["path", "string", input.path],
+        ["baseRevision", "string|null", input.baseRevision ?? null],
+      );
+      break;
+  }
+  return createHash("sha256")
+    .update(JSON.stringify(["slate-mutation-request-v1", ...fields]))
+    .digest("hex");
 }
 
 function normalizeNewlines(content: string, newline: "lf" | "crlf"): string {
@@ -322,7 +380,8 @@ export class ChangeCoordinator {
   }
 
   private async saveTextLocked(input: SaveTextInput): Promise<ChangeResult> {
-    const replay = this.replay(input.operationId);
+    const fingerprint = requestFingerprint({ kind: "save", input });
+    const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const path = validateMutationPath(input.path);
@@ -351,13 +410,15 @@ export class ChangeCoordinator {
       content: managed.content,
       warnings: managed.warning ? [managed.warning] : [],
       observedAt,
+      requestFingerprint: fingerprint,
     });
   }
 
   private async createFileLocked(
     input: CreateFileInput,
   ): Promise<ChangeResult> {
-    const replay = this.replay(input.operationId);
+    const fingerprint = requestFingerprint({ kind: "create_file", input });
+    const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const path = validateMutationPath(input.path);
@@ -381,13 +442,15 @@ export class ChangeCoordinator {
       warnings: managed.warning ? [managed.warning] : [],
       observedAt,
       destination,
+      requestFingerprint: fingerprint,
     });
   }
 
   private async createDirectoryLocked(
     input: CreateDirectoryInput,
   ): Promise<ChangeResult> {
-    const replay = this.replay(input.operationId);
+    const fingerprint = requestFingerprint({ kind: "create_directory", input });
+    const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const path = validateMutationPath(input.path);
@@ -405,6 +468,7 @@ export class ChangeCoordinator {
       kind: "create_directory",
       destinationPath: path,
       observedAt,
+      requestFingerprint: fingerprint,
       payload: { result },
     });
     await mkdir(destination);
@@ -414,7 +478,8 @@ export class ChangeCoordinator {
   }
 
   private async moveEntryLocked(input: MoveEntryInput): Promise<ChangeResult> {
-    const replay = this.replay(input.operationId);
+    const fingerprint = requestFingerprint({ kind: "move", input });
+    const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const sourcePath = validateMutationPath(input.sourcePath);
@@ -453,6 +518,7 @@ export class ChangeCoordinator {
       baseRevision: fileRevision,
       intendedRevision: fileRevision,
       observedAt,
+      requestFingerprint: fingerprint,
       payload: { result },
     });
     await renameAndSync(source, destination);
@@ -475,7 +541,8 @@ export class ChangeCoordinator {
   private async duplicateEntryLocked(
     input: DuplicateEntryInput,
   ): Promise<ChangeResult> {
-    const replay = this.replay(input.operationId);
+    const fingerprint = requestFingerprint({ kind: "duplicate", input });
+    const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const sourcePath = validateMutationPath(input.sourcePath);
@@ -512,13 +579,15 @@ export class ChangeCoordinator {
       warnings,
       observedAt,
       destination,
+      requestFingerprint: fingerprint,
     });
   }
 
   private async trashEntryLocked(
     input: TrashEntryInput,
   ): Promise<ChangeResult> {
-    const replay = this.replay(input.operationId);
+    const fingerprint = requestFingerprint({ kind: "trash", input });
+    const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const path = validateMutationPath(input.path);
@@ -561,6 +630,7 @@ export class ChangeCoordinator {
       baseRevision: fileRevision,
       intendedRevision: fileRevision,
       observedAt,
+      requestFingerprint: fingerprint,
       payload: {
         result,
         trashPhase: "copy_pending",
@@ -609,9 +679,20 @@ export class ChangeCoordinator {
     return result;
   }
 
-  private replay(operationId: string): ChangeResult | undefined {
-    const completed = this.ledger.completedResult<ChangeResult>(operationId);
-    return completed ? { ...completed, replayed: true } : undefined;
+  private replay(
+    operationId: string,
+    fingerprint: string,
+  ): ChangeResult | undefined {
+    const operation = this.ledger.getOperation(operationId);
+    if (!operation) return undefined;
+    if (
+      operation.state !== "completed" ||
+      operation.requestFingerprint !== fingerprint ||
+      !operation.result
+    ) {
+      throw new ChangeError("operation_id_conflict");
+    }
+    return { ...(operation.result as ChangeResult), replayed: true };
   }
 
   private async runMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -734,6 +815,7 @@ export class ChangeCoordinator {
     warnings: string[];
     observedAt: Date;
     destination?: string;
+    requestFingerprint: string;
   }): Promise<ChangeResult> {
     const destination =
       options.destination ??
@@ -764,6 +846,7 @@ export class ChangeCoordinator {
       actor: options.input.actor,
       client: options.input.client,
       observedAt,
+      requestFingerprint: options.requestFingerprint,
       payload: { result },
     });
     await writeAtomicFile(destination, tempPath, options.bytes);

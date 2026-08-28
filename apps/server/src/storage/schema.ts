@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS operations (
   actor TEXT NOT NULL,
   client TEXT NOT NULL,
   observed_at TEXT NOT NULL,
+  request_fingerprint TEXT,
   payload_json TEXT NOT NULL DEFAULT '{}',
   warnings_json TEXT NOT NULL DEFAULT '[]',
   result_json TEXT,

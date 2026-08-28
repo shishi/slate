@@ -19,6 +19,7 @@ import {
   ChangeCoordinator,
   type ChangeCoordinatorOptions,
   type ChangeResult,
+  type SaveTextInput,
 } from "../src/change/change-coordinator";
 import { Ledger } from "../src/storage/ledger";
 
@@ -157,13 +158,298 @@ describe("ChangeCoordinator", () => {
         operationId: "replay-save",
         path: "note.md",
         baseRevision,
-        content: "must not be written\n",
+        content: "second\n",
         ...audit,
       });
 
       expect(replayed).toEqual({ ...first, replayed: true });
       expect(replayed.replayed).toBe(true);
       expect(await Bun.file(notePath).text()).toBe(firstSavedBytes);
+    });
+  });
+
+  test.each([
+    ["actor", (input: SaveTextInput) => ({ ...input, actor: "bob" })],
+    ["client", (input: SaveTextInput) => ({ ...input, client: "mobile" })],
+    ["path", (input: SaveTextInput) => ({ ...input, path: "other.md" })],
+    [
+      "base revision",
+      (input: SaveTextInput) => ({
+        ...input,
+        baseRevision: revision("older\n"),
+      }),
+    ],
+    [
+      "content",
+      (input: SaveTextInput) => ({ ...input, content: "different\n" }),
+    ],
+  ] as const)(
+    "rejects a completed save ID when only its %s changes",
+    async (_field, change) => {
+      await withCoordinator(async ({ coordinator, vaultRoot }) => {
+        await Promise.all([
+          writeFile(join(vaultRoot, "note.md"), "base\n"),
+          writeFile(join(vaultRoot, "other.md"), "base\n"),
+        ]);
+        const input: SaveTextInput = {
+          operationId: "save-request-identity",
+          path: "note.md",
+          baseRevision: revision("base\n"),
+          content: "saved\n",
+          ...audit,
+        };
+        await coordinator.saveText(input);
+
+        await expect(coordinator.saveText(change(input))).rejects.toMatchObject(
+          {
+            code: "operation_id_conflict",
+          },
+        );
+      });
+    },
+  );
+
+  test.each([
+    [
+      "create file",
+      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
+        await coordinator.createFile({
+          operationId: "kind-collision",
+          path: "created.md",
+          content: "first\n",
+          ...audit,
+        });
+        await expect(
+          coordinator.createFile({
+            operationId: "kind-collision",
+            path: "created.md",
+            content: "different\n",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(await Bun.file(join(vaultRoot, "created.md")).text()).not.toBe(
+          "different\n",
+        );
+      },
+    ],
+    [
+      "create directory",
+      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
+        await coordinator.createDirectory({
+          operationId: "kind-collision",
+          path: "first-directory",
+          ...audit,
+        });
+        await expect(
+          coordinator.createDirectory({
+            operationId: "kind-collision",
+            path: "second-directory",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(
+          await Bun.file(join(vaultRoot, "second-directory")).exists(),
+        ).toBe(false);
+      },
+    ],
+    [
+      "move",
+      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
+        await Promise.all([
+          writeFile(join(vaultRoot, "move-first.md"), "first\n"),
+          writeFile(join(vaultRoot, "move-second.md"), "second\n"),
+        ]);
+        await coordinator.moveEntry({
+          operationId: "kind-collision",
+          sourcePath: "move-first.md",
+          destinationPath: "moved-first.md",
+          baseRevision: revision("first\n"),
+          ...audit,
+        });
+        await expect(
+          coordinator.moveEntry({
+            operationId: "kind-collision",
+            sourcePath: "move-second.md",
+            destinationPath: "moved-second.md",
+            baseRevision: revision("older\n"),
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(await Bun.file(join(vaultRoot, "move-second.md")).text()).toBe(
+          "second\n",
+        );
+      },
+    ],
+    [
+      "duplicate",
+      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
+        await Promise.all([
+          writeFile(join(vaultRoot, "duplicate-first.html"), "first\n"),
+          writeFile(join(vaultRoot, "duplicate-second.html"), "second\n"),
+        ]);
+        await coordinator.duplicateEntry({
+          operationId: "kind-collision",
+          sourcePath: "duplicate-first.html",
+          destinationPath: "first-copy.html",
+          ...audit,
+        });
+        await expect(
+          coordinator.duplicateEntry({
+            operationId: "kind-collision",
+            sourcePath: "duplicate-second.html",
+            destinationPath: "second-copy.html",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(
+          await Bun.file(join(vaultRoot, "second-copy.html")).exists(),
+        ).toBe(false);
+      },
+    ],
+    [
+      "trash",
+      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
+        await Promise.all([
+          writeFile(join(vaultRoot, "trash-first.md"), "first\n"),
+          writeFile(join(vaultRoot, "trash-second.md"), "second\n"),
+        ]);
+        await coordinator.trashEntry({
+          operationId: "kind-collision",
+          path: "trash-first.md",
+          baseRevision: revision("first\n"),
+          ...audit,
+        });
+        await expect(
+          coordinator.trashEntry({
+            operationId: "kind-collision",
+            path: "trash-second.md",
+            baseRevision: revision("older\n"),
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(await Bun.file(join(vaultRoot, "trash-second.md")).text()).toBe(
+          "second\n",
+        );
+      },
+    ],
+    [
+      "cross-kind",
+      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
+        await coordinator.createDirectory({
+          operationId: "kind-collision",
+          path: "directory",
+          ...audit,
+        });
+        await expect(
+          coordinator.createFile({
+            operationId: "kind-collision",
+            path: "cross-kind.md",
+            content: "must not be created\n",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(await Bun.file(join(vaultRoot, "cross-kind.md")).exists()).toBe(
+          false,
+        );
+      },
+    ],
+  ] as const)(
+    "rejects a completed operation ID reused by a different %s request",
+    async (_kind, run) => {
+      await withCoordinator(({ coordinator, vaultRoot }) =>
+        run(coordinator, vaultRoot),
+      );
+    },
+  );
+
+  test("fails closed when a completed legacy operation has no request fingerprint", async () => {
+    await withCoordinator(async ({ coordinator, ledger }) => {
+      ledger.recordPending({
+        operationId: "legacy-completed",
+        kind: "create_directory",
+        destinationPath: "legacy-directory",
+        actor: audit.actor,
+        client: audit.client,
+        observedAt: now.toISOString(),
+        payload: {
+          result: {
+            operationId: "legacy-completed",
+            kind: "create_directory",
+            path: "legacy-directory",
+            replayed: false,
+            warnings: [],
+          },
+        },
+      });
+      ledger.complete("legacy-completed", {
+        operationId: "legacy-completed",
+        kind: "create_directory",
+        path: "legacy-directory",
+        replayed: false,
+        warnings: [],
+      });
+
+      await expect(
+        coordinator.createDirectory({
+          operationId: "legacy-completed",
+          path: "legacy-directory",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_id_conflict" });
+    });
+  });
+
+  test("does not false-save a different same-ID request across the real coordinator transport boundary", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "transport.md"), "base\n");
+      const transportModulePath = "../../web/src/sync/sync-provider.tsx";
+      const { BrowserSyncTransport } = (await import(transportModulePath)) as {
+        BrowserSyncTransport: new (api: {
+          saveText(request: SaveTextInput): Promise<ChangeResult>;
+        }) => {
+          save(operation: {
+            operationId: string;
+            path: string;
+            baseRevision: string;
+            content: string;
+            createdAt: number;
+          }): Promise<unknown>;
+        };
+      };
+      const serverErrors: string[] = [];
+      const transport = new BrowserSyncTransport({
+        saveText: async (request) => {
+          try {
+            return await coordinator.saveText(request);
+          } catch (error) {
+            if (error && typeof error === "object" && "code" in error) {
+              serverErrors.push(String(error.code));
+            }
+            throw error;
+          }
+        },
+      });
+      const first = {
+        operationId: "cross-layer-id",
+        path: "transport.md",
+        baseRevision: revision("base\n"),
+        content: "first\n",
+        createdAt: 1,
+      };
+
+      await expect(transport.save(first)).resolves.toMatchObject({
+        status: "saved",
+      });
+      await expect(
+        transport.save({ ...first, content: "replacement\n", createdAt: 2 }),
+      ).resolves.toEqual({ status: "failed", kind: "protocol" });
+      await expect(transport.save(first)).resolves.toMatchObject({
+        status: "saved",
+      });
+      expect(serverErrors).toEqual(["operation_id_conflict"]);
+      expect(
+        await Bun.file(join(vaultRoot, "transport.md")).text(),
+      ).not.toContain("replacement");
     });
   });
 

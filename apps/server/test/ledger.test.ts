@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,6 +30,7 @@ const pending = {
   actor: "alice",
   client: "browser",
   observedAt: "2026-08-28T01:02:03.000Z",
+  requestFingerprint: "a".repeat(64),
   payload: { content: "updated" },
 };
 
@@ -64,6 +66,87 @@ describe("Ledger", () => {
         reopened.close();
       }
     });
+  });
+
+  test("keeps a request fingerprint when recovery replaces pending payload", async () => {
+    await withLedger(async (ledger) => {
+      ledger.recordPending(pending);
+      ledger.updatePendingPayload(pending.operationId, { phase: "recovered" });
+
+      expect(ledger.getOperation(pending.operationId)).toMatchObject({
+        requestFingerprint: pending.requestFingerprint,
+        payload: { phase: "recovered" },
+      });
+    });
+  });
+
+  test("idempotently migrates a legacy operations table without rewriting rows", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-legacy-ledger-"));
+    const databasePath = join(root, "state.sqlite");
+    const legacy = new Database(databasePath, { create: true });
+    const result = {
+      operationId: "legacy-completed",
+      kind: "create_directory",
+      path: "legacy",
+      replayed: false,
+      warnings: [],
+    };
+    try {
+      legacy.exec(`
+        CREATE TABLE operations (
+          operation_id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          state TEXT NOT NULL,
+          source_path TEXT,
+          destination_path TEXT,
+          temp_path TEXT,
+          trash_path TEXT,
+          base_revision TEXT,
+          intended_revision TEXT,
+          actor TEXT NOT NULL,
+          client TEXT NOT NULL,
+          observed_at TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          warnings_json TEXT NOT NULL DEFAULT '[]',
+          result_json TEXT,
+          created_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+      `);
+      legacy
+        .query(`INSERT INTO operations (
+          operation_id, kind, state, destination_path, actor, client,
+          observed_at, payload_json, warnings_json, result_json, created_at,
+          completed_at
+        ) VALUES (?, 'create_directory', 'completed', 'legacy', 'alice',
+          'browser', ?, '{}', '[]', ?, ?, ?)`)
+        .run(
+          "legacy-completed",
+          "2026-08-28T01:02:03.000Z",
+          JSON.stringify(result),
+          "2026-08-28T01:02:03.000Z",
+          "2026-08-28T01:02:03.000Z",
+        );
+    } finally {
+      legacy.close(false);
+    }
+
+    let ledger: Ledger | undefined;
+    try {
+      ledger = Ledger.open(databasePath);
+      expect(ledger.getOperation("legacy-completed")).toMatchObject({
+        state: "completed",
+        requestFingerprint: undefined,
+        result,
+      });
+      expect(ledger.completedResult("legacy-completed")).toEqual(result);
+      ledger.close();
+      ledger = Ledger.open(databasePath);
+      expect(ledger.completedResult("legacy-completed")).toEqual(result);
+    } finally {
+      ledger?.close();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   test("atomically completes an operation with its revision and audit fields", async () => {
