@@ -168,6 +168,71 @@ function staleRecoveryOperationPrefix(
   return `stale-${mode}:${claim.kind}:${encodeURIComponent(claim.claimId)}:`;
 }
 
+function isSameMutationClaim(
+  left: MutationClaim,
+  right: MutationClaim | undefined,
+): boolean {
+  if (
+    !right ||
+    left.kind !== right.kind ||
+    left.claimId !== right.claimId ||
+    left.requestedPath !== right.requestedPath ||
+    left.effectivePath !== right.effectivePath ||
+    left.baseRevision !== right.baseRevision ||
+    left.moveIntentId !== right.moveIntentId ||
+    left.errorCode !== right.errorCode
+  ) {
+    return false;
+  }
+  if (left.kind === "pending" && right.kind === "pending") {
+    return (
+      left.payload.operationId === right.payload.operationId &&
+      left.payload.path === right.payload.path &&
+      left.payload.baseRevision === right.payload.baseRevision &&
+      left.payload.content === right.payload.content &&
+      left.payload.createdAt === right.payload.createdAt &&
+      left.payload.confirmationRequired === right.payload.confirmationRequired
+    );
+  }
+  if (left.kind !== "draft" || right.kind !== "draft") return false;
+  return (
+    left.generation === right.generation &&
+    left.payload.path === right.payload.path &&
+    left.payload.revision === right.payload.revision &&
+    left.payload.baseRevision === right.payload.baseRevision &&
+    left.payload.content === right.payload.content &&
+    left.payload.updatedAt === right.payload.updatedAt
+  );
+}
+
+function storedMutationClaim(
+  settings: SettingRecord[],
+  expected: MutationClaim,
+): MutationClaim | undefined {
+  const valueAt = (key: string) =>
+    settings.find((record) => record.key === key)?.value;
+  if (expected.kind === "draft") {
+    const value = valueAt(`mutationClaim:${expected.claimId}`);
+    return value && typeof value === "object" && value.kind === "draft"
+      ? value
+      : undefined;
+  }
+  const namespaced = valueAt(
+    `mutationClaim:pending:${encodeURIComponent(expected.claimId)}`,
+  );
+  if (
+    namespaced &&
+    typeof namespaced === "object" &&
+    namespaced.kind === "pending"
+  ) {
+    return namespaced;
+  }
+  const legacy = valueAt(`mutationClaim:${expected.claimId}`);
+  return legacy && typeof legacy === "object" && legacy.kind === "pending"
+    ? legacy
+    : undefined;
+}
+
 async function retireSupersededStaleRecoveryAttempts(
   database: SlateDatabase,
   claim: MutationClaim,
@@ -189,6 +254,12 @@ async function retireSupersededStaleRecoveryAttempts(
     conflicts.getAll(),
     settings.getAll(),
   ]);
+  if (
+    !isSameMutationClaim(claim, storedMutationClaim(existingSettings, claim))
+  ) {
+    await transaction.done;
+    return;
+  }
   const isSupersededOperation = (operationId: string) =>
     operationId !== currentOperationId &&
     operationId.startsWith(recoveryPrefix);

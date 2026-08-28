@@ -898,6 +898,308 @@ describe("SyncProvider", () => {
     expect(oldReceipt).toBeUndefined();
   });
 
+  test("does not resurrect an in-flight recovery conflict after a newer recovery retires it", async () => {
+    const databaseName = `slate-provider-in-flight-retirement-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    await database.put("settings", {
+      key: "mutationClaim:draft:race.md",
+      value: {
+        claimId: "draft:race.md",
+        kind: "draft",
+        generation: 17,
+        requestedPath: "race.md",
+        effectivePath: "race.md",
+        baseRevision: "stale-1",
+        errorCode: "stale_mutation_path",
+        payload: {
+          path: "race.md",
+          revision: 17,
+          baseRevision: "stale-1",
+          content: "literal recovered once",
+          updatedAt: 17,
+        },
+      },
+    });
+    database.close();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      },
+    });
+    const firstSaveStarted = Promise.withResolvers<void>();
+    const releaseFirstSave = Promise.withResolvers<void>();
+    const requests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    capturedSyncServices = null;
+    const view = render(
+      <SyncProvider
+        api={transportApi(async (request) => {
+          requests.push(request);
+          if (request.path === "first.md") {
+            firstSaveStarted.resolve();
+            await releaseFirstSave.promise;
+            throw { status: 409 };
+          }
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision: "second-saved",
+          };
+        })}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const services = capturedSyncServices as SyncServices | null;
+    if (!services) throw new Error("sync services unavailable");
+    let firstRecovery!: Promise<unknown>;
+    let secondRecovery!: Promise<unknown>;
+    const inspector = await openSlateDatabase(databaseName);
+    try {
+      firstRecovery = services.recoverStaleMutation({
+        claimId: "draft:race.md",
+        kind: "draft",
+        mode: "reapply",
+        destinationPath: "first.md",
+      });
+      await firstSaveStarted.promise;
+      const firstOperationId = requests[0]?.operationId;
+      if (!firstOperationId) throw new Error("first operation unavailable");
+
+      secondRecovery = services.recoverStaleMutation({
+        claimId: "draft:race.md",
+        kind: "draft",
+        mode: "reapply",
+        destinationPath: "second.md",
+      });
+      await waitFor(async () => {
+        expect(
+          await inspector.get("pendingOperations", firstOperationId),
+        ).toBeUndefined();
+      });
+      releaseFirstSave.resolve();
+      const [firstSettlement, secondSettlement] = await Promise.allSettled([
+        firstRecovery,
+        secondRecovery,
+      ]);
+      const [oldPending, oldConflict, oldReceipt, remainingClaim] =
+        await Promise.all([
+          inspector.get("pendingOperations", firstOperationId),
+          inspector.get("conflicts", firstOperationId),
+          inspector.get(
+            "settings",
+            `syncOperationOutcome:${encodeURIComponent(firstOperationId)}`,
+          ),
+          inspector.get("settings", "mutationClaim:draft:race.md"),
+        ]);
+
+      expect(firstSettlement).toMatchObject({
+        status: "rejected",
+        reason: { status: 409 },
+      });
+      expect(secondSettlement).toMatchObject({
+        status: "fulfilled",
+        value: {
+          path: "second.md",
+          content: "literal recovered once",
+          revision: "second-saved",
+        },
+      });
+      expect(requests.map((request) => request.path)).toEqual([
+        "first.md",
+        "second.md",
+      ]);
+      expect(oldPending).toBeUndefined();
+      expect(oldConflict).toBeUndefined();
+      expect(oldReceipt).toBeUndefined();
+      expect(remainingClaim).toBeUndefined();
+      expect(await inspector.getAll("pendingOperations")).toEqual([]);
+      expect(await inspector.getAll("conflicts")).toEqual([]);
+    } finally {
+      releaseFirstSave.resolve();
+      await Promise.allSettled([
+        firstRecovery ?? Promise.resolve(),
+        secondRecovery ?? Promise.resolve(),
+      ]);
+      inspector.close();
+      view.unmount();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
+  test("does not retire recovery artifacts after the stale claim identity was replaced", async () => {
+    const databaseName = `slate-provider-retirement-claim-cas-${crypto.randomUUID()}`;
+    const claimId = "shared-claim";
+    const firstOperation = {
+      operationId: claimId,
+      path: "first-source.md",
+      baseRevision: "stale-1",
+      content: "first stale literal",
+      createdAt: 1,
+      confirmationRequired: true,
+    };
+    const secondOperation = {
+      ...firstOperation,
+      path: "second-source.md",
+      baseRevision: "stale-2",
+      content: "second stale literal",
+      createdAt: 2,
+      confirmationRequired: false,
+    };
+    const firstClaim = {
+      claimId,
+      kind: "pending" as const,
+      requestedPath: firstOperation.path,
+      effectivePath: firstOperation.path,
+      baseRevision: firstOperation.baseRevision,
+      errorCode: "stale_mutation_path" as const,
+      payload: firstOperation,
+    };
+    const secondClaim = {
+      claimId,
+      kind: "pending" as const,
+      requestedPath: secondOperation.path,
+      effectivePath: secondOperation.path,
+      baseRevision: secondOperation.baseRevision,
+      errorCode: "stale_mutation_path" as const,
+      payload: secondOperation,
+    };
+    const recoveryArtifactId =
+      "stale-reapply:pending:shared-claim:newer-recovery";
+    const recoveryPending = {
+      operationId: recoveryArtifactId,
+      path: "second-target.md",
+      baseRevision: "target-1",
+      content: secondOperation.content,
+      createdAt: 3,
+      confirmationRequired: true,
+    };
+    const recoveryConflict = {
+      operationId: recoveryArtifactId,
+      path: recoveryPending.path,
+      baseRevision: recoveryPending.baseRevision,
+      localValue: recoveryPending.content,
+      serverValue: "server literal",
+      serverRevision: "target-2",
+      createdAt: recoveryPending.createdAt,
+      confirmationRequired: true,
+    };
+    const recoveryReceipt = {
+      key: `syncOperationOutcome:${encodeURIComponent(recoveryArtifactId)}` as const,
+      value: JSON.stringify({
+        operationId: recoveryArtifactId,
+        path: recoveryPending.path,
+        revision: "target-2",
+      }),
+    };
+    const database = await openSlateDatabase(databaseName);
+    await database.put("settings", {
+      key: "mutationClaim:pending:shared-claim",
+      value: firstClaim,
+    });
+    database.close();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      },
+    });
+    const digestStarted = Promise.withResolvers<void>();
+    const releaseDigest = Promise.withResolvers<void>();
+    const originalDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const digestSpy = vi
+      .spyOn(crypto.subtle, "digest")
+      .mockImplementation(async (algorithm, data) => {
+        digestStarted.resolve();
+        await releaseDigest.promise;
+        return originalDigest(algorithm, data);
+      });
+    const baseApi = transportApi(async () => {
+      throw new Error("unexpected save");
+    });
+    const api: BrowserApi = {
+      ...baseApi,
+      readFile: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+    };
+    capturedSyncServices = null;
+    const view = render(
+      <SyncProvider
+        api={api}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const services = capturedSyncServices as SyncServices | null;
+    if (!services) throw new Error("sync services unavailable");
+    let recovery!: Promise<unknown>;
+    const competingDatabase = await openSlateDatabase(databaseName);
+    try {
+      recovery = services.recoverStaleMutation({
+        claimId,
+        kind: "pending",
+        mode: "reapply",
+        destinationPath: "first-target.md",
+      });
+      await digestStarted.promise;
+      await Promise.all([
+        competingDatabase.put("settings", {
+          key: "mutationClaim:pending:shared-claim",
+          value: secondClaim,
+        }),
+        competingDatabase.put("pendingOperations", recoveryPending),
+        competingDatabase.put("conflicts", recoveryConflict),
+        competingDatabase.put("settings", recoveryReceipt),
+      ]);
+      releaseDigest.resolve();
+
+      await expect(recovery).rejects.toThrow("offline_file_unavailable");
+      expect(
+        await competingDatabase.get(
+          "settings",
+          "mutationClaim:pending:shared-claim",
+        ),
+      ).toEqual({
+        key: "mutationClaim:pending:shared-claim",
+        value: secondClaim,
+      });
+      expect(
+        await competingDatabase.get("pendingOperations", recoveryArtifactId),
+      ).toEqual(recoveryPending);
+      expect(
+        await competingDatabase.get("conflicts", recoveryArtifactId),
+      ).toEqual(recoveryConflict);
+      expect(
+        await competingDatabase.get("settings", recoveryReceipt.key),
+      ).toEqual(recoveryReceipt);
+    } finally {
+      releaseDigest.resolve();
+      await Promise.allSettled([recovery ?? Promise.resolve()]);
+      digestSpy.mockRestore();
+      competingDatabase.close();
+      view.unmount();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
   test("retires only the exact crash-persisted source operation before reapplying its stale claim", async () => {
     const databaseName = `slate-provider-reapply-starvation-${crypto.randomUUID()}`;
     const database = await openSlateDatabase(databaseName);

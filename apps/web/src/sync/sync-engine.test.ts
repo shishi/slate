@@ -360,6 +360,80 @@ describe("SyncEngine", () => {
     },
   );
 
+  test.each(["deleted", "replaced"] as const)(
+    "does not create an old conflict or remove a %s current pending record after a stale conflict snapshot",
+    async (currentRecord) => {
+      vi.stubGlobal("navigator", {});
+      const firstDatabase = await openSlateDatabase(databaseName);
+      const secondDatabase = await openSlateDatabase(databaseName);
+      database = firstDatabase;
+      const saveStarted = Promise.withResolvers<void>();
+      const releaseSave = Promise.withResolvers<void>();
+      const mutationGate = createBrowserMutationGate();
+      const original = {
+        operationId: "stale-conflict-snapshot",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "original literal",
+        createdAt: 1,
+        confirmationRequired: true,
+      };
+      const replacement = {
+        ...original,
+        content: "replacement literal",
+        createdAt: 2,
+      };
+      try {
+        await firstDatabase.put("pendingOperations", original);
+        const engine = new SyncEngine({
+          database: firstDatabase,
+          vault: new MemoryVault(),
+          transport: transport({
+            save: async () => {
+              saveStarted.resolve();
+              await releaseSave.promise;
+              return {
+                status: "conflict",
+                serverValue: "server literal",
+                serverRevision: "server-2",
+              };
+            },
+          }),
+          requestPersistence: async () => true,
+          mutationGate,
+        });
+
+        const synchronize = engine.synchronize();
+        await saveStarted.promise;
+        await mutationGate.runExclusive(async () => {
+          if (currentRecord === "deleted") {
+            await secondDatabase.delete(
+              "pendingOperations",
+              original.operationId,
+            );
+          } else {
+            await secondDatabase.put("pendingOperations", replacement);
+          }
+        });
+        releaseSave.resolve();
+        await synchronize;
+
+        expect(
+          await firstDatabase.get("conflicts", original.operationId),
+        ).toBeUndefined();
+        expect(
+          await firstDatabase.get("pendingOperations", original.operationId),
+        ).toEqual(currentRecord === "deleted" ? undefined : replacement);
+        expect(engine.state.conflicts).toEqual([]);
+      } finally {
+        releaseSave.resolve();
+        firstDatabase.close();
+        secondDatabase.close();
+        database = undefined;
+      }
+    },
+  );
+
   test.each([
     {
       name: "network",

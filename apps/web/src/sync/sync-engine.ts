@@ -558,13 +558,17 @@ export class SyncEngine {
             ["pendingOperations", "conflicts"],
             "readwrite",
           );
-          const putConflict = transaction
-            .objectStore("conflicts")
-            .put(conflict);
-          const deletePending = transaction
-            .objectStore("pendingOperations")
-            .delete(operation.operationId);
-          await Promise.all([putConflict, deletePending]);
+          const pendingOperations =
+            transaction.objectStore("pendingOperations");
+          const currentPending = await pendingOperations.get(
+            operation.operationId,
+          );
+          if (isSameOperationIdentity(operation, currentPending)) {
+            await Promise.all([
+              transaction.objectStore("conflicts").put(conflict),
+              pendingOperations.delete(operation.operationId),
+            ]);
+          }
           await transaction.done;
         });
         continue;
