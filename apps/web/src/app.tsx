@@ -49,7 +49,7 @@ export type BrowserApi = {
 
 type OpenDocument = {
   path: string;
-  contentKey: string;
+  sessionId: string;
   value: string;
   revision: string;
   readOnly: boolean;
@@ -132,10 +132,11 @@ function movePath(path: string, source: string, destination: string): string {
 }
 
 function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
+  const sessionId = operationId();
   if (file.kind === "text" && file.content !== undefined) {
     return {
       path,
-      contentKey: path,
+      sessionId,
       value: file.content,
       revision: file.revision,
       readOnly: false,
@@ -147,7 +148,7 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
   }
   return {
     path,
-    contentKey: path,
+    sessionId,
     value: "",
     revision: file.revision,
     readOnly: true,
@@ -381,7 +382,7 @@ export function App({
         !fileLoading &&
         Object.keys(recoveryBusy).length === 0,
     ),
-    path: document?.contentKey,
+    path: document?.sessionId,
     save: saveDocument,
   });
 
@@ -538,7 +539,9 @@ export function App({
   const adoptServerConflict = () => {
     if (!conflictServer) return;
     setDocument((current) =>
-      current?.path === conflictServer.path ? conflictServer : current,
+      current?.path === conflictServer.path
+        ? { ...conflictServer, sessionId: current.sessionId }
+        : current,
     );
     setConflictServer(null);
     setConflictError(null);
@@ -774,7 +777,7 @@ export function App({
     draftRevisionRef.current = 0;
     const nextDocument = {
       path: recovered.path,
-      contentKey: recovered.path,
+      sessionId: operationId(),
       value: recovered.content,
       revision: recovered.revision,
       readOnly: false,
@@ -1196,8 +1199,8 @@ export function App({
             <HtmlSafePreview path={document.path} source={document.value} />
           ) : document ? (
             <SourceEditor
-              documentKey={document.contentKey}
-              key={document.contentKey}
+              documentKey={document.sessionId}
+              key={document.sessionId}
               language={documentLanguage}
               onBlur={() => void flushDocument()}
               onChange={(value) => {

@@ -2060,6 +2060,70 @@ describe("App", () => {
     expect(screen.getByText("同期済み")).toBeVisible();
   });
 
+  test("does not reuse redirected editor history when the old path is recreated", async () => {
+    vi.useFakeTimers();
+    let noteReads = 0;
+    const api = createApi({
+      readFile: async (path) => ({
+        kind: "text",
+        content:
+          path === "note.md" && noteReads++ > 0
+            ? "brand new note"
+            : "original note",
+        revision:
+          path === "note.md" && noteReads > 1
+            ? "revision-new-note"
+            : "revision-1",
+        size: 14,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      saveText: async (request) =>
+        operationResult(
+          request.operationId,
+          "save",
+          "renamed.md",
+          "revision-renamed",
+        ),
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const originalView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!originalView) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      originalView.dispatch({
+        changes: {
+          from: 0,
+          to: originalView.state.doc.length,
+          insert: "redirected content",
+        },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(
+      screen.getByText("renamed.md", { selector: "strong" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const recreatedView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!recreatedView)
+      throw new Error("CodeMirror EditorView was not created");
+
+    expect(recreatedView).not.toBe(originalView);
+    expect(recreatedView.state.doc.toString()).toBe("brand new note");
+    expect(undo(recreatedView)).toBe(false);
+    expect(recreatedView.state.doc.toString()).toBe("brand new note");
+  });
+
   test("surfaces an initial replica quota failure", () => {
     render(
       <App
