@@ -2371,6 +2371,79 @@ describe("BrowserSyncTransport", () => {
   );
 
   test.each([
+    [
+      "valid empty content",
+      { content: "" },
+      {
+        status: "conflict",
+        serverValue: "",
+        serverRevision: "server-2",
+      },
+    ],
+    [
+      "numeric content",
+      { content: 123 as unknown as string },
+      { status: "failed", kind: "protocol" },
+    ],
+    [
+      "object content",
+      { content: { value: "server" } as unknown as string },
+      { status: "failed", kind: "protocol" },
+    ],
+    [
+      "missing revision",
+      { revision: undefined as unknown as string },
+      { status: "failed", kind: "protocol" },
+    ],
+    [
+      "empty revision",
+      { revision: "" },
+      { status: "failed", kind: "protocol" },
+    ],
+    [
+      "numeric revision",
+      { revision: 123 as unknown as string },
+      { status: "failed", kind: "protocol" },
+    ],
+    [
+      "object revision",
+      { revision: { value: "server-2" } as unknown as string },
+      { status: "failed", kind: "protocol" },
+    ],
+  ] as const)(
+    "validates the conflict read response with %s",
+    async (_name, mismatch, expected) => {
+      const api = transportApi(async () => {
+        throw { status: 409 };
+      });
+      const transport = new BrowserSyncTransport({
+        ...api,
+        readFile: async () =>
+          ({
+            kind: "text",
+            content: "server literal",
+            revision: "server-2",
+            size: 14,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+            ...mismatch,
+          }) as Awaited<ReturnType<BrowserApi["readFile"]>>,
+      });
+
+      await expect(
+        transport.save({
+          operationId: "stable-conflict-operation",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "local literal",
+          createdAt: 1,
+        }),
+      ).resolves.toEqual(expected);
+    },
+  );
+
+  test.each([
     {
       name: "network",
       saveText: async () => {

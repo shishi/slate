@@ -460,7 +460,12 @@ export class BrowserSyncTransport implements SyncTransport {
       if (!isConflict(error)) return transportFailure(error);
       try {
         const server = await this.api.readFile(operation.path);
-        if (server.kind !== "text" || server.content === undefined) {
+        if (
+          server.kind !== "text" ||
+          typeof server.content !== "string" ||
+          typeof server.revision !== "string" ||
+          server.revision.length === 0
+        ) {
           return { status: "failed", kind: "protocol" };
         }
         return {

@@ -103,6 +103,32 @@ function runFingerprintRequest(
   }
 }
 
+async function snapshotVault(
+  vaultRoot: string,
+): Promise<ReadonlyArray<readonly [string, string]>> {
+  const snapshot: Array<readonly [string, string]> = [];
+  async function visit(directory: string, relativeDirectory: string) {
+    const entries = await readdir(directory, { withFileTypes: true });
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const relativePath = relativeDirectory
+        ? `${relativeDirectory}/${entry.name}`
+        : entry.name;
+      if (entry.isDirectory()) {
+        snapshot.push([`${relativePath}/`, "directory"]);
+        await visit(join(directory, entry.name), relativePath);
+      } else {
+        snapshot.push([
+          relativePath,
+          revision(await readFile(join(directory, entry.name))),
+        ]);
+      }
+    }
+  }
+  await visit(vaultRoot, "");
+  return snapshot;
+}
+
 describe("ChangeCoordinator", () => {
   test("rejects a state root inside the Vault", async () => {
     await withCoordinator(async ({ vaultRoot }) => {
@@ -514,10 +540,12 @@ describe("ChangeCoordinator", () => {
           ),
         );
         await runFingerprintRequest(coordinator, first);
+        const beforeConflict = await snapshotVault(vaultRoot);
 
         await expect(
           runFingerprintRequest(coordinator, second),
         ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(await snapshotVault(vaultRoot)).toEqual(beforeConflict);
       });
     },
   );

@@ -1852,6 +1852,9 @@ describe("SyncEngine", () => {
       expect(
         await database?.get("pendingOperations", operation.operationId),
       ).toEqual(operation);
+      expect(
+        await database?.get("conflicts", operation.operationId),
+      ).toBeUndefined();
     },
   );
 
