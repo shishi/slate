@@ -73,6 +73,47 @@ export type SyncEngineOptions = {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const synchronizationLockName = "slate-browser-sync";
+let synchronizationFallbackTail: Promise<void> = Promise.resolve();
+
+type SynchronizationGate = {
+  runExclusive<T>(operation: () => Promise<T>): Promise<T>;
+};
+
+function availableLockManager(): LockManager | undefined {
+  return typeof navigator === "undefined" ? undefined : navigator.locks;
+}
+
+function createSynchronizationGate(
+  lockManager = availableLockManager(),
+): SynchronizationGate {
+  if (lockManager) {
+    return {
+      runExclusive: (operation) =>
+        lockManager.request(
+          synchronizationLockName,
+          { mode: "exclusive" },
+          operation,
+        ),
+    };
+  }
+  // Without Web Locks, coordination is limited to engines in this JS realm.
+  return {
+    runExclusive: async (operation) => {
+      const previous = synchronizationFallbackTail;
+      let release!: () => void;
+      synchronizationFallbackTail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous.catch(() => undefined);
+      try {
+        return await operation();
+      } finally {
+        release();
+      }
+    },
+  };
+}
 
 function bytes(content: string | Uint8Array): Uint8Array {
   return typeof content === "string" ? encoder.encode(content) : content;
@@ -110,8 +151,10 @@ export class SyncEngine {
   readonly #transport: SyncTransport;
   readonly #requestPersistence: () => Promise<boolean>;
   readonly #mutationGate: BrowserMutationGate;
+  readonly #synchronizationGate: SynchronizationGate;
   readonly #listeners = new Set<(state: SyncState) => void>();
   #moveRecoveryBlocked = false;
+  #synchronizing: Promise<void> | null = null;
   #state: SyncState = {
     status: "idle",
     persistentStorage: null,
@@ -132,6 +175,7 @@ export class SyncEngine {
     this.#transport = transport;
     this.#requestPersistence = requestPersistence;
     this.#mutationGate = mutationGate;
+    this.#synchronizationGate = createSynchronizationGate();
   }
 
   get state(): SyncState {
@@ -213,7 +257,11 @@ export class SyncEngine {
       createdAt: input.createdAt ?? Date.now(),
     });
     return this.#mutationGate.runExclusive(async () => {
-      const claim = await readMutationClaim(this.#database, registered.claimId);
+      const claim = await readMutationClaim(
+        this.#database,
+        registered.claimId,
+        "pending",
+      );
       if (claim?.kind !== "pending") {
         throw new Error("mutation_claim_unavailable");
       }
@@ -245,7 +293,24 @@ export class SyncEngine {
     });
   }
 
-  async synchronize(): Promise<void> {
+  synchronize(): Promise<void> {
+    if (this.#synchronizing) return this.#synchronizing;
+    const running = this.#synchronizationGate.runExclusive(() =>
+      this.#synchronizeOnce(),
+    );
+    this.#synchronizing = running;
+    void running.then(
+      () => {
+        if (this.#synchronizing === running) this.#synchronizing = null;
+      },
+      () => {
+        if (this.#synchronizing === running) this.#synchronizing = null;
+      },
+    );
+    return running;
+  }
+
+  async #synchronizeOnce(): Promise<void> {
     const moveRecoveryUnresolved = await this.#mutationGate.runExclusive(
       async () =>
         (await this.#database.getAll("moveIntents")).some(

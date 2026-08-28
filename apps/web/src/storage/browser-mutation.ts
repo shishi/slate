@@ -70,6 +70,37 @@ function byCreatedAt(left: MoveIntentRecord, right: MoveIntentRecord): number {
   );
 }
 
+function isPathAtOrBelow(path: string, ancestor: string): boolean {
+  return path === ancestor || path.startsWith(`${ancestor}/`);
+}
+
+function movedPath(path: string, source: string, destination: string): string {
+  return path === source
+    ? destination
+    : `${destination}${path.slice(source.length)}`;
+}
+
+function resolveActiveMove(
+  intent: MoveIntentRecord,
+  path: string,
+): MutationPathResolution | undefined {
+  if (
+    intent.status === "completed" ||
+    !isPathAtOrBelow(path, intent.sourcePath)
+  ) {
+    return undefined;
+  }
+  return {
+    path: movedPath(path, intent.sourcePath, intent.destinationPath),
+    error: new MutationPathError(
+      intent.status === "moving"
+        ? "move_reconciliation_pending"
+        : "move_reconciliation_conflict",
+    ),
+    moveIntentId: intent.operationId,
+  };
+}
+
 function resolveFromRecords(
   intents: MoveIntentRecord[],
   replicas: ReplicaRecord[],
@@ -79,26 +110,14 @@ function resolveFromRecords(
   let resolved = path;
   let moveIntentId: string | undefined;
   for (const intent of intents.sort(byCreatedAt)) {
+    const active = resolveActiveMove(intent, resolved);
+    if (active) return active;
     const mapping = intent.mappings.find(
       (candidate) =>
         candidate.sourcePath === resolved &&
         candidate.baseRevision === baseRevision,
     );
     if (!mapping) continue;
-    if (intent.status === "moving") {
-      return {
-        path: mapping.destinationPath,
-        error: new MutationPathError("move_reconciliation_pending"),
-        moveIntentId: intent.operationId,
-      };
-    }
-    if (intent.status === "conflict") {
-      return {
-        path: resolved,
-        error: new MutationPathError("move_reconciliation_conflict"),
-        moveIntentId: intent.operationId,
-      };
-    }
     if (replicas.some((replica) => replica.path === resolved)) continue;
     resolved = mapping.destinationPath;
     moveIntentId = intent.operationId;
@@ -169,24 +188,77 @@ export async function resolveMutationPath(
   return resolveFromRecords(intents, replicas, path, baseRevision);
 }
 
-function claimKey(claimId: string): `mutationClaim:${string}` {
+function legacyClaimKey(claimId: string): `mutationClaim:${string}` {
   return `mutationClaim:${claimId}`;
+}
+
+function draftClaimId(path: string): string {
+  return `draft:${encodeURIComponent(path)}`;
+}
+
+function draftClaimKey(path: string): `mutationClaim:${string}` {
+  return `mutationClaim:draft:${encodeURIComponent(path)}`;
+}
+
+function pendingClaimKey(claimId: string): `mutationClaim:${string}` {
+  return `mutationClaim:pending:${encodeURIComponent(claimId)}`;
+}
+
+function isNewerDraft(
+  candidate: DraftSnapshot,
+  current: DraftSnapshot,
+): boolean {
+  return (
+    candidate.updatedAt > current.updatedAt ||
+    (candidate.updatedAt === current.updatedAt &&
+      candidate.revision > current.revision)
+  );
 }
 
 export async function registerDraftMutationClaim(
   database: SlateDatabase,
   snapshot: DraftSnapshot,
 ): Promise<DraftMutationClaim> {
-  const claimId = crypto.randomUUID();
+  const claimId = draftClaimId(snapshot.path);
   const transaction = database.transaction(
     ["settings", "moveIntents", "replica"],
     "readwrite",
   );
-  const [intents, replicas, epochRecord] = await Promise.all([
+  const settings = transaction.objectStore("settings");
+  const key = draftClaimKey(snapshot.path);
+  const [existing, intents, replicas, epochRecord] = await Promise.all([
+    settings.get(key),
     transaction.objectStore("moveIntents").getAll(),
     transaction.objectStore("replica").getAll(),
-    transaction.objectStore("settings").get("mutationEpoch"),
+    settings.get("mutationEpoch"),
   ]);
+  if (
+    existing &&
+    typeof existing.value === "object" &&
+    existing.value.kind === "pending"
+  ) {
+    const namespacedKey = pendingClaimKey(existing.value.claimId);
+    const namespaced = await settings.get(namespacedKey);
+    if (
+      namespaced &&
+      (typeof namespaced.value !== "object" ||
+        namespaced.value.kind !== "pending")
+    ) {
+      throw new Error("mutation_claim_kind_mismatch");
+    }
+    if (!namespaced) {
+      await settings.put({ key: namespacedKey, value: existing.value });
+    }
+  }
+  if (
+    existing &&
+    typeof existing.value === "object" &&
+    existing.value.kind === "draft" &&
+    !isNewerDraft(snapshot, existing.value.payload)
+  ) {
+    await transaction.done;
+    return existing.value;
+  }
   const activeIntents = await retireRecreatedCompletedMappings(
     intents,
     replicas,
@@ -215,9 +287,7 @@ export async function registerDraftMutationClaim(
     errorCode: error?.code,
     payload: snapshot,
   };
-  await transaction
-    .objectStore("settings")
-    .put({ key: claimKey(claimId), value: claim });
+  await settings.put({ key, value: claim });
   await transaction.done;
   return claim;
 }
@@ -232,9 +302,10 @@ export async function registerPendingMutationClaim(
     "readwrite",
   );
   const settings = transaction.objectStore("settings");
-  const key = claimKey(claimId);
-  const [existing, intents, replicas, epochRecord] = await Promise.all([
+  const key = pendingClaimKey(claimId);
+  const [existing, legacy, intents, replicas, epochRecord] = await Promise.all([
     settings.get(key),
+    settings.get(legacyClaimKey(claimId)),
     transaction.objectStore("moveIntents").getAll(),
     transaction.objectStore("replica").getAll(),
     settings.get("mutationEpoch"),
@@ -245,6 +316,16 @@ export async function registerPendingMutationClaim(
       throw new Error("mutation_claim_kind_mismatch");
     }
     return existing.value;
+  }
+  if (
+    legacy &&
+    typeof legacy.value === "object" &&
+    legacy.value.kind === "pending"
+  ) {
+    await settings.put({ key, value: legacy.value });
+    await settings.delete(legacy.key);
+    await transaction.done;
+    return legacy.value;
   }
   const activeIntents = await retireRecreatedCompletedMappings(
     intents,
@@ -282,9 +363,42 @@ export async function registerPendingMutationClaim(
 export async function readMutationClaim(
   database: SlateDatabase,
   claimId: string,
+  kind: MutationClaim["kind"],
 ): Promise<MutationClaim | undefined> {
-  const record = await database.get("settings", claimKey(claimId));
-  return record && typeof record.value === "object" ? record.value : undefined;
+  if (kind === "draft") {
+    const record = await database.get("settings", legacyClaimKey(claimId));
+    return record &&
+      typeof record.value === "object" &&
+      record.value.kind === "draft"
+      ? record.value
+      : undefined;
+  }
+  const record = await database.get("settings", pendingClaimKey(claimId));
+  if (
+    record &&
+    typeof record.value === "object" &&
+    record.value.kind === "pending"
+  ) {
+    return record.value;
+  }
+  const legacy = await database.get("settings", legacyClaimKey(claimId));
+  return legacy &&
+    typeof legacy.value === "object" &&
+    legacy.value.kind === "pending"
+    ? legacy.value
+    : undefined;
+}
+
+export async function listStaleMutationClaims(
+  database: SlateDatabase,
+): Promise<MutationClaim[]> {
+  return (await database.getAll("settings")).flatMap((record) =>
+    record.key.startsWith("mutationClaim:") &&
+    typeof record.value === "object" &&
+    record.value.errorCode === "stale_mutation_path"
+      ? [record.value]
+      : [],
+  );
 }
 
 export async function consumeMutationClaim(
@@ -295,7 +409,34 @@ export async function consumeMutationClaim(
     ["settings", "moveIntents"],
     "readwrite",
   );
-  await transaction.objectStore("settings").delete(claimKey(claim.claimId));
+  const settings = transaction.objectStore("settings");
+  let key =
+    claim.kind === "draft"
+      ? legacyClaimKey(claim.claimId)
+      : pendingClaimKey(claim.claimId);
+  let current = await settings.get(key);
+  if (
+    claim.kind === "pending" &&
+    (!current ||
+      typeof current.value !== "object" ||
+      current.value.kind !== "pending")
+  ) {
+    key = legacyClaimKey(claim.claimId);
+    current = await settings.get(key);
+  }
+  const canConsume =
+    current &&
+    typeof current.value === "object" &&
+    current.value.kind === claim.kind &&
+    (claim.kind === "pending" ||
+      (current.value.kind === "draft" &&
+        current.value.payload.updatedAt === claim.payload.updatedAt &&
+        current.value.payload.revision === claim.payload.revision));
+  if (!canConsume) {
+    await transaction.done;
+    return;
+  }
+  await settings.delete(key);
   if (claim.moveIntentId) {
     const moveIntents = transaction.objectStore("moveIntents");
     const intent = await moveIntents.get(claim.moveIntentId);

@@ -633,6 +633,7 @@ describe("createOfflineApi", () => {
     const failMove = deferred<void>();
     let remotePath = "note.md";
     let moveCalls = 0;
+    const savePaths: string[] = [];
     const remote = {
       getTree: async () => ({
         entries: [
@@ -669,6 +670,10 @@ describe("createOfflineApi", () => {
           replayed: true,
           warnings: [],
         };
+      },
+      saveText: async (request: { path: string }) => {
+        savePaths.push(request.path);
+        throw { status: 409 };
       },
     } as unknown as BrowserApi;
     await database.put("replica", {
@@ -717,7 +722,7 @@ describe("createOfflineApi", () => {
     const draftWrite = writerQueue.enqueue({
       path: "note.md",
       revision: 2,
-      baseRevision: "revision-1",
+      baseRevision: "stale-revision",
       content: "literal during disconnect",
       updatedAt: 2,
     });
@@ -758,7 +763,7 @@ describe("createOfflineApi", () => {
     expect(await secondDatabase.getAll("pendingOperations")).toEqual([
       expect.objectContaining({
         path: "renamed.md",
-        baseRevision: "revision-1",
+        baseRevision: "stale-revision",
         content: "literal during disconnect",
       }),
     ]);
@@ -770,6 +775,18 @@ describe("createOfflineApi", () => {
         record.key.startsWith("mutationClaim:"),
       ),
     ).toEqual([]);
+
+    await recreated.synchronize();
+
+    expect(savePaths).toEqual(["renamed.md"]);
+    expect(recreated.state.conflicts).toEqual([
+      expect.objectContaining({
+        path: "renamed.md",
+        baseRevision: "stale-revision",
+        localValue: "literal during disconnect",
+        serverRevision: "revision-1",
+      }),
+    ]);
   });
 
   test("replays a source-only moving intent with the same operation ID", async () => {
@@ -1038,10 +1055,10 @@ describe("createOfflineApi", () => {
           updatedAt: 2,
         }),
       ).rejects.toThrow("move_reconciliation_conflict");
-      expect(await database.get("drafts", "note.md")).toMatchObject({
+      expect(await database.get("drafts", "note.md")).toBeUndefined();
+      expect(await database.get("drafts", "renamed.md")).toMatchObject({
         content: "literal conflict recovery",
       });
-      expect(await database.get("drafts", "renamed.md")).toBeUndefined();
       expect(
         (await database.getAll("settings")).filter((record) =>
           record.key.startsWith("mutationClaim:"),
@@ -1050,7 +1067,7 @@ describe("createOfflineApi", () => {
         expect.objectContaining({
           value: expect.objectContaining({
             requestedPath: "note.md",
-            effectivePath: "note.md",
+            effectivePath: "renamed.md",
             payload: expect.objectContaining({
               content: "literal conflict recovery",
             }),
@@ -1469,6 +1486,139 @@ describe("createOfflineApi", () => {
     });
     await expect(api.readFile("journey.md")).rejects.toThrow(
       "offline_file_unavailable",
+    );
+  });
+
+  test("bounds repeated stale tree refetches and returns the current cache", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let remoteAttempts = 0;
+    const remote = {
+      getTree: async () => {
+        remoteAttempts += 1;
+        if (remoteAttempts > 3) throw new Error("unbounded tree refetch");
+        await database?.put("settings", {
+          key: "mutationEpoch",
+          value: remoteAttempts,
+        });
+        return {
+          entries: [
+            {
+              path: `stale-${remoteAttempts}.md`,
+              type: "file" as const,
+              hidden: false,
+              size: 5,
+            },
+          ],
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "cached.md",
+      kind: "text",
+      revision: "cached-revision",
+      size: 12,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await vault.write("cached.md", new TextEncoder().encode("cached value"));
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(api.getTree()).resolves.toEqual({
+      entries: [
+        {
+          path: "cached.md",
+          type: "file",
+          hidden: false,
+          size: 12,
+        },
+      ],
+    });
+
+    expect(remoteAttempts).toBe(3);
+    expect(await database.get("replica", "cached.md")).toBeDefined();
+    expect(await database.getAll("replica")).toHaveLength(1);
+    expect(new TextDecoder().decode(await vault.read("cached.md"))).toBe(
+      "cached value",
+    );
+  });
+
+  test("bounds repeated stale file refetches and returns the current cached file", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let remoteAttempts = 0;
+    const remote = {
+      readFile: async () => {
+        remoteAttempts += 1;
+        if (remoteAttempts > 3) throw new Error("unbounded file refetch");
+        await database?.put("settings", {
+          key: "mutationEpoch",
+          value: remoteAttempts,
+        });
+        return {
+          kind: "text" as const,
+          content: `stale value ${remoteAttempts}`,
+          revision: `stale-revision-${remoteAttempts}`,
+          size: 13,
+          encoding: "utf-8" as const,
+          bom: false,
+          newline: "lf" as const,
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "cached.md",
+      kind: "text",
+      revision: "cached-revision",
+      size: 12,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await vault.write("cached.md", new TextEncoder().encode("cached value"));
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(api.readFile("cached.md")).resolves.toMatchObject({
+      content: "cached value",
+      revision: "cached-revision",
+    });
+
+    expect(remoteAttempts).toBe(3);
+    expect(await database.get("replica", "cached.md")).toMatchObject({
+      revision: "cached-revision",
+      size: 12,
+    });
+    expect(new TextDecoder().decode(await vault.read("cached.md"))).toBe(
+      "cached value",
     );
   });
 

@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import "fake-indexeddb/auto";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   deleteSlateDatabase,
   openSlateDatabase,
@@ -86,12 +86,225 @@ async function createEngine(options: {
 }
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   database?.close();
   database = undefined;
   await deleteSlateDatabase(databaseName);
 });
 
 describe("SyncEngine", () => {
+  test("single-flights concurrent synchronize calls on one engine", async () => {
+    const { engine } = await createEngine({
+      remote: transport({
+        save: async () => {
+          attempts += 1;
+          saveStarted.resolve();
+          await releaseSave.promise;
+          return { status: "saved", revision: "revision-2" };
+        },
+      }),
+    });
+    const saveStarted = Promise.withResolvers<void>();
+    const releaseSave = Promise.withResolvers<void>();
+    let attempts = 0;
+    await database?.put("pendingOperations", {
+      operationId: "single-flight-operation",
+      path: "note.md",
+      baseRevision: "revision-1",
+      content: "one literal",
+      createdAt: 1,
+    });
+
+    const first = engine.synchronize();
+    await saveStarted.promise;
+    const second = engine.synchronize();
+    await Promise.resolve();
+    const attemptsDuringRequest = attempts;
+    releaseSave.resolve();
+    await Promise.all([first, second]);
+
+    expect(attemptsDuringRequest).toBe(1);
+    expect(attempts).toBe(1);
+  });
+
+  test("serializes synchronize across engines with the same-realm fallback", async () => {
+    vi.stubGlobal("navigator", {});
+    const firstDatabase = await openSlateDatabase(databaseName);
+    database = firstDatabase;
+    const secondDatabase = await openSlateDatabase(databaseName);
+    const saveStarted = Promise.withResolvers<void>();
+    const releaseSave = Promise.withResolvers<void>();
+    let attempts = 0;
+    const remote = transport({
+      save: async () => {
+        attempts += 1;
+        saveStarted.resolve();
+        await releaseSave.promise;
+        return { status: "saved", revision: "revision-2" };
+      },
+    });
+    await firstDatabase.put("pendingOperations", {
+      operationId: "fallback-operation",
+      path: "note.md",
+      baseRevision: "revision-1",
+      content: "one literal",
+      createdAt: 1,
+    });
+    const firstEngine = new SyncEngine({
+      database: firstDatabase,
+      vault: new MemoryVault(),
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+    const secondEngine = new SyncEngine({
+      database: secondDatabase,
+      vault: new MemoryVault(),
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+
+    const first = firstEngine.synchronize();
+    await saveStarted.promise;
+    const second = secondEngine.synchronize();
+    await Promise.resolve();
+    const attemptsDuringRequest = attempts;
+    releaseSave.resolve();
+    await Promise.all([first, second]);
+    secondDatabase.close();
+
+    expect(attemptsDuringRequest).toBe(1);
+    expect(attempts).toBe(1);
+  });
+
+  test("releases the same-realm synchronization fallback after a transport throws", async () => {
+    vi.stubGlobal("navigator", {});
+    const firstDatabase = await openSlateDatabase(databaseName);
+    database = firstDatabase;
+    const secondDatabase = await openSlateDatabase(databaseName);
+    const firstSaveStarted = Promise.withResolvers<void>();
+    const releaseFirstSave = Promise.withResolvers<void>();
+    let attempts = 0;
+    const remote = transport({
+      save: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          firstSaveStarted.resolve();
+          await releaseFirstSave.promise;
+          throw new Error("transport crashed");
+        }
+        return { status: "saved", revision: "revision-2" };
+      },
+    });
+    await firstDatabase.put("pendingOperations", {
+      operationId: "fallback-release-operation",
+      path: "note.md",
+      baseRevision: "revision-1",
+      content: "one literal",
+      createdAt: 1,
+    });
+    const firstEngine = new SyncEngine({
+      database: firstDatabase,
+      vault: new MemoryVault(),
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+    const secondEngine = new SyncEngine({
+      database: secondDatabase,
+      vault: new MemoryVault(),
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+
+    const first = firstEngine.synchronize();
+    await firstSaveStarted.promise;
+    const second = secondEngine.synchronize();
+    releaseFirstSave.resolve();
+    await Promise.all([first, second]);
+    secondDatabase.close();
+
+    expect(attempts).toBe(2);
+    expect(secondEngine.state.status).toBe("synced");
+    expect(
+      await firstDatabase.get(
+        "pendingOperations",
+        "fallback-release-operation",
+      ),
+    ).toBeUndefined();
+  });
+
+  test("uses a same-origin Web Lock to serialize synchronize across engines", async () => {
+    const lockNames: string[] = [];
+    const lockTails = new Map<string, Promise<void>>();
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: <T>(
+          name: string,
+          _options: LockOptions,
+          callback: () => Promise<T>,
+        ) => {
+          lockNames.push(name);
+          const running = (lockTails.get(name) ?? Promise.resolve()).then(
+            callback,
+          );
+          lockTails.set(
+            name,
+            running.then(
+              () => undefined,
+              () => undefined,
+            ),
+          );
+          return running;
+        },
+      },
+    });
+    const firstDatabase = await openSlateDatabase(databaseName);
+    database = firstDatabase;
+    const secondDatabase = await openSlateDatabase(databaseName);
+    const saveStarted = Promise.withResolvers<void>();
+    const releaseSave = Promise.withResolvers<void>();
+    let attempts = 0;
+    const remote = transport({
+      save: async () => {
+        attempts += 1;
+        saveStarted.resolve();
+        await releaseSave.promise;
+        return { status: "saved", revision: "revision-2" };
+      },
+    });
+    await firstDatabase.put("pendingOperations", {
+      operationId: "web-lock-operation",
+      path: "note.md",
+      baseRevision: "revision-1",
+      content: "one literal",
+      createdAt: 1,
+    });
+    const firstEngine = new SyncEngine({
+      database: firstDatabase,
+      vault: new MemoryVault(),
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+    const secondEngine = new SyncEngine({
+      database: secondDatabase,
+      vault: new MemoryVault(),
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+
+    const first = firstEngine.synchronize();
+    await saveStarted.promise;
+    const second = secondEngine.synchronize();
+    await Promise.resolve();
+    releaseSave.resolve();
+    await Promise.all([first, second]);
+    secondDatabase.close();
+
+    expect(
+      lockNames.filter((name) => name === "slate-browser-sync"),
+    ).toHaveLength(2);
+    expect(attempts).toBe(1);
+  });
+
   test("durably registers one pending operation before waiting for the mutation gate", async () => {
     database = await openSlateDatabase(databaseName);
     const gateRequested = Promise.withResolvers<void>();
@@ -121,7 +334,7 @@ describe("SyncEngine", () => {
 
     expect(await database.getAll("settings")).toContainEqual(
       expect.objectContaining({
-        key: "mutationClaim:one-durable-operation",
+        key: "mutationClaim:pending:one-durable-operation",
         value: expect.objectContaining({
           claimId: "one-durable-operation",
           kind: "pending",
@@ -231,7 +444,7 @@ describe("SyncEngine", () => {
       ),
     ).toEqual([
       expect.objectContaining({
-        key: "mutationClaim:stale-path-operation",
+        key: "mutationClaim:pending:stale-path-operation",
         value: expect.objectContaining({
           payload: expect.objectContaining({
             content: "literal from a stale tab",

@@ -15,7 +15,10 @@ import type {
 import type { BrowserApi } from "../app";
 import {
   type BrowserMutationGate,
+  consumeMutationClaim,
   createBrowserMutationGate,
+  listStaleMutationClaims,
+  readMutationClaim,
 } from "../storage/browser-mutation";
 import {
   DatabaseUpgradeBlockedError,
@@ -45,14 +48,62 @@ export type SyncServices = {
   draftStatus: DraftStatus | null;
   enqueueDraft: (snapshot: DraftSnapshot) => Promise<void>;
   flushDrafts: () => Promise<void>;
+  staleRecoveries: StaleMutationRecovery[];
+  recoverStaleMutation: (
+    request: RecoverStaleMutationRequest,
+  ) => Promise<RecoveredStaleDocument>;
+  discardStaleMutation: (
+    claimId: string,
+    kind: MutationClaim["kind"],
+  ) => Promise<void>;
   resolveConflict: (
     operationId: string,
     choice: "local" | "server",
   ) => Promise<{ value: string; revision: string }>;
 };
 
+export type StaleMutationRecovery = {
+  claimId: string;
+  kind: MutationClaim["kind"];
+  requestedPath: string;
+  effectivePath: string;
+  content: string;
+  baseRevision?: string;
+  updatedAt: number;
+};
+
+export type RecoverStaleMutationRequest = {
+  claimId: string;
+  kind: MutationClaim["kind"];
+  mode: "reapply" | "copy";
+  destinationPath: string;
+};
+
+export type RecoveredStaleDocument = {
+  path: string;
+  content: string;
+  revision: string;
+};
+
 const SyncContext = createContext<SyncServices | null>(null);
 const decoder = new TextDecoder();
+
+async function staleMutationRecoveries(
+  database: SlateDatabase,
+): Promise<StaleMutationRecovery[]> {
+  return (await listStaleMutationClaims(database)).map((claim) => ({
+    claimId: claim.claimId,
+    kind: claim.kind,
+    requestedPath: claim.requestedPath,
+    effectivePath: claim.effectivePath,
+    content: claim.payload.content,
+    baseRevision: claim.baseRevision,
+    updatedAt:
+      claim.kind === "draft"
+        ? claim.payload.updatedAt
+        : claim.payload.createdAt,
+  }));
+}
 
 function isConflict(error: unknown): boolean {
   return Boolean(
@@ -390,7 +441,7 @@ async function rollBackMoveClaims(
     const claim = mutationClaim(record);
     if (claim?.moveIntentId !== intent.operationId) continue;
     await settings.put({
-      key: `mutationClaim:${claim.claimId}`,
+      key: record.key as `mutationClaim:${string}`,
       value: {
         ...claim,
         effectivePath: claim.requestedPath,
@@ -480,13 +531,26 @@ async function mutationEpoch(database: SlateDatabase): Promise<number> {
   return typeof record?.value === "number" ? record.value : 0;
 }
 
+const MAX_COHERENT_READ_REFETCHES = 2;
+
+class CoherentReadRetryLimitError extends Error {
+  constructor() {
+    super("coherent_read_retry_limit");
+    this.name = "CoherentReadRetryLimitError";
+  }
+}
+
 async function fetchAndCacheCoherently<T>(
   database: SlateDatabase,
   mutationGate: BrowserMutationGate,
   fetchRemote: () => Promise<T>,
   commitCache: (value: T) => Promise<void>,
 ): Promise<T> {
-  for (;;) {
+  for (
+    let refetches = 0;
+    refetches <= MAX_COHERENT_READ_REFETCHES;
+    refetches += 1
+  ) {
     const before = await mutationEpoch(database);
     const value = await fetchRemote();
     const committed = await mutationGate.runExclusive(async () => {
@@ -496,6 +560,7 @@ async function fetchAndCacheCoherently<T>(
     });
     if (committed) return value;
   }
+  throw new CoherentReadRetryLimitError();
 }
 
 function operationResult(
@@ -704,6 +769,9 @@ export function SyncProvider({
   const [services, setServices] = useState<SyncServices | null>(null);
   const [syncState, setSyncState] = useState<SyncState | null>(null);
   const [draftStatus, setDraftStatus] = useState<DraftStatus | null>(null);
+  const [staleRecoveries, setStaleRecoveries] = useState<
+    StaleMutationRecovery[]
+  >([]);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [registration, setRegistration] =
     useState<ServiceWorkerRegistration | null>(null);
@@ -720,6 +788,10 @@ export function SyncProvider({
       const database = await openDatabase();
       const vault = await createLocalVault();
       const mutationGate = createBrowserMutationGate();
+      const refreshStaleRecoveries = async () => {
+        const recoveries = await staleMutationRecoveries(database);
+        if (active) setStaleRecoveries(recoveries);
+      };
       let moveRecoveryFailed = false;
       try {
         await reconcileMoveIntents(api, database, vault, mutationGate);
@@ -736,7 +808,12 @@ export function SyncProvider({
         database,
         mutationGate,
         onStatus: (status) => {
-          if (active) setDraftStatus(status);
+          if (active) {
+            setDraftStatus(status);
+            if (status === "stale_path_error") {
+              void refreshStaleRecoveries();
+            }
+          }
         },
       });
       const unsubscribe = engine.subscribe((state) => {
@@ -751,25 +828,100 @@ export function SyncProvider({
       if (moveRecoveryFailed) {
         engine.markMoveRecoveryBlocked();
       }
+      await refreshStaleRecoveries();
       const stopAutomaticSync = startAutomaticSync(engine);
       close = () => {
         stopAutomaticSync();
         unsubscribe();
         database.close();
       };
+      const offlineApi = createOfflineApi(
+        api,
+        database,
+        vault,
+        engine,
+        queue,
+        mutationGate,
+      );
+      const staleClaim = async (
+        claimId: string,
+        kind: MutationClaim["kind"],
+      ) => {
+        const claim = await readMutationClaim(database, claimId, kind);
+        if (claim?.errorCode !== "stale_mutation_path") {
+          throw new Error("stale_mutation_claim_not_found");
+        }
+        return claim;
+      };
+      const retireStaleClaim = async (
+        claimId: string,
+        kind: MutationClaim["kind"],
+      ) => {
+        const claim = await staleClaim(claimId, kind);
+        await mutationGate.runExclusive(() =>
+          consumeMutationClaim(database, claim),
+        );
+        await refreshStaleRecoveries();
+      };
       setServices({
-        api: createOfflineApi(
-          api,
-          database,
-          vault,
-          engine,
-          queue,
-          mutationGate,
-        ),
+        api: offlineApi,
         state: engine.state,
         draftStatus: null,
+        staleRecoveries: [],
         enqueueDraft: (snapshot) => queue.enqueue(snapshot),
         flushDrafts: () => queue.flush(),
+        discardStaleMutation: retireStaleClaim,
+        recoverStaleMutation: async ({
+          claimId,
+          kind,
+          mode,
+          destinationPath,
+        }) => {
+          const claim = await staleClaim(claimId, kind);
+          const content = claim.payload.content;
+          if (mode === "copy") {
+            const created = await offlineApi.createFile({
+              operationId: crypto.randomUUID(),
+              actor: "user",
+              client: "slate-web",
+              path: destinationPath,
+              content,
+            });
+            const file = await offlineApi.readFile(created.path);
+            if (file.kind !== "text" || file.content === undefined) {
+              throw new Error("stale_recovery_target_not_text");
+            }
+            await mutationGate.runExclusive(() =>
+              consumeMutationClaim(database, claim),
+            );
+            await refreshStaleRecoveries();
+            return {
+              path: created.path,
+              content,
+              revision: file.revision,
+            };
+          }
+          const target = await offlineApi.readFile(destinationPath);
+          if (target.kind !== "text" || target.content === undefined) {
+            throw new Error("stale_recovery_target_not_text");
+          }
+          const operation = await engine.enqueue({
+            path: destinationPath,
+            baseRevision: target.revision,
+            content,
+          });
+          await mutationGate.runExclusive(() =>
+            consumeMutationClaim(database, claim),
+          );
+          await engine.synchronize();
+          const replica = await database.get("replica", operation.path);
+          await refreshStaleRecoveries();
+          return {
+            path: operation.path,
+            content,
+            revision: replica?.revision ?? target.revision,
+          };
+        },
         resolveConflict: async (operationId, choice) => {
           const conflict = engine.state.conflicts.find(
             (candidate) => candidate.operationId === operationId,
@@ -835,14 +987,16 @@ export function SyncProvider({
 
   const value = useMemo(() => {
     if (!services || !syncState) return null;
-    return { ...services, state: syncState, draftStatus };
-  }, [services, syncState, draftStatus]);
+    return { ...services, state: syncState, draftStatus, staleRecoveries };
+  }, [services, syncState, draftStatus, staleRecoveries]);
   const hasPendingWork = Boolean(
     value &&
       (value.state.pendingCount > 0 ||
         value.draftStatus === "draft_saving" ||
         value.draftStatus === "draft_error" ||
-        value.draftStatus === "quota_error"),
+        value.draftStatus === "stale_path_error" ||
+        value.draftStatus === "quota_error" ||
+        value.staleRecoveries.length > 0),
   );
   const applyUpdate = () => {
     const worker = registration?.waiting;

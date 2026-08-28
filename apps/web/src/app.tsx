@@ -27,7 +27,10 @@ import {
 } from "./features/workspace/source-editor";
 import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
 import { ConflictPanel } from "./sync/conflict-panel";
-import type { SyncServices } from "./sync/sync-provider";
+import type {
+  RecoveredStaleDocument,
+  SyncServices,
+} from "./sync/sync-provider";
 
 export type BrowserApi = {
   getTree: () => Promise<VaultTreeResponse>;
@@ -153,7 +156,15 @@ export function App({
   sync?:
     | (Pick<SyncServices, "enqueueDraft" | "flushDrafts"> &
         Partial<
-          Pick<SyncServices, "draftStatus" | "resolveConflict" | "state">
+          Pick<
+            SyncServices,
+            | "discardStaleMutation"
+            | "draftStatus"
+            | "recoverStaleMutation"
+            | "resolveConflict"
+            | "staleRecoveries"
+            | "state"
+          >
         >)
     | null;
 }) {
@@ -179,10 +190,22 @@ export function App({
   const [conflictResolving, setConflictResolving] = useState(false);
   const [conflictReload, setConflictReload] = useState(0);
   const [conflictPanelClosed, setConflictPanelClosed] = useState(false);
+  const [recoveryDestinations, setRecoveryDestinations] = useState<
+    Record<string, string>
+  >({});
+  const [recoveryBusy, setRecoveryBusy] = useState<string | null>(null);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const selectionRequestRef = useRef(0);
   const operationDialogRef = useRef<HTMLDialogElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
   const draftRevisionRef = useRef(0);
+  const displayedDocumentPathRef = useRef<string | null>(null);
+  const effectiveSavePathRef = useRef<string | null>(null);
+  displayedDocumentPathRef.current = document?.path ?? null;
+
+  useEffect(() => {
+    effectiveSavePathRef.current = document?.path ?? null;
+  }, [document?.path]);
 
   const refreshTree = useCallback(async () => {
     const nextTree = await api.getTree();
@@ -268,7 +291,8 @@ export function App({
 
   const saveDocument = useCallback(
     async ({ value, revision }: { value: string; revision: string }) => {
-      const path = document?.path;
+      const displayedPath = displayedDocumentPathRef.current;
+      const path = effectiveSavePathRef.current ?? displayedPath;
       if (!path) throw new Error("missing_document_path");
       const result = await api.saveText({
         ...audit,
@@ -278,9 +302,21 @@ export function App({
         content: value,
       });
       if (!result.revision) throw new Error("missing_saved_revision");
+      effectiveSavePathRef.current = result.path;
+      if (result.path !== displayedPath) {
+        setDocument((current) =>
+          current?.path === displayedPath && current.value === value
+            ? {
+                ...current,
+                path: result.path,
+                revision: result.revision as string,
+              }
+            : current,
+        );
+      }
       return { revision: result.revision };
     },
-    [api, document?.path],
+    [api],
   );
 
   const autosave = useLogicalAutosave({
@@ -647,6 +683,71 @@ export function App({
     }
   };
 
+  const adoptRecoveredDocument = (recovered: RecoveredStaleDocument) => {
+    selectionRequestRef.current += 1;
+    effectiveSavePathRef.current = recovered.path;
+    draftRevisionRef.current = 0;
+    setDocument({
+      path: recovered.path,
+      value: recovered.content,
+      revision: recovered.revision,
+      readOnly: false,
+    });
+    setViewMode("source");
+    setNotice(`${recovered.path} に復旧内容を適用しました。`);
+  };
+
+  const recoverStaleMutation = async (
+    claimId: string,
+    kind: "draft" | "pending",
+    mode: "reapply" | "copy",
+    destinationPath: string,
+  ) => {
+    if (!sync?.recoverStaleMutation || !destinationPath.trim()) return;
+    setRecoveryBusy(claimId);
+    setRecoveryError(null);
+    try {
+      const recovered = await sync.recoverStaleMutation({
+        claimId,
+        kind,
+        mode,
+        destinationPath: destinationPath.trim(),
+      });
+      adoptRecoveredDocument(recovered);
+      await refreshTree();
+    } catch {
+      setRecoveryError(
+        "復旧内容を適用できませんでした。対象パスと接続状態を確認してください。",
+      );
+    } finally {
+      setRecoveryBusy(null);
+    }
+  };
+
+  const discardStaleMutation = async (
+    claimId: string,
+    kind: "draft" | "pending",
+  ) => {
+    if (!sync?.discardStaleMutation) return;
+    if (
+      !globalThis.confirm(
+        "復旧用に保持した編集内容を完全に破棄します。この操作は取り消せません。",
+      )
+    ) {
+      return;
+    }
+    setRecoveryBusy(claimId);
+    setRecoveryError(null);
+    try {
+      await sync.discardStaleMutation(claimId, kind);
+      setNotice("復旧用の編集内容を破棄しました。");
+    } catch {
+      setRecoveryError("復旧用の編集内容を破棄できませんでした。");
+    } finally {
+      setRecoveryBusy(null);
+    }
+  };
+
   const documentLanguage = document ? languageFor(document.path) : "plain";
   const documentViewer = viewerFor(document?.mediaType);
   const safePreviewAvailable = Boolean(
@@ -675,6 +776,92 @@ export function App({
       {error ? <p role="alert">{error}</p> : null}
       {scanError ? <p role="alert">{scanError}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
+      {sync?.staleRecoveries?.length ? (
+        <section
+          aria-labelledby="stale-recovery-heading"
+          className="stale-recovery-list"
+        >
+          <h2 id="stale-recovery-heading">移動前の編集を復旧</h2>
+          <p>
+            自動保存できなかった内容です。現在のファイルへ再適用するか、別のパスへコピーしてください。
+          </p>
+          {recoveryError ? <p role="alert">{recoveryError}</p> : null}
+          {sync.staleRecoveries.map((recovery) => {
+            const destination = recoveryDestinations[recovery.claimId] ?? "";
+            const busy = recoveryBusy === recovery.claimId;
+            return (
+              <section
+                aria-label={`移動前の編集 ${recovery.requestedPath}`}
+                className="stale-recovery-item"
+                key={recovery.claimId}
+              >
+                <p>
+                  元のパス: <code>{recovery.requestedPath}</code>
+                </p>
+                <label>
+                  復旧内容
+                  <textarea readOnly value={recovery.content} />
+                </label>
+                <fieldset disabled={busy || undefined}>
+                  <button
+                    disabled={!document || busy}
+                    onClick={() => {
+                      if (document) {
+                        void recoverStaleMutation(
+                          recovery.claimId,
+                          recovery.kind,
+                          "reapply",
+                          document.path,
+                        );
+                      }
+                    }}
+                    type="button"
+                  >
+                    現在のファイルへ再適用
+                  </button>
+                  <label>
+                    コピー先のパス
+                    <input
+                      onChange={(event) =>
+                        setRecoveryDestinations((current) => ({
+                          ...current,
+                          [recovery.claimId]: event.currentTarget.value,
+                        }))
+                      }
+                      value={destination}
+                    />
+                  </label>
+                  <button
+                    disabled={!destination.trim() || busy}
+                    onClick={() =>
+                      void recoverStaleMutation(
+                        recovery.claimId,
+                        recovery.kind,
+                        "copy",
+                        destination,
+                      )
+                    }
+                    type="button"
+                  >
+                    指定先へコピー
+                  </button>
+                  <p>
+                    破棄すると、保持している編集内容をローカルから削除します。
+                  </p>
+                  <button
+                    onClick={() =>
+                      void discardStaleMutation(recovery.claimId, recovery.kind)
+                    }
+                    type="button"
+                  >
+                    破棄
+                  </button>
+                </fieldset>
+              </section>
+            );
+          })}
+        </section>
+      ) : null}
       <div
         className={`workspace-layout ${
           statusCollapsed ? "status-collapsed" : ""

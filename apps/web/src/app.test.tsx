@@ -1340,6 +1340,145 @@ describe("App", () => {
     ).toBeVisible();
   });
 
+  test("previews a persisted stale edit and exposes explicit reapply, copy, and confirmed discard actions", async () => {
+    const recoverStaleMutation = vi.fn().mockResolvedValue({
+      path: "copies/recovered.md",
+      content: "literal kept across restart",
+      revision: "revision-copy",
+    });
+    const discardStaleMutation = vi.fn().mockResolvedValue(undefined);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          draftStatus: "stale_path_error",
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          staleRecoveries: [
+            {
+              claimId: "draft:note.md",
+              kind: "draft",
+              requestedPath: "note.md",
+              effectivePath: "note.md",
+              content: "literal kept across restart",
+              baseRevision: "revision-1",
+              updatedAt: 1,
+            },
+          ],
+          recoverStaleMutation,
+          discardStaleMutation,
+          state: {
+            status: "synced",
+            persistentStorage: true,
+            pendingCount: 0,
+            conflicts: [],
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    const recovery = screen.getByRole("region", {
+      name: "移動前の編集 note.md",
+    });
+
+    expect(
+      within(recovery).getByRole("textbox", { name: "復旧内容" }),
+    ).toHaveValue("literal kept across restart");
+    const destination = within(recovery).getByRole("textbox", {
+      name: "コピー先のパス",
+    });
+    fireEvent.change(destination, { target: { value: "copies/recovered.md" } });
+    fireEvent.click(
+      within(recovery).getByRole("button", { name: "指定先へコピー" }),
+    );
+    await settleEffects();
+
+    expect(recoverStaleMutation).toHaveBeenCalledWith({
+      claimId: "draft:note.md",
+      kind: "draft",
+      mode: "copy",
+      destinationPath: "copies/recovered.md",
+    });
+    expect(
+      screen.getByText("copies/recovered.md", { selector: "strong" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveTextContent("literal kept across restart");
+
+    fireEvent.click(within(recovery).getByRole("button", { name: "破棄" }));
+    expect(discardStaleMutation).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    fireEvent.click(within(recovery).getByRole("button", { name: "破棄" }));
+    await settleEffects();
+
+    expect(confirm).toHaveBeenCalledWith(
+      "復旧用に保持した編集内容を完全に破棄します。この操作は取り消せません。",
+    );
+    expect(discardStaleMutation).toHaveBeenCalledWith("draft:note.md", "draft");
+  });
+
+  test("adopts an effective save path before sending a following edit", async () => {
+    vi.useFakeTimers();
+    const saveRequests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const api = createApi({
+      saveText: async (request) => {
+        saveRequests.push(request);
+        return operationResult(
+          request.operationId,
+          "save",
+          "renamed.md",
+          `revision-${saveRequests.length + 1}`,
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const firstEditor = screen.getByRole("textbox", {
+      name: "ソースエディター",
+    });
+    const firstView = EditorView.findFromDOM(firstEditor);
+    if (!firstView) throw new Error("CodeMirror EditorView was not created");
+
+    act(() => {
+      firstView.dispatch({
+        changes: {
+          from: 0,
+          to: firstView.state.doc.length,
+          insert: "first destination edit",
+        },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(
+      screen.getByText("renamed.md", { selector: "strong" }),
+    ).toBeVisible();
+    const secondEditor = screen.getByRole("textbox", {
+      name: "ソースエディター",
+    });
+    const secondView = EditorView.findFromDOM(secondEditor);
+    if (!secondView) throw new Error("CodeMirror EditorView was not recreated");
+    act(() => {
+      secondView.dispatch({
+        changes: {
+          from: 0,
+          to: secondView.state.doc.length,
+          insert: "second destination edit",
+        },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(saveRequests.map((request) => request.path)).toEqual([
+      "note.md",
+      "renamed.md",
+    ]);
+  });
+
   test("surfaces an initial replica quota failure", () => {
     render(
       <App

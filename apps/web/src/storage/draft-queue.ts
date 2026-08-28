@@ -46,8 +46,9 @@ export class DraftQueue {
   readonly #onStatus: (status: DraftStatus) => void;
   readonly #write: NonNullable<DraftQueueOptions["write"]>;
   readonly #mutationGate: BrowserMutationGate;
-  #pending: PendingWrite | null = null;
+  readonly #pending: PendingWrite[] = [];
   #running: Promise<void> | null = null;
+  #registrationTail: Promise<void> = Promise.resolve();
   #lastError: unknown = null;
 
   constructor({
@@ -66,47 +67,59 @@ export class DraftQueue {
     this.#lastError = null;
     const promise = new Promise<void>((resolve, reject) => {
       const waiter = { resolve, reject };
-      if (this.#pending) {
-        this.#pending.snapshot = snapshot;
-        this.#pending.waiters.push(waiter);
-      } else {
-        this.#pending = { snapshot, waiters: [waiter] };
-      }
+      const registration = this.#registrationTail.then(async () => {
+        const claim = await registerDraftMutationClaim(
+          this.#database,
+          snapshot,
+        );
+        const pending = this.#pending.find(
+          (write) => write.snapshot.path === snapshot.path,
+        );
+        if (pending) {
+          pending.snapshot = claim.payload;
+          pending.waiters.push(waiter);
+        } else {
+          this.#pending.push({ snapshot: claim.payload, waiters: [waiter] });
+        }
+        this.#startWriter();
+      });
+      this.#registrationTail = registration.catch((error) => {
+        this.#lastError = error;
+        this.#reportError(error);
+        waiter.reject(error);
+      });
     });
-    this.#startWriter();
     return promise;
   }
 
   async flush(): Promise<void> {
+    await this.#registrationTail;
     this.#startWriter();
     while (this.#running) await this.#running;
     if (this.#lastError) throw this.#lastError;
   }
 
   #startWriter(): void {
-    if (this.#running || !this.#pending) return;
+    if (this.#running || this.#pending.length === 0) return;
     const running = this.#writeLoop();
     this.#running = running;
     void running.finally(() => {
       if (this.#running === running) this.#running = null;
-      if (this.#pending && !this.#lastError) this.#startWriter();
+      if (this.#pending.length > 0 && !this.#lastError) this.#startWriter();
     });
   }
 
   async #writeLoop(): Promise<void> {
-    while (this.#pending) {
-      const current = this.#pending;
-      this.#pending = null;
+    while (this.#pending.length > 0) {
+      const current = this.#pending.shift();
+      if (!current) return;
       this.#onStatus("draft_saving");
       try {
-        const registered = await registerDraftMutationClaim(
-          this.#database,
-          current.snapshot,
-        );
         await this.#mutationGate.runExclusive(async () => {
           const claim = await readMutationClaim(
             this.#database,
-            registered.claimId,
+            `draft:${encodeURIComponent(current.snapshot.path)}`,
+            "draft",
           );
           if (claim?.kind !== "draft") {
             throw new Error("mutation_claim_unavailable");
@@ -128,22 +141,44 @@ export class DraftQueue {
             throw new MutationPathError("move_reconciliation_conflict");
           }
           await consumeMutationClaim(this.#database, claim);
+          const coalescedIndex = this.#pending.findIndex(
+            (pending) =>
+              pending.snapshot.path === claim.requestedPath &&
+              pending.snapshot.updatedAt <= claim.payload.updatedAt &&
+              pending.snapshot.revision <= claim.payload.revision,
+          );
+          if (coalescedIndex >= 0) {
+            const [coalesced] = this.#pending.splice(coalescedIndex, 1);
+            current.waiters.push(...coalesced.waiters);
+          }
         });
         this.#onStatus("draft_saved");
         for (const waiter of current.waiters) waiter.resolve();
       } catch (error) {
+        await this.#registrationTail;
+        const pending = this.#takePending();
+        current.waiters.push(...pending.flatMap((write) => write.waiters));
         this.#lastError = error;
-        this.#onStatus(
-          error instanceof DOMException && error.name === "QuotaExceededError"
-            ? "quota_error"
-            : error instanceof MutationPathError &&
-                error.code === "stale_mutation_path"
-              ? "stale_path_error"
-              : "draft_error",
-        );
+        this.#reportError(error);
         for (const waiter of current.waiters) waiter.reject(error);
         return;
       }
     }
+  }
+
+  #reportError(error: unknown): void {
+    this.#onStatus(
+      error instanceof DOMException && error.name === "QuotaExceededError"
+        ? "quota_error"
+        : error instanceof MutationPathError &&
+            error.code === "stale_mutation_path"
+          ? "stale_path_error"
+          : "draft_error",
+    );
+  }
+
+  #takePending(): PendingWrite[] {
+    const pending = this.#pending.splice(0);
+    return pending;
   }
 }

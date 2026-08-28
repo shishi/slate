@@ -149,6 +149,29 @@ input:focus-visible,
   color: var(--danger);
 }
 
+.stale-recovery-list {
+  border-block: 1px solid var(--border);
+  padding: 1rem;
+}
+
+.stale-recovery-item {
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.75rem;
+}
+
+.stale-recovery-item label,
+.stale-recovery-item fieldset {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.stale-recovery-item textarea {
+  min-block-size: 8rem;
+}
+
 .source-editor {
   min-height: calc(100vh - 6.25rem);
 }

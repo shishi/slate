@@ -3,6 +3,10 @@
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
+  registerDraftMutationClaim,
+  registerPendingMutationClaim,
+} from "./browser-mutation";
+import {
   deleteSlateDatabase,
   openSlateDatabase,
   type SlateDatabase,
@@ -40,6 +44,77 @@ afterEach(async () => {
 });
 
 describe("DraftQueue", () => {
+  test("keeps draft and pending claims distinct when an operation ID matches a draft claim ID", async () => {
+    const database = await openTestDatabase();
+    const draft = await registerDraftMutationClaim(database, snapshot(1));
+
+    const pending = await registerPendingMutationClaim(database, {
+      operationId: draft.claimId,
+      path: "another.md",
+      baseRevision: "revision-1",
+      content: "pending literal",
+      createdAt: 1,
+    });
+
+    expect(pending.kind).toBe("pending");
+    expect(
+      (await database.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({ kind: "draft" }),
+      }),
+      expect.objectContaining({
+        value: expect.objectContaining({ kind: "pending" }),
+      }),
+    ]);
+  });
+
+  test("migrates a colliding legacy pending claim before upserting a draft claim", async () => {
+    const database = await openTestDatabase();
+    const operationId = "draft:note.md";
+    await database.put("settings", {
+      key: `mutationClaim:${operationId}`,
+      value: {
+        claimId: operationId,
+        kind: "pending",
+        requestedPath: "another.md",
+        effectivePath: "another.md",
+        baseRevision: "revision-1",
+        payload: {
+          operationId,
+          path: "another.md",
+          baseRevision: "revision-1",
+          content: "legacy pending literal",
+          createdAt: 1,
+        },
+      },
+    });
+
+    await registerDraftMutationClaim(database, snapshot(1));
+
+    expect(
+      (await database.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        key: "mutationClaim:draft:note.md",
+        value: expect.objectContaining({ kind: "draft" }),
+      }),
+      expect.objectContaining({
+        key: "mutationClaim:pending:draft%3Anote.md",
+        value: expect.objectContaining({
+          kind: "pending",
+          payload: expect.objectContaining({
+            content: "legacy pending literal",
+          }),
+        }),
+      }),
+    ]);
+  });
+
   test("uses the browser-wide Web Lock before persisting a draft", async () => {
     const database = await openTestDatabase();
     const lockRequested = Promise.withResolvers<void>();
@@ -110,6 +185,94 @@ describe("DraftQueue", () => {
     lockFinished.reject(new Error("stop after claim assertion"));
     await expect(write).rejects.toThrow("stop after claim assertion");
     database.close();
+  });
+
+  test("keeps the latest coalesced literal durable and settles every waiter when move recovery is ambiguous", async () => {
+    const database = await openTestDatabase();
+    await database.put("moveIntents", {
+      operationId: "ambiguous-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "note.md",
+      destinationPath: "renamed.md",
+      baseRevision: "revision-1",
+      createdAt: 1,
+      status: "moving",
+      mappings: [
+        {
+          sourcePath: "note.md",
+          destinationPath: "renamed.md",
+          baseRevision: "revision-1",
+        },
+      ],
+    });
+    const gateRequested = Promise.withResolvers<void>();
+    const releaseGate = Promise.withResolvers<void>();
+    const queue = new DraftQueue({
+      database,
+      mutationGate: {
+        runExclusive: async (operation) => {
+          gateRequested.resolve();
+          await releaseGate.promise;
+          return operation();
+        },
+      },
+    });
+    const drafts = [1, 2, 3].map((revision) => ({
+      ...snapshot(revision),
+      baseRevision: "revision-1",
+    }));
+
+    const first = queue.enqueue(drafts[0]);
+    await gateRequested.promise;
+    const second = queue.enqueue(drafts[1]);
+    const third = queue.enqueue(drafts[2]);
+
+    await vi.waitFor(async () => {
+      expect(
+        (await database.getAll("settings")).filter((record) =>
+          record.key.startsWith("mutationClaim:"),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          value: expect.objectContaining({
+            effectivePath: "renamed.md",
+            payload: drafts[2],
+          }),
+        }),
+      ]);
+    });
+
+    releaseGate.resolve();
+    const settlements = await Promise.race([
+      Promise.allSettled([first, second, third]),
+      new Promise<"timed_out">((resolve) =>
+        setTimeout(() => resolve("timed_out"), 1_000),
+      ),
+    ]);
+    expect(settlements).not.toBe("timed_out");
+    expect(settlements).toEqual([
+      expect.objectContaining({ status: "rejected" }),
+      expect.objectContaining({ status: "rejected" }),
+      expect.objectContaining({ status: "rejected" }),
+    ]);
+
+    database.close();
+    openDatabases.delete(database);
+    const restarted = await openTestDatabase();
+    expect(
+      (await restarted.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({
+          effectivePath: "renamed.md",
+          errorCode: "move_reconciliation_pending",
+          payload: drafts[2],
+        }),
+      }),
+    ]);
   });
 
   test("fallback clients serialize drafts and release the gate after a throw", async () => {
@@ -266,6 +429,110 @@ describe("DraftQueue", () => {
     database.close();
   });
 
+  test("maps stale and previously unmapped descendants through an active directory move without matching siblings", async () => {
+    vi.stubGlobal("navigator", {});
+    const database = await openTestDatabase();
+    await database.put("settings", { key: "mutationEpoch", value: 1 });
+    await database.put("replica", {
+      path: "notes-old/new.md",
+      kind: "text",
+      revision: "sibling-revision",
+      size: 15,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("moveIntents", {
+      operationId: "active-directory-move",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "notes",
+      destinationPath: "archive",
+      createdAt: 1,
+      status: "moving",
+      mappings: [
+        {
+          sourcePath: "notes/known.md",
+          destinationPath: "archive/known.md",
+          baseRevision: "current-revision",
+        },
+      ],
+    });
+    const staleKnown = new DraftQueue({ database })
+      .enqueue({
+        path: "notes/known.md",
+        revision: 1,
+        baseRevision: "stale-revision",
+        content: "stale known literal",
+        updatedAt: 1,
+      })
+      .catch((error) => error);
+    const unmappedDescendant = new DraftQueue({ database })
+      .enqueue({
+        path: "notes/new.md",
+        revision: 1,
+        baseRevision: "unknown-revision",
+        content: "unmapped descendant literal",
+        updatedAt: 2,
+      })
+      .catch((error) => error);
+    const sibling = {
+      path: "notes-old/new.md",
+      revision: 1,
+      baseRevision: "sibling-revision",
+      content: "sibling literal",
+      updatedAt: 3,
+    };
+    const siblingWrite = new DraftQueue({ database }).enqueue(sibling);
+
+    await expect(staleKnown).resolves.toMatchObject({
+      code: "move_reconciliation_pending",
+    });
+    await expect(unmappedDescendant).resolves.toMatchObject({
+      code: "move_reconciliation_pending",
+    });
+    await siblingWrite;
+
+    expect(await database.get("drafts", "archive/known.md")).toMatchObject({
+      content: "stale known literal",
+    });
+    expect(await database.get("drafts", "archive/new.md")).toMatchObject({
+      content: "unmapped descendant literal",
+    });
+    expect(await database.get("drafts", "notes-old/new.md")).toEqual(sibling);
+    expect(await database.get("drafts", "notes/known.md")).toBeUndefined();
+    expect(await database.get("drafts", "notes/new.md")).toBeUndefined();
+
+    const activeMove = await database.get(
+      "moveIntents",
+      "active-directory-move",
+    );
+    if (!activeMove) throw new Error("active move disappeared");
+    await database.put("moveIntents", {
+      ...activeMove,
+      status: "conflict",
+    });
+    const conflictWriter = new DraftQueue({ database })
+      .enqueue({
+        path: "notes/conflicted.md",
+        revision: 1,
+        baseRevision: "another-stale-revision",
+        content: "conflict literal",
+        updatedAt: 4,
+      })
+      .catch((error) => error);
+
+    await expect(conflictWriter).resolves.toMatchObject({
+      code: "move_reconciliation_conflict",
+    });
+    expect(await database.get("drafts", "archive/conflicted.md")).toMatchObject(
+      { content: "conflict literal" },
+    );
+    database.close();
+  });
+
   test("commits the active revision and coalesced latest revision with one writer", async () => {
     const database = await openTestDatabase();
     const committed: number[] = [];
@@ -305,6 +572,54 @@ describe("DraftQueue", () => {
     expect(committed).toEqual([1, 3]);
     expect(await database.get("drafts", "note.md")).toEqual(snapshot(3));
     database.close();
+  });
+
+  test("settles and persists queued edits for different paths while a write is running", async () => {
+    const database = await openTestDatabase();
+    const firstStarted = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    let writes = 0;
+    const queue = new DraftQueue({
+      database,
+      write: async (db, draft) => {
+        writes += 1;
+        if (writes === 1) {
+          firstStarted.resolve();
+          await releaseFirst.promise;
+        }
+        await writeDraft(db, draft);
+      },
+    });
+    const first = queue.enqueue(snapshot(1));
+    await firstStarted.promise;
+    const secondDraft = { ...snapshot(2), path: "second.md" };
+    const thirdDraft = { ...snapshot(3), path: "third.md" };
+    const second = queue.enqueue(secondDraft);
+    const third = queue.enqueue(thirdDraft);
+    await vi.waitFor(async () => {
+      expect(
+        (await database.getAll("settings")).filter((record) =>
+          record.key.startsWith("mutationClaim:"),
+        ),
+      ).toHaveLength(3);
+    });
+
+    releaseFirst.resolve();
+    const settlements = await Promise.race([
+      Promise.allSettled([first, second, third]),
+      new Promise<"timed_out">((resolve) =>
+        setTimeout(() => resolve("timed_out"), 1_000),
+      ),
+    ]);
+
+    expect(settlements).not.toBe("timed_out");
+    expect(await database.get("drafts", "second.md")).toEqual(secondDraft);
+    expect(await database.get("drafts", "third.md")).toEqual(thirdDraft);
+    expect(
+      (await database.getAll("settings")).filter((record) =>
+        record.key.startsWith("mutationClaim:"),
+      ),
+    ).toEqual([]);
   });
 
   test("reports draft_error and never draft_saved when the transaction fails", async () => {

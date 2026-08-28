@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import "fake-indexeddb/auto";
 import { describe, expect, test, vi } from "vitest";
 import "../test/setup";
@@ -8,6 +14,7 @@ import { NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
 import {
   DatabaseUpgradeBlockedError,
+  deleteSlateDatabase,
   openSlateDatabase,
 } from "../storage/database";
 import { ConflictPanel } from "./conflict-panel";
@@ -15,7 +22,9 @@ import {
   BrowserSyncTransport,
   StoragePersistenceStatus,
   SyncProvider,
+  type SyncServices,
   UpdateBanner,
+  useSyncServices,
 } from "./sync-provider";
 
 const conflict = {
@@ -30,6 +39,20 @@ const conflict = {
 
 function literalValue(name: string): string | null | undefined {
   return screen.getByRole("region", { name }).querySelector("pre")?.textContent;
+}
+
+let capturedSyncServices: SyncServices | null = null;
+
+function RecoveryProbe() {
+  const services = useSyncServices();
+  capturedSyncServices = services;
+  return (
+    <output aria-label="復旧編集">
+      {services?.staleRecoveries
+        ?.map((recovery) => `${recovery.requestedPath}:${recovery.content}`)
+        .join("|") ?? "none"}
+    </output>
+  );
 }
 
 function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
@@ -224,6 +247,224 @@ describe("SyncProvider", () => {
     expect(await screen.findByText("同期サービス準備完了")).toBeVisible();
     expect(attempts).toBe(2);
     view.unmount();
+  });
+
+  test("restores persisted stale-path claims and counts them as pending update work", async () => {
+    const databaseName = `slate-provider-stale-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    await database.put("settings", {
+      key: "mutationClaim:draft:note.md",
+      value: {
+        claimId: "draft:note.md",
+        kind: "draft",
+        requestedPath: "note.md",
+        effectivePath: "note.md",
+        baseRevision: "revision-1",
+        errorCode: "stale_mutation_path",
+        payload: {
+          path: "note.md",
+          revision: 2,
+          baseRevision: "revision-1",
+          content: "literal restored after restart",
+          updatedAt: 2,
+        },
+      },
+    });
+    database.close();
+    const worker = { postMessage: vi.fn() };
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({
+          waiting: worker,
+          addEventListener: vi.fn(),
+        }),
+      },
+    });
+    const view = render(
+      <SyncProvider
+        api={transportApi(async () => Promise.reject())}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+
+    expect(
+      await screen.findByRole("status", { name: "復旧編集" }),
+    ).toHaveTextContent("note.md:literal restored after restart");
+    expect(
+      await screen.findByRole("button", { name: "更新を適用" }),
+    ).toBeDisabled();
+
+    view.unmount();
+    await deleteSlateDatabase(databaseName);
+  });
+
+  test("reapplies, copies, and discards stale claims while retaining a failed recovery", async () => {
+    const databaseName = `slate-provider-recovery-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    const draftClaim = (path: string, content: string) => ({
+      claimId: `draft:${path}`,
+      kind: "draft" as const,
+      requestedPath: path,
+      effectivePath: path,
+      baseRevision: "revision-1",
+      errorCode: "stale_mutation_path" as const,
+      payload: {
+        path,
+        revision: 2,
+        baseRevision: "revision-1",
+        content,
+        updatedAt: 2,
+      },
+    });
+    for (const [path, content] of [
+      ["reapply.md", "reapply literal"],
+      ["copy.md", "copy literal"],
+      ["failed.md", "failed literal"],
+    ] as const) {
+      await database.put("settings", {
+        key: `mutationClaim:draft:${path}`,
+        value: draftClaim(path, content),
+      });
+    }
+    await database.put("settings", {
+      key: "mutationClaim:pending:discard-operation",
+      value: {
+        claimId: "discard-operation",
+        kind: "pending",
+        requestedPath: "discard.md",
+        effectivePath: "discard.md",
+        baseRevision: "revision-1",
+        errorCode: "stale_mutation_path",
+        payload: {
+          operationId: "discard-operation",
+          path: "discard.md",
+          baseRevision: "revision-1",
+          content: "discard literal",
+          createdAt: 2,
+        },
+      },
+    });
+    database.close();
+    const saveRequests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const baseApi = transportApi(async (request) => {
+      saveRequests.push(request);
+      return {
+        operationId: request.operationId,
+        kind: "save",
+        path: request.path,
+        replayed: false,
+        warnings: [],
+        revision: "saved-revision",
+      };
+    });
+    const api: BrowserApi = {
+      ...baseApi,
+      createFile: async (request) => {
+        if (request.path === "failed-copy.md") {
+          throw new Error("copy failed");
+        }
+        return baseApi.createFile(request);
+      },
+    };
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      },
+    });
+    capturedSyncServices = null;
+    const view = render(
+      <SyncProvider
+        api={api}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(4),
+    );
+    const services = capturedSyncServices as SyncServices | null;
+    if (!services) throw new Error("sync services unavailable");
+
+    let reapplied:
+      | Awaited<ReturnType<SyncServices["recoverStaleMutation"]>>
+      | undefined;
+    await act(async () => {
+      reapplied = await services.recoverStaleMutation({
+        claimId: "draft:reapply.md",
+        kind: "draft",
+        mode: "reapply",
+        destinationPath: "current.md",
+      });
+    });
+    expect(reapplied).toMatchObject({
+      path: "current.md",
+      content: "reapply literal",
+      revision: "saved-revision",
+    });
+    expect(saveRequests).toEqual([
+      expect.objectContaining({
+        path: "current.md",
+        content: "reapply literal",
+      }),
+    ]);
+
+    let copied:
+      | Awaited<ReturnType<SyncServices["recoverStaleMutation"]>>
+      | undefined;
+    await act(async () => {
+      copied = await services.recoverStaleMutation({
+        claimId: "draft:copy.md",
+        kind: "draft",
+        mode: "copy",
+        destinationPath: "copied.md",
+      });
+    });
+    expect(copied).toMatchObject({
+      path: "copied.md",
+      content: "copy literal",
+      revision: "server-2",
+    });
+
+    await expect(
+      services.recoverStaleMutation({
+        claimId: "draft:failed.md",
+        kind: "draft",
+        mode: "copy",
+        destinationPath: "failed-copy.md",
+      }),
+    ).rejects.toThrow("copy failed");
+    await act(async () => {
+      await services.discardStaleMutation("discard-operation", "pending");
+    });
+
+    const reopened = await openSlateDatabase(databaseName);
+    const staleClaims = (await reopened.getAll("settings")).filter(
+      (record) =>
+        record.key.startsWith("mutationClaim:") &&
+        typeof record.value === "object" &&
+        record.value.errorCode === "stale_mutation_path",
+    );
+    expect(staleClaims).toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({
+          payload: expect.objectContaining({ content: "failed literal" }),
+        }),
+      }),
+    ]);
+    reopened.close();
+    view.unmount();
+    await deleteSlateDatabase(databaseName);
   });
 });
 
