@@ -1119,6 +1119,32 @@ describe("SyncEngine", () => {
       content: "literal",
       confirmationRequired: true,
     });
+    const existingReplica = {
+      path: operation.path,
+      kind: "html" as const,
+      revision: "old-replica-revision",
+      size: 41,
+      synced: true,
+      lastAccessed: 1234,
+      onlineOnly: false,
+      entryType: "file" as const,
+      hidden: true,
+    };
+    const receiptKey: `syncOperationOutcome:${string}` = `syncOperationOutcome:${operation.operationId}`;
+    const existingReceiptValue = JSON.stringify({
+      operationId: "unrelated-completed-operation",
+      path: "old.md",
+      revision: "old-receipt-revision",
+      operationFingerprint:
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    });
+    await Promise.all([
+      database?.put("replica", existingReplica),
+      database?.put("settings", {
+        key: receiptKey,
+        value: existingReceiptValue,
+      }),
+    ]);
 
     await expect(
       engine.synchronizeOperation(operation.operationId),
@@ -1136,12 +1162,13 @@ describe("SyncEngine", () => {
     expect(
       await database?.get("pendingOperations", operation.operationId),
     ).toEqual(operation);
-    expect(
-      await database?.get(
-        "settings",
-        `syncOperationOutcome:${operation.operationId}`,
-      ),
-    ).toBeUndefined();
+    expect
+      .soft(await database?.get("replica", operation.path))
+      .toEqual(existingReplica);
+    expect.soft(await database?.get("settings", receiptKey)).toEqual({
+      key: receiptKey,
+      value: existingReceiptValue,
+    });
 
     digest.mockRestore();
     await expect(
