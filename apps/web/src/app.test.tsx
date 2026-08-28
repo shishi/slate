@@ -409,6 +409,50 @@ describe("App", () => {
     expect(screen.getByText("保存エラー")).toBeVisible();
   });
 
+  test.each([
+    ["number", 123],
+    ["object", { value: "revision-2" }],
+  ] as const)(
+    "rejects a runtime %s revision returned to normal autosave",
+    async (_kind, malformedRevision) => {
+      vi.useFakeTimers();
+      const api = createApi({
+        saveText: async (request) =>
+          ({
+            ...operationResult(
+              request.operationId,
+              "save",
+              request.path,
+              "placeholder",
+            ),
+            revision: malformedRevision,
+          }) as unknown as Awaited<ReturnType<BrowserApi["saveText"]>>,
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      const view = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      );
+      if (!view) throw new Error("CodeMirror EditorView was not created");
+      act(() => {
+        view.dispatch({
+          changes: {
+            from: 0,
+            to: view.state.doc.length,
+            insert: "runtime malformed revision",
+          },
+        });
+      });
+
+      await act(async () => vi.advanceTimersByTime(500));
+
+      expect(screen.getByText("保存エラー")).toBeVisible();
+      expect(view.state.doc.toString()).toBe("runtime malformed revision");
+    },
+  );
+
   test("blocks Trash during conflict and explicitly overwrites from the latest revision", async () => {
     vi.useFakeTimers();
     const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
@@ -489,6 +533,73 @@ describe("App", () => {
     expect(view.state.doc.toString()).toBe("local retained");
     expect(screen.getByText("同期済み")).toBeVisible();
   });
+
+  test.each([
+    ["number", 123],
+    ["object", { value: "revision-3" }],
+  ] as const)(
+    "rejects a runtime %s revision returned by conflict overwrite",
+    async (_kind, malformedRevision) => {
+      vi.useFakeTimers();
+      let saves = 0;
+      let reads = 0;
+      const api = createApi({
+        readFile: async () => {
+          reads += 1;
+          return {
+            kind: "text",
+            content: reads === 1 ? "initial" : "server latest",
+            revision: reads === 1 ? "revision-1" : "revision-2",
+            size: 13,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          };
+        },
+        saveText: async (request) => {
+          saves += 1;
+          if (saves === 1) throw { status: 409 };
+          return {
+            ...operationResult(
+              request.operationId,
+              "save",
+              request.path,
+              "placeholder",
+            ),
+            revision: malformedRevision,
+          } as unknown as Awaited<ReturnType<BrowserApi["saveText"]>>;
+        },
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      const view = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      );
+      if (!view) throw new Error("CodeMirror EditorView was not created");
+      act(() => {
+        view.dispatch({
+          changes: {
+            from: 0,
+            to: view.state.doc.length,
+            insert: "local conflict retained",
+          },
+        });
+      });
+      await act(async () => vi.advanceTimersByTime(500));
+      await settleEffects();
+
+      fireEvent.click(screen.getByRole("button", { name: "ローカル版を保持" }));
+      await settleEffects();
+
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "ローカル版を保存できませんでした。",
+      );
+      expect(screen.getByText("競合")).toBeVisible();
+      expect(view.state.doc.toString()).toBe("local conflict retained");
+    },
+  );
 
   test("retains edits made while a conflict overwrite is in flight", async () => {
     vi.useFakeTimers();

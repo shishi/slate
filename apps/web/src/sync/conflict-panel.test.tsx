@@ -2338,6 +2338,11 @@ describe("BrowserSyncTransport", () => {
     ["path", { path: "different.md" }],
     ["missing revision", { revision: undefined }],
     ["empty revision", { revision: "" }],
+    ["numeric revision", { revision: 123 as unknown as string }],
+    [
+      "object revision",
+      { revision: { value: "server-2" } as unknown as string },
+    ],
   ] as const)(
     "rejects a successful response with mismatched %s",
     async (_field, mismatch) => {

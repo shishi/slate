@@ -346,7 +346,10 @@ export function App({
         baseRevision: revision,
         content: value,
       });
-      if (!result.revision) throw new Error("missing_saved_revision");
+      const savedRevision = result.revision;
+      if (typeof savedRevision !== "string" || savedRevision.length === 0) {
+        throw new Error("missing_saved_revision");
+      }
       const current = currentDocumentRef.current;
       if (
         generation !== documentGenerationRef.current ||
@@ -355,7 +358,7 @@ export function App({
         current.path !== identity.path ||
         current.revision !== identity.revision
       ) {
-        return { revision: result.revision };
+        return { revision: savedRevision };
       }
       effectiveSavePathRef.current = result.path;
       if (result.path !== current.path) {
@@ -368,7 +371,7 @@ export function App({
             : current,
         );
       }
-      return { revision: result.revision };
+      return { revision: savedRevision };
     },
     [api],
   );
@@ -563,10 +566,13 @@ export function App({
         baseRevision: conflictServer.revision,
         content: localValue,
       });
-      if (!result.revision) throw new Error("missing_saved_revision");
+      const savedRevision = result.revision;
+      if (typeof savedRevision !== "string" || savedRevision.length === 0) {
+        throw new Error("missing_saved_revision");
+      }
       autosave.resolveConflict({
         value: localValue,
-        revision: result.revision,
+        revision: savedRevision,
       });
       setConflictServer(null);
     } catch (resolutionError) {

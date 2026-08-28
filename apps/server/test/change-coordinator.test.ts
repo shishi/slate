@@ -19,7 +19,12 @@ import {
   ChangeCoordinator,
   type ChangeCoordinatorOptions,
   type ChangeResult,
+  type CreateDirectoryInput,
+  type CreateFileInput,
+  type DuplicateEntryInput,
+  type MoveEntryInput,
   type SaveTextInput,
+  type TrashEntryInput,
 } from "../src/change/change-coordinator";
 import { Ledger } from "../src/storage/ledger";
 
@@ -71,6 +76,31 @@ function mutationBarrier(parties: number): () => Promise<void> {
     if (arrived === parties) release();
     await ready;
   };
+}
+
+type FingerprintRequest =
+  | { kind: "create_file"; input: CreateFileInput }
+  | { kind: "create_directory"; input: CreateDirectoryInput }
+  | { kind: "move"; input: MoveEntryInput }
+  | { kind: "duplicate"; input: DuplicateEntryInput }
+  | { kind: "trash"; input: TrashEntryInput };
+
+function runFingerprintRequest(
+  coordinator: ChangeCoordinator,
+  request: FingerprintRequest,
+): Promise<ChangeResult> {
+  switch (request.kind) {
+    case "create_file":
+      return coordinator.createFile(request.input);
+    case "create_directory":
+      return coordinator.createDirectory(request.input);
+    case "move":
+      return coordinator.moveEntry(request.input);
+    case "duplicate":
+      return coordinator.duplicateEntry(request.input);
+    case "trash":
+      return coordinator.trashEntry(request.input);
+  }
 }
 
 describe("ChangeCoordinator", () => {
@@ -209,158 +239,310 @@ describe("ChangeCoordinator", () => {
     },
   );
 
-  test.each([
+  const operationId = "kind-specific-request-identity";
+  const kindSpecificFingerprintCases: ReadonlyArray<
+    readonly [
+      string,
+      ReadonlyArray<readonly [string, string]>,
+      FingerprintRequest,
+      FingerprintRequest,
+    ]
+  > = [
     [
-      "create file",
-      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
-        await coordinator.createFile({
-          operationId: "kind-collision",
+      "create file path",
+      [],
+      {
+        kind: "create_file",
+        input: {
+          operationId,
+          path: "created-a.md",
+          content: "same\n",
+          ...audit,
+        },
+      },
+      {
+        kind: "create_file",
+        input: {
+          operationId,
+          path: "created-b.md",
+          content: "same\n",
+          ...audit,
+        },
+      },
+    ],
+    [
+      "create file content presence",
+      [],
+      {
+        kind: "create_file",
+        input: { operationId, path: "created.md", ...audit },
+      },
+      {
+        kind: "create_file",
+        input: { operationId, path: "created.md", content: "", ...audit },
+      },
+    ],
+    [
+      "create file content",
+      [],
+      {
+        kind: "create_file",
+        input: {
+          operationId,
           path: "created.md",
           content: "first\n",
           ...audit,
-        });
-        await expect(
-          coordinator.createFile({
-            operationId: "kind-collision",
-            path: "created.md",
-            content: "different\n",
-            ...audit,
-          }),
-        ).rejects.toMatchObject({ code: "operation_id_conflict" });
-        expect(await Bun.file(join(vaultRoot, "created.md")).text()).not.toBe(
-          "different\n",
+        },
+      },
+      {
+        kind: "create_file",
+        input: {
+          operationId,
+          path: "created.md",
+          content: "second\n",
+          ...audit,
+        },
+      },
+    ],
+    [
+      "create directory path",
+      [],
+      {
+        kind: "create_directory",
+        input: { operationId, path: "directory-a", ...audit },
+      },
+      {
+        kind: "create_directory",
+        input: { operationId, path: "directory-b", ...audit },
+      },
+    ],
+    [
+      "move source path",
+      [["move-source.md", "move source\n"]],
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "move-source.md",
+          destinationPath: "moved.md",
+          ...audit,
+        },
+      },
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "other-source.md",
+          destinationPath: "moved.md",
+          ...audit,
+        },
+      },
+    ],
+    [
+      "move destination path",
+      [["move-source.md", "move source\n"]],
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "move-source.md",
+          destinationPath: "moved-a.md",
+          ...audit,
+        },
+      },
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "move-source.md",
+          destinationPath: "moved-b.md",
+          ...audit,
+        },
+      },
+    ],
+    [
+      "move base revision presence",
+      [["move-source.md", "move source\n"]],
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "move-source.md",
+          destinationPath: "moved.md",
+          ...audit,
+        },
+      },
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "move-source.md",
+          destinationPath: "moved.md",
+          baseRevision: revision("move source\n"),
+          ...audit,
+        },
+      },
+    ],
+    [
+      "move base revision",
+      [["move-source.md", "move source\n"]],
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "move-source.md",
+          destinationPath: "moved.md",
+          baseRevision: revision("move source\n"),
+          ...audit,
+        },
+      },
+      {
+        kind: "move",
+        input: {
+          operationId,
+          sourcePath: "move-source.md",
+          destinationPath: "moved.md",
+          baseRevision: revision("different\n"),
+          ...audit,
+        },
+      },
+    ],
+    [
+      "duplicate source path",
+      [["duplicate-source.html", "duplicate source\n"]],
+      {
+        kind: "duplicate",
+        input: {
+          operationId,
+          sourcePath: "duplicate-source.html",
+          destinationPath: "copy.html",
+          ...audit,
+        },
+      },
+      {
+        kind: "duplicate",
+        input: {
+          operationId,
+          sourcePath: "other-source.html",
+          destinationPath: "copy.html",
+          ...audit,
+        },
+      },
+    ],
+    [
+      "duplicate destination path",
+      [["duplicate-source.html", "duplicate source\n"]],
+      {
+        kind: "duplicate",
+        input: {
+          operationId,
+          sourcePath: "duplicate-source.html",
+          destinationPath: "copy-a.html",
+          ...audit,
+        },
+      },
+      {
+        kind: "duplicate",
+        input: {
+          operationId,
+          sourcePath: "duplicate-source.html",
+          destinationPath: "copy-b.html",
+          ...audit,
+        },
+      },
+    ],
+    [
+      "trash path",
+      [["trash-source.md", "trash source\n"]],
+      {
+        kind: "trash",
+        input: { operationId, path: "trash-source.md", ...audit },
+      },
+      {
+        kind: "trash",
+        input: { operationId, path: "other-source.md", ...audit },
+      },
+    ],
+    [
+      "trash base revision presence",
+      [["trash-source.md", "trash source\n"]],
+      {
+        kind: "trash",
+        input: { operationId, path: "trash-source.md", ...audit },
+      },
+      {
+        kind: "trash",
+        input: {
+          operationId,
+          path: "trash-source.md",
+          baseRevision: revision("trash source\n"),
+          ...audit,
+        },
+      },
+    ],
+    [
+      "trash base revision",
+      [["trash-source.md", "trash source\n"]],
+      {
+        kind: "trash",
+        input: {
+          operationId,
+          path: "trash-source.md",
+          baseRevision: revision("trash source\n"),
+          ...audit,
+        },
+      },
+      {
+        kind: "trash",
+        input: {
+          operationId,
+          path: "trash-source.md",
+          baseRevision: revision("different\n"),
+          ...audit,
+        },
+      },
+    ],
+  ];
+
+  test.each(kindSpecificFingerprintCases)(
+    "rejects a completed operation ID when only its %s changes",
+    async (_field, files, first, second) => {
+      await withCoordinator(async ({ coordinator, vaultRoot }) => {
+        await Promise.all(
+          files.map(([path, content]) =>
+            writeFile(join(vaultRoot, path), content),
+          ),
         );
-      },
-    ],
-    [
-      "create directory",
-      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
-        await coordinator.createDirectory({
-          operationId: "kind-collision",
-          path: "first-directory",
-          ...audit,
-        });
+        await runFingerprintRequest(coordinator, first);
+
         await expect(
-          coordinator.createDirectory({
-            operationId: "kind-collision",
-            path: "second-directory",
-            ...audit,
-          }),
+          runFingerprintRequest(coordinator, second),
         ).rejects.toMatchObject({ code: "operation_id_conflict" });
-        expect(
-          await Bun.file(join(vaultRoot, "second-directory")).exists(),
-        ).toBe(false);
-      },
-    ],
-    [
-      "move",
-      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
-        await Promise.all([
-          writeFile(join(vaultRoot, "move-first.md"), "first\n"),
-          writeFile(join(vaultRoot, "move-second.md"), "second\n"),
-        ]);
-        await coordinator.moveEntry({
-          operationId: "kind-collision",
-          sourcePath: "move-first.md",
-          destinationPath: "moved-first.md",
-          baseRevision: revision("first\n"),
-          ...audit,
-        });
-        await expect(
-          coordinator.moveEntry({
-            operationId: "kind-collision",
-            sourcePath: "move-second.md",
-            destinationPath: "moved-second.md",
-            baseRevision: revision("older\n"),
-            ...audit,
-          }),
-        ).rejects.toMatchObject({ code: "operation_id_conflict" });
-        expect(await Bun.file(join(vaultRoot, "move-second.md")).text()).toBe(
-          "second\n",
-        );
-      },
-    ],
-    [
-      "duplicate",
-      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
-        await Promise.all([
-          writeFile(join(vaultRoot, "duplicate-first.html"), "first\n"),
-          writeFile(join(vaultRoot, "duplicate-second.html"), "second\n"),
-        ]);
-        await coordinator.duplicateEntry({
-          operationId: "kind-collision",
-          sourcePath: "duplicate-first.html",
-          destinationPath: "first-copy.html",
-          ...audit,
-        });
-        await expect(
-          coordinator.duplicateEntry({
-            operationId: "kind-collision",
-            sourcePath: "duplicate-second.html",
-            destinationPath: "second-copy.html",
-            ...audit,
-          }),
-        ).rejects.toMatchObject({ code: "operation_id_conflict" });
-        expect(
-          await Bun.file(join(vaultRoot, "second-copy.html")).exists(),
-        ).toBe(false);
-      },
-    ],
-    [
-      "trash",
-      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
-        await Promise.all([
-          writeFile(join(vaultRoot, "trash-first.md"), "first\n"),
-          writeFile(join(vaultRoot, "trash-second.md"), "second\n"),
-        ]);
-        await coordinator.trashEntry({
-          operationId: "kind-collision",
-          path: "trash-first.md",
-          baseRevision: revision("first\n"),
-          ...audit,
-        });
-        await expect(
-          coordinator.trashEntry({
-            operationId: "kind-collision",
-            path: "trash-second.md",
-            baseRevision: revision("older\n"),
-            ...audit,
-          }),
-        ).rejects.toMatchObject({ code: "operation_id_conflict" });
-        expect(await Bun.file(join(vaultRoot, "trash-second.md")).text()).toBe(
-          "second\n",
-        );
-      },
-    ],
-    [
-      "cross-kind",
-      async (coordinator: ChangeCoordinator, vaultRoot: string) => {
-        await coordinator.createDirectory({
-          operationId: "kind-collision",
-          path: "directory",
-          ...audit,
-        });
-        await expect(
-          coordinator.createFile({
-            operationId: "kind-collision",
-            path: "cross-kind.md",
-            content: "must not be created\n",
-            ...audit,
-          }),
-        ).rejects.toMatchObject({ code: "operation_id_conflict" });
-        expect(await Bun.file(join(vaultRoot, "cross-kind.md")).exists()).toBe(
-          false,
-        );
-      },
-    ],
-  ] as const)(
-    "rejects a completed operation ID reused by a different %s request",
-    async (_kind, run) => {
-      await withCoordinator(({ coordinator, vaultRoot }) =>
-        run(coordinator, vaultRoot),
-      );
+      });
     },
   );
+
+  test("rejects a completed operation ID reused across mutation kinds", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await coordinator.createDirectory({
+        operationId,
+        path: "directory",
+        ...audit,
+      });
+
+      await expect(
+        coordinator.createFile({
+          operationId,
+          path: "cross-kind.md",
+          content: "must not be created\n",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_id_conflict" });
+      expect(await Bun.file(join(vaultRoot, "cross-kind.md")).exists()).toBe(
+        false,
+      );
+    });
+  });
 
   test("fails closed when a completed legacy operation has no request fingerprint", async () => {
     await withCoordinator(async ({ coordinator, ledger }) => {
@@ -399,57 +581,195 @@ describe("ChangeCoordinator", () => {
     });
   });
 
-  test("does not false-save a different same-ID request across the real coordinator transport boundary", async () => {
-    await withCoordinator(async ({ coordinator, vaultRoot }) => {
-      await writeFile(join(vaultRoot, "transport.md"), "base\n");
+  test("maps an actual Hono same-ID 409 to a durable browser conflict", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      const path = "transport.md";
+      const baseContent = "base\n";
+      const firstContent = "first\n";
+      const secondContent = "second exact <>&\n";
+      await writeFile(join(vaultRoot, path), baseContent);
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+      const fakeIndexedDbModulePath = "fake-indexeddb/auto";
+      const browserClientModulePath = "../../web/src/api/client.ts";
+      const databaseModulePath = "../../web/src/storage/database.ts";
+      const engineModulePath = "../../web/src/sync/sync-engine.ts";
       const transportModulePath = "../../web/src/sync/sync-provider.tsx";
-      const { BrowserSyncTransport } = (await import(transportModulePath)) as {
-        BrowserSyncTransport: new (api: {
-          saveText(request: SaveTextInput): Promise<ChangeResult>;
+      type IntegrationOperation = {
+        operationId: string;
+        path: string;
+        baseRevision: string;
+        content: string;
+        createdAt: number;
+      };
+      type IntegrationDatabase = {
+        get(
+          store: "conflicts" | "pendingOperations",
+          key: string,
+        ): Promise<unknown>;
+        close(): void;
+      };
+      type IntegrationVault = {
+        files: Map<string, Uint8Array>;
+        read(path: string): Promise<Uint8Array | undefined>;
+        write(path: string, content: Uint8Array): Promise<void>;
+        list(): Promise<string[]>;
+        remove(path: string): Promise<void>;
+      };
+      await import(fakeIndexedDbModulePath);
+      const { browserApi } = (await import(browserClientModulePath)) as {
+        browserApi: unknown;
+      };
+      const { openSlateDatabase, deleteSlateDatabase } = (await import(
+        databaseModulePath
+      )) as {
+        openSlateDatabase(name: string): Promise<IntegrationDatabase>;
+        deleteSlateDatabase(name: string): Promise<void>;
+      };
+      const { SyncEngine } = (await import(engineModulePath)) as {
+        SyncEngine: new (options: {
+          database: IntegrationDatabase;
+          vault: IntegrationVault;
+          transport: unknown;
+          requestPersistence: () => Promise<boolean>;
         }) => {
-          save(operation: {
-            operationId: string;
-            path: string;
-            baseRevision: string;
-            content: string;
-            createdAt: number;
-          }): Promise<unknown>;
+          enqueue(
+            operation: IntegrationOperation,
+          ): Promise<IntegrationOperation>;
+          synchronize(): Promise<void>;
+          resolveConflict(
+            operationId: string,
+            choice: "local" | "server",
+          ): Promise<IntegrationOperation | undefined>;
         };
       };
-      const serverErrors: string[] = [];
-      const transport = new BrowserSyncTransport({
-        saveText: async (request) => {
-          try {
-            return await coordinator.saveText(request);
-          } catch (error) {
-            if (error && typeof error === "object" && "code" in error) {
-              serverErrors.push(String(error.code));
-            }
-            throw error;
-          }
-        },
-      });
-      const first = {
-        operationId: "cross-layer-id",
-        path: "transport.md",
-        baseRevision: revision("base\n"),
-        content: "first\n",
-        createdAt: 1,
+      const { BrowserSyncTransport } = (await import(transportModulePath)) as {
+        BrowserSyncTransport: new (
+          api: unknown,
+        ) => {
+          save(operation: IntegrationOperation): Promise<unknown>;
+        };
       };
+      const databaseName = `slate-hono-browser-conflict-${crypto.randomUUID()}`;
+      const originalFetch = globalThis.fetch;
+      const saveResponses: Array<{ status: number; body: unknown }> = [];
+      let database: IntegrationDatabase | undefined;
+      try {
+        globalThis.fetch = (async (
+          input: Parameters<typeof fetch>[0],
+          init: Parameters<typeof fetch>[1],
+        ) => {
+          const rawUrl =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          const url = new URL(rawUrl, "http://slate.test");
+          const response = await app.request(
+            `${url.pathname}${url.search}`,
+            init,
+          );
+          if (url.pathname === "/api/v1/operations/save") {
+            saveResponses.push({
+              status: response.status,
+              body: await response.clone().json(),
+            });
+          }
+          return response;
+        }) as unknown as typeof fetch;
+        database = await openSlateDatabase(databaseName);
+        const files = new Map<string, Uint8Array>();
+        const vault: IntegrationVault = {
+          files,
+          read: async (filePath) => files.get(filePath)?.slice(),
+          write: async (filePath, content) => {
+            files.set(filePath, content.slice());
+          },
+          list: async () => [...files.keys()].sort(),
+          remove: async (filePath) => {
+            files.delete(filePath);
+          },
+        };
+        const transport = new BrowserSyncTransport(browserApi);
+        const engine = new SyncEngine({
+          database,
+          vault,
+          transport,
+          requestPersistence: async () => true,
+        });
+        const first: IntegrationOperation = {
+          operationId: "cross-http-layer-id",
+          path,
+          baseRevision: revision(baseContent),
+          content: firstContent,
+          createdAt: 1,
+        };
+        await engine.enqueue(first);
+        await engine.synchronize();
 
-      await expect(transport.save(first)).resolves.toMatchObject({
-        status: "saved",
-      });
-      await expect(
-        transport.save({ ...first, content: "replacement\n", createdAt: 2 }),
-      ).resolves.toEqual({ status: "failed", kind: "protocol" });
-      await expect(transport.save(first)).resolves.toMatchObject({
-        status: "saved",
-      });
-      expect(serverErrors).toEqual(["operation_id_conflict"]);
-      expect(
-        await Bun.file(join(vaultRoot, "transport.md")).text(),
-      ).not.toContain("replacement");
+        const second: IntegrationOperation = {
+          ...first,
+          content: secondContent,
+          createdAt: 2,
+        };
+        await engine.enqueue(second);
+        await engine.synchronize();
+
+        expect(saveResponses[1]).toEqual({
+          status: 409,
+          body: { code: "operation_id_conflict" },
+        });
+        const conflict = (await database.get("conflicts", first.operationId)) as
+          | {
+              localValue: string;
+              serverValue: string;
+              serverRevision: string;
+            }
+          | undefined;
+        expect(conflict).toMatchObject({ localValue: secondContent });
+        expect(new TextDecoder().decode(await vault.read(path))).toBe(
+          secondContent,
+        );
+
+        const replacement = await engine.resolveConflict(
+          first.operationId,
+          "local",
+        );
+        expect(replacement).toMatchObject({
+          path,
+          baseRevision: conflict?.serverRevision,
+          content: secondContent,
+        });
+        expect(replacement?.operationId).not.toBe(first.operationId);
+        expect(
+          await database.get(
+            "pendingOperations",
+            replacement?.operationId ?? "missing",
+          ),
+        ).toEqual(replacement);
+
+        await expect(transport.save(first)).resolves.toMatchObject({
+          status: "saved",
+        });
+        expect(saveResponses[2]).toMatchObject({
+          status: 200,
+          body: { replayed: true },
+        });
+      } finally {
+        globalThis.fetch = originalFetch;
+        database?.close();
+        await deleteSlateDatabase(databaseName);
+      }
     });
   });
 

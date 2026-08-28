@@ -476,7 +476,8 @@ export class BrowserSyncTransport implements SyncTransport {
       result.operationId !== operation.operationId ||
       result.kind !== "save" ||
       result.path !== operation.path ||
-      !result.revision
+      typeof result.revision !== "string" ||
+      result.revision.length === 0
     ) {
       return { status: "failed", kind: "protocol" };
     }
