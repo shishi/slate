@@ -286,6 +286,7 @@ async function isReceiptForOperation(
 ): Promise<boolean> {
   return (
     receipt.operationId === operation.operationId &&
+    receipt.path === operation.path &&
     receipt.operationFingerprint !== undefined &&
     receipt.operationFingerprint ===
       (await operationIdentityFingerprint(operation))
@@ -605,8 +606,6 @@ export class SyncEngine {
     this.#update({ status: "syncing", pendingCount: pending.length });
 
     for (const operation of pending) {
-      const operationFingerprint =
-        await operationIdentityFingerprint(operation);
       let result: SaveResult;
       try {
         result = await this.#transport.save(operation);
@@ -672,6 +671,22 @@ export class SyncEngine {
           await transaction.done;
         });
         continue;
+      }
+
+      let operationFingerprint: string;
+      try {
+        operationFingerprint = await operationIdentityFingerprint(operation);
+      } catch {
+        this.#operationOutcomes.set(operation.operationId, {
+          operation,
+          outcome: {
+            status: "retryable",
+            operationId: operation.operationId,
+            kind: "deferred",
+          },
+        });
+        this.#update({ status: "save_error" });
+        return;
       }
 
       await this.#mutationGate.runExclusive(async () => {

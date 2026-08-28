@@ -88,6 +88,7 @@ async function createEngine(options: {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   database?.close();
   database = undefined;
@@ -182,6 +183,55 @@ describe("SyncEngine", () => {
     },
   );
 
+  test("does not accept an exact fingerprint when the receipt path differs", async () => {
+    const attempts: SyncOperation[] = [];
+    const { engine } = await createEngine({
+      remote: transport({
+        save: async (operation) => {
+          attempts.push(operation);
+          return { status: "failed", kind: "network" };
+        },
+      }),
+    });
+    const operation = {
+      operationId: "receipt-path-mismatch",
+      path: "expected.md",
+      baseRevision: "server-1",
+      content: "exact literal",
+      createdAt: 1,
+      confirmationRequired: true,
+    };
+    await database?.put("pendingOperations", operation);
+    await database?.put("settings", {
+      key: "syncOperationOutcome:receipt-path-mismatch",
+      value: JSON.stringify({
+        operationId: operation.operationId,
+        path: "wrong.md",
+        revision: "wrong-2",
+        operationFingerprint:
+          "87831b35a390cca0bbb9d6bf22eb380be610bdbefae45feedf82ee93d5bb8586",
+      }),
+    });
+
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toEqual({
+      status: "retryable",
+      operationId: operation.operationId,
+      kind: "network",
+    });
+    expect(attempts).toEqual([operation]);
+    expect(
+      await database?.get("pendingOperations", operation.operationId),
+    ).toEqual(operation);
+    await expect(
+      engine.operationOutcome(operation.operationId),
+    ).resolves.toEqual({
+      status: "pending",
+      operationId: operation.operationId,
+    });
+  });
+
   test("caps a continuously extended synchronization flight at four passes and leaves residual work retryable", async () => {
     const attempts: string[] = [];
     let engine!: SyncEngine;
@@ -227,6 +277,7 @@ describe("SyncEngine", () => {
   });
 
   test("returns an operation-ID-specific saved outcome after confirmed remote persistence", async () => {
+    const digest = vi.spyOn(crypto.subtle, "digest");
     const { engine } = await createEngine({ remote: transport() });
     const operation = await engine.enqueue({
       operationId: "confirmed-save",
@@ -263,6 +314,7 @@ describe("SyncEngine", () => {
       operationFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     expect(parsedReceipt).not.toHaveProperty("content");
+    expect(digest).toHaveBeenCalledTimes(2);
   });
 
   test.each([
@@ -915,6 +967,7 @@ describe("SyncEngine", () => {
     const saveStarted = Promise.withResolvers<void>();
     const releaseSave = Promise.withResolvers<void>();
     let attempts = 0;
+    const digest = vi.spyOn(crypto.subtle, "digest");
     const operation = {
       operationId: "cross-engine-persisted-outcome",
       path: "note.md",
@@ -964,6 +1017,7 @@ describe("SyncEngine", () => {
         revision: "server-2",
       });
       expect(attempts).toBe(1);
+      expect(digest).toHaveBeenCalledTimes(3);
     } finally {
       releaseSave.resolve();
       firstDatabase.close();
@@ -1016,6 +1070,7 @@ describe("SyncEngine", () => {
   ])(
     "returns an explicit $name outcome without guessing from aggregate state",
     async ({ name, save, expected }) => {
+      const digest = vi.spyOn(crypto.subtle, "digest");
       const { engine } = await createEngine({ remote: transport({ save }) });
       const operation = await engine.enqueue({
         operationId: `confirmed-${name}`,
@@ -1040,8 +1095,68 @@ describe("SyncEngine", () => {
           await database?.get("conflicts", operation.operationId),
         ).toMatchObject({ localValue: "literal" });
       }
+      expect(digest).not.toHaveBeenCalled();
     },
   );
+
+  test("keeps a remotely saved operation retryable when fingerprinting fails", async () => {
+    const attempts: SyncOperation[] = [];
+    const digest = vi
+      .spyOn(crypto.subtle, "digest")
+      .mockRejectedValueOnce(new Error("digest unavailable"));
+    const { engine } = await createEngine({
+      remote: transport({
+        save: async (operation) => {
+          attempts.push(operation);
+          return { status: "saved", revision: "server-2" };
+        },
+      }),
+    });
+    const operation = await engine.enqueue({
+      operationId: "digest-retry",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "literal",
+      confirmationRequired: true,
+    });
+
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toEqual({
+      status: "retryable",
+      operationId: operation.operationId,
+      kind: "deferred",
+    });
+    expect(digest).toHaveBeenCalledTimes(1);
+    expect(attempts).toEqual([operation]);
+    expect(engine.state).toMatchObject({
+      status: "save_error",
+      pendingCount: 1,
+    });
+    expect(
+      await database?.get("pendingOperations", operation.operationId),
+    ).toEqual(operation);
+    expect(
+      await database?.get(
+        "settings",
+        `syncOperationOutcome:${operation.operationId}`,
+      ),
+    ).toBeUndefined();
+
+    digest.mockRestore();
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toEqual({
+      status: "saved",
+      operationId: operation.operationId,
+      path: operation.path,
+      revision: "server-2",
+    });
+    expect(attempts).toEqual([operation, operation]);
+    expect(
+      await database?.get("pendingOperations", operation.operationId),
+    ).toBeUndefined();
+  });
 
   test("single-flights concurrent synchronize calls on one engine", async () => {
     const { engine } = await createEngine({
