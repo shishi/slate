@@ -482,11 +482,16 @@ export class BrowserSyncTransport implements SyncTransport {
       result.kind !== "save" ||
       result.path !== operation.path ||
       typeof result.revision !== "string" ||
-      result.revision.length === 0
+      result.revision.length === 0 ||
+      typeof result.content !== "string"
     ) {
       return { status: "failed", kind: "protocol" };
     }
-    return { status: "saved", revision: result.revision };
+    return {
+      status: "saved",
+      revision: result.revision,
+      content: result.content,
+    };
   }
 }
 
@@ -841,6 +846,7 @@ async function fetchAndCacheCoherently<T>(
 function operationResult(
   request: Parameters<BrowserApi["saveText"]>[0],
   revision: string,
+  content = request.content,
 ): OperationResult {
   return {
     operationId: request.operationId,
@@ -849,6 +855,7 @@ function operationResult(
     replayed: false,
     warnings: [],
     revision,
+    content,
   };
 }
 
@@ -966,11 +973,22 @@ export function createOfflineApi(
         throw new Error("sync_save_failed");
       }
       const saved = settled;
+      const persistedContent =
+        saved.content === undefined ? await vault.read(saved.path) : undefined;
+      const savedContent =
+        saved.content ??
+        (persistedContent === undefined
+          ? request.content
+          : decoder.decode(persistedContent));
       await engine.retireOperationOutcome(request.operationId);
       if (saved.path !== request.path) {
         await database.delete("drafts", saved.path);
       }
-      return operationResult({ ...request, path: saved.path }, saved.revision);
+      return operationResult(
+        { ...request, path: saved.path },
+        saved.revision,
+        savedContent,
+      );
     },
     moveEntry: async (request) => {
       await reconcileMoveIntents(remote, database, vault, mutationGate);

@@ -35,6 +35,29 @@ function Harness({ save, enabled = true }: { save: Save; enabled?: boolean }) {
   );
 }
 
+function CanonicalHarness({ save }: { save: Save }) {
+  const [value, setValue] = useState("initial");
+  const autosave = useLogicalAutosave({
+    value,
+    revision: "revision-1",
+    enabled: true,
+    path: "note.md",
+    save,
+    onCanonicalContent: setValue,
+  });
+
+  return (
+    <>
+      <textarea
+        aria-label="content"
+        onChange={(event) => setValue(event.currentTarget.value)}
+        value={value}
+      />
+      <output aria-label="save status">{autosave.status}</output>
+    </>
+  );
+}
+
 function ControlledHarness({
   value,
   revision,
@@ -169,6 +192,71 @@ describe("useLogicalAutosave", () => {
     expect(
       screen.getByRole("status", { name: "save status" }),
     ).toHaveTextContent("synced");
+  });
+
+  test("adopts canonical content as the saved baseline without scheduling another save", async () => {
+    const requests: AutosaveRequest[] = [];
+    render(
+      <CanonicalHarness
+        save={async (request) => {
+          requests.push(request);
+          return {
+            revision: "revision-2",
+            content:
+              "---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T00:00:00.000Z\n---\nchanged",
+          };
+        }}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("textbox", { name: "content" }), {
+      target: { value: "changed" },
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(screen.getByRole("textbox", { name: "content" })).toHaveValue(
+      "---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T00:00:00.000Z\n---\nchanged",
+    );
+    await act(async () => vi.advanceTimersByTime(2_000));
+    expect(requests).toEqual([{ value: "changed", revision: "revision-1" }]);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
+  test("does not replace a newer edit with canonical content from an in-flight save", async () => {
+    const requests: AutosaveRequest[] = [];
+    const firstSave = Promise.withResolvers<AutosaveResult>();
+    render(
+      <CanonicalHarness
+        save={(request) => {
+          requests.push(request);
+          if (requests.length === 1) return firstSave.promise;
+          return Promise.resolve({
+            revision: "revision-3",
+            content: "canonical latest",
+          });
+        }}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "content" });
+
+    fireEvent.change(input, { target: { value: "first edit" } });
+    await act(async () => vi.advanceTimersByTime(500));
+    fireEvent.change(input, { target: { value: "latest edit" } });
+    await act(async () => {
+      firstSave.resolve({
+        revision: "revision-2",
+        content: "canonical first edit",
+      });
+      await firstSave.promise;
+    });
+
+    expect(input).toHaveValue("canonical latest");
+    expect(requests).toEqual([
+      { value: "first edit", revision: "revision-1" },
+      { value: "latest edit", revision: "revision-2" },
+    ]);
   });
 
   test("resaves the old baseline when editing back to it during an in-flight save", async () => {

@@ -60,6 +60,18 @@ class QuotaVault extends MemoryVault {
   }
 }
 
+class OneCanonicalWriteFailureVault extends MemoryVault {
+  #failed = false;
+
+  override async write(path: string, content: Uint8Array) {
+    if (!this.#failed && decoder.decode(content) === "canonical server text") {
+      this.#failed = true;
+      throw new Error("local canonical write failed");
+    }
+    await super.write(path, content);
+  }
+}
+
 function transport(overrides: Partial<SyncTransport> = {}): SyncTransport {
   return {
     listEntries: async () => [],
@@ -96,6 +108,99 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("persists canonical server content and byte size before reporting a save", async () => {
+    const canonical = "canonical server text 🐈";
+    const { engine, vault } = await createEngine({
+      remote: transport({
+        save: async () => ({
+          status: "saved",
+          revision: "server-2",
+          content: canonical,
+        }),
+      }),
+    });
+    const operation = await engine.enqueue({
+      operationId: "canonical-save",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local request text",
+      confirmationRequired: true,
+    });
+
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toEqual({
+      status: "saved",
+      operationId: operation.operationId,
+      path: operation.path,
+      revision: "server-2",
+      content: canonical,
+    });
+    expect(decoder.decode(await vault.read(operation.path))).toBe(canonical);
+    expect(await database?.get("replica", operation.path)).toMatchObject({
+      revision: "server-2",
+      size: encoder.encode(canonical).byteLength,
+      synced: true,
+    });
+    expect(
+      await database?.get("pendingOperations", operation.operationId),
+    ).toBeUndefined();
+  });
+
+  test("keeps remote success retryable until canonical content is durably persisted", async () => {
+    const attempts: string[] = [];
+    const vault = new OneCanonicalWriteFailureVault();
+    const { engine } = await createEngine({
+      vault,
+      remote: transport({
+        save: async (operation) => {
+          attempts.push(operation.operationId);
+          return {
+            status: "saved",
+            revision: "server-2",
+            content: "canonical server text",
+          };
+        },
+      }),
+    });
+    const operation = await engine.enqueue({
+      operationId: "canonical-persistence-retry",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local request text",
+      confirmationRequired: true,
+    });
+
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toEqual({
+      status: "retryable",
+      operationId: operation.operationId,
+      kind: "deferred",
+    });
+    expect(
+      await database?.get("pendingOperations", operation.operationId),
+    ).toEqual(operation);
+    expect(decoder.decode(await vault.read(operation.path))).toBe(
+      "local request text",
+    );
+
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toMatchObject({
+      status: "saved",
+      operationId: operation.operationId,
+      content: "canonical server text",
+    });
+    expect(attempts).toEqual([
+      "canonical-persistence-retry",
+      "canonical-persistence-retry",
+    ]);
+    expect(decoder.decode(await vault.read(operation.path))).toBe(
+      "canonical server text",
+    );
+  });
+
   test("runs a requested follow-up pass for an operation enqueued outside the active snapshot", async () => {
     const firstSaveStarted = Promise.withResolvers<void>();
     const releaseFirstSave = Promise.withResolvers<void>();
@@ -294,6 +399,7 @@ describe("SyncEngine", () => {
       operationId: "confirmed-save",
       path: "note.md",
       revision: "server-1-next",
+      content: "literal",
     });
     expect(
       await database?.get("pendingOperations", "confirmed-save"),
@@ -367,6 +473,7 @@ describe("SyncEngine", () => {
         operationId: replacement.operationId,
         path: replacement.path,
         revision: "replacement-2",
+        content: "replacement literal",
       });
       expect(attempts).toEqual([replacement]);
     },
@@ -606,16 +713,36 @@ describe("SyncEngine", () => {
         content: "replacement literal",
         createdAt: 2,
       };
+      const existingReplica = {
+        path: original.path,
+        kind: "text" as const,
+        revision: "server-1",
+        size: 15,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file" as const,
+        hidden: false,
+      };
+      const vault = new MemoryVault();
       try {
-        await firstDatabase.put("pendingOperations", original);
+        await Promise.all([
+          firstDatabase.put("pendingOperations", original),
+          firstDatabase.put("replica", existingReplica),
+          vault.write(original.path, encoder.encode(original.content)),
+        ]);
         const engine = new SyncEngine({
           database: firstDatabase,
-          vault: new MemoryVault(),
+          vault,
           transport: transport({
             save: async () => {
               saveStarted.resolve();
               await releaseSave.promise;
-              return { status: "saved", revision: "server-2" };
+              return {
+                status: "saved",
+                revision: "server-2",
+                content: "canonical original literal",
+              };
             },
           }),
           requestPersistence: async () => true,
@@ -624,16 +751,16 @@ describe("SyncEngine", () => {
 
         const synchronize = engine.synchronize();
         await saveStarted.promise;
-        await mutationGate.runExclusive(async () => {
-          if (currentRecord === "deleted") {
+        if (currentRecord === "deleted") {
+          await mutationGate.runExclusive(async () => {
             await secondDatabase.delete(
               "pendingOperations",
               original.operationId,
             );
-          } else {
-            await secondDatabase.put("pendingOperations", replacement);
-          }
-        });
+          });
+        } else {
+          await engine.enqueue(replacement);
+        }
         releaseSave.resolve();
         await synchronize;
 
@@ -646,10 +773,12 @@ describe("SyncEngine", () => {
         expect(
           await firstDatabase.get("pendingOperations", original.operationId),
         ).toEqual(currentRecord === "deleted" ? undefined : replacement);
-        expect(await firstDatabase.get("replica", "note.md")).toMatchObject({
-          revision: "server-2",
-          synced: true,
-        });
+        expect(await firstDatabase.get("replica", "note.md")).toEqual(
+          existingReplica,
+        );
+        expect(decoder.decode(await vault.read(original.path))).toBe(
+          currentRecord === "replaced" ? replacement.content : original.content,
+        );
       } finally {
         releaseSave.resolve();
         firstDatabase.close();
@@ -1178,6 +1307,7 @@ describe("SyncEngine", () => {
       operationId: operation.operationId,
       path: operation.path,
       revision: "server-2",
+      content: "literal",
     });
     expect(attempts).toEqual([operation, operation]);
     expect(

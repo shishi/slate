@@ -718,6 +718,7 @@ describe("SyncProvider", () => {
         replayed: false,
         warnings: [],
         revision: "saved-revision",
+        content: request.content,
       };
     });
     const api: BrowserApi = {
@@ -1010,6 +1011,7 @@ describe("SyncProvider", () => {
             replayed: false,
             warnings: [],
             revision: "saved-after-restart",
+            content: request.content,
           };
         })}
         openDatabase={() => openSlateDatabase(databaseName)}
@@ -1146,6 +1148,7 @@ describe("SyncProvider", () => {
             replayed: false,
             warnings: [],
             revision: "saved-after-restart",
+            content: request.content,
           };
         })}
         openDatabase={() => openSlateDatabase(databaseName)}
@@ -1307,6 +1310,7 @@ describe("SyncProvider", () => {
             replayed: false,
             warnings: [],
             revision: "second-saved",
+            content: request.content,
           };
         })}
         openDatabase={() => openSlateDatabase(databaseName)}
@@ -1772,6 +1776,7 @@ describe("SyncProvider", () => {
             replayed: false,
             warnings: [],
             revision: "reapplied-2",
+            content: request.content,
           };
         })}
         openDatabase={() => openSlateDatabase(databaseName)}
@@ -1892,6 +1897,7 @@ describe("SyncProvider", () => {
             replayed: false,
             warnings: [],
             revision: "reapplied-2",
+            content: request.content,
           };
         })}
         openDatabase={() => openSlateDatabase(databaseName)}
@@ -2006,6 +2012,7 @@ describe("SyncProvider", () => {
             replayed: false,
             warnings: [],
             revision: `reapplied-${reapplyContents.length}`,
+            content: request.content,
           };
         })}
         openDatabase={() => openSlateDatabase(databaseName)}
@@ -2136,6 +2143,7 @@ describe("SyncProvider", () => {
             replayed: false,
             warnings: [],
             revision: "reapplied-1",
+            content: request.content,
           };
         })}
         openDatabase={() => openSlateDatabase(databaseName)}

@@ -35,7 +35,7 @@ export type EnqueueOperation = Omit<
 };
 
 export type SaveResult =
-  | { status: "saved"; revision: string }
+  | { status: "saved"; revision: string; content?: string }
   | { status: "failed"; kind: "network" | "server" | "protocol" }
   | {
       status: "conflict";
@@ -49,6 +49,7 @@ export type OperationSynchronizationOutcome =
       operationId: string;
       path: string;
       revision: string;
+      content?: string;
     }
   | { status: "conflict"; operationId: string }
   | {
@@ -527,10 +528,17 @@ export class SyncEngine {
     const after = (
       await this.#operationSnapshot(operationId, expectedOperation)
     ).outcome;
+    const explicit = this.#operationOutcomes.get(operationId);
+    if (
+      after?.status === "saved" &&
+      explicit?.outcome.status === "saved" &&
+      isSameOperationIdentity(expectedOperation, explicit.operation)
+    ) {
+      return explicit.outcome;
+    }
     if (after?.status === "saved" || after?.status === "conflict") {
       return after;
     }
-    const explicit = this.#operationOutcomes.get(operationId);
     return !explicit ||
       !isSameOperationIdentity(expectedOperation, explicit.operation)
       ? { status: "retryable", operationId, kind: "deferred" }
@@ -689,52 +697,70 @@ export class SyncEngine {
         return;
       }
 
-      await this.#mutationGate.runExclusive(async () => {
-        const current = await this.#database.get("replica", operation.path);
-        const transaction = this.#database.transaction(
-          ["replica", "pendingOperations", "settings"],
-          "readwrite",
-        );
-        const pendingOperations = transaction.objectStore("pendingOperations");
-        const currentPending = await pendingOperations.get(
-          operation.operationId,
-        );
-        const sameOperation = isSameOperationIdentity(
-          operation,
-          currentPending,
-        );
-        const requests: Array<PromiseLike<unknown>> = [
-          transaction.objectStore("replica").put({
-            path: operation.path,
-            kind: current?.kind === "html" ? "html" : "text",
-            revision: result.revision,
-            size: encoder.encode(operation.content).byteLength,
-            synced: true,
-            lastAccessed: Date.now(),
-            onlineOnly: false,
-            entryType: current?.entryType ?? "file",
-            hidden: current?.hidden,
-          }),
-        ];
-        if (sameOperation) {
-          requests.push(pendingOperations.delete(operation.operationId));
-        }
-        if (sameOperation && currentPending?.confirmationRequired === true) {
-          requests.push(
-            transaction.objectStore("settings").put({
-              key: operationOutcomeKey(operation.operationId),
-              value: JSON.stringify({
-                operationId: operation.operationId,
-                path: operation.path,
-                revision: result.revision,
-                operationFingerprint,
-              }),
-            }),
+      const canonicalContent = result.content ?? operation.content;
+      try {
+        await this.#mutationGate.runExclusive(async () => {
+          const [current, currentPending] = await Promise.all([
+            this.#database.get("replica", operation.path),
+            this.#database.get("pendingOperations", operation.operationId),
+          ]);
+          const sameOperation = isSameOperationIdentity(
+            operation,
+            currentPending,
           );
-        }
-        await Promise.all(requests);
-        await transaction.done;
-      });
+          if (!sameOperation) return;
+          await this.#vault.write(
+            operation.path,
+            encoder.encode(canonicalContent),
+          );
+          const transaction = this.#database.transaction(
+            ["replica", "pendingOperations", "settings"],
+            "readwrite",
+          );
+          const pendingOperations =
+            transaction.objectStore("pendingOperations");
+          const requests: Array<PromiseLike<unknown>> = [
+            transaction.objectStore("replica").put({
+              path: operation.path,
+              kind: current?.kind === "html" ? "html" : "text",
+              revision: result.revision,
+              size: encoder.encode(canonicalContent).byteLength,
+              synced: true,
+              lastAccessed: Date.now(),
+              onlineOnly: false,
+              entryType: current?.entryType ?? "file",
+              hidden: current?.hidden,
+            }),
+          ];
+          requests.push(pendingOperations.delete(operation.operationId));
+          if (currentPending?.confirmationRequired === true) {
+            requests.push(
+              transaction.objectStore("settings").put({
+                key: operationOutcomeKey(operation.operationId),
+                value: JSON.stringify({
+                  operationId: operation.operationId,
+                  path: operation.path,
+                  revision: result.revision,
+                  operationFingerprint,
+                }),
+              }),
+            );
+          }
+          await Promise.all(requests);
+          await transaction.done;
+        });
+      } catch {
+        this.#operationOutcomes.set(operation.operationId, {
+          operation,
+          outcome: {
+            status: "retryable",
+            operationId: operation.operationId,
+            kind: "deferred",
+          },
+        });
+        this.#update({ status: "save_error" });
+        return;
+      }
       this.#operationOutcomes.set(operation.operationId, {
         operation,
         outcome: {
@@ -742,6 +768,7 @@ export class SyncEngine {
           operationId: operation.operationId,
           path: operation.path,
           revision: result.revision,
+          content: canonicalContent,
         },
       });
     }

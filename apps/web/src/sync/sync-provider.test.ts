@@ -113,6 +113,89 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each([
+    ["missing", undefined],
+    ["non-string", { managed: "frontmatter" }],
+  ])(
+    "rejects %s canonical content in a successful remote save response",
+    async (_name, content) => {
+      const remote = {
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-2",
+          content: content as string | undefined,
+        }),
+      } as unknown as BrowserApi;
+      const syncTransport = new BrowserSyncTransport(remote);
+
+      await expect(
+        syncTransport.save({
+          operationId: "canonical-protocol-save",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "local literal",
+          createdAt: 1,
+        }),
+      ).resolves.toEqual({ status: "failed", kind: "protocol" });
+    },
+  );
+
+  test("returns canonical content after an online offline-API save", async () => {
+    database = await openSlateDatabase(databaseName);
+    const canonical =
+      "---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T00:00:00.000Z\n---\nbody 🐈";
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
+        operationId: request.operationId,
+        kind: "save" as const,
+        path: request.path,
+        replayed: false,
+        warnings: [],
+        revision: "server-2",
+        content: canonical,
+      }),
+    } as unknown as BrowserApi;
+    const vault = new MemoryVault();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(
+      api.saveText({
+        operationId: "canonical-offline-api-save",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "body",
+      }),
+    ).resolves.toMatchObject({
+      revision: "server-2",
+      content: canonical,
+    });
+    expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
+      canonical,
+    );
+    expect(await database.get("replica", "note.md")).toMatchObject({
+      revision: "server-2",
+      size: new TextEncoder().encode(canonical).byteLength,
+    });
+  });
+
   test("serializes conflict persistence with the browser-wide mutation gate", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
@@ -1882,7 +1965,7 @@ describe("createOfflineApi", () => {
         bom: false,
         newline: "lf" as const,
       }),
-      saveText: async (request: { operationId: string; path: string }) => {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
         savedPaths.push(request.path);
         return {
           operationId: request.operationId,
@@ -1891,6 +1974,7 @@ describe("createOfflineApi", () => {
           replayed: false,
           warnings: [],
           revision: "revision-2",
+          content: request.content,
         };
       },
     } as unknown as BrowserApi;
@@ -2032,6 +2116,7 @@ describe("createOfflineApi", () => {
           replayed: false,
           warnings: [],
           revision: "server-2",
+          content: request.content,
         };
       },
     } as unknown as BrowserApi;
@@ -2210,6 +2295,10 @@ describe("createOfflineApi", () => {
     });
     const remote = { saveText } as unknown as BrowserApi;
     const vault = new MemoryVault();
+    await vault.write(
+      "renamed.md",
+      new TextEncoder().encode("canonical persisted literal"),
+    );
     const engine = new SyncEngine({
       database,
       vault,
@@ -2237,6 +2326,7 @@ describe("createOfflineApi", () => {
       operationId: "crash-confirmed-operation",
       path: "renamed.md",
       revision: "server-confirmed",
+      content: "canonical persisted literal",
     });
     expect(saveText).not.toHaveBeenCalled();
     expect(await database.getAll("pendingOperations")).toEqual([]);

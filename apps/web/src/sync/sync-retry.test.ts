@@ -272,7 +272,7 @@ describe("startAutomaticSync", () => {
         bom: false,
         newline: "lf" as const,
       }),
-      saveText: async (request: { operationId: string; path: string }) => {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
         saveAttempts += 1;
         return {
           operationId: request.operationId,
@@ -281,6 +281,7 @@ describe("startAutomaticSync", () => {
           replayed: false,
           warnings: [],
           revision: "server-2",
+          content: request.content,
         };
       },
     } as unknown as BrowserApi;

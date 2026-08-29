@@ -1,7 +1,12 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { html } from "@codemirror/lang-html";
 import { markdown } from "@codemirror/lang-markdown";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import {
+  Compartment,
+  EditorState,
+  type Extension,
+  Transaction,
+} from "@codemirror/state";
 import {
   EditorView,
   highlightActiveLine,
@@ -17,6 +22,7 @@ export type SourceEditorProps = {
   language: SourceLanguage;
   readOnly: boolean;
   documentKey?: string | null;
+  addExternalChangesToHistory?: boolean;
   onChange: (value: string) => void;
   onBlur: () => void;
 };
@@ -32,6 +38,7 @@ export function SourceEditor({
   language,
   readOnly,
   documentKey = null,
+  addExternalChangesToHistory = true,
   onChange,
   onBlur,
 }: SourceEditorProps) {
@@ -117,14 +124,45 @@ export function SourceEditor({
     }
     applyingExternalRef.current = true;
     try {
+      if (documentChanged) {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: value },
+          selection: { anchor: 0 },
+        });
+        return;
+      }
+      const currentValue = view.state.doc.toString();
+      let prefix = 0;
+      while (
+        prefix < currentValue.length &&
+        prefix < value.length &&
+        currentValue[prefix] === value[prefix]
+      ) {
+        prefix += 1;
+      }
+      let suffix = 0;
+      while (
+        suffix < currentValue.length - prefix &&
+        suffix < value.length - prefix &&
+        currentValue[currentValue.length - 1 - suffix] ===
+          value[value.length - 1 - suffix]
+      ) {
+        suffix += 1;
+      }
       view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: value },
-        selection: { anchor: 0 },
+        changes: {
+          from: prefix,
+          to: currentValue.length - suffix,
+          insert: value.slice(prefix, value.length - suffix),
+        },
+        annotations: addExternalChangesToHistory
+          ? undefined
+          : Transaction.addToHistory.of(false),
       });
     } finally {
       applyingExternalRef.current = false;
     }
-  }, [value, documentKey]);
+  }, [value, documentKey, addExternalChangesToHistory]);
 
   return <div className="source-editor" ref={containerRef} />;
 }

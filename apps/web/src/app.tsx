@@ -60,6 +60,7 @@ type OpenDocument = {
   readOnly: boolean;
   mediaType?: string;
   warning?: string;
+  addExternalChangesToHistory?: boolean;
 };
 
 type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
@@ -365,6 +366,13 @@ export function App({
       if (typeof savedRevision !== "string" || savedRevision.length === 0) {
         throw new Error("missing_saved_revision");
       }
+      const savedContent =
+        result.content === undefined
+          ? value
+          : typeof result.content === "string"
+            ? result.content
+            : null;
+      if (savedContent === null) throw new Error("invalid_saved_content");
       const current = currentDocumentRef.current;
       if (
         generation !== documentGenerationRef.current ||
@@ -373,7 +381,7 @@ export function App({
         current.path !== identity.path ||
         current.revision !== identity.revision
       ) {
-        return { revision: savedRevision };
+        return { revision: savedRevision, content: savedContent };
       }
       effectiveSavePathRef.current = result.path;
       if (result.path !== current.path) {
@@ -386,7 +394,7 @@ export function App({
             : current,
         );
       }
-      return { revision: savedRevision };
+      return { revision: savedRevision, content: savedContent };
     },
     [api],
   );
@@ -402,6 +410,22 @@ export function App({
     ),
     path: document?.sessionId,
     save: saveDocument,
+    onCanonicalContent: (content, savedValue) => {
+      const current = currentDocumentRef.current;
+      if (!current || current.value !== savedValue) return;
+      const nextDocument = {
+        ...current,
+        value: content,
+        addExternalChangesToHistory: false,
+      };
+      currentDocumentRef.current = nextDocument;
+      setDocument((candidate) =>
+        candidate?.sessionId === current.sessionId &&
+        candidate.value === savedValue
+          ? nextDocument
+          : candidate,
+      );
+    },
   });
 
   const flushDocument = useCallback(async () => {
@@ -585,9 +609,17 @@ export function App({
       if (typeof savedRevision !== "string" || savedRevision.length === 0) {
         throw new Error("missing_saved_revision");
       }
+      const savedContent =
+        result.content === undefined
+          ? localValue
+          : typeof result.content === "string"
+            ? result.content
+            : null;
+      if (savedContent === null) throw new Error("invalid_saved_content");
       autosave.resolveConflict({
         value: localValue,
         revision: savedRevision,
+        content: savedContent,
       });
       setConflictServer(null);
     } catch (resolutionError) {
@@ -947,6 +979,7 @@ export function App({
   const documentContentUrl = document ? contentUrl(document.path) : "";
   const sourceEditor = document ? (
     <SourceEditor
+      addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
       documentKey={document.sessionId}
       key={document.sessionId}
       language={documentLanguage}
@@ -966,7 +999,7 @@ export function App({
         }
         setDocument((current) => {
           if (!current) return current;
-          return { ...current, value };
+          return { ...current, value, addExternalChangesToHistory: true };
         });
       }}
       readOnly={document.readOnly}

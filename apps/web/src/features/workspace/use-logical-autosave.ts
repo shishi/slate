@@ -15,6 +15,7 @@ export type AutosaveRequest = {
 
 export type AutosaveResult = {
   revision: string;
+  content?: string;
 };
 
 export type LogicalAutosaveOptions = {
@@ -23,13 +24,14 @@ export type LogicalAutosaveOptions = {
   enabled: boolean;
   path?: string | null;
   save: (request: AutosaveRequest) => Promise<AutosaveResult>;
+  onCanonicalContent?: (content: string, savedValue: string) => void;
 };
 
 export type LogicalAutosave = {
   status: AutosaveStatus;
   revision: string;
   flush: () => Promise<{ status: AutosaveStatus; revision: string }>;
-  resolveConflict: (result: AutosaveRequest) => void;
+  resolveConflict: (result: AutosaveRequest & { content?: string }) => void;
 };
 
 const IDLE_DELAY_MS = 500;
@@ -54,6 +56,7 @@ export function useLogicalAutosave({
   enabled,
   path = null,
   save,
+  onCanonicalContent,
 }: LogicalAutosaveOptions): LogicalAutosave {
   const [status, setStatus] = useState<AutosaveStatus>(
     enabled ? "synced" : "disabled",
@@ -64,6 +67,7 @@ export function useLogicalAutosave({
   const enabledRef = useRef(enabled);
   const valueRef = useRef(value);
   const saveRef = useRef(save);
+  const onCanonicalContentRef = useRef(onCanonicalContent);
   const revisionRef = useRef(revision);
   const baselineValueRef = useRef(value);
   const pendingValueRef = useRef<string | null>(null);
@@ -79,6 +83,7 @@ export function useLogicalAutosave({
   enabledRef.current = enabled;
   valueRef.current = value;
   saveRef.current = save;
+  onCanonicalContentRef.current = onCanonicalContent;
 
   const updateStatus = useCallback((next: AutosaveStatus) => {
     statusRef.current = next;
@@ -123,9 +128,17 @@ export function useLogicalAutosave({
           if (generation !== generationRef.current) return statusRef.current;
           revisionRef.current = result.revision;
           if (mountedRef.current) setCurrentRevision(result.revision);
-          baselineValueRef.current = savingValue;
-          pendingValueRef.current =
-            valueRef.current === savingValue ? null : valueRef.current;
+          const canonicalValue = result.content ?? savingValue;
+          baselineValueRef.current = canonicalValue;
+          if (valueRef.current === savingValue) {
+            pendingValueRef.current = null;
+            if (result.content !== undefined) {
+              valueRef.current = result.content;
+              onCanonicalContentRef.current?.(result.content, savingValue);
+            }
+          } else {
+            pendingValueRef.current = valueRef.current;
+          }
         } catch (error) {
           if (generation !== generationRef.current) return statusRef.current;
           pendingValueRef.current =
@@ -190,17 +203,26 @@ export function useLogicalAutosave({
   );
 
   const resolveConflict = useCallback(
-    ({ value: savedValue, revision: nextRevision }: AutosaveRequest) => {
+    ({
+      value: savedValue,
+      revision: nextRevision,
+      content,
+    }: AutosaveRequest & { content?: string }) => {
       if (!mountedRef.current || !enabledRef.current) return;
       clearTimers();
       conflictRef.current = false;
       errorRef.current = false;
       revisionRef.current = nextRevision;
       setCurrentRevision(nextRevision);
-      baselineValueRef.current = savedValue;
+      const canonicalValue = content ?? savedValue;
+      baselineValueRef.current = canonicalValue;
       pendingValueRef.current = null;
       firstDirtyAtRef.current = null;
       if (valueRef.current === savedValue) {
+        if (content !== undefined) {
+          valueRef.current = content;
+          onCanonicalContentRef.current?.(content, savedValue);
+        }
         updateStatus("synced");
       } else {
         schedule(valueRef.current);

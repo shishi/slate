@@ -38,6 +38,7 @@ function operationResult(
     | "trash",
   path: string,
   revision?: string,
+  content?: string,
 ) {
   return {
     operationId,
@@ -46,6 +47,7 @@ function operationResult(
     replayed: false,
     warnings: [],
     revision,
+    ...(content !== undefined ? { content } : {}),
   };
 }
 
@@ -92,6 +94,54 @@ async function settleEffects() {
 
 describe("App", () => {
   afterEach(() => vi.useRealTimers());
+
+  test("adopts canonical save content once without scheduling a follow-up autosave", async () => {
+    vi.useFakeTimers();
+    const canonical =
+      "---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T00:00:00.000Z\n---\n# changed";
+    const saveRequests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const api = createApi({
+      readFile: async () => ({
+        kind: "text",
+        content: "# body",
+        revision: "revision-1",
+        size: 6,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      saveText: async (request) => {
+        saveRequests.push(request);
+        return operationResult(
+          request.operationId,
+          "save",
+          request.path,
+          "revision-2",
+          canonical,
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "# changed" },
+      });
+    });
+    await act(async () => vi.advanceTimersByTime(500));
+
+    expect(view.state.doc.toString()).toBe(canonical);
+    await act(async () => vi.advanceTimersByTime(2_000));
+    expect(saveRequests).toHaveLength(1);
+    expect(screen.getByText("同期済み")).toBeVisible();
+  });
 
   test("loads a file into CodeMirror, autosaves transactions, and retains conflicts", async () => {
     vi.useFakeTimers();
@@ -455,6 +505,8 @@ describe("App", () => {
 
   test("blocks Trash during conflict and explicitly overwrites from the latest revision", async () => {
     vi.useFakeTimers();
+    const canonical =
+      "---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T01:00:00.000Z\n---\nlocal retained";
     const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
     const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];
     let reads = 0;
@@ -479,6 +531,7 @@ describe("App", () => {
           "save",
           request.path,
           "revision-3",
+          canonical,
         );
       },
       trashEntry: async (request) => {
@@ -530,7 +583,7 @@ describe("App", () => {
       { baseRevision: "revision-1", content: "local retained" },
       { baseRevision: "revision-2", content: "local retained" },
     ]);
-    expect(view.state.doc.toString()).toBe("local retained");
+    expect(view.state.doc.toString()).toBe(canonical);
     expect(screen.getByText("同期済み")).toBeVisible();
   });
 
