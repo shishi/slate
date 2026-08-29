@@ -92,6 +92,13 @@ async function settleEffects() {
   });
 }
 
+function openEntryActions(label: string) {
+  fireEvent.click(
+    screen.getByRole("button", { name: `${label} の操作を開く` }),
+  );
+  return within(screen.getByRole("menu", { name: `${label} の操作` }));
+}
+
 describe("App", () => {
   afterEach(() => vi.useRealTimers());
 
@@ -560,10 +567,9 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      within(screen.getByRole("menu", { name: "note.md の操作" })).getByRole(
-        "menuitem",
-        { name: "Trashへ移動" },
-      ),
+      openEntryActions("note.md").getByRole("menuitem", {
+        name: "Trashへ移動",
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
     await settleEffects();
@@ -1048,9 +1054,7 @@ describe("App", () => {
     render(<App api={api} />);
     await settleEffects();
 
-    const notesActions = within(
-      screen.getByRole("menu", { name: "notes の操作" }),
-    );
+    const notesActions = openEntryActions("notes");
     const createFileTrigger = notesActions.getByRole("menuitem", {
       name: "ファイルを作成",
     });
@@ -1067,9 +1071,15 @@ describe("App", () => {
     fireEvent.keyDown(createDialog, { key: "Escape" });
     await settleEffects();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(createFileTrigger).toHaveFocus();
+    expect(
+      screen.getByRole("button", { name: "notes の操作を開く" }),
+    ).toHaveFocus();
 
-    fireEvent.click(createFileTrigger);
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルを作成",
+      }),
+    );
     fireEvent.change(
       screen.getByRole("textbox", { name: "新しいファイルのパス" }),
       {
@@ -1080,10 +1090,9 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
-        "menuitem",
-        { name: "ディレクトリを作成" },
-      ),
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ディレクトリを作成",
+      }),
     );
     fireEvent.change(
       screen.getByRole("textbox", { name: "新しいディレクトリのパス" }),
@@ -1092,8 +1101,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
     await settleEffects();
 
-    const noteActions = () =>
-      within(screen.getByRole("menu", { name: "note.md の操作" }));
+    const noteActions = () => openEntryActions("note.md");
     fireEvent.click(
       noteActions().getByRole("menuitem", { name: "名前変更・移動" }),
     );
@@ -1238,17 +1246,16 @@ describe("App", () => {
         },
       });
     });
-    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
     expect(beforeMoveView.dom.closest(".document-workspace")).toHaveAttribute(
-      "data-mobile-view",
+      "data-view-mode",
       "safe",
     );
 
     fireEvent.click(
-      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
-        "menuitem",
-        { name: "名前変更・移動" },
-      ),
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "名前変更・移動",
+      }),
     );
     fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
       target: { value: "archive" },
@@ -1283,7 +1290,7 @@ describe("App", () => {
 
     expect(afterMoveView).toBe(beforeMoveView);
     expect(afterMoveView.dom.closest(".document-workspace")).toHaveAttribute(
-      "data-mobile-view",
+      "data-view-mode",
       "safe",
     );
     expect(afterMoveView.state.doc.toString()).toBe("dirty move");
@@ -1303,10 +1310,9 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      within(screen.getByRole("menu", { name: "note.md の操作" })).getByRole(
-        "menuitem",
-        { name: "名前変更・移動" },
-      ),
+      openEntryActions("note.md").getByRole("menuitem", {
+        name: "名前変更・移動",
+      }),
     );
     fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
       target: { value: "moved.md" },
@@ -1347,10 +1353,9 @@ describe("App", () => {
     });
 
     fireEvent.click(
-      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
-        "menuitem",
-        { name: "Trashへ移動" },
-      ),
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "Trashへ移動",
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
     await settleEffects();
@@ -1379,10 +1384,9 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      within(screen.getByRole("menu", { name: "notes の操作" })).getByRole(
-        "menuitem",
-        { name: "Trashへ移動" },
-      ),
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "Trashへ移動",
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
     await settleEffects();
@@ -2187,9 +2191,9 @@ describe("App", () => {
         changes: { from: 0, to: view.state.doc.length, insert: "value 2" },
       });
     });
-    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
     expect(view.dom.closest(".document-workspace")).toHaveAttribute(
-      "data-mobile-view",
+      "data-view-mode",
       "safe",
     );
 
@@ -2217,7 +2221,7 @@ describe("App", () => {
     );
     expect(retargetedView).toBe(view);
     expect(retargetedView?.dom.closest(".document-workspace")).toHaveAttribute(
-      "data-mobile-view",
+      "data-view-mode",
       "safe",
     );
     expect(retargetedView?.state.doc.toString()).toBe("value 2");
@@ -2361,7 +2365,7 @@ describe("App", () => {
     expect(screen.queryByText("同期済み")).toBeNull();
   });
 
-  test("renders source and preview together while preserving the mobile editor", async () => {
+  test("switches editing, preview, and split modes without replacing the editor", async () => {
     const markdownSource = "# 安全\n\n<script>globalThis.bad = true</script>";
     const htmlSource =
       "<h1>HTML安全</h1><script>globalThis.bad = true</script>";
@@ -2415,7 +2419,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const markdownWorkspace = container.querySelector(".document-workspace");
-    expect(markdownWorkspace).toHaveAttribute("data-mobile-view", "source");
+    expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
     const markdownPreview = screen.getByRole("region", {
       name: "Markdown Safeプレビュー",
     });
@@ -2442,15 +2446,22 @@ describe("App", () => {
       within(markdownPreview).getByRole("heading", { name: "即時更新" }),
     ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Safeプレビュー" }));
-    expect(markdownWorkspace).toHaveAttribute("data-mobile-view", "safe");
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    expect(markdownWorkspace).toHaveAttribute("data-view-mode", "safe");
     expect(
       EditorView.findFromDOM(
         screen.getByRole("textbox", { name: "ソースエディター" }),
       ),
     ).toBe(markdownEditor);
-    fireEvent.click(screen.getByRole("button", { name: "ソース" }));
-    expect(markdownWorkspace).toHaveAttribute("data-mobile-view", "source");
+    fireEvent.click(screen.getByRole("button", { name: "分割" }));
+    expect(markdownWorkspace).toHaveAttribute("data-view-mode", "split");
+    expect(
+      EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      ),
+    ).toBe(markdownEditor);
+    fireEvent.click(screen.getByRole("button", { name: "編集" }));
+    expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
     expect(
       EditorView.findFromDOM(
         screen.getByRole("textbox", { name: "ソースエディター" }),
@@ -2460,7 +2471,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "page.html" }));
     await settleEffects();
     const htmlWorkspace = container.querySelector(".document-workspace");
-    expect(htmlWorkspace).toHaveAttribute("data-mobile-view", "safe");
+    expect(htmlWorkspace).toHaveAttribute("data-view-mode", "safe");
     expect(
       screen.getByRole("textbox", { name: "ソースエディター" }),
     ).toBeVisible();
@@ -2472,7 +2483,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "plain.txt" }));
     await settleEffects();
     expect(container.querySelector(".document-workspace")).toHaveAttribute(
-      "data-mobile-view",
+      "data-view-mode",
       "source",
     );
     expect(container.querySelector(".document-preview-pane")).toBeNull();
@@ -2690,8 +2701,16 @@ describe("App", () => {
       const targetScroll = vi.fn();
       target.scrollIntoView = targetScroll;
       const toc = screen.getByRole("navigation", { name: "文書の目次" });
+      expect(target.closest(".document-workspace")).toHaveAttribute(
+        "data-view-mode",
+        "source",
+      );
       fireEvent.click(
         within(toc).getByRole("button", { name: "Exact target" }),
+      );
+      expect(target.closest(".document-workspace")).toHaveAttribute(
+        "data-view-mode",
+        "safe",
       );
       expect(targetScroll).toHaveBeenCalledOnce();
       expect(targetScroll).toHaveBeenCalledWith({ block: "start" });
@@ -2699,6 +2718,12 @@ describe("App", () => {
       expect(
         within(toc).getByRole("button", { name: "Exact target" }),
       ).toHaveAttribute("aria-current", "location");
+      fireEvent.click(
+        within(toc).getByRole("button", { name: "Exact target" }),
+      );
+      expect(targetScroll).toHaveBeenCalledTimes(2);
+      fireEvent.click(screen.getByRole("button", { name: "分割" }));
+      expect(targetScroll).toHaveBeenCalledTimes(2);
 
       const view = EditorView.findFromDOM(
         screen.getByRole("textbox", { name: "ソースエディター" }),

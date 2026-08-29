@@ -100,6 +100,7 @@ export function FileTree({
     }
     return entries.find((entry) => showHidden || !entry.hidden)?.path ?? null;
   });
+  const [openActionsPath, setOpenActionsPath] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const previousSelectedPathRef = useRef(selectedPath);
   const nodes = useMemo(() => toTree(entries), [entries]);
@@ -182,6 +183,7 @@ export function FileTree({
     const isDirectory = entry.type === "directory";
     const isExpanded = isDirectory && expanded.has(entry.path);
     const activate = () => {
+      setOpenActionsPath(null);
       if (isDirectory) setDirectoryExpanded(entry.path, !isExpanded);
       else onOpen(entry.path);
     };
@@ -261,7 +263,9 @@ export function FileTree({
         <EntryActions
           accessibleLabel={accessibleLabel}
           entry={entry}
+          onOpenChange={(open) => setOpenActionsPath(open ? entry.path : null)}
           onOperation={onOperation}
+          open={openActionsPath === entry.path}
         />
         {isExpanded && node.children.length > 0 ? (
           // biome-ignore lint/a11y/useSemanticElements: ARIA tree children require role="group".

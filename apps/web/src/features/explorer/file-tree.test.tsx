@@ -77,7 +77,7 @@ describe("FileTree", () => {
     expect(notes).toHaveAttribute("aria-expanded", "true");
   });
 
-  test("exposes labeled entry actions and emits typed operations", async () => {
+  test("keeps entry actions compact until requested and closes them after selection", async () => {
     const user = userEvent.setup();
     const operations: FileTreeOperation[] = [];
     render(
@@ -89,6 +89,12 @@ describe("FileTree", () => {
         onOperation={(operation) => operations.push(operation)}
       />,
     );
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+
+    const trigger = screen.getByRole("button", {
+      name: "day.md の操作を開く",
+    });
+    await user.click(trigger);
     const actions = within(screen.getByRole("menu", { name: "day.md の操作" }));
 
     expect(
@@ -104,6 +110,94 @@ describe("FileTree", () => {
     await user.click(actions.getByRole("menuitem", { name: "Trashへ移動" }));
 
     expect(operations).toEqual([{ kind: "trash", path: "notes/day.md" }]);
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+    expect(trigger).toHaveFocus();
+
+    await user.click(trigger);
+    await user.tab();
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "readme.md の操作を開く" }),
+    ).toHaveFocus();
+
+    await user.click(trigger);
+    await user.tab({ shift: true });
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+    expect(trigger).toHaveFocus();
+  });
+
+  test("moves focus through an open entry menu with conventional menu keys", async () => {
+    const user = userEvent.setup();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    const trigger = screen.getByRole("button", {
+      name: "day.md の操作を開く",
+    });
+
+    await user.click(trigger);
+    const actions = within(screen.getByRole("menu", { name: "day.md の操作" }));
+    const createFile = actions.getByRole("menuitem", {
+      name: "ファイルを作成",
+    });
+    const createDirectory = actions.getByRole("menuitem", {
+      name: "ディレクトリを作成",
+    });
+    const trash = actions.getByRole("menuitem", { name: "Trashへ移動" });
+    expect(createFile).toHaveFocus();
+
+    await user.keyboard("{ArrowDown}");
+    expect(createDirectory).toHaveFocus();
+    await user.keyboard("{End}");
+    expect(trash).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(createFile).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(trash).toHaveFocus();
+    await user.keyboard("{Home}");
+    expect(createFile).toHaveFocus();
+    await user.keyboard("{Escape}");
+
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+    expect(trigger).toHaveFocus();
+  });
+
+  test("keeps only one entry menu open and operates on the latest entry", async () => {
+    const user = userEvent.setup();
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "day.md の操作を開く" }),
+    );
+    expect(screen.getByRole("menu", { name: "day.md の操作" })).toBeVisible();
+
+    await user.click(
+      screen.getByRole("button", { name: "readme.md の操作を開く" }),
+    );
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+    const readmeActions = within(
+      screen.getByRole("menu", { name: "readme.md の操作" }),
+    );
+    await user.click(
+      readmeActions.getByRole("menuitem", { name: "Trashへ移動" }),
+    );
+
+    expect(operations).toEqual([{ kind: "trash", path: "readme.md" }]);
   });
 
   test("distinguishes duplicate basenames by their parent paths", () => {

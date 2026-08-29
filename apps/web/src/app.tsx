@@ -66,7 +66,7 @@ type OpenDocument = {
 
 type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 
-type MobileViewMode = "source" | "safe";
+type DocumentViewMode = "source" | "safe" | "split";
 
 const audit = { actor: "user", client: "slate-web" } as const;
 const STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT = 512;
@@ -89,7 +89,7 @@ function languageFor(path: string): SourceLanguage {
   return "plain";
 }
 
-function initialMobileViewMode(path: string): MobileViewMode {
+function initialDocumentViewMode(path: string): DocumentViewMode {
   return languageFor(path) === "html" ? "safe" : "source";
 }
 
@@ -219,8 +219,8 @@ export function App({
   const [tree, setTree] = useState<VaultTreeResponse>({ entries: [] });
   const [scan, setScan] = useState<ScanStatusResponse | null>(null);
   const [document, setDocument] = useState<OpenDocument | null>(null);
-  const [mobileViewMode, setMobileViewMode] =
-    useState<MobileViewMode>("source");
+  const [documentViewMode, setDocumentViewMode] =
+    useState<DocumentViewMode>("source");
   const [treeLoading, setTreeLoading] = useState(true);
   const [fileLoading, setFileLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -232,6 +232,10 @@ export function App({
   const [tocOpen, setTocOpen] = useState(false);
   const [tocCollapsed, setTocCollapsed] = useState(false);
   const [activeHeading, setActiveHeading] = useState<{
+    id: string;
+    sessionId: string;
+  } | null>(null);
+  const [pendingTocNavigation, setPendingTocNavigation] = useState<{
     id: string;
     sessionId: string;
   } | null>(null);
@@ -544,7 +548,7 @@ export function App({
         const nextDocument = toOpenDocument(path, file);
         currentDocumentRef.current = nextDocument;
         setDocument(nextDocument);
-        setMobileViewMode(initialMobileViewMode(nextDocument.path));
+        setDocumentViewMode(initialDocumentViewMode(nextDocument.path));
       } catch {
         if (
           request === selectionRequestRef.current &&
@@ -872,7 +876,7 @@ export function App({
     };
     currentDocumentRef.current = nextDocument;
     setDocument(nextDocument);
-    setMobileViewMode(initialMobileViewMode(nextDocument.path));
+    setDocumentViewMode(initialDocumentViewMode(nextDocument.path));
     setNotice(`${recovered.path} に復旧内容を適用しました。`);
   };
 
@@ -999,14 +1003,35 @@ export function App({
     });
   }, [document?.sessionId, documentOutline]);
 
+  useEffect(() => {
+    if (!pendingTocNavigation) return;
+    if (
+      pendingTocNavigation.sessionId !== document?.sessionId ||
+      documentLanguage !== "markdown"
+    ) {
+      setPendingTocNavigation(null);
+      return;
+    }
+    if (documentViewMode === "source") return;
+    const target = [
+      ...(markdownPreviewRef.current?.querySelectorAll("[id]") ?? []),
+    ].find((element) => element.id === pendingTocNavigation.id);
+    target?.scrollIntoView({ block: "start" });
+    setPendingTocNavigation(null);
+  }, [
+    document?.sessionId,
+    documentLanguage,
+    documentViewMode,
+    pendingTocNavigation,
+  ]);
+
   const navigateToc = (id: string) => {
     if (!document) return;
+    if (safePreviewAvailable && documentViewMode === "source") {
+      setDocumentViewMode("safe");
+    }
     if (documentLanguage === "markdown") {
-      const target = [
-        ...(markdownPreviewRef.current?.querySelectorAll("[id]") ?? []),
-      ].find((element) => element.id === id);
-      if (!target) return;
-      target.scrollIntoView({ block: "start" });
+      setPendingTocNavigation({ id, sessionId: document.sessionId });
     }
     setActiveHeading({ id, sessionId: document.sessionId });
     setTocOpen(false);
@@ -1195,18 +1220,25 @@ export function App({
             {safePreviewAvailable ? (
               <fieldset aria-label="表示モード" className="view-mode-switch">
                 <button
-                  aria-pressed={mobileViewMode === "source"}
-                  onClick={() => setMobileViewMode("source")}
+                  aria-pressed={documentViewMode === "source"}
+                  onClick={() => setDocumentViewMode("source")}
                   type="button"
                 >
-                  ソース
+                  編集
                 </button>
                 <button
-                  aria-pressed={mobileViewMode === "safe"}
-                  onClick={() => setMobileViewMode("safe")}
+                  aria-pressed={documentViewMode === "safe"}
+                  onClick={() => setDocumentViewMode("safe")}
                   type="button"
                 >
-                  Safeプレビュー
+                  プレビュー
+                </button>
+                <button
+                  aria-pressed={documentViewMode === "split"}
+                  onClick={() => setDocumentViewMode("split")}
+                  type="button"
+                >
+                  分割
                 </button>
               </fieldset>
             ) : null}
@@ -1344,7 +1376,7 @@ export function App({
                   ? "document-workspace-split"
                   : "document-workspace-single"
               }`}
-              data-mobile-view={mobileViewMode}
+              data-view-mode={documentViewMode}
             >
               <div className="document-source-pane">
                 {documentLanguage === "markdown" && !document.readOnly ? (

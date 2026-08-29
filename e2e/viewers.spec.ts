@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("switches the stable editor only at the 800px mobile boundary", async ({
+test("switches editing, preview, and split layouts at every width", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 801, height: 720 });
@@ -16,8 +16,14 @@ test("switches the stable editor only at the 800px mobile boundary", async ({
   await expect(editor).toBeVisible();
   await expect(
     page.getByRole("region", { name: "Markdown Safeプレビュー" }),
-  ).toBeVisible();
-  await expect(modeGroup).toBeHidden();
+  ).toBeHidden();
+  await expect(modeGroup).toBeVisible();
+  await expect(sourcePane).toBeVisible();
+  await expect(previewPane).toBeHidden();
+
+  await modeGroup.getByRole("button", { name: "分割" }).click();
+  await expect(sourcePane).toBeVisible();
+  await expect(previewPane).toBeVisible();
   expect(
     await workspace.evaluate((element) => {
       const source = element.querySelector<HTMLElement>(
@@ -53,12 +59,7 @@ test("switches the stable editor only at the 800px mobile boundary", async ({
     throw new Error("source editor is missing");
   }
 
-  await page.setViewportSize({ width: 800, height: 720 });
-  await expect(modeGroup).toBeVisible();
-  await expect(sourcePane).toBeVisible();
-  await expect(previewPane).toBeHidden();
-
-  await modeGroup.getByRole("button", { name: "Safeプレビュー" }).click();
+  await modeGroup.getByRole("button", { name: "プレビュー" }).click();
   await expect(sourcePane).toBeHidden();
   await expect(previewPane).toBeVisible();
   const editorAfterSafe = await sourcePane
@@ -72,7 +73,12 @@ test("switches the stable editor only at the 800px mobile boundary", async ({
     ),
   ).toBe(true);
 
-  await modeGroup.getByRole("button", { name: "ソース" }).click();
+  await page.setViewportSize({ width: 800, height: 720 });
+  await expect(modeGroup).toBeVisible();
+  await expect(sourcePane).toBeHidden();
+  await expect(previewPane).toBeVisible();
+
+  await modeGroup.getByRole("button", { name: "編集" }).click();
   await expect(sourcePane).toBeVisible();
   await expect(previewPane).toBeHidden();
   const editorAfterSource = await editor.elementHandle();
@@ -91,6 +97,7 @@ test("uses Safe previews and semantic standalone media viewers", async ({
   await page.goto("/");
 
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
+  await page.getByRole("button", { name: "プレビュー" }).click();
   const markdownPreview = page.getByRole("region", {
     name: "Markdown Safeプレビュー",
   });

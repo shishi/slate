@@ -50,8 +50,7 @@
 ### エディターと表示
 
 - Markdown、HTML、対応テキストの CodeMirror 6 ソース編集
-- デスクトップでのソースと Safe Preview の同時表示
-- モバイル幅でのソースと Safe Preview の切り替え
+- 画面幅に依存しない「編集」「プレビュー（Safe Preview）」「分割」の切り替え
 - GFM とサニタイズ済み HTML を扱う Markdown Safe Preview
 - スクリプトを除去したサンドボックス内の HTML Safe Preview
 - Markdown と HTML の見出しから作る TOC と見出し移動

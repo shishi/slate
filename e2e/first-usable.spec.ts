@@ -8,6 +8,7 @@ const outageMarker = process.env.SLATE_E2E_OUTAGE_MARKER;
 if (!outageMarker) throw new Error("SLATE_E2E_OUTAGE_MARKER is required");
 
 async function createMarkdown(page, path) {
+  await page.getByRole("button", { name: "note.md の操作を開く" }).click();
   await page
     .getByRole("menu", { name: "note.md の操作" })
     .getByRole("menuitem", { name: "ファイルを作成" })
@@ -25,6 +26,35 @@ async function openFile(page, path) {
   await expect(
     page.getByRole("textbox", { name: "ソースエディター" }),
   ).toBeVisible();
+}
+
+async function expectEntryMenuKeyboard(page) {
+  const trigger = page.getByRole("button", { name: "note.md の操作を開く" });
+  await trigger.focus();
+  await page.keyboard.press("ArrowDown");
+  const menu = page.getByRole("menu", { name: "note.md の操作" });
+  await expect(
+    menu.getByRole("menuitem", { name: "ファイルを作成" }),
+  ).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(
+    menu.getByRole("menuitem", { name: "Trashへ移動" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Shift+Tab");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Tab");
+  await expect(menu).toBeHidden();
+  await expect(
+    page.getByRole("button", { name: "preview.md の操作を開く" }),
+  ).toBeFocused();
 }
 
 async function readRemote(page, path) {
@@ -79,6 +109,7 @@ test("@chromium completes the first usable Vault journey", async ({
 }) => {
   await page.goto("/");
   await expect(page.getByRole("treeitem", { name: "note.md" })).toBeVisible();
+  await expectEntryMenuKeyboard(page);
 
   await createMarkdown(page, "journey.md");
   await openFile(page, "journey.md");
@@ -110,6 +141,7 @@ test("@chromium completes the first usable Vault journey", async ({
     page.getByRole("textbox", { name: "ソースエディター" }),
   ).toContainText("online edit");
 
+  await page.getByRole("button", { name: "journey.md の操作を開く" }).click();
   await page
     .getByRole("menu", { name: "journey.md の操作" })
     .getByRole("menuitem", { name: "名前変更・移動" })
@@ -123,6 +155,7 @@ test("@chromium completes the first usable Vault journey", async ({
     0,
   );
 
+  await page.getByRole("button", { name: "renamed.md の操作を開く" }).click();
   await page
     .getByRole("menu", { name: "renamed.md の操作" })
     .getByRole("menuitem", { name: "複製" })
@@ -135,6 +168,7 @@ test("@chromium completes the first usable Vault journey", async ({
   expect(duplicated.content).toMatch(/^created_at: .*Z$/m);
   expect(duplicated.content).toMatch(/^updated_at: .*Z$/m);
 
+  await page.getByRole("button", { name: "copy.md の操作を開く" }).click();
   await page
     .getByRole("menu", { name: "copy.md の操作" })
     .getByRole("menuitem", { name: "Trashへ移動" })
@@ -145,12 +179,13 @@ test("@chromium completes the first usable Vault journey", async ({
     .poll(async () => readdir(resolve(stateRoot, "trash")))
     .toEqual([expect.stringMatching(/-copy\.md$/)]);
 
+  await page.getByRole("button", { name: "プレビュー" }).click();
   await expect(
     page.getByRole("region", { name: "Markdown Safeプレビュー" }),
   ).toBeVisible();
   await expect(page.getByRole("heading", { name: "Journey" })).toBeVisible();
 
-  await openFile(page, "index.html");
+  await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
   const htmlFrame = page.getByTitle("HTML Safeプレビュー");
   await expect(htmlFrame).toHaveAttribute("sandbox", "");
   const htmlSource = await htmlFrame.getAttribute("srcdoc");
@@ -203,6 +238,7 @@ test("@webkit-only loads, persists a recovery draft, and keeps the offline shell
 }) => {
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
+  await expectEntryMenuKeyboard(page);
   await createMarkdown(page, "webkit-draft.md");
   await openFile(page, "webkit-draft.md");
 

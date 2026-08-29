@@ -7,6 +7,7 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
   await page.goto("/");
   await expect(page.getByRole("treeitem", { name: "note.md" })).toBeVisible();
 
+  await page.getByRole("button", { name: "note.md の操作を開く" }).click();
   await page
     .getByRole("menu", { name: "note.md の操作" })
     .getByRole("menuitem", { name: "ファイルを作成" })
