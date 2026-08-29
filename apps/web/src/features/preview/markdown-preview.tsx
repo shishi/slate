@@ -1,50 +1,14 @@
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeRaw from "rehype-raw";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import rehypeSanitize from "rehype-sanitize";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { markdownHeadingIdsByOffset } from "./document-outline";
+import { markdownSanitizeSchema } from "./markdown-preview-policy";
 import { safeLink, vaultContentUrl } from "./safe-url";
 
-const unsupportedResourceTags = new Set([
-  "picture",
-  "source",
-  "video",
-  "audio",
-  "track",
-  "iframe",
-  "object",
-  "embed",
-  "link",
-  "script",
-]);
-
-export const markdownSanitizeSchema = {
-  ...defaultSchema,
-  tagNames: defaultSchema.tagNames?.filter(
-    (tagName) => !unsupportedResourceTags.has(tagName),
-  ),
-  attributes: {
-    ...defaultSchema.attributes,
-    code: [...(defaultSchema.attributes?.code ?? []), ["className", /^math-/]],
-    input: [
-      ...(defaultSchema.attributes?.input ?? []),
-      ["type", "checkbox"],
-      "checked",
-      "disabled",
-    ],
-    source: [],
-    video: [],
-    audio: [],
-    track: [],
-  },
-  protocols: {
-    ...defaultSchema.protocols,
-    href: ["http", "https", "mailto"],
-    src: ["http", "https"],
-  },
-};
+export { markdownSanitizeSchema } from "./markdown-preview-policy";
 
 const components: Components = {
   a: ({ href, children, ...properties }) => {

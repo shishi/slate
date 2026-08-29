@@ -149,6 +149,50 @@ function schemaAllowsResourceLoader(
 }
 
 describe("MarkdownPreview", () => {
+  test("matches outline labels to sanitized rendered Markdown headings", () => {
+    const source = [
+      "\uFEFF---",
+      "# Phantom ATX",
+      "phantom setext",
+      "---",
+      "# A &amp; B \\*star\\* <https://example.com> https://bare.example/path [Reference][ref] <em>inline</em><!-- hidden --> ~~struck~~ $x^2$ ![Image alt](image.png) <script>forbidden text</script>",
+      "",
+      "<h2>Raw block heading</h2>",
+      "",
+      "## Final heading",
+      "",
+      '[ref]: docs/reference.md "hidden title"',
+    ].join("\n");
+    const expected = [
+      {
+        id: "a-b-star-httpsexamplecom-httpsbareexamplepath-reference-inline-struck-x2-image-alt",
+        level: 1,
+        label:
+          "A & B *star* https://example.com https://bare.example/path Reference inline struck x^2 Image alt",
+      },
+      { id: "final-heading", level: 2, label: "Final heading" },
+    ] as const;
+
+    render(<MarkdownPreview path="notes/document.md" source={source} />);
+
+    expect(markdownOutline(source)).toEqual(expected);
+    for (const heading of expected) {
+      expect(
+        screen.getByRole("heading", {
+          level: heading.level,
+          name: heading.label,
+        }),
+      ).toHaveAttribute("id", heading.id);
+    }
+    expect(
+      screen.getByRole("heading", { name: "Raw block heading" }),
+    ).not.toHaveAttribute("id");
+    expect(screen.queryByText("forbidden text")).not.toBeInTheDocument();
+    expect(screen.queryByText("hidden title")).not.toBeInTheDocument();
+    expect(screen.queryByText("Phantom ATX")).not.toBeInTheDocument();
+    expect(screen.queryByText("phantom setext")).not.toBeInTheDocument();
+  });
+
   test("matches deterministic outline IDs without assigning one to a raw HTML heading", () => {
     const source = [
       "# Ａ",

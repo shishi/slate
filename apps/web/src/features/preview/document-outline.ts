@@ -1,4 +1,13 @@
 import { markdownLanguage } from "@codemirror/lang-markdown";
+import DOMPurify from "dompurify";
+import { type ComponentProps, isValidElement, type ReactNode } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize from "rehype-sanitize";
+import remarkFrontmatter from "remark-frontmatter";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import { markdownSanitizeSchema } from "./markdown-preview-policy";
 
 export type DocumentHeading = {
   id: string;
@@ -28,16 +37,30 @@ export const htmlPreviewForbiddenTags = [
   "math",
 ] as const;
 
-const excludedMarkdownSyntax = new Set([
-  "CodeMark",
-  "EmphasisMark",
-  "HeaderMark",
-  "LinkMark",
-  "LinkTitle",
-  "URL",
-]);
+export const htmlPreviewForbiddenAttributes = [
+  "style",
+  "srcdoc",
+  "srcset",
+  "action",
+  "formaction",
+  "poster",
+  "background",
+  "xlink:href",
+  "onclick",
+  "onerror",
+  "onload",
+] as const;
+
+export const htmlPreviewRemovedUrlAttributes = [
+  "action",
+  "formaction",
+  "poster",
+  "background",
+  "xlink:href",
+] as const;
 
 const asciiWhitespace = /[\t\n\f\r ]/;
+const forbiddenAttributeSet = new Set<string>(htmlPreviewForbiddenAttributes);
 
 function normalizedLabel(label: string): string {
   return label.replace(/\s+/gu, " ").trim();
@@ -54,18 +77,21 @@ function slugBase(label: string): string {
   return slug || "section";
 }
 
-function allocateId(label: string, usedIds: Set<string>): string {
+function allocateId(
+  label: string,
+  usedIds: Set<string>,
+  isAllowed: (id: string) => boolean = () => true,
+): string {
   const base = slugBase(label);
-  if (!usedIds.has(base)) {
-    usedIds.add(base);
-    return base;
+  let suffix = 1;
+  while (true) {
+    const id = suffix === 1 ? base : `${base}-${suffix}`;
+    if (!usedIds.has(id) && isAllowed(id)) {
+      usedIds.add(id);
+      return id;
+    }
+    suffix += 1;
   }
-
-  let suffix = 2;
-  while (usedIds.has(`${base}-${suffix}`)) suffix += 1;
-  const id = `${base}-${suffix}`;
-  usedIds.add(id);
-  return id;
 }
 
 function markdownHeadingLevel(name: string): DocumentHeading["level"] | null {
@@ -73,55 +99,122 @@ function markdownHeadingLevel(name: string): DocumentHeading["level"] | null {
   return match ? (Number(match[1]) as DocumentHeading["level"]) : null;
 }
 
-function markdownHeadingLabel(
+type RenderedHastNode = {
+  tagName?: string;
+  position?: { start?: { offset?: number } };
+};
+
+type OutlineHeadingProps = ComponentProps<"h1"> & {
+  node?: RenderedHastNode;
+};
+
+function OutlineHeading(_props: OutlineHeadingProps) {
+  return null;
+}
+
+const outlineHeadingComponents: Components = {
+  h1: OutlineHeading,
+  h2: OutlineHeading,
+  h3: OutlineHeading,
+  h4: OutlineHeading,
+  h5: OutlineHeading,
+  h6: OutlineHeading,
+};
+
+function renderedText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") {
+    return String(node);
+  }
+  if (Array.isArray(node)) return node.map(renderedText).join("");
+  if (!isValidElement(node)) return "";
+
+  const properties = node.props as {
+    alt?: unknown;
+    children?: ReactNode;
+  };
+  if (node.type === "img" && typeof properties.alt === "string") {
+    return properties.alt;
+  }
+  return renderedText(properties.children);
+}
+
+function codeMirrorHeadingLevels(source: string) {
+  const levels = new Map<number, DocumentHeading["level"]>();
+  const parserSource = source.startsWith("\uFEFF") ? source.slice(1) : source;
+  markdownLanguage.parser.parse(parserSource).iterate({
+    enter(node) {
+      const level = markdownHeadingLevel(node.name);
+      if (level === null) return;
+      levels.set(node.from, level);
+      return false;
+    },
+  });
+  return levels;
+}
+
+function renderedMarkdownHeadings(
   source: string,
-  heading: ReturnType<typeof markdownLanguage.parser.parse>["topNode"],
-): string {
-  const excludedRanges: { from: number; to: number }[] = [];
-  const collectExcluded = (node: typeof heading): void => {
-    if (excludedMarkdownSyntax.has(node.name)) {
-      excludedRanges.push({ from: node.from, to: node.to });
+  sourceLevels: ReadonlyMap<number, DocumentHeading["level"]>,
+): (Omit<DocumentHeading, "id"> & { offset: number })[] {
+  const rendered = ReactMarkdown({
+    children: source,
+    components: outlineHeadingComponents,
+    rehypePlugins: [rehypeRaw, [rehypeSanitize, markdownSanitizeSchema]],
+    remarkPlugins: [remarkGfm, remarkFrontmatter, remarkMath],
+  });
+  const headings: (Omit<DocumentHeading, "id"> & { offset: number })[] = [];
+
+  const visit = (node: ReactNode): void => {
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child);
       return;
     }
-    for (let child = node.firstChild; child; child = child.nextSibling) {
-      collectExcluded(child);
-    }
-  };
-  collectExcluded(heading);
-  excludedRanges.sort((left, right) => left.from - right.from);
+    if (!isValidElement(node)) return;
 
-  const visibleParts: string[] = [];
-  let offset = heading.from;
-  for (const range of excludedRanges) {
-    visibleParts.push(source.slice(offset, range.from));
-    offset = range.to;
-  }
-  visibleParts.push(source.slice(offset, heading.to));
-  return normalizedLabel(visibleParts.join(""));
+    const properties = node.props as OutlineHeadingProps;
+    if (node.type === OutlineHeading) {
+      const offset = properties.node?.position?.start?.offset;
+      const level =
+        typeof offset === "number" ? sourceLevels.get(offset) : null;
+      if (typeof offset === "number" && level) {
+        headings.push({
+          label: normalizedLabel(renderedText(properties.children)),
+          level,
+          offset,
+        });
+      }
+      return;
+    }
+    visit(properties.children);
+  };
+  visit(rendered);
+  return headings;
 }
+
+let cachedMarkdownEntries:
+  | {
+      source: string;
+      entries: (DocumentHeading & { offset: number })[];
+    }
+  | undefined;
 
 function markdownOutlineEntries(
   source: string,
 ): (DocumentHeading & { offset: number })[] {
-  const headings: (Omit<DocumentHeading, "id"> & { offset: number })[] = [];
-  markdownLanguage.parser.parse(source).iterate({
-    enter(node) {
-      const level = markdownHeadingLevel(node.name);
-      if (level === null) return;
-      headings.push({
-        label: markdownHeadingLabel(source, node.node),
-        level,
-        offset: node.from,
-      });
-      return false;
-    },
-  });
-
+  if (cachedMarkdownEntries?.source === source) {
+    return cachedMarkdownEntries.entries;
+  }
+  const headings = renderedMarkdownHeadings(
+    source,
+    codeMirrorHeadingLevels(source),
+  );
   const usedIds = new Set<string>();
-  return headings.map((heading) => ({
+  const entries = headings.map((heading) => ({
     ...heading,
     id: allocateId(heading.label, usedIds),
   }));
+  cachedMarkdownEntries = { entries, source };
+  return entries;
 }
 
 export function markdownOutline(source: string): DocumentHeading[] {
@@ -149,14 +242,51 @@ function removeForbiddenElements(document: Document): void {
   }
 }
 
+export function prepareHtmlPreviewDocument(source: string): Document {
+  const document = new DOMParser().parseFromString(source, "text/html");
+  removeForbiddenElements(document);
+  for (const element of document.querySelectorAll("*")) {
+    for (const attribute of [...element.attributes]) {
+      const name = attribute.name.toLowerCase();
+      if (name.startsWith("on") || forbiddenAttributeSet.has(name)) {
+        element.removeAttribute(attribute.name);
+      }
+    }
+    for (const attribute of htmlPreviewRemovedUrlAttributes) {
+      element.removeAttribute(attribute);
+    }
+  }
+  return document;
+}
+
+export function sanitizeHtmlPreviewDocument(document: Document): Document {
+  const sanitized = DOMPurify.sanitize(document.body.innerHTML, {
+    ALLOW_DATA_ATTR: false,
+    ALLOW_UNKNOWN_PROTOCOLS: false,
+    FORBID_ATTR: [...htmlPreviewForbiddenAttributes],
+    FORBID_TAGS: [...htmlPreviewForbiddenTags],
+  });
+  return new DOMParser().parseFromString(sanitized, "text/html");
+}
+
 function validSourceId(id: string): boolean {
   return id.length > 0 && !asciiWhitespace.test(id);
 }
 
-export function htmlOutline(source: string): DocumentHeading[] {
-  const document = new DOMParser().parseFromString(source, "text/html");
-  removeForbiddenElements(document);
+let htmlClobberProbe: { document: Document; form: HTMLFormElement } | undefined;
 
+function safeGeneratedHtmlId(id: string): boolean {
+  if (!htmlClobberProbe) {
+    const document = new DOMParser().parseFromString("", "text/html");
+    htmlClobberProbe = {
+      document,
+      form: document.createElement("form"),
+    };
+  }
+  return !(id in htmlClobberProbe.document || id in htmlClobberProbe.form);
+}
+
+export function assignHtmlHeadingIds(document: Document): DocumentHeading[] {
   const idCounts = new Map<string, number>();
   for (const element of document.querySelectorAll("[id]")) {
     const id = element.getAttribute("id") ?? "";
@@ -181,11 +311,19 @@ export function htmlOutline(source: string): DocumentHeading[] {
     const id =
       validSourceId(sourceId) && idCounts.get(sourceId) === 1
         ? sourceId
-        : allocateId(label, usedIds);
+        : allocateId(label, usedIds, safeGeneratedHtmlId);
+    heading.id = id;
     return {
       id,
       label,
       level: Number(heading.tagName.slice(1)) as DocumentHeading["level"],
     };
   });
+}
+
+export function htmlOutline(source: string): DocumentHeading[] {
+  const document = sanitizeHtmlPreviewDocument(
+    prepareHtmlPreviewDocument(source),
+  );
+  return assignHtmlHeadingIds(document);
 }

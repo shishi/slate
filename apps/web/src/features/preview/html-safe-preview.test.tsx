@@ -7,6 +7,57 @@ import { htmlOutline } from "./document-outline";
 import { HtmlSafePreview } from "./html-safe-preview";
 
 describe("HtmlSafePreview", () => {
+  test("derives outline IDs from the post-sanitizer document", () => {
+    const source = [
+      "<h1>body</h1>",
+      "<h2>title</h2>",
+      "<h3>action</h3>",
+      "<h4>attributes</h4>",
+      "<h5>constructor</h5>",
+      "<h6>location</h6>",
+      '<h1 id="body">Authored body</h1>',
+      '<h2 id="kept-id">Kept</h2>',
+      '<slate-removed id="section"></slate-removed>',
+      "<h3>Section</h3>",
+      '<div id="topic"></div>',
+      '<div id="topic-2"></div>',
+      "<h4>Topic</h4>",
+      '<div id="duplicate"></div>',
+      '<p id="duplicate"></p>',
+      "<h5>Duplicate</h5>",
+      "<h6>Topic</h6>",
+    ].join("\n");
+    const expected = [
+      { id: "body-2", level: 1, label: "body" },
+      { id: "title-2", level: 2, label: "title" },
+      { id: "action-2", level: 3, label: "action" },
+      { id: "attributes-2", level: 4, label: "attributes" },
+      { id: "constructor-2", level: 5, label: "constructor" },
+      { id: "location-2", level: 6, label: "location" },
+      { id: "authored-body", level: 1, label: "Authored body" },
+      { id: "kept-id", level: 2, label: "Kept" },
+      { id: "section", level: 3, label: "Section" },
+      { id: "topic-3", level: 4, label: "Topic" },
+      { id: "duplicate-2", level: 5, label: "Duplicate" },
+      { id: "topic-4", level: 6, label: "Topic" },
+    ];
+
+    render(<HtmlSafePreview path="notes/page.html" source={source} />);
+
+    expect(htmlOutline(source)).toEqual(expected);
+    const srcDoc =
+      screen.getByTitle("HTML Safeプレビュー").getAttribute("srcdoc") ?? "";
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+    expect(parsed.querySelector("slate-removed")).toBeNull();
+    expect(
+      [...parsed.querySelectorAll("h1,h2,h3,h4,h5,h6")].map((heading) => ({
+        id: heading.id,
+        label: heading.textContent ?? "",
+        level: Number(heading.tagName.slice(1)),
+      })),
+    ).toEqual(expected);
+  });
+
   test("renders heading IDs that exactly match the safe outline", () => {
     const source = [
       '<div id="intro"></div>',
