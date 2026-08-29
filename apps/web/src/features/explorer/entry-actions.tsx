@@ -1,18 +1,14 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { FileTreeEntry, FileTreeOperation } from "./file-tree";
 
 type EntryActionsProps = {
-  entry: FileTreeEntry;
-  accessibleLabel?: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  entry: FileTreeEntry | null;
+  accessibleLabel: string;
+  position: { x: number; y: number };
+  onClose: () => void;
   onOperation: (operation: FileTreeOperation) => void;
 };
-
-function parentPath(path: string): string {
-  const separator = path.lastIndexOf("/");
-  return separator === -1 ? "" : path.slice(0, separator);
-}
 
 function menuItemsFor(menu: HTMLDivElement | null): HTMLButtonElement[] {
   return Array.from(
@@ -23,99 +19,94 @@ function menuItemsFor(menu: HTMLDivElement | null): HTMLButtonElement[] {
 export function EntryActions({
   entry,
   accessibleLabel,
-  open,
-  onOpenChange,
+  position,
+  onClose,
   onOperation,
 }: EntryActionsProps) {
-  const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const initialFocusRef = useRef<"first" | "last">("first");
-  const label = entry.path.split("/").at(-1) ?? entry.path;
-  const operationParent =
-    entry.type === "directory" ? entry.path : parentPath(entry.path);
-  const closeAndFocusTrigger = () => {
-    onOpenChange(false);
-    triggerRef.current?.focus();
-  };
+  const [visiblePosition, setVisiblePosition] = useState(position);
+  const canCreate = entry === null || entry.type === "directory";
+  const creationParent = entry?.path ?? "";
   const choose = (operation: FileTreeOperation) => {
-    triggerRef.current?.focus();
-    onOpenChange(false);
+    onClose();
     onOperation(operation);
   };
 
-  useEffect(() => {
-    if (!open) return;
-    const items = menuItemsFor(menuRef.current);
-    const item = initialFocusRef.current === "last" ? items.at(-1) : items[0];
-    item?.focus();
-  }, [open]);
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const viewportPadding = 8;
+    const bounds = menu.getBoundingClientRect();
+    setVisiblePosition({
+      x: Math.max(
+        viewportPadding,
+        Math.min(
+          position.x,
+          window.innerWidth - bounds.width - viewportPadding,
+        ),
+      ),
+      y: Math.max(
+        viewportPadding,
+        Math.min(
+          position.y,
+          window.innerHeight - bounds.height - viewportPadding,
+        ),
+      ),
+    });
+    menuItemsFor(menu)[0]?.focus();
+  }, [position]);
 
-  return (
-    <div className={`entry-actions ${open ? "entry-actions-open" : ""}`}>
-      <button
-        aria-expanded={open}
-        aria-haspopup="menu"
-        aria-label={`${accessibleLabel ?? label} の操作を開く`}
-        className="entry-actions-trigger"
-        onClick={(event) => {
-          event.stopPropagation();
-          initialFocusRef.current = "first";
-          onOpenChange(!open);
-        }}
-        onKeyDown={(event) => {
-          event.stopPropagation();
-          if (event.key === "Escape") {
-            closeAndFocusTrigger();
-          } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault();
-            initialFocusRef.current =
-              event.key === "ArrowUp" ? "last" : "first";
-            onOpenChange(true);
-          }
-        }}
-        ref={triggerRef}
-        type="button"
-      >
-        <span aria-hidden="true">…</span>
-      </button>
-      {open ? (
-        <div
-          aria-label={`${accessibleLabel ?? label} の操作`}
-          className="entry-actions-menu"
-          onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget)) {
-              onOpenChange(false);
-            }
-          }}
-          onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => {
-            event.stopPropagation();
-            const items = menuItemsFor(menuRef.current);
-            const currentIndex = items.indexOf(
-              document.activeElement as HTMLButtonElement,
-            );
-            if (event.key === "Escape") {
-              closeAndFocusTrigger();
-            } else if (event.key === "ArrowDown") {
-              event.preventDefault();
-              items[(currentIndex + 1) % items.length]?.focus();
-            } else if (event.key === "ArrowUp") {
-              event.preventDefault();
-              items[(currentIndex - 1 + items.length) % items.length]?.focus();
-            } else if (event.key === "Home") {
-              event.preventDefault();
-              items[0]?.focus();
-            } else if (event.key === "End") {
-              event.preventDefault();
-              items.at(-1)?.focus();
-            }
-          }}
-          ref={menuRef}
-          role="menu"
-        >
+  useEffect(() => {
+    const closeFromOutside = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) onClose();
+    };
+    document.addEventListener("pointerdown", closeFromOutside);
+    return () => document.removeEventListener("pointerdown", closeFromOutside);
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      aria-label={`${accessibleLabel} の操作`}
+      className="entry-actions-menu"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) onClose();
+      }}
+      onClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        const items = menuItemsFor(menuRef.current);
+        const currentIndex = items.indexOf(
+          document.activeElement as HTMLButtonElement,
+        );
+        if (event.key === "Escape") {
+          onClose();
+        } else if (event.key === "ArrowDown") {
+          event.preventDefault();
+          items[(currentIndex + 1) % items.length]?.focus();
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          items[(currentIndex - 1 + items.length) % items.length]?.focus();
+        } else if (event.key === "Home") {
+          event.preventDefault();
+          items[0]?.focus();
+        } else if (event.key === "End") {
+          event.preventDefault();
+          items.at(-1)?.focus();
+        }
+      }}
+      ref={menuRef}
+      role="menu"
+      style={{ left: visiblePosition.x, top: visiblePosition.y }}
+    >
+      {canCreate ? (
+        <>
           <button
             onClick={() =>
-              choose({ kind: "create_file", parentPath: operationParent })
+              choose({ kind: "create_file", parentPath: creationParent })
             }
             role="menuitem"
             tabIndex={-1}
@@ -127,7 +118,7 @@ export function EntryActions({
             onClick={() =>
               choose({
                 kind: "create_directory",
-                parentPath: operationParent,
+                parentPath: creationParent,
               })
             }
             role="menuitem"
@@ -136,6 +127,10 @@ export function EntryActions({
           >
             ディレクトリを作成
           </button>
+        </>
+      ) : null}
+      {entry ? (
+        <>
           <button
             onClick={() => choose({ kind: "move", sourcePath: entry.path })}
             role="menuitem"
@@ -162,8 +157,9 @@ export function EntryActions({
           >
             Trashへ移動
           </button>
-        </div>
+        </>
       ) : null}
-    </div>
+    </div>,
+    document.body,
   );
 }

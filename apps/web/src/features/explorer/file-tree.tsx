@@ -33,6 +33,13 @@ type VisibleNode = {
   parentPath?: string;
 };
 
+type ContextMenuState = {
+  entry: FileTreeEntry | null;
+  accessibleLabel: string;
+  position: { x: number; y: number };
+  origin: HTMLElement;
+};
+
 function parentPath(path: string): string | undefined {
   const separator = path.lastIndexOf("/");
   return separator === -1 ? undefined : path.slice(0, separator);
@@ -100,8 +107,9 @@ export function FileTree({
     }
     return entries.find((entry) => showHidden || !entry.hidden)?.path ?? null;
   });
-  const [openActionsPath, setOpenActionsPath] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
+  const explorerRef = useRef<HTMLElement>(null);
   const previousSelectedPathRef = useRef(selectedPath);
   const nodes = useMemo(() => toTree(entries), [entries]);
   const basenameCounts = useMemo(() => {
@@ -171,6 +179,28 @@ export function FileTree({
     itemRefs.current.get(path)?.focus();
   };
 
+  const closeContextMenu = () => {
+    const origin = contextMenu?.origin;
+    setContextMenu(null);
+    origin?.focus();
+  };
+
+  const openContextMenu = (
+    entry: FileTreeEntry | null,
+    accessibleLabel: string,
+    origin: HTMLElement,
+    x: number,
+    y: number,
+  ) => {
+    origin.focus();
+    setContextMenu({
+      entry,
+      accessibleLabel,
+      position: { x, y },
+      origin,
+    });
+  };
+
   const renderNode = (node: TreeNode) => {
     const { entry } = node;
     if (entry.hidden && !hiddenVisible) return null;
@@ -183,7 +213,7 @@ export function FileTree({
     const isDirectory = entry.type === "directory";
     const isExpanded = isDirectory && expanded.has(entry.path);
     const activate = () => {
-      setOpenActionsPath(null);
+      setContextMenu(null);
       if (isDirectory) setDirectoryExpanded(entry.path, !isExpanded);
       else onOpen(entry.path);
     };
@@ -206,9 +236,34 @@ export function FileTree({
           event.stopPropagation();
           setActivePath(entry.path);
         }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setActivePath(entry.path);
+          openContextMenu(
+            entry,
+            accessibleLabel,
+            event.currentTarget,
+            event.clientX,
+            event.clientY,
+          );
+        }}
         onKeyDown={(event) => {
           event.stopPropagation();
-          if (event.key === "Enter") {
+          if (
+            event.key === "ContextMenu" ||
+            (event.shiftKey && event.key === "F10")
+          ) {
+            event.preventDefault();
+            const bounds = event.currentTarget.getBoundingClientRect();
+            openContextMenu(
+              entry,
+              accessibleLabel,
+              event.currentTarget,
+              bounds.left + 16,
+              bounds.top + 16,
+            );
+          } else if (event.key === "Enter") {
             event.preventDefault();
             activate();
           } else if (event.key === "ArrowDown") {
@@ -260,13 +315,6 @@ export function FileTree({
             <span className="tree-entry-context">（{parent ?? "ルート"}）</span>
           ) : null}
         </span>
-        <EntryActions
-          accessibleLabel={accessibleLabel}
-          entry={entry}
-          onOpenChange={(open) => setOpenActionsPath(open ? entry.path : null)}
-          onOperation={onOperation}
-          open={openActionsPath === entry.path}
-        />
         {isExpanded && node.children.length > 0 ? (
           // biome-ignore lint/a11y/useSemanticElements: ARIA tree children require role="group".
           <div role="group">{node.children.map(renderNode)}</div>
@@ -276,7 +324,42 @@ export function FileTree({
   };
 
   return (
-    <section aria-label="Explorer">
+    <section
+      aria-label="Explorer"
+      className="file-tree"
+      onContextMenu={(event) => {
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        openContextMenu(
+          null,
+          "Explorer",
+          event.currentTarget,
+          event.clientX,
+          event.clientY,
+        );
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (
+          event.key !== "ContextMenu" &&
+          !(event.shiftKey && event.key === "F10")
+        ) {
+          return;
+        }
+        event.preventDefault();
+        const bounds = event.currentTarget.getBoundingClientRect();
+        openContextMenu(
+          null,
+          "Explorer",
+          event.currentTarget,
+          bounds.left + 16,
+          bounds.top + 16,
+        );
+      }}
+      ref={explorerRef}
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: the Explorer root owns a context menu that must be keyboard reachable.
+      tabIndex={0}
+    >
       <label className="hidden-toggle">
         <input
           checked={hiddenVisible}
@@ -285,9 +368,36 @@ export function FileTree({
         />
         隠しファイルを表示
       </label>
-      <div aria-label="ファイル" role="tree">
+      <div
+        aria-label="ファイル"
+        onContextMenu={(event) => {
+          if (event.target !== event.currentTarget) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const origin = explorerRef.current;
+          if (!origin) return;
+          openContextMenu(
+            null,
+            "Explorer",
+            origin,
+            event.clientX,
+            event.clientY,
+          );
+        }}
+        role="tree"
+      >
         {nodes.map(renderNode)}
       </div>
+      {contextMenu ? (
+        <EntryActions
+          accessibleLabel={contextMenu.accessibleLabel}
+          entry={contextMenu.entry}
+          key={contextMenu.entry?.path ?? "root"}
+          onClose={closeContextMenu}
+          onOperation={onOperation}
+          position={contextMenu.position}
+        />
+      ) : null}
     </section>
   );
 }

@@ -1,5 +1,62 @@
 import { expect, test } from "@playwright/test";
 
+test("opens root actions from the visible blank Explorer area", async ({
+  page,
+}) => {
+  const viewportHeight = 1200;
+  await page.setViewportSize({ width: 1280, height: viewportHeight });
+  await page.goto("/");
+
+  const panel = page.locator(".explorer-panel");
+  const lastEntry = page.getByRole("treeitem").last();
+  const panelBounds = await panel.boundingBox();
+  const lastEntryBounds = await lastEntry.boundingBox();
+  if (!panelBounds || !lastEntryBounds) {
+    throw new Error("Explorer bounds are unavailable");
+  }
+  const blankX = panelBounds.x + panelBounds.width / 2;
+  const blankY =
+    Math.min(panelBounds.y + panelBounds.height, viewportHeight) - 24;
+  expect(blankY).toBeGreaterThan(lastEntryBounds.y + lastEntryBounds.height);
+  const hitTest = await page.evaluate(
+    ({ x, y }) => {
+      const root = document.querySelector(".file-tree");
+      const hit = document.elementFromPoint(x, y);
+      return {
+        hitClass: hit?.className ?? null,
+        hitTag: hit?.tagName ?? null,
+        rootBounds: root?.getBoundingClientRect().toJSON() ?? null,
+        withinRoot: Boolean(root && hit && root.contains(hit)),
+      };
+    },
+    { x: blankX, y: blankY },
+  );
+  expect(hitTest.withinRoot).toBe(true);
+
+  await page.mouse.click(blankX, blankY, { button: "right" });
+
+  const rootMenu = page.getByRole("menu", { name: "Explorer の操作" });
+  await expect(rootMenu).toBeVisible();
+  await expect(rootMenu.getByRole("menuitem")).toHaveCount(2);
+});
+
+test("closes the Explorer drawer after choosing a file on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "Explorerを開く" }).click();
+  const explorer = page.locator(".explorer-panel");
+  await expect(explorer).toHaveClass(/drawer-open/);
+
+  await page.getByRole("treeitem", { name: "preview.md" }).click();
+
+  await expect(explorer).not.toHaveClass(/drawer-open/);
+  await expect(page.locator(".editor-toolbar strong")).toHaveText("preview.md");
+  await expect(page.locator(".document-source-pane")).toBeVisible();
+});
+
 test("switches editing, preview, and split layouts at every width", async ({
   page,
 }) => {

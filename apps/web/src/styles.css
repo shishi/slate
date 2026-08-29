@@ -97,7 +97,19 @@ select:focus-visible,
 }
 
 .explorer-panel {
+  display: flex;
+  flex-direction: column;
   border-right: 1px solid var(--border);
+}
+
+.file-tree {
+  flex: 1;
+  min-block-size: 0;
+}
+
+.file-tree:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .status-panel {
@@ -493,35 +505,15 @@ select:focus-visible,
   display: flex;
   gap: 0.35rem;
   padding: 0.25rem;
-  padding-inline-end: 2rem;
 }
 
 [role="treeitem"][aria-selected="true"] > .tree-entry-label {
   color: var(--accent);
 }
 
-.entry-actions {
-  position: absolute;
-  z-index: 2;
-  inset-block-start: 0.15rem;
-  inset-inline-end: 0.15rem;
-}
-
-.entry-actions-open {
-  z-index: 4;
-}
-
-.entry-actions-trigger {
-  min-inline-size: 1.75rem;
-  padding: 0.1rem 0.35rem;
-  color: var(--muted);
-}
-
 .entry-actions-menu {
-  position: absolute;
-  z-index: 3;
-  inset-block-start: calc(100% + 0.25rem);
-  inset-inline-end: 0;
+  position: fixed;
+  z-index: 20;
   display: grid;
   min-inline-size: 10rem;
   border: 1px solid var(--border);

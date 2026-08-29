@@ -93,9 +93,7 @@ async function settleEffects() {
 }
 
 function openEntryActions(label: string) {
-  fireEvent.click(
-    screen.getByRole("button", { name: `${label} の操作を開く` }),
-  );
+  fireEvent.contextMenu(screen.getByRole("treeitem", { name: label }));
   return within(screen.getByRole("menu", { name: `${label} の操作` }));
 }
 
@@ -1071,9 +1069,7 @@ describe("App", () => {
     fireEvent.keyDown(createDialog, { key: "Escape" });
     await settleEffects();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(
-      screen.getByRole("button", { name: "notes の操作を開く" }),
-    ).toHaveFocus();
+    expect(screen.getByRole("treeitem", { name: "notes" })).toHaveFocus();
 
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", {
@@ -2797,6 +2793,23 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "目次パネルを展開" }),
     ).toHaveAttribute("aria-expanded", "false");
+  });
+
+  test("closes the Explorer drawer after opening a file", async () => {
+    const { container } = render(<App api={createApi()} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("button", { name: "Explorerを開く" }));
+    const explorer = container.querySelector(".explorer-panel");
+    expect(explorer).toHaveClass("drawer-open");
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    expect(explorer).not.toHaveClass("drawer-open");
+    expect(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    ).toBeVisible();
   });
 
   test("routes one property edit through the existing draft and autosave path without remounting CodeMirror", async () => {

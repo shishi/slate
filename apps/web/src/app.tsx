@@ -1207,7 +1207,10 @@ export function App({
           ) : (
             <FileTree
               entries={tree.entries}
-              onOpen={(path) => void openFile(path)}
+              onOpen={(path) => {
+                setExplorerOpen(false);
+                void openFile(path);
+              }}
               onOperation={beginOperation}
               selectedPath={document?.path ?? null}
               showHidden={false}

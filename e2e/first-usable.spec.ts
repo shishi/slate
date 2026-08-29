@@ -8,9 +8,11 @@ const outageMarker = process.env.SLATE_E2E_OUTAGE_MARKER;
 if (!outageMarker) throw new Error("SLATE_E2E_OUTAGE_MARKER is required");
 
 async function createMarkdown(page, path) {
-  await page.getByRole("button", { name: "note.md の操作を開く" }).click();
+  const explorer = page.getByRole("region", { name: "Explorer" });
+  await explorer.focus();
+  await explorer.press("Shift+F10");
   await page
-    .getByRole("menu", { name: "note.md の操作" })
+    .getByRole("menu", { name: "Explorer の操作" })
     .getByRole("menuitem", { name: "ファイルを作成" })
     .click();
   await page.getByRole("textbox", { name: "新しいファイルのパス" }).fill(path);
@@ -29,32 +31,23 @@ async function openFile(page, path) {
 }
 
 async function expectEntryMenuKeyboard(page) {
-  const trigger = page.getByRole("button", { name: "note.md の操作を開く" });
-  await trigger.focus();
-  await page.keyboard.press("ArrowDown");
+  const entry = page.getByRole("treeitem", { name: "note.md" });
+  await entry.focus();
+  await page.keyboard.press("Shift+F10");
   const menu = page.getByRole("menu", { name: "note.md の操作" });
   await expect(
-    menu.getByRole("menuitem", { name: "ファイルを作成" }),
+    menu.getByRole("menuitem", { name: "名前変更・移動" }),
   ).toBeFocused();
+  await expect(
+    menu.getByRole("menuitem", { name: "ファイルを作成" }),
+  ).toHaveCount(0);
   await page.keyboard.press("End");
   await expect(
     menu.getByRole("menuitem", { name: "Trashへ移動" }),
   ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
-  await expect(trigger).toBeFocused();
-
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Shift+Tab");
-  await expect(menu).toBeHidden();
-  await expect(trigger).toBeFocused();
-
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Tab");
-  await expect(menu).toBeHidden();
-  await expect(
-    page.getByRole("button", { name: "preview.md の操作を開く" }),
-  ).toBeFocused();
+  await expect(entry).toBeFocused();
 }
 
 async function readRemote(page, path) {
@@ -141,7 +134,9 @@ test("@chromium completes the first usable Vault journey", async ({
     page.getByRole("textbox", { name: "ソースエディター" }),
   ).toContainText("online edit");
 
-  await page.getByRole("button", { name: "journey.md の操作を開く" }).click();
+  await page
+    .getByRole("treeitem", { name: "journey.md" })
+    .click({ button: "right" });
   await page
     .getByRole("menu", { name: "journey.md の操作" })
     .getByRole("menuitem", { name: "名前変更・移動" })
@@ -155,7 +150,9 @@ test("@chromium completes the first usable Vault journey", async ({
     0,
   );
 
-  await page.getByRole("button", { name: "renamed.md の操作を開く" }).click();
+  await page
+    .getByRole("treeitem", { name: "renamed.md" })
+    .click({ button: "right" });
   await page
     .getByRole("menu", { name: "renamed.md の操作" })
     .getByRole("menuitem", { name: "複製" })
@@ -168,7 +165,9 @@ test("@chromium completes the first usable Vault journey", async ({
   expect(duplicated.content).toMatch(/^created_at: .*Z$/m);
   expect(duplicated.content).toMatch(/^updated_at: .*Z$/m);
 
-  await page.getByRole("button", { name: "copy.md の操作を開く" }).click();
+  await page
+    .getByRole("treeitem", { name: "copy.md" })
+    .click({ button: "right" });
   await page
     .getByRole("menu", { name: "copy.md の操作" })
     .getByRole("menuitem", { name: "Trashへ移動" })
