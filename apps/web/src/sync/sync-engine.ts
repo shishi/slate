@@ -50,6 +50,7 @@ export type OperationSynchronizationOutcome =
       path: string;
       revision: string;
       content?: string;
+      contentDigest?: string;
     }
   | { status: "conflict"; operationId: string }
   | {
@@ -203,11 +204,18 @@ function parseOperationReceipt(
       /^[0-9a-f]{64}$/.test(receipt.operationFingerprint)
         ? receipt.operationFingerprint
         : undefined;
+    const contentDigest =
+      "contentDigest" in receipt &&
+      typeof receipt.contentDigest === "string" &&
+      /^[0-9a-f]{64}$/.test(receipt.contentDigest)
+        ? receipt.contentDigest
+        : undefined;
     return {
       operationId: receipt.operationId,
       path: receipt.path,
       revision: receipt.revision,
       ...(operationFingerprint ? { operationFingerprint } : {}),
+      ...(contentDigest ? { contentDigest } : {}),
     };
   } catch {
     return undefined;
@@ -275,8 +283,16 @@ async function operationIdentityFingerprint(
     ["content", "string", operation.content],
     ["createdAt", "number", operation.createdAt],
   ]);
+  return sha256Digest(encoder.encode(serialized));
+}
+
+async function sha256Digest(content: Uint8Array): Promise<string> {
+  const digestSource =
+    content.buffer instanceof ArrayBuffer
+      ? new Uint8Array(content.buffer, content.byteOffset, content.byteLength)
+      : Uint8Array.from(content);
   const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", encoder.encode(serialized)),
+    await crypto.subtle.digest("SHA-256", digestSource),
   );
   return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
@@ -499,6 +515,9 @@ export class SyncEngine {
           operationId: saved.operationId,
           path: saved.path,
           revision: saved.revision,
+          ...(saved.contentDigest
+            ? { contentDigest: saved.contentDigest }
+            : {}),
         },
         pending,
       };
@@ -670,9 +689,13 @@ export class SyncEngine {
         continue;
       }
 
+      const canonicalContent = result.content ?? operation.content;
+      const canonicalBytes = encoder.encode(canonicalContent);
       let operationFingerprint: string;
+      let contentDigest: string;
       try {
         operationFingerprint = await operationIdentityFingerprint(operation);
+        contentDigest = await sha256Digest(canonicalBytes);
       } catch {
         this.#operationOutcomes.set(operation.operationId, {
           operation,
@@ -686,8 +709,6 @@ export class SyncEngine {
         return;
       }
 
-      const canonicalContent = result.content ?? operation.content;
-      const canonicalBytes = encoder.encode(canonicalContent);
       let committed: boolean;
       try {
         committed = await this.#mutationGate.runExclusive(async () => {
@@ -730,6 +751,7 @@ export class SyncEngine {
                   path: operation.path,
                   revision: result.revision,
                   operationFingerprint,
+                  contentDigest,
                 }),
               }),
             );

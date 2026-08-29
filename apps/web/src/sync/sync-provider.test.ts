@@ -2371,6 +2371,8 @@ describe("createOfflineApi", () => {
         operationId: "crash-confirmed-operation",
         path: "renamed.md",
         revision: "server-confirmed",
+        contentDigest:
+          "443e8de15408db1ff2e2d7a93d1ba03ebbafcef47c7cd77a1f42a5e79c89bc5c",
       }),
     });
     const saveText = vi.fn(async () => {
@@ -2421,6 +2423,79 @@ describe("createOfflineApi", () => {
     ).toBeUndefined();
   });
 
+  test.each([
+    {
+      name: "legacy receipt without a content digest",
+      receiptIdentity: {},
+      vaultContent: "canonical persisted literal",
+    },
+    {
+      name: "receipt with a malformed content digest",
+      receiptIdentity: { contentDigest: "not-a-sha-256-digest" },
+      vaultContent: "canonical persisted literal",
+    },
+    {
+      name: "LocalVault content changed after the receipt was written",
+      receiptIdentity: {
+        contentDigest:
+          "443e8de15408db1ff2e2d7a93d1ba03ebbafcef47c7cd77a1f42a5e79c89bc5c",
+      },
+      vaultContent: "later edited literal",
+    },
+  ])(
+    "keeps a crash-persisted $name instead of combining stale revision and content",
+    async ({ receiptIdentity, vaultContent }) => {
+      database = await openSlateDatabase(databaseName);
+      const receipt = {
+        key: "syncOperationOutcome:unverified-canonical-operation" as const,
+        value: JSON.stringify({
+          operationId: "unverified-canonical-operation",
+          path: "renamed.md",
+          revision: "server-confirmed",
+          ...receiptIdentity,
+        }),
+      };
+      await database.put("settings", receipt);
+      const saveText = vi.fn(async () => {
+        throw new Error("confirmed operation must not be saved twice");
+      });
+      const remote = { saveText } as unknown as BrowserApi;
+      const vault = new MemoryVault();
+      await vault.write("renamed.md", new TextEncoder().encode(vaultContent));
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+
+      await expect(
+        api.saveText({
+          operationId: "unverified-canonical-operation",
+          actor: "user",
+          client: "slate-web",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "request literal is not canonical",
+        }),
+      ).rejects.toThrow("canonical_content_unverified");
+      expect(saveText).not.toHaveBeenCalled();
+      expect(
+        await database.get(
+          "settings",
+          "syncOperationOutcome:unverified-canonical-operation",
+        ),
+      ).toEqual(receipt);
+    },
+  );
+
   test("keeps a crash-persisted receipt when canonical LocalVault content is unavailable", async () => {
     database = await openSlateDatabase(databaseName);
     const receipt = {
@@ -2429,6 +2504,8 @@ describe("createOfflineApi", () => {
         operationId: "missing-canonical-operation",
         path: "renamed.md",
         revision: "server-confirmed",
+        contentDigest:
+          "443e8de15408db1ff2e2d7a93d1ba03ebbafcef47c7cd77a1f42a5e79c89bc5c",
       }),
     };
     await database.put("settings", receipt);

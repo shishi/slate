@@ -111,11 +111,19 @@ async function staleMutationRecoveries(
   }));
 }
 
-async function sha256Fingerprint(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+async function sha256Digest(value: Uint8Array): Promise<string> {
+  const digestSource =
+    value.buffer instanceof ArrayBuffer
+      ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      : Uint8Array.from(value);
+  const digest = await crypto.subtle.digest("SHA-256", digestSource);
   return Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
+}
+
+async function sha256Fingerprint(value: string): Promise<string> {
+  return sha256Digest(encoder.encode(value));
 }
 
 async function pendingClaimFingerprint(
@@ -978,6 +986,12 @@ export function createOfflineApi(
         const persistedContent = await vault.read(saved.path);
         if (persistedContent === undefined) {
           throw new Error("canonical_content_unavailable");
+        }
+        if (saved.contentDigest === undefined) {
+          throw new Error("canonical_content_unverified");
+        }
+        if ((await sha256Digest(persistedContent)) !== saved.contentDigest) {
+          throw new Error("canonical_content_unverified");
         }
         savedContent = decoder.decode(persistedContent);
       }

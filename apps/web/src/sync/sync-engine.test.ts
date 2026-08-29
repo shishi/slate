@@ -142,6 +142,14 @@ describe("SyncEngine", () => {
       size: encoder.encode(canonical).byteLength,
       synced: true,
     });
+    const receipt = await database?.get(
+      "settings",
+      `syncOperationOutcome:${operation.operationId}`,
+    );
+    expect(JSON.parse(receipt?.value as string)).toMatchObject({
+      contentDigest:
+        "c71b1a2efddf870debe395153c8dbcfc1c2b590d8af8fe8cd335af22b10b0817",
+    });
     expect(
       await database?.get("pendingOperations", operation.operationId),
     ).toBeUndefined();
@@ -418,9 +426,11 @@ describe("SyncEngine", () => {
       path: "note.md",
       revision: "server-1-next",
       operationFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+      contentDigest:
+        "829f8d848b44fa3098194754af5b60e2fb1517b0195956841beb6cac9bc68067",
     });
     expect(parsedReceipt).not.toHaveProperty("content");
-    expect(digest).toHaveBeenCalledTimes(2);
+    expect(digest).toHaveBeenCalledTimes(3);
   });
 
   test("retires only a saved receipt without deleting a same-ID pending replacement", async () => {
@@ -1182,7 +1192,7 @@ describe("SyncEngine", () => {
         revision: "server-2",
       });
       expect(attempts).toBe(1);
-      expect(digest).toHaveBeenCalledTimes(3);
+      expect(digest).toHaveBeenCalledTimes(4);
     } finally {
       releaseSave.resolve();
       firstDatabase.close();
