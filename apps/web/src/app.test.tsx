@@ -2931,6 +2931,105 @@ describe("App", () => {
     ).toHaveValue("Second");
   });
 
+  test("isolates unfinished property form state between Markdown document sessions", async () => {
+    const sources: Record<string, string> = {
+      "note.md": "---\ntitle: First\ntags: [one]\n---\nBody A\n",
+      "notes/day.md": "---\ntitle: Second\ntags: [two]\n---\nBody B\n",
+    };
+    render(
+      <App
+        api={createApi({
+          readFile: async (path) => ({
+            kind: "text",
+            content: sources[path] ?? "",
+            revision: `${path}-revision`,
+            size: sources[path]?.length ?? 0,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const firstEditor = screen.getByRole("textbox", {
+      name: "ソースエディター",
+    });
+    const firstView = EditorView.findFromDOM(firstEditor);
+    if (!firstView) throw new Error("CodeMirror EditorView was not created");
+
+    fireEvent.change(screen.getByRole("textbox", { name: "新しい属性名" }), {
+      target: { value: "draft-property" },
+    });
+    fireEvent.change(
+      screen.getByRole("combobox", { name: "新しい属性の種類" }),
+      { target: { value: "link" } },
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "新しい属性の値" }), {
+      target: { value: "[[Draft]]" },
+    });
+    fireEvent.change(
+      within(
+        screen.getByRole("region", { name: "プロパティー title" }),
+      ).getByRole("textbox", { name: "属性名" }),
+      { target: { value: "draft-title" } },
+    );
+    const firstTags = screen.getByRole("region", {
+      name: "プロパティー tags",
+    });
+    fireEvent.change(
+      within(firstTags).getByRole("combobox", {
+        name: "追加する項目の種類",
+      }),
+      { target: { value: "number" } },
+    );
+    fireEvent.change(
+      within(firstTags).getByRole("spinbutton", {
+        name: "追加する項目の値",
+      }),
+      { target: { value: "7" } },
+    );
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const secondEditor = screen.getByRole("textbox", {
+      name: "ソースエディター",
+    });
+    const secondView = EditorView.findFromDOM(secondEditor);
+    if (!secondView) throw new Error("CodeMirror EditorView was not recreated");
+
+    expect(secondView).not.toBe(firstView);
+    expect(screen.getByRole("textbox", { name: "新しい属性名" })).toHaveValue(
+      "",
+    );
+    expect(
+      screen.getByRole("combobox", { name: "新しい属性の種類" }),
+    ).toHaveValue("");
+    expect(
+      screen.queryByRole("textbox", { name: "新しい属性の値" }),
+    ).toBeNull();
+    expect(
+      within(
+        screen.getByRole("region", { name: "プロパティー title" }),
+      ).getByRole("textbox", { name: "属性名" }),
+    ).toHaveValue("title");
+    const secondTags = screen.getByRole("region", {
+      name: "プロパティー tags",
+    });
+    expect(
+      within(secondTags).getByRole("combobox", {
+        name: "追加する項目の種類",
+      }),
+    ).toHaveValue("");
+    expect(
+      within(secondTags).queryByRole("spinbutton", {
+        name: "追加する項目の値",
+      }),
+    ).toBeNull();
+  });
+
   test("places properties above editable Markdown only", async () => {
     const sources: Record<string, string> = {
       "note.md": "---\ntitle: Markdown\n---\nBody\n",

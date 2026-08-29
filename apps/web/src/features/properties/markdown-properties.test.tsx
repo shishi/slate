@@ -122,6 +122,24 @@ Body
     expect(output).not.toHaveTextContent("updated_at");
   });
 
+  test("falls back to text for a valid year-zero date that native date inputs cannot represent", () => {
+    render(
+      <MarkdownProperties
+        onChange={vi.fn()}
+        source={"---\nancient: 0000-02-29\nnormal: 2026-09-01\n---\n"}
+      />,
+    );
+
+    const ancient = within(propertyRegion("ancient")).getByRole("textbox", {
+      name: "値",
+    });
+    expect(ancient).toHaveAttribute("type", "text");
+    expect(ancient).toHaveValue("0000-02-29");
+    const normal = within(propertyRegion("normal")).getByLabelText("値");
+    expect(normal).toHaveAttribute("type", "date");
+    expect(normal).toHaveValue("2026-09-01");
+  });
+
   test("edits scalars and list items without silently converting their inferred kinds", () => {
     const source = `---
 title: Hello

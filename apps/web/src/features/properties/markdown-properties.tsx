@@ -113,7 +113,11 @@ function ScalarInput({
           onChange?.({ kind: value.kind, value: event.currentTarget.value })
         }
         readOnly={readOnly}
-        type={value.kind === "date" ? "date" : "text"}
+        type={
+          value.kind === "date" && !value.value.startsWith("0000-")
+            ? "date"
+            : "text"
+        }
         value={value.value}
       />
     </label>

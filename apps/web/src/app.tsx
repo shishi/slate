@@ -1349,6 +1349,7 @@ export function App({
               <div className="document-source-pane">
                 {documentLanguage === "markdown" && !document.readOnly ? (
                   <MarkdownProperties
+                    key={`properties:${document.sessionId}`}
                     onChange={(value) => updateDocumentValue(value, true)}
                     source={document.value}
                   />
