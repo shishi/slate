@@ -423,6 +423,38 @@ describe("SyncEngine", () => {
     expect(digest).toHaveBeenCalledTimes(2);
   });
 
+  test("retires only a saved receipt without deleting a same-ID pending replacement", async () => {
+    const { engine } = await createEngine({ remote: transport() });
+    const replacement = {
+      operationId: "receipt-retirement-replacement",
+      path: "note.md",
+      baseRevision: "replacement-1",
+      content: "replacement literal",
+      createdAt: 2,
+      confirmationRequired: true,
+    };
+    const receiptKey =
+      "syncOperationOutcome:receipt-retirement-replacement" as const;
+    await Promise.all([
+      database?.put("pendingOperations", replacement),
+      database?.put("settings", {
+        key: receiptKey,
+        value: JSON.stringify({
+          operationId: replacement.operationId,
+          path: replacement.path,
+          revision: "old-server-2",
+        }),
+      }),
+    ]);
+
+    await engine.retireOperationOutcome(replacement.operationId);
+
+    expect(await database?.get("settings", receiptKey)).toBeUndefined();
+    expect(
+      await database?.get("pendingOperations", replacement.operationId),
+    ).toEqual(replacement);
+  });
+
   test.each([
     { name: "legacy", receiptIdentity: {} },
     {
@@ -749,7 +781,7 @@ describe("SyncEngine", () => {
           mutationGate,
         });
 
-        const synchronize = engine.synchronize();
+        const synchronize = engine.synchronizeOperation(original.operationId);
         await saveStarted.promise;
         if (currentRecord === "deleted") {
           await mutationGate.runExclusive(async () => {
@@ -762,7 +794,11 @@ describe("SyncEngine", () => {
           await engine.enqueue(replacement);
         }
         releaseSave.resolve();
-        await synchronize;
+        await expect(synchronize).resolves.toEqual({
+          status: "retryable",
+          operationId: original.operationId,
+          kind: "deferred",
+        });
 
         expect(
           await firstDatabase.get(

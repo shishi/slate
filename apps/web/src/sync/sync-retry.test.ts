@@ -331,7 +331,9 @@ describe("startAutomaticSync", () => {
     window.dispatchEvent(new Event("online"));
     await vi.advanceTimersByTimeAsync(1_000);
 
+    await vi.waitFor(() => {
+      expect(engine.state).toMatchObject({ status: "synced", pendingCount: 0 });
+    });
     expect(saveAttempts).toBe(1);
-    expect(engine.state).toMatchObject({ status: "synced", pendingCount: 0 });
   });
 });

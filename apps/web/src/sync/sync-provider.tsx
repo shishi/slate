@@ -973,13 +973,14 @@ export function createOfflineApi(
         throw new Error("sync_save_failed");
       }
       const saved = settled;
-      const persistedContent =
-        saved.content === undefined ? await vault.read(saved.path) : undefined;
-      const savedContent =
-        saved.content ??
-        (persistedContent === undefined
-          ? request.content
-          : decoder.decode(persistedContent));
+      let savedContent = saved.content;
+      if (savedContent === undefined) {
+        const persistedContent = await vault.read(saved.path);
+        if (persistedContent === undefined) {
+          throw new Error("canonical_content_unavailable");
+        }
+        savedContent = decoder.decode(persistedContent);
+      }
       await engine.retireOperationOutcome(request.operationId);
       if (saved.path !== request.path) {
         await database.delete("drafts", saved.path);

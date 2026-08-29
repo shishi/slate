@@ -546,18 +546,7 @@ export class SyncEngine {
   }
 
   async retireOperationOutcome(operationId: string): Promise<void> {
-    const transaction = this.#database.transaction(
-      ["settings", "pendingOperations"],
-      "readwrite",
-    );
-    const deleteReceipt = transaction
-      .objectStore("settings")
-      .delete(operationOutcomeKey(operationId));
-    const deletePending = transaction
-      .objectStore("pendingOperations")
-      .delete(operationId);
-    await Promise.all([deleteReceipt, deletePending]);
-    await transaction.done;
+    await this.#database.delete("settings", operationOutcomeKey(operationId));
   }
 
   async #drainSynchronizationRequests(): Promise<void> {
@@ -698,8 +687,10 @@ export class SyncEngine {
       }
 
       const canonicalContent = result.content ?? operation.content;
+      const canonicalBytes = encoder.encode(canonicalContent);
+      let committed: boolean;
       try {
-        await this.#mutationGate.runExclusive(async () => {
+        committed = await this.#mutationGate.runExclusive(async () => {
           const [current, currentPending] = await Promise.all([
             this.#database.get("replica", operation.path),
             this.#database.get("pendingOperations", operation.operationId),
@@ -708,11 +699,8 @@ export class SyncEngine {
             operation,
             currentPending,
           );
-          if (!sameOperation) return;
-          await this.#vault.write(
-            operation.path,
-            encoder.encode(canonicalContent),
-          );
+          if (!sameOperation) return false;
+          await this.#vault.write(operation.path, canonicalBytes);
           const transaction = this.#database.transaction(
             ["replica", "pendingOperations", "settings"],
             "readwrite",
@@ -724,7 +712,7 @@ export class SyncEngine {
               path: operation.path,
               kind: current?.kind === "html" ? "html" : "text",
               revision: result.revision,
-              size: encoder.encode(canonicalContent).byteLength,
+              size: canonicalBytes.byteLength,
               synced: true,
               lastAccessed: Date.now(),
               onlineOnly: false,
@@ -748,6 +736,7 @@ export class SyncEngine {
           }
           await Promise.all(requests);
           await transaction.done;
+          return true;
         });
       } catch {
         this.#operationOutcomes.set(operation.operationId, {
@@ -760,6 +749,17 @@ export class SyncEngine {
         });
         this.#update({ status: "save_error" });
         return;
+      }
+      if (!committed) {
+        this.#operationOutcomes.set(operation.operationId, {
+          operation,
+          outcome: {
+            status: "retryable",
+            operationId: operation.operationId,
+            kind: "deferred",
+          },
+        });
+        continue;
       }
       this.#operationOutcomes.set(operation.operationId, {
         operation,

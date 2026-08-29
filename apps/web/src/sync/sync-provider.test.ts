@@ -113,6 +113,89 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("does not let an old same-ID save retire a replacement queued while remote work is in flight", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const saveStarted = deferred<Parameters<BrowserApi["saveText"]>[0]>();
+    const releaseSave = deferred<void>();
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+        saveStarted.resolve(request);
+        await releaseSave.promise;
+        return {
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-2",
+          content: "canonical old literal",
+        };
+      },
+    } as unknown as BrowserApi;
+    const existingReplica = {
+      path: "note.md",
+      kind: "text" as const,
+      revision: "server-1",
+      size: 14,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file" as const,
+      hidden: false,
+    };
+    await database.put("replica", existingReplica);
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const oldSave = api.saveText({
+      operationId: "same-id-offline-race",
+      actor: "user",
+      client: "slate-web",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "old local literal",
+    });
+    await saveStarted.promise;
+    const replacement = await engine.enqueue({
+      operationId: "same-id-offline-race",
+      path: "note.md",
+      baseRevision: "replacement-1",
+      content: "replacement local literal",
+      createdAt: Date.now() + 1,
+      confirmationRequired: true,
+    });
+
+    releaseSave.resolve();
+
+    await expect(oldSave).rejects.toThrow("sync_save_failed");
+    expect(
+      await database.get("pendingOperations", replacement.operationId),
+    ).toEqual(replacement);
+    expect(new TextDecoder().decode(await vault.read(replacement.path))).toBe(
+      replacement.content,
+    );
+    expect(await database.get("replica", replacement.path)).toEqual(
+      existingReplica,
+    );
+    expect(
+      await database.get(
+        "settings",
+        "syncOperationOutcome:same-id-offline-race",
+      ),
+    ).toBeUndefined();
+  });
+
   test.each([
     ["missing", undefined],
     ["non-string", { managed: "frontmatter" }],
@@ -2336,6 +2419,55 @@ describe("createOfflineApi", () => {
         "syncOperationOutcome:crash-confirmed-operation",
       ),
     ).toBeUndefined();
+  });
+
+  test("keeps a crash-persisted receipt when canonical LocalVault content is unavailable", async () => {
+    database = await openSlateDatabase(databaseName);
+    const receipt = {
+      key: "syncOperationOutcome:missing-canonical-operation" as const,
+      value: JSON.stringify({
+        operationId: "missing-canonical-operation",
+        path: "renamed.md",
+        revision: "server-confirmed",
+      }),
+    };
+    await database.put("settings", receipt);
+    const saveText = vi.fn(async () => {
+      throw new Error("confirmed operation must not be saved twice");
+    });
+    const remote = { saveText } as unknown as BrowserApi;
+    const vault = new MemoryVault();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(
+      api.saveText({
+        operationId: "missing-canonical-operation",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "request literal is not canonical",
+      }),
+    ).rejects.toThrow("canonical_content_unavailable");
+    expect(saveText).not.toHaveBeenCalled();
+    expect(
+      await database.get(
+        "settings",
+        "syncOperationOutcome:missing-canonical-operation",
+      ),
+    ).toEqual(receipt);
   });
 
   test("reports response-processing TypeError as save_error instead of offline", async () => {
