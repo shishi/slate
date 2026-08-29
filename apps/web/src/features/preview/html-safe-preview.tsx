@@ -1,28 +1,7 @@
 import DOMPurify from "dompurify";
 import { useMemo } from "react";
+import { htmlOutline, htmlPreviewForbiddenTags } from "./document-outline";
 import { vaultContentUrl } from "./safe-url";
-
-const forbiddenTags = [
-  "script",
-  "style",
-  "base",
-  "link",
-  "meta",
-  "iframe",
-  "frame",
-  "frameset",
-  "object",
-  "embed",
-  "form",
-  "input",
-  "button",
-  "select",
-  "option",
-  "textarea",
-  "template",
-  "svg",
-  "math",
-] as const;
 
 const forbiddenAttributes = [
   "style",
@@ -50,6 +29,18 @@ const removedUrlAttributes = new Set([
 
 function rewriteDependencyUrls(source: string, path: string): string {
   const document = new DOMParser().parseFromString(source, "text/html");
+  for (const element of document.querySelectorAll(
+    htmlPreviewForbiddenTags.join(","),
+  )) {
+    element.remove();
+  }
+  const outline = htmlOutline(source);
+  for (const [index, heading] of [
+    ...document.querySelectorAll("h1,h2,h3,h4,h5,h6"),
+  ].entries()) {
+    const id = outline[index]?.id;
+    if (id) heading.id = id;
+  }
   for (const element of document.querySelectorAll("*")) {
     for (const attribute of [...element.attributes]) {
       const name = attribute.name.toLowerCase();
@@ -76,7 +67,7 @@ function sanitizedHtml(source: string, path: string): string {
     ALLOW_DATA_ATTR: false,
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_ATTR: [...forbiddenAttributes],
-    FORBID_TAGS: [...forbiddenTags],
+    FORBID_TAGS: [...htmlPreviewForbiddenTags],
   });
 }
 

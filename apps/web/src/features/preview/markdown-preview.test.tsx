@@ -3,6 +3,7 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 import "../../test/setup";
+import { markdownOutline } from "./document-outline";
 import { MarkdownPreview, markdownSanitizeSchema } from "./markdown-preview";
 
 type ResourceLoader = {
@@ -148,6 +149,44 @@ function schemaAllowsResourceLoader(
 }
 
 describe("MarkdownPreview", () => {
+  test("matches deterministic outline IDs without assigning one to a raw HTML heading", () => {
+    const source = [
+      "# Ａ",
+      "",
+      '<h2 id="authored">Raw heading</h2>',
+      "",
+      "## A",
+      "",
+      "### A-2",
+      "",
+      "#### !!!",
+    ].join("\n");
+    const expected = [
+      { id: "a", level: 1, label: "Ａ" },
+      { id: "a-2", level: 2, label: "A" },
+      { id: "a-2-2", level: 3, label: "A-2" },
+      { id: "section", level: 4, label: "!!!" },
+    ];
+
+    const { container } = render(
+      <MarkdownPreview path="notes/document.md" source={source} />,
+    );
+
+    expect(markdownOutline(source)).toEqual(expected);
+    const rawHeading = screen.getByRole("heading", { name: "Raw heading" });
+    expect(rawHeading).toHaveAttribute("id", "user-content-authored");
+    expect(
+      [...container.querySelectorAll("h1,h2,h3,h4,h5,h6")]
+        .filter((heading) => heading !== rawHeading)
+        .map((heading) => ({
+          id: heading.id,
+          label: heading.textContent ?? "",
+          level: Number(heading.tagName.slice(1)),
+        })),
+    ).toEqual(expected);
+    expect(container.querySelector("[data-slate-outline-heading]")).toBeNull();
+  });
+
   test("browser resource-loader matrix covers global CSS URL-loading styles", () => {
     const globalStyleLoader = browserResourceLoaders.find(
       ({ tagName, schemaAttribute }) =>

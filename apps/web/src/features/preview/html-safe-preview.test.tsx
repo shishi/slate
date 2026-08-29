@@ -3,9 +3,47 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 import "../../test/setup";
+import { htmlOutline } from "./document-outline";
 import { HtmlSafePreview } from "./html-safe-preview";
 
 describe("HtmlSafePreview", () => {
+  test("renders heading IDs that exactly match the safe outline", () => {
+    const source = [
+      '<div id="intro"></div>',
+      "<h1>Intro</h1>",
+      '<h2 id="kept-id">Original label</h2>',
+      '<p id="a-2"></p>',
+      "<h3>A</h3>",
+      "<h4>A</h4>",
+      '<h5 id="bad id">!!!</h5>',
+      "<script><h6>Forbidden heading</h6></script>",
+      "<h6>Last</h6>",
+    ].join("\n");
+    const expected = [
+      { id: "intro-2", level: 1, label: "Intro" },
+      { id: "kept-id", level: 2, label: "Original label" },
+      { id: "a", level: 3, label: "A" },
+      { id: "a-3", level: 4, label: "A" },
+      { id: "section", level: 5, label: "!!!" },
+      { id: "last", level: 6, label: "Last" },
+    ];
+
+    render(<HtmlSafePreview path="notes/page.html" source={source} />);
+
+    expect(htmlOutline(source)).toEqual(expected);
+    const srcDoc =
+      screen.getByTitle("HTML Safeプレビュー").getAttribute("srcdoc") ?? "";
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+    expect(
+      [...parsed.querySelectorAll("h1,h2,h3,h4,h5,h6")].map((heading) => ({
+        id: heading.id,
+        label: heading.textContent ?? "",
+        level: Number(heading.tagName.slice(1)),
+      })),
+    ).toEqual(expected);
+    expect(parsed.querySelector("script")).toBeNull();
+  });
+
   test("sandboxes sanitized HTML and rewrites only relative dependencies inside the document directory", () => {
     const source = [
       '<h1 class="safe-card">安全なHTML</h1>',

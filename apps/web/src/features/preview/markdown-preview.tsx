@@ -4,6 +4,7 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { markdownHeadingIdsByOffset } from "./document-outline";
 import { safeLink, vaultContentUrl } from "./safe-url";
 
 const unsupportedResourceTags = new Set([
@@ -60,6 +61,32 @@ const components: Components = {
   },
 };
 
+type HastNode = {
+  type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  position?: { start?: { offset?: number } };
+  children?: HastNode[];
+};
+
+function assignMarkdownHeadingIds(idsByOffset: ReadonlyMap<number, string>) {
+  return () => (tree: HastNode) => {
+    const visit = (node: HastNode): void => {
+      const offset = node.position?.start?.offset;
+      if (
+        node.type === "element" &&
+        /^h[1-6]$/.test(node.tagName ?? "") &&
+        typeof offset === "number"
+      ) {
+        const id = idsByOffset.get(offset);
+        if (id) node.properties = { ...node.properties, id };
+      }
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(tree);
+  };
+}
+
 export function MarkdownPreview({
   source,
   path,
@@ -67,11 +94,18 @@ export function MarkdownPreview({
   source: string;
   path: string;
 }) {
+  const assignHeadingIds = assignMarkdownHeadingIds(
+    markdownHeadingIdsByOffset(source),
+  );
   return (
     <section aria-label="Markdown Safeプレビュー" className="safe-preview">
       <ReactMarkdown
         components={components}
-        rehypePlugins={[rehypeRaw, [rehypeSanitize, markdownSanitizeSchema]]}
+        rehypePlugins={[
+          rehypeRaw,
+          [rehypeSanitize, markdownSanitizeSchema],
+          assignHeadingIds,
+        ]}
         remarkPlugins={[remarkGfm, remarkFrontmatter, remarkMath]}
         urlTransform={(url, key) =>
           key === "src"
