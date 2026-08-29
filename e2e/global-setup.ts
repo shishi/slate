@@ -17,6 +17,28 @@ export default async function globalSetup(): Promise<void> {
     "---\ncreated_at: 2026-08-28T00:00:00.000Z\nupdated_at: 2026-08-28T00:00:00.000Z\n---\nseed\n",
   );
   await writeFile(
+    resolve(vaultRoot, "properties.md"),
+    [
+      "---",
+      "created_at: 2026-08-28T00:00:00.000Z",
+      "updated_at: 2026-08-28T00:00:00.000Z",
+      "title: Initial title",
+      "priority: 2",
+      "published: false",
+      "due: 2026-09-01",
+      'meeting: "2026-09-01T10:30:00+09:00"',
+      'related: "[[Folder/Note|Alias]]"',
+      "tags: [one, 3, false]",
+      "---",
+      "# Property fixture",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    resolve(vaultRoot, "invalid-properties.md"),
+    "---\nbroken: [one\n---\n# Invalid property fixture\n",
+  );
+  await writeFile(
     resolve(vaultRoot, "preview.md"),
     [
       "# Markdown Safe fixture",

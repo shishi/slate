@@ -2773,4 +2773,217 @@ describe("App", () => {
       screen.getByRole("button", { name: "目次パネルを展開" }),
     ).toHaveAttribute("aria-expanded", "false");
   });
+
+  test("routes one property edit through the existing draft and autosave path without remounting CodeMirror", async () => {
+    vi.useFakeTimers();
+    const initial = "---\ntitle: Hello\n---\nBody\n";
+    const enqueueDraft = vi.fn(async () => undefined);
+    const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const api = createApi({
+      readFile: async () => ({
+        kind: "text",
+        content: initial,
+        revision: "revision-1",
+        size: initial.length,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+      saveText: async (request) => {
+        saves.push(request);
+        return operationResult(
+          request.operationId,
+          "save",
+          request.path,
+          "revision-2",
+          `---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T01:00:00.000Z\ntitle: World\n---\nBody\n`,
+        );
+      },
+    });
+    render(
+      <App
+        api={api}
+        sync={{ enqueueDraft, flushDrafts: async () => undefined }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+
+    fireEvent.change(
+      within(
+        screen.getByRole("region", { name: "プロパティー title" }),
+      ).getByRole("textbox", { name: "値" }),
+      { target: { value: "World" } },
+    );
+
+    expect(EditorView.findFromDOM(editor)).toBe(view);
+    expect(view.state.doc.toString()).toContain("title: World");
+    expect(enqueueDraft).toHaveBeenCalledTimes(1);
+    expect(enqueueDraft).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "note.md",
+        baseRevision: "revision-1",
+        content: expect.stringContaining("title: World"),
+      }),
+    );
+
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(saves).toHaveLength(1);
+    expect(saves[0]?.content).toContain("title: World");
+    expect(view.state.doc.toString()).toContain("created_at:");
+    await act(async () => vi.advanceTimersByTime(2_000));
+    expect(saves).toHaveLength(1);
+    expect(enqueueDraft).toHaveBeenCalledTimes(1);
+  });
+
+  test("makes a property edit undoable in the same EditorView and sends undo and redo through the shared update path", async () => {
+    vi.useFakeTimers();
+    const initial = "---\ntitle: Hello\n---\nBody\n";
+    const enqueueDraft = vi.fn(async () => undefined);
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: initial,
+            revision: "revision-1",
+            size: initial.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+        sync={{ enqueueDraft, flushDrafts: async () => undefined }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+
+    fireEvent.change(
+      within(
+        screen.getByRole("region", { name: "プロパティー title" }),
+      ).getByRole("textbox", { name: "値" }),
+      { target: { value: "World" } },
+    );
+    expect(EditorView.findFromDOM(editor)).toBe(view);
+    expect(view.state.doc.toString()).toContain("title: World");
+
+    act(() => expect(undo(view)).toBe(true));
+    expect(view.state.doc.toString()).toBe(initial);
+    expect(
+      within(
+        screen.getByRole("region", { name: "プロパティー title" }),
+      ).getByRole("textbox", { name: "値" }),
+    ).toHaveValue("Hello");
+
+    act(() => expect(redo(view)).toBe(true));
+    expect(view.state.doc.toString()).toContain("title: World");
+    expect(enqueueDraft).toHaveBeenCalledTimes(3);
+  });
+
+  test("updates property fields immediately from the current unsaved CodeMirror source", async () => {
+    const initial = "---\ntitle: First\n---\nBody\n";
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: initial,
+            revision: "revision-1",
+            size: initial.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+
+    act(() => {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: "---\ntitle: Second\n---\nBody\n",
+        },
+      });
+    });
+
+    expect(
+      within(
+        screen.getByRole("region", { name: "プロパティー title" }),
+      ).getByRole("textbox", { name: "値" }),
+    ).toHaveValue("Second");
+  });
+
+  test("places properties above editable Markdown only", async () => {
+    const sources: Record<string, string> = {
+      "note.md": "---\ntitle: Markdown\n---\nBody\n",
+      "page.html": "<h1>HTML</h1>",
+      "plain.txt": "plain",
+    };
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "note.md", type: "file", hidden: false, size: 20 },
+          { path: "page.html", type: "file", hidden: false, size: 14 },
+          { path: "plain.txt", type: "file", hidden: false, size: 5 },
+          { path: "locked.md", type: "file", hidden: false, size: 10 },
+          { path: "image.png", type: "file", hidden: false, size: 10 },
+        ],
+      }),
+      readFile: async (path) =>
+        path === "image.png" || path === "locked.md"
+          ? {
+              kind: "binary",
+              revision: `${path}-revision`,
+              size: 10,
+              mediaType: path === "locked.md" ? "text/markdown" : "image/png",
+              reason: "unsupported_encoding",
+            }
+          : {
+              kind: "text",
+              content: sources[path] ?? "",
+              revision: `${path}-revision`,
+              size: sources[path]?.length ?? 0,
+              encoding: "utf-8",
+              bom: false,
+              newline: "lf",
+            },
+    });
+    const { container } = render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const properties = container.querySelector(".markdown-properties");
+    const editor = container.querySelector(".source-editor");
+    if (!properties || !editor)
+      throw new Error("Markdown properties/editor was not rendered");
+    expect(
+      properties.compareDocumentPosition(editor) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    for (const path of ["page.html", "plain.txt", "locked.md", "image.png"]) {
+      fireEvent.click(screen.getByRole("treeitem", { name: path }));
+      await settleEffects();
+      expect(container.querySelector(".markdown-properties")).toBeNull();
+    }
+  });
 });

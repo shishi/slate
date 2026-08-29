@@ -25,7 +25,9 @@ const planned = [
   "table/link helpers and shortcuts",
   "full-text bigram search",
   "reference graph",
-  "backlinks/properties panes",
+  "backlinks pane",
+  "vault-wide property type registry",
+  "bulk property conversion",
   "HTML Run isolation",
   "revision UI",
   "Trash restore UI",
@@ -45,6 +47,7 @@ const unsupported = [
 ] as const;
 
 const availableWithLimitations = [
+  "frontmatter properties",
   "large text editing",
   "UTF-16 editing",
   "offline binary cache",
@@ -106,5 +109,14 @@ describe("StatusPage", () => {
         "現在報告されている項目はありません。",
       ),
     ).toBeVisible();
+
+    const frontmatterProperties = within(
+      screen.getByRole("region", { name: /Available with limitations$/ }),
+    )
+      .getByText("frontmatter properties")
+      .closest("li");
+    expect(frontmatterProperties).toHaveTextContent(
+      "ファイル単位のloss-aware編集。未対応のYAML値と自動管理日時は読み取り専用",
+    );
   });
 });

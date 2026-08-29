@@ -42,6 +42,11 @@ const available: readonly Capability[] = [
 
 const availableWithLimitations: readonly Capability[] = [
   {
+    label: "frontmatter properties",
+    description:
+      "ファイル単位のloss-aware編集。未対応のYAML値と自動管理日時は読み取り専用",
+  },
+  {
     label: "large text editing",
     description: "10 MiB を超えると警告し、50 MiB を超えると読み取り専用になる",
   },
@@ -73,9 +78,14 @@ const planned: readonly Capability[] = [
   },
   { label: "full-text bigram search", description: "bigram による全文検索" },
   { label: "reference graph", description: "参照関係のモデル" },
+  { label: "backlinks pane", description: "バックリンクのペイン" },
   {
-    label: "backlinks/properties panes",
-    description: "バックリンクとプロパティーのペイン",
+    label: "vault-wide property type registry",
+    description: "Vault全体で共有する属性表示型の登録",
+  },
+  {
+    label: "bulk property conversion",
+    description: "属性値の型を確認付きで一括変換",
   },
   { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
   { label: "revision UI", description: "リビジョン履歴の UI" },

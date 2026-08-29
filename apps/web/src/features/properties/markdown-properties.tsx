@@ -1,0 +1,430 @@
+import { useEffect, useState } from "react";
+import {
+  addFrontmatterListItem,
+  addFrontmatterProperty,
+  deleteFrontmatterListItem,
+  deleteFrontmatterProperty,
+  type EditableScalarValue,
+  type FrontmatterPatchResult,
+  type FrontmatterProperty,
+  parseFrontmatterProperties,
+  renameFrontmatterProperty,
+  setFrontmatterListItem,
+  setFrontmatterProperty,
+} from "./frontmatter-properties";
+
+type EditableScalarKind = EditableScalarValue["kind"];
+type KindSelection = "" | EditableScalarKind;
+
+const kindLabels: Record<EditableScalarKind, string> = {
+  text: "テキスト",
+  number: "数値",
+  boolean: "真偽値",
+  date: "日付",
+  datetime: "日時",
+  link: "内部リンク",
+};
+
+function patchErrorMessage(
+  result: Exclude<FrontmatterPatchResult, { ok: true }>,
+): string {
+  switch (result.reason) {
+    case "invalid_source":
+      return `${result.line}行${result.column}列のYAMLが不正です。ソースを修正してください。`;
+    case "managed_property":
+      return "created_at と updated_at は自動管理されるため変更できません。";
+    case "duplicate_key":
+      return "同じ名前の属性がすでにあります。";
+    case "unsupported_value":
+      return "入力値の種類を維持できないため変更しませんでした。";
+    case "stale_property":
+    case "stale_list_item":
+      return "属性が更新されています。現在の値を確認してやり直してください。";
+    case "missing_property":
+    case "missing_list_item":
+      return "対象の属性が見つかりません。";
+    case "serialization_failed":
+      return "YAMLを安全に書き戻せませんでした。ソースは変更していません。";
+    case "invalid_key":
+      return "空でなく、改行を含まない属性名を入力してください。";
+  }
+}
+
+function valueForKind(kind: EditableScalarKind): EditableScalarValue {
+  if (kind === "number") return { kind, value: 0 };
+  if (kind === "boolean") return { kind, value: false };
+  return { kind, value: "" };
+}
+
+function ScalarInput({
+  label,
+  value,
+  readOnly = false,
+  onChange,
+  onInvalidNumber,
+}: {
+  label: string;
+  value: EditableScalarValue;
+  readOnly?: boolean;
+  onChange?: (value: EditableScalarValue) => void;
+  onInvalidNumber?: () => void;
+}) {
+  if (value.kind === "boolean") {
+    return (
+      <label>
+        {label}
+        <input
+          checked={value.value}
+          disabled={readOnly}
+          onChange={(event) =>
+            onChange?.({ kind: "boolean", value: event.currentTarget.checked })
+          }
+          type="checkbox"
+        />
+      </label>
+    );
+  }
+  if (value.kind === "number") {
+    return (
+      <label>
+        {label}
+        <input
+          onChange={(event) => {
+            const literal = event.currentTarget.value;
+            const number = Number(literal);
+            if (literal.trim() === "" || !Number.isFinite(number)) {
+              onInvalidNumber?.();
+              return;
+            }
+            onChange?.({ kind: "number", value: number });
+          }}
+          readOnly={readOnly}
+          type="number"
+          value={value.value}
+        />
+      </label>
+    );
+  }
+  return (
+    <label>
+      {label}
+      <input
+        onChange={(event) =>
+          onChange?.({ kind: value.kind, value: event.currentTarget.value })
+        }
+        readOnly={readOnly}
+        type={value.kind === "date" ? "date" : "text"}
+        value={value.value}
+      />
+    </label>
+  );
+}
+
+function KindSelect({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: KindSelection;
+  onChange: (kind: KindSelection) => void;
+}) {
+  return (
+    <label>
+      {label}
+      <select
+        onChange={(event) =>
+          onChange(event.currentTarget.value as KindSelection)
+        }
+        value={value}
+      >
+        <option value="">種類を選択</option>
+        {Object.entries(kindLabels).map(([kind, name]) => (
+          <option key={kind} value={kind}>
+            {name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function ListPropertyEditor({
+  property,
+  source,
+  apply,
+  invalidNumber,
+}: {
+  property: Extract<FrontmatterProperty, { kind: "list" }>;
+  source: string;
+  apply: (result: FrontmatterPatchResult) => boolean;
+  invalidNumber: () => void;
+}) {
+  const [newKind, setNewKind] = useState<KindSelection>("");
+  const [newValue, setNewValue] = useState<EditableScalarValue | null>(null);
+
+  const selectKind = (kind: KindSelection) => {
+    setNewKind(kind);
+    setNewValue(kind ? valueForKind(kind) : null);
+  };
+
+  return (
+    <div className="property-list-editor">
+      <ol>
+        {property.items.map((item, index) => (
+          <li key={item.identity}>
+            <ScalarInput
+              label={`項目 ${index + 1}`}
+              onChange={(value) =>
+                apply(
+                  setFrontmatterListItem(
+                    source,
+                    property,
+                    { index: item.index, identity: item.identity },
+                    value,
+                  ),
+                )
+              }
+              onInvalidNumber={invalidNumber}
+              readOnly={property.managed}
+              value={item}
+            />
+            {!property.managed ? (
+              <button
+                onClick={() =>
+                  apply(
+                    deleteFrontmatterListItem(source, property, {
+                      index: item.index,
+                      identity: item.identity,
+                    }),
+                  )
+                }
+                type="button"
+              >
+                項目 {index + 1}を削除
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ol>
+      {!property.managed ? (
+        <div className="property-list-addition">
+          <KindSelect
+            label="追加する項目の種類"
+            onChange={selectKind}
+            value={newKind}
+          />
+          {newValue ? (
+            <ScalarInput
+              label="追加する項目の値"
+              onChange={setNewValue}
+              onInvalidNumber={invalidNumber}
+              value={newValue}
+            />
+          ) : null}
+          <button
+            disabled={!newValue}
+            onClick={() => {
+              if (!newValue) return;
+              if (apply(addFrontmatterListItem(source, property, newValue))) {
+                setNewKind("");
+                setNewValue(null);
+              }
+            }}
+            type="button"
+          >
+            項目を追加
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function PropertyEditor({
+  property,
+  source,
+  apply,
+  invalidNumber,
+}: {
+  property: FrontmatterProperty;
+  source: string;
+  apply: (result: FrontmatterPatchResult) => boolean;
+  invalidNumber: () => void;
+}) {
+  const [nextKey, setNextKey] = useState(property.key);
+  useEffect(() => setNextKey(property.key), [property.key]);
+  const editable = !property.managed && property.kind !== "unsupported";
+
+  return (
+    <section
+      aria-label={`プロパティー ${property.key}`}
+      className="markdown-property"
+    >
+      {editable ? (
+        <div className="property-name-actions">
+          <label>
+            属性名
+            <input
+              onChange={(event) => setNextKey(event.currentTarget.value)}
+              value={nextKey}
+            />
+          </label>
+          <button
+            disabled={nextKey === property.key}
+            onClick={() =>
+              apply(renameFrontmatterProperty(source, property, nextKey))
+            }
+            type="button"
+          >
+            属性名を変更
+          </button>
+          <button
+            onClick={() => apply(deleteFrontmatterProperty(source, property))}
+            type="button"
+          >
+            属性を削除
+          </button>
+        </div>
+      ) : (
+        <h3>{property.key}</h3>
+      )}
+      {property.managed ? (
+        <p className="property-note">自動管理・読み取り専用</p>
+      ) : null}
+      {property.kind === "unsupported" ? (
+        <div aria-label="読み取り専用のYAML" role="note">
+          <pre>{property.raw}</pre>
+        </div>
+      ) : property.kind === "list" ? (
+        <ListPropertyEditor
+          apply={apply}
+          invalidNumber={invalidNumber}
+          property={property}
+          source={source}
+        />
+      ) : (
+        <ScalarInput
+          label="値"
+          onChange={(value) =>
+            apply(setFrontmatterProperty(source, property, value))
+          }
+          onInvalidNumber={invalidNumber}
+          readOnly={property.managed}
+          value={property}
+        />
+      )}
+    </section>
+  );
+}
+
+export function MarkdownProperties({
+  source,
+  onChange,
+}: {
+  source: string;
+  onChange: (source: string) => void;
+}) {
+  const model = parseFrontmatterProperties(source);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [newKey, setNewKey] = useState("");
+  const [newKind, setNewKind] = useState<KindSelection>("");
+  const [newValue, setNewValue] = useState<EditableScalarValue | null>(null);
+
+  const apply = (result: FrontmatterPatchResult): boolean => {
+    if (!result.ok) {
+      setMutationError(patchErrorMessage(result));
+      return false;
+    }
+    setMutationError(null);
+    if (result.source !== source) onChange(result.source);
+    return true;
+  };
+  const invalidNumber = () =>
+    setMutationError("有限の数値を入力してください。");
+  const selectNewKind = (kind: KindSelection) => {
+    setNewKind(kind);
+    setNewValue(kind ? valueForKind(kind) : null);
+  };
+
+  if (model.status === "invalid") {
+    return (
+      <details className="markdown-properties" open>
+        <summary>属性</summary>
+        <p role="alert">
+          {model.line}行{model.column}
+          列のYAMLが不正です。ソースを修正してください。
+        </p>
+      </details>
+    );
+  }
+
+  const missingManaged = ["created_at", "updated_at"].filter(
+    (key) =>
+      model.status === "absent" ||
+      !model.properties.some((property) => property.key === key),
+  );
+
+  return (
+    <details className="markdown-properties" open>
+      <summary>属性</summary>
+      {missingManaged.length > 0 ? (
+        <p className="property-note">
+          {missingManaged.join(" と ")} は次の保存成功時に作成されます。
+        </p>
+      ) : null}
+      {model.status === "absent" || model.properties.length === 0 ? (
+        <p>編集できる属性はまだありません。</p>
+      ) : (
+        <div className="markdown-property-list">
+          {model.properties.map((property) => (
+            <PropertyEditor
+              apply={apply}
+              invalidNumber={invalidNumber}
+              key={property.key}
+              property={property}
+              source={source}
+            />
+          ))}
+        </div>
+      )}
+      {mutationError ? <p role="alert">{mutationError}</p> : null}
+      <section aria-label="属性を追加" className="property-addition">
+        <label>
+          新しい属性名
+          <input
+            onChange={(event) => setNewKey(event.currentTarget.value)}
+            value={newKey}
+          />
+        </label>
+        <KindSelect
+          label="新しい属性の種類"
+          onChange={selectNewKind}
+          value={newKind}
+        />
+        {newValue ? (
+          <ScalarInput
+            label="新しい属性の値"
+            onChange={setNewValue}
+            onInvalidNumber={invalidNumber}
+            value={newValue}
+          />
+        ) : null}
+        <button
+          disabled={!newKey.trim() || !newValue}
+          onClick={() => {
+            if (!newValue) return;
+            if (apply(addFrontmatterProperty(source, newKey, newValue))) {
+              setNewKey("");
+              setNewKind("");
+              setNewValue(null);
+            }
+          }}
+          type="button"
+        >
+          属性を追加
+        </button>
+      </section>
+    </details>
+  );
+}

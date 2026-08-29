@@ -21,6 +21,7 @@ import {
 } from "./features/preview/document-outline";
 import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
+import { MarkdownProperties } from "./features/properties/markdown-properties";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
 import { PdfViewer } from "./features/viewers/pdf-viewer";
@@ -432,6 +433,40 @@ export function App({
     await sync?.flushDrafts();
     return autosave.flush();
   }, [autosave, sync]);
+
+  const updateDocumentValue = useCallback(
+    (value: string, addExternalChangesToHistory = true) => {
+      const current = currentDocumentRef.current;
+      if (!current || current.readOnly || current.value === value) return;
+      if (sync) {
+        draftRevisionRef.current += 1;
+        void sync
+          .enqueueDraft({
+            path: current.path,
+            revision: draftRevisionRef.current,
+            baseRevision: autosave.revision,
+            content: value,
+            updatedAt: Date.now(),
+          })
+          .catch(() => undefined);
+      }
+      const nextDocument = {
+        ...current,
+        value,
+        addExternalChangesToHistory,
+      };
+      currentDocumentRef.current = nextDocument;
+      setDocument((candidate) =>
+        candidate?.sessionId === current.sessionId &&
+        candidate.path === current.path &&
+        candidate.value === current.value &&
+        candidate.revision === current.revision
+          ? nextDocument
+          : candidate,
+      );
+    },
+    [autosave.revision, sync],
+  );
 
   useEffect(() => {
     const flush = () => void flushDocument();
@@ -984,24 +1019,7 @@ export function App({
       key={document.sessionId}
       language={documentLanguage}
       onBlur={() => void flushDocument()}
-      onChange={(value) => {
-        if (sync) {
-          draftRevisionRef.current += 1;
-          void sync
-            .enqueueDraft({
-              path: document.path,
-              revision: draftRevisionRef.current,
-              baseRevision: autosave.revision,
-              content: value,
-              updatedAt: Date.now(),
-            })
-            .catch(() => undefined);
-        }
-        setDocument((current) => {
-          if (!current) return current;
-          return { ...current, value, addExternalChangesToHistory: true };
-        });
-      }}
+      onChange={(value) => updateDocumentValue(value)}
       readOnly={document.readOnly}
       value={document.value}
     />
@@ -1328,7 +1346,15 @@ export function App({
               }`}
               data-mobile-view={mobileViewMode}
             >
-              <div className="document-source-pane">{sourceEditor}</div>
+              <div className="document-source-pane">
+                {documentLanguage === "markdown" && !document.readOnly ? (
+                  <MarkdownProperties
+                    onChange={(value) => updateDocumentValue(value, true)}
+                    source={document.value}
+                  />
+                ) : null}
+                {sourceEditor}
+              </div>
               {safePreviewAvailable ? (
                 <div className="document-preview-pane" ref={markdownPreviewRef}>
                   {documentLanguage === "markdown" ? (

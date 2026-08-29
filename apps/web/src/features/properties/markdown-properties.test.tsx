@@ -1,0 +1,305 @@
+// @vitest-environment jsdom
+
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { describe, expect, test, vi } from "vitest";
+import "../../test/setup";
+import { parseFrontmatterProperties } from "./frontmatter-properties";
+import { MarkdownProperties } from "./markdown-properties";
+
+function StatefulProperties({ initialSource }: { initialSource: string }) {
+  const [source, setSource] = useState(initialSource);
+  return (
+    <>
+      <MarkdownProperties onChange={setSource} source={source} />
+      <output aria-label="現在のMarkdownソース">{source}</output>
+    </>
+  );
+}
+
+function propertyRegion(key: string): HTMLElement {
+  return screen.getByRole("region", { name: `プロパティー ${key}` });
+}
+
+describe("MarkdownProperties", () => {
+  test("renders every inferred control while keeping managed and unsupported values read-only", () => {
+    const source = `---
+created_at: "2026-08-28T00:00:00Z"
+updated_at: "2026-08-29T01:02:03+09:00"
+title: Hello
+count: 2.5
+enabled: true
+due: 2026-09-01
+meeting: "2026-09-01T10:30:00+09:00"
+related: "[[Folder/Note|Alias]]"
+tags: [one, 3, false]
+nested:
+  child: value
+---
+Body
+`;
+
+    render(<MarkdownProperties onChange={vi.fn()} source={source} />);
+
+    const summary = screen.getByText("属性");
+    expect(summary.closest("details")).toHaveAttribute("open");
+    expect(
+      within(propertyRegion("title")).getByRole("textbox", { name: "値" }),
+    ).toHaveValue("Hello");
+    expect(
+      within(propertyRegion("count")).getByRole("spinbutton", {
+        name: "値",
+      }),
+    ).toHaveValue(2.5);
+    expect(
+      within(propertyRegion("enabled")).getByRole("checkbox", {
+        name: "値",
+      }),
+    ).toBeChecked();
+    expect(within(propertyRegion("due")).getByLabelText("値")).toHaveAttribute(
+      "type",
+      "date",
+    );
+    expect(
+      within(propertyRegion("meeting")).getByRole("textbox", {
+        name: "値",
+      }),
+    ).toHaveValue("2026-09-01T10:30:00+09:00");
+    expect(
+      within(propertyRegion("related")).getByRole("textbox", {
+        name: "値",
+      }),
+    ).toHaveValue("[[Folder/Note|Alias]]");
+
+    const tags = propertyRegion("tags");
+    expect(within(tags).getByRole("textbox", { name: "項目 1" })).toHaveValue(
+      "one",
+    );
+    expect(
+      within(tags).getByRole("spinbutton", { name: "項目 2" }),
+    ).toHaveValue(3);
+    expect(
+      within(tags).getByRole("checkbox", { name: "項目 3" }),
+    ).not.toBeChecked();
+
+    const createdAt = propertyRegion("created_at");
+    expect(within(createdAt).getByLabelText("値")).toHaveAttribute("readonly");
+    expect(
+      within(createdAt).queryByRole("button", { name: /変更|削除/ }),
+    ).toBeNull();
+    const unsupported = propertyRegion("nested");
+    expect(
+      within(unsupported).getByLabelText("読み取り専用のYAML"),
+    ).toHaveTextContent("child: value");
+    expect(within(unsupported).queryByRole("button")).toBeNull();
+  });
+
+  test("adds the first explicitly typed property without fabricating managed timestamps", () => {
+    render(<StatefulProperties initialSource={"# Body\n"} />);
+
+    expect(
+      screen.getByText(
+        "created_at と updated_at は次の保存成功時に作成されます。",
+      ),
+    ).toBeVisible();
+    fireEvent.change(screen.getByRole("textbox", { name: "新しい属性名" }), {
+      target: { value: "title" },
+    });
+    fireEvent.change(
+      screen.getByRole("combobox", { name: "新しい属性の種類" }),
+      {
+        target: { value: "text" },
+      },
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "新しい属性の値" }), {
+      target: { value: "Hello" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "属性を追加" }));
+
+    const output = screen.getByLabelText("現在のMarkdownソース");
+    expect(output).toHaveTextContent("title: Hello");
+    expect(output).not.toHaveTextContent("created_at");
+    expect(output).not.toHaveTextContent("updated_at");
+  });
+
+  test("edits scalars and list items without silently converting their inferred kinds", () => {
+    const source = `---
+title: Hello
+count: 2
+enabled: true
+due: 2026-09-01
+meeting: "2026-09-01T10:30:00+09:00"
+related: "[[Folder/Note]]"
+tags: [one, 3]
+---
+Body
+`;
+    render(<StatefulProperties initialSource={source} />);
+
+    fireEvent.change(
+      within(propertyRegion("title")).getByRole("textbox", { name: "値" }),
+      { target: { value: "World" } },
+    );
+    expect(screen.getByLabelText("現在のMarkdownソース")).toHaveTextContent(
+      "title: World",
+    );
+
+    const count = within(propertyRegion("count")).getByRole("spinbutton", {
+      name: "値",
+    });
+    fireEvent.change(count, { target: { value: "" } });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "有限の数値を入力してください。",
+    );
+    expect(screen.getByLabelText("現在のMarkdownソース")).toHaveTextContent(
+      "count: 2",
+    );
+    fireEvent.change(count, { target: { value: "4.5" } });
+
+    fireEvent.click(
+      within(propertyRegion("enabled")).getByRole("checkbox", {
+        name: "値",
+      }),
+    );
+    fireEvent.change(within(propertyRegion("due")).getByLabelText("値"), {
+      target: { value: "2026-09-02" },
+    });
+    const meeting = within(propertyRegion("meeting")).getByRole("textbox", {
+      name: "値",
+    });
+    fireEvent.change(meeting, {
+      target: { value: "2026-09-02T11:45:00" },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "入力値の種類を維持できないため変更しませんでした。",
+    );
+    expect(meeting).toHaveValue("2026-09-01T10:30:00+09:00");
+    fireEvent.change(meeting, {
+      target: { value: "2026-09-02T11:45:00+09:00" },
+    });
+    const related = within(propertyRegion("related")).getByRole("textbox", {
+      name: "値",
+    });
+    fireEvent.change(related, { target: { value: "[[|Broken]]" } });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "入力値の種類を維持できないため変更しませんでした。",
+    );
+    expect(related).toHaveValue("[[Folder/Note]]");
+    fireEvent.change(related, { target: { value: "[[Folder/Other]]" } });
+    fireEvent.change(
+      within(propertyRegion("tags")).getByRole("textbox", {
+        name: "項目 1",
+      }),
+      { target: { value: "two" } },
+    );
+
+    const tags = propertyRegion("tags");
+    fireEvent.change(
+      within(tags).getByRole("combobox", { name: "追加する項目の種類" }),
+      { target: { value: "number" } },
+    );
+    fireEvent.change(
+      within(tags).getByRole("spinbutton", { name: "追加する項目の値" }),
+      { target: { value: "7" } },
+    );
+    fireEvent.click(within(tags).getByRole("button", { name: "項目を追加" }));
+    fireEvent.click(
+      within(propertyRegion("tags")).getByRole("button", {
+        name: "項目 2を削除",
+      }),
+    );
+
+    const model = parseFrontmatterProperties(
+      screen.getByLabelText("現在のMarkdownソース").textContent ?? "",
+    );
+    expect(model).toMatchObject({
+      status: "valid",
+      properties: [
+        { key: "title", kind: "text", value: "World" },
+        { key: "count", kind: "number", value: 4.5 },
+        { key: "enabled", kind: "boolean", value: false },
+        { key: "due", kind: "date", value: "2026-09-02" },
+        {
+          key: "meeting",
+          kind: "datetime",
+          value: "2026-09-02T11:45:00+09:00",
+        },
+        { key: "related", kind: "link", value: "[[Folder/Other]]" },
+        {
+          key: "tags",
+          kind: "list",
+          items: [
+            { kind: "text", value: "two" },
+            { kind: "number", value: 7 },
+          ],
+        },
+      ],
+    });
+  });
+
+  test("renames and deletes only after explicit actions and surfaces typed refusals", () => {
+    render(
+      <StatefulProperties
+        initialSource={"---\ntitle: Hello\nother: keep\n---\n"}
+      />,
+    );
+
+    const title = propertyRegion("title");
+    fireEvent.change(within(title).getByRole("textbox", { name: "属性名" }), {
+      target: { value: "other" },
+    });
+    fireEvent.click(
+      within(title).getByRole("button", { name: "属性名を変更" }),
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "同じ名前の属性がすでにあります。",
+    );
+
+    fireEvent.change(within(title).getByRole("textbox", { name: "属性名" }), {
+      target: { value: "heading" },
+    });
+    fireEvent.click(
+      within(title).getByRole("button", { name: "属性名を変更" }),
+    );
+    const heading = propertyRegion("heading");
+    expect(heading).toBeVisible();
+    fireEvent.click(
+      within(heading).getByRole("button", { name: "属性を削除" }),
+    );
+    expect(
+      screen.queryByRole("region", { name: "プロパティー heading" }),
+    ).toBeNull();
+  });
+
+  test("reacts to current unsaved source and blocks every mutation for invalid YAML", () => {
+    const onChange = vi.fn();
+    const view = render(
+      <MarkdownProperties
+        onChange={onChange}
+        source={"---\ntitle: First\n---\n"}
+      />,
+    );
+
+    view.rerender(
+      <MarkdownProperties
+        onChange={onChange}
+        source={"---\ntitle: Second\n---\n"}
+      />,
+    );
+    expect(
+      within(propertyRegion("title")).getByRole("textbox", { name: "値" }),
+    ).toHaveValue("Second");
+
+    view.rerender(
+      <MarkdownProperties
+        onChange={onChange}
+        source={"---\nbroken: [one\n---\n"}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "3行1列のYAMLが不正です。ソースを修正してください。",
+    );
+    expect(screen.queryByRole("button", { name: /追加|変更|削除/ })).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+});
