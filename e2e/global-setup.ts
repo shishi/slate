@@ -26,6 +26,11 @@ export default async function globalSetup(): Promise<void> {
       "| Markdown | safe |",
       "",
       "<script>window.__slateMarkdownExecuted = true</script>",
+      ...Array.from(
+        { length: 60 },
+        (_, index) => `Markdown scrolling fixture ${index + 1}\n`,
+      ),
+      "## Markdown final section",
     ].join("\n"),
   );
 
@@ -43,6 +48,13 @@ export default async function globalSetup(): Promise<void> {
       "<script>parent.__slateHtmlExecuted = true</script>",
       '<img alt="相対ピクセル" src="./assets/pixel.png">',
       '<a href="./next.html">HTML relative link</a>',
+      "<h2>Repeated section</h2>",
+      "<h2>Repeated section</h2>",
+      ...Array.from(
+        { length: 60 },
+        (_, index) => `<p>HTML scrolling fixture ${index + 1}</p>`,
+      ),
+      '<h2 id="章/一?α">末尾の章</h2>',
     ].join("\n"),
   );
   await writeFile(

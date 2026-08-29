@@ -1,0 +1,78 @@
+import { expect, test } from "@playwright/test";
+
+test("navigates the sandboxed HTML preview with a named-frame fragment", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
+
+  const htmlFrame = page.getByTitle("HTML Safeプレビュー");
+  await expect(htmlFrame).toHaveAttribute("name", "slate-html-safe-preview");
+  await expect(htmlFrame).toHaveAttribute("sandbox", "");
+  const repeatedLinks = page.getByRole("link", { name: "Repeated section" });
+  await expect(repeatedLinks).toHaveCount(2);
+  await expect(repeatedLinks.nth(0)).toHaveAttribute(
+    "href",
+    "about:srcdoc#repeated-section",
+  );
+  await expect(repeatedLinks.nth(1)).toHaveAttribute(
+    "href",
+    "about:srcdoc#repeated-section-2",
+  );
+
+  const tocLink = page.getByRole("link", { name: "末尾の章" });
+  await expect(tocLink).toHaveAttribute(
+    "href",
+    "about:srcdoc#%E7%AB%A0%2F%E4%B8%80%3F%CE%B1",
+  );
+  await tocLink.click();
+
+  const element = await htmlFrame.elementHandle();
+  const frame = await element?.contentFrame();
+  if (!frame) throw new Error("HTML Safe Preview frame was not available");
+  await expect
+    .poll(() => frame.url())
+    .toBe("about:srcdoc#%E7%AB%A0%2F%E4%B8%80%3F%CE%B1");
+  await expect(tocLink).toHaveAttribute("aria-current", "location");
+  await expect(
+    frame.getByRole("heading", { name: "末尾の章" }),
+  ).toBeInViewport();
+  expect(await page.evaluate(() => "__slateHtmlExecuted" in window)).toBe(
+    false,
+  );
+});
+
+test("navigates Markdown and switches the TOC pane at the 800px boundary", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 801, height: 720 });
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
+
+  const toc = page.getByRole("navigation", { name: "文書の目次" });
+  const mobileTrigger = page.getByRole("button", { name: "目次を開く" });
+  await expect(toc).toBeVisible();
+  await expect(mobileTrigger).toBeHidden();
+
+  const finalHeading = page.getByRole("heading", {
+    name: "Markdown final section",
+  });
+  const finalTocEntry = toc.getByRole("button", {
+    name: "Markdown final section",
+  });
+  await finalTocEntry.click();
+  await expect(finalTocEntry).toHaveAttribute("aria-current", "location");
+  await expect(finalHeading).toBeInViewport();
+
+  await page.setViewportSize({ width: 800, height: 720 });
+  await expect(mobileTrigger).toBeVisible();
+  await expect(mobileTrigger).toHaveAttribute("aria-expanded", "false");
+  await expect(toc.locator("xpath=ancestor::aside")).not.toHaveClass(
+    /drawer-open/,
+  );
+  await mobileTrigger.click();
+  await expect(
+    page.getByRole("button", { name: "目次を閉じる" }),
+  ).toHaveAttribute("aria-expanded", "true");
+  await expect(toc.locator("xpath=ancestor::aside")).toHaveClass(/drawer-open/);
+});

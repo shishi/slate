@@ -37,6 +37,7 @@ const available: readonly Capability[] = [
     label: "image/PDF standalone viewing",
     description: "画像と PDF の単独表示",
   },
+  { label: "document TOC", description: "Markdown と HTML の文書内目次" },
 ];
 
 const availableWithLimitations: readonly Capability[] = [
@@ -73,8 +74,8 @@ const planned: readonly Capability[] = [
   { label: "full-text bigram search", description: "bigram による全文検索" },
   { label: "reference graph", description: "参照関係のモデル" },
   {
-    label: "backlinks/TOC/properties panes",
-    description: "バックリンク、目次、プロパティーのペイン",
+    label: "backlinks/properties panes",
+    description: "バックリンクとプロパティーのペイン",
   },
   { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
   { label: "revision UI", description: "リビジョン履歴の UI" },

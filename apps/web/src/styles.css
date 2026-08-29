@@ -107,6 +107,64 @@ input:focus-visible,
   padding: 0.5rem;
 }
 
+.document-toc {
+  margin-block-start: 1rem;
+}
+
+.document-toc h2 {
+  margin-block: 0 0.75rem;
+  font-size: 1rem;
+}
+
+.document-toc ol {
+  margin: 0;
+  padding-inline-start: 1rem;
+}
+
+.document-toc > ol {
+  padding-inline-start: 0;
+  list-style: none;
+}
+
+.document-toc li {
+  margin-block: 0.2rem;
+}
+
+.document-toc a,
+.document-toc button {
+  display: inline-block;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  text-align: start;
+}
+
+.document-toc a {
+  padding: 0.25rem;
+  text-decoration: none;
+}
+
+.document-toc button {
+  border: 0;
+  padding: 0.25rem;
+  background: transparent;
+}
+
+.document-toc [aria-current="location"] {
+  color: var(--accent);
+}
+
+.diagnostics-disclosure {
+  margin-block-start: 1rem;
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 1rem;
+}
+
+.diagnostics-disclosure summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
 .editor-panel {
   min-width: 0;
   background: var(--background);

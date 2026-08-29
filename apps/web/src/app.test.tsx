@@ -154,8 +154,8 @@ describe("App", () => {
     render(<App api={api} />);
     await settleEffects();
 
-    expect(screen.getByText("スキャン: 3 / 5")).toBeVisible();
-    expect(screen.getByText("問題: 1件")).toBeVisible();
+    expect(screen.getByText("スキャン: 3 / 5")).toBeInTheDocument();
+    expect(screen.getByText("問題: 1件")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const editor = screen.getByRole("textbox", { name: "ソースエディター" });
@@ -1122,11 +1122,11 @@ describe("App", () => {
     );
   });
 
-  test("shrinks the workspace grid when the status panel is collapsed", async () => {
+  test("shrinks the workspace grid when the TOC panel is collapsed", async () => {
     render(<App api={createApi()} />);
     await settleEffects();
     const collapse = screen.getByRole("button", {
-      name: "状態パネルを折りたたむ",
+      name: "目次パネルを折りたたむ",
     });
     const layout = collapse.closest(".workspace-layout");
     if (!layout) throw new Error("workspace layout was not rendered");
@@ -1403,7 +1403,7 @@ describe("App", () => {
 
     await act(async () => vi.advanceTimersByTime(1_000));
 
-    expect(screen.getByText("スキャン: 5 / 5")).toBeVisible();
+    expect(screen.getByText("スキャン: 5 / 5")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -2501,5 +2501,223 @@ describe("App", () => {
     const image = screen.getByRole("img", { name: "media/b.png" });
     expect(image).toHaveStyle({ transform: "rotate(0deg) scale(1)" });
     expect(image).toHaveAttribute("data-sizing", "fit");
+  });
+
+  test("derives the TOC from unsaved Markdown and HTML but not plain or binary content", async () => {
+    const sources: Record<string, string> = {
+      "note.md": "# Markdown initial",
+      "page.html": "<h1>HTML initial</h1>",
+      "plain.txt": "# Plain source heading",
+    };
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "note.md", type: "file", hidden: false, size: 20 },
+          { path: "page.html", type: "file", hidden: false, size: 22 },
+          { path: "plain.txt", type: "file", hidden: false, size: 22 },
+          { path: "image.png", type: "file", hidden: false, size: 10 },
+        ],
+      }),
+      readFile: async (path) =>
+        path === "image.png"
+          ? {
+              kind: "binary",
+              revision: "image-revision",
+              size: 10,
+              mediaType: "image/png",
+              reason: "unsupported_encoding",
+            }
+          : {
+              kind: "text",
+              content: sources[path] ?? "",
+              revision: `${path}-revision`,
+              size: sources[path]?.length ?? 0,
+              encoding: "utf-8",
+              bom: false,
+              newline: "lf",
+            },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const toc = () => screen.getByRole("navigation", { name: "文書の目次" });
+    expect(
+      within(toc()).getByRole("button", { name: "Markdown initial" }),
+    ).toBeVisible();
+    const markdownView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!markdownView) throw new Error("Markdown EditorView was not created");
+    act(() => {
+      markdownView.dispatch({
+        changes: {
+          from: 0,
+          to: markdownView.state.doc.length,
+          insert: "# Markdown unsaved",
+        },
+      });
+    });
+    expect(
+      within(toc()).getByRole("button", { name: "Markdown unsaved" }),
+    ).toBeVisible();
+    expect(within(toc()).queryByText("Markdown initial")).toBeNull();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "page.html" }));
+    await settleEffects();
+    expect(
+      within(toc()).getByRole("link", { name: "HTML initial" }),
+    ).toHaveAttribute("target", "slate-html-safe-preview");
+    const htmlView = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!htmlView) throw new Error("HTML EditorView was not created");
+    act(() => {
+      htmlView.dispatch({
+        changes: {
+          from: 0,
+          to: htmlView.state.doc.length,
+          insert: "<h1>HTML unsaved</h1>",
+        },
+      });
+    });
+    expect(
+      within(toc()).getByRole("link", { name: "HTML unsaved" }),
+    ).toBeVisible();
+    expect(within(toc()).queryByText("HTML initial")).toBeNull();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "plain.txt" }));
+    await settleEffects();
+    expect(within(toc()).getByText("見出しはありません")).toBeVisible();
+    expect(within(toc()).queryByText("Plain source heading")).toBeNull();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "image.png" }));
+    await settleEffects();
+    expect(within(toc()).getByText("見出しはありません")).toBeVisible();
+    expect(within(toc()).queryByRole("link")).toBeNull();
+    expect(within(toc()).queryByRole("button")).toBeNull();
+  });
+
+  test("keeps Markdown TOC scrolling scoped and resets active headings", async () => {
+    const decoy = document.createElement("h1");
+    decoy.id = "exact-target";
+    const decoyScroll = vi.fn();
+    decoy.scrollIntoView = decoyScroll;
+    document.body.append(decoy);
+    try {
+      const api = createApi({
+        getTree: async () => ({
+          entries: [
+            { path: "note.md", type: "file", hidden: false, size: 10 },
+            { path: "second.md", type: "file", hidden: false, size: 8 },
+          ],
+        }),
+        readFile: async (path) => ({
+          kind: "text",
+          content: path === "note.md" ? "# Exact target" : "# Second",
+          revision: `${path}-revision`,
+          size: 14,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        }),
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+
+      const preview = screen.getByRole("region", {
+        name: "Markdown Safeプレビュー",
+      });
+      const target = within(preview).getByRole("heading", {
+        name: "Exact target",
+      });
+      const targetScroll = vi.fn();
+      target.scrollIntoView = targetScroll;
+      const toc = screen.getByRole("navigation", { name: "文書の目次" });
+      fireEvent.click(
+        within(toc).getByRole("button", { name: "Exact target" }),
+      );
+      expect(targetScroll).toHaveBeenCalledOnce();
+      expect(targetScroll).toHaveBeenCalledWith({ block: "start" });
+      expect(decoyScroll).not.toHaveBeenCalled();
+      expect(
+        within(toc).getByRole("button", { name: "Exact target" }),
+      ).toHaveAttribute("aria-current", "location");
+
+      const view = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      );
+      if (!view) throw new Error("CodeMirror EditorView was not created");
+      act(() => {
+        view.dispatch({
+          changes: {
+            from: 0,
+            to: view.state.doc.length,
+            insert: "# Replacement",
+          },
+        });
+      });
+      await settleEffects();
+      expect(
+        within(toc).queryByRole("button", { current: "location" }),
+      ).toBeNull();
+      fireEvent.click(within(toc).getByRole("button", { name: "Replacement" }));
+      expect(
+        within(toc).getByRole("button", { name: "Replacement" }),
+      ).toHaveAttribute("aria-current", "location");
+
+      fireEvent.click(screen.getByRole("treeitem", { name: "second.md" }));
+      await settleEffects();
+      expect(
+        within(toc).getByRole("button", { name: "Second" }),
+      ).not.toHaveAttribute("aria-current");
+    } finally {
+      decoy.remove();
+    }
+  });
+
+  test("renders a TOC-first right pane with drawer, diagnostics, and collapse controls", async () => {
+    const { container } = render(<App api={createApi()} />);
+    await settleEffects();
+
+    const toc = screen.getByRole("navigation", { name: "文書の目次" });
+    const diagnosticsSummary = screen.getByText("診断情報");
+    const diagnostics = diagnosticsSummary.closest("details");
+    if (!diagnostics)
+      throw new Error("Diagnostics disclosure was not rendered");
+    expect(diagnostics).not.toHaveAttribute("open");
+    expect(
+      within(diagnostics).getByText("スキャン: 3 / 5"),
+    ).toBeInTheDocument();
+    expect(
+      toc.compareDocumentPosition(diagnostics) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const mobileToc = screen.getByRole("button", { name: "目次を開く" });
+    expect(mobileToc).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(mobileToc);
+    const closeMobileToc = screen.getByRole("button", { name: "目次を閉じる" });
+    expect(closeMobileToc).toHaveAttribute("aria-expanded", "true");
+    expect(toc.closest("aside")).toHaveClass("drawer-open");
+
+    fireEvent.click(screen.getByRole("button", { name: "Explorerを開く" }));
+    expect(container.querySelector(".explorer-panel")).toHaveClass(
+      "drawer-open",
+    );
+
+    const collapse = screen.getByRole("button", {
+      name: "目次パネルを折りたたむ",
+    });
+    const layout = collapse.closest(".workspace-layout");
+    if (!layout) throw new Error("workspace layout was not rendered");
+    fireEvent.click(collapse);
+    expect(layout).toHaveClass("status-collapsed");
+    expect(
+      screen.getByRole("button", { name: "目次パネルを展開" }),
+    ).toHaveAttribute("aria-expanded", "false");
   });
 });

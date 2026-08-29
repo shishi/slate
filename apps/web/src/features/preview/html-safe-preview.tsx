@@ -38,6 +38,7 @@ export function HtmlSafePreview({
   return (
     <iframe
       className="html-safe-preview"
+      name="slate-html-safe-preview"
       sandbox=""
       srcDoc={srcDoc}
       title="HTML Safeプレビュー"

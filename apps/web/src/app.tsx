@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CreateDirectoryRequest,
   CreateFileRequest,
@@ -15,11 +15,16 @@ import {
   FileTree,
   type FileTreeOperation,
 } from "./features/explorer/file-tree";
+import {
+  htmlOutline,
+  markdownOutline,
+} from "./features/preview/document-outline";
 import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
 import { PdfViewer } from "./features/viewers/pdf-viewer";
+import { DocumentToc } from "./features/workspace/document-toc";
 import { SaveState } from "./features/workspace/save-state";
 import {
   SourceEditor,
@@ -222,8 +227,12 @@ export function App({
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
   const [operationPath, setOperationPath] = useState("");
   const [explorerOpen, setExplorerOpen] = useState(false);
-  const [statusOpen, setStatusOpen] = useState(false);
-  const [statusCollapsed, setStatusCollapsed] = useState(false);
+  const [tocOpen, setTocOpen] = useState(false);
+  const [tocCollapsed, setTocCollapsed] = useState(false);
+  const [activeHeading, setActiveHeading] = useState<{
+    id: string;
+    sessionId: string;
+  } | null>(null);
   const [conflictServer, setConflictServer] = useState<OpenDocument | null>(
     null,
   );
@@ -244,6 +253,7 @@ export function App({
   const documentGenerationRef = useRef(0);
   const currentDocumentRef = useRef<OpenDocument | null>(null);
   const operationDialogRef = useRef<HTMLDialogElement>(null);
+  const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
@@ -891,6 +901,49 @@ export function App({
       !document.readOnly &&
       (documentLanguage === "markdown" || documentLanguage === "html"),
   );
+  const documentOutline = useMemo(() => {
+    if (!document || document.readOnly) return [];
+    if (documentLanguage === "markdown") {
+      return markdownOutline(document.value);
+    }
+    if (documentLanguage === "html") return htmlOutline(document.value);
+    return [];
+  }, [document, documentLanguage]);
+  const activeHeadingCandidateId =
+    activeHeading && activeHeading.sessionId === document?.sessionId
+      ? activeHeading.id
+      : null;
+  const activeHeadingId =
+    activeHeadingCandidateId &&
+    documentOutline.some(({ id }) => id === activeHeadingCandidateId)
+      ? activeHeadingCandidateId
+      : null;
+
+  useEffect(() => {
+    setActiveHeading((current) => {
+      if (!current) return null;
+      if (
+        current.sessionId !== document?.sessionId ||
+        !documentOutline.some(({ id }) => id === current.id)
+      ) {
+        return null;
+      }
+      return current;
+    });
+  }, [document?.sessionId, documentOutline]);
+
+  const navigateToc = (id: string) => {
+    if (!document) return;
+    if (documentLanguage === "markdown") {
+      const target = [
+        ...(markdownPreviewRef.current?.querySelectorAll("[id]") ?? []),
+      ].find((element) => element.id === id);
+      if (!target) return;
+      target.scrollIntoView({ block: "start" });
+    }
+    setActiveHeading({ id, sessionId: document.sessionId });
+    setTocOpen(false);
+  };
   const documentContentUrl = document ? contentUrl(document.path) : "";
   const sourceEditor = document ? (
     <SourceEditor
@@ -932,8 +985,13 @@ export function App({
           >
             Explorerを開く
           </button>
-          <button onClick={() => setStatusOpen((open) => !open)} type="button">
-            状態を開く
+          <button
+            aria-controls="document-toc-panel"
+            aria-expanded={tocOpen}
+            onClick={() => setTocOpen((open) => !open)}
+            type="button"
+          >
+            {tocOpen ? "目次を閉じる" : "目次を開く"}
           </button>
         </nav>
       </header>
@@ -1062,9 +1120,7 @@ export function App({
         </section>
       ) : null}
       <div
-        className={`workspace-layout ${
-          statusCollapsed ? "status-collapsed" : ""
-        }`}
+        className={`workspace-layout ${tocCollapsed ? "status-collapsed" : ""}`}
       >
         <aside
           className={`explorer-panel ${explorerOpen ? "drawer-open" : ""}`}
@@ -1241,7 +1297,7 @@ export function App({
             >
               <div className="document-source-pane">{sourceEditor}</div>
               {safePreviewAvailable ? (
-                <div className="document-preview-pane">
+                <div className="document-preview-pane" ref={markdownPreviewRef}>
                   {documentLanguage === "markdown" ? (
                     <MarkdownPreview
                       path={document.path}
@@ -1263,18 +1319,32 @@ export function App({
           )}
         </main>
         <aside
-          className={`status-panel ${statusOpen ? "drawer-open" : ""} ${
-            statusCollapsed ? "panel-collapsed" : ""
+          className={`status-panel ${tocOpen ? "drawer-open" : ""} ${
+            tocCollapsed ? "panel-collapsed" : ""
           }`}
+          id="document-toc-panel"
         >
           <button
-            aria-expanded={!statusCollapsed}
-            onClick={() => setStatusCollapsed((collapsed) => !collapsed)}
+            aria-expanded={!tocCollapsed}
+            onClick={() => setTocCollapsed((collapsed) => !collapsed)}
             type="button"
           >
-            {statusCollapsed ? "状態パネルを展開" : "状態パネルを折りたたむ"}
+            {tocCollapsed ? "目次パネルを展開" : "目次パネルを折りたたむ"}
           </button>
-          {!statusCollapsed ? <StatusPage scan={scan} /> : null}
+          {!tocCollapsed ? (
+            <>
+              <DocumentToc
+                activeId={activeHeadingId}
+                headings={documentOutline}
+                kind={documentLanguage === "html" ? "html" : "markdown"}
+                onNavigate={navigateToc}
+              />
+              <details className="diagnostics-disclosure">
+                <summary>診断情報</summary>
+                <StatusPage scan={scan} />
+              </details>
+            </>
+          ) : null}
         </aside>
       </div>
       {operation ? (

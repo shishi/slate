@@ -16,6 +16,7 @@ const available = [
   "Markdown Safe Preview",
   "HTML Safe Preview",
   "image/PDF standalone viewing",
+  "document TOC",
 ] as const;
 
 const planned = [
@@ -24,7 +25,7 @@ const planned = [
   "table/link helpers and shortcuts",
   "full-text bigram search",
   "reference graph",
-  "backlinks/TOC/properties panes",
+  "backlinks/properties panes",
   "HTML Run isolation",
   "revision UI",
   "Trash restore UI",
