@@ -2529,6 +2529,53 @@ describe("App", () => {
     expect(container.querySelector(".document-preview-pane")).toBeNull();
   });
 
+  test("opens a PDF when randomUUID is unavailable in an insecure context", async () => {
+    const randomUuidDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis.crypto,
+      "randomUUID",
+    );
+    Object.defineProperty(globalThis.crypto, "randomUUID", {
+      configurable: true,
+      value: undefined,
+    });
+    try {
+      const api = createApi({
+        getTree: async () => ({
+          entries: [
+            { path: "guide.pdf", type: "file", hidden: false, size: 599 },
+          ],
+        }),
+        readFile: async () => ({
+          kind: "binary",
+          revision: "pdf-revision",
+          size: 599,
+          mediaType: "application/pdf",
+          reason: "unsupported_encoding",
+        }),
+      });
+      render(<App api={api} />);
+      await settleEffects();
+
+      fireEvent.click(screen.getByRole("treeitem", { name: "guide.pdf" }));
+      await settleEffects();
+
+      expect(
+        screen.getByRole("region", { name: "PDFビューアー" }),
+      ).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      if (randomUuidDescriptor) {
+        Object.defineProperty(
+          globalThis.crypto,
+          "randomUUID",
+          randomUuidDescriptor,
+        );
+      } else {
+        delete (globalThis.crypto as { randomUUID?: () => string }).randomUUID;
+      }
+    }
+  });
+
   test("resets image transforms when a different image opens", async () => {
     const api = createApi({
       getTree: async () => ({

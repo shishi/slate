@@ -97,6 +97,9 @@ docker compose -f compose.example.yaml up --build
 それらはホスト管理の責務です。
 外部の `nix-config` などから生成できます。
 
+`localhost` 以外で PWA のインストールとオフライン動作を使うには HTTPS が必要です。
+平文 HTTP はオンライン閲覧と基本編集の動作確認にだけ使ってください。
+
 認証がないため、Slate を信頼できないネットワークへ直接公開しないでください。
 現在の Containerfile はコンテナー内で `0.0.0.0` を待ち受けます。
 Compose はホスト側を `127.0.0.1` に限定します。
