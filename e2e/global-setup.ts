@@ -1,6 +1,38 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
+export function onePagePdf(): Buffer {
+  const header = "%PDF-1.4\n%Slate\n";
+  const pageContent = "BT\n/F1 20 Tf\n72 720 Td\n(Slate PDF fixture) Tj\nET\n";
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    `4 0 obj\n<< /Length ${Buffer.byteLength(pageContent, "ascii")} >>\nstream\n${pageContent}endstream\nendobj\n`,
+    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+  ];
+  const offsets: number[] = [];
+  let body = header;
+  for (const object of objects) {
+    offsets.push(Buffer.byteLength(body, "ascii"));
+    body += object;
+  }
+  const xrefOffset = Buffer.byteLength(body, "ascii");
+  const xref = [
+    "xref",
+    "0 6",
+    "0000000000 65535 f ",
+    ...offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n `),
+    "trailer",
+    "<< /Size 6 /Root 1 0 R >>",
+    "startxref",
+    String(xrefOffset),
+    "%%EOF",
+    "",
+  ].join("\n");
+  return Buffer.from(`${body}${xref}`, "ascii");
+}
+
 export default async function globalSetup(): Promise<void> {
   const root = process.cwd();
   const vaultRoot = resolve(root, "data/e2e-vault");
@@ -83,17 +115,7 @@ export default async function globalSetup(): Promise<void> {
     resolve(vaultRoot, "web/next.html"),
     "<h1>Relative destination</h1>\n",
   );
-  await writeFile(
-    resolve(vaultRoot, "guide.pdf"),
-    Buffer.concat([
-      Buffer.from("%PDF-1.4\n%", "ascii"),
-      Buffer.from([0xe2, 0xe3, 0xcf, 0xd3]),
-      Buffer.from(
-        "\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0/Kids[]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n",
-        "ascii",
-      ),
-    ]),
-  );
+  await writeFile(resolve(vaultRoot, "guide.pdf"), onePagePdf());
 }
 
 if (import.meta.main) await globalSetup();

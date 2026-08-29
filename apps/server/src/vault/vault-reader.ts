@@ -223,6 +223,17 @@ export class VaultReader {
           reason: "file_too_large",
         };
       }
+      if (
+        file.mediaType === "application/pdf" ||
+        file.mediaType.startsWith("image/")
+      ) {
+        return {
+          kind: "binary",
+          revision: file.revision,
+          size: file.size,
+          mediaType: file.mediaType,
+        };
+      }
       const decoded = decodeEditableText(
         await readBytesForHandle(file.handle, file.size),
       );

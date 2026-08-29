@@ -44,7 +44,7 @@ const webkitLaunchOptions = webkitLibraryPath
 
 export default defineConfig({
   testDir: "./e2e",
-  testIgnore: "outage-marker.test.ts",
+  testIgnore: ["outage-marker.test.ts", "global-setup.test.ts"],
   outputDir: resolve("/tmp", "slate-playwright-test-results"),
   fullyParallel: false,
   retries: 0,

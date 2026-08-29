@@ -106,6 +106,28 @@ describe("VaultReader", () => {
     });
   });
 
+  test("keeps a PDF binary even when all of its bytes are valid UTF-8", async () => {
+    await withVault(async (root) => {
+      await writeFile(join(root, "document.pdf"), "%PDF-1.4\n%%EOF\n");
+
+      expect(await new VaultReader(root).read("document.pdf")).toMatchObject({
+        kind: "binary",
+        mediaType: "application/pdf",
+      });
+    });
+  });
+
+  test("keeps an image binary even when all of its bytes are valid UTF-8", async () => {
+    await withVault(async (root) => {
+      await writeFile(join(root, "image.png"), "valid UTF-8 bytes");
+
+      expect(await new VaultReader(root).read("image.png")).toMatchObject({
+        kind: "binary",
+        mediaType: "image/png",
+      });
+    });
+  });
+
   test("serves exactly one valid binary byte range", async () => {
     await withVault(async (root) => {
       const app = createApp({
