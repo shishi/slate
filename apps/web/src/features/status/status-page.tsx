@@ -30,6 +30,11 @@ const available: readonly Capability[] = [
     description: "Markdown、HTML、テキストのソース編集",
   },
   {
+    label: "extended syntax highlighting",
+    description:
+      "Markdown、HTML、JSON、CSS、JavaScript／JSX、TypeScript／TSX の構文強調",
+  },
+  {
     label: "tabs and session restore",
     description:
       "タブ順、固定、選択、スクロール位置とモバイルの最近開いたファイルを端末保存",
@@ -134,10 +139,6 @@ const planned: readonly Capability[] = [
   {
     label: "references pane",
     description: "バックリンク、外向きリンク、未参照アセットなどの右ペイン",
-  },
-  {
-    label: "extended syntax highlighting",
-    description: "JSON、CSS、JavaScript などの構文強調",
   },
   {
     label: "advanced Explorer operations",

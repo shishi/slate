@@ -57,9 +57,9 @@ import {
 import { SaveState } from "./features/workspace/save-state";
 import {
   SourceEditor,
-  type SourceLanguage,
   type SourceNavigation,
 } from "./features/workspace/source-editor";
+import { sourceLanguageForPath } from "./features/workspace/source-language";
 import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
 import {
   closeWorkspacePath,
@@ -135,15 +135,8 @@ function staleRecoveryIdentity(
   return `${kind}:${claimId}`;
 }
 
-function languageFor(path: string): SourceLanguage {
-  const extension = path.split(".").at(-1)?.toLowerCase();
-  if (extension === "md" || extension === "markdown") return "markdown";
-  if (extension === "html" || extension === "htm") return "html";
-  return "plain";
-}
-
 function initialDocumentViewMode(path: string): DocumentViewMode {
-  return languageFor(path) === "html" ? "safe" : "source";
+  return sourceLanguageForPath(path) === "html" ? "safe" : "source";
 }
 
 function viewerFor(mediaType: string | undefined): "image" | "pdf" | null {
@@ -864,9 +857,9 @@ export function App({
         setDocument(nextDocument);
         setWorkspace((current) => openWorkspacePath(current, path));
         setDocumentViewMode(
-          languageFor(nextDocument.path) === "html"
+          sourceLanguageForPath(nextDocument.path) === "html"
             ? layoutState.htmlViewMode
-            : languageFor(nextDocument.path) === "markdown"
+            : sourceLanguageForPath(nextDocument.path) === "markdown"
               ? layoutState.markdownViewMode
               : initialDocumentViewMode(nextDocument.path),
         );
@@ -1494,9 +1487,9 @@ export function App({
     setDocument(nextDocument);
     setWorkspace((current) => openWorkspacePath(current, recovered.path));
     setDocumentViewMode(
-      languageFor(nextDocument.path) === "html"
+      sourceLanguageForPath(nextDocument.path) === "html"
         ? layoutState.htmlViewMode
-        : languageFor(nextDocument.path) === "markdown"
+        : sourceLanguageForPath(nextDocument.path) === "markdown"
           ? layoutState.markdownViewMode
           : initialDocumentViewMode(nextDocument.path),
     );
@@ -1588,7 +1581,9 @@ export function App({
     }
   };
 
-  const documentLanguage = document ? languageFor(document.path) : "plain";
+  const documentLanguage = document
+    ? sourceLanguageForPath(document.path)
+    : "plain";
   const documentViewer = viewerFor(document?.mediaType);
   const safePreviewAvailable = Boolean(
     document &&
@@ -1823,9 +1818,12 @@ export function App({
         if (!latest || latest.sessionId !== current.sessionId) {
           throw new Error("attachment_document_changed");
         }
+        const attachmentLanguage = sourceLanguageForPath(latest.path);
         return attachmentMarkup(
           latest.path,
-          languageFor(latest.path),
+          attachmentLanguage === "markdown" || attachmentLanguage === "html"
+            ? attachmentLanguage
+            : "plain",
           uploaded,
         );
       } finally {

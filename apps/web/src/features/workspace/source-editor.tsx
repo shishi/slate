@@ -1,6 +1,10 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { css } from "@codemirror/lang-css";
 import { html } from "@codemirror/lang-html";
+import { javascript } from "@codemirror/lang-javascript";
+import { json } from "@codemirror/lang-json";
 import { markdown } from "@codemirror/lang-markdown";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import {
   Compartment,
   EditorState,
@@ -13,9 +17,11 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
+import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
+import type { SourceLanguage } from "./source-language";
 
-export type SourceLanguage = "markdown" | "html" | "plain";
+export type { SourceLanguage } from "./source-language";
 
 export type SourceNavigation = {
   requestId: number;
@@ -24,6 +30,21 @@ export type SourceNavigation = {
 };
 
 export type SourceScrollOrigin = "restore" | "user";
+
+const slateDarkHighlightStyle = HighlightStyle.define([
+  { tag: tags.keyword, color: "#cba6f7" },
+  { tag: tags.name, color: "#89b4fa" },
+  { tag: [tags.typeName, tags.className, tags.tagName], color: "#f9e2af" },
+  { tag: [tags.propertyName, tags.attributeName], color: "#89dceb" },
+  { tag: tags.string, color: "#a6e3a1" },
+  { tag: tags.literal, color: "#fab387" },
+  { tag: tags.comment, color: "#7f849c", fontStyle: "italic" },
+  { tag: tags.operator, color: "#94e2d5" },
+  { tag: [tags.link, tags.url], color: "#89b4fa", textDecoration: "underline" },
+  { tag: tags.heading, color: "#89b4fa", fontWeight: "700" },
+  { tag: tags.meta, color: "#f5c2e7" },
+  { tag: tags.invalid, color: "#ff9c9c", textDecoration: "underline wavy" },
+]);
 
 export type SourceEditorProps = {
   value: string;
@@ -49,6 +70,14 @@ export type SourceEditorProps = {
 function languageExtension(language: SourceLanguage): Extension {
   if (language === "markdown") return markdown();
   if (language === "html") return html();
+  if (language === "css") return css();
+  if (language === "json") return json();
+  if (language === "javascript") return javascript();
+  if (language === "javascript-jsx") return javascript({ jsx: true });
+  if (language === "typescript") return javascript({ typescript: true });
+  if (language === "typescript-jsx") {
+    return javascript({ jsx: true, typescript: true });
+  }
   return [];
 }
 
@@ -148,6 +177,7 @@ export function SourceEditor({
       extensions: [
         lineNumbers(),
         highlightActiveLine(),
+        syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
         languageCompartmentRef.current.of(

@@ -1,12 +1,103 @@
 // @vitest-environment jsdom
 
 import { undo } from "@codemirror/commands";
+import { syntaxTree } from "@codemirror/language";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import "../../test/setup";
 import { SourceEditor } from "./source-editor";
+
+function relativeLuminance(color: string): number {
+  const channels = color
+    .match(/[\d.]+/g)
+    ?.slice(0, 3)
+    .map(Number);
+  if (channels?.length !== 3) {
+    throw new Error(`unsupported_css_color:${color}`);
+  }
+  const [red, green, blue] = channels.map((channel) => {
+    const value = channel / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const lighter = Math.max(
+    relativeLuminance(foreground),
+    relativeLuminance(background),
+  );
+  const darker = Math.min(
+    relativeLuminance(foreground),
+    relativeLuminance(background),
+  );
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+test.each([
+  ["json", '{"enabled": true}', "Property"],
+  ["css", ".card { color: red; }", "Declaration"],
+  ["javascript", "const answer = 42;", "VariableDeclaration"],
+  ["javascript-jsx", "const view = <main />;", "JSXElement"],
+  ["typescript", "const answer: number = 42;", "TypeAnnotation"],
+  ["typescript-jsx", "const view: JSX.Element = <main />;", "JSXElement"],
+] as const)("loads the %s syntax parser", (language, value, expectedNode) => {
+  render(
+    <SourceEditor
+      language={language}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={value}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "ソースエディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+
+  expect(syntaxTree(view.state).toString()).toContain(expectedNode);
+});
+
+test("renders syntax highlight decorations for parsed source", () => {
+  render(
+    <SourceEditor
+      language="javascript"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value="const answer = 42;"
+    />,
+  );
+
+  expect(
+    document.querySelectorAll(".cm-content span[class]").length,
+  ).toBeGreaterThan(0);
+});
+
+test("keeps highlighted tokens readable on the dark editor background", () => {
+  render(
+    <SourceEditor
+      language="typescript"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={'// note\nconst answer: number = true ? 42 : "slate";'}
+    />,
+  );
+
+  const highlightedTokens = document.querySelectorAll<HTMLElement>(
+    ".cm-content span[class]",
+  );
+  expect(highlightedTokens.length).toBeGreaterThan(0);
+  for (const token of highlightedTokens) {
+    expect(
+      contrastRatio(getComputedStyle(token).color, "rgb(17, 19, 21)"),
+    ).toBeGreaterThanOrEqual(4.5);
+  }
+});
 
 test("maps the selection through a minimal canonical replacement without adding undo history", () => {
   const initial = "---\nupdated_at: old\n---\nbody text";

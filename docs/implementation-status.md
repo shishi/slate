@@ -65,6 +65,7 @@
 ### エディターと表示
 
 - Markdown、HTML、対応テキストの CodeMirror 6 ソース編集
+- Markdown、HTML、JSON、CSS、JavaScript／JSX、TypeScript／TSX の拡張子別構文強調。JavaScript と TypeScript は MJS／CJS／MTS／CTS も判定
 - 複数ファイルのタブ、ドラッグによるタブ順変更、固定、選択、ソースとプレビューのスクロール位置の端末別保存と起動時復元。モバイルでは最近開いたファイル一覧を表示
 - Explorer と TOC の折り畳み、Explorer、編集・プレビュー、TOC の幅変更、および端末別保存。幅変更はポインタードラッグとキーボードに対応
 - Markdown と HTML それぞれの表示モード、および編集・プレビュー分割比率の端末別保存
@@ -126,7 +127,6 @@
 - 名前変更または移動時の標準 Markdown リンクと wiki リンクの影響確認、一括更新、Undo
 - 外部変更で壊れたリンクの検出、内容ハッシュと履歴による修復候補、差分確認後の一括修復
 - TOC、バックリンク、外向きリンク、壊れたリンク、未参照アセット、属性を切り替える右ペイン
-- JSON、CSS、JavaScript など、対応テキストの拡張子別構文強調
 
 ### Explorer、Trash、添付
 
