@@ -32,6 +32,8 @@ const scan = {
   progress: { completed: 3, total: 5 },
   issues: [{ code: "unreadable_entry", path: "private.md" }],
   limitations: [],
+  orphanAnalysisComplete: true,
+  orphanAssets: [],
 };
 
 function operationResult(
@@ -336,7 +338,9 @@ describe("App", () => {
         screen.queryByRole("textbox", { name: "ソースエディター" }),
       ).toBeNull(),
     );
-    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(
+      screen.queryByRole("tablist", { name: "開いているファイル" }),
+    ).toBeNull();
   });
 
   test("keeps the final tab open when flushing recovery drafts fails", async () => {
@@ -4385,6 +4389,556 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "目次パネルを展開" }),
     ).toHaveAttribute("aria-expanded", "false");
+  });
+
+  test("reviews orphan assets and sends an explicitly confirmed candidate to Trash", async () => {
+    const trashEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "trash", request.path),
+    );
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "_assets", type: "directory", hidden: false },
+          {
+            path: "_assets/old.png",
+            type: "file",
+            hidden: false,
+            size: 12,
+          },
+        ],
+      }),
+      getScanStatus: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAssets: [
+          {
+            path: "_assets/old.png",
+            size: 12,
+            updatedAt: "2026-08-31T00:00:00.000Z",
+            reason: "no_current_reference",
+            knownReferences: [
+              {
+                sourcePath: "notes/removed.md",
+                kind: "markdown",
+                lastSeenAt: "2026-08-31T01:00:00.000Z",
+              },
+            ],
+          },
+        ],
+      }),
+      startScan: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAssets: [
+          {
+            path: "_assets/old.png",
+            size: 12,
+            updatedAt: "2026-08-31T00:00:00.000Z",
+            reason: "no_current_reference",
+            knownReferences: [
+              {
+                sourcePath: "notes/removed.md",
+                kind: "markdown",
+                lastSeenAt: "2026-08-31T01:00:00.000Z",
+              },
+            ],
+          },
+        ],
+      }),
+      readFile: async (path) => ({
+        kind: "binary",
+        revision: `revision-${path}`,
+        size: 12,
+        mediaType: "image/png",
+      }),
+      trashEntry,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("tab", { name: "未参照アセット 1" }));
+    const pane = screen.getByRole("region", { name: "未参照アセット" });
+    expect(within(pane).getByText(/現在の参照なし/)).toBeVisible();
+    expect(within(pane).getByText("notes/removed.md")).toBeVisible();
+    expect(within(pane).getByText("Markdown・2026/8/31 10:00")).toBeVisible();
+
+    fireEvent.click(
+      within(pane).getByRole("button", { name: "_assets/old.png を開く" }),
+    );
+    await settleEffects();
+    expect(screen.getByRole("img", { name: "_assets/old.png" })).toBeVisible();
+
+    fireEvent.click(
+      within(pane).getByRole("button", {
+        name: "_assets/old.png をTrashへ移動",
+      }),
+    );
+    expect(trashEntry).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        screen.getByText("_assets/old.png を物理削除せず Trash へ移動します。"),
+      ).toBeVisible(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    await waitFor(() => expect(trashEntry).toHaveBeenCalledOnce());
+    expect(trashEntry.mock.calls[0]?.[0]).toMatchObject({
+      path: "_assets/old.png",
+      baseRevision: "revision-_assets/old.png",
+    });
+    expect(within(pane).getByText("候補はありません")).toBeVisible();
+  });
+
+  test("rechecks a stale orphan candidate and refuses Trash after a new reference", async () => {
+    const candidate = {
+      path: "_assets/kept.png",
+      size: 12,
+      updatedAt: "2026-08-31T00:00:00.000Z",
+      reason: "no_current_reference" as const,
+      knownReferences: [],
+    };
+    const trashEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "trash", request.path),
+    );
+    let scanStarts = 0;
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "_assets", type: "directory", hidden: false },
+          {
+            path: candidate.path,
+            type: "file",
+            hidden: false,
+            size: candidate.size,
+          },
+        ],
+      }),
+      getScanStatus: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAssets: [candidate],
+      }),
+      startScan: async () => {
+        scanStarts += 1;
+        return {
+          ...scan,
+          status: "complete",
+          orphanAssets: scanStarts === 1 ? [candidate] : [],
+        };
+      },
+      trashEntry,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "_assets/kept.png をTrashへ移動",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+        ),
+      ).toBeVisible(),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(trashEntry).not.toHaveBeenCalled();
+  });
+
+  test("rechecks again at Trash confirmation and refuses a newly referenced asset", async () => {
+    const candidate = {
+      path: "_assets/confirmed-late.png",
+      size: 12,
+      updatedAt: "2026-08-31T00:00:00.000Z",
+      reason: "no_current_reference" as const,
+      knownReferences: [],
+    };
+    let scanStarts = 0;
+    const trashEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "trash", request.path),
+    );
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "_assets", type: "directory", hidden: false },
+          {
+            path: candidate.path,
+            type: "file",
+            hidden: false,
+            size: candidate.size,
+          },
+        ],
+      }),
+      getScanStatus: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAssets: [candidate],
+      }),
+      startScan: async () => {
+        scanStarts += 1;
+        return {
+          ...scan,
+          status: "complete",
+          orphanAssets: scanStarts <= 2 ? [candidate] : [],
+        };
+      },
+      trashEntry,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "_assets/confirmed-late.png をTrashへ移動",
+      }),
+    );
+    await screen.findByText(
+      "_assets/confirmed-late.png を物理削除せず Trash へ移動します。",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+        ),
+      ).toBeVisible(),
+    );
+    expect(scanStarts).toBe(3);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(trashEntry).not.toHaveBeenCalled();
+  });
+
+  test("waits for a running orphan recheck before opening the Trash confirmation", async () => {
+    const candidate = {
+      path: "_assets/wait.png",
+      size: 12,
+      updatedAt: "2026-08-31T00:00:00.000Z",
+      reason: "no_current_reference" as const,
+      knownReferences: [],
+    };
+    let statusReads = 0;
+    let scanStarts = 0;
+    const complete = {
+      ...scan,
+      status: "complete" as const,
+      orphanAssets: [candidate],
+    };
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "_assets", type: "directory", hidden: false },
+          {
+            path: candidate.path,
+            type: "file",
+            hidden: false,
+            size: candidate.size,
+          },
+        ],
+      }),
+      getScanStatus: async () => {
+        statusReads += 1;
+        return complete;
+      },
+      startScan: async () => {
+        scanStarts += 1;
+        return scanStarts === 1
+          ? complete
+          : { ...complete, status: "running" as const };
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "_assets/wait.png をTrashへ移動",
+      }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    expect(
+      await screen.findByText(
+        "_assets/wait.png を物理削除せず Trash へ移動します。",
+      ),
+    ).toBeVisible();
+    expect(statusReads).toBeGreaterThanOrEqual(3);
+    expect(scanStarts).toBe(2);
+  });
+
+  test("reports an incomplete orphan recheck without claiming a reference was found", async () => {
+    const candidate = {
+      path: "_assets/unknown.png",
+      size: 12,
+      updatedAt: "2026-08-31T00:00:00.000Z",
+      reason: "no_current_reference" as const,
+      knownReferences: [],
+    };
+    let scanStarts = 0;
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "_assets", type: "directory", hidden: false },
+          {
+            path: candidate.path,
+            type: "file",
+            hidden: false,
+            size: candidate.size,
+          },
+        ],
+      }),
+      getScanStatus: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAssets: [candidate],
+      }),
+      startScan: async () => {
+        scanStarts += 1;
+        return scanStarts === 1
+          ? { ...scan, status: "complete", orphanAssets: [candidate] }
+          : {
+              ...scan,
+              status: "complete",
+              orphanAnalysisComplete: false,
+              orphanAssets: [],
+            };
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "_assets/unknown.png をTrashへ移動",
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        "読み取れない参照元があるため、未参照かどうかを確認できませんでした。",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(
+        "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+      ),
+    ).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("follows an initial scan started by another client after a 409", async () => {
+    let statusReads = 0;
+    const startScan = vi.fn(async () => {
+      throw { status: 409 };
+    });
+    const api = createApi({
+      getScanStatus: async () => {
+        statusReads += 1;
+        if (statusReads <= 2) return { ...scan, status: "complete" };
+        if (statusReads === 3) return { ...scan, status: "running" };
+        return {
+          ...scan,
+          status: "complete",
+          progress: { completed: 7, total: 7 },
+        };
+      },
+      startScan,
+    });
+    render(<App api={api} />);
+
+    await waitFor(() => expect(statusReads).toBeGreaterThanOrEqual(4));
+    fireEvent.click(screen.getByText("診断情報"));
+    expect(screen.getByText("スキャン: 7 / 7")).toBeVisible();
+    expect(startScan).toHaveBeenCalledOnce();
+    expect(statusReads).toBeGreaterThanOrEqual(4);
+    expect(screen.queryByText("スキャンを開始できませんでした。")).toBeNull();
+  });
+
+  test("flushes an unsaved reference before rechecking an orphan candidate", async () => {
+    const candidate = {
+      path: "_assets/kept.png",
+      size: 12,
+      updatedAt: "2026-08-31T00:00:00.000Z",
+      reason: "no_current_reference" as const,
+      knownReferences: [],
+    };
+    let savedReference = false;
+    let scanStarts = 0;
+    const saveText = vi.fn(async (request) => {
+      savedReference = request.content.includes("_assets/kept.png");
+      return operationResult(
+        request.operationId,
+        "save",
+        request.path,
+        "revision-saved",
+        request.content,
+      );
+    });
+    const trashEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "trash", request.path),
+    );
+    const scanResult = () => ({
+      ...scan,
+      status: "complete" as const,
+      orphanAssets: savedReference ? [] : [candidate],
+    });
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "note.md", type: "file", hidden: false, size: 4 },
+          { path: "_assets", type: "directory", hidden: false },
+          {
+            path: candidate.path,
+            type: "file",
+            hidden: false,
+            size: candidate.size,
+          },
+        ],
+      }),
+      getScanStatus: async () => scanResult(),
+      startScan: async () => {
+        scanStarts += 1;
+        return scanResult();
+      },
+      saveText,
+      trashEntry,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    const editor = await screen.findByRole("textbox", {
+      name: "ソースエディター",
+    });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    act(() => {
+      view.dispatch({
+        changes: {
+          from: 0,
+          to: view.state.doc.length,
+          insert: "![](_assets/kept.png)",
+        },
+      });
+    });
+
+    fireEvent.click(
+      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "_assets/kept.png をTrashへ移動",
+      }),
+    );
+
+    await waitFor(() => expect(saveText).toHaveBeenCalledOnce());
+    expect(saveText.mock.calls[0]?.[0]).toMatchObject({
+      path: "note.md",
+      content: "![](_assets/kept.png)",
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+        ),
+      ).toBeVisible(),
+    );
+    expect(scanStarts).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(trashEntry).not.toHaveBeenCalled();
+  });
+
+  test("rescans on demand and reveals assets that became unreferenced", async () => {
+    const candidate = {
+      path: "_assets/new-orphan.png",
+      size: 24,
+      updatedAt: "2026-08-31T00:00:00.000Z",
+      reason: "no_current_reference" as const,
+      knownReferences: [],
+    };
+    let scanStarts = 0;
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          { path: "_assets", type: "directory", hidden: false },
+          {
+            path: candidate.path,
+            type: "file",
+            hidden: false,
+            size: candidate.size,
+          },
+        ],
+      }),
+      getScanStatus: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAssets: [],
+      }),
+      startScan: async () => {
+        scanStarts += 1;
+        return {
+          ...scan,
+          status: "complete",
+          orphanAssets: scanStarts >= 2 ? [candidate] : [],
+        };
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("tab", { name: "未参照アセット 0" }));
+    const pane = screen.getByRole("region", { name: "未参照アセット" });
+    fireEvent.click(within(pane).getByRole("button", { name: "再スキャン" }));
+
+    expect(
+      await within(pane).findByRole("button", {
+        name: "_assets/new-orphan.png を開く",
+      }),
+    ).toBeVisible();
+    expect(scanStarts).toBe(2);
+  });
+
+  test("distinguishes an incomplete orphan analysis from a confirmed empty result", async () => {
+    const api = createApi({
+      getScanStatus: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAnalysisComplete: false,
+        orphanAssets: [],
+      }),
+      startScan: async () => ({
+        ...scan,
+        status: "complete",
+        orphanAnalysisComplete: false,
+        orphanAssets: [],
+      }),
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("tab", { name: "未参照アセット 0" }));
+    const pane = screen.getByRole("region", { name: "未参照アセット" });
+    expect(
+      within(pane).getByText(
+        "読み取れない参照元があるため、未参照かどうかの判定を保留しています。",
+      ),
+    ).toBeVisible();
+    expect(within(pane).queryByText("候補はありません")).toBeNull();
   });
 
   test("closes the Explorer drawer after opening a file", async () => {

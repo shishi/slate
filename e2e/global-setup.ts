@@ -207,6 +207,8 @@ export default async function globalSetup(): Promise<void> {
     "base64",
   );
   await writeFile(resolve(vaultRoot, "image.png"), previewPng());
+  await mkdir(resolve(vaultRoot, "_assets"), { recursive: true });
+  await writeFile(resolve(vaultRoot, "_assets/orphan.png"), previewPng());
   await writeFile(
     resolve(vaultRoot, "scripted.svg"),
     [

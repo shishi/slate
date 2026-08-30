@@ -40,12 +40,30 @@ const fileResponse = z
 const scanIssue = z
   .object({ code: z.string(), path: z.string() })
   .openapi("ScanIssue");
+const assetReferenceHistory = z
+  .object({
+    sourcePath: z.string(),
+    kind: z.enum(["markdown", "html", "css"]),
+    lastSeenAt: z.string().datetime(),
+  })
+  .openapi("AssetReferenceHistory");
+const orphanAsset = z
+  .object({
+    path: z.string(),
+    size: z.number(),
+    updatedAt: z.string().datetime(),
+    reason: z.literal("no_current_reference"),
+    knownReferences: z.array(assetReferenceHistory),
+  })
+  .openapi("OrphanAsset");
 const scanState = z
   .object({
     status: z.enum(["idle", "running", "complete"]),
     progress: z.object({ completed: z.number(), total: z.number() }),
     issues: z.array(scanIssue),
     limitations: z.array(z.string()),
+    orphanAnalysisComplete: z.boolean(),
+    orphanAssets: z.array(orphanAsset),
   })
   .openapi("ScanStatusResponse");
 

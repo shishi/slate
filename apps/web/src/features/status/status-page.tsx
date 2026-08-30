@@ -148,6 +148,11 @@ const availableWithLimitations: readonly Capability[] = [
     description:
       "_assets 固定で、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
   },
+  {
+    label: "orphan asset detection",
+    description:
+      "Markdown・HTML・CSSの参照解析、SQLiteの既知参照履歴、内容確認、確認付きTrash。CSSのエスケープ表現と一部のHTML名前付き文字参照は完全には解析しない",
+  },
 ];
 
 const planned: readonly Capability[] = [
@@ -157,7 +162,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "references pane",
-    description: "バックリンク、外向きリンク、未参照アセットなどの右ペイン",
+    description: "バックリンク、外向きリンク、壊れたリンク、属性の右ペイン",
   },
   {
     label: "advanced Explorer operations",
@@ -174,10 +179,6 @@ const planned: readonly Capability[] = [
   {
     label: "asset management and attachments",
     description: "設定可能なアセット配置、OS共有、オフライン添付",
-  },
-  {
-    label: "orphan asset detection",
-    description: "未参照アセット候補の検出、参照履歴と内容確認、明示的なTrash",
   },
   { label: "full-text bigram search", description: "bigram による全文検索" },
   {

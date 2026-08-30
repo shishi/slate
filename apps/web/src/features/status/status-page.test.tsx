@@ -42,7 +42,6 @@ const planned = [
   "symlink entries",
   "Trash restore and manual purge",
   "asset management and attachments",
-  "orphan asset detection",
   "full-text bigram search",
   "regular-expression replace",
   "revision content store and UI",
@@ -97,6 +96,7 @@ const availableWithLimitations = [
   "persistent browser storage",
   "local replica storage",
   "online attachments",
+  "orphan asset detection",
 ] as const;
 
 const expectedByCategory = [

@@ -1,0 +1,39 @@
+import { expect, test } from "@playwright/test";
+
+test("reviews a full-size orphan image before moving it to Trash", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+
+  const orphanTab = page.getByRole("tab", { name: "未参照アセット 1" });
+  await expect(orphanTab).toBeVisible({ timeout: 10_000 });
+  await orphanTab.click();
+  const pane = page.getByRole("region", { name: "未参照アセット" });
+  await expect(pane.getByText(/現在の参照なし/)).toBeVisible();
+  await pane.getByRole("button", { name: "_assets/orphan.png を開く" }).click();
+
+  const image = page.getByRole("img", { name: "_assets/orphan.png" });
+  await expect(image).toBeVisible();
+  await expect
+    .poll(() =>
+      image.evaluate((element: HTMLImageElement) => ({
+        height: element.naturalHeight,
+        width: element.naturalWidth,
+      })),
+    )
+    .toEqual({ height: 360, width: 640 });
+
+  await pane
+    .getByRole("button", { name: "_assets/orphan.png をTrashへ移動" })
+    .click();
+  await expect(
+    page.getByText("_assets/orphan.png を物理削除せず Trash へ移動します。"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Trashへ移動する" }).click();
+
+  await expect(pane.getByText("候補はありません")).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: "orphan.png" })).toHaveCount(
+    0,
+  );
+});

@@ -20,6 +20,7 @@ import type {
   VaultFileResponse,
   VaultTreeResponse,
 } from "./api/generated";
+import { OrphanAssetsPane } from "./features/assets/orphan-assets-pane";
 import {
   attachmentMarkup,
   safeAttachmentName,
@@ -119,6 +120,7 @@ type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 
 type DocumentViewMode = "source" | "safe" | "split";
 type SwitcherMode = "commands" | "quick-open";
+type RightPaneView = "toc" | "orphan-assets";
 
 const audit = { actor: "user", client: "slate-web" } as const;
 const STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT = 512;
@@ -134,6 +136,15 @@ function operationId(): string {
   return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex
     .slice(6, 8)
     .join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10).join("")}`;
+}
+
+function isScanInProgressError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    error.status === 409
+  );
 }
 
 function staleRecoveryIdentity(
@@ -408,6 +419,11 @@ export function App({
   } | null>(null);
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
+  const [rightPaneView, setRightPaneView] = useState<RightPaneView>("toc");
+  const [orphanRefreshPath, setOrphanRefreshPath] = useState<string | null>(
+    null,
+  );
+  const [scanRefreshing, setScanRefreshing] = useState(false);
   const [layoutState, setLayoutState] = useState(loadLayoutState);
   const [pendingWorkspaceOpenPath, setPendingWorkspaceOpenPath] = useState<
     string | null
@@ -478,6 +494,11 @@ export function App({
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
   const effectiveSavePathRef = useRef<string | null>(null);
+  const initialScanRequestedRef = useRef(false);
+  const scanRefreshPromiseRef = useRef<Promise<ScanStatusResponse> | null>(
+    null,
+  );
+  const orphanTrashPathRef = useRef<string | null>(null);
   currentDocumentRef.current = document;
   workspaceRef.current = workspace;
   displayedDocumentPathRef.current = document?.path ?? null;
@@ -543,6 +564,34 @@ export function App({
   const refreshTree = useCallback(async () => {
     const nextTree = await api.getTree();
     setTree(nextTree);
+  }, [api]);
+
+  const refreshScan = useCallback(async (): Promise<ScanStatusResponse> => {
+    if (scanRefreshPromiseRef.current) return scanRefreshPromiseRef.current;
+    setScanRefreshing(true);
+    const refresh = (async () => {
+      let next = await api.getScanStatus();
+      if (next.status !== "running") {
+        try {
+          next = await api.startScan();
+        } catch (scanStartError) {
+          if (!isScanInProgressError(scanStartError)) throw scanStartError;
+          next = await api.getScanStatus();
+        }
+      }
+      while (next.status === "running") {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        next = await api.getScanStatus();
+      }
+      setScan(next);
+      setScanError(null);
+      return next;
+    })().finally(() => {
+      scanRefreshPromiseRef.current = null;
+      setScanRefreshing(false);
+    });
+    scanRefreshPromiseRef.current = refresh;
+    return refresh;
   }, [api]);
 
   const ensureAssetDirectory = useCallback(async () => {
@@ -614,25 +663,14 @@ export function App({
   const scanStatus = scan?.status;
 
   useEffect(() => {
-    if (!scanStatus) return;
-    if (scanStatus === "idle") {
-      let active = true;
-      void api
-        .startScan()
-        .then((next) => {
-          if (active) {
-            setScan(next);
-            setScanError(null);
-          }
-        })
-        .catch(() => {
-          if (active) setScanError("スキャンを開始できませんでした。");
-        });
-      return () => {
-        active = false;
-      };
+    if (!scanStatus || initialScanRequestedRef.current) return;
+    initialScanRequestedRef.current = true;
+    if (scanStatus !== "running") {
+      void refreshScan().catch(() => {
+        setScanError("スキャン状態を更新できませんでした。");
+      });
+      return;
     }
-    if (scanStatus !== "running") return;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
@@ -657,7 +695,7 @@ export function App({
       active = false;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [api, scanStatus]);
+  }, [api, refreshScan, scanStatus]);
 
   const saveDocument = useCallback(
     async ({ value, revision }: { value: string; revision: string }) => {
@@ -1089,6 +1127,58 @@ export function App({
     [],
   );
 
+  const revalidateOrphanCandidate = async (
+    path: string,
+  ): Promise<boolean | null> => {
+    const activeDocument = currentDocumentRef.current;
+    if (activeDocument && !activeDocument.readOnly) {
+      if (autosave.status === "error" || autosave.status === "conflict") {
+        setNotice(
+          "未解決の編集があるため、未参照アセットの再確認を中止しました。",
+        );
+        return null;
+      }
+      const flushed = await autosave.flush();
+      if (flushed.status === "error" || flushed.status === "conflict") {
+        setNotice(
+          "編集中のファイルを保存できないため、未参照アセットの再確認を中止しました。",
+        );
+        return null;
+      }
+    }
+    const refreshed = await refreshScan();
+    if (!refreshed.orphanAnalysisComplete) {
+      setNotice(
+        "読み取れない参照元があるため、未参照かどうかを確認できませんでした。",
+      );
+      return null;
+    }
+    return refreshed.orphanAssets.some((asset) => asset.path === path);
+  };
+
+  const beginOrphanTrash = async (path: string, trigger: HTMLButtonElement) => {
+    setOrphanRefreshPath(path);
+    setScanError(null);
+    try {
+      const stillOrphan = await revalidateOrphanCandidate(path);
+      if (stillOrphan === null) return;
+      if (!stillOrphan) {
+        setNotice(
+          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+        );
+        return;
+      }
+      orphanTrashPathRef.current = path;
+      showOperation({ kind: "trash", path }, trigger);
+    } catch {
+      setScanError(
+        "最新の参照状態を確認できないため、Trashへの移動を中止しました。",
+      );
+    } finally {
+      setOrphanRefreshPath(null);
+    }
+  };
+
   const beginOperation = (nextOperation: FileTreeOperation) => {
     if (nextOperation.kind === "move" && nextOperation.destinationPath) {
       setError(null);
@@ -1137,12 +1227,14 @@ export function App({
       setNotice(`${nextOperation.path} のダウンロードを開始しました。`);
       return;
     }
+    orphanTrashPathRef.current = null;
     showOperation(nextOperation);
   };
 
   const finishOperationClose = useCallback(() => {
     const returnFocus = operationTriggerRef.current;
     operationTriggerRef.current = null;
+    orphanTrashPathRef.current = null;
     setOperation(null);
     setOperationPath("");
     queueMicrotask(() => {
@@ -1423,6 +1515,29 @@ export function App({
           break;
         case "trash":
           {
+            if (orphanTrashPathRef.current === operation.path) {
+              setOrphanRefreshPath(operation.path);
+              try {
+                const stillOrphan = await revalidateOrphanCandidate(
+                  operation.path,
+                );
+                if (stillOrphan === null) return;
+                if (!stillOrphan) {
+                  setNotice(
+                    "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+                  );
+                  closeOperation();
+                  return;
+                }
+              } catch {
+                setScanError(
+                  "最新の参照状態を確認できないため、Trashへの移動を中止しました。",
+                );
+                return;
+              } finally {
+                setOrphanRefreshPath(null);
+              }
+            }
             if (attachmentBusyRef.current > 0) {
               setNotice("添付処理中のため、Trashへの移動を中止しました。");
               return;
@@ -1466,6 +1581,16 @@ export function App({
                 baseRevision:
                   selectedPath === operation.path ? savedRevision : undefined,
               });
+              setScan((current) =>
+                current
+                  ? {
+                      ...current,
+                      orphanAssets: current.orphanAssets.filter(
+                        (asset) => asset.path !== operation.path,
+                      ),
+                    }
+                  : current,
+              );
               const nextWorkspace = removeWorkspacePaths(
                 workspaceRef.current,
                 operation.path,
@@ -2962,12 +3087,60 @@ export function App({
                 }}
                 tabIndex={0}
               />
-              <DocumentToc
-                activeId={activeHeadingId}
-                headings={documentOutline}
-                kind={documentLanguage === "html" ? "html" : "markdown"}
-                onNavigate={navigateToc}
-              />
+              <div
+                aria-label="右ペイン"
+                className="right-pane-tabs"
+                role="tablist"
+              >
+                <button
+                  aria-selected={rightPaneView === "toc"}
+                  onClick={() => setRightPaneView("toc")}
+                  role="tab"
+                  type="button"
+                >
+                  目次
+                </button>
+                <button
+                  aria-selected={rightPaneView === "orphan-assets"}
+                  onClick={() => setRightPaneView("orphan-assets")}
+                  role="tab"
+                  type="button"
+                >
+                  未参照アセット {scan?.orphanAssets.length ?? 0}
+                </button>
+              </div>
+              {rightPaneView === "toc" ? (
+                <DocumentToc
+                  activeId={activeHeadingId}
+                  headings={documentOutline}
+                  kind={documentLanguage === "html" ? "html" : "markdown"}
+                  onNavigate={navigateToc}
+                />
+              ) : (
+                <OrphanAssetsPane
+                  analysisComplete={
+                    scan?.status === "complete"
+                      ? scan.orphanAnalysisComplete
+                      : null
+                  }
+                  assets={scan?.orphanAssets ?? []}
+                  refreshing={scanRefreshing}
+                  refreshingPath={orphanRefreshPath}
+                  onRefresh={() => {
+                    setScanError(null);
+                    void refreshScan().catch(() => {
+                      setScanError("スキャンを実行できませんでした。");
+                    });
+                  }}
+                  onOpen={(path) => {
+                    setTocOpen(false);
+                    void openFile(path);
+                  }}
+                  onTrash={(path, trigger) => {
+                    void beginOrphanTrash(path, trigger);
+                  }}
+                />
+              )}
               <details className="diagnostics-disclosure">
                 <summary>診断情報</summary>
                 <StatusPage scan={scan} />

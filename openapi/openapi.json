@@ -194,13 +194,24 @@
             "items": {
               "type": "string"
             }
+          },
+          "orphanAnalysisComplete": {
+            "type": "boolean"
+          },
+          "orphanAssets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrphanAsset"
+            }
           }
         },
         "required": [
           "status",
           "progress",
           "issues",
-          "limitations"
+          "limitations",
+          "orphanAnalysisComplete",
+          "orphanAssets"
         ]
       },
       "ScanIssue": {
@@ -216,6 +227,65 @@
         "required": [
           "code",
           "path"
+        ]
+      },
+      "OrphanAsset": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "number"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "no_current_reference"
+            ]
+          },
+          "knownReferences": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AssetReferenceHistory"
+            }
+          }
+        },
+        "required": [
+          "path",
+          "size",
+          "updatedAt",
+          "reason",
+          "knownReferences"
+        ]
+      },
+      "AssetReferenceHistory": {
+        "type": "object",
+        "properties": {
+          "sourcePath": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "html",
+              "css"
+            ]
+          },
+          "lastSeenAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "sourcePath",
+          "kind",
+          "lastSeenAt"
         ]
       },
       "OperationResult": {

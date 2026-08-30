@@ -2,6 +2,13 @@ import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, extname, relative, resolve, sep } from "node:path";
 import { isMap, parseDocument } from "yaml";
+import type {
+  AssetReference,
+  AssetReferenceHistory,
+  AssetReferenceKind,
+  Ledger,
+} from "../storage/ledger";
+import { resolveVaultReferences } from "./asset-references";
 import type { VaultReader } from "./vault-reader";
 
 export type ScanIssueCode =
@@ -9,21 +16,46 @@ export type ScanIssueCode =
   | "broken_wikilink"
   | "invalid_frontmatter"
   | "missing_timestamp"
+  | "reference_history_unavailable"
+  | "reference_source_unreadable"
   | "symlink_unsupported"
   | "unsupported_encoding"
   | "unsupported_path"
   | "vault_unavailable";
 
 export type ScanIssue = { code: ScanIssueCode; path: string };
+export type OrphanAsset = {
+  path: string;
+  size: number;
+  updatedAt: string;
+  reason: "no_current_reference";
+  knownReferences: AssetReferenceHistory[];
+};
 export type ScanState = {
   status: "idle" | "running" | "complete";
   progress: { completed: number; total: number };
   issues: ScanIssue[];
   limitations: string[];
+  orphanAnalysisComplete: boolean;
+  orphanAssets: OrphanAsset[];
 };
 
-type Candidate = { path: string; symlink: boolean };
+type Candidate = {
+  path: string;
+  symlink: boolean;
+  size: number;
+  updatedAt: string;
+};
 type Listener = (state: ScanState) => void;
+type ScannerOptions = {
+  ledger?: Pick<Ledger, "recordAssetReferences" | "listAssetReferenceHistory">;
+  now?: () => string;
+};
+
+const SCAN_LIMITATIONS = [
+  "Reference analysis is conservative and may retain assets mentioned in comments or code examples.",
+  "Reference analysis does not fully decode CSS escapes or every HTML named entity; review candidates before trashing.",
+];
 
 function isExcluded(name: string): boolean {
   return (
@@ -33,6 +65,16 @@ function isExcluded(name: string): boolean {
     name.endsWith(".swp") ||
     name.endsWith("~") ||
     name.startsWith(".slate-tmp-")
+  );
+}
+
+function isReferenceSourcePath(path: string): boolean {
+  const extension = extname(path).toLowerCase();
+  return (
+    extension === ".md" ||
+    extension === ".html" ||
+    extension === ".htm" ||
+    extension === ".css"
   );
 }
 
@@ -100,13 +142,18 @@ export class VaultScanner {
     status: "idle",
     progress: { completed: 0, total: 0 },
     issues: [],
-    limitations: [
-      "Reference checks cover wikilinks and relative Markdown links only.",
-    ],
+    limitations: SCAN_LIMITATIONS,
+    orphanAnalysisComplete: false,
+    orphanAssets: [],
   };
   private readonly listeners = new Set<Listener>();
+  private readonly referenceHistory = new Map<string, AssetReferenceHistory>();
+  private referenceTraversalComplete = true;
 
-  constructor(private readonly reader: VaultReader) {}
+  constructor(
+    private readonly reader: VaultReader,
+    private readonly options: ScannerOptions = {},
+  ) {}
 
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -120,13 +167,15 @@ export class VaultScanner {
       status: "running",
       progress: { completed: 0, total: 0 },
       issues: [],
-      limitations: [
-        "Reference checks cover wikilinks and relative Markdown links only.",
-      ],
+      limitations: SCAN_LIMITATIONS,
+      orphanAnalysisComplete: false,
+      orphanAssets: [],
     };
     this.publish();
     try {
+      this.referenceTraversalComplete = true;
       const candidates = await this.collectCandidates();
+      let referenceAnalysisComplete = this.referenceTraversalComplete;
       this.state.progress.total = candidates.length;
       this.publish();
       const existingPaths = new Set(
@@ -135,6 +184,11 @@ export class VaultScanner {
           .map((candidate) => candidate.path),
       );
       const markdown = new Map<string, string>();
+      const referenceSources: Array<{
+        kind: AssetReferenceKind;
+        path: string;
+        source: string;
+      }> = [];
       for (const candidate of candidates) {
         try {
           if (candidate.symlink) {
@@ -144,13 +198,40 @@ export class VaultScanner {
             if (file.kind === "binary") {
               if (file.reason === "unsupported_encoding")
                 this.addIssue("unsupported_encoding", candidate.path);
-            } else if (extname(candidate.path).toLowerCase() === ".md") {
-              markdown.set(candidate.path, file.content);
-              const issue = frontmatterIssue(file.content);
-              if (issue) this.addIssue(issue, candidate.path);
+              if (isReferenceSourcePath(candidate.path)) {
+                referenceAnalysisComplete = false;
+                this.addIssue("reference_source_unreadable", candidate.path);
+              }
+            } else {
+              const extension = extname(candidate.path).toLowerCase();
+              if (extension === ".md") {
+                markdown.set(candidate.path, file.content);
+                referenceSources.push({
+                  kind: "markdown",
+                  path: candidate.path,
+                  source: file.content,
+                });
+                const issue = frontmatterIssue(file.content);
+                if (issue) this.addIssue(issue, candidate.path);
+              } else if (extension === ".html" || extension === ".htm") {
+                referenceSources.push({
+                  kind: "html",
+                  path: candidate.path,
+                  source: file.content,
+                });
+              } else if (extension === ".css") {
+                referenceSources.push({
+                  kind: "css",
+                  path: candidate.path,
+                  source: file.content,
+                });
+              }
             }
           }
         } catch {
+          if (isReferenceSourcePath(candidate.path)) {
+            referenceAnalysisComplete = false;
+          }
           this.addIssue("vault_unavailable", candidate.path);
         } finally {
           this.state.progress.completed += 1;
@@ -176,6 +257,37 @@ export class VaultScanner {
             this.addIssue("broken_markdown_link", path);
         }
       }
+      const observedAt = this.options.now?.() ?? new Date().toISOString();
+      const references = this.assetReferences(
+        referenceSources,
+        existingPaths,
+        observedAt,
+      );
+      try {
+        this.options.ledger?.recordAssetReferences(references, observedAt);
+      } catch {
+        this.addIssue("reference_history_unavailable", "");
+      }
+      const referencedAssets = new Set(
+        references.map((reference) => reference.assetPath),
+      );
+      this.state.orphanAssets = referenceAnalysisComplete
+        ? candidates
+            .filter(
+              (candidate) =>
+                !candidate.symlink &&
+                candidate.path.startsWith("_assets/") &&
+                !referencedAssets.has(candidate.path),
+            )
+            .map((candidate) => ({
+              path: candidate.path,
+              size: candidate.size,
+              updatedAt: candidate.updatedAt,
+              reason: "no_current_reference" as const,
+              knownReferences: this.knownReferences(candidate.path),
+            }))
+        : [];
+      this.state.orphanAnalysisComplete = referenceAnalysisComplete;
     } catch {
       this.addIssue("vault_unavailable", "");
     } finally {
@@ -203,6 +315,65 @@ export class VaultScanner {
     for (const listener of this.listeners) listener(this.state);
   }
 
+  private assetReferences(
+    sources: readonly {
+      kind: AssetReferenceKind;
+      path: string;
+      source: string;
+    }[],
+    existingPaths: ReadonlySet<string>,
+    observedAt: string,
+  ): AssetReference[] {
+    const references = new Map<string, AssetReference>();
+    for (const source of sources) {
+      for (const assetPath of resolveVaultReferences(source, existingPaths)) {
+        if (!assetPath.startsWith("_assets/")) continue;
+        const reference = {
+          assetPath,
+          sourcePath: source.path,
+          kind: source.kind,
+        };
+        const key = `${assetPath}\0${source.path}\0${source.kind}`;
+        references.set(key, reference);
+        this.referenceHistory.set(key, {
+          sourcePath: source.path,
+          kind: source.kind,
+          lastSeenAt: observedAt,
+        });
+      }
+    }
+    return [...references.values()];
+  }
+
+  private knownReferences(assetPath: string): AssetReferenceHistory[] {
+    let persisted: AssetReferenceHistory[] = [];
+    try {
+      persisted =
+        this.options.ledger?.listAssetReferenceHistory(assetPath) ?? [];
+    } catch {
+      this.addIssue("reference_history_unavailable", "");
+    }
+    const combined = new Map<string, AssetReferenceHistory>();
+    for (const reference of [
+      ...persisted,
+      ...[...this.referenceHistory.entries()]
+        .filter(([key]) => key.startsWith(`${assetPath}\0`))
+        .map(([, reference]) => reference),
+    ]) {
+      const key = `${reference.sourcePath}\0${reference.kind}`;
+      const previous = combined.get(key);
+      if (!previous || previous.lastSeenAt < reference.lastSeenAt) {
+        combined.set(key, reference);
+      }
+    }
+    return [...combined.values()].sort(
+      (left, right) =>
+        comparePath(right.lastSeenAt, left.lastSeenAt) ||
+        comparePath(left.sourcePath, right.sourcePath) ||
+        comparePath(left.kind, right.kind),
+    );
+  }
+
   private async collectCandidates(): Promise<Candidate[]> {
     const root = resolve(this.reader.root);
     const candidates: Candidate[] = [];
@@ -212,6 +383,7 @@ export class VaultScanner {
       try {
         entries = await readdir(directory, { withFileTypes: true });
       } catch {
+        this.referenceTraversalComplete = false;
         this.addIssue("vault_unavailable", directoryPath);
         return;
       }
@@ -220,6 +392,9 @@ export class VaultScanner {
         const absolute = resolve(directory, entry.name);
         const path = relative(root, absolute).split(sep).join("/");
         if (entry.name.includes("\\")) {
+          if (entry.isDirectory() || isReferenceSourcePath(path)) {
+            this.referenceTraversalComplete = false;
+          }
           this.addIssue("unsupported_path", path);
           continue;
         }
@@ -227,15 +402,31 @@ export class VaultScanner {
         try {
           status = await lstat(absolute);
         } catch {
+          if (isReferenceSourcePath(path)) {
+            this.referenceTraversalComplete = false;
+          }
           this.addIssue("vault_unavailable", path);
           continue;
         }
         if (status.isSymbolicLink()) {
-          candidates.push({ path, symlink: true });
+          if (isReferenceSourcePath(path)) {
+            this.referenceTraversalComplete = false;
+          }
+          candidates.push({
+            path,
+            symlink: true,
+            size: status.size,
+            updatedAt: status.mtime.toISOString(),
+          });
         } else if (status.isDirectory()) {
           await visit(absolute);
         } else if (status.isFile()) {
-          candidates.push({ path, symlink: false });
+          candidates.push({
+            path,
+            symlink: false,
+            size: status.size,
+            updatedAt: status.mtime.toISOString(),
+          });
         }
       }
     };

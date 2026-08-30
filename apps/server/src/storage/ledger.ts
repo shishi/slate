@@ -51,6 +51,18 @@ export type RevisionRecord = {
   observedAt: string;
 };
 
+export type AssetReferenceKind = "markdown" | "html" | "css";
+
+export type AssetReference = {
+  assetPath: string;
+  sourcePath: string;
+  kind: AssetReferenceKind;
+};
+
+export type AssetReferenceHistory = Omit<AssetReference, "assetPath"> & {
+  lastSeenAt: string;
+};
+
 type OperationRow = {
   operation_id: string;
   kind: OperationKind;
@@ -359,6 +371,54 @@ export class Ledger {
           )
           .get();
     return row?.count ?? 0;
+  }
+
+  recordAssetReferences(
+    references: readonly AssetReference[],
+    observedAt: string,
+  ): void {
+    if (references.length === 0) return;
+    this.transaction(() => {
+      const statement = this.database.query(
+        `INSERT INTO asset_reference_history (
+          asset_path, source_path, kind, first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(asset_path, source_path, kind) DO UPDATE SET
+          last_seen_at = excluded.last_seen_at`,
+      );
+      for (const reference of references) {
+        statement.run(
+          reference.assetPath,
+          reference.sourcePath,
+          reference.kind,
+          observedAt,
+          observedAt,
+        );
+      }
+    });
+  }
+
+  listAssetReferenceHistory(assetPath: string): AssetReferenceHistory[] {
+    return this.database
+      .query<
+        {
+          source_path: string;
+          kind: AssetReferenceKind;
+          last_seen_at: string;
+        },
+        [string]
+      >(
+        `SELECT source_path, kind, last_seen_at
+         FROM asset_reference_history
+         WHERE asset_path = ?
+         ORDER BY last_seen_at DESC, source_path, kind`,
+      )
+      .all(assetPath)
+      .map((row) => ({
+        sourcePath: row.source_path,
+        kind: row.kind,
+        lastSeenAt: row.last_seen_at,
+      }));
   }
 
   markRolledBack(operationId: string): void {

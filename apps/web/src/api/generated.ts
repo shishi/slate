@@ -129,11 +129,43 @@ export interface ScanIssue {
   path: string;
 }
 
+export type OrphanAssetReason =
+  (typeof OrphanAssetReason)[keyof typeof OrphanAssetReason];
+
+export const OrphanAssetReason = {
+  no_current_reference: "no_current_reference",
+} as const;
+
+export type AssetReferenceHistoryKind =
+  (typeof AssetReferenceHistoryKind)[keyof typeof AssetReferenceHistoryKind];
+
+export const AssetReferenceHistoryKind = {
+  markdown: "markdown",
+  html: "html",
+  css: "css",
+} as const;
+
+export interface AssetReferenceHistory {
+  sourcePath: string;
+  kind: AssetReferenceHistoryKind;
+  lastSeenAt: string;
+}
+
+export interface OrphanAsset {
+  path: string;
+  size: number;
+  updatedAt: string;
+  reason: OrphanAssetReason;
+  knownReferences: AssetReferenceHistory[];
+}
+
 export interface ScanStatusResponse {
   status: ScanStatusResponseStatus;
   progress: ScanStatusResponseProgress;
   issues: ScanIssue[];
   limitations: string[];
+  orphanAnalysisComplete: boolean;
+  orphanAssets: OrphanAsset[];
 }
 
 export type OperationResultKind =

@@ -221,4 +221,55 @@ describe("Ledger", () => {
       }
     });
   });
+
+  test("persists the last time each source referenced an asset", async () => {
+    await withLedger(async (ledger, databasePath) => {
+      ledger.recordAssetReferences(
+        [
+          {
+            assetPath: "_assets/diagram.png",
+            sourcePath: "notes/design.md",
+            kind: "markdown",
+          },
+          {
+            assetPath: "_assets/diagram.png",
+            sourcePath: "site/index.html",
+            kind: "html",
+          },
+        ],
+        "2026-08-31T01:00:00.000Z",
+      );
+      ledger.recordAssetReferences(
+        [
+          {
+            assetPath: "_assets/diagram.png",
+            sourcePath: "notes/design.md",
+            kind: "markdown",
+          },
+        ],
+        "2026-08-31T02:00:00.000Z",
+      );
+      ledger.close();
+
+      const reopened = Ledger.open(databasePath);
+      try {
+        expect(
+          reopened.listAssetReferenceHistory("_assets/diagram.png"),
+        ).toEqual([
+          {
+            sourcePath: "notes/design.md",
+            kind: "markdown",
+            lastSeenAt: "2026-08-31T02:00:00.000Z",
+          },
+          {
+            sourcePath: "site/index.html",
+            kind: "html",
+            lastSeenAt: "2026-08-31T01:00:00.000Z",
+          },
+        ]);
+      } finally {
+        reopened.close();
+      }
+    });
+  });
 });

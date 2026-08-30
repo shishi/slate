@@ -77,12 +77,16 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       progress: { completed: 0, total: 0 },
       issues: [],
       limitations: [],
+      orphanAnalysisComplete: true,
+      orphanAssets: [],
     }),
     startScan: async () => ({
       status: "complete",
       progress: { completed: 0, total: 0 },
       issues: [],
       limitations: [],
+      orphanAnalysisComplete: true,
+      orphanAssets: [],
     }),
     saveText,
     createFile: async (request) => ({

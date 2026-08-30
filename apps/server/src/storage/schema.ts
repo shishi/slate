@@ -33,4 +33,16 @@ CREATE TABLE IF NOT EXISTS revisions (
 
 CREATE INDEX IF NOT EXISTS revisions_path_id
 ON revisions(path, id DESC);
+
+CREATE TABLE IF NOT EXISTS asset_reference_history (
+  asset_path TEXT NOT NULL,
+  source_path TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('markdown', 'html', 'css')),
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (asset_path, source_path, kind)
+);
+
+CREATE INDEX IF NOT EXISTS asset_reference_history_asset_last_seen
+ON asset_reference_history(asset_path, last_seen_at DESC, source_path);
 `;

@@ -58,7 +58,10 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
   );
   const reader = new VaultReader(config.vaultRoot);
   registerVaultReadRoutes(app, reader);
-  registerVaultScanRoutes(app, new VaultScanner(reader));
+  registerVaultScanRoutes(
+    app,
+    new VaultScanner(reader, { ledger: services.ledger }),
+  );
   registerOperationRoutes(app, config.allowedOrigin, services.coordinator);
   registerHealthRoutes(app, config.vaultRoot, services.ledger);
   return app;
