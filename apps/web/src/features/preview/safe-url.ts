@@ -27,7 +27,7 @@ function safeVaultSegments(path: string): string[] | null {
   return segments;
 }
 
-export function vaultContentUrl(
+export function vaultContentPath(
   documentPath: string,
   rawUrl: string,
 ): string | null {
@@ -41,18 +41,24 @@ export function vaultContentUrl(
   }
 
   const rawPath = rawUrl.split(/[?#]/, 1)[0];
-  let decodedPath: string;
+  let decodedSegments: string[];
   try {
-    decodedPath = decodeURIComponent(rawPath);
+    decodedSegments = rawPath.split("/").map(decodeURIComponent);
   } catch {
     return null;
   }
   if (
-    !decodedPath ||
-    decodedPath.startsWith("/") ||
-    scheme.test(decodedPath) ||
-    decodedPath.includes("\\") ||
-    hasControlCharacter(decodedPath)
+    decodedSegments.length === 0 ||
+    decodedSegments.some(
+      (segment, index) =>
+        !segment ||
+        segment.includes("/") ||
+        segment.includes("\\") ||
+        hasControlCharacter(segment) ||
+        (index === 0 && scheme.test(segment)) ||
+        ((segment === "." || segment === "..") &&
+          rawPath.split("/")[index] !== segment),
+    )
   ) {
     return null;
   }
@@ -60,13 +66,27 @@ export function vaultContentUrl(
   const documentSegments = safeVaultSegments(documentPath);
   if (!documentSegments) return null;
   const canonical = documentSegments.slice(0, -1);
-  for (const segment of decodedPath.split("/")) {
+  for (const segment of decodedSegments) {
     if (segment === ".") continue;
-    if (!segment || segment === "..") return null;
+    if (segment === "..") {
+      if (canonical.length === 0) return null;
+      canonical.pop();
+      continue;
+    }
     canonical.push(segment);
   }
   if (canonical.length === 0) return null;
-  return `/api/v1/content?path=${encodeURIComponent(canonical.join("/"))}`;
+  return canonical.join("/");
+}
+
+export function vaultContentUrl(
+  documentPath: string,
+  rawUrl: string,
+): string | null {
+  const path = vaultContentPath(documentPath, rawUrl);
+  return path === null
+    ? null
+    : `/api/v1/content?path=${encodeURIComponent(path)}`;
 }
 
 export type SafeLink = {

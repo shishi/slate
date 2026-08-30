@@ -1,6 +1,14 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { VaultError } from "../domain/errors";
 
 export class CopyEntryError extends Error {
@@ -9,6 +17,78 @@ export class CopyEntryError extends Error {
   constructor() {
     super("unsupported_entry_type");
     this.name = "CopyEntryError";
+  }
+}
+
+export class AtomicPathChangedError extends Error {
+  readonly code = "ESTALE";
+
+  constructor() {
+    super("atomic_parent_path_changed");
+    this.name = "AtomicPathChangedError";
+  }
+}
+
+type DirectoryIdentity = { dev: number; ino: number };
+
+async function openStableDirectory(path: string): Promise<{
+  handle?: Awaited<ReturnType<typeof open>>;
+  identity?: DirectoryIdentity;
+  path: string;
+}> {
+  if (process.platform !== "linux") return { path };
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  const status = await handle.stat();
+  return {
+    handle,
+    identity: { dev: status.dev, ino: status.ino },
+    path: `/proc/self/fd/${handle.fd}`,
+  };
+}
+
+async function directoryStillMatches(
+  path: string,
+  expected: DirectoryIdentity | undefined,
+): Promise<boolean> {
+  if (!expected) return true;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(
+      path,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    const status = await handle.stat();
+    return status.dev === expected.dev && status.ino === expected.ino;
+  } catch (error) {
+    if (
+      ["ELOOP", "ENOENT", "ENOTDIR"].includes(
+        (error as NodeJS.ErrnoException).code ?? "",
+      )
+    ) {
+      return false;
+    }
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function removeMatchingHardLink(
+  source: string,
+  destination: string,
+): Promise<void> {
+  const [sourceStatus, destinationStatus] = await Promise.all([
+    lstat(source),
+    lstat(destination),
+  ]);
+  if (
+    sourceStatus.dev === destinationStatus.dev &&
+    sourceStatus.ino === destinationStatus.ino
+  ) {
+    await rm(destination);
   }
 }
 
@@ -37,15 +117,31 @@ export async function writeAtomicFile(
   destination: string,
   tempPath: string,
   bytes: Uint8Array,
+  options: {
+    replaceExisting?: boolean;
+    onTempSynced?: () => Promise<void>;
+  } = {},
 ): Promise<{ updatedAt: string }> {
   if (dirname(destination) !== dirname(tempPath)) {
     throw new Error("atomic_temp_not_sibling");
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let parentHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let parentIdentity: DirectoryIdentity | undefined;
   let owned = false;
+  let stableTempPath = tempPath;
+  let stableDestination = destination;
   try {
+    const stableDirectory = await openStableDirectory(dirname(destination));
+    parentHandle = stableDirectory.handle;
+    parentIdentity = stableDirectory.identity;
+    if (parentHandle) {
+      const stableParent = stableDirectory.path;
+      stableTempPath = join(stableParent, basename(tempPath));
+      stableDestination = join(stableParent, basename(destination));
+    }
     handle = await open(
-      tempPath,
+      stableTempPath,
       constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
       0o600,
     );
@@ -55,12 +151,83 @@ export async function writeAtomicFile(
     const updatedAt = (await handle.stat()).mtime.toISOString();
     await handle.close();
     handle = undefined;
-    await renameAndSync(tempPath, destination);
+    await options.onTempSynced?.();
+    if (!(await directoryStillMatches(dirname(destination), parentIdentity))) {
+      throw new AtomicPathChangedError();
+    }
+    if (options.replaceExisting === false) {
+      await link(stableTempPath, stableDestination);
+      if (parentHandle) await parentHandle.sync();
+      else await syncDirectory(dirname(destination));
+      if (
+        !(await directoryStillMatches(dirname(destination), parentIdentity))
+      ) {
+        await removeMatchingHardLink(stableTempPath, stableDestination).catch(
+          () => {},
+        );
+        throw new AtomicPathChangedError();
+      }
+      await rm(stableTempPath);
+      if (parentHandle) await parentHandle.sync();
+      else await syncDirectory(dirname(destination));
+    } else {
+      await rename(stableTempPath, stableDestination);
+      if (parentHandle) await parentHandle.sync();
+      else await syncDirectory(dirname(destination));
+      if (
+        !(await directoryStillMatches(dirname(destination), parentIdentity))
+      ) {
+        throw new AtomicPathChangedError();
+      }
+    }
     return { updatedAt };
   } catch (error) {
     await handle?.close().catch(() => {});
-    if (owned) await rm(tempPath, { force: true }).catch(() => {});
+    if (owned) await rm(stableTempPath, { force: true }).catch(() => {});
     throw error;
+  } finally {
+    await parentHandle?.close().catch(() => {});
+  }
+}
+
+export async function commitAtomicTempNoReplace(
+  source: string,
+  destination: string,
+): Promise<void> {
+  if (dirname(source) !== dirname(destination)) {
+    throw new Error("atomic_temp_not_sibling");
+  }
+  const stableDirectory = await openStableDirectory(dirname(destination));
+  const stableSource = join(stableDirectory.path, basename(source));
+  const stableDestination = join(stableDirectory.path, basename(destination));
+  try {
+    if (
+      !(await directoryStillMatches(
+        dirname(destination),
+        stableDirectory.identity,
+      ))
+    ) {
+      throw new AtomicPathChangedError();
+    }
+    await link(stableSource, stableDestination);
+    if (stableDirectory.handle) await stableDirectory.handle.sync();
+    else await syncDirectory(dirname(destination));
+    if (
+      !(await directoryStillMatches(
+        dirname(destination),
+        stableDirectory.identity,
+      ))
+    ) {
+      await removeMatchingHardLink(stableSource, stableDestination).catch(
+        () => {},
+      );
+      throw new AtomicPathChangedError();
+    }
+    await rm(stableSource);
+    if (stableDirectory.handle) await stableDirectory.handle.sync();
+    else await syncDirectory(dirname(destination));
+  } finally {
+    await stableDirectory.handle?.close().catch(() => {});
   }
 }
 

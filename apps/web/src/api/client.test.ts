@@ -8,6 +8,45 @@ afterEach(() => {
 });
 
 describe("browserApi", () => {
+  test("uploads attachment bytes as an octet-stream with audit query fields", async () => {
+    const request = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          operationId: "upload-1",
+          kind: "upload",
+          path: "_assets/image.png",
+          replayed: false,
+          warnings: [],
+          revision: "asset-1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", request);
+    const content = new Blob([new Uint8Array([0, 255, 1])], {
+      type: "image/png",
+    });
+
+    const result = await browserApi.uploadFile?.({
+      operationId: "upload-1",
+      actor: "user",
+      client: "slate-web",
+      path: "_assets/image.png",
+      content,
+    });
+
+    expect(result).toMatchObject({ kind: "upload", path: "_assets/image.png" });
+    expect(request).toHaveBeenCalledOnce();
+    const [url, init] = request.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain("/api/v1/operations/upload?");
+    expect(url).toContain("path=_assets%2Fimage.png");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe(content);
+    expect(new Headers(init.headers).get("content-type")).toBe(
+      "application/octet-stream",
+    );
+  });
+
   test("marks a fetch connectivity failure with an explicit network error", async () => {
     vi.stubGlobal(
       "fetch",

@@ -45,7 +45,9 @@ test("copies Explorer references and downloads a file", async ({
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/");
   const openActions = async (name: string) => {
-    await page.getByRole("treeitem", { name }).click({ button: "right" });
+    await page
+      .getByRole("treeitem", { name, exact: true })
+      .click({ button: "right" });
     return page.getByRole("menu", { name: `${name} の操作` });
   };
 
@@ -75,7 +77,10 @@ test.describe("touch Explorer", () => {
 
   test("opens entry actions with a long press", async ({ page }) => {
     await page.goto("/");
-    const file = page.getByRole("treeitem", { name: "image.png" });
+    const file = page.getByRole("treeitem", {
+      name: "image.png",
+      exact: true,
+    });
     const bounds = await file.boundingBox();
     if (!bounds) throw new Error("Explorer entry is not visible");
     const point = {

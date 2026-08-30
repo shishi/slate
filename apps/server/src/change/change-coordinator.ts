@@ -72,6 +72,11 @@ export type CreateFileInput = AuditInput & {
   content?: string;
 };
 
+export type UploadFileInput = AuditInput & {
+  path: string;
+  content: Uint8Array;
+};
+
 export type CreateDirectoryInput = AuditInput & { path: string };
 
 export type MoveEntryInput = AuditInput & {
@@ -93,6 +98,7 @@ export type TrashEntryInput = AuditInput & {
 type MutationRequest =
   | { kind: "save"; input: SaveTextInput }
   | { kind: "create_file"; input: CreateFileInput }
+  | { kind: "upload"; input: UploadFileInput }
   | { kind: "create_directory"; input: CreateDirectoryInput }
   | { kind: "move"; input: MoveEntryInput }
   | { kind: "duplicate"; input: DuplicateEntryInput }
@@ -118,6 +124,7 @@ export type ChangeCoordinatorOptions = {
   ledger: Ledger;
   now?: () => Date;
   mutationBarrier?: () => Promise<void>;
+  uploadCommitBarrier?: () => Promise<void>;
 };
 
 export function assertStateRootOutsideVault(
@@ -182,6 +189,12 @@ function requestFingerprint(request: MutationRequest): string {
         ["content", "string|null", input.content ?? null],
       );
       break;
+    case "upload":
+      fields.push(
+        ["path", "string", input.path],
+        ["contentSha256", "string", hashBytes(input.content)],
+      );
+      break;
     case "create_directory":
       fields.push(["path", "string", input.path]);
       break;
@@ -240,6 +253,17 @@ function validateMutationPath(path: string): string {
     }
   }
   return safePath;
+}
+
+function isExplorerExcludedName(name: string): boolean {
+  return (
+    name === ".git" ||
+    name === ".DS_Store" ||
+    name === "Thumbs.db" ||
+    name.endsWith(".swp") ||
+    name.endsWith("~") ||
+    name.startsWith(".slate-tmp-")
+  );
 }
 
 function relativePath(root: string, absolute: string): string {
@@ -343,6 +367,7 @@ export class ChangeCoordinator {
   private readonly reader: VaultReader;
   private readonly now: () => Date;
   private readonly mutationBarrier?: () => Promise<void>;
+  private readonly uploadCommitBarrier?: () => Promise<void>;
   private mutationTail: Promise<void> = Promise.resolve();
 
   constructor(options: ChangeCoordinatorOptions) {
@@ -353,6 +378,7 @@ export class ChangeCoordinator {
     this.reader = new VaultReader(this.vaultRoot);
     this.now = options.now ?? (() => new Date());
     this.mutationBarrier = options.mutationBarrier;
+    this.uploadCommitBarrier = options.uploadCommitBarrier;
   }
 
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
@@ -362,6 +388,10 @@ export class ChangeCoordinator {
 
   async createFile(input: CreateFileInput): Promise<ChangeResult> {
     return this.runMutation(() => this.createFileLocked(input));
+  }
+
+  async uploadFile(input: UploadFileInput): Promise<ChangeResult> {
+    return this.runMutation(() => this.uploadFileLocked(input));
   }
 
   async createDirectory(input: CreateDirectoryInput): Promise<ChangeResult> {
@@ -476,6 +506,135 @@ export class ChangeCoordinator {
     await syncDirectory(dirname(destination));
     this.ledger.complete(input.operationId, result);
     return result;
+  }
+
+  private async uploadFileLocked(
+    input: UploadFileInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "upload", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    const requestedPath = validateMutationPath(input.path);
+    const requestedName = basename(requestedPath);
+    if (isExplorerExcludedName(requestedName)) {
+      throw new ChangeError("invalid_vault_path");
+    }
+    const parentPath = dirname(requestedPath).split(sep).join("/");
+    if (!parentPath || parentPath === ".") {
+      throw new ChangeError("invalid_vault_path");
+    }
+    const parent = await this.resolveExisting(parentPath);
+    if (!(await lstat(parent)).isDirectory()) {
+      throw new ChangeError("vault_path_not_found");
+    }
+
+    const intendedRevision = hashBytes(input.content);
+    const requestedExtension =
+      extname(requestedPath).toLocaleLowerCase("en-US");
+    let uploadCommitBarrierPassed = false;
+    const passUploadCommitBarrier = async () => {
+      if (uploadCommitBarrierPassed) return;
+      uploadCommitBarrierPassed = true;
+      await this.uploadCommitBarrier?.();
+    };
+    const entries = await readdir(parent, { withFileTypes: true });
+    for (const entry of entries) {
+      if (
+        !entry.isFile() ||
+        entry.name.startsWith(".slate-tmp-") ||
+        extname(entry.name).toLocaleLowerCase("en-US") !== requestedExtension
+      ) {
+        continue;
+      }
+      const existingPath = `${parentPath}/${entry.name}`;
+      let existing: Awaited<ReturnType<VaultReader["readRaw"]>>;
+      try {
+        existing = await this.reader.readRaw(existingPath);
+      } catch (error) {
+        if (
+          error instanceof VaultError &&
+          error.code === "vault_path_not_found"
+        ) {
+          continue;
+        }
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      if (existing.revision !== intendedRevision) continue;
+      await passUploadCommitBarrier();
+      try {
+        existing = await this.reader.readRaw(existingPath);
+      } catch (error) {
+        if (
+          (error instanceof VaultError &&
+            error.code === "vault_path_not_found") ||
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        ) {
+          break;
+        }
+        throw error;
+      }
+      if (existing.revision !== intendedRevision) break;
+      const observedAt = this.now().toISOString();
+      const result: ChangeResult = {
+        operationId: input.operationId,
+        kind: "upload",
+        path: existingPath,
+        revision: existing.revision,
+        updatedAt: existing.updatedAt,
+        replayed: false,
+        warnings: ["asset_reused"],
+      };
+      this.ledger.recordPending({
+        operationId: input.operationId,
+        actor: input.actor,
+        client: input.client,
+        kind: "upload",
+        sourcePath: requestedPath,
+        destinationPath: existingPath,
+        intendedRevision,
+        observedAt,
+        requestFingerprint: fingerprint,
+        payload: { result, uploadReused: true },
+      });
+      this.ledger.complete(input.operationId, result, {
+        path: existingPath,
+        revision: existing.revision,
+        actor: input.actor,
+        client: input.client,
+        observedAt,
+      });
+      return result;
+    }
+
+    const extension = extname(requestedName);
+    const stem = basename(requestedName, extension);
+    const occupied = new Set(
+      entries.map((entry) => entry.name.toLocaleLowerCase("en-US")),
+    );
+    let destinationName = requestedName;
+    for (
+      let suffix = 2;
+      occupied.has(destinationName.toLocaleLowerCase("en-US"));
+      suffix += 1
+    ) {
+      destinationName = `${stem}-${suffix}${extension}`;
+    }
+    const path = `${parentPath}/${destinationName}`;
+    await passUploadCommitBarrier();
+    const observedAt = this.now();
+    return this.writeFileChange({
+      input,
+      kind: "upload",
+      path,
+      bytes: input.content,
+      warnings: [],
+      observedAt,
+      destination: await resolveWriteSafePath(this.vaultRoot, path),
+      replaceExisting: false,
+      requestFingerprint: fingerprint,
+    });
   }
 
   private async moveEntryLocked(input: MoveEntryInput): Promise<ChangeResult> {
@@ -807,7 +966,7 @@ export class ChangeCoordinator {
 
   private async writeFileChange(options: {
     input: AuditInput;
-    kind: "save" | "create_file" | "duplicate";
+    kind: "save" | "create_file" | "upload" | "duplicate";
     path: string;
     sourcePath?: string;
     bytes: Uint8Array;
@@ -816,6 +975,7 @@ export class ChangeCoordinator {
     warnings: string[];
     observedAt: Date;
     destination?: string;
+    replaceExisting?: boolean;
     requestFingerprint: string;
   }): Promise<ChangeResult> {
     const destination =
@@ -850,7 +1010,21 @@ export class ChangeCoordinator {
       requestFingerprint: options.requestFingerprint,
       payload: { result },
     });
-    const written = await writeAtomicFile(destination, tempPath, options.bytes);
+    let written: Awaited<ReturnType<typeof writeAtomicFile>>;
+    try {
+      written = await writeAtomicFile(destination, tempPath, options.bytes, {
+        replaceExisting: options.replaceExisting,
+      });
+    } catch (error) {
+      if (
+        options.replaceExisting === false &&
+        (error as NodeJS.ErrnoException).code === "EEXIST"
+      ) {
+        this.ledger.markConflict(options.input.operationId);
+        throw new ChangeError("destination_exists");
+      }
+      throw error;
+    }
     result.updatedAt = written.updatedAt;
     this.ledger.complete(options.input.operationId, result, {
       path: options.path,

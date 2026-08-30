@@ -5,12 +5,17 @@ import type {
   DuplicateEntryRequest,
   MoveEntryRequest,
   OperationResult,
+  PostApiV1OperationsUploadParams,
   SaveTextRequest,
   ScanStatusResponse,
   TrashEntryRequest,
   VaultFileResponse,
   VaultTreeResponse,
 } from "./api/generated";
+import {
+  attachmentMarkup,
+  safeAttachmentName,
+} from "./features/attachments/attachment-markup";
 import {
   FileTree,
   type FileTreeOperation,
@@ -45,6 +50,9 @@ export type BrowserApi = {
   startScan: () => Promise<ScanStatusResponse>;
   saveText: (request: SaveTextRequest) => Promise<OperationResult>;
   createFile: (request: CreateFileRequest) => Promise<OperationResult>;
+  uploadFile?: (
+    request: PostApiV1OperationsUploadParams & { content: Blob },
+  ) => Promise<OperationResult>;
   createDirectory: (
     request: CreateDirectoryRequest,
   ) => Promise<OperationResult>;
@@ -314,6 +322,9 @@ export function App({
   const operationDialogRef = useRef<HTMLDialogElement>(null);
   const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
+  const assetDirectoryPromiseRef = useRef<Promise<void> | null>(null);
+  const attachmentBusyRef = useRef(0);
+  const fileMutationBusyRef = useRef(0);
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
   const effectiveSavePathRef = useRef<string | null>(null);
@@ -328,6 +339,40 @@ export function App({
     const nextTree = await api.getTree();
     setTree(nextTree);
   }, [api]);
+
+  const ensureAssetDirectory = useCallback(async () => {
+    if (
+      tree.entries.some(
+        (entry) => entry.type === "directory" && entry.path === "_assets",
+      )
+    ) {
+      return;
+    }
+    if (!assetDirectoryPromiseRef.current) {
+      assetDirectoryPromiseRef.current = (async () => {
+        try {
+          await api.createDirectory({
+            ...audit,
+            operationId: operationId(),
+            path: "_assets",
+          });
+        } catch (creationError) {
+          const refreshed = await api.getTree();
+          setTree(refreshed);
+          if (
+            !refreshed.entries.some(
+              (entry) => entry.type === "directory" && entry.path === "_assets",
+            )
+          ) {
+            throw creationError;
+          }
+        }
+      })().finally(() => {
+        assetDirectoryPromiseRef.current = null;
+      });
+    }
+    await assetDirectoryPromiseRef.current;
+  }, [api, tree.entries]);
 
   useEffect(() => {
     let active = true;
@@ -551,6 +596,13 @@ export function App({
 
   const openFile = useCallback(
     async (path: string) => {
+      if (
+        attachmentBusyRef.current > 0 &&
+        path !== currentDocumentRef.current?.path
+      ) {
+        setNotice("添付処理中のため、ファイルを切り替えませんでした。");
+        return;
+      }
       const request = selectionRequestRef.current + 1;
       selectionRequestRef.current = request;
       if (path === document?.path) {
@@ -596,6 +648,13 @@ export function App({
           request !== selectionRequestRef.current ||
           generation !== documentGenerationRef.current
         ) {
+          return;
+        }
+        if (
+          attachmentBusyRef.current > 0 &&
+          path !== currentDocumentRef.current?.path
+        ) {
+          setNotice("添付処理中のため、ファイルを切り替えませんでした。");
           return;
         }
         const nextDocument = toOpenDocument(path, file);
@@ -816,41 +875,54 @@ export function App({
     destinationPath: string,
     requestAudit: Pick<MoveEntryRequest, "actor" | "client" | "operationId">,
   ): Promise<boolean> {
-    const selectedPath = document?.path;
-    const affectsDocument = Boolean(
-      selectedPath && isPathAtOrBelow(selectedPath, sourcePath),
-    );
-    let savedRevision = autosave.revision;
-    if (affectsDocument) {
-      if (autosave.status === "error" || autosave.status === "conflict") {
-        setNotice("未解決の編集があるため、移動を中止しました。");
-        return false;
-      }
-      const flushed = await autosave.flush();
-      if (flushed.status === "error" || flushed.status === "conflict") {
-        setNotice("保存できなかったため、移動を中止しました。");
-        return false;
-      }
-      savedRevision = flushed.revision;
+    if (attachmentBusyRef.current > 0) {
+      setNotice("添付処理中のため、移動を中止しました。");
+      return false;
     }
-    await api.moveEntry({
-      ...requestAudit,
-      sourcePath,
-      destinationPath,
-      baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
-    });
-    if (affectsDocument && selectedPath) {
-      setDocument((current) =>
-        current?.path === selectedPath
-          ? {
-              ...current,
-              path: movePath(selectedPath, sourcePath, destinationPath),
-              revision: savedRevision,
-            }
-          : current,
+    fileMutationBusyRef.current += 1;
+    try {
+      const selectedPath = document?.path;
+      const affectsDocument = Boolean(
+        selectedPath && isPathAtOrBelow(selectedPath, sourcePath),
       );
+      let savedRevision = autosave.revision;
+      if (affectsDocument) {
+        if (autosave.status === "error" || autosave.status === "conflict") {
+          setNotice("未解決の編集があるため、移動を中止しました。");
+          return false;
+        }
+        const flushed = await autosave.flush();
+        if (flushed.status === "error" || flushed.status === "conflict") {
+          setNotice("保存できなかったため、移動を中止しました。");
+          return false;
+        }
+        savedRevision = flushed.revision;
+      }
+      if (attachmentBusyRef.current > 0) {
+        setNotice("添付処理中のため、移動を中止しました。");
+        return false;
+      }
+      await api.moveEntry({
+        ...requestAudit,
+        sourcePath,
+        destinationPath,
+        baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
+      });
+      if (affectsDocument && selectedPath) {
+        setDocument((current) =>
+          current?.path === selectedPath
+            ? {
+                ...current,
+                path: movePath(selectedPath, sourcePath, destinationPath),
+                revision: savedRevision,
+              }
+            : current,
+        );
+      }
+      return true;
+    } finally {
+      fileMutationBusyRef.current -= 1;
     }
-    return true;
   }
 
   async function submitDirectMove(sourcePath: string, destinationPath: string) {
@@ -918,37 +990,53 @@ export function App({
           break;
         case "trash":
           {
-            const selectedPath = document?.path;
-            const affectsDocument = Boolean(
-              selectedPath && isPathAtOrBelow(selectedPath, operation.path),
-            );
-            let savedRevision = autosave.revision;
-            if (affectsDocument) {
-              if (
-                autosave.status === "error" ||
-                autosave.status === "conflict"
-              ) {
-                setNotice(
-                  "未解決の編集があるため、Trashへの移動を中止しました。",
-                );
-                return;
-              }
-              const flushed = await autosave.flush();
-              if (flushed.status === "error" || flushed.status === "conflict") {
-                setNotice(
-                  "保存できなかったため、Trashへの移動を中止しました。",
-                );
-                return;
-              }
-              savedRevision = flushed.revision;
+            if (attachmentBusyRef.current > 0) {
+              setNotice("添付処理中のため、Trashへの移動を中止しました。");
+              return;
             }
-            await api.trashEntry({
-              ...requestAudit,
-              path: operation.path,
-              baseRevision:
-                selectedPath === operation.path ? savedRevision : undefined,
-            });
-            if (affectsDocument) setDocument(null);
+            fileMutationBusyRef.current += 1;
+            try {
+              const selectedPath = document?.path;
+              const affectsDocument = Boolean(
+                selectedPath && isPathAtOrBelow(selectedPath, operation.path),
+              );
+              let savedRevision = autosave.revision;
+              if (affectsDocument) {
+                if (
+                  autosave.status === "error" ||
+                  autosave.status === "conflict"
+                ) {
+                  setNotice(
+                    "未解決の編集があるため、Trashへの移動を中止しました。",
+                  );
+                  return;
+                }
+                const flushed = await autosave.flush();
+                if (
+                  flushed.status === "error" ||
+                  flushed.status === "conflict"
+                ) {
+                  setNotice(
+                    "保存できなかったため、Trashへの移動を中止しました。",
+                  );
+                  return;
+                }
+                savedRevision = flushed.revision;
+              }
+              if (attachmentBusyRef.current > 0) {
+                setNotice("添付処理中のため、Trashへの移動を中止しました。");
+                return;
+              }
+              await api.trashEntry({
+                ...requestAudit,
+                path: operation.path,
+                baseRevision:
+                  selectedPath === operation.path ? savedRevision : undefined,
+              });
+              if (affectsDocument) setDocument(null);
+            } finally {
+              fileMutationBusyRef.current -= 1;
+            }
           }
           break;
         case "copy_path":
@@ -1141,6 +1229,68 @@ export function App({
     setTocOpen(false);
   };
   const documentContentUrl = document ? contentUrl(document.path) : "";
+  const uploadAttachments = useCallback(
+    async (files: File[]): Promise<string> => {
+      const current = currentDocumentRef.current;
+      if (
+        !current ||
+        current.readOnly ||
+        !api.uploadFile ||
+        fileMutationBusyRef.current > 0
+      ) {
+        throw new Error("attachment_unavailable");
+      }
+      attachmentBusyRef.current += 1;
+      try {
+        await ensureAssetDirectory();
+        const uploaded = [];
+        let failed = 0;
+        for (const file of files) {
+          try {
+            const result = await api.uploadFile({
+              ...audit,
+              operationId: operationId(),
+              path: `_assets/${safeAttachmentName(file.name)}`,
+              content: file,
+            });
+            uploaded.push({
+              name: file.name,
+              type: file.type,
+              path: result.path,
+            });
+          } catch {
+            failed += 1;
+          }
+        }
+        if (uploaded.length === 0) throw new Error("attachment_upload_failed");
+        let refreshFailed = false;
+        try {
+          await refreshTree();
+        } catch {
+          refreshFailed = true;
+          setError("Explorerを更新できませんでした。");
+        }
+        if (failed > 0) {
+          setError(`${failed}件のファイルを添付できませんでした。`);
+        } else if (!refreshFailed) {
+          setError(null);
+        }
+        setNotice(`${uploaded.length}件のファイルを添付しました。`);
+        const latest = currentDocumentRef.current;
+        if (!latest || latest.sessionId !== current.sessionId) {
+          throw new Error("attachment_document_changed");
+        }
+        return attachmentMarkup(
+          latest.path,
+          languageFor(latest.path),
+          uploaded,
+        );
+      } finally {
+        attachmentBusyRef.current -= 1;
+      }
+    },
+    [api, ensureAssetDirectory, refreshTree],
+  );
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
@@ -1148,6 +1298,8 @@ export function App({
       key={document.sessionId}
       language={documentLanguage}
       onBlur={() => void flushDocument()}
+      onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
+      onAttachmentError={() => setError("ファイルを添付できませんでした。")}
       onChange={(value) => updateDocumentValue(value)}
       readOnly={document.readOnly}
       value={document.value}
@@ -1499,6 +1651,7 @@ export function App({
                 <div className="document-preview-pane" ref={markdownPreviewRef}>
                   {documentLanguage === "markdown" ? (
                     <MarkdownPreview
+                      onOpenVaultFile={(path) => void openFile(path)}
                       path={document.path}
                       source={document.value}
                     />

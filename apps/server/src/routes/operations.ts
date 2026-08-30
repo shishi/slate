@@ -24,6 +24,9 @@ const saveRequest = z
 const createFileRequest = z
   .object({ ...audit, path: z.string().min(1), content: z.string().optional() })
   .openapi("CreateFileRequest");
+const uploadFileRequest = z
+  .object({ ...audit, path: z.string().min(1) })
+  .openapi("UploadFileRequest");
 const createDirectoryRequest = z
   .object({ ...audit, path: z.string().min(1) })
   .openapi("CreateDirectoryRequest");
@@ -55,6 +58,7 @@ const operationResponse = z
     kind: z.enum([
       "save",
       "create_file",
+      "upload",
       "create_directory",
       "move",
       "duplicate",
@@ -136,6 +140,22 @@ const createDirectoryRoute = createRoute({
     body: {
       required: true,
       content: { "application/json": { schema: createDirectoryRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const uploadFileRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/upload",
+  request: {
+    query: uploadFileRequest,
+    body: {
+      required: true,
+      content: {
+        "application/octet-stream": {
+          schema: z.string().openapi({ format: "binary" }),
+        },
+      },
     },
   },
   responses: responseDefinitions,
@@ -237,6 +257,22 @@ export function registerOperationRoutes(
       service.createFile(context.req.valid("json")),
     ),
   );
+  app.openapi(uploadFileRoute, async (context) => {
+    if (
+      context.req
+        .header("Content-Type")
+        ?.split(";", 1)[0]
+        ?.trim()
+        .toLowerCase() !== "application/octet-stream"
+    ) {
+      return context.json({ code: "invalid_request" }, 400);
+    }
+    const input = context.req.valid("query");
+    const content = new Uint8Array(await context.req.arrayBuffer());
+    return handle(context, coordinator, (service) =>
+      service.uploadFile({ ...input, content }),
+    );
+  });
   app.openapi(createDirectoryRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.createDirectory(context.req.valid("json")),

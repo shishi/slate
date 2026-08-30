@@ -6,7 +6,9 @@ import { VaultError } from "../domain/errors";
 import { resolveWriteSafePath } from "../domain/path-policy";
 import type { StoredOperation } from "../storage/ledger";
 import {
+  AtomicPathChangedError,
   CopyEntryError,
+  commitAtomicTempNoReplace,
   copyEntryDurable,
   renameAndSync,
   syncDirectory,
@@ -400,6 +402,30 @@ export async function recoverPendingChanges(
         await recoverTrash(coordinator, operation, report);
         continue;
       }
+      if (operation.kind === "upload" && operation.payload.uploadReused) {
+        if (!operation.destinationPath || !operation.intendedRevision) {
+          coordinator.ledger.markConflict(operation.operationId);
+          report.conflicts.push(operation.operationId);
+          continue;
+        }
+        const destination = await entryState(
+          await resolveVaultPath(
+            coordinator.vaultRoot,
+            operation.destinationPath,
+          ),
+        );
+        if (
+          destination.kind === "file" &&
+          destination.revision === operation.intendedRevision
+        ) {
+          finalize(coordinator, operation, destination.updatedAt);
+          report.finalized.push(operation.operationId);
+        } else {
+          coordinator.ledger.markConflict(operation.operationId);
+          report.conflicts.push(operation.operationId);
+        }
+        continue;
+      }
       const paths = await atomicPaths(coordinator, operation);
       if (
         !paths ||
@@ -440,7 +466,26 @@ export async function recoverPendingChanges(
         destinationRevision === operation.baseRevision ||
         (destinationRevision === undefined && operation.kind !== "save");
       if (destinationIsBase && tempRevision === operation.intendedRevision) {
-        await renameAndSync(paths.temp, paths.destination);
+        try {
+          if (operation.kind === "upload") {
+            await commitAtomicTempNoReplace(paths.temp, paths.destination);
+          } else {
+            await renameAndSync(paths.temp, paths.destination);
+          }
+        } catch (error) {
+          if (
+            operation.kind === "upload" &&
+            (["EEXIST", "ENOENT"].includes(
+              (error as NodeJS.ErrnoException).code ?? "",
+            ) ||
+              error instanceof AtomicPathChangedError)
+          ) {
+            coordinator.ledger.markConflict(operation.operationId);
+            report.conflicts.push(operation.operationId);
+            continue;
+          }
+          throw error;
+        }
         finalize(
           coordinator,
           operation,

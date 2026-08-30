@@ -79,6 +79,11 @@ const availableWithLimitations: readonly Capability[] = [
     description:
       "OPFS 対応ブラウザーでは OPFS を使い、非対応ブラウザーでは IndexedDB へフォールバックする",
   },
+  {
+    label: "online attachments",
+    description:
+      "_assets 固定で、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
+  },
 ];
 
 const planned: readonly Capability[] = [
@@ -128,7 +133,8 @@ const planned: readonly Capability[] = [
   },
   {
     label: "advanced Explorer operations",
-    description: "アップロード、コピー、複数選択、一括操作、ダウンロード",
+    description:
+      "Explorerアップロード、コピー、複数選択、一括操作、一括ダウンロード",
   },
   {
     label: "symlink entries",
@@ -140,7 +146,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "asset management and attachments",
-    description: "設定可能なアセット配置、重複排除、あらゆる形式の添付",
+    description: "設定可能なアセット配置、OS共有、オフライン添付",
   },
   {
     label: "image embed resizing and orphan assets",

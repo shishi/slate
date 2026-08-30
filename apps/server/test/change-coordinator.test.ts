@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -14,7 +15,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createApp } from "../src/app";
-import { writeAtomicFile } from "../src/change/atomic-file";
+import {
+  commitAtomicTempNoReplace,
+  writeAtomicFile,
+} from "../src/change/atomic-file";
 import {
   assertStateRootOutsideVault,
   ChangeCoordinator,
@@ -43,7 +47,10 @@ async function withCoordinator(
     vaultRoot: string;
     stateRoot: string;
   }) => Promise<void>,
-  options: Pick<ChangeCoordinatorOptions, "mutationBarrier"> = {},
+  options: Pick<
+    ChangeCoordinatorOptions,
+    "mutationBarrier" | "uploadCommitBarrier"
+  > = {},
 ): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "slate-change-"));
   const vaultRoot = join(root, "vault");
@@ -217,6 +224,72 @@ describe("ChangeCoordinator", () => {
       expect(written.updatedAt).not.toBe(
         (await stat(destination)).mtime.toISOString(),
       );
+    });
+  });
+
+  test("does not replace an existing destination when an upload commits", async () => {
+    await withCoordinator(async ({ vaultRoot }) => {
+      const destination = join(vaultRoot, "external.bin");
+      const tempPath = join(vaultRoot, ".slate-tmp-upload");
+      await writeFile(destination, "external bytes\n");
+
+      await expect(
+        writeAtomicFile(
+          destination,
+          tempPath,
+          new TextEncoder().encode("uploaded bytes\n"),
+          { replaceExisting: false },
+        ),
+      ).rejects.toMatchObject({ code: "EEXIST" });
+      expect(await Bun.file(destination).text()).toBe("external bytes\n");
+      expect(await Bun.file(tempPath).exists()).toBe(false);
+    });
+  });
+
+  test("does not report success in a parent directory replaced during an upload write", async () => {
+    await withCoordinator(async ({ vaultRoot }) => {
+      const parent = join(vaultRoot, "_assets");
+      const movedParent = join(vaultRoot, "moved-assets");
+      await mkdir(parent);
+      const destination = join(parent, "upload.bin");
+      const tempPath = join(parent, ".slate-tmp-parent-race");
+
+      await expect(
+        writeAtomicFile(
+          destination,
+          tempPath,
+          new TextEncoder().encode("uploaded bytes\n"),
+          {
+            replaceExisting: false,
+            onTempSynced: async () => {
+              await rename(parent, movedParent);
+              await mkdir(parent);
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: "ESTALE" });
+      expect(await Bun.file(destination).exists()).toBe(false);
+      expect(await Bun.file(join(movedParent, "upload.bin")).exists()).toBe(
+        false,
+      );
+      expect(
+        await Bun.file(join(movedParent, ".slate-tmp-parent-race")).exists(),
+      ).toBe(false);
+    });
+  });
+
+  test("does not replace a destination when committing a recovered upload temp", async () => {
+    await withCoordinator(async ({ vaultRoot }) => {
+      const destination = join(vaultRoot, "recovered.bin");
+      const tempPath = join(vaultRoot, ".slate-tmp-recovered-upload");
+      await writeFile(destination, "external bytes\n");
+      await writeFile(tempPath, "uploaded bytes\n");
+
+      await expect(
+        commitAtomicTempNoReplace(tempPath, destination),
+      ).rejects.toMatchObject({ code: "EEXIST" });
+      expect(await Bun.file(destination).text()).toBe("external bytes\n");
+      expect(await Bun.file(tempPath).text()).toBe("uploaded bytes\n");
     });
   });
 
@@ -1034,6 +1107,198 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("uploads arbitrary bytes, reuses matching assets, and numbers name collisions", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "_assets"));
+      const firstBytes = new Uint8Array([0, 1, 2, 255]);
+      const otherBytes = new Uint8Array([9, 8, 7]);
+      await writeFile(
+        join(vaultRoot, "_assets", ".slate-tmp-crash"),
+        firstBytes,
+      );
+
+      const first = await coordinator.uploadFile({
+        operationId: "upload-first",
+        path: "_assets/photo.png",
+        content: firstBytes,
+        ...audit,
+      });
+      const reused = await coordinator.uploadFile({
+        operationId: "upload-reused",
+        path: "_assets/different-name.png",
+        content: firstBytes,
+        ...audit,
+      });
+      const numbered = await coordinator.uploadFile({
+        operationId: "upload-numbered",
+        path: "_assets/PHOTO.png",
+        content: otherBytes,
+        ...audit,
+      });
+      const replayed = await coordinator.uploadFile({
+        operationId: "upload-numbered",
+        path: "_assets/PHOTO.png",
+        content: otherBytes,
+        ...audit,
+      });
+
+      expect(first).toMatchObject({
+        kind: "upload",
+        path: "_assets/photo.png",
+        revision: revision(firstBytes),
+        warnings: [],
+      });
+      expect(
+        new Uint8Array(await readFile(join(vaultRoot, first.path))),
+      ).toEqual(firstBytes);
+      expect(reused).toMatchObject({
+        kind: "upload",
+        path: "_assets/photo.png",
+        revision: revision(firstBytes),
+        warnings: ["asset_reused"],
+      });
+      expect(numbered).toMatchObject({
+        kind: "upload",
+        path: "_assets/PHOTO-2.png",
+        revision: revision(otherBytes),
+        warnings: [],
+      });
+      expect(replayed).toEqual({ ...numbered, replayed: true });
+      expect((await readdir(join(vaultRoot, "_assets"))).sort()).toEqual([
+        ".slate-tmp-crash",
+        "PHOTO-2.png",
+        "photo.png",
+      ]);
+      expect(ledger.revisionCount("_assets/photo.png")).toBe(2);
+      expect(ledger.revisionCount("_assets/PHOTO-2.png")).toBe(1);
+    });
+  });
+
+  test("fails closed when an external writer claims an upload name after scanning", async () => {
+    let destination = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "_assets"));
+        destination = join(vaultRoot, "_assets", "race.bin");
+
+        await expect(
+          coordinator.uploadFile({
+            operationId: "upload-race",
+            path: "_assets/race.bin",
+            content: new TextEncoder().encode("uploaded bytes\n"),
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "destination_exists" });
+
+        expect(await Bun.file(destination).text()).toBe("external bytes\n");
+        expect(ledger.getOperation("upload-race")?.state).toBe("conflict");
+      },
+      {
+        uploadCommitBarrier: async () => {
+          await writeFile(destination, "external bytes\n");
+        },
+      },
+    );
+  });
+
+  test("does not reuse an asset that changes after its matching revision is scanned", async () => {
+    let existing = "";
+    await withCoordinator(
+      async ({ coordinator, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "_assets"));
+        existing = join(vaultRoot, "_assets", "shared.bin");
+        const shared = new TextEncoder().encode("shared bytes\n");
+        await writeFile(existing, shared);
+
+        const uploaded = await coordinator.uploadFile({
+          operationId: "upload-reuse-race",
+          path: "_assets/requested.bin",
+          content: shared,
+          ...audit,
+        });
+
+        expect(uploaded).toMatchObject({
+          path: "_assets/requested.bin",
+          warnings: [],
+        });
+        expect(await Bun.file(existing).text()).toBe("external replacement\n");
+        expect(
+          new Uint8Array(await readFile(join(vaultRoot, uploaded.path))),
+        ).toEqual(shared);
+      },
+      {
+        uploadCommitBarrier: async () => {
+          await writeFile(existing, "external replacement\n");
+        },
+      },
+    );
+  });
+
+  test("keeps content-identical assets with different media extensions separate", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "_assets"));
+      const bytes = new Uint8Array([1, 2, 3]);
+      await writeFile(join(vaultRoot, "_assets", "opaque.bin"), bytes);
+
+      const uploaded = await coordinator.uploadFile({
+        operationId: "upload-image-extension",
+        path: "_assets/image.png",
+        content: bytes,
+        ...audit,
+      });
+
+      expect(uploaded).toMatchObject({
+        path: "_assets/image.png",
+        warnings: [],
+      });
+      expect(
+        await Bun.file(join(vaultRoot, "_assets", "image.png")).exists(),
+      ).toBe(true);
+    });
+  });
+
+  test.each([
+    ".slate-tmp-pending.bin",
+    "draft.swp",
+    "backup~",
+    ".git",
+    ".DS_Store",
+    "Thumbs.db",
+  ])("rejects Explorer-excluded upload name %s", async (name) => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "_assets"));
+
+      await expect(
+        coordinator.uploadFile({
+          operationId: `upload-excluded-${name}`,
+          path: `_assets/${name}`,
+          content: new Uint8Array([1]),
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_vault_path" });
+      expect(await readdir(join(vaultRoot, "_assets"))).toEqual([]);
+    });
+  });
+
+  test.each(["draft.swp_", "backup~_"])(
+    "accepts an Explorer-visible normalized upload name %s",
+    async (name) => {
+      await withCoordinator(async ({ coordinator, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "_assets"));
+
+        const uploaded = await coordinator.uploadFile({
+          operationId: `upload-normalized-${name}`,
+          path: `_assets/${name}`,
+          content: new Uint8Array([1]),
+          ...audit,
+        });
+
+        expect(uploaded.path).toBe(`_assets/${name}`);
+        expect(await readdir(join(vaultRoot, "_assets"))).toEqual([name]);
+      });
+    },
+  );
+
   test("moves bytes unchanged, duplicates Markdown with new timestamps, and trashes recoverably", async () => {
     await withCoordinator(
       async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
@@ -1267,6 +1532,53 @@ describe("mutation Origin guard", () => {
       const result = (await response.json()) as ChangeResult;
       expect(response.status).toBe(200);
       expect(result.operationId).toBe("openapi-client");
+    });
+  });
+
+  test("accepts an octet-stream upload through the versioned operation API", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await mkdir(join(vaultRoot, "_assets"));
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+      const bytes = new Uint8Array([0, 255, 1, 2]);
+      const query = new URLSearchParams({
+        operationId: "http-upload",
+        actor: audit.actor,
+        client: audit.client,
+        path: "_assets/blob.bin",
+      });
+
+      const response = await app.request(
+        `/api/v1/operations/upload?${query.toString()}`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "Application/Octet-Stream; charset=binary",
+            Origin: "http://localhost:5173",
+          },
+          body: bytes,
+        },
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        operationId: "http-upload",
+        kind: "upload",
+        path: "_assets/blob.bin",
+        revision: revision(bytes),
+      });
+      expect(
+        new Uint8Array(await readFile(join(vaultRoot, "_assets/blob.bin"))),
+      ).toEqual(bytes);
     });
   });
 

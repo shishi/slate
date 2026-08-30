@@ -26,6 +26,54 @@ function operationToken(operationId: string): string {
 }
 
 describe("recoverPendingChanges", () => {
+  test("finalizes a pending upload that reused an unchanged asset", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-upload-reuse-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(join(vaultRoot, "_assets"), { recursive: true });
+    await mkdir(stateRoot);
+    const content = "shared asset\n";
+    await writeFile(join(vaultRoot, "_assets", "shared.bin"), content);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId: "pending-reused-upload",
+        kind: "upload",
+        sourcePath: "_assets/requested.bin",
+        destinationPath: "_assets/shared.bin",
+        intendedRevision: revision(content),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          uploadReused: true,
+          result: {
+            operationId: "pending-reused-upload",
+            kind: "upload",
+            path: "_assets/shared.bin",
+            revision: revision(content),
+            replayed: false,
+            warnings: ["asset_reused"],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: ["pending-reused-upload"],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(ledger.getOperation("pending-reused-upload")?.state).toBe(
+        "completed",
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("conflicts recovery paths with Vault or Trash symlink ancestors", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-recovery-symlink-"));
     const vaultRoot = join(root, "vault");
@@ -84,7 +132,7 @@ describe("recoverPendingChanges", () => {
     }
   });
 
-  test("conflicts a missing save destination but retries create and duplicate temps", async () => {
+  test("conflicts a missing save destination but retries create, upload, and duplicate temps", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-recovery-missing-"));
     const vaultRoot = join(root, "vault");
     const stateRoot = join(root, "state");
@@ -95,6 +143,7 @@ describe("recoverPendingChanges", () => {
     const cases = [
       { operationId: "missing-save", kind: "save" as const },
       { operationId: "missing-create", kind: "create_file" as const },
+      { operationId: "missing-upload", kind: "upload" as const },
       { operationId: "missing-duplicate", kind: "duplicate" as const },
     ];
     try {
@@ -131,7 +180,11 @@ describe("recoverPendingChanges", () => {
       const report = await recoverPendingChanges(coordinator);
 
       expect(report.conflicts).toEqual(["missing-save"]);
-      expect(report.retried).toEqual(["missing-create", "missing-duplicate"]);
+      expect(report.retried).toEqual([
+        "missing-create",
+        "missing-upload",
+        "missing-duplicate",
+      ]);
       expect(await Bun.file(join(vaultRoot, "missing-save.md")).exists()).toBe(
         false,
       );
@@ -140,6 +193,9 @@ describe("recoverPendingChanges", () => {
       ).toBe("missing-save\n");
       expect(await Bun.file(join(vaultRoot, "missing-create.md")).text()).toBe(
         "missing-create\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "missing-upload.md")).text()).toBe(
+        "missing-upload\n",
       );
       expect(
         await Bun.file(join(vaultRoot, "missing-duplicate.md")).text(),

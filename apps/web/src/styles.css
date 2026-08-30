@@ -418,6 +418,19 @@ select:focus-visible,
   min-height: calc(100vh - 6.25rem);
 }
 
+.source-editor-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0.35rem 0.65rem;
+  border-block-end: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.source-editor-toolbar button {
+  padding: 0.25rem 0.55rem;
+  font-size: 0.8rem;
+}
+
 .source-editor .cm-editor {
   min-height: inherit;
   background: var(--background);

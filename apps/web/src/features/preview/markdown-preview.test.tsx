@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { render, screen } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import { markdownOutline } from "./document-outline";
 import { MarkdownPreview, markdownSanitizeSchema } from "./markdown-preview";
@@ -149,6 +149,42 @@ function schemaAllowsResourceLoader(
 }
 
 describe("MarkdownPreview", () => {
+  test("opens a bounded Vault-relative link in the Slate workspace", () => {
+    const onOpenVaultFile = vi.fn();
+    render(
+      <MarkdownPreview
+        onOpenVaultFile={onOpenVaultFile}
+        path="notes/day.md"
+        source="[manual](../_assets/manual.pdf) [external](https://example.com/)"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "manual" }));
+    expect(onOpenVaultFile).toHaveBeenCalledWith("_assets/manual.pdf");
+    const external = screen.getByRole("link", { name: "external" });
+    external.addEventListener("click", (event) => event.preventDefault());
+    fireEvent.click(external);
+    expect(onOpenVaultFile).toHaveBeenCalledOnce();
+  });
+
+  test("removes navigation from Vault-relative links that escape or encode traversal", () => {
+    render(
+      <MarkdownPreview
+        path="notes/day.md"
+        source="[escape](../../outside.md) [encoded](%2e%2e/outside.md) [fragment](#heading)"
+      />,
+    );
+
+    expect(screen.getByText("escape").closest("a")).not.toHaveAttribute("href");
+    expect(screen.getByText("encoded").closest("a")).not.toHaveAttribute(
+      "href",
+    );
+    expect(screen.getByRole("link", { name: "fragment" })).toHaveAttribute(
+      "href",
+      "#heading",
+    );
+  });
+
   test("matches outline labels to sanitized rendered Markdown headings", () => {
     const source = [
       "\uFEFF---",
@@ -303,6 +339,7 @@ describe("MarkdownPreview", () => {
   test("rewrites only canonical document-relative images for Markdown and raw HTML", () => {
     const source = [
       "![Markdown相対画像](images/pixel.png)",
+      "![Markdown親画像](../_assets/pixel.png)",
       '<img alt="HTML相対画像" src="./assets/pixel.png">',
       "![Markdown外部画像](https://example.com/external.png)",
       "![Markdown protocol-relative画像](//example.com/network.png)",
@@ -327,6 +364,10 @@ describe("MarkdownPreview", () => {
     expect(screen.getByAltText("Markdown相対画像")).toHaveAttribute(
       "src",
       "/api/v1/content?path=notes%2Fimages%2Fpixel.png",
+    );
+    expect(screen.getByAltText("Markdown親画像")).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=_assets%2Fpixel.png",
     );
     expect(screen.getByAltText("HTML相対画像")).toHaveAttribute(
       "src",

@@ -137,6 +137,10 @@ export default async function globalSetup(): Promise<void> {
       "## Markdown final section",
     ].join("\n"),
   );
+  await writeFile(
+    resolve(vaultRoot, "attachment.md"),
+    "# Attachment fixture\n\nAttach files below.\n",
+  );
 
   const pixel = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5vYAAAAASUVORK5CYII=",

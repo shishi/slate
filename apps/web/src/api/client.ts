@@ -9,6 +9,7 @@ import {
   postApiV1OperationsMove,
   postApiV1OperationsSave,
   postApiV1OperationsTrash,
+  postApiV1OperationsUpload,
   postApiV1Scan,
 } from "./generated";
 
@@ -69,6 +70,16 @@ export const browserApi: BrowserApi = {
     ),
   createFile: async (request) =>
     unwrap(await postApiV1OperationsCreateFile(request, sameOrigin), 200),
+  uploadFile: async ({ content, ...request }) =>
+    unwrap(
+      await postApiV1OperationsUpload(
+        content,
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
   createDirectory: async (request) =>
     unwrap(await postApiV1OperationsCreateDirectory(request, sameOrigin), 200),
   moveEntry: async (request) =>

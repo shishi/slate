@@ -2,7 +2,14 @@
 
 import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import "./test/setup";
 import { App, type BrowserApi } from "./app";
@@ -32,6 +39,7 @@ function operationResult(
   kind:
     | "save"
     | "create_file"
+    | "upload"
     | "create_directory"
     | "move"
     | "duplicate"
@@ -122,6 +130,599 @@ describe("App", () => {
       screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
     ).toBeChecked();
   });
+
+  test("creates the default asset directory, uploads picker files, and inserts relative markup", async () => {
+    const created: Parameters<BrowserApi["createDirectory"]>[0][] = [];
+    const uploads: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0][] = [];
+    const api = createApi({
+      createDirectory: async (request) => {
+        created.push(request);
+        return operationResult(
+          request.operationId,
+          "create_directory",
+          request.path,
+        );
+      },
+      uploadFile: async (request) => {
+        uploads.push(request);
+        return operationResult(
+          request.operationId,
+          "upload",
+          "_assets/pixel image.png",
+          "asset-revision",
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    const file = new File([new Uint8Array([0, 1, 2])], "pixel image.png", {
+      type: "image/png",
+    });
+
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [file] },
+    });
+
+    await waitFor(() => expect(uploads).toHaveLength(1));
+    expect(created).toHaveLength(1);
+    expect(created[0]?.path).toBe("_assets");
+    expect(uploads[0]).toMatchObject({
+      path: "_assets/pixel image.png",
+      content: file,
+    });
+    await waitFor(() =>
+      expect(view.state.doc.toString()).toBe(
+        "text\n![pixel image.png](../_assets/pixel%20image.png)",
+      ),
+    );
+    expect(screen.getByText("1件のファイルを添付しました。")).toBeVisible();
+  });
+
+  test("keeps the current document open until its attachment finishes", async () => {
+    const upload =
+      Promise.withResolvers<
+        Awaited<ReturnType<NonNullable<BrowserApi["uploadFile"]>>>
+      >();
+    const uploadRequests: Parameters<
+      NonNullable<BrowserApi["uploadFile"]>
+    >[0][] = [];
+    const uploadFile: NonNullable<BrowserApi["uploadFile"]> = async (
+      request,
+    ) => {
+      uploadRequests.push(request);
+      return upload.promise;
+    };
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          { path: "_assets", type: "directory", hidden: false },
+        ],
+      }),
+      uploadFile,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const file = new File(["pending"], "pending.txt", {
+      type: "text/plain",
+    });
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [file] },
+    });
+    await waitFor(() => expect(uploadRequests).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    expect(screen.getByRole("treeitem", { name: "day.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      screen.getByText("添付処理中のため、ファイルを切り替えませんでした。"),
+    ).toBeVisible();
+
+    const request = uploadRequests[0];
+    if (!request) throw new Error("upload request is missing");
+    upload.resolve(
+      operationResult(
+        request.operationId,
+        "upload",
+        "_assets/pending.txt",
+        "asset-pending",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByText("1件のファイルを添付しました。")).toBeVisible(),
+    );
+  });
+
+  test("keeps successful attachment markup when a later upload fails", async () => {
+    let uploadCount = 0;
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          { path: "_assets", type: "directory", hidden: false },
+        ],
+      }),
+      uploadFile: async (request) => {
+        uploadCount += 1;
+        if (uploadCount === 2) throw new Error("second upload failed");
+        return operationResult(
+          request.operationId,
+          "upload",
+          "_assets/first.txt",
+          "asset-first",
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: {
+        files: [
+          new File(["first"], "first.txt"),
+          new File(["second"], "second.txt"),
+        ],
+      },
+    });
+
+    await waitFor(() =>
+      expect(view.state.doc.toString()).toBe(
+        "text\n[first.txt](../_assets/first.txt)",
+      ),
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "1件のファイルを添付できませんでした。",
+    );
+  });
+
+  test("inserts uploaded markup even when the Explorer refresh fails", async () => {
+    let treeReads = 0;
+    const api = createApi({
+      getTree: async () => {
+        treeReads += 1;
+        if (treeReads > 1) throw new Error("tree refresh failed");
+        return {
+          entries: [
+            ...tree.entries,
+            { path: "_assets", type: "directory", hidden: false },
+          ],
+        };
+      },
+      uploadFile: async (request) =>
+        operationResult(
+          request.operationId,
+          "upload",
+          "_assets/uploaded.txt",
+          "asset-uploaded",
+        ),
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["uploaded"], "uploaded.txt")] },
+    });
+
+    await waitFor(() =>
+      expect(view.state.doc.toString()).toBe(
+        "text\n[uploaded.txt](../_assets/uploaded.txt)",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Explorerを更新できませんでした。",
+      ),
+    );
+  });
+
+  test("does not finish an older file selection after an attachment starts", async () => {
+    const noteRead =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+    const upload =
+      Promise.withResolvers<
+        Awaited<ReturnType<NonNullable<BrowserApi["uploadFile"]>>>
+      >();
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          { path: "_assets", type: "directory", hidden: false },
+        ],
+      }),
+      readFile: async (path) => {
+        if (path === "note.md") return noteRead.promise;
+        return {
+          kind: "text",
+          content: "day",
+          revision: "revision-day",
+          size: 3,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      uploadFile: () => upload.promise,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await waitFor(() =>
+      expect(screen.getByRole("treeitem", { name: "day.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["pending"], "pending.txt")] },
+    });
+    noteRead.resolve({
+      kind: "text",
+      content: "note",
+      revision: "revision-note",
+      size: 4,
+      encoding: "utf-8",
+      bom: false,
+      newline: "lf",
+    });
+    await settleEffects();
+
+    expect(screen.getByRole("treeitem", { name: "day.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      screen.getByText("添付処理中のため、ファイルを切り替えませんでした。"),
+    ).toBeVisible();
+
+    upload.resolve(
+      operationResult("upload-pending", "upload", "_assets/pending.txt"),
+    );
+  });
+
+  test("blocks moving the current document hierarchy while an attachment is pending", async () => {
+    const upload =
+      Promise.withResolvers<
+        Awaited<ReturnType<NonNullable<BrowserApi["uploadFile"]>>>
+      >();
+    const moveEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "move", request.destinationPath),
+    );
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          { path: "_assets", type: "directory", hidden: false },
+        ],
+      }),
+      uploadFile: () => upload.promise,
+      moveEntry,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["pending"], "pending.txt")] },
+    });
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "名前変更・移動",
+      }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
+      target: { value: "archive" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "移動" }));
+    await settleEffects();
+
+    expect(moveEntry).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("添付処理中のため、移動を中止しました。"),
+    ).toBeVisible();
+
+    upload.resolve(
+      operationResult("upload-pending", "upload", "_assets/pending.txt"),
+    );
+  });
+
+  test("blocks trashing the current document hierarchy while an attachment is pending", async () => {
+    const upload =
+      Promise.withResolvers<
+        Awaited<ReturnType<NonNullable<BrowserApi["uploadFile"]>>>
+      >();
+    const trashEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "trash", request.path),
+    );
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          { path: "_assets", type: "directory", hidden: false },
+        ],
+      }),
+      uploadFile: () => upload.promise,
+      trashEntry,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["pending"], "pending.txt")] },
+    });
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "Trashへ移動",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    await settleEffects();
+
+    expect(trashEntry).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("添付処理中のため、Trashへの移動を中止しました。"),
+    ).toBeVisible();
+
+    upload.resolve(
+      operationResult("upload-pending", "upload", "_assets/pending.txt"),
+    );
+  });
+
+  test.each([
+    [
+      "move",
+      "名前変更・移動",
+      "移動",
+      "添付処理中のため、移動を中止しました。",
+    ],
+    [
+      "trash",
+      "Trashへ移動",
+      "Trashへ移動する",
+      "添付処理中のため、Trashへの移動を中止しました。",
+    ],
+  ] as const)(
+    "blocks %s of the asset directory while an attachment is pending",
+    async (kind, menuLabel, submitLabel, notice) => {
+      const upload =
+        Promise.withResolvers<
+          Awaited<ReturnType<NonNullable<BrowserApi["uploadFile"]>>>
+        >();
+      const moveEntry = vi.fn(async (request) =>
+        operationResult(request.operationId, "move", request.destinationPath),
+      );
+      const trashEntry = vi.fn(async (request) =>
+        operationResult(request.operationId, "trash", request.path),
+      );
+      const api = createApi({
+        getTree: async () => ({
+          entries: [
+            ...tree.entries,
+            { path: "_assets", type: "directory", hidden: false },
+          ],
+        }),
+        uploadFile: () => upload.promise,
+        moveEntry,
+        trashEntry,
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+      await settleEffects();
+      fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+        target: { files: [new File(["pending"], "pending.txt")] },
+      });
+
+      fireEvent.click(
+        openEntryActions("_assets").getByRole("menuitem", {
+          name: menuLabel,
+        }),
+      );
+      if (kind === "move") {
+        fireEvent.change(
+          screen.getByRole("textbox", { name: "移動先のパス" }),
+          { target: { value: "assets-moved" } },
+        );
+      }
+      fireEvent.click(screen.getByRole("button", { name: submitLabel }));
+      await settleEffects();
+
+      expect(moveEntry).not.toHaveBeenCalled();
+      expect(trashEntry).not.toHaveBeenCalled();
+      expect(screen.getByText(notice)).toBeVisible();
+
+      upload.resolve(
+        operationResult("upload-pending", "upload", "_assets/pending.txt"),
+      );
+    },
+  );
+
+  test("blocks attachment while a move is awaiting the current save", async () => {
+    const save = Promise.withResolvers<ReturnType<typeof operationResult>>();
+    const uploadFile = vi.fn(async (request) =>
+      operationResult(request.operationId, "upload", "_assets/pending.txt"),
+    );
+    let pendingSaveRequest: Parameters<BrowserApi["saveText"]>[0] | undefined;
+    const saveText = vi.fn((request: Parameters<BrowserApi["saveText"]>[0]) => {
+      pendingSaveRequest = request;
+      return save.promise;
+    });
+    const moveEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "move", request.destinationPath),
+    );
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          { path: "_assets", type: "directory", hidden: false },
+        ],
+      }),
+      saveText,
+      uploadFile,
+      moveEntry,
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "dirty" },
+    });
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "名前変更・移動",
+      }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
+      target: { value: "archive" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "移動" }));
+    await waitFor(() => expect(saveText).toHaveBeenCalledOnce());
+
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["pending"], "pending.txt")] },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "ファイルを添付できませんでした。",
+      ),
+    );
+    expect(uploadFile).not.toHaveBeenCalled();
+    const saveRequest = pendingSaveRequest;
+    if (!saveRequest) throw new Error("save request is missing");
+    save.resolve(
+      operationResult(
+        saveRequest.operationId,
+        "save",
+        saveRequest.path,
+        "saved",
+      ),
+    );
+
+    await waitFor(() => expect(moveEntry).toHaveBeenCalledOnce());
+  });
+
+  test.each([
+    ["move", "名前変更・移動", "移動"],
+    ["trash", "Trashへ移動", "Trashへ移動する"],
+  ] as const)(
+    "does not start an attachment while %s is waiting for the server",
+    async (kind, menuLabel, submitLabel) => {
+      const mutation =
+        Promise.withResolvers<ReturnType<typeof operationResult>>();
+      const uploadFile = vi.fn(async (request) =>
+        operationResult(request.operationId, "upload", "_assets/pending.txt"),
+      );
+      let mutationRequest:
+        | Parameters<BrowserApi["moveEntry"]>[0]
+        | Parameters<BrowserApi["trashEntry"]>[0]
+        | undefined;
+      const moveEntry = vi.fn(
+        (request: Parameters<BrowserApi["moveEntry"]>[0]) => {
+          mutationRequest = request;
+          return mutation.promise;
+        },
+      );
+      const trashEntry = vi.fn(
+        (request: Parameters<BrowserApi["trashEntry"]>[0]) => {
+          mutationRequest = request;
+          return mutation.promise;
+        },
+      );
+      const api = createApi({
+        getTree: async () => ({
+          entries: [
+            ...tree.entries,
+            { path: "_assets", type: "directory", hidden: false },
+          ],
+        }),
+        uploadFile,
+        moveEntry,
+        trashEntry,
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+      await settleEffects();
+
+      fireEvent.click(
+        openEntryActions(kind === "move" ? "notes" : "day.md").getByRole(
+          "menuitem",
+          { name: menuLabel },
+        ),
+      );
+      if (kind === "move") {
+        fireEvent.change(
+          screen.getByRole("textbox", { name: "移動先のパス" }),
+          { target: { value: "archive" } },
+        );
+      }
+      fireEvent.click(screen.getByRole("button", { name: submitLabel }));
+      await waitFor(() =>
+        expect(kind === "move" ? moveEntry : trashEntry).toHaveBeenCalledOnce(),
+      );
+
+      fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+        target: { files: [new File(["pending"], "pending.txt")] },
+      });
+      await settleEffects();
+
+      expect(uploadFile).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "ファイルを添付できませんでした。",
+      );
+
+      const request = mutationRequest;
+      if (!request) throw new Error("mutation request is missing");
+      mutation.resolve(
+        operationResult(
+          request.operationId,
+          kind,
+          kind === "move"
+            ? "destinationPath" in request
+              ? request.destinationPath
+              : ""
+            : "path" in request
+              ? request.path
+              : "",
+        ),
+      );
+    },
+  );
 
   test("adopts canonical save content once without scheduling a follow-up autosave", async () => {
     vi.useFakeTimers();

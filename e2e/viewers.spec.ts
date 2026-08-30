@@ -179,7 +179,9 @@ test("uses Safe previews and semantic standalone media viewers", async ({
     false,
   );
 
-  await page.getByRole("treeitem", { name: "image.png" }).press("Enter");
+  await page
+    .getByRole("treeitem", { name: "image.png", exact: true })
+    .press("Enter");
   await expect(
     page.getByRole("region", { name: "画像ビューアー" }),
   ).toBeVisible();

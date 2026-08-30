@@ -92,6 +92,7 @@ const availableWithLimitations = [
   "offline binary cache",
   "persistent browser storage",
   "local replica storage",
+  "online attachments",
 ] as const;
 
 const expectedByCategory = [

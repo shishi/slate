@@ -142,6 +142,7 @@ export type OperationResultKind =
 export const OperationResultKind = {
   save: "save",
   create_file: "create_file",
+  upload: "upload",
   create_directory: "create_directory",
   move: "move",
   duplicate: "duplicate",
@@ -286,6 +287,25 @@ export type GetApiV1FilesParams = {
 };
 
 export type GetApiV1ContentParams = {
+  /**
+   * @minLength 1
+   */
+  path: string;
+};
+
+export type PostApiV1OperationsUploadParams = {
+  /**
+   * @minLength 1
+   */
+  operationId: string;
+  /**
+   * @minLength 1
+   */
+  actor: string;
+  /**
+   * @minLength 1
+   */
+  client: string;
   /**
    * @minLength 1
    */
@@ -785,6 +805,117 @@ export const postApiV1OperationsCreateFile = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsCreateFileResponse;
+};
+
+export type postApiV1OperationsUploadResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsUploadResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsUploadResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsUploadResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsUploadResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsUploadResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsUploadResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsUploadResponseSuccess =
+  postApiV1OperationsUploadResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsUploadResponseError = (
+  | postApiV1OperationsUploadResponse400
+  | postApiV1OperationsUploadResponse403
+  | postApiV1OperationsUploadResponse404
+  | postApiV1OperationsUploadResponse409
+  | postApiV1OperationsUploadResponse500
+  | postApiV1OperationsUploadResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsUploadResponse =
+  | postApiV1OperationsUploadResponseSuccess
+  | postApiV1OperationsUploadResponseError;
+
+export const getPostApiV1OperationsUploadUrl = (
+  params: PostApiV1OperationsUploadParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/operations/upload?${stringifiedParams}`
+    : `/api/v1/operations/upload`;
+};
+
+export const postApiV1OperationsUpload = async (
+  postApiV1OperationsUploadBody: Blob,
+  params: PostApiV1OperationsUploadParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsUploadResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsUploadUrl(params),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ...getHeaders(options?.headers),
+      },
+      body: postApiV1OperationsUploadBody,
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsUploadResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsUploadResponse;
 };
 
 export type postApiV1OperationsCreateDirectoryResponse200 = {

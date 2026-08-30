@@ -95,7 +95,7 @@ describe("HtmlSafePreview", () => {
     expect(parsed.querySelector("script")).toBeNull();
   });
 
-  test("sandboxes sanitized HTML and rewrites only relative dependencies inside the document directory", () => {
+  test("sandboxes sanitized HTML and rewrites bounded Vault-relative dependencies", () => {
     const source = [
       '<h1 class="safe-card">安全なHTML</h1>',
       "<script>parent.__slateExecuted = true</script>",
@@ -134,8 +134,8 @@ describe("HtmlSafePreview", () => {
     expect(parsed.querySelector("a")?.getAttribute("href")).toBe(
       "/api/v1/content?path=notes%2Fpage%2Fpages%2Fnext.html",
     );
-    expect(parsed.querySelector("a:nth-of-type(2)")?.hasAttribute("href")).toBe(
-      false,
+    expect(parsed.querySelector("a:nth-of-type(2)")?.getAttribute("href")).toBe(
+      "/api/v1/content?path=notes%2Foutside.html",
     );
     expect(parsed.querySelector("a:nth-of-type(3)")?.hasAttribute("href")).toBe(
       false,
