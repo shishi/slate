@@ -58,9 +58,9 @@ const sourcePositionedComponents = {
 } as Components;
 
 function markdownLinkHref(documentPath: string, rawUrl: string): string | null {
+  if (vaultContentPath(documentPath, rawUrl)) return rawUrl;
   const link = safeLink(rawUrl);
   if (!link) return null;
-  if (vaultContentPath(documentPath, rawUrl)) return link.href;
   if (
     rawUrl.startsWith("#") ||
     (rawUrl.startsWith("/") && !rawUrl.startsWith("//")) ||

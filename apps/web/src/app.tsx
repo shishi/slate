@@ -2109,9 +2109,13 @@ export function App({
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
       documentKey={document.sessionId}
+      documentPath={document.path}
       initialScrollTop={activeWorkspaceTab?.sourceScrollTop ?? 0}
       key={document.sessionId}
       language={documentLanguage}
+      linkTargets={tree.entries
+        .filter((entry) => entry.type === "file")
+        .map((entry) => entry.path)}
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
       onAttachmentError={() => setError("ファイルを添付できませんでした。")}

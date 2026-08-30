@@ -680,6 +680,29 @@ select:focus-visible,
   font-size: 0.8rem;
 }
 
+.source-editor-link-dialog {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  padding: 0.45rem 0.65rem;
+  border-block-end: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+.source-editor-link-dialog input {
+  flex: 1 1 12rem;
+  min-width: 8rem;
+}
+
+.source-editor-link-dialog input,
+.source-editor-link-dialog select,
+.source-editor-link-dialog button {
+  min-height: 1.9rem;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.8rem;
+}
+
 .source-editor-attachment-button {
   margin-inline-start: auto;
 }

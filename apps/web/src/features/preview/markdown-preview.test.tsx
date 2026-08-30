@@ -547,6 +547,27 @@ describe("MarkdownPreview", () => {
     expect(onOpenVaultFile).toHaveBeenCalledOnce();
   });
 
+  test("opens encoded Vault filenames with surrounding spaces or a URI-shaped name", () => {
+    const onOpenVaultFile = vi.fn();
+    render(
+      <MarkdownPreview
+        onOpenVaultFile={onOpenVaultFile}
+        path="Current.md"
+        source="[leading](%20notes.md) [trailing](notes.md%20) [URI-shaped](./https%3Anotes.md)"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "leading" }));
+    fireEvent.click(screen.getByRole("link", { name: "trailing" }));
+    fireEvent.click(screen.getByRole("link", { name: "URI-shaped" }));
+
+    expect(onOpenVaultFile.mock.calls).toEqual([
+      [" notes.md"],
+      ["notes.md "],
+      ["https:notes.md"],
+    ]);
+  });
+
   test("removes navigation from Vault-relative links that escape or encode traversal", () => {
     render(
       <MarkdownPreview

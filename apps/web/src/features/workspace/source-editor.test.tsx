@@ -333,6 +333,151 @@ test("inserts a Markdown table with its dedicated shortcut", () => {
   }
 });
 
+test("inserts a completed wiki link through the dedicated shortcut", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      linkTargets={["notes/Target Note.md", "_assets/manual.pdf"]}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value="Alias"
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: EditorSelection.range(0, 5) });
+
+  fireEvent.keyDown(editor, { ctrlKey: true, key: "k" });
+
+  const dialog = screen.getByRole("dialog", { name: "リンクを挿入" });
+  expect(dialog).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "リンク表示名" })).toHaveValue(
+    "Alias",
+  );
+  const targetInput = screen.getByRole("combobox", { name: "リンク先" });
+  const targetListId = targetInput.getAttribute("list");
+  expect(targetListId).toBeTruthy();
+  expect(
+    document
+      .getElementById(targetListId ?? "")
+      ?.querySelector('option[value="notes/Target Note.md"]'),
+  ).toBeInTheDocument();
+  view.dispatch({ selection: EditorSelection.cursor(0) });
+  fireEvent.change(targetInput, {
+    target: { value: "notes/Target Note.md" },
+  });
+  fireEvent.submit(dialog);
+
+  expect(view.state.doc.toString()).toBe("[[notes/Target Note|Alias]]");
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe("Alias");
+});
+
+test("opens the link helper from the mobile editing toolbar", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      linkTargets={[]}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value=""
+    />,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
+
+  expect(screen.getByRole("dialog", { name: "リンクを挿入" })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "リンク形式" })).toHaveValue(
+    "wiki",
+  );
+});
+
+test("inserts the selected standard Markdown link style", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      linkTargets={[]}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value=""
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
+  fireEvent.change(screen.getByRole("combobox", { name: "リンク形式" }), {
+    target: { value: "markdown" },
+  });
+  fireEvent.change(screen.getByRole("combobox", { name: "リンク先" }), {
+    target: { value: "_assets/manual.pdf" },
+  });
+
+  fireEvent.submit(screen.getByRole("dialog", { name: "リンクを挿入" }));
+
+  expect(view.state.doc.toString()).toBe("[manual.pdf](_assets/manual.pdf)");
+});
+
+test("filters link completion to at most 100 live Vault candidates", () => {
+  const targets = Array.from(
+    { length: 150 },
+    (_, index) => `notes/${String(index).padStart(3, "0")}.md`,
+  );
+  targets[149] = "notes/Needle.md";
+  render(
+    <SourceEditor
+      language="markdown"
+      linkTargets={targets}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value=""
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
+  const targetInput = screen.getByRole("combobox", { name: "リンク先" });
+  const targetList = document.getElementById(
+    targetInput.getAttribute("list") ?? "",
+  );
+  expect(targetList?.querySelectorAll("option")).toHaveLength(100);
+
+  fireEvent.change(targetInput, { target: { value: "needle" } });
+
+  expect(
+    targetList?.querySelector('option[value="notes/Needle.md"]'),
+  ).toBeInTheDocument();
+});
+
+test("closes the link helper when its pending source position is edited", async () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      linkTargets={[]}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value=""
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
+  expect(screen.getByRole("dialog", { name: "リンクを挿入" })).toBeVisible();
+
+  view.dispatch({ changes: { from: 0, insert: "x" } });
+
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "リンクを挿入" }),
+    ).not.toBeInTheDocument(),
+  );
+});
+
 test.each([
   ["drop", "drop"],
   ["paste", "paste"],

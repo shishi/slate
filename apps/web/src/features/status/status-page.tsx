@@ -99,6 +99,11 @@ const available: readonly Capability[] = [
     description:
       "GFM表の挿入、整形、行列操作、配置変更、固定ショートカット、モバイル編集ツールバー",
   },
+  {
+    label: "Markdown link helpers",
+    description:
+      "Vault候補補完、Wiki・標準Markdownリンク、選択alias、固定ショートカット、モバイル編集ツールバー",
+  },
 ];
 
 const availableWithLimitations: readonly Capability[] = [
@@ -136,10 +141,6 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  {
-    label: "link helpers and shortcuts",
-    description: "リンクの挿入・補完とショートカット",
-  },
   {
     label: "link maintenance",
     description: "移動時のリンク更新と壊れたリンクの修復",

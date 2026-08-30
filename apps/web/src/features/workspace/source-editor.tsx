@@ -18,11 +18,12 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   applyMarkdownEdit,
   type MarkdownEditCommand,
 } from "./markdown-editing";
+import { applyMarkdownLinkEdit, type MarkdownLinkStyle } from "./markdown-link";
 import {
   applyMarkdownTableEdit,
   type MarkdownTableCommand,
@@ -58,6 +59,7 @@ export type SourceEditorProps = {
   value: string;
   language: SourceLanguage;
   readOnly: boolean;
+  documentPath?: string;
   documentKey?: string | null;
   addExternalChangesToHistory?: boolean;
   onChange: (value: string) => void;
@@ -73,6 +75,13 @@ export type SourceEditorProps = {
   onUserScrollIntent?: () => void;
   onAttachFiles?: (files: File[]) => Promise<string>;
   onAttachmentError?: () => void;
+  linkTargets?: readonly string[];
+};
+
+type MarkdownLinkDraft = {
+  style: MarkdownLinkStyle;
+  target: string;
+  label: string;
 };
 
 function languageExtension(language: SourceLanguage): Extension {
@@ -180,6 +189,7 @@ export function SourceEditor({
   value,
   language,
   readOnly,
+  documentPath,
   documentKey = null,
   addExternalChangesToHistory = true,
   onChange,
@@ -191,13 +201,25 @@ export function SourceEditor({
   onUserScrollIntent,
   onAttachFiles,
   onAttachmentError,
+  linkTargets = [],
 }: SourceEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const linkTargetListId = useId();
+  const [linkDraft, setLinkDraft] = useState<MarkdownLinkDraft | null>(null);
+  const linkSelectionRef = useRef<{ from: number; to: number } | null>(null);
+  const focusLinkTarget = useCallback((input: HTMLInputElement | null) => {
+    input?.focus();
+  }, []);
+  const closeLinkDialog = useCallback(() => {
+    linkSelectionRef.current = null;
+    setLinkDraft(null);
+  }, []);
   const attachFilesAtRef = useRef<
     | ((view: EditorView, files: File[], from: number, to?: number) => void)
     | undefined
   >(undefined);
+  const openLinkDialogRef = useRef<() => boolean>(() => false);
   const viewRef = useRef<EditorView | null>(null);
   const initialValueRef = useRef(value);
   const initialLanguageRef = useRef(language);
@@ -225,6 +247,33 @@ export function SourceEditor({
   onUserScrollIntentRef.current = onUserScrollIntent;
   onAttachFilesRef.current = onAttachFiles;
   onAttachmentErrorRef.current = onAttachmentError;
+
+  openLinkDialogRef.current = () => {
+    const view = viewRef.current;
+    if (!view || view.state.readOnly || languageRef.current !== "markdown") {
+      return false;
+    }
+    const selection = view.state.selection.main;
+    linkSelectionRef.current = {
+      from: selection.from,
+      to: selection.to,
+    };
+    setLinkDraft({
+      style: "wiki",
+      target: "",
+      label: view.state.doc.sliceString(selection.from, selection.to),
+    });
+    return true;
+  };
+  const linkSuggestions = linkDraft
+    ? linkTargets
+        .filter((target) =>
+          target
+            .toLocaleLowerCase("en-US")
+            .includes(linkDraft.target.toLocaleLowerCase("en-US")),
+        )
+        .slice(0, 100)
+    : [];
 
   useEffect(() => {
     const parent = containerRef.current;
@@ -307,6 +356,10 @@ export function SourceEditor({
               languageRef.current === "markdown" &&
               applyMarkdownTableCommand(view, "insert-table"),
           },
+          {
+            key: "Mod-k",
+            run: () => openLinkDialogRef.current(),
+          },
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -323,6 +376,39 @@ export function SourceEditor({
         }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
+            const pendingLink = linkSelectionRef.current;
+            if (pendingLink) {
+              let selectionEdited = false;
+              if (pendingLink.from === pendingLink.to) {
+                update.changes.iterChangedRanges((from, to) => {
+                  if (from <= pendingLink.from && to >= pendingLink.to) {
+                    selectionEdited = true;
+                  }
+                });
+              } else {
+                update.changes.iterChangedRanges((from, to) => {
+                  if (
+                    (from < pendingLink.to && to > pendingLink.from) ||
+                    (from === to &&
+                      from > pendingLink.from &&
+                      from < pendingLink.to)
+                  ) {
+                    selectionEdited = true;
+                  }
+                });
+              }
+              if (selectionEdited) {
+                linkSelectionRef.current = null;
+                setLinkDraft(null);
+              } else if (pendingLink.from === pendingLink.to) {
+                const position = update.changes.mapPos(pendingLink.from, 1);
+                pendingLink.from = position;
+                pendingLink.to = position;
+              } else {
+                pendingLink.from = update.changes.mapPos(pendingLink.from, 1);
+                pendingLink.to = update.changes.mapPos(pendingLink.to, -1);
+              }
+            }
             for (const pending of pendingAttachments.values()) {
               if (pending.from === pending.to) {
                 const position = update.changes.mapPos(pending.from, 1);
@@ -638,6 +724,14 @@ export function SourceEditor({
                   </option>
                 ))}
               </select>
+              <button
+                aria-label="リンクを挿入"
+                onClick={() => openLinkDialogRef.current()}
+                title="リンクを挿入 (Mod+K)"
+                type="button"
+              >
+                リンク
+              </button>
             </>
           ) : null}
           {onAttachFiles ? (
@@ -673,6 +767,102 @@ export function SourceEditor({
             </>
           ) : null}
         </div>
+      ) : null}
+      {linkDraft && !readOnly && language === "markdown" ? (
+        <form
+          aria-label="リンクを挿入"
+          className="source-editor-link-dialog"
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            closeLinkDialog();
+            viewRef.current?.focus();
+          }}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const view = viewRef.current;
+            const selection = linkSelectionRef.current;
+            if (!view || !selection) return;
+            const edit = applyMarkdownLinkEdit(
+              view.state.doc.toString(),
+              { from: selection.from, to: selection.to },
+              {
+                ...linkDraft,
+                documentPath,
+                vaultTarget: linkTargets.includes(linkDraft.target),
+              },
+            );
+            if (!edit) return;
+            linkSelectionRef.current = null;
+            view.dispatch({
+              changes: edit.changes,
+              selection: edit.selection,
+              scrollIntoView: true,
+            });
+            closeLinkDialog();
+            view.focus();
+          }}
+          role="dialog"
+        >
+          <select
+            aria-label="リンク形式"
+            onChange={(event) => {
+              const style = event.currentTarget.value as MarkdownLinkStyle;
+              setLinkDraft((current) =>
+                current
+                  ? {
+                      ...current,
+                      style,
+                    }
+                  : null,
+              );
+            }}
+            value={linkDraft.style}
+          >
+            <option value="wiki">Wiki</option>
+            <option value="markdown">Markdown</option>
+          </select>
+          <input
+            aria-label="リンク先"
+            list={linkTargetListId}
+            onChange={(event) => {
+              const target = event.currentTarget.value;
+              setLinkDraft((current) =>
+                current ? { ...current, target } : null,
+              );
+            }}
+            placeholder="VaultパスまたはURL"
+            ref={focusLinkTarget}
+            required
+            value={linkDraft.target}
+          />
+          <datalist id={linkTargetListId}>
+            {linkSuggestions.map((target) => (
+              <option key={target} value={target} />
+            ))}
+          </datalist>
+          <input
+            aria-label="リンク表示名"
+            onChange={(event) => {
+              const label = event.currentTarget.value;
+              setLinkDraft((current) =>
+                current ? { ...current, label } : null,
+              );
+            }}
+            placeholder="表示名（省略可）"
+            value={linkDraft.label}
+          />
+          <button type="submit">挿入</button>
+          <button
+            onClick={() => {
+              closeLinkDialog();
+              viewRef.current?.focus();
+            }}
+            type="button"
+          >
+            キャンセル
+          </button>
+        </form>
       ) : null}
       <div className="source-editor" ref={containerRef} />
     </div>

@@ -30,10 +30,10 @@ const available = [
   "command palette and quick open",
   "Markdown editing helpers",
   "Markdown table helpers",
+  "Markdown link helpers",
 ] as const;
 
 const planned = [
-  "link helpers and shortcuts",
   "link maintenance",
   "references pane",
   "advanced Explorer operations",
