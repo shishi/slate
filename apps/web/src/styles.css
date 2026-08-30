@@ -664,15 +664,24 @@ select:focus-visible,
 
 .source-editor-toolbar {
   display: flex;
-  justify-content: flex-end;
+  gap: 0.3rem;
+  align-items: center;
+  overflow-x: auto;
   padding: 0.35rem 0.65rem;
   border-block-end: 1px solid var(--border);
   background: var(--surface);
 }
 
-.source-editor-toolbar button {
+.source-editor-toolbar button,
+.source-editor-toolbar select {
+  flex: 0 0 auto;
+  min-height: 1.8rem;
   padding: 0.25rem 0.55rem;
   font-size: 0.8rem;
+}
+
+.source-editor-attachment-button {
+  margin-inline-start: auto;
 }
 
 .source-editor .cm-editor {

@@ -28,10 +28,10 @@ const available = [
   "image/PDF standalone viewing",
   "document TOC",
   "command palette and quick open",
+  "Markdown editing helpers",
 ] as const;
 
 const planned = [
-  "Markdown editing helpers",
   "table/link helpers and shortcuts",
   "link maintenance",
   "references pane",

@@ -89,6 +89,11 @@ const available: readonly Capability[] = [
     description:
       "最大100件のファイル候補をあいまい検索するクイックオープン、コマンドパレット、固定ショートカット、モバイルコマンドツールバー",
   },
+  {
+    label: "Markdown editing helpers",
+    description:
+      "主要な Markdown 構文の挿入支援、固定ショートカット、モバイル編集ツールバー",
+  },
 ];
 
 const availableWithLimitations: readonly Capability[] = [
@@ -126,10 +131,6 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  {
-    label: "Markdown editing helpers",
-    description: "主要な Markdown 構文の挿入支援とモバイル編集ツールバー",
-  },
   {
     label: "table/link helpers and shortcuts",
     description: "表・リンク支援とショートカット",

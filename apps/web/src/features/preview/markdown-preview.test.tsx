@@ -3,6 +3,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
+import { applyMarkdownEdit } from "../workspace/markdown-editing";
 import { markdownOutline } from "./document-outline";
 import { MarkdownPreview, markdownSanitizeSchema } from "./markdown-preview";
 
@@ -149,6 +150,34 @@ function schemaAllowsResourceLoader(
 }
 
 describe("MarkdownPreview", () => {
+  test("renders inline emphasis and code produced by editing helpers", () => {
+    const italicEdit = applyMarkdownEdit(
+      "foobar",
+      { from: 1, to: 3 },
+      "italic",
+    );
+    const italic = italicEdit.changes[0];
+    const codeEdit = applyMarkdownEdit(
+      "a`b",
+      { from: 0, to: 3 },
+      "inline-code",
+    );
+    const code = codeEdit.changes[0];
+    const boundedEdit = applyMarkdownEdit(
+      "`foo`",
+      { from: 0, to: 5 },
+      "inline-code",
+    );
+    const bounded = boundedEdit.changes[0];
+    const source = `${"foobar".slice(0, italic.from)}${italic.insert}${"foobar".slice(italic.to)} ${code.insert} ${bounded.insert}`;
+
+    render(<MarkdownPreview path="notes/day.md" source={source} />);
+
+    expect(screen.getByText("oo").tagName).toBe("EM");
+    expect(screen.getByText("a`b").tagName).toBe("CODE");
+    expect(screen.getByText("`foo`").tagName).toBe("CODE");
+  });
+
   test("renders Obsidian wiki links, aliases, heading links, and image embeds", () => {
     const onOpenVaultFile = vi.fn();
     const source = [

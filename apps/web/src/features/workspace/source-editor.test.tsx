@@ -127,6 +127,173 @@ test("maps the selection through a minimal canonical replacement without adding 
   expect(view.state.doc.toString()).toBe(canonical);
 });
 
+test("applies Markdown toolbar commands as one undoable editor transaction", () => {
+  const onChange = vi.fn();
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={onChange}
+      readOnly={false}
+      value="hello"
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: EditorSelection.range(0, 5) });
+
+  fireEvent.click(screen.getByRole("button", { name: "太字" }));
+
+  expect(view.state.doc.toString()).toBe("**hello**");
+  expect(
+    view.state.sliceDoc(
+      view.state.selection.main.from,
+      view.state.selection.main.to,
+    ),
+  ).toBe("hello");
+  expect(onChange).toHaveBeenLastCalledWith("**hello**");
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe("hello");
+});
+
+test("exposes Markdown helpers and runs formatting shortcuts only for Markdown", () => {
+  const result = render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value="text"
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: EditorSelection.range(0, 4) });
+
+  fireEvent.keyDown(editor, { ctrlKey: true, key: "b" });
+  expect(view.state.doc.toString()).toBe("**text**");
+  expect(screen.getByRole("button", { name: "斜体" })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Markdown挿入" })).toBeVisible();
+  for (const name of [
+    "見出し1",
+    "見出し6",
+    "引用",
+    "箇条書き",
+    "番号付きリスト",
+    "タスクリスト",
+    "Callout",
+    "脚注",
+    "コードブロック",
+    "数式ブロック",
+    "Mermaid",
+  ]) {
+    expect(screen.getByRole("option", { name })).toBeInTheDocument();
+  }
+
+  result.rerender(
+    <SourceEditor
+      language="html"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value="<p>text</p>"
+    />,
+  );
+  const htmlEditor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const htmlView = EditorView.findFromDOM(htmlEditor);
+  if (!htmlView) throw new Error("CodeMirror EditorView was not created");
+  htmlView.dispatch({ selection: EditorSelection.range(0, 3) });
+  fireEvent.keyDown(htmlEditor, { ctrlKey: true, key: "b" });
+  expect(htmlView.state.doc.toString()).toBe("<p>text</p>");
+  expect(screen.queryByRole("button", { name: "太字" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Markdown挿入" })).toBeNull();
+});
+
+test.each([
+  ["i", false, "*text*"],
+  ["x", true, "~~text~~"],
+  ["h", true, "==text=="],
+] as const)(
+  "runs the Ctrl%s Markdown formatting shortcut",
+  (key, shiftKey, expected) => {
+    render(
+      <SourceEditor
+        language="markdown"
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        readOnly={false}
+        value="text"
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: EditorSelection.range(0, 4) });
+
+    fireEvent.keyDown(editor, { ctrlKey: true, key, shiftKey });
+
+    expect(view.state.doc.toString()).toBe(expected);
+  },
+);
+
+test("runs a selected Markdown block helper through the editor history", () => {
+  const onChange = vi.fn();
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={onChange}
+      readOnly={false}
+      value=""
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+
+  fireEvent.change(screen.getByRole("combobox", { name: "Markdown挿入" }), {
+    target: { value: "mermaid" },
+  });
+
+  expect(view.state.doc.toString()).toBe(
+    "```mermaid\nflowchart TD\n  A --> B\n```",
+  );
+  expect(onChange).toHaveBeenLastCalledWith(
+    "```mermaid\nflowchart TD\n  A --> B\n```",
+  );
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe("");
+});
+
+test("inserts a Callout with an in-range editable selection", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value=""
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+
+  fireEvent.change(screen.getByRole("combobox", { name: "Markdown挿入" }), {
+    target: { value: "callout" },
+  });
+
+  expect(view.state.doc.toString()).toBe("> [!NOTE] 見出し\n> 内容");
+  expect(
+    view.state.sliceDoc(
+      view.state.selection.main.from,
+      view.state.selection.main.to,
+    ),
+  ).toBe("内容");
+});
+
 test.each([
   ["drop", "drop"],
   ["paste", "paste"],

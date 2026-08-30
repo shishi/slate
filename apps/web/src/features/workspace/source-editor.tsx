@@ -19,6 +19,10 @@ import {
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
+import {
+  applyMarkdownEdit,
+  type MarkdownEditCommand,
+} from "./markdown-editing";
 import type { SourceLanguage } from "./source-language";
 
 export type { SourceLanguage } from "./source-language";
@@ -81,6 +85,51 @@ function languageExtension(language: SourceLanguage): Extension {
   return [];
 }
 
+function applyMarkdownCommand(
+  view: EditorView,
+  command: MarkdownEditCommand,
+): boolean {
+  if (view.state.readOnly) return false;
+  const selection = view.state.selection.main;
+  const edit = applyMarkdownEdit(
+    view.state.doc.toString(),
+    { from: selection.from, to: selection.to },
+    command,
+  );
+  view.dispatch({
+    changes: edit.changes,
+    selection: edit.selection,
+    scrollIntoView: true,
+  });
+  view.focus();
+  return true;
+}
+
+const markdownInsertCommands: readonly {
+  command: MarkdownEditCommand;
+  label: string;
+}[] = [
+  { command: "heading-1", label: "見出し1" },
+  { command: "heading-2", label: "見出し2" },
+  { command: "heading-3", label: "見出し3" },
+  { command: "heading-4", label: "見出し4" },
+  { command: "heading-5", label: "見出し5" },
+  { command: "heading-6", label: "見出し6" },
+  { command: "blockquote", label: "引用" },
+  { command: "bullet-list", label: "箇条書き" },
+  { command: "ordered-list", label: "番号付きリスト" },
+  { command: "task-list", label: "タスクリスト" },
+  { command: "strikethrough", label: "取り消し線" },
+  { command: "highlight", label: "ハイライト" },
+  { command: "inline-code", label: "インラインコード" },
+  { command: "inline-math", label: "インライン数式" },
+  { command: "callout", label: "Callout" },
+  { command: "footnote", label: "脚注" },
+  { command: "code-block", label: "コードブロック" },
+  { command: "math-block", label: "数式ブロック" },
+  { command: "mermaid", label: "Mermaid" },
+];
+
 export function SourceEditor({
   value,
   language,
@@ -106,6 +155,7 @@ export function SourceEditor({
   const viewRef = useRef<EditorView | null>(null);
   const initialValueRef = useRef(value);
   const initialLanguageRef = useRef(language);
+  const languageRef = useRef(language);
   const initialReadOnlyRef = useRef(readOnly);
   const initialScrollTopRef = useRef(initialScrollTop);
   const onChangeRef = useRef(onChange);
@@ -122,6 +172,7 @@ export function SourceEditor({
   const readOnlyCompartmentRef = useRef(new Compartment());
 
   onChangeRef.current = onChange;
+  languageRef.current = language;
   onBlurRef.current = onBlur;
   onScrollRef.current = onScroll;
   onSourceNavigationHandledRef.current = onSourceNavigationHandled;
@@ -179,7 +230,34 @@ export function SourceEditor({
         highlightActiveLine(),
         syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
-        keymap.of([...defaultKeymap, ...historyKeymap]),
+        keymap.of([
+          {
+            key: "Mod-b",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownCommand(view, "bold"),
+          },
+          {
+            key: "Mod-i",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownCommand(view, "italic"),
+          },
+          {
+            key: "Mod-Shift-x",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownCommand(view, "strikethrough"),
+          },
+          {
+            key: "Mod-Shift-h",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownCommand(view, "highlight"),
+          },
+          ...defaultKeymap,
+          ...historyKeymap,
+        ]),
         languageCompartmentRef.current.of(
           languageExtension(initialLanguageRef.current),
         ),
@@ -436,35 +514,89 @@ export function SourceEditor({
 
   return (
     <div className="source-editor-frame">
-      {!readOnly && onAttachFiles ? (
+      {!readOnly && (language === "markdown" || onAttachFiles) ? (
         <div className="source-editor-toolbar">
-          <button
-            onClick={() => attachmentInputRef.current?.click()}
-            type="button"
-          >
-            添付
-          </button>
-          <input
-            aria-label="添付ファイルを選択"
-            hidden
-            multiple
-            onChange={(event) => {
-              const files = Array.from(event.currentTarget.files ?? []);
-              const view = viewRef.current;
-              if (view && files.length > 0) {
-                const selection = view.state.selection.main;
-                attachFilesAtRef.current?.(
-                  view,
-                  files,
-                  selection.from,
-                  selection.to,
-                );
-              }
-              event.currentTarget.value = "";
-            }}
-            ref={attachmentInputRef}
-            type="file"
-          />
+          {language === "markdown" ? (
+            <>
+              <button
+                aria-label="太字"
+                onClick={() => {
+                  const view = viewRef.current;
+                  if (view) applyMarkdownCommand(view, "bold");
+                }}
+                title="太字 (Mod+B)"
+                type="button"
+              >
+                <strong>B</strong>
+              </button>
+              <button
+                aria-label="斜体"
+                onClick={() => {
+                  const view = viewRef.current;
+                  if (view) applyMarkdownCommand(view, "italic");
+                }}
+                title="斜体 (Mod+I)"
+                type="button"
+              >
+                <em>I</em>
+              </button>
+              <select
+                aria-label="Markdown挿入"
+                defaultValue=""
+                onChange={(event) => {
+                  const view = viewRef.current;
+                  if (view) {
+                    applyMarkdownCommand(
+                      view,
+                      event.currentTarget.value as MarkdownEditCommand,
+                    );
+                  }
+                  event.currentTarget.value = "";
+                }}
+              >
+                <option disabled value="">
+                  挿入…
+                </option>
+                {markdownInsertCommands.map(({ command, label }) => (
+                  <option key={command} value={command}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : null}
+          {onAttachFiles ? (
+            <>
+              <button
+                className="source-editor-attachment-button"
+                onClick={() => attachmentInputRef.current?.click()}
+                type="button"
+              >
+                添付
+              </button>
+              <input
+                aria-label="添付ファイルを選択"
+                hidden
+                multiple
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files ?? []);
+                  const view = viewRef.current;
+                  if (view && files.length > 0) {
+                    const selection = view.state.selection.main;
+                    attachFilesAtRef.current?.(
+                      view,
+                      files,
+                      selection.from,
+                      selection.to,
+                    );
+                  }
+                  event.currentTarget.value = "";
+                }}
+                ref={attachmentInputRef}
+                type="file"
+              />
+            </>
+          ) : null}
         </div>
       ) : null}
       <div className="source-editor" ref={containerRef} />
