@@ -134,13 +134,18 @@ describe("startAutomaticSync", () => {
 
     window.dispatchEvent(new Event("online"));
     await vi.waitFor(() => expect(attempts.length).toBeGreaterThanOrEqual(2));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await vi.waitFor(async () => {
+      expect(engine.state).toMatchObject({
+        status: "offline",
+        pendingCount: 1,
+      });
+      expect(await database?.getAll("pendingOperations")).toEqual([
+        expect.objectContaining({ operationId: "automatic-chain-3" }),
+      ]);
+    });
 
     expect(attempts).toEqual(["automatic-chain-1", "automatic-chain-2"]);
-    expect(engine.state).toMatchObject({ status: "offline", pendingCount: 1 });
-    expect(await database?.getAll("pendingOperations")).toEqual([
-      expect.objectContaining({ operationId: "automatic-chain-3" }),
-    ]);
   });
 
   test("does not retry save_error pending work on the interval", async () => {

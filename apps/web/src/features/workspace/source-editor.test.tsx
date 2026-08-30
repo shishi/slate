@@ -508,7 +508,10 @@ test.each([
     view.dispatch({ selection: EditorSelection.cursor(view.state.doc.length) });
 
     if (eventName === "drop") {
+      vi.spyOn(view, "posAtCoords").mockReturnValue(view.state.doc.length);
       fireEvent.drop(editor, {
+        clientX: 120,
+        clientY: 80,
         dataTransfer: { files: [file], dropEffect: "", types: ["Files"] },
       });
     } else {
