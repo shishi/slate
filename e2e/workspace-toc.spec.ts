@@ -201,7 +201,7 @@ test("navigates Markdown and switches the TOC pane at the 800px boundary", async
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
 
   const toc = page.getByRole("navigation", { name: "文書の目次" });
-  const mobileTrigger = page.getByRole("button", { name: "目次を開く" });
+  const mobileTrigger = page.getByRole("button", { name: "右ペインを開く" });
   await expect(toc).toBeVisible();
   await expect(mobileTrigger).toBeHidden();
 
@@ -226,7 +226,7 @@ test("navigates Markdown and switches the TOC pane at the 800px boundary", async
   );
   await mobileTrigger.click();
   await expect(
-    page.getByRole("button", { name: "目次を閉じる" }),
+    page.getByRole("button", { name: "右ペインを閉じる" }),
   ).toHaveAttribute("aria-expanded", "true");
   await expect(toc.locator("xpath=ancestor::aside")).toHaveClass(/drawer-open/);
 });

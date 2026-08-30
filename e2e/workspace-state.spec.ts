@@ -46,7 +46,7 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
   await page.getByRole("button", { name: "分割" }).click();
   await dragSeparator(page, "Explorer幅を変更", 48);
   await dragSeparator(page, "編集・プレビュー幅を変更", 72);
-  await page.getByRole("button", { name: "目次パネルを折りたたむ" }).click();
+  await page.getByRole("button", { name: "右ペインを折りたたむ" }).click();
   await expect
     .poll(() =>
       page.evaluate(
@@ -87,7 +87,7 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
     "true",
   );
   await expect(
-    page.getByRole("button", { name: "目次パネルを展開" }),
+    page.getByRole("button", { name: "右ペインを展開" }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "note.md の固定を解除" }),

@@ -1,5 +1,6 @@
 import {
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -120,7 +121,46 @@ type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 
 type DocumentViewMode = "source" | "safe" | "split";
 type SwitcherMode = "commands" | "quick-open";
-type RightPaneView = "toc" | "orphan-assets";
+type RightPaneView = "toc" | "orphan-assets" | "properties";
+
+const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
+  "toc",
+  "orphan-assets",
+  "properties",
+];
+
+function handleRightPaneTabKeyDown(
+  event: ReactKeyboardEvent<HTMLButtonElement>,
+  current: RightPaneView,
+  select: (view: RightPaneView) => void,
+): void {
+  const currentIndex = RIGHT_PANE_VIEWS.indexOf(current);
+  let nextIndex: number;
+  switch (event.key) {
+    case "ArrowLeft":
+      nextIndex =
+        (currentIndex - 1 + RIGHT_PANE_VIEWS.length) % RIGHT_PANE_VIEWS.length;
+      break;
+    case "ArrowRight":
+      nextIndex = (currentIndex + 1) % RIGHT_PANE_VIEWS.length;
+      break;
+    case "Home":
+      nextIndex = 0;
+      break;
+    case "End":
+      nextIndex = RIGHT_PANE_VIEWS.length - 1;
+      break;
+    default:
+      return;
+  }
+  event.preventDefault();
+  const next = RIGHT_PANE_VIEWS[nextIndex];
+  if (!next) return;
+  select(next);
+  event.currentTarget.parentElement
+    ?.querySelector<HTMLButtonElement>(`#right-pane-tab-${next}`)
+    ?.focus();
+}
 
 const audit = { actor: "user", client: "slate-web" } as const;
 const STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT = 512;
@@ -2140,9 +2180,9 @@ export function App({
       {
         id: "toggle-toc",
         label: layoutState.tocCollapsed
-          ? "目次パネルを展開"
-          : "目次パネルを折りたたむ",
-        searchText: "toc outline panel sidebar",
+          ? "右ペインを展開"
+          : "右ペインを折りたたむ",
+        searchText: "right panel toc outline properties assets sidebar",
       },
     ],
     [
@@ -2315,12 +2355,12 @@ export function App({
             Explorerを開く
           </button>
           <button
-            aria-controls="document-toc-panel"
+            aria-controls="right-pane-panel"
             aria-expanded={tocOpen}
             onClick={() => setTocOpen((open) => !open)}
             type="button"
           >
-            {tocOpen ? "目次を閉じる" : "目次を開く"}
+            {tocOpen ? "右ペインを閉じる" : "右ペインを開く"}
           </button>
         </nav>
       </header>
@@ -2886,16 +2926,7 @@ export function App({
                 } as CSSProperties
               }
             >
-              <div className="document-source-pane">
-                {documentLanguage === "markdown" && !document.readOnly ? (
-                  <MarkdownProperties
-                    key={`properties:${document.sessionId}`}
-                    onChange={(value) => updateDocumentValue(value, true)}
-                    source={document.value}
-                  />
-                ) : null}
-                {sourceEditor}
-              </div>
+              <div className="document-source-pane">{sourceEditor}</div>
               {safePreviewAvailable && documentViewMode === "split" ? (
                 <hr
                   aria-label="編集・プレビュー幅を変更"
@@ -3041,7 +3072,7 @@ export function App({
           className={`status-panel ${tocOpen ? "drawer-open" : ""} ${
             layoutState.tocCollapsed ? "panel-collapsed" : ""
           }`}
-          id="document-toc-panel"
+          id="right-pane-panel"
         >
           <button
             aria-expanded={!layoutState.tocCollapsed}
@@ -3051,102 +3082,172 @@ export function App({
             type="button"
           >
             {layoutState.tocCollapsed
-              ? "目次パネルを展開"
-              : "目次パネルを折りたたむ"}
+              ? "右ペインを展開"
+              : "右ペインを折りたたむ"}
           </button>
-          {!layoutState.tocCollapsed ? (
-            <>
-              <hr
-                aria-label="目次幅を変更"
-                aria-orientation="vertical"
-                aria-valuemax={420}
-                aria-valuemin={180}
-                aria-valuenow={layoutState.tocWidth}
-                className="panel-resizer panel-resizer-toc"
-                onKeyDown={(event) => {
-                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
-                    return;
-                  }
-                  event.preventDefault();
-                  setLayoutState((current) =>
-                    adjustPanelWidth(
-                      current,
-                      "toc",
-                      event.key === "ArrowRight" ? 16 : -16,
-                    ),
-                  );
-                }}
-                onPointerDown={(event) => {
-                  event.preventDefault();
-                  event.currentTarget.setPointerCapture?.(event.pointerId);
-                  panelResizeRef.current = {
-                    panel: "toc",
-                    startX: event.clientX,
-                    startWidth: layoutState.tocWidth,
-                  };
-                }}
-                tabIndex={0}
-              />
-              <div
-                aria-label="右ペイン"
-                className="right-pane-tabs"
-                role="tablist"
+          <div hidden={layoutState.tocCollapsed}>
+            <hr
+              aria-label="右ペイン幅を変更"
+              aria-orientation="vertical"
+              aria-valuemax={420}
+              aria-valuemin={180}
+              aria-valuenow={layoutState.tocWidth}
+              className="panel-resizer panel-resizer-toc"
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+                  return;
+                }
+                event.preventDefault();
+                setLayoutState((current) =>
+                  adjustPanelWidth(
+                    current,
+                    "toc",
+                    event.key === "ArrowRight" ? 16 : -16,
+                  ),
+                );
+              }}
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.currentTarget.setPointerCapture?.(event.pointerId);
+                panelResizeRef.current = {
+                  panel: "toc",
+                  startX: event.clientX,
+                  startWidth: layoutState.tocWidth,
+                };
+              }}
+              tabIndex={0}
+            />
+            <div
+              aria-label="右ペイン"
+              className="right-pane-tabs"
+              role="tablist"
+            >
+              <button
+                aria-controls="right-pane-toc"
+                aria-selected={rightPaneView === "toc"}
+                id="right-pane-tab-toc"
+                onKeyDown={(event) =>
+                  handleRightPaneTabKeyDown(event, "toc", setRightPaneView)
+                }
+                onClick={() => setRightPaneView("toc")}
+                role="tab"
+                tabIndex={rightPaneView === "toc" ? 0 : -1}
+                type="button"
               >
-                <button
-                  aria-selected={rightPaneView === "toc"}
-                  onClick={() => setRightPaneView("toc")}
-                  role="tab"
-                  type="button"
-                >
-                  目次
-                </button>
-                <button
-                  aria-selected={rightPaneView === "orphan-assets"}
-                  onClick={() => setRightPaneView("orphan-assets")}
-                  role="tab"
-                  type="button"
-                >
-                  未参照アセット {scan?.orphanAssets.length ?? 0}
-                </button>
-              </div>
-              {rightPaneView === "toc" ? (
-                <DocumentToc
-                  activeId={activeHeadingId}
-                  headings={documentOutline}
-                  kind={documentLanguage === "html" ? "html" : "markdown"}
-                  onNavigate={navigateToc}
+                目次
+              </button>
+              <button
+                aria-controls="right-pane-orphan-assets"
+                aria-label={`未参照アセット ${scan?.orphanAssets.length ?? 0}`}
+                aria-selected={rightPaneView === "orphan-assets"}
+                id="right-pane-tab-orphan-assets"
+                onKeyDown={(event) =>
+                  handleRightPaneTabKeyDown(
+                    event,
+                    "orphan-assets",
+                    setRightPaneView,
+                  )
+                }
+                onClick={() => setRightPaneView("orphan-assets")}
+                role="tab"
+                tabIndex={rightPaneView === "orphan-assets" ? 0 : -1}
+                title="未参照アセット"
+                type="button"
+              >
+                未参照 {scan?.orphanAssets.length ?? 0}
+              </button>
+              <button
+                aria-controls="right-pane-properties"
+                aria-selected={rightPaneView === "properties"}
+                id="right-pane-tab-properties"
+                onKeyDown={(event) =>
+                  handleRightPaneTabKeyDown(
+                    event,
+                    "properties",
+                    setRightPaneView,
+                  )
+                }
+                onClick={() => setRightPaneView("properties")}
+                role="tab"
+                tabIndex={rightPaneView === "properties" ? 0 : -1}
+                type="button"
+              >
+                属性
+              </button>
+            </div>
+            <div
+              aria-labelledby="right-pane-tab-toc"
+              hidden={rightPaneView !== "toc"}
+              id="right-pane-toc"
+              role="tabpanel"
+            >
+              <DocumentToc
+                activeId={activeHeadingId}
+                headings={documentOutline}
+                kind={documentLanguage === "html" ? "html" : "markdown"}
+                onNavigate={navigateToc}
+              />
+            </div>
+            <div
+              aria-labelledby="right-pane-tab-orphan-assets"
+              hidden={rightPaneView !== "orphan-assets"}
+              id="right-pane-orphan-assets"
+              role="tabpanel"
+            >
+              <OrphanAssetsPane
+                analysisComplete={
+                  scan?.status === "complete"
+                    ? scan.orphanAnalysisComplete
+                    : null
+                }
+                assets={scan?.orphanAssets ?? []}
+                refreshing={scanRefreshing}
+                refreshingPath={orphanRefreshPath}
+                onRefresh={() => {
+                  setScanError(null);
+                  void refreshScan().catch(() => {
+                    setScanError("スキャンを実行できませんでした。");
+                  });
+                }}
+                onOpen={(path) => {
+                  setTocOpen(false);
+                  void openFile(path);
+                }}
+                onTrash={(path, trigger) => {
+                  void beginOrphanTrash(path, trigger);
+                }}
+              />
+            </div>
+            <div
+              aria-labelledby="right-pane-tab-properties"
+              hidden={rightPaneView !== "properties"}
+              id="right-pane-properties"
+              role="tabpanel"
+            >
+              {documentLanguage === "markdown" &&
+              document &&
+              !document.readOnly ? (
+                <MarkdownProperties
+                  key={`properties:${document.sessionId}`}
+                  onChange={(value) => updateDocumentValue(value, true)}
+                  pane
+                  source={document.value}
                 />
               ) : (
-                <OrphanAssetsPane
-                  analysisComplete={
-                    scan?.status === "complete"
-                      ? scan.orphanAnalysisComplete
-                      : null
-                  }
-                  assets={scan?.orphanAssets ?? []}
-                  refreshing={scanRefreshing}
-                  refreshingPath={orphanRefreshPath}
-                  onRefresh={() => {
-                    setScanError(null);
-                    void refreshScan().catch(() => {
-                      setScanError("スキャンを実行できませんでした。");
-                    });
-                  }}
-                  onOpen={(path) => {
-                    setTocOpen(false);
-                    void openFile(path);
-                  }}
-                  onTrash={(path, trigger) => {
-                    void beginOrphanTrash(path, trigger);
-                  }}
-                />
+                <section
+                  aria-label="属性"
+                  className="markdown-properties markdown-properties-pane"
+                >
+                  <h2>属性</h2>
+                  <p>編集可能なMarkdownファイルを開くと表示されます。</p>
+                </section>
               )}
-              <details className="diagnostics-disclosure">
-                <summary>診断情報</summary>
-                <StatusPage scan={scan} />
-              </details>
-            </>
-          ) : null}
+            </div>
+            <details className="diagnostics-disclosure">
+              <summary>診断情報</summary>
+              <StatusPage scan={scan} />
+            </details>
+          </div>
         </aside>
       </div>
       {operation ? (

@@ -2476,11 +2476,11 @@ describe("App", () => {
     );
   });
 
-  test("shrinks the workspace grid when the TOC panel is collapsed", async () => {
+  test("shrinks the workspace grid when the right pane is collapsed", async () => {
     render(<App api={createApi()} />);
     await settleEffects();
     const collapse = screen.getByRole("button", {
-      name: "目次パネルを折りたたむ",
+      name: "右ペインを折りたたむ",
     });
     const layout = collapse.closest(".workspace-layout");
     if (!layout) throw new Error("workspace layout was not rendered");
@@ -2505,14 +2505,17 @@ describe("App", () => {
       screen.getByRole("separator", { name: "Explorer幅を変更" }),
       { key: "ArrowRight" },
     );
-    fireEvent.keyDown(screen.getByRole("separator", { name: "目次幅を変更" }), {
-      key: "ArrowLeft",
-    });
+    fireEvent.keyDown(
+      screen.getByRole("separator", { name: "右ペイン幅を変更" }),
+      {
+        key: "ArrowLeft",
+      },
+    );
     fireEvent.click(
       screen.getByRole("button", { name: "Explorerを折りたたむ" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "目次パネルを折りたたむ" }),
+      screen.getByRole("button", { name: "右ペインを折りたたむ" }),
     );
 
     expect(layout.style.getPropertyValue("--explorer-width")).toBe("296px");
@@ -2553,7 +2556,9 @@ describe("App", () => {
     const explorerResize = screen.getByRole("separator", {
       name: "Explorer幅を変更",
     });
-    const tocResize = screen.getByRole("separator", { name: "目次幅を変更" });
+    const tocResize = screen.getByRole("separator", {
+      name: "右ペイン幅を変更",
+    });
     const layout = explorerResize.closest(".workspace-layout");
     if (!(layout instanceof HTMLElement)) {
       throw new Error("workspace layout was not rendered");
@@ -4367,10 +4372,12 @@ describe("App", () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
 
-    const mobileToc = screen.getByRole("button", { name: "目次を開く" });
+    const mobileToc = screen.getByRole("button", { name: "右ペインを開く" });
     expect(mobileToc).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(mobileToc);
-    const closeMobileToc = screen.getByRole("button", { name: "目次を閉じる" });
+    const closeMobileToc = screen.getByRole("button", {
+      name: "右ペインを閉じる",
+    });
     expect(closeMobileToc).toHaveAttribute("aria-expanded", "true");
     expect(toc.closest("aside")).toHaveClass("drawer-open");
 
@@ -4380,14 +4387,14 @@ describe("App", () => {
     );
 
     const collapse = screen.getByRole("button", {
-      name: "目次パネルを折りたたむ",
+      name: "右ペインを折りたたむ",
     });
     const layout = collapse.closest(".workspace-layout");
     if (!layout) throw new Error("workspace layout was not rendered");
     fireEvent.click(collapse);
     expect(layout).toHaveClass("status-collapsed");
     expect(
-      screen.getByRole("button", { name: "目次パネルを展開" }),
+      screen.getByRole("button", { name: "右ペインを展開" }),
     ).toHaveAttribute("aria-expanded", "false");
   });
 
@@ -4958,6 +4965,109 @@ describe("App", () => {
     ).toBeVisible();
   });
 
+  test("shows Markdown properties only in the switchable right pane", async () => {
+    const source = "---\ntitle: Hello\n---\nBody\n";
+    const { container } = render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: source,
+            revision: "revision-1",
+            size: source.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    const sourcePane = container.querySelector(".document-source-pane");
+    expect(sourcePane).not.toBeNull();
+    expect(sourcePane?.querySelector(".markdown-properties")).toBeNull();
+    expect(
+      screen.queryByRole("region", { name: "プロパティー title" }),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+
+    const properties = screen.getByRole("region", { name: "属性" });
+    expect(
+      within(properties).getByRole("region", { name: "プロパティー title" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    ).toBeVisible();
+  });
+
+  test("operates right-pane tabs with standard keyboard focus and panel relationships", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+
+    const tocTab = screen.getByRole("tab", { name: "目次" });
+    const orphanTab = screen.getByRole("tab", {
+      name: "未参照アセット 0",
+    });
+    const propertiesTab = screen.getByRole("tab", { name: "属性" });
+    expect(tocTab).toHaveAttribute("tabindex", "0");
+    expect(orphanTab).toHaveAttribute("tabindex", "-1");
+    expect(propertiesTab).toHaveAttribute("tabindex", "-1");
+
+    tocTab.focus();
+    fireEvent.keyDown(tocTab, { key: "ArrowRight" });
+    expect(orphanTab).toHaveFocus();
+    expect(orphanTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(orphanTab, { key: "End" });
+    expect(propertiesTab).toHaveFocus();
+    expect(propertiesTab).toHaveAttribute("aria-selected", "true");
+    expect(propertiesTab).toHaveAttribute(
+      "aria-controls",
+      "right-pane-properties",
+    );
+    expect(screen.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      propertiesTab.id,
+    );
+  });
+
+  test("preserves unfinished property form state while switching right-pane tabs", async () => {
+    const source = "---\ntitle: Hello\n---\nBody\n";
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: source,
+            revision: "revision-1",
+            size: source.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "新しい属性名" }), {
+      target: { value: "draft-property" },
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "目次" }));
+    expect(screen.queryByRole("textbox", { name: "新しい属性名" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+
+    expect(screen.getByRole("textbox", { name: "新しい属性名" })).toHaveValue(
+      "draft-property",
+    );
+  });
+
   test("routes one property edit through the existing draft and autosave path without remounting CodeMirror", async () => {
     vi.useFakeTimers();
     const initial = "---\ntitle: Hello\n---\nBody\n";
@@ -4993,6 +5103,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const editor = screen.getByRole("textbox", { name: "ソースエディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
@@ -5047,6 +5158,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const editor = screen.getByRole("textbox", { name: "ソースエディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
@@ -5093,6 +5205,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const view = EditorView.findFromDOM(
       screen.getByRole("textbox", { name: "ソースエディター" }),
     );
@@ -5138,6 +5251,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const firstEditor = screen.getByRole("textbox", {
       name: "ソースエディター",
     });
@@ -5214,7 +5328,7 @@ describe("App", () => {
     ).toBeNull();
   });
 
-  test("places properties above editable Markdown only", async () => {
+  test("shows properties in the right pane for editable Markdown only", async () => {
     const sources: Record<string, string> = {
       "note.md": "---\ntitle: Markdown\n---\nBody\n",
       "page.html": "<h1>HTML</h1>",
@@ -5249,24 +5363,27 @@ describe("App", () => {
               newline: "lf",
             },
     });
-    const { container } = render(<App api={api} />);
+    render(<App api={api} />);
     await settleEffects();
 
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const properties = container.querySelector(".markdown-properties");
-    const editor = container.querySelector(".source-editor");
-    if (!properties || !editor)
-      throw new Error("Markdown properties/editor was not rendered");
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     expect(
-      properties.compareDocumentPosition(editor) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+      screen.getByRole("region", { name: "プロパティー title" }),
+    ).toBeVisible();
 
     for (const path of ["page.html", "plain.txt", "locked.md", "image.png"]) {
       fireEvent.click(screen.getByRole("treeitem", { name: path }));
       await settleEffects();
-      expect(container.querySelector(".markdown-properties")).toBeNull();
+      expect(
+        screen.queryByRole("region", { name: "プロパティー title" }),
+      ).toBeNull();
+      expect(
+        within(screen.getByRole("region", { name: "属性" })).getByText(
+          "編集可能なMarkdownファイルを開くと表示されます。",
+        ),
+      ).toBeVisible();
     }
   });
 

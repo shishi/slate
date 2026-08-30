@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import {
   addFrontmatterListItem,
   addFrontmatterProperty,
@@ -15,6 +15,29 @@ import {
 
 type EditableScalarKind = EditableScalarValue["kind"];
 type KindSelection = "" | EditableScalarKind;
+
+function PropertiesContainer({
+  children,
+  pane,
+}: {
+  children: ReactNode;
+  pane: boolean;
+}) {
+  return pane ? (
+    <section
+      aria-label="属性"
+      className="markdown-properties markdown-properties-pane"
+    >
+      <h2>属性</h2>
+      {children}
+    </section>
+  ) : (
+    <details className="markdown-properties" open>
+      <summary>属性</summary>
+      {children}
+    </details>
+  );
+}
 
 const kindLabels: Record<EditableScalarKind, string> = {
   text: "テキスト",
@@ -325,9 +348,11 @@ function PropertyEditor({
 export function MarkdownProperties({
   source,
   onChange,
+  pane = false,
 }: {
   source: string;
   onChange: (source: string) => void;
+  pane?: boolean;
 }) {
   const model = parseFrontmatterProperties(source);
   const [mutationError, setMutationError] = useState<string | null>(null);
@@ -353,13 +378,12 @@ export function MarkdownProperties({
 
   if (model.status === "invalid") {
     return (
-      <details className="markdown-properties" open>
-        <summary>属性</summary>
+      <PropertiesContainer pane={pane}>
         <p role="alert">
           {model.line}行{model.column}
           列のYAMLが不正です。ソースを修正してください。
         </p>
-      </details>
+      </PropertiesContainer>
     );
   }
 
@@ -370,8 +394,7 @@ export function MarkdownProperties({
   );
 
   return (
-    <details className="markdown-properties" open>
-      <summary>属性</summary>
+    <PropertiesContainer pane={pane}>
       {missingManaged.length > 0 ? (
         <p className="property-note">
           {missingManaged.join(" と ")} は次の保存成功時に作成されます。
@@ -429,6 +452,6 @@ export function MarkdownProperties({
           属性を追加
         </button>
       </section>
-    </details>
+    </PropertiesContainer>
   );
 }

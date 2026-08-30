@@ -179,7 +179,7 @@ select:focus-visible,
 
 .right-pane-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.25rem;
   margin-block-start: 0.75rem;
 }
@@ -644,6 +644,18 @@ select:focus-visible,
   font-weight: 650;
 }
 
+.markdown-properties-pane {
+  overflow: auto;
+  border-block-end: 0;
+  padding: 1rem 0;
+  background: transparent;
+}
+
+.markdown-properties-pane > h2 {
+  margin-block: 0 0.5rem;
+  font-size: 1rem;
+}
+
 .markdown-property-list {
   display: grid;
   gap: 0.75rem;
@@ -736,6 +748,17 @@ select:focus-visible,
 
 .property-list-addition {
   grid-template-columns: minmax(8rem, 1fr) minmax(8rem, 1fr) auto;
+}
+
+.markdown-properties-pane
+  :where(
+    .property-name-actions,
+    .property-addition,
+    .property-list-addition,
+    .property-list-editor li
+  ) {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
 }
 
 .source-editor-frame,
