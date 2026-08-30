@@ -37,6 +37,7 @@ import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { MarkdownProperties } from "./features/properties/markdown-properties";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
+import { FileInfoViewer, MediaViewer } from "./features/viewers/media-viewer";
 import { PdfViewer } from "./features/viewers/pdf-viewer";
 import {
   CommandSwitcher,
@@ -108,6 +109,8 @@ type OpenDocument = {
   revision: string;
   readOnly: boolean;
   mediaType?: string;
+  size?: number;
+  updatedAt?: string;
   warning?: string;
   addExternalChangesToHistory?: boolean;
 };
@@ -144,11 +147,16 @@ function initialDocumentViewMode(path: string): DocumentViewMode {
   return sourceLanguageForPath(path) === "html" ? "safe" : "source";
 }
 
-function viewerFor(mediaType: string | undefined): "image" | "pdf" | null {
+function viewerFor(
+  mediaType: string | undefined,
+): "image" | "pdf" | "audio" | "video" | "file" | null {
   const normalized = mediaType?.split(";", 1)[0]?.trim().toLowerCase();
+  if (!normalized) return null;
   if (normalized?.startsWith("image/")) return "image";
   if (normalized === "application/pdf") return "pdf";
-  return null;
+  if (normalized.startsWith("audio/")) return "audio";
+  if (normalized.startsWith("video/")) return "video";
+  return "file";
 }
 
 function contentUrl(path: string): string {
@@ -324,7 +332,9 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
     value: "",
     revision: file.revision,
     readOnly: true,
-    mediaType: file.mediaType,
+    mediaType: file.mediaType ?? "application/octet-stream",
+    size: file.size,
+    updatedAt: file.updatedAt,
     warning:
       file.reason === "file_too_large"
         ? "ファイルが大きすぎるため読み取り専用です。"
@@ -2722,6 +2732,21 @@ export function App({
             />
           ) : documentViewer === "pdf" && document ? (
             <PdfViewer contentUrl={documentContentUrl} path={document.path} />
+          ) : (documentViewer === "audio" || documentViewer === "video") &&
+            document ? (
+            <MediaViewer
+              contentUrl={documentContentUrl}
+              kind={documentViewer}
+              path={document.path}
+            />
+          ) : documentViewer === "file" && document ? (
+            <FileInfoViewer
+              contentUrl={documentContentUrl}
+              mediaType={document.mediaType ?? "application/octet-stream"}
+              path={document.path}
+              size={document.size ?? 0}
+              updatedAt={document.updatedAt}
+            />
           ) : document ? (
             <section
               className={`document-workspace ${

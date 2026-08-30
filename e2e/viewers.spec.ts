@@ -158,6 +158,7 @@ test("switches editing, preview, and split layouts at every width", async ({
 });
 
 test("uses Safe previews and semantic standalone media viewers", async ({
+  context,
   page,
 }) => {
   await page.goto("/");
@@ -207,6 +208,101 @@ test("uses Safe previews and semantic standalone media viewers", async ({
       })),
     )
     .toEqual({ height: 360, width: 640 });
+  for (let count = 0; count < 4; count += 1) {
+    await page.getByRole("button", { name: "拡大" }).click();
+  }
+  const imageStage = page.getByRole("figure", { name: "画像表示領域" });
+  await expect
+    .poll(() =>
+      imageStage.evaluate((stage) => stage.scrollWidth - stage.clientWidth),
+    )
+    .toBeGreaterThan(0);
+  await imageStage.evaluate((stage) => {
+    stage.scrollLeft = 0;
+    stage.scrollTop = 0;
+  });
+  const startGeometry = await imageStage.evaluate((stage) => {
+    const image = stage.querySelector("img");
+    if (!image) throw new Error("image is missing from stage");
+    const stageBounds = stage.getBoundingClientRect();
+    const imageBounds = image.getBoundingClientRect();
+    return {
+      imageLeft: imageBounds.left,
+      imageTop: imageBounds.top,
+      stageLeft: stageBounds.left,
+      stageTop: stageBounds.top,
+    };
+  });
+  expect(startGeometry.imageLeft).toBeGreaterThanOrEqual(
+    startGeometry.stageLeft - 1,
+  );
+  expect(startGeometry.imageTop).toBeGreaterThanOrEqual(
+    startGeometry.stageTop - 1,
+  );
+  const stageBox = await imageStage.boundingBox();
+  expect(stageBox).not.toBeNull();
+  if (!stageBox) throw new Error("image stage has no layout box");
+  const initialScrollLeft = await imageStage.evaluate(
+    (stage) => stage.scrollLeft,
+  );
+  await page.mouse.move(stageBox.x + stageBox.width / 2, stageBox.y + 80);
+  await page.mouse.down();
+  await page.mouse.move(stageBox.x + stageBox.width / 2 - 100, stageBox.y + 80);
+  await page.mouse.up();
+  await expect
+    .poll(() => imageStage.evaluate((stage) => stage.scrollLeft))
+    .toBeGreaterThan(initialScrollLeft);
+
+  await page.getByRole("treeitem", { name: "scripted.svg" }).press("Enter");
+  const svg = page.getByRole("img", { name: "scripted.svg" });
+  await expect(svg).toHaveAttribute("src", "/api/v1/content?path=scripted.svg");
+  await expect
+    .poll(() =>
+      svg.evaluate((image: HTMLImageElement) => ({
+        height: image.naturalHeight,
+        width: image.naturalWidth,
+      })),
+    )
+    .toEqual({ height: 24, width: 32 });
+  expect(
+    await page.evaluate(
+      () => document.documentElement.dataset.slateSvgScript ?? null,
+    ),
+  ).toBeNull();
+  const rawSvgPage = await context.newPage();
+  await rawSvgPage.goto("/api/v1/content?path=scripted.svg");
+  expect(
+    await rawSvgPage.evaluate(
+      () => document.documentElement.dataset.slateSvgScript ?? null,
+    ),
+  ).toBeNull();
+  await rawSvgPage.close();
+
+  await page.getByRole("treeitem", { name: "recording.mp3" }).press("Enter");
+  await expect(
+    page.getByRole("region", { name: "音声ビューアー" }),
+  ).toBeVisible();
+  await expect(page.locator("audio[controls]")).toHaveAttribute(
+    "src",
+    "/api/v1/content?path=recording.mp3",
+  );
+
+  await page.getByRole("treeitem", { name: "clip.mp4" }).press("Enter");
+  await expect(
+    page.getByRole("region", { name: "動画ビューアー" }),
+  ).toBeVisible();
+  await expect(page.locator("video[controls]")).toHaveAttribute(
+    "src",
+    "/api/v1/content?path=clip.mp4",
+  );
+
+  await page.getByRole("treeitem", { name: "archive.bin" }).press("Enter");
+  const fileInfo = page.getByRole("region", { name: "ファイル情報" });
+  await expect(fileInfo).toContainText("application/octet-stream");
+  await expect(fileInfo).toContainText("4 バイト");
+  await expect(
+    fileInfo.getByRole("link", { name: "ダウンロード" }),
+  ).toHaveAttribute("href", "/api/v1/content?path=archive.bin");
 
   await page.getByRole("treeitem", { name: "guide.pdf" }).press("Enter");
   await expect(

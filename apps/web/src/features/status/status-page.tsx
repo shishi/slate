@@ -104,6 +104,11 @@ const available: readonly Capability[] = [
     description:
       "Vault候補補完、Wiki・標準Markdownリンク、選択alias、固定ショートカット、モバイル編集ツールバー",
   },
+  {
+    label: "image/audio/video/file viewers",
+    description:
+      "画像のpan・fullscreen・SVG表示、音声・動画の標準controls、その他バイナリーファイルの情報表示",
+  },
 ];
 
 const availableWithLimitations: readonly Capability[] = [
@@ -197,8 +202,8 @@ const planned: readonly Capability[] = [
   },
   { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
   {
-    label: "advanced media viewers",
-    description: "画像、PDF、音声、動画、その他ファイルの拡張ビューアー",
+    label: "advanced PDF viewer",
+    description: "PDFのページ移動、thumbnail、拡大縮小、本文検索と選択",
   },
   {
     label: "full offline mutations",

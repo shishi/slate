@@ -84,8 +84,9 @@
 - `mermaid` fenceのダイアグラム描画。5万文字と、空行・`%%`コメントを除く改行またはセミコロン区切りの構文要素500個を上限とし、strict設定、外部リソースを読み込む入力とSVGの拒否、Shadow DOM分離を適用
 - スクリプトを除去したサンドボックス内の HTML Safe Preview
 - Markdown と HTML の見出しから作る TOC と見出し移動
-- PNG／JPEG の画面合わせ、実寸、拡大縮小、回転、ダウンロード
+- PNG、JPEG、SVG、GIF、WebP、AVIF、BMP、ICO の画面合わせ、実寸、拡大縮小、回転、pan、fullscreen、ダウンロード。SVG はスクリプトを実行しない画像要素として表示
 - PDF のブラウザー組み込み表示とダウンロード
+- MP3、M4A、AAC、WAV、Ogg、Opus、FLAC 音声と MP4、M4V、WebM、Ogg、QuickTime 動画のブラウザー標準 controls、およびその他バイナリーファイルのパス、MIME type、サイズ、更新日時とダウンロード表示
 - ダークテーマとモバイル用の Explorer／TOC パネル
 
 ### Markdown 属性
@@ -119,7 +120,7 @@
 - Markdown Preview は GFM を扱います。Obsidian 独自構文を網羅しません。
 - HTML は Safe Preview だけです。スクリプトを実行しません。
 - PDF 表示はブラウザーの組み込み PDF 対応に依存します。
-- 画像ビューアーが明示的に扱う形式は PNG と JPEG です。
+- 音声と動画の再生可否はブラウザーと端末が対応する codec に依存します。
 - 添付と Explorer アップロードはオンライン時だけ実行できます。添付先は現在 `_assets/` 固定で、OS 共有からの取り込みには未対応です。
 
 ## 実装決定済み・未完了
@@ -166,7 +167,6 @@
 - Vault 内依存を最大 256 件、合計 50 MiB、再帰 8 段の固定スナップショットへ変換する Run bundle
 - Main と Run の別オリジンおよび別 OCI コンテナー。Run には Vault、SQLite、認証情報をマウントしない
 - 同期済み依存だけを使うオフライン Run。iOS と iPadOS は実機検証完了まで未確認として表示
-- 画像の pan、fullscreen、SVG のスクリプトなし表示、音声と動画の標準 controls、その他ファイルの情報表示
 - PDF のページ移動、thumbnail、拡大縮小、本文検索と選択
 
 ### オフライン、同期、外部変更

@@ -31,6 +31,7 @@ const available = [
   "Markdown editing helpers",
   "Markdown table helpers",
   "Markdown link helpers",
+  "image/audio/video/file viewers",
 ] as const;
 
 const planned = [
@@ -50,7 +51,7 @@ const planned = [
   "bulk property conversion",
   "HTML site Safe Preview",
   "HTML Run isolation",
-  "advanced media viewers",
+  "advanced PDF viewer",
   "full offline mutations",
   "replica priority and storage UI",
   "multi-device merge",

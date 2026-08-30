@@ -223,6 +223,12 @@ export function registerVaultReadRoutes(
     let content: Awaited<ReturnType<VaultReader["openContent"]>> | undefined;
     try {
       content = await reader.openContent(path);
+      const securityHeaders = {
+        "X-Content-Type-Options": "nosniff",
+        ...(content.mediaType === "image/svg+xml"
+          ? { "Content-Security-Policy": "sandbox; default-src 'none'" }
+          : {}),
+      };
       const range = rangeFor(context.req.header("Range"), content.size);
       if (context.req.header("Range") && !range) {
         await content.close();
@@ -238,6 +244,7 @@ export function registerVaultReadRoutes(
           "Content-Range": `bytes ${start}-${end}/${content.size}`,
           "Content-Type": content.mediaType,
           ETag: `"${content.revision}"`,
+          ...securityHeaders,
         });
       }
       return context.body(content.stream(), 200, {
@@ -245,6 +252,7 @@ export function registerVaultReadRoutes(
         "Content-Length": String(content.size),
         "Content-Type": content.mediaType,
         ETag: `"${content.revision}"`,
+        ...securityHeaders,
       });
     } catch (error) {
       await content?.close();

@@ -207,6 +207,22 @@ export default async function globalSetup(): Promise<void> {
     "base64",
   );
   await writeFile(resolve(vaultRoot, "image.png"), previewPng());
+  await writeFile(
+    resolve(vaultRoot, "scripted.svg"),
+    [
+      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24">',
+      "<title>Script isolation fixture</title>",
+      "<script>parent.document.documentElement.dataset.slateSvgScript = 'ran'</script>",
+      '<rect width="32" height="24" fill="#8cb4ff"/>',
+      "</svg>",
+    ].join(""),
+  );
+  await writeFile(resolve(vaultRoot, "recording.mp3"), "not playable");
+  await writeFile(resolve(vaultRoot, "clip.mp4"), "not playable");
+  await writeFile(
+    resolve(vaultRoot, "archive.bin"),
+    new Uint8Array([0, 255, 1, 2]),
+  );
   await mkdir(resolve(vaultRoot, "web/assets"), { recursive: true });
   await writeFile(resolve(vaultRoot, "web/assets/pixel.png"), pixel);
   await writeFile(

@@ -91,6 +91,56 @@ function compareEntries(
   return folded === 0 ? compareCodePoints(left.name, right.name) : folded;
 }
 
+function browserMediaTypeFor(path: string): string | null {
+  switch (extname(path).toLowerCase()) {
+    case ".pdf":
+      return "application/pdf";
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".svg":
+      return "image/svg+xml";
+    case ".gif":
+      return "image/gif";
+    case ".webp":
+      return "image/webp";
+    case ".avif":
+      return "image/avif";
+    case ".bmp":
+      return "image/bmp";
+    case ".ico":
+      return "image/x-icon";
+    case ".mp3":
+      return "audio/mpeg";
+    case ".m4a":
+      return "audio/mp4";
+    case ".aac":
+      return "audio/aac";
+    case ".wav":
+      return "audio/wav";
+    case ".ogg":
+    case ".oga":
+      return "audio/ogg";
+    case ".opus":
+      return "audio/opus";
+    case ".flac":
+      return "audio/flac";
+    case ".mp4":
+    case ".m4v":
+      return "video/mp4";
+    case ".webm":
+      return "video/webm";
+    case ".ogv":
+      return "video/ogg";
+    case ".mov":
+      return "video/quicktime";
+    default:
+      return null;
+  }
+}
+
 function mediaTypeFor(path: string): string {
   switch (extname(path).toLowerCase()) {
     case ".md":
@@ -101,30 +151,13 @@ function mediaTypeFor(path: string): string {
       return "text/html; charset=utf-8";
     case ".json":
       return "application/json";
-    case ".pdf":
-      return "application/pdf";
-    case ".png":
-      return "image/png";
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
     default:
-      return "application/octet-stream";
+      return browserMediaTypeFor(path) ?? "application/octet-stream";
   }
 }
 
 function contentMediaTypeFor(path: string): string {
-  switch (extname(path).toLowerCase()) {
-    case ".pdf":
-      return "application/pdf";
-    case ".png":
-      return "image/png";
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    default:
-      return "application/octet-stream";
-  }
+  return browserMediaTypeFor(path) ?? "application/octet-stream";
 }
 
 async function revisionForHandle(handle: FileHandle): Promise<string> {
@@ -241,7 +274,9 @@ export class VaultReader {
       }
       if (
         file.mediaType === "application/pdf" ||
-        file.mediaType.startsWith("image/")
+        file.mediaType.startsWith("image/") ||
+        file.mediaType.startsWith("audio/") ||
+        file.mediaType.startsWith("video/")
       ) {
         return {
           kind: "binary",

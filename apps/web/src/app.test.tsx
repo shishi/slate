@@ -4009,6 +4009,64 @@ describe("App", () => {
     expect(container.querySelector(".document-preview-pane")).toBeNull();
   });
 
+  test("routes SVG, audio, video, and other binary files to dedicated viewers", async () => {
+    const fixtures = {
+      "diagram.svg": { mediaType: "image/svg+xml", size: 100 },
+      "recording.mp3": { mediaType: "audio/mpeg", size: 200 },
+      "clip.mp4": { mediaType: "video/mp4", size: 300 },
+      "archive.bin": { mediaType: "application/octet-stream", size: 2048 },
+    } as const;
+    const api = createApi({
+      getTree: async () => ({
+        entries: Object.entries(fixtures).map(([path, { size }]) => ({
+          path,
+          type: "file" as const,
+          hidden: false,
+          size,
+        })),
+      }),
+      readFile: async (path) => {
+        const fixture = fixtures[path as keyof typeof fixtures];
+        return {
+          kind: "binary",
+          revision: `${path}-revision`,
+          size: fixture.size,
+          mediaType: fixture.mediaType,
+          updatedAt: "2026-08-31T00:00:00.000Z",
+          reason: "unsupported_encoding",
+        };
+      },
+    });
+    const { container } = render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "diagram.svg" }));
+    await settleEffects();
+    expect(screen.getByRole("img", { name: "diagram.svg" })).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=diagram.svg",
+    );
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "recording.mp3" }));
+    await settleEffects();
+    expect(container.querySelector("audio[controls]")).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=recording.mp3",
+    );
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "clip.mp4" }));
+    await settleEffects();
+    expect(container.querySelector("video[controls]")).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=clip.mp4",
+    );
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "archive.bin" }));
+    await settleEffects();
+    expect(screen.getByRole("region", { name: "ファイル情報" })).toBeVisible();
+    expect(screen.getByText("2,048 バイト (2 KiB)")).toBeVisible();
+  });
+
   test("opens a PDF when randomUUID is unavailable in an insecure context", async () => {
     const randomUuidDescriptor = Object.getOwnPropertyDescriptor(
       globalThis.crypto,
@@ -4077,10 +4135,17 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("treeitem", { name: "a.png" }));
     await settleEffects();
+    const firstImage = screen.getByRole("img", { name: "media/a.png" });
+    Object.defineProperties(firstImage, {
+      naturalHeight: { configurable: true, value: 360 },
+      naturalWidth: { configurable: true, value: 640 },
+    });
+    fireEvent.load(firstImage);
     fireEvent.click(screen.getByRole("button", { name: "拡大" }));
     fireEvent.click(screen.getByRole("button", { name: "右回転" }));
     expect(screen.getByRole("img", { name: "media/a.png" })).toHaveStyle({
-      transform: "rotate(90deg) scale(1.25)",
+      transform: "translateX(450px) rotate(90deg)",
+      width: "800px",
     });
 
     fireEvent.click(screen.getByRole("treeitem", { name: "b.png" }));

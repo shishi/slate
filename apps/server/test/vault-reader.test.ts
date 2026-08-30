@@ -132,6 +132,73 @@ describe("VaultReader", () => {
     });
   });
 
+  test("keeps browser media binary and serves each declared media type", async () => {
+    await withVault(async (root) => {
+      const fixtures = [
+        ["diagram.svg", "image/svg+xml"],
+        ["animation.gif", "image/gif"],
+        ["photo.webp", "image/webp"],
+        ["photo.avif", "image/avif"],
+        ["bitmap.bmp", "image/bmp"],
+        ["favicon.ico", "image/x-icon"],
+        ["recording.mp3", "audio/mpeg"],
+        ["recording.m4a", "audio/mp4"],
+        ["recording.aac", "audio/aac"],
+        ["recording.wav", "audio/wav"],
+        ["recording.ogg", "audio/ogg"],
+        ["recording.oga", "audio/ogg"],
+        ["recording.opus", "audio/opus"],
+        ["recording.flac", "audio/flac"],
+        ["clip.mp4", "video/mp4"],
+        ["clip.m4v", "video/mp4"],
+        ["clip.webm", "video/webm"],
+        ["clip.ogv", "video/ogg"],
+        ["clip.mov", "video/quicktime"],
+      ] as const;
+      for (const [path] of fixtures) {
+        await writeFile(join(root, path), "valid UTF-8 media bytes");
+      }
+
+      const reader = new VaultReader(root);
+      for (const [path, mediaType] of fixtures) {
+        expect(await reader.read(path)).toMatchObject({
+          kind: "binary",
+          mediaType,
+        });
+      }
+
+      const app = createApp({
+        host: "127.0.0.1",
+        port: 8787,
+        vaultRoot: root,
+        stateRoot: root,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      });
+      for (const [path, mediaType] of fixtures) {
+        const response = await app.request(
+          `/api/v1/content?path=${encodeURIComponent(path)}`,
+        );
+        expect(response.headers.get("content-type")).toBe(mediaType);
+        if (mediaType === "image/svg+xml") {
+          expect(response.headers.get("content-security-policy")).toBe(
+            "sandbox; default-src 'none'",
+          );
+          const ranged = await app.request(
+            `/api/v1/content?path=${encodeURIComponent(path)}`,
+            { headers: { Range: "bytes=0-0" } },
+          );
+          expect(ranged.status).toBe(206);
+          expect(ranged.headers.get("content-security-policy")).toBe(
+            "sandbox; default-src 'none'",
+          );
+          await ranged.body?.cancel();
+        }
+        await response.body?.cancel();
+      }
+    });
+  });
+
   test("serves exactly one valid binary byte range", async () => {
     await withVault(async (root) => {
       const app = createApp({
