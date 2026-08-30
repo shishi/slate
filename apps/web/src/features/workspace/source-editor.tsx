@@ -25,6 +25,8 @@ export type SourceEditorProps = {
   addExternalChangesToHistory?: boolean;
   onChange: (value: string) => void;
   onBlur: () => void;
+  initialScrollTop?: number;
+  onScroll?: (scrollTop: number) => void;
   onAttachFiles?: (files: File[]) => Promise<string>;
   onAttachmentError?: () => void;
 };
@@ -43,6 +45,8 @@ export function SourceEditor({
   addExternalChangesToHistory = true,
   onChange,
   onBlur,
+  initialScrollTop = 0,
+  onScroll,
   onAttachFiles,
   onAttachmentError,
 }: SourceEditorProps) {
@@ -56,8 +60,10 @@ export function SourceEditor({
   const initialValueRef = useRef(value);
   const initialLanguageRef = useRef(language);
   const initialReadOnlyRef = useRef(readOnly);
+  const initialScrollTopRef = useRef(initialScrollTop);
   const onChangeRef = useRef(onChange);
   const onBlurRef = useRef(onBlur);
+  const onScrollRef = useRef(onScroll);
   const onAttachFilesRef = useRef(onAttachFiles);
   const onAttachmentErrorRef = useRef(onAttachmentError);
   const applyingExternalRef = useRef(false);
@@ -67,6 +73,7 @@ export function SourceEditor({
 
   onChangeRef.current = onChange;
   onBlurRef.current = onBlur;
+  onScrollRef.current = onScroll;
   onAttachFilesRef.current = onAttachFiles;
   onAttachmentErrorRef.current = onAttachmentError;
 
@@ -209,12 +216,18 @@ export function SourceEditor({
       ],
     });
     const view = new EditorView({ state, parent });
+    view.scrollDOM.scrollTop = initialScrollTopRef.current;
+    const handleScroll = () => {
+      onScrollRef.current?.(view.scrollDOM.scrollTop);
+    };
+    view.scrollDOM.addEventListener("scroll", handleScroll, { passive: true });
     viewRef.current = view;
     return () => {
       active = false;
       pendingAttachments.clear();
       attachFilesAtRef.current = undefined;
       viewRef.current = null;
+      view.scrollDOM.removeEventListener("scroll", handleScroll);
       view.destroy();
     };
   }, []);

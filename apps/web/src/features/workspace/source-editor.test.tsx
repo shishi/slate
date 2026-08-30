@@ -176,3 +176,30 @@ test("preserves text typed over a pending attachment selection", async () => {
     ),
   );
 });
+
+test("restores and reports the source scroll position", () => {
+  const onScroll = vi.fn();
+  render(
+    <SourceEditor
+      documentKey="note-session"
+      initialScrollTop={72}
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      onScroll={onScroll}
+      readOnly={false}
+      value={Array.from({ length: 80 }, (_, index) => `line ${index}`).join(
+        "\n",
+      )}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+
+  expect(view.scrollDOM.scrollTop).toBe(72);
+  view.scrollDOM.scrollTop = 93;
+  fireEvent.scroll(view.scrollDOM);
+
+  expect(onScroll).toHaveBeenLastCalledWith(93);
+});

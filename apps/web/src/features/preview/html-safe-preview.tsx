@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   assignHtmlHeadingIds,
   prepareHtmlPreviewDocument,
@@ -29,17 +29,52 @@ function sanitizedHtml(source: string, path: string): string {
 export function HtmlSafePreview({
   source,
   path,
+  initialScrollTop = 0,
+  onScroll,
 }: {
   source: string;
   path: string;
+  initialScrollTop?: number;
+  onScroll?: (scrollTop: number) => void;
 }) {
   const srcDoc = useMemo(() => sanitizedHtml(source, path), [path, source]);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const detachScrollRef = useRef<(() => void) | null>(null);
+  const initialScrollTopRef = useRef(initialScrollTop);
+  const onScrollRef = useRef(onScroll);
+  initialScrollTopRef.current = initialScrollTop;
+  onScrollRef.current = onScroll;
+
+  useEffect(
+    () => () => {
+      detachScrollRef.current?.();
+    },
+    [],
+  );
+
+  const attachScroll = () => {
+    detachScrollRef.current?.();
+    detachScrollRef.current = null;
+    const frameWindow = frameRef.current?.contentWindow;
+    if (!frameWindow) return;
+    try {
+      frameWindow.scrollTo(0, initialScrollTopRef.current);
+      const reportScroll = () => onScrollRef.current?.(frameWindow.scrollY);
+      frameWindow.addEventListener("scroll", reportScroll, { passive: true });
+      detachScrollRef.current = () =>
+        frameWindow.removeEventListener("scroll", reportScroll);
+    } catch {
+      // A navigation outside Slate's same-origin content disables scroll tracking.
+    }
+  };
 
   return (
     <iframe
       className="html-safe-preview"
       name="slate-html-safe-preview"
-      sandbox=""
+      onLoad={attachScroll}
+      ref={frameRef}
+      sandbox="allow-same-origin"
       srcDoc={srcDoc}
       title="HTML Safeプレビュー"
     />

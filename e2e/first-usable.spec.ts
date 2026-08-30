@@ -25,9 +25,11 @@ async function createMarkdown(page, path) {
 
 async function openFile(page, path) {
   await page.getByRole("treeitem", { name: path }).press("Enter");
-  await expect(
-    page.getByRole("textbox", { name: "ソースエディター" }),
-  ).toBeVisible();
+  const sourceEditor = page.getByRole("textbox", { name: "ソースエディター" });
+  if (!(await sourceEditor.isVisible())) {
+    await page.getByRole("button", { name: "編集" }).click();
+  }
+  await expect(sourceEditor).toBeVisible();
 }
 
 async function expectEntryMenuKeyboard(page) {
@@ -186,7 +188,7 @@ test("@chromium completes the first usable Vault journey", async ({
 
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
   const htmlFrame = page.getByTitle("HTML Safeプレビュー");
-  await expect(htmlFrame).toHaveAttribute("sandbox", "");
+  await expect(htmlFrame).toHaveAttribute("sandbox", "allow-same-origin");
   const htmlSource = await htmlFrame.getAttribute("srcdoc");
   expect(htmlSource).toContain("HTML Safe fixture");
   expect(htmlSource).not.toContain("<script");

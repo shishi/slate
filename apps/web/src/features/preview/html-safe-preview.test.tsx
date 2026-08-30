@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { render, screen } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import { htmlOutline } from "./document-outline";
 import { HtmlSafePreview } from "./html-safe-preview";
@@ -116,7 +116,7 @@ describe("HtmlSafePreview", () => {
     render(<HtmlSafePreview path="notes/page/index.html" source={source} />);
 
     const frame = screen.getByTitle("HTML Safeプレビュー");
-    expect(frame).toHaveAttribute("sandbox", "");
+    expect(frame).toHaveAttribute("sandbox", "allow-same-origin");
     expect(frame).not.toHaveAttribute("allow");
     const srcDoc = frame.getAttribute("srcdoc") ?? "";
     const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
@@ -151,6 +151,38 @@ describe("HtmlSafePreview", () => {
     ).toBe(false);
     expect(srcDoc).not.toContain("allow-scripts");
     expect(source).toBe(original);
+  });
+
+  test("restores and reports iframe scrolling without allowing scripts", () => {
+    const onScroll = vi.fn();
+    render(
+      <HtmlSafePreview
+        initialScrollTop={42}
+        onScroll={onScroll}
+        path="notes/page.html"
+        source="<p>body</p>"
+      />,
+    );
+    const frame = screen.getByTitle("HTML Safeプレビュー") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow;
+    if (!frameWindow) throw new Error("iframe window was not created");
+    const scrollTo = vi.fn();
+    Object.defineProperty(frameWindow, "scrollTo", {
+      configurable: true,
+      value: scrollTo,
+    });
+    Object.defineProperty(frameWindow, "scrollY", {
+      configurable: true,
+      value: 67,
+    });
+
+    fireEvent.load(frame);
+    frameWindow.dispatchEvent(new Event("scroll"));
+
+    expect(frame).toHaveAttribute("sandbox", "allow-same-origin");
+    expect(frame.getAttribute("sandbox")).not.toContain("allow-scripts");
+    expect(scrollTo).toHaveBeenCalledWith(0, 42);
+    expect(onScroll).toHaveBeenCalledWith(67);
   });
 
   test("rejects encoded traversal and backslash paths", () => {

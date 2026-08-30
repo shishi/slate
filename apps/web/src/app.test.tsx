@@ -131,6 +131,190 @@ describe("App", () => {
     ).toBeChecked();
   });
 
+  test("persists ordered pinned tabs, the active file, recency, and source scroll", async () => {
+    const readFile = vi.fn(async (path: string) => ({
+      kind: "text" as const,
+      content: Array.from(
+        { length: 80 },
+        (_, index) => `${path} line ${index}`,
+      ).join("\n"),
+      revision: `revision-${path}`,
+      size: 1_000,
+      encoding: "utf-8" as const,
+      bom: false,
+      newline: "lf" as const,
+    }));
+    const api = createApi({ readFile });
+    const first = render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      ).toBeVisible();
+    });
+    const firstEditor = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!firstEditor) throw new Error("CodeMirror EditorView was not created");
+    firstEditor.scrollDOM.scrollTop = 137;
+    fireEvent.scroll(firstEditor.scrollDOM);
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "day.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "note.md を固定" }));
+    const dayTab = screen.getByRole("tab", { name: "day.md" });
+    const noteTab = screen.getByRole("tab", { name: "note.md" });
+    fireEvent.dragStart(dayTab);
+    fireEvent.dragOver(noteTab);
+    fireEvent.drop(noteTab);
+
+    expect(
+      within(screen.getByRole("tablist", { name: "開いているファイル" }))
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent),
+    ).toEqual(["day.md", "note.md"]);
+    expect(
+      screen.getByRole("button", { name: "note.md の固定を解除" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(screen.getByLabelText("最近開いたファイル"))
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["day.md", "note.md"]);
+
+    fireEvent.click(screen.getByRole("tab", { name: "note.md" }));
+    await waitFor(() => {
+      const restoredEditor = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      );
+      expect(restoredEditor?.scrollDOM.scrollTop).toBe(137);
+    });
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("slate.workspace.v1") ?? "null"),
+      ).toMatchObject({ activePath: "note.md" }),
+    );
+
+    first.unmount();
+    readFile.mockClear();
+    render(<App api={api} />);
+    await waitFor(() => expect(readFile).toHaveBeenCalledWith("note.md"));
+    expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      within(screen.getByRole("tablist", { name: "開いているファイル" }))
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent),
+    ).toEqual(["day.md", "note.md"]);
+  });
+
+  test("preserves saved workspace state when the initial Vault tree cannot be loaded", async () => {
+    const savedWorkspace = {
+      activePath: "note.md",
+      recentPaths: ["note.md"],
+      tabs: [
+        {
+          path: "note.md",
+          pinned: true,
+          sourceScrollTop: 31,
+          previewScrollTop: 47,
+        },
+      ],
+    };
+    localStorage.setItem("slate.workspace.v1", JSON.stringify(savedWorkspace));
+
+    render(
+      <App
+        api={createApi({
+          getTree: async () => {
+            throw new Error("offline");
+          },
+        })}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Vaultを読み込めませんでした。",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("ファイル一覧を読み込み中")).toBeNull(),
+    );
+    await settleEffects();
+
+    expect(
+      JSON.parse(localStorage.getItem("slate.workspace.v1") ?? "null"),
+    ).toEqual(savedWorkspace);
+  });
+
+  test("closes the active tab only after selecting or saving its neighbor", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("button", { name: "day.md を閉じる" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.queryByRole("tab", { name: "day.md" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "note.md を閉じる" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "ソースエディター" }),
+      ).toBeNull(),
+    );
+    expect(screen.queryByRole("tablist")).toBeNull();
+  });
+
+  test("keeps the final tab open when flushing recovery drafts fails", async () => {
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => {
+            throw new Error("draft flush failed");
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("button", { name: "note.md を閉じる" }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("保存できなかったため、タブを閉じませんでした。"),
+      ).toBeVisible(),
+    );
+    expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
   test("creates the default asset directory, uploads picker files, and inserts relative markup", async () => {
     const created: Parameters<BrowserApi["createDirectory"]>[0][] = [];
     const uploads: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0][] = [];
@@ -290,8 +474,10 @@ describe("App", () => {
         "text\n[first.txt](../_assets/first.txt)",
       ),
     );
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "1件のファイルを添付できませんでした。",
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "1件のファイルを添付できませんでした。",
+      ),
     );
   });
 
@@ -2248,6 +2434,117 @@ describe("App", () => {
     expect(collapse.closest(".status-panel")).toHaveClass("panel-collapsed");
   });
 
+  test("persists collapsed and keyboard-resized workspace panels", async () => {
+    const first = render(<App api={createApi()} />);
+    await settleEffects();
+    const layout = screen
+      .getByRole("separator", { name: "Explorer幅を変更" })
+      .closest(".workspace-layout");
+    if (!(layout instanceof HTMLElement)) {
+      throw new Error("workspace layout was not rendered");
+    }
+
+    fireEvent.keyDown(
+      screen.getByRole("separator", { name: "Explorer幅を変更" }),
+      { key: "ArrowRight" },
+    );
+    fireEvent.keyDown(screen.getByRole("separator", { name: "目次幅を変更" }), {
+      key: "ArrowLeft",
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Explorerを折りたたむ" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "目次パネルを折りたたむ" }),
+    );
+
+    expect(layout.style.getPropertyValue("--explorer-width")).toBe("296px");
+    expect(layout.style.getPropertyValue("--toc-width")).toBe("240px");
+    expect(layout).toHaveClass("explorer-collapsed", "status-collapsed");
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("slate.workspace-layout.v1") ?? "null"),
+      ).toEqual({
+        explorerWidth: 296,
+        tocWidth: 240,
+        explorerCollapsed: true,
+        tocCollapsed: true,
+        splitPercent: 50,
+        markdownViewMode: "source",
+        htmlViewMode: "safe",
+      }),
+    );
+
+    first.unmount();
+    render(<App api={createApi()} />);
+    await settleEffects();
+    const restored = screen
+      .getByRole("button", { name: "Explorerを展開" })
+      .closest(".workspace-layout");
+    if (!(restored instanceof HTMLElement)) {
+      throw new Error("restored workspace layout was not rendered");
+    }
+    expect(restored.style.getPropertyValue("--explorer-width")).toBe("296px");
+    expect(restored.style.getPropertyValue("--toc-width")).toBe("240px");
+    expect(restored).toHaveClass("explorer-collapsed", "status-collapsed");
+  });
+
+  test("resizes workspace panels with pointer dragging", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+    const explorerResize = screen.getByRole("separator", {
+      name: "Explorer幅を変更",
+    });
+    const tocResize = screen.getByRole("separator", { name: "目次幅を変更" });
+    const layout = explorerResize.closest(".workspace-layout");
+    if (!(layout instanceof HTMLElement)) {
+      throw new Error("workspace layout was not rendered");
+    }
+
+    fireEvent.pointerDown(explorerResize, { clientX: 280 });
+    fireEvent.pointerMove(window, { clientX: 340 });
+    fireEvent.pointerUp(window);
+    fireEvent.pointerDown(tocResize, { clientX: 900 });
+    fireEvent.pointerMove(window, { clientX: 860 });
+    fireEvent.pointerUp(window);
+
+    expect(layout.style.getPropertyValue("--explorer-width")).toBe("340px");
+    expect(layout.style.getPropertyValue("--toc-width")).toBe("296px");
+  });
+
+  test("persists the split width and Markdown view mode", async () => {
+    const api = createApi();
+    const first = render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "分割" }));
+    const splitResize = screen.getByRole("separator", {
+      name: "編集・プレビュー幅を変更",
+    });
+    fireEvent.keyDown(splitResize, { key: "ArrowRight" });
+    const workspace = splitResize.closest(".document-workspace");
+    if (!(workspace instanceof HTMLElement)) {
+      throw new Error("document workspace was not rendered");
+    }
+    expect(workspace.style.getPropertyValue("--source-pane-width")).toBe("55%");
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    expect(workspace).toHaveAttribute("data-view-mode", "safe");
+
+    first.unmount();
+    render(<App api={api} />);
+    await waitFor(() =>
+      expect(screen.getByText("note.md", { selector: "strong" })).toBeVisible(),
+    );
+    expect(document.querySelector(".document-workspace")).toHaveAttribute(
+      "data-view-mode",
+      "safe",
+    );
+    expect(
+      JSON.parse(localStorage.getItem("slate.workspace-layout.v1") ?? "null"),
+    ).toMatchObject({ splitPercent: 55, markdownViewMode: "safe" });
+  });
+
   test("flushes a selected descendant before moving its directory and preserves the open document", async () => {
     const saves: Parameters<BrowserApi["saveText"]>[0][] = [];
     const moves: Parameters<BrowserApi["moveEntry"]>[0][] = [];
@@ -2344,6 +2641,10 @@ describe("App", () => {
       "safe",
     );
     expect(afterMoveView.state.doc.toString()).toBe("dirty move");
+    expect(screen.getByRole("tab", { name: "day.md" })).toHaveAttribute(
+      "title",
+      "archive/day.md",
+    );
     expect(undo(afterMoveView)).toBe(true);
     expect(afterMoveView.state.doc.toString()).toBe("before move");
     expect(redo(afterMoveView)).toBe(true);
@@ -2489,6 +2790,37 @@ describe("App", () => {
     expect(
       screen.queryByRole("textbox", { name: "ソースエディター" }),
     ).toBeNull();
+    expect(screen.queryByRole("tab", { name: "day.md" })).toBeNull();
+  });
+
+  test("selects and opens the adjacent tab after the active file reaches Trash", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("day.md").getByRole("menuitem", {
+        name: "Trashへ移動",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.queryByRole("tab", { name: "day.md" })).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByText("note.md", { selector: "strong" })).toBeVisible();
+      expect(
+        screen.getByRole("textbox", { name: "ソースエディター" }),
+      ).toBeVisible();
+    });
   });
 
   test("continues scan polling after a transient failure and clears its error", async () => {
@@ -3221,6 +3553,10 @@ describe("App", () => {
     expect(
       screen.getByText("renamed.md", { selector: "strong" }),
     ).toBeVisible();
+    expect(screen.getByRole("tab", { name: "renamed.md" })).toHaveAttribute(
+      "title",
+      "renamed.md",
+    );
     const secondEditor = screen.getByRole("textbox", {
       name: "ソースエディター",
     });

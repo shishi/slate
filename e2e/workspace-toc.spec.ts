@@ -8,7 +8,7 @@ test("navigates the sandboxed HTML preview with a named-frame fragment", async (
 
   const htmlFrame = page.getByTitle("HTML Safeプレビュー");
   await expect(htmlFrame).toHaveAttribute("name", "slate-html-safe-preview");
-  await expect(htmlFrame).toHaveAttribute("sandbox", "");
+  await expect(htmlFrame).toHaveAttribute("sandbox", "allow-same-origin");
   const repeatedLinks = page.getByRole("link", { name: "Repeated section" });
   await expect(repeatedLinks).toHaveCount(2);
   await expect(repeatedLinks.nth(0)).toHaveAttribute(
@@ -40,6 +40,41 @@ test("navigates the sandboxed HTML preview with a named-frame fragment", async (
   expect(await page.evaluate(() => "__slateHtmlExecuted" in window)).toBe(
     false,
   );
+});
+
+test("restores HTML Safe Preview scrolling after switching tabs", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
+  const htmlFrame = page.getByTitle("HTML Safeプレビュー");
+  const element = await htmlFrame.elementHandle();
+  const frame = await element?.contentFrame();
+  if (!frame) throw new Error("HTML Safe Preview frame was not available");
+  await frame.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  const savedScrollTop = await frame.evaluate(() => window.scrollY);
+  expect(savedScrollTop).toBeGreaterThan(0);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          JSON.parse(
+            localStorage.getItem("slate.workspace.v1") ?? "null",
+          ).tabs.find((tab) => tab.path.endsWith("index.html"))
+            ?.previewScrollTop ?? 0,
+      ),
+    )
+    .toBe(savedScrollTop);
+
+  await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
+  await page.getByRole("tab", { name: "index.html" }).click();
+
+  const restoredElement = await htmlFrame.elementHandle();
+  const restoredFrame = await restoredElement?.contentFrame();
+  if (!restoredFrame) throw new Error("restored HTML frame was not available");
+  await expect
+    .poll(() => restoredFrame.evaluate(() => window.scrollY))
+    .toBe(savedScrollTop);
 });
 
 test("navigates Markdown and switches the TOC pane at the 800px boundary", async ({

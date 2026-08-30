@@ -30,6 +30,16 @@ const available: readonly Capability[] = [
     description: "Markdown、HTML、テキストのソース編集",
   },
   {
+    label: "tabs and session restore",
+    description:
+      "タブ順、固定、選択、スクロール位置とモバイルの最近開いたファイルを端末保存",
+  },
+  {
+    label: "resizable workspace",
+    description:
+      "Explorer、編集・プレビュー、TOCの幅と折り畳み、表示モードを端末保存",
+  },
+  {
     label: "automatic timestamps",
     description: "Markdown の日時プロパティー更新",
   },
@@ -92,14 +102,6 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  {
-    label: "tabs and session restore",
-    description: "複数タブと端末別セッション復元",
-  },
-  {
-    label: "resizable workspace",
-    description: "Explorer、プレビュー、TOC のサイズ変更と状態保存",
-  },
   {
     label: "source/preview scroll sync",
     description: "ソースとプレビューの双方向スクロール同期",

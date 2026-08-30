@@ -169,7 +169,7 @@ test("uses Safe previews and semantic standalone media viewers", async ({
 
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
   const htmlFrame = page.getByTitle("HTML Safeプレビュー");
-  await expect(htmlFrame).toHaveAttribute("sandbox", "");
+  await expect(htmlFrame).toHaveAttribute("sandbox", "allow-same-origin");
   const srcDoc = (await htmlFrame.getAttribute("srcdoc")) ?? "";
   expect(srcDoc).toContain("HTML Safe fixture");
   expect(srcDoc).not.toContain("<script");

@@ -13,6 +13,8 @@ const available = [
   "Explorer clipboard and uploads",
   "hidden-file default setting",
   "Source editing",
+  "tabs and session restore",
+  "resizable workspace",
   "automatic timestamps",
   "recovery drafts",
   "basic offline replica/sync",
@@ -24,8 +26,6 @@ const available = [
 ] as const;
 
 const planned = [
-  "tabs and session restore",
-  "resizable workspace",
   "source/preview scroll sync",
   "Obsidian syntax rendering",
   "math and Mermaid rendering",

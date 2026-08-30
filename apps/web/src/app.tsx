@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   CreateDirectoryRequest,
   CreateFileRequest,
@@ -31,12 +38,35 @@ import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
 import { PdfViewer } from "./features/viewers/pdf-viewer";
 import { DocumentToc } from "./features/workspace/document-toc";
+import {
+  adjustPanelWidth,
+  adjustSplitPercent,
+  loadLayoutState,
+  saveLayoutState,
+  setLayoutViewMode,
+  setPanelWidth,
+  setSplitPercent,
+  togglePanel,
+  type WorkspacePanel,
+} from "./features/workspace/layout-state";
 import { SaveState } from "./features/workspace/save-state";
 import {
   SourceEditor,
   type SourceLanguage,
 } from "./features/workspace/source-editor";
 import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
+import {
+  closeWorkspacePath,
+  loadWorkspaceState,
+  moveWorkspacePaths,
+  openWorkspacePath,
+  reconcileWorkspaceState,
+  removeWorkspacePaths,
+  reorderWorkspaceTab,
+  saveWorkspaceState,
+  setWorkspaceScroll,
+  toggleWorkspacePin,
+} from "./features/workspace/workspace-state";
 import { ConflictPanel } from "./sync/conflict-panel";
 import type {
   RecoveredStaleDocument,
@@ -132,6 +162,14 @@ function pathParent(path: string): string {
 
 function pathBasename(path: string): string {
   return path.split("/").at(-1) ?? path;
+}
+
+function workspacePathLabel(path: string, paths: readonly string[]): string {
+  const basename = pathBasename(path);
+  return paths.filter((candidate) => pathBasename(candidate) === basename)
+    .length > 1
+    ? path
+    : basename;
 }
 
 function inDirectory(parentPath: string, name: string): string {
@@ -338,9 +376,11 @@ export function App({
   const [tree, setTree] = useState<VaultTreeResponse>({ entries: [] });
   const [scan, setScan] = useState<ScanStatusResponse | null>(null);
   const [document, setDocument] = useState<OpenDocument | null>(null);
+  const [workspace, setWorkspace] = useState(loadWorkspaceState);
   const [documentViewMode, setDocumentViewMode] =
     useState<DocumentViewMode>("source");
   const [treeLoading, setTreeLoading] = useState(true);
+  const [treeLoaded, setTreeLoaded] = useState(false);
   const [fileLoading, setFileLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -353,7 +393,10 @@ export function App({
   } | null>(null);
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
-  const [tocCollapsed, setTocCollapsed] = useState(false);
+  const [layoutState, setLayoutState] = useState(loadLayoutState);
+  const [pendingWorkspaceOpenPath, setPendingWorkspaceOpenPath] = useState<
+    string | null
+  >(null);
   const [activeHeading, setActiveHeading] = useState<{
     id: string;
     sessionId: string;
@@ -390,11 +433,68 @@ export function App({
   const attachmentBusyRef = useRef(0);
   const fileMutationBusyRef = useRef(0);
   const copyReservationsRef = useRef(new Set<string>());
+  const draggedWorkspaceTabRef = useRef<string | null>(null);
+  const panelResizeRef = useRef<{
+    panel: WorkspacePanel;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+  const previewResizeRef = useRef<{
+    startX: number;
+    startPercent: number;
+    workspaceWidth: number;
+  } | null>(null);
+  const workspaceRestoredRef = useRef(false);
+  const workspaceRef = useRef(workspace);
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
   const effectiveSavePathRef = useRef<string | null>(null);
   currentDocumentRef.current = document;
+  workspaceRef.current = workspace;
   displayedDocumentPathRef.current = document?.path ?? null;
+
+  useEffect(() => {
+    saveWorkspaceState(workspace);
+  }, [workspace]);
+
+  useEffect(() => {
+    saveLayoutState(layoutState);
+  }, [layoutState]);
+
+  useEffect(() => {
+    const resize = (event: PointerEvent) => {
+      const active = panelResizeRef.current;
+      if (active) {
+        const delta =
+          active.panel === "explorer"
+            ? event.clientX - active.startX
+            : active.startX - event.clientX;
+        setLayoutState((current) =>
+          setPanelWidth(current, active.panel, active.startWidth + delta),
+        );
+        return;
+      }
+      const preview = previewResizeRef.current;
+      if (!preview) return;
+      const delta =
+        ((event.clientX - preview.startX) / preview.workspaceWidth) * 100;
+      setLayoutState((current) =>
+        setSplitPercent(current, preview.startPercent + delta),
+      );
+    };
+    const finish = () => {
+      panelResizeRef.current = null;
+      previewResizeRef.current = null;
+    };
+    window.addEventListener("pointermove", resize);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    return () => {
+      window.removeEventListener("pointermove", resize);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  }, []);
 
   useEffect(() => {
     effectiveSavePathRef.current = document?.path ?? null;
@@ -455,7 +555,10 @@ export function App({
     void api
       .getTree()
       .then((nextTree) => {
-        if (active) setTree(nextTree);
+        if (active) {
+          setTree(nextTree);
+          setTreeLoaded(true);
+        }
       })
       .catch(() => {
         if (active) setError("Vaultを読み込めませんでした。");
@@ -566,6 +669,9 @@ export function App({
       if (result.path !== current.path) {
         currentDocumentRef.current = { ...current, path: result.path };
         displayedDocumentPathRef.current = result.path;
+        setWorkspace((workspace) =>
+          moveWorkspacePaths(workspace, identity.path, result.path),
+        );
         setDocument((current) =>
           current?.path === identity.path &&
           current.revision === identity.revision
@@ -677,13 +783,14 @@ export function App({
         path !== currentDocumentRef.current?.path
       ) {
         setNotice("添付処理中のため、ファイルを切り替えませんでした。");
-        return;
+        return false;
       }
       const request = selectionRequestRef.current + 1;
       selectionRequestRef.current = request;
       if (path === document?.path) {
+        setWorkspace((current) => openWorkspacePath(current, path));
         setFileLoading(false);
-        return;
+        return true;
       }
       const generation = documentGenerationRef.current + 1;
       documentGenerationRef.current = generation;
@@ -695,7 +802,7 @@ export function App({
             setNotice(
               "未解決の編集があるため、ファイルを切り替えませんでした。",
             );
-            return;
+            return false;
           }
           await sync?.flushDrafts();
           const flushed = await autosave.flush();
@@ -703,20 +810,20 @@ export function App({
             request !== selectionRequestRef.current ||
             generation !== documentGenerationRef.current
           ) {
-            return;
+            return false;
           }
           if (flushed.status === "error" || flushed.status === "conflict") {
             setNotice(
               "未解決の編集があるため、ファイルを切り替えませんでした。",
             );
-            return;
+            return false;
           }
         }
         if (
           request !== selectionRequestRef.current ||
           generation !== documentGenerationRef.current
         ) {
-          return;
+          return false;
         }
         setFileLoading(true);
         const file = await api.readFile(path);
@@ -724,19 +831,27 @@ export function App({
           request !== selectionRequestRef.current ||
           generation !== documentGenerationRef.current
         ) {
-          return;
+          return false;
         }
         if (
           attachmentBusyRef.current > 0 &&
           path !== currentDocumentRef.current?.path
         ) {
           setNotice("添付処理中のため、ファイルを切り替えませんでした。");
-          return;
+          return false;
         }
         const nextDocument = toOpenDocument(path, file);
         currentDocumentRef.current = nextDocument;
         setDocument(nextDocument);
-        setDocumentViewMode(initialDocumentViewMode(nextDocument.path));
+        setWorkspace((current) => openWorkspacePath(current, path));
+        setDocumentViewMode(
+          languageFor(nextDocument.path) === "html"
+            ? layoutState.htmlViewMode
+            : languageFor(nextDocument.path) === "markdown"
+              ? layoutState.markdownViewMode
+              : initialDocumentViewMode(nextDocument.path),
+        );
+        return true;
       } catch {
         if (
           request === selectionRequestRef.current &&
@@ -744,6 +859,7 @@ export function App({
         ) {
           setError("ファイルを読み込めませんでした。");
         }
+        return false;
       } finally {
         if (
           request === selectionRequestRef.current &&
@@ -753,8 +869,35 @@ export function App({
         }
       }
     },
-    [api, autosave, document, sync],
+    [
+      api,
+      autosave,
+      document,
+      layoutState.htmlViewMode,
+      layoutState.markdownViewMode,
+      sync,
+    ],
   );
+
+  useEffect(() => {
+    if (treeLoading || !treeLoaded || workspaceRestoredRef.current) return;
+    workspaceRestoredRef.current = true;
+    const restored = reconcileWorkspaceState(
+      workspace,
+      tree.entries
+        .filter((entry) => entry.type === "file")
+        .map((entry) => entry.path),
+    );
+    setWorkspace(restored);
+    if (restored.activePath) void openFile(restored.activePath);
+  }, [openFile, tree.entries, treeLoaded, treeLoading, workspace]);
+
+  useEffect(() => {
+    if (!pendingWorkspaceOpenPath || document) return;
+    const path = pendingWorkspaceOpenPath;
+    setPendingWorkspaceOpenPath(null);
+    void openFile(path);
+  }, [document, openFile, pendingWorkspaceOpenPath]);
 
   const conflictPath = document?.path;
   const syncConflict = sync?.state?.conflicts.find(
@@ -1004,6 +1147,9 @@ export function App({
         destinationPath,
         baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
       });
+      setWorkspace((current) =>
+        moveWorkspacePaths(current, sourcePath, destinationPath),
+      );
       if (affectsDocument && selectedPath) {
         setDocument((current) =>
           current?.path === selectedPath
@@ -1270,7 +1416,25 @@ export function App({
                 baseRevision:
                   selectedPath === operation.path ? savedRevision : undefined,
               });
-              if (affectsDocument) setDocument(null);
+              const nextWorkspace = removeWorkspacePaths(
+                workspaceRef.current,
+                operation.path,
+              );
+              const displayedDocument = currentDocumentRef.current;
+              const displayedDocumentWasRemoved = Boolean(
+                displayedDocument &&
+                  isPathAtOrBelow(displayedDocument.path, operation.path),
+              );
+              setWorkspace(
+                displayedDocumentWasRemoved
+                  ? { ...nextWorkspace, activePath: null }
+                  : nextWorkspace,
+              );
+              if (displayedDocumentWasRemoved) {
+                currentDocumentRef.current = null;
+                setDocument(null);
+                setPendingWorkspaceOpenPath(nextWorkspace.activePath);
+              }
             } finally {
               fileMutationBusyRef.current -= 1;
             }
@@ -1309,7 +1473,14 @@ export function App({
     };
     currentDocumentRef.current = nextDocument;
     setDocument(nextDocument);
-    setDocumentViewMode(initialDocumentViewMode(nextDocument.path));
+    setWorkspace((current) => openWorkspacePath(current, recovered.path));
+    setDocumentViewMode(
+      languageFor(nextDocument.path) === "html"
+        ? layoutState.htmlViewMode
+        : languageFor(nextDocument.path) === "markdown"
+          ? layoutState.markdownViewMode
+          : initialDocumentViewMode(nextDocument.path),
+    );
     setNotice(`${recovered.path} に復旧内容を適用しました。`);
   };
 
@@ -1462,12 +1633,25 @@ export function App({
     if (!document) return;
     if (safePreviewAvailable && documentViewMode === "source") {
       setDocumentViewMode("safe");
+      if (documentLanguage === "markdown" || documentLanguage === "html") {
+        setLayoutState((current) =>
+          setLayoutViewMode(current, documentLanguage, "safe"),
+        );
+      }
     }
     if (documentLanguage === "markdown") {
       setPendingTocNavigation({ id, sessionId: document.sessionId });
     }
     setActiveHeading({ id, sessionId: document.sessionId });
     setTocOpen(false);
+  };
+  const chooseDocumentViewMode = (mode: DocumentViewMode) => {
+    setDocumentViewMode(mode);
+    if (documentLanguage === "markdown" || documentLanguage === "html") {
+      setLayoutState((current) =>
+        setLayoutViewMode(current, documentLanguage, mode),
+      );
+    }
   };
   const uploadExplorerFiles = useCallback(
     async (files: File[], parentPath: string): Promise<void> => {
@@ -1522,6 +1706,14 @@ export function App({
     [api.uploadFile, refreshTree],
   );
   const documentContentUrl = document ? contentUrl(document.path) : "";
+  const activeWorkspaceTab = workspace.tabs.find(
+    ({ path }) => path === document?.path,
+  );
+  useEffect(() => {
+    const preview = markdownPreviewRef.current;
+    if (!preview || !activeWorkspaceTab || !document?.sessionId) return;
+    preview.scrollTop = activeWorkspaceTab.previewScrollTop;
+  }, [activeWorkspaceTab, document?.sessionId]);
   const uploadAttachments = useCallback(
     async (files: File[]): Promise<string> => {
       const current = currentDocumentRef.current;
@@ -1584,16 +1776,57 @@ export function App({
     },
     [api, ensureAssetDirectory, refreshTree],
   );
+  const closeOpenTab = async (path: string) => {
+    const nextWorkspace = closeWorkspacePath(workspace, path);
+    if (workspace.activePath !== path) {
+      setWorkspace(nextWorkspace);
+      return;
+    }
+    if (nextWorkspace.activePath) {
+      if (await openFile(nextWorkspace.activePath)) {
+        setWorkspace((current) => closeWorkspacePath(current, path));
+      }
+      return;
+    }
+    if (document?.path === path) {
+      if (autosave.status === "error" || autosave.status === "conflict") {
+        setNotice("未解決の編集があるため、タブを閉じませんでした。");
+        return;
+      }
+      let flushed: Awaited<ReturnType<typeof autosave.flush>>;
+      try {
+        await sync?.flushDrafts();
+        flushed = await autosave.flush();
+      } catch {
+        setNotice("保存できなかったため、タブを閉じませんでした。");
+        return;
+      }
+      if (flushed.status === "error" || flushed.status === "conflict") {
+        setNotice("保存できなかったため、タブを閉じませんでした。");
+        return;
+      }
+      documentGenerationRef.current += 1;
+      currentDocumentRef.current = null;
+      setDocument(null);
+    }
+    setWorkspace(nextWorkspace);
+  };
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
       documentKey={document.sessionId}
+      initialScrollTop={activeWorkspaceTab?.sourceScrollTop ?? 0}
       key={document.sessionId}
       language={documentLanguage}
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
       onAttachmentError={() => setError("ファイルを添付できませんでした。")}
       onChange={(value) => updateDocumentValue(value)}
+      onScroll={(scrollTop) =>
+        setWorkspace((current) =>
+          setWorkspaceScroll(current, document.path, "source", scrollTop),
+        )
+      }
       readOnly={document.readOnly}
       value={document.value}
     />
@@ -1745,12 +1978,39 @@ export function App({
         </section>
       ) : null}
       <div
-        className={`workspace-layout ${tocCollapsed ? "status-collapsed" : ""}`}
+        className={`workspace-layout ${layoutState.explorerCollapsed ? "explorer-collapsed" : ""} ${layoutState.tocCollapsed ? "status-collapsed" : ""}`}
+        style={
+          {
+            "--explorer-width": `${layoutState.explorerWidth}px`,
+            "--toc-width": `${layoutState.tocWidth}px`,
+          } as CSSProperties
+        }
       >
         <aside
-          className={`explorer-panel ${explorerOpen ? "drawer-open" : ""}`}
+          className={`explorer-panel ${explorerOpen ? "drawer-open" : ""} ${layoutState.explorerCollapsed ? "panel-collapsed" : ""}`}
         >
-          <h2>Explorer</h2>
+          <div className="panel-heading">
+            {!layoutState.explorerCollapsed ? <h2>Explorer</h2> : null}
+            <button
+              aria-expanded={!layoutState.explorerCollapsed}
+              aria-label={
+                layoutState.explorerCollapsed
+                  ? "Explorerを展開"
+                  : "Explorerを折りたたむ"
+              }
+              onClick={() =>
+                setLayoutState((current) => togglePanel(current, "explorer"))
+              }
+              title={
+                layoutState.explorerCollapsed
+                  ? "Explorerを展開"
+                  : "Explorerを折りたたむ"
+              }
+              type="button"
+            >
+              {layoutState.explorerCollapsed ? "›" : "‹"}
+            </button>
+          </div>
           <input
             aria-label="Explorerへファイルをアップロード"
             hidden
@@ -1768,44 +2028,173 @@ export function App({
             ref={explorerUploadInputRef}
             type="file"
           />
-          {treeLoading ? (
-            <p>ファイル一覧を読み込み中</p>
-          ) : (
-            <FileTree
-              clipboard={explorerClipboard}
-              entries={tree.entries}
-              onOpen={(path) => {
-                setExplorerOpen(false);
-                void openFile(path);
+          {!layoutState.explorerCollapsed ? (
+            treeLoading ? (
+              <p>ファイル一覧を読み込み中</p>
+            ) : (
+              <FileTree
+                clipboard={explorerClipboard}
+                entries={tree.entries}
+                onOpen={(path) => {
+                  setExplorerOpen(false);
+                  void openFile(path);
+                }}
+                onOperation={beginOperation}
+                selectedPath={document?.path ?? null}
+                showHidden
+              />
+            )
+          ) : null}
+          {!layoutState.explorerCollapsed ? (
+            <hr
+              aria-label="Explorer幅を変更"
+              aria-orientation="vertical"
+              aria-valuemax={480}
+              aria-valuemin={180}
+              aria-valuenow={layoutState.explorerWidth}
+              className="panel-resizer panel-resizer-explorer"
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+                  return;
+                }
+                event.preventDefault();
+                setLayoutState((current) =>
+                  adjustPanelWidth(
+                    current,
+                    "explorer",
+                    event.key === "ArrowRight" ? 16 : -16,
+                  ),
+                );
               }}
-              onOperation={beginOperation}
-              selectedPath={document?.path ?? null}
-              showHidden
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.currentTarget.setPointerCapture?.(event.pointerId);
+                panelResizeRef.current = {
+                  panel: "explorer",
+                  startX: event.clientX,
+                  startWidth: layoutState.explorerWidth,
+                };
+              }}
+              tabIndex={0}
             />
-          )}
+          ) : null}
         </aside>
         <main className="editor-panel">
+          {workspace.tabs.length > 0 ? (
+            <section className="workspace-tabs">
+              <div aria-label="開いているファイル" role="tablist">
+                {workspace.tabs.map((tab) => {
+                  const paths = workspace.tabs.map(({ path }) => path);
+                  const label = workspacePathLabel(tab.path, paths);
+                  return (
+                    <div
+                      className={`workspace-tab ${tab.pinned ? "workspace-tab-pinned" : ""}`}
+                      key={tab.path}
+                    >
+                      <button
+                        aria-selected={workspace.activePath === tab.path}
+                        draggable
+                        onClick={() => void openFile(tab.path)}
+                        onDragEnd={() => {
+                          draggedWorkspaceTabRef.current = null;
+                        }}
+                        onDragOver={(event) => {
+                          if (
+                            draggedWorkspaceTabRef.current &&
+                            draggedWorkspaceTabRef.current !== tab.path
+                          ) {
+                            event.preventDefault();
+                          }
+                        }}
+                        onDragStart={() => {
+                          draggedWorkspaceTabRef.current = tab.path;
+                        }}
+                        onDrop={(event) => {
+                          const sourcePath = draggedWorkspaceTabRef.current;
+                          draggedWorkspaceTabRef.current = null;
+                          if (!sourcePath || sourcePath === tab.path) return;
+                          event.preventDefault();
+                          setWorkspace((current) =>
+                            reorderWorkspaceTab(current, sourcePath, tab.path),
+                          );
+                        }}
+                        role="tab"
+                        tabIndex={workspace.activePath === tab.path ? 0 : -1}
+                        title={tab.path}
+                        type="button"
+                      >
+                        {label}
+                      </button>
+                      <button
+                        aria-label={
+                          tab.pinned
+                            ? `${label} の固定を解除`
+                            : `${label} を固定`
+                        }
+                        aria-pressed={tab.pinned}
+                        onClick={() =>
+                          setWorkspace((current) =>
+                            toggleWorkspacePin(current, tab.path),
+                          )
+                        }
+                        title={tab.pinned ? "固定を解除" : "固定"}
+                        type="button"
+                      >
+                        {tab.pinned ? "●" : "○"}
+                      </button>
+                      <button
+                        aria-label={`${label} を閉じる`}
+                        onClick={() => void closeOpenTab(tab.path)}
+                        title="閉じる"
+                        type="button"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              {workspace.recentPaths.length > 0 ? (
+                <label className="mobile-recent-files">
+                  最近開いたファイル
+                  <select
+                    aria-label="最近開いたファイル"
+                    onChange={(event) =>
+                      void openFile(event.currentTarget.value)
+                    }
+                    value={workspace.activePath ?? ""}
+                  >
+                    {workspace.recentPaths.map((path) => (
+                      <option key={path} value={path}>
+                        {workspacePathLabel(path, workspace.recentPaths)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+            </section>
+          ) : null}
           <div className="editor-toolbar">
             <strong>{document?.path ?? "ファイルを選択してください"}</strong>
             {safePreviewAvailable ? (
               <fieldset aria-label="表示モード" className="view-mode-switch">
                 <button
                   aria-pressed={documentViewMode === "source"}
-                  onClick={() => setDocumentViewMode("source")}
+                  onClick={() => chooseDocumentViewMode("source")}
                   type="button"
                 >
                   編集
                 </button>
                 <button
                   aria-pressed={documentViewMode === "safe"}
-                  onClick={() => setDocumentViewMode("safe")}
+                  onClick={() => chooseDocumentViewMode("safe")}
                   type="button"
                 >
                   プレビュー
                 </button>
                 <button
                   aria-pressed={documentViewMode === "split"}
-                  onClick={() => setDocumentViewMode("split")}
+                  onClick={() => chooseDocumentViewMode("split")}
                   type="button"
                 >
                   分割
@@ -1947,6 +2336,11 @@ export function App({
                   : "document-workspace-single"
               }`}
               data-view-mode={documentViewMode}
+              style={
+                {
+                  "--source-pane-width": `${layoutState.splitPercent}%`,
+                } as CSSProperties
+              }
             >
               <div className="document-source-pane">
                 {documentLanguage === "markdown" && !document.readOnly ? (
@@ -1958,8 +2352,62 @@ export function App({
                 ) : null}
                 {sourceEditor}
               </div>
+              {safePreviewAvailable && documentViewMode === "split" ? (
+                <hr
+                  aria-label="編集・プレビュー幅を変更"
+                  aria-orientation="vertical"
+                  aria-valuemax={75}
+                  aria-valuemin={25}
+                  aria-valuenow={layoutState.splitPercent}
+                  className="preview-resizer"
+                  onKeyDown={(event) => {
+                    if (
+                      event.key !== "ArrowLeft" &&
+                      event.key !== "ArrowRight"
+                    ) {
+                      return;
+                    }
+                    event.preventDefault();
+                    setLayoutState((current) =>
+                      adjustSplitPercent(
+                        current,
+                        event.key === "ArrowRight" ? 5 : -5,
+                      ),
+                    );
+                  }}
+                  onPointerDown={(event) => {
+                    const workspace = event.currentTarget.parentElement;
+                    const workspaceWidth =
+                      workspace?.getBoundingClientRect().width ?? 0;
+                    if (workspaceWidth <= 0) return;
+                    event.preventDefault();
+                    event.currentTarget.setPointerCapture?.(event.pointerId);
+                    previewResizeRef.current = {
+                      startX: event.clientX,
+                      startPercent: layoutState.splitPercent,
+                      workspaceWidth,
+                    };
+                  }}
+                  tabIndex={0}
+                />
+              ) : null}
               {safePreviewAvailable ? (
-                <div className="document-preview-pane" ref={markdownPreviewRef}>
+                <div
+                  className="document-preview-pane"
+                  onScroll={(event) => {
+                    if (documentLanguage !== "markdown") return;
+                    const scrollTop = event.currentTarget.scrollTop;
+                    setWorkspace((current) =>
+                      setWorkspaceScroll(
+                        current,
+                        document.path,
+                        "preview",
+                        scrollTop,
+                      ),
+                    );
+                  }}
+                  ref={markdownPreviewRef}
+                >
                   {documentLanguage === "markdown" ? (
                     <MarkdownPreview
                       onOpenVaultFile={(path) => void openFile(path)}
@@ -1968,6 +2416,19 @@ export function App({
                     />
                   ) : (
                     <HtmlSafePreview
+                      initialScrollTop={
+                        activeWorkspaceTab?.previewScrollTop ?? 0
+                      }
+                      onScroll={(scrollTop) =>
+                        setWorkspace((current) =>
+                          setWorkspaceScroll(
+                            current,
+                            document.path,
+                            "preview",
+                            scrollTop,
+                          ),
+                        )
+                      }
                       path={document.path}
                       source={document.value}
                     />
@@ -1983,19 +2444,54 @@ export function App({
         </main>
         <aside
           className={`status-panel ${tocOpen ? "drawer-open" : ""} ${
-            tocCollapsed ? "panel-collapsed" : ""
+            layoutState.tocCollapsed ? "panel-collapsed" : ""
           }`}
           id="document-toc-panel"
         >
           <button
-            aria-expanded={!tocCollapsed}
-            onClick={() => setTocCollapsed((collapsed) => !collapsed)}
+            aria-expanded={!layoutState.tocCollapsed}
+            onClick={() =>
+              setLayoutState((current) => togglePanel(current, "toc"))
+            }
             type="button"
           >
-            {tocCollapsed ? "目次パネルを展開" : "目次パネルを折りたたむ"}
+            {layoutState.tocCollapsed
+              ? "目次パネルを展開"
+              : "目次パネルを折りたたむ"}
           </button>
-          {!tocCollapsed ? (
+          {!layoutState.tocCollapsed ? (
             <>
+              <hr
+                aria-label="目次幅を変更"
+                aria-orientation="vertical"
+                aria-valuemax={420}
+                aria-valuemin={180}
+                aria-valuenow={layoutState.tocWidth}
+                className="panel-resizer panel-resizer-toc"
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+                    return;
+                  }
+                  event.preventDefault();
+                  setLayoutState((current) =>
+                    adjustPanelWidth(
+                      current,
+                      "toc",
+                      event.key === "ArrowRight" ? 16 : -16,
+                    ),
+                  );
+                }}
+                onPointerDown={(event) => {
+                  event.preventDefault();
+                  event.currentTarget.setPointerCapture?.(event.pointerId);
+                  panelResizeRef.current = {
+                    panel: "toc",
+                    startX: event.clientX,
+                    startWidth: layoutState.tocWidth,
+                  };
+                }}
+                tabIndex={0}
+              />
               <DocumentToc
                 activeId={activeHeadingId}
                 headings={documentOutline}
