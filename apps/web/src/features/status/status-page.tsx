@@ -153,16 +153,17 @@ const availableWithLimitations: readonly Capability[] = [
     description:
       "Markdown・HTML・CSSの参照解析、SQLiteの既知参照履歴、内容確認、確認付きTrash。CSSのエスケープ表現と一部のHTML名前付き文字参照は完全には解析しない",
   },
+  {
+    label: "references pane",
+    description:
+      "TOC、未参照アセット、属性、バックリンク、外向きリンク、壊れたリンクを切り替える右ペイン。リンク関係はサーバースキャン後に更新し、最新の完了結果を全ファイル分オフライン保持する",
+  },
 ];
 
 const planned: readonly Capability[] = [
   {
     label: "link maintenance",
     description: "移動時のリンク更新と壊れたリンクの修復",
-  },
-  {
-    label: "references pane",
-    description: "バックリンク、外向きリンク、壊れたリンク、属性の右ペイン",
   },
   {
     label: "advanced Explorer operations",

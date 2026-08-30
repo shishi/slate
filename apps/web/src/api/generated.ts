@@ -168,6 +168,58 @@ export interface ScanStatusResponse {
   orphanAssets: OrphanAsset[];
 }
 
+export type DocumentReferencesResponseStatus =
+  (typeof DocumentReferencesResponseStatus)[keyof typeof DocumentReferencesResponseStatus];
+
+export const DocumentReferencesResponseStatus = {
+  idle: "idle",
+  running: "running",
+  complete: "complete",
+} as const;
+
+export type DocumentLinkKind =
+  (typeof DocumentLinkKind)[keyof typeof DocumentLinkKind];
+
+export const DocumentLinkKind = {
+  wiki: "wiki",
+  markdown: "markdown",
+  html: "html",
+  css: "css",
+} as const;
+
+export interface DocumentLink {
+  kind: DocumentLinkKind;
+  sourcePath: string;
+  rawTarget: string;
+  targetPath?: string;
+  /** @exclusiveMinimum 0 */
+  occurrences: number;
+}
+
+export interface DocumentReferencesResponse {
+  path: string;
+  status: DocumentReferencesResponseStatus;
+  analysisComplete: boolean;
+  outgoing: DocumentLink[];
+  backlinks: DocumentLink[];
+  broken: DocumentLink[];
+}
+
+export type DocumentReferenceIndexResponseStatus =
+  (typeof DocumentReferenceIndexResponseStatus)[keyof typeof DocumentReferenceIndexResponseStatus];
+
+export const DocumentReferenceIndexResponseStatus = {
+  idle: "idle",
+  running: "running",
+  complete: "complete",
+} as const;
+
+export interface DocumentReferenceIndexResponse {
+  status: DocumentReferenceIndexResponseStatus;
+  analysisComplete: boolean;
+  documents: DocumentReferencesResponse[];
+}
+
 export type OperationResultKind =
   (typeof OperationResultKind)[keyof typeof OperationResultKind];
 
@@ -319,6 +371,13 @@ export type GetApiV1FilesParams = {
 };
 
 export type GetApiV1ContentParams = {
+  /**
+   * @minLength 1
+   */
+  path: string;
+};
+
+export type GetApiV1ReferencesParams = {
   /**
    * @minLength 1
    */
@@ -660,6 +719,102 @@ export const postApiV1Scan = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1ScanResponse;
+};
+
+export type getApiV1ReferencesResponse200 = {
+  data: DocumentReferencesResponse;
+  status: 200;
+};
+
+export type getApiV1ReferencesResponse400 = {
+  data: VaultErrorResponse;
+  status: 400;
+};
+
+export type getApiV1ReferencesResponseSuccess =
+  getApiV1ReferencesResponse200 & {
+    headers: Headers;
+  };
+export type getApiV1ReferencesResponseError = getApiV1ReferencesResponse400 & {
+  headers: Headers;
+};
+
+export type getApiV1ReferencesResponse =
+  | getApiV1ReferencesResponseSuccess
+  | getApiV1ReferencesResponseError;
+
+export const getGetApiV1ReferencesUrl = (params: GetApiV1ReferencesParams) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/references?${stringifiedParams}`
+    : `/api/v1/references`;
+};
+
+export const getApiV1References = async (
+  params: GetApiV1ReferencesParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1ReferencesResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1ReferencesUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1ReferencesResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1ReferencesResponse;
+};
+
+export type getApiV1ReferenceIndexResponse200 = {
+  data: DocumentReferenceIndexResponse;
+  status: 200;
+};
+
+export type getApiV1ReferenceIndexResponseSuccess =
+  getApiV1ReferenceIndexResponse200 & {
+    headers: Headers;
+  };
+
+export type getApiV1ReferenceIndexResponse =
+  getApiV1ReferenceIndexResponseSuccess;
+
+export const getGetApiV1ReferenceIndexUrl = () => {
+  return `/api/v1/reference-index`;
+};
+
+export const getApiV1ReferenceIndex = async (
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1ReferenceIndexResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1ReferenceIndexUrl(), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1ReferenceIndexResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1ReferenceIndexResponse;
 };
 
 export type postApiV1OperationsSaveResponse200 = {

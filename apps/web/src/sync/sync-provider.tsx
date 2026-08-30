@@ -8,6 +8,9 @@ import {
 } from "react";
 import { NetworkError } from "../api/client";
 import type {
+  DocumentLink,
+  DocumentReferenceIndexResponse,
+  DocumentReferencesResponse,
   OperationResult,
   VaultFileResponse,
   VaultTreeResponse,
@@ -93,6 +96,86 @@ const SyncContext = createContext<SyncServices | null>(null);
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const MAX_AUTOMATIC_SYNCHRONIZATION_PASSES = 2;
+
+function documentReferencesCacheKey(
+  path: string,
+): `documentReferences:${string}` {
+  return `documentReferences:${encodeURIComponent(path)}`;
+}
+
+function isDocumentLink(value: unknown): value is DocumentLink {
+  if (!value || typeof value !== "object") return false;
+  const link = value as Record<string, unknown>;
+  return (
+    (link.kind === "wiki" ||
+      link.kind === "markdown" ||
+      link.kind === "html" ||
+      link.kind === "css") &&
+    typeof link.sourcePath === "string" &&
+    typeof link.rawTarget === "string" &&
+    (link.targetPath === undefined || typeof link.targetPath === "string") &&
+    typeof link.occurrences === "number" &&
+    Number.isInteger(link.occurrences) &&
+    link.occurrences > 0
+  );
+}
+
+function parseCachedDocumentReferences(
+  value: string,
+  path: string,
+): DocumentReferencesResponse | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object") return undefined;
+  const references = parsed as Record<string, unknown>;
+  return references.path === path &&
+    references.status === "complete" &&
+    typeof references.analysisComplete === "boolean" &&
+    Array.isArray(references.outgoing) &&
+    references.outgoing.every(isDocumentLink) &&
+    Array.isArray(references.backlinks) &&
+    references.backlinks.every(isDocumentLink) &&
+    Array.isArray(references.broken) &&
+    references.broken.every(isDocumentLink)
+    ? (parsed as DocumentReferencesResponse)
+    : undefined;
+}
+
+async function cachedDocumentReferences(
+  database: SlateDatabase,
+  path: string,
+): Promise<DocumentReferencesResponse | undefined> {
+  const key = documentReferencesCacheKey(path);
+  const record = await database.get("settings", key);
+  return record?.key === key && typeof record.value === "string"
+    ? parseCachedDocumentReferences(record.value, path)
+    : undefined;
+}
+
+async function cacheDocumentReferenceIndex(
+  database: SlateDatabase,
+  index: DocumentReferenceIndexResponse,
+): Promise<void> {
+  if (index.status !== "complete") return;
+  const transaction = database.transaction("settings", "readwrite");
+  const existing = await transaction.store.getAll();
+  await Promise.all([
+    ...existing
+      .filter((record) => record.key.startsWith("documentReferences:"))
+      .map((record) => transaction.store.delete(record.key)),
+    ...index.documents.map((references) =>
+      transaction.store.put({
+        key: documentReferencesCacheKey(references.path),
+        value: JSON.stringify(references),
+      }),
+    ),
+  ]);
+  await transaction.done;
+}
 
 async function staleMutationRecoveries(
   database: SlateDatabase,
@@ -881,8 +964,61 @@ export function createOfflineApi(
   queue: DraftQueue,
   mutationGate: BrowserMutationGate = createBrowserMutationGate(),
 ): BrowserApi {
+  let referenceScanGeneration = 0;
+  let referenceIndexCachedForCurrentScan = false;
+  let referenceIndexCache: Promise<void> | null = null;
+  const cacheCurrentReferenceIndex = async (): Promise<void> => {
+    if (referenceIndexCachedForCurrentScan) return;
+    if (referenceIndexCache) {
+      await referenceIndexCache;
+      if (referenceIndexCachedForCurrentScan) return;
+      return cacheCurrentReferenceIndex();
+    }
+    const generation = referenceScanGeneration;
+    const caching = (async () => {
+      const index = await remote.getReferenceIndex();
+      if (index.status !== "complete") return;
+      await cacheDocumentReferenceIndex(database, index);
+      if (generation === referenceScanGeneration) {
+        referenceIndexCachedForCurrentScan = true;
+      }
+    })();
+    referenceIndexCache = caching;
+    try {
+      await caching;
+    } finally {
+      if (referenceIndexCache === caching) referenceIndexCache = null;
+    }
+  };
   return {
     ...remote,
+    getScanStatus: async () => {
+      const status = await remote.getScanStatus();
+      if (status.status === "complete") {
+        try {
+          await cacheCurrentReferenceIndex();
+        } catch {
+          // The scanner status remains usable if secondary caching fails.
+        }
+      } else {
+        referenceScanGeneration += 1;
+        referenceIndexCachedForCurrentScan = false;
+      }
+      return status;
+    },
+    startScan: async () => {
+      referenceScanGeneration += 1;
+      referenceIndexCachedForCurrentScan = false;
+      const status = await remote.startScan();
+      if (status.status === "complete") {
+        try {
+          await cacheCurrentReferenceIndex();
+        } catch {
+          // The scan result remains usable if secondary caching fails.
+        }
+      }
+      return status;
+    },
     getTree: async () => {
       await reconcileMoveIntents(remote, database, vault, mutationGate);
       await engine.resumeAfterMoveRecovery();
@@ -931,6 +1067,28 @@ export function createOfflineApi(
           newline: "lf",
         };
       }
+    },
+    getReferences: async (path) => {
+      let references: DocumentReferencesResponse;
+      try {
+        references = await remote.getReferences(path);
+      } catch (error) {
+        if (!(error instanceof NetworkError)) throw error;
+        const cached = await cachedDocumentReferences(database, path);
+        if (cached) return cached;
+        throw error;
+      }
+      if (references.status === "complete") {
+        try {
+          await database.put("settings", {
+            key: documentReferencesCacheKey(path),
+            value: JSON.stringify(references),
+          });
+        } catch {
+          // A secondary cache failure must not hide a successful server read.
+        }
+      }
+      return references;
     },
     saveText: async (request) => {
       await queue.flush();

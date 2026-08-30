@@ -37,7 +37,6 @@ const available = [
 
 const planned = [
   "link maintenance",
-  "references pane",
   "advanced Explorer operations",
   "symlink entries",
   "Trash restore and manual purge",
@@ -97,6 +96,7 @@ const availableWithLimitations = [
   "local replica storage",
   "online attachments",
   "orphan asset detection",
+  "references pane",
 ] as const;
 
 const expectedByCategory = [

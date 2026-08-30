@@ -288,6 +288,111 @@
           "lastSeenAt"
         ]
       },
+      "DocumentReferencesResponse": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "complete"
+            ]
+          },
+          "analysisComplete": {
+            "type": "boolean"
+          },
+          "outgoing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentLink"
+            }
+          },
+          "backlinks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentLink"
+            }
+          },
+          "broken": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentLink"
+            }
+          }
+        },
+        "required": [
+          "path",
+          "status",
+          "analysisComplete",
+          "outgoing",
+          "backlinks",
+          "broken"
+        ]
+      },
+      "DocumentLink": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "wiki",
+              "markdown",
+              "html",
+              "css"
+            ]
+          },
+          "sourcePath": {
+            "type": "string"
+          },
+          "rawTarget": {
+            "type": "string"
+          },
+          "targetPath": {
+            "type": "string"
+          },
+          "occurrences": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          }
+        },
+        "required": [
+          "kind",
+          "sourcePath",
+          "rawTarget",
+          "occurrences"
+        ]
+      },
+      "DocumentReferenceIndexResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "complete"
+            ]
+          },
+          "analysisComplete": {
+            "type": "boolean"
+          },
+          "documents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentReferencesResponse"
+            }
+          }
+        },
+        "required": [
+          "status",
+          "analysisComplete",
+          "documents"
+        ]
+      },
       "OperationResult": {
         "type": "object",
         "properties": {
@@ -799,6 +904,59 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VaultErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/references": {
+      "get": {
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true,
+            "name": "path",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Outgoing, incoming, and broken Vault references for a file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentReferencesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Vault path",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/reference-index": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Complete per-file reference snapshot from the last scan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentReferenceIndexResponse"
                 }
               }
             }

@@ -179,7 +179,7 @@ select:focus-visible,
 
 .right-pane-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0.25rem;
   margin-block-start: 0.75rem;
 }
@@ -201,6 +201,80 @@ select:focus-visible,
 
 .orphan-assets-pane {
   margin-block-start: 1rem;
+}
+
+.document-references-pane {
+  margin-block-start: 1rem;
+}
+
+.document-references-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.document-references-heading h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.reference-view-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.25rem;
+  min-inline-size: 0;
+  border: 0;
+  margin-block: 0.75rem;
+  padding: 0;
+}
+
+.reference-view-tabs button {
+  min-inline-size: 0;
+  border: 1px solid var(--border);
+  padding: 0.35rem 0.2rem;
+  overflow-wrap: anywhere;
+  background: transparent;
+  color: var(--muted);
+}
+
+.reference-view-tabs button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text);
+}
+
+.document-reference-list {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.document-reference-list button,
+.document-reference-list-broken li {
+  display: grid;
+  width: 100%;
+  gap: 0.2rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  padding: 0.5rem;
+  overflow-wrap: anywhere;
+  background: var(--background);
+  color: var(--text);
+  text-align: start;
+}
+
+.document-reference-list small,
+.reference-analysis-warning {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.document-reference-list-broken code {
+  color: var(--danger);
+  white-space: pre-wrap;
 }
 
 .orphan-assets-pane h2 {

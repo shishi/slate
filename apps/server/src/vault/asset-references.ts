@@ -7,6 +7,13 @@ export type ReferenceSource = {
   source: string;
 };
 
+export type VaultReferenceSyntax = "wiki" | "markdown" | "html" | "css";
+
+export type VaultReferenceCandidate = {
+  kind: VaultReferenceSyntax;
+  rawTarget: string;
+};
+
 function decodeHtml(value: string): string {
   return value.replace(
     /&(?:#(\d+)|#x([\da-f]+)|amp|quot|apos|lt|gt);/gi,
@@ -131,10 +138,55 @@ function markdownReferences(source: string): string[] {
       /^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:<([^>\r\n]+)>|([^\s]+))/gm,
     ),
   ].map((match) => decodeMarkdownDestination(match[1] ?? match[2] ?? ""));
-  const wiki = [
-    ...source.matchAll(/!?\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g),
-  ].map((match) => match[1]?.trim() ?? "");
-  return [...inline, ...definitions, ...wiki];
+  return [...inline, ...definitions];
+}
+
+function wikiReferences(source: string): string[] {
+  return [...source.matchAll(/!?\[\[([^\]\n]+)\]\]/g)].flatMap((match) => {
+    const matchIndex = match.index ?? 0;
+    let precedingBackslashes = 0;
+    for (
+      let index = matchIndex - 1;
+      index >= 0 && source[index] === "\\";
+      index -= 1
+    ) {
+      precedingBackslashes += 1;
+    }
+    if (precedingBackslashes % 2 === 1) return [];
+    const body = match[1] ?? "";
+    if (
+      body.includes("\\") ||
+      [...body].some((character) => {
+        const codePoint = character.codePointAt(0) ?? 0;
+        return codePoint <= 0x1f || codePoint === 0x7f;
+      })
+    ) {
+      return [];
+    }
+    const aliasSeparator = body.indexOf("|");
+    const rawTarget = (
+      aliasSeparator >= 0 ? body.slice(0, aliasSeparator) : body
+    ).trim();
+    if (aliasSeparator >= 0 && !body.slice(aliasSeparator + 1).trim())
+      return [];
+    const headingSeparator = rawTarget.indexOf("#");
+    const target = (
+      headingSeparator >= 0 ? rawTarget.slice(0, headingSeparator) : rawTarget
+    ).trim();
+    const heading =
+      headingSeparator >= 0 ? rawTarget.slice(headingSeparator + 1).trim() : "";
+    if ((!target && !heading) || (headingSeparator >= 0 && !heading)) return [];
+    return [target];
+  });
+}
+
+export function extractWikiReferenceCandidates(
+  source: string,
+): VaultReferenceCandidate[] {
+  return wikiReferences(source).map((rawTarget) => ({
+    kind: "wiki",
+    rawTarget,
+  }));
 }
 
 function htmlReferences(source: string): string[] {
@@ -172,15 +224,28 @@ function cssReferences(source: string): string[] {
   return [...urls, ...imports];
 }
 
-function extractedReferences(input: ReferenceSource): string[] {
-  if (input.kind === "css") return cssReferences(input.source);
+export function extractVaultReferenceCandidates(
+  input: ReferenceSource,
+): VaultReferenceCandidate[] {
+  const withKind = (
+    kind: VaultReferenceSyntax,
+    references: readonly string[],
+  ): VaultReferenceCandidate[] =>
+    references.map((rawTarget) => ({ kind, rawTarget }));
+  if (input.kind === "css") {
+    return withKind("css", cssReferences(input.source));
+  }
   if (input.kind === "html") {
-    return [...htmlReferences(input.source), ...cssReferences(input.source)];
+    return [
+      ...withKind("html", htmlReferences(input.source)),
+      ...withKind("css", cssReferences(input.source)),
+    ];
   }
   return [
-    ...markdownReferences(input.source),
-    ...htmlReferences(input.source),
-    ...cssReferences(input.source),
+    ...withKind("markdown", markdownReferences(input.source)),
+    ...extractWikiReferenceCandidates(input.source),
+    ...withKind("html", htmlReferences(input.source)),
+    ...withKind("css", cssReferences(input.source)),
   ];
 }
 
@@ -208,8 +273,8 @@ export function resolveVaultReferences(
   existingPaths: ReadonlySet<string>,
 ): string[] {
   const resolved = new Set<string>();
-  for (const reference of extractedReferences(input)) {
-    const clean = cleanReference(reference);
+  for (const reference of extractVaultReferenceCandidates(input)) {
+    const clean = cleanReference(reference.rawTarget);
     if (!clean) continue;
     const combined = resolve("/", dirname(input.path), clean);
     const exact = relative("/", combined).split(sep).join("/");

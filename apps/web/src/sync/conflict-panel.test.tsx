@@ -88,6 +88,19 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       orphanAnalysisComplete: true,
       orphanAssets: [],
     }),
+    getReferences: async (path) => ({
+      path,
+      status: "complete",
+      analysisComplete: true,
+      outgoing: [],
+      backlinks: [],
+      broken: [],
+    }),
+    getReferenceIndex: async () => ({
+      status: "complete",
+      analysisComplete: true,
+      documents: [],
+    }),
     saveText,
     createFile: async (request) => ({
       operationId: request.operationId,

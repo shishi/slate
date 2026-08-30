@@ -96,6 +96,10 @@ export type SettingRecord =
   | {
       key: "mutationEpoch";
       value: number;
+    }
+  | {
+      key: `documentReferences:${string}`;
+      value: string;
     };
 
 export type MoveRedirectMapping = {

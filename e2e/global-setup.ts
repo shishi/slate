@@ -142,6 +142,18 @@ export default async function globalSetup(): Promise<void> {
     "# Attachment fixture\n\nAttach files below.\n",
   );
   await writeFile(
+    resolve(vaultRoot, "references.md"),
+    "# Reference fixture\n\n[[reference-target]]\n\n[[missing-target]]\n",
+  );
+  await writeFile(
+    resolve(vaultRoot, "reference-source.md"),
+    "# Reference source\n\n[Current](references.md)\n",
+  );
+  await writeFile(
+    resolve(vaultRoot, "reference-target.md"),
+    "# Reference target\n",
+  );
+  await writeFile(
     resolve(vaultRoot, "obsidian.md"),
     [
       "# Obsidian fixture",

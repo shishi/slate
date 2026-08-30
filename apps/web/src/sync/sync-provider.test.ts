@@ -2,7 +2,7 @@
 
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { browserApi, NetworkError } from "../api/client";
+import { ApiError, browserApi, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
 import { registerDraftMutationClaim } from "../storage/browser-mutation";
 import {
@@ -113,6 +113,116 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("persists completed document references for an offline reload", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const references = {
+      path: "note.md",
+      status: "complete" as const,
+      analysisComplete: true,
+      outgoing: [
+        {
+          kind: "wiki" as const,
+          sourcePath: "note.md",
+          rawTarget: "target",
+          targetPath: "target.md",
+          occurrences: 1,
+        },
+      ],
+      backlinks: [],
+      broken: [],
+    };
+    const unopenedReferences = {
+      ...references,
+      path: "unopened.md",
+      outgoing: [],
+      backlinks: references.outgoing,
+    };
+    const getReferenceIndex = vi.fn(async () => ({
+      status: "complete" as const,
+      analysisComplete: true,
+      documents:
+        getReferenceIndex.mock.calls.length === 1
+          ? [references, unopenedReferences]
+          : [references],
+    }));
+    const onlineRemote = {
+      getReferences: async () => references,
+      getScanStatus: async () => ({ status: "complete" as const }),
+      getReferenceIndex,
+      startScan: async () => ({ status: "running" as const }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(onlineRemote),
+      requestPersistence: async () => true,
+    });
+    const onlineApi = createOfflineApi(
+      onlineRemote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await expect(onlineApi.getReferences("note.md")).resolves.toEqual(
+      references,
+    );
+    await onlineApi.getScanStatus();
+    await onlineApi.getScanStatus();
+    expect(getReferenceIndex).toHaveBeenCalledOnce();
+
+    const offlineRemote = {
+      getReferences: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+    } as unknown as BrowserApi;
+    const reloadedOfflineApi = createOfflineApi(
+      offlineRemote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(reloadedOfflineApi.getReferences("note.md")).resolves.toEqual(
+      references,
+    );
+    await expect(
+      reloadedOfflineApi.getReferences("unopened.md"),
+    ).resolves.toEqual(unopenedReferences);
+
+    await onlineApi.startScan();
+    await onlineApi.getScanStatus();
+    expect(getReferenceIndex).toHaveBeenCalledTimes(2);
+    await expect(
+      reloadedOfflineApi.getReferences("unopened.md"),
+    ).rejects.toThrow("network_request_failed");
+    await expect(reloadedOfflineApi.getReferences("note.md")).resolves.toEqual(
+      references,
+    );
+    await expect(
+      reloadedOfflineApi.getReferences("uncached.md"),
+    ).rejects.toThrow("network_request_failed");
+
+    const rejectedRemote = {
+      getReferences: async () => {
+        throw new ApiError(500, "reference_scan_failed");
+      },
+    } as unknown as BrowserApi;
+    const rejectedApi = createOfflineApi(
+      rejectedRemote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await expect(rejectedApi.getReferences("note.md")).rejects.toMatchObject({
+      status: 500,
+      code: "reference_scan_failed",
+    });
+  });
+
   test("does not let an old same-ID save retire a replacement queued while remote work is in flight", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

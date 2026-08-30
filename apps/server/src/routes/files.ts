@@ -1,6 +1,7 @@
 import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 import { VaultError } from "../domain/errors";
+import { validateVaultPath } from "../domain/path-policy";
 import type { VaultReader } from "../vault/vault-reader";
 import type { VaultScanner } from "../vault/vault-scanner";
 
@@ -66,6 +67,32 @@ const scanState = z
     orphanAssets: z.array(orphanAsset),
   })
   .openapi("ScanStatusResponse");
+const documentLink = z
+  .object({
+    kind: z.enum(["wiki", "markdown", "html", "css"]),
+    sourcePath: z.string(),
+    rawTarget: z.string(),
+    targetPath: z.string().optional(),
+    occurrences: z.number().int().positive(),
+  })
+  .openapi("DocumentLink");
+const documentReferences = z
+  .object({
+    path: z.string(),
+    status: z.enum(["idle", "running", "complete"]),
+    analysisComplete: z.boolean(),
+    outgoing: z.array(documentLink),
+    backlinks: z.array(documentLink),
+    broken: z.array(documentLink),
+  })
+  .openapi("DocumentReferencesResponse");
+const documentReferenceIndex = z
+  .object({
+    status: z.enum(["idle", "running", "complete"]),
+    analysisComplete: z.boolean(),
+    documents: z.array(documentReferences),
+  })
+  .openapi("DocumentReferenceIndexResponse");
 
 const treeRoute = createRoute({
   method: "get",
@@ -160,6 +187,31 @@ const scanRoute = createRoute({
     409: {
       content: { "application/json": { schema: errorResponse } },
       description: "A scan is already running",
+    },
+  },
+});
+const referencesRoute = createRoute({
+  method: "get",
+  path: "/api/v1/references",
+  request: { query: pathQuery },
+  responses: {
+    200: {
+      content: { "application/json": { schema: documentReferences } },
+      description: "Outgoing, incoming, and broken Vault references for a file",
+    },
+    400: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Invalid Vault path",
+    },
+  },
+});
+const referenceIndexRoute = createRoute({
+  method: "get",
+  path: "/api/v1/reference-index",
+  responses: {
+    200: {
+      content: { "application/json": { schema: documentReferenceIndex } },
+      description: "Complete per-file reference snapshot from the last scan",
     },
   },
 });
@@ -288,6 +340,12 @@ export function registerVaultScanRoutes(
   app: OpenAPIHono,
   scanner: VaultScanner,
 ): void {
+  app.use("/api/v1/references", async (context, next) => {
+    if (!context.req.query("path")) {
+      return context.json({ code: "invalid_vault_path" }, 400);
+    }
+    await next();
+  });
   app.openapi(scanStatusRoute, (context) => context.json(scanner.state, 200));
   app.openapi(scanRoute, (context) => {
     if (scanner.state.status === "running") {
@@ -296,4 +354,15 @@ export function registerVaultScanRoutes(
     void scanner.start();
     return context.json(scanner.state, 202);
   });
+  app.openapi(referencesRoute, (context) => {
+    try {
+      const path = validateVaultPath(context.req.valid("query").path);
+      return context.json(scanner.referencesFor(path), 200);
+    } catch {
+      return context.json({ code: "invalid_vault_path" }, 400);
+    }
+  });
+  app.openapi(referenceIndexRoute, (context) =>
+    context.json(scanner.referenceIndex(), 200),
+  );
 }

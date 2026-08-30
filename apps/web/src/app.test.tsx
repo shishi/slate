@@ -75,6 +75,19 @@ function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
     }),
     getScanStatus: async () => ({ ...scan, status: "complete" }),
     startScan: async () => ({ ...scan, status: "complete" }),
+    getReferences: async (path) => ({
+      path,
+      status: "complete",
+      analysisComplete: true,
+      outgoing: [],
+      backlinks: [],
+      broken: [],
+    }),
+    getReferenceIndex: async () => ({
+      status: "complete",
+      analysisComplete: true,
+      documents: [],
+    }),
     saveText: async (request) =>
       operationResult(request.operationId, "save", request.path, "saved"),
     createFile: async (request) =>
@@ -1021,6 +1034,7 @@ describe("App", () => {
     let saveCount = 0;
     let noteReadCount = 0;
     const api: BrowserApi = {
+      ...createApi(),
       getTree: async () => tree,
       readFile: async (path) => {
         if (path === "notes/day.md") {
@@ -1252,6 +1266,7 @@ describe("App", () => {
       | ((result: ReturnType<typeof operationResult>) => void)
       | undefined;
     const api: BrowserApi = {
+      ...createApi(),
       getTree: async () => tree,
       readFile: async () => ({
         kind: "text",
@@ -1668,6 +1683,7 @@ describe("App", () => {
     vi.useFakeTimers();
     const requests: Parameters<BrowserApi["saveText"]>[0][] = [];
     const api: BrowserApi = {
+      ...createApi(),
       getTree: async () => tree,
       readFile: async (path) => ({
         kind: "text",
@@ -1743,6 +1759,7 @@ describe("App", () => {
       | ((file: Awaited<ReturnType<BrowserApi["readFile"]>>) => void)
       | undefined;
     const api: BrowserApi = {
+      ...createApi(),
       getTree: async () => tree,
       readFile: (path) => {
         if (path === "note.md") {
@@ -1865,6 +1882,7 @@ describe("App", () => {
     const mutations: Array<{ kind: string; request: { operationId: string } }> =
       [];
     const api: BrowserApi = {
+      ...createApi(),
       getTree: async () => tree,
       readFile: async () => ({
         kind: "text",
@@ -2435,6 +2453,7 @@ describe("App", () => {
 
   test("keeps the loaded tree usable when scan status is unavailable", async () => {
     const api: BrowserApi = {
+      ...createApi(),
       getTree: async () => tree,
       readFile: async () => ({
         kind: "text",
@@ -2890,6 +2909,7 @@ describe("App", () => {
     vi.useFakeTimers();
     let polls = 0;
     const api: BrowserApi = {
+      ...createApi(),
       getTree: async () => tree,
       readFile: async () => ({
         kind: "text",
@@ -4676,8 +4696,9 @@ describe("App", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
 
+    const dialog = await screen.findByRole("dialog");
     expect(
-      await screen.findByText(
+      within(dialog).getByText(
         "_assets/wait.png を物理削除せず Trash へ移動します。",
       ),
     ).toBeVisible();
@@ -5013,15 +5034,20 @@ describe("App", () => {
       name: "未参照アセット 0",
     });
     const propertiesTab = screen.getByRole("tab", { name: "属性" });
+    const linksTab = screen.getByRole("tab", { name: "リンク" });
     expect(tocTab).toHaveAttribute("tabindex", "0");
     expect(orphanTab).toHaveAttribute("tabindex", "-1");
     expect(propertiesTab).toHaveAttribute("tabindex", "-1");
+    expect(linksTab).toHaveAttribute("tabindex", "-1");
 
     tocTab.focus();
     fireEvent.keyDown(tocTab, { key: "ArrowRight" });
     expect(orphanTab).toHaveFocus();
     expect(orphanTab).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(orphanTab, { key: "End" });
+    expect(linksTab).toHaveFocus();
+    expect(linksTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(linksTab, { key: "ArrowLeft" });
     expect(propertiesTab).toHaveFocus();
     expect(propertiesTab).toHaveAttribute("aria-selected", "true");
     expect(propertiesTab).toHaveAttribute(
@@ -5066,6 +5092,359 @@ describe("App", () => {
     expect(screen.getByRole("textbox", { name: "新しい属性名" })).toHaveValue(
       "draft-property",
     );
+  });
+
+  test("loads link relationships for the active document and opens linked files", async () => {
+    const getReferences = vi.fn(async (path: string) => ({
+      path,
+      status: "complete" as const,
+      analysisComplete: true,
+      outgoing:
+        path === "note.md"
+          ? [
+              {
+                kind: "wiki" as const,
+                sourcePath: "note.md",
+                rawTarget: "day",
+                targetPath: "notes/day.md",
+                occurrences: 1,
+              },
+            ]
+          : [],
+      backlinks: [],
+      broken: [],
+    }));
+    const readFile = vi.fn(createApi().readFile);
+    render(<App api={createApi({ getReferences, readFile })} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
+    fireEvent.click(screen.getByRole("button", { name: "notes/day.md" }));
+
+    await waitFor(() => expect(readFile).toHaveBeenCalledWith("notes/day.md"));
+    await waitFor(() =>
+      expect(getReferences).toHaveBeenCalledWith("notes/day.md"),
+    );
+  });
+
+  test("does not replace current link relationships with a late response for the previous document", async () => {
+    const first =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["getReferences"]>>>();
+    const getReferences = vi.fn((path: string) =>
+      path === "note.md"
+        ? first.promise
+        : Promise.resolve({
+            path,
+            status: "complete" as const,
+            analysisComplete: true,
+            outgoing: [
+              {
+                kind: "wiki" as const,
+                sourcePath: path,
+                rawTarget: "note",
+                targetPath: "note.md",
+                occurrences: 1,
+              },
+            ],
+            backlinks: [],
+            broken: [],
+          }),
+    );
+    render(<App api={createApi({ getReferences })} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await waitFor(() =>
+      expect(getReferences).toHaveBeenCalledWith("notes/day.md"),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "note.md" })).toBeVisible(),
+    );
+
+    first.resolve({
+      path: "note.md",
+      status: "complete",
+      analysisComplete: true,
+      outgoing: [
+        {
+          kind: "wiki",
+          sourcePath: "note.md",
+          rawTarget: "stale",
+          targetPath: "stale.md",
+          occurrences: 1,
+        },
+      ],
+      backlinks: [],
+      broken: [],
+    });
+    await settleEffects();
+
+    expect(screen.queryByRole("button", { name: "stale.md" })).toBeNull();
+    expect(screen.getByRole("button", { name: "note.md" })).toBeVisible();
+  });
+
+  test("clears loaded link relationships after closing the final document", async () => {
+    const getReferences = vi.fn(async (path: string) => ({
+      path,
+      status: "complete" as const,
+      analysisComplete: true,
+      outgoing: [
+        {
+          kind: "wiki" as const,
+          sourcePath: path,
+          rawTarget: "stale",
+          targetPath: "stale.md",
+          occurrences: 1,
+        },
+      ],
+      backlinks: [],
+      broken: [],
+    }));
+    render(<App api={createApi({ getReferences })} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "stale.md" })).toBeVisible(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "note.md を閉じる" }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("リンク関係を確認するファイルを開いてください。"),
+      ).toBeVisible(),
+    );
+    expect(screen.queryByRole("button", { name: "stale.md" })).toBeNull();
+  });
+
+  test("ignores an in-flight link response after closing the final document", async () => {
+    const response =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["getReferences"]>>>();
+    render(
+      <App
+        api={createApi({
+          getReferences: () => response.promise,
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("button", { name: "note.md を閉じる" }));
+    await waitFor(() =>
+      expect(
+        screen.getByText("リンク関係を確認するファイルを開いてください。"),
+      ).toBeVisible(),
+    );
+
+    response.resolve({
+      path: "note.md",
+      status: "complete",
+      analysisComplete: true,
+      outgoing: [
+        {
+          kind: "wiki",
+          sourcePath: "note.md",
+          rawTarget: "stale",
+          targetPath: "stale.md",
+          occurrences: 1,
+        },
+      ],
+      backlinks: [],
+      broken: [],
+    });
+    await settleEffects();
+
+    expect(screen.queryByRole("button", { name: "stale.md" })).toBeNull();
+    expect(
+      screen.getByText("リンク関係を確認するファイルを開いてください。"),
+    ).toBeVisible();
+  });
+
+  test("loads document references even when scan status is unavailable", async () => {
+    const getReferences = vi.fn(createApi().getReferences);
+    render(
+      <App
+        api={createApi({
+          getReferences,
+          getScanStatus: async () => {
+            throw new Error("scanner unavailable");
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+
+    await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
+  });
+
+  test("reloads document references once after a manual rescan", async () => {
+    const completeScan = { ...scan, status: "complete" as const };
+    const getReferences = vi.fn(createApi().getReferences);
+    const manualScan =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["startScan"]>>>();
+    const startScan = vi.fn(() =>
+      startScan.mock.calls.length === 1
+        ? Promise.resolve({ ...completeScan })
+        : manualScan.promise,
+    );
+    render(
+      <App
+        api={createApi({
+          getReferences,
+          getScanStatus: async () => completeScan,
+          startScan,
+        })}
+      />,
+    );
+    await settleEffects();
+    await waitFor(() => expect(startScan).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
+    getReferences.mockClear();
+
+    fireEvent.click(screen.getByRole("button", { name: "再スキャン" }));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("region", { name: "リンク関係" })).getByRole(
+          "status",
+        ),
+      ).toHaveTextContent(
+        "再スキャン中です。表示中のリンク関係は前回の結果です。",
+      ),
+    );
+    expect(getReferences).not.toHaveBeenCalled();
+
+    manualScan.resolve({ ...completeScan });
+
+    await waitFor(() => expect(getReferences).toHaveBeenCalled());
+    await settleEffects();
+    expect(getReferences).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not rescan document references when draft flushing fails", async () => {
+    const completeScan = { ...scan, status: "complete" as const };
+    const startScan = vi.fn(async () => completeScan);
+    const flushDrafts = vi.fn(async () => {
+      throw new Error("draft flush failed");
+    });
+    render(
+      <App
+        api={createApi({
+          getScanStatus: async () => completeScan,
+          startScan,
+        })}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts,
+        }}
+      />,
+    );
+    await settleEffects();
+    await waitFor(() => expect(startScan).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    await screen.findByText("外向きリンクはありません");
+
+    fireEvent.click(screen.getByRole("button", { name: "再スキャン" }));
+
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("region", { name: "リンク関係" })).getByRole(
+          "alert",
+        ),
+      ).toHaveTextContent(
+        "編集中のファイルを保存できないため、リンク関係を更新できません。",
+      ),
+    );
+    expect(flushDrafts).toHaveBeenCalledOnce();
+    expect(startScan).toHaveBeenCalledOnce();
+  });
+
+  test("does not rescan document references while autosave is temporarily disabled", async () => {
+    const completeScan = { ...scan, status: "complete" as const };
+    const startScan = vi.fn(async () => completeScan);
+    const recovery = Promise.withResolvers<{
+      path: string;
+      content: string;
+      revision: string;
+    }>();
+    const recoverStaleMutation = vi.fn(() => recovery.promise);
+    render(
+      <App
+        api={createApi({
+          getScanStatus: async () => completeScan,
+          startScan,
+        })}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          recoverStaleMutation,
+          staleRecoveries: [
+            {
+              claimId: "draft:note.md",
+              kind: "draft",
+              requestedPath: "note.md",
+              effectivePath: "note.md",
+              content: "recoverable edit",
+              updatedAt: 1,
+            },
+          ],
+        }}
+      />,
+    );
+    await settleEffects();
+    await waitFor(() => expect(startScan).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(
+      screen.getByRole("button", { name: "現在のファイルへ再適用" }),
+    );
+    await waitFor(() => expect(recoverStaleMutation).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "現在のファイルへ再適用" }),
+      ).toBeDisabled(),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    await screen.findByText("外向きリンクはありません");
+
+    fireEvent.click(screen.getByRole("button", { name: "再スキャン" }));
+
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("region", { name: "リンク関係" })).getByRole(
+          "alert",
+        ),
+      ).toHaveTextContent(
+        "編集中のファイルを保存できないため、リンク関係を更新できません。",
+      ),
+    );
+    expect(startScan).toHaveBeenCalledOnce();
+
+    recovery.resolve({
+      path: "note.md",
+      content: "recoverable edit",
+      revision: "recovered-revision",
+    });
+    await settleEffects();
   });
 
   test("routes one property edit through the existing draft and autosave path without remounting CodeMirror", async () => {

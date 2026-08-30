@@ -11,6 +11,8 @@ import {
 import type {
   CreateDirectoryRequest,
   CreateFileRequest,
+  DocumentReferenceIndexResponse,
+  DocumentReferencesResponse,
   DuplicateEntryRequest,
   MoveEntryRequest,
   OperationResult,
@@ -37,6 +39,7 @@ import {
 import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { MarkdownProperties } from "./features/properties/markdown-properties";
+import { DocumentReferencesPane } from "./features/references/document-references-pane";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
 import { FileInfoViewer, MediaViewer } from "./features/viewers/media-viewer";
@@ -91,6 +94,8 @@ export type BrowserApi = {
   readFile: (path: string) => Promise<VaultFileResponse>;
   getScanStatus: () => Promise<ScanStatusResponse>;
   startScan: () => Promise<ScanStatusResponse>;
+  getReferences: (path: string) => Promise<DocumentReferencesResponse>;
+  getReferenceIndex: () => Promise<DocumentReferenceIndexResponse>;
   saveText: (request: SaveTextRequest) => Promise<OperationResult>;
   createFile: (request: CreateFileRequest) => Promise<OperationResult>;
   uploadFile?: (
@@ -121,12 +126,13 @@ type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 
 type DocumentViewMode = "source" | "safe" | "split";
 type SwitcherMode = "commands" | "quick-open";
-type RightPaneView = "toc" | "orphan-assets" | "properties";
+type RightPaneView = "toc" | "orphan-assets" | "properties" | "links";
 
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
   "toc",
   "orphan-assets",
   "properties",
+  "links",
 ];
 
 function handleRightPaneTabKeyDown(
@@ -449,6 +455,10 @@ export function App({
   const [fileLoading, setFileLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [documentReferences, setDocumentReferences] =
+    useState<DocumentReferencesResponse | null>(null);
+  const [referencesLoading, setReferencesLoading] = useState(false);
+  const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
   const [switcherMode, setSwitcherMode] = useState<SwitcherMode | null>(null);
@@ -539,6 +549,7 @@ export function App({
     null,
   );
   const orphanTrashPathRef = useRef<string | null>(null);
+  const referencesRequestRef = useRef(0);
   currentDocumentRef.current = document;
   workspaceRef.current = workspace;
   displayedDocumentPathRef.current = document?.path ?? null;
@@ -633,6 +644,45 @@ export function App({
     scanRefreshPromiseRef.current = refresh;
     return refresh;
   }, [api]);
+
+  const loadDocumentReferences = useCallback(
+    async (path: string): Promise<void> => {
+      const request = referencesRequestRef.current + 1;
+      referencesRequestRef.current = request;
+      setReferencesLoading(true);
+      setReferencesError(null);
+      setDocumentReferences((current) =>
+        current?.path === path ? current : null,
+      );
+      try {
+        const next = await api.getReferences(path);
+        if (request !== referencesRequestRef.current) return;
+        setDocumentReferences(next);
+      } catch {
+        if (request !== referencesRequestRef.current) return;
+        setReferencesError("リンク関係を読み込めませんでした。");
+      } finally {
+        if (request === referencesRequestRef.current) {
+          setReferencesLoading(false);
+        }
+      }
+    },
+    [api],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each new scan snapshot invalidates the server-side reference index
+  useEffect(() => {
+    const path = document?.path;
+    if (rightPaneView !== "links") return;
+    if (!path) {
+      referencesRequestRef.current += 1;
+      setDocumentReferences(null);
+      setReferencesLoading(false);
+      setReferencesError(null);
+      return;
+    }
+    void loadDocumentReferences(path);
+  }, [document?.path, loadDocumentReferences, rightPaneView, scan]);
 
   const ensureAssetDirectory = useCallback(async () => {
     if (
@@ -824,6 +874,40 @@ export function App({
     await sync?.flushDrafts();
     return autosave.flush();
   }, [autosave, sync]);
+
+  const refreshDocumentReferences = useCallback(async () => {
+    const activeDocument = currentDocumentRef.current;
+    if (!activeDocument) return;
+    setReferencesError(null);
+    if (!activeDocument.readOnly) {
+      if (autosave.status === "error" || autosave.status === "conflict") {
+        setReferencesError(
+          "未解決の編集があるため、リンク関係を更新できません。",
+        );
+        return;
+      }
+      let flushed: Awaited<ReturnType<typeof flushDocument>>;
+      try {
+        flushed = await flushDocument();
+      } catch {
+        setReferencesError(
+          "編集中のファイルを保存できないため、リンク関係を更新できません。",
+        );
+        return;
+      }
+      if (flushed.status !== "synced") {
+        setReferencesError(
+          "編集中のファイルを保存できないため、リンク関係を更新できません。",
+        );
+        return;
+      }
+    }
+    try {
+      await refreshScan();
+    } catch {
+      setReferencesError("リンク関係を更新できませんでした。");
+    }
+  }, [autosave.status, flushDocument, refreshScan]);
 
   const updateDocumentValue = useCallback(
     (value: string, addExternalChangesToHistory = true) => {
@@ -3174,6 +3258,20 @@ export function App({
               >
                 属性
               </button>
+              <button
+                aria-controls="right-pane-links"
+                aria-selected={rightPaneView === "links"}
+                id="right-pane-tab-links"
+                onKeyDown={(event) =>
+                  handleRightPaneTabKeyDown(event, "links", setRightPaneView)
+                }
+                onClick={() => setRightPaneView("links")}
+                role="tab"
+                tabIndex={rightPaneView === "links" ? 0 : -1}
+                type="button"
+              >
+                リンク
+              </button>
             </div>
             <div
               aria-labelledby="right-pane-tab-toc"
@@ -3242,6 +3340,30 @@ export function App({
                   <p>編集可能なMarkdownファイルを開くと表示されます。</p>
                 </section>
               )}
+            </div>
+            <div
+              aria-labelledby="right-pane-tab-links"
+              hidden={rightPaneView !== "links"}
+              id="right-pane-links"
+              role="tabpanel"
+            >
+              <DocumentReferencesPane
+                error={referencesError}
+                key={`references:${document?.sessionId ?? "none"}`}
+                loading={referencesLoading || scanRefreshing}
+                onOpen={(path) => {
+                  setTocOpen(false);
+                  void openFile(path);
+                }}
+                onRefresh={() => {
+                  void refreshDocumentReferences();
+                }}
+                references={
+                  documentReferences?.path === document?.path
+                    ? documentReferences
+                    : null
+                }
+              />
             </div>
             <details className="diagnostics-disclosure">
               <summary>診断情報</summary>

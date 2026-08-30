@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { createApp } from "../src/app";
 import { Ledger } from "../src/storage/ledger";
 import { resolveVaultReferences } from "../src/vault/asset-references";
+import { indexDocumentLinks } from "../src/vault/document-references";
 import { VaultReader } from "../src/vault/vault-reader";
 import { VaultScanner } from "../src/vault/vault-scanner";
 
@@ -60,6 +61,302 @@ describe("VaultScanner", () => {
     ).toEqual([]);
 
     expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  test("bounds structural link parsing for delimiter-heavy Markdown", () => {
+    const limitedPaths: string[] = [];
+    const startedAt = performance.now();
+
+    expect(
+      indexDocumentLinks(
+        [
+          {
+            kind: "markdown",
+            path: "malformed.md",
+            source: "](".repeat(20_000),
+          },
+        ],
+        new Set(),
+        (path) => limitedPaths.push(path),
+      ),
+    ).toEqual([]);
+
+    expect(limitedPaths).toEqual(["malformed.md"]);
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  test("indexes basename fallbacks once for many wiki links", () => {
+    const existingPaths = new Set(
+      Array.from(
+        { length: 10_000 },
+        (_, index) => `archive/${index}/existing-${index}.md`,
+      ),
+    );
+    const source = Array.from(
+      { length: 1_000 },
+      (_, index) => `[[missing-${index}]]`,
+    ).join("\n");
+    const startedAt = performance.now();
+
+    expect(
+      indexDocumentLinks(
+        [{ kind: "markdown", path: "note.md", source }],
+        existingPaths,
+      ),
+    ).toHaveLength(1_000);
+
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  test("reports delimiter-limited document links without disabling conservative orphan analysis", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-link-limit-"));
+    await mkdir(join(root, "_assets"));
+    await writeFile(join(root, "malformed.md"), "[".repeat(8_193));
+    await writeFile(join(root, "_assets", "orphan.bin"), "asset");
+
+    try {
+      const scanner = new VaultScanner(new VaultReader(root));
+      await scanner.start();
+
+      expect(scanner.referencesFor("malformed.md").analysisComplete).toBe(
+        false,
+      );
+      expect(scanner.state.issues).toContainEqual({
+        code: "reference_source_too_complex",
+        path: "malformed.md",
+      });
+      expect(scanner.state.orphanAnalysisComplete).toBe(true);
+      expect(scanner.state.orphanAssets.map((asset) => asset.path)).toEqual([
+        "_assets/orphan.bin",
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("indexes outgoing, backlink, and broken document references with preview-compatible wiki resolution", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-document-links-"));
+    await mkdir(join(root, "notes"), { recursive: true });
+    await mkdir(join(root, "projects"), { recursive: true });
+    await mkdir(join(root, "one"), { recursive: true });
+    await mkdir(join(root, "two"), { recursive: true });
+    await mkdir(join(root, "site"), { recursive: true });
+    await writeFile(
+      join(root, "notes", "current.md"),
+      [
+        "[[Local#Section|Local alias]]",
+        "[[Unique]]",
+        "[[Unique]]",
+        "[[Duplicate]]",
+        "[Target](../target.md#part)",
+        "[Missing](missing.md)",
+      ].join("\n"),
+    );
+    await writeFile(join(root, "notes", "Local.md"), "# Local\n");
+    await writeFile(join(root, "projects", "Unique.md"), "# Unique\n");
+    await writeFile(join(root, "one", "Duplicate.md"), "# One\n");
+    await writeFile(join(root, "two", "Duplicate.md"), "# Two\n");
+    await writeFile(join(root, "target.md"), "# Target\n");
+    await writeFile(
+      join(root, "site", "index.html"),
+      '<a href="../notes/current.md">Current</a>',
+    );
+
+    try {
+      const scanner = new VaultScanner(new VaultReader(root));
+      await scanner.start();
+
+      expect(scanner.referencesFor("notes/current.md")).toEqual({
+        path: "notes/current.md",
+        status: "complete",
+        analysisComplete: true,
+        outgoing: [
+          {
+            kind: "wiki",
+            sourcePath: "notes/current.md",
+            rawTarget: "Local",
+            targetPath: "notes/Local.md",
+            occurrences: 1,
+          },
+          {
+            kind: "wiki",
+            sourcePath: "notes/current.md",
+            rawTarget: "Unique",
+            targetPath: "projects/Unique.md",
+            occurrences: 2,
+          },
+          {
+            kind: "markdown",
+            sourcePath: "notes/current.md",
+            rawTarget: "../target.md#part",
+            targetPath: "target.md",
+            occurrences: 1,
+          },
+        ],
+        backlinks: [
+          {
+            kind: "html",
+            sourcePath: "site/index.html",
+            rawTarget: "../notes/current.md",
+            targetPath: "notes/current.md",
+            occurrences: 1,
+          },
+        ],
+        broken: [
+          {
+            kind: "wiki",
+            sourcePath: "notes/current.md",
+            rawTarget: "Duplicate",
+            occurrences: 1,
+          },
+          {
+            kind: "markdown",
+            sourcePath: "notes/current.md",
+            rawTarget: "missing.md",
+            occurrences: 1,
+          },
+        ],
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("matches preview URL safety when indexing standard document links", () => {
+    const source = {
+      kind: "markdown" as const,
+      path: "notes/current.md",
+      source: [
+        "[query and fragment](../target.md?view=1#part)",
+        "[encoded space](space%20name.md)",
+        "[encoded slash](child%2Ftarget.md)",
+        "[encoded traversal](%2e%2e/target.md)",
+        "[malformed escape](bad%ZZ.md)",
+        "[root path](/target.md)",
+        "[encoded scheme](https%3Afoo.md)",
+        "[external](https://example.com/target.md)",
+      ].join("\n"),
+    };
+    const existingPaths = new Set([
+      "target.md",
+      "notes/space name.md",
+      "notes/child/target.md",
+      "notes/bad%ZZ.md",
+      "notes/https:foo.md",
+    ]);
+
+    expect(indexDocumentLinks([source], existingPaths)).toEqual([
+      {
+        kind: "markdown",
+        sourcePath: "notes/current.md",
+        rawTarget: "../target.md?view=1#part",
+        targetPath: "target.md",
+        occurrences: 1,
+      },
+      {
+        kind: "markdown",
+        sourcePath: "notes/current.md",
+        rawTarget: "space%20name.md",
+        targetPath: "notes/space name.md",
+        occurrences: 1,
+      },
+    ]);
+  });
+
+  test("indexes only rendered Markdown, HTML, and CSS references", () => {
+    const source = {
+      kind: "markdown" as const,
+      path: "notes/current.md",
+      source: [
+        "---",
+        'related: "[[frontmatter]]"',
+        "# [[yaml-comment]]",
+        "---",
+        "[[real]]",
+        String.raw`\[[escaped]]`,
+        "`[[inline]]`",
+        "%% [[obsidian-comment]] [comment link](comment.md) %%",
+        "visible %% [[inline-comment]] %% visible",
+        "$[[math]] + [math link](math.md)$",
+        "```md",
+        "[[fenced]]",
+        "[fenced destination](fenced.md)",
+        "```",
+        "[used definition][guide]",
+        "",
+        "[guide]: used.md",
+        "[unused]: unused.md",
+        "",
+        "| Related |",
+        "| --- |",
+        "| [Table](table.md) |",
+        "",
+        "Footnote[^1]",
+        "",
+        "[^1]: [Footnote link](footnote.md)",
+        '<!-- <a href="commented.html"> -->',
+        "<script>const fake = '<a href=\"scripted.html\">';</script>",
+        '<a href="actual.html">Actual</a>',
+        '<img srcset="data:image/png;base64,notes/data-tail.png 1x, actual-srcset.png 2x">',
+        '<img srcset="data:image/png;base64,AAAA, actual-no-descriptor.png 2x">',
+        '<img srcset="image,wide.png 2x, ordinary.png 1x">',
+        "<style>",
+        "/* url(commented.css) */",
+        '.example::before { content: "url(string.css)"; }',
+        ".real { background: url(actual.css); }",
+        "</style>",
+      ].join("\n"),
+    };
+    const existingPaths = new Set(
+      [
+        "real.md",
+        "frontmatter.md",
+        "yaml-comment.md",
+        "escaped.md",
+        "inline.md",
+        "obsidian-comment.md",
+        "inline-comment.md",
+        "math.md",
+        "fenced.md",
+        "notes/fenced.md",
+        "notes/used.md",
+        "notes/unused.md",
+        "notes/comment.md",
+        "notes/table.md",
+        "notes/footnote.md",
+        "notes/commented.html",
+        "notes/scripted.html",
+        "notes/actual.html",
+        "notes/data-tail.png",
+        "notes/actual-srcset.png",
+        "notes/actual-no-descriptor.png",
+        "notes/image,wide.png",
+        "notes/ordinary.png",
+        "notes/commented.css",
+        "notes/string.css",
+        "notes/actual.css",
+      ].sort(),
+    );
+
+    expect(
+      indexDocumentLinks([source], existingPaths)
+        .map(({ kind, targetPath }) => ({ kind, targetPath }))
+        .sort((left, right) =>
+          (left.targetPath ?? "").localeCompare(right.targetPath ?? ""),
+        ),
+    ).toEqual([
+      { kind: "wiki", targetPath: "frontmatter.md" },
+      { kind: "html", targetPath: "notes/actual-no-descriptor.png" },
+      { kind: "html", targetPath: "notes/actual-srcset.png" },
+      { kind: "css", targetPath: "notes/actual.css" },
+      { kind: "html", targetPath: "notes/actual.html" },
+      { kind: "markdown", targetPath: "notes/footnote.md" },
+      { kind: "html", targetPath: "notes/image,wide.png" },
+      { kind: "html", targetPath: "notes/ordinary.png" },
+      { kind: "markdown", targetPath: "notes/table.md" },
+      { kind: "markdown", targetPath: "notes/used.md" },
+      { kind: "wiki", targetPath: "real.md" },
+    ]);
   });
 
   test("finds only assets unreferenced by Markdown, HTML, and CSS", async () => {
@@ -299,6 +596,68 @@ describe("VaultScanner", () => {
     }
   });
 
+  test("exposes per-document references without publishing the whole graph in scan status", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-reference-route-"));
+    try {
+      await writeFile(join(root, "note.md"), "[[target]]\n[[missing]]\n");
+      await writeFile(join(root, "target.md"), "[[note]]\n");
+      const app = createApp({
+        host: "127.0.0.1",
+        port: 8787,
+        vaultRoot: root,
+        stateRoot: root,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      });
+
+      expect(
+        (await app.request("/api/v1/scan", { method: "POST" })).status,
+      ).toBe(202);
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const status = await app.request("/api/v1/scan/status");
+        if ((await status.json()).status === "complete") break;
+        await Bun.sleep(1);
+      }
+
+      const response = await app.request("/api/v1/references?path=note.md");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        path: "note.md",
+        status: "complete",
+        analysisComplete: true,
+        outgoing: [{ targetPath: "target.md" }],
+        backlinks: [{ sourcePath: "target.md" }],
+        broken: [{ rawTarget: "missing" }],
+      });
+      const index = await app.request("/api/v1/reference-index");
+      expect(index.status).toBe(200);
+      expect(await index.json()).toMatchObject({
+        status: "complete",
+        analysisComplete: true,
+        documents: [
+          {
+            path: "note.md",
+            outgoing: [{ targetPath: "target.md" }],
+            backlinks: [{ sourcePath: "target.md" }],
+            broken: [{ rawTarget: "missing" }],
+          },
+          {
+            path: "target.md",
+            outgoing: [{ targetPath: "note.md" }],
+            backlinks: [{ sourcePath: "note.md" }],
+            broken: [],
+          },
+        ],
+      });
+      expect((await app.request("/api/v1/references")).status).toBe(400);
+      const invalid = await app.request("/api/v1/references?path=../secret.md");
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toEqual({ code: "invalid_vault_path" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("rejects a second start while the first scan is active", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-scan-concurrency-"));
     try {
@@ -332,7 +691,7 @@ describe("VaultScanner", () => {
     }
   });
 
-  test("reports malformed encoded references once and continues later candidates", async () => {
+  test("ignores unsafe encoded standard references and continues later candidates", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-scan-malformed-"));
     try {
       await writeFile(
@@ -345,7 +704,6 @@ describe("VaultScanner", () => {
       await scanner.start();
 
       expect(scanner.state.issues).toEqual([
-        { code: "broken_markdown_link", path: "bad.md" },
         { code: "broken_wikilink", path: "bad.md" },
         { code: "unsupported_encoding", path: "z-later.bin" },
       ]);

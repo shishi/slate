@@ -1,6 +1,6 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
-import { dirname, extname, relative, resolve, sep } from "node:path";
+import { extname, relative, resolve, sep } from "node:path";
 import { isMap, parseDocument } from "yaml";
 import type {
   AssetReference,
@@ -9,6 +9,14 @@ import type {
   Ledger,
 } from "../storage/ledger";
 import { resolveVaultReferences } from "./asset-references";
+import {
+  type DocumentLink,
+  type DocumentReferenceIndex,
+  type DocumentReferences,
+  indexDocumentLinks,
+  referencesForDocument,
+  referencesForDocuments,
+} from "./document-references";
 import type { VaultReader } from "./vault-reader";
 
 export type ScanIssueCode =
@@ -17,6 +25,7 @@ export type ScanIssueCode =
   | "invalid_frontmatter"
   | "missing_timestamp"
   | "reference_history_unavailable"
+  | "reference_source_too_complex"
   | "reference_source_unreadable"
   | "symlink_unsupported"
   | "unsupported_encoding"
@@ -55,6 +64,7 @@ type ScannerOptions = {
 const SCAN_LIMITATIONS = [
   "Reference analysis is conservative and may retain assets mentioned in comments or code examples.",
   "Reference analysis does not fully decode CSS escapes or every HTML named entity; review candidates before trashing.",
+  "Document link analysis skips Markdown with more than 8,192 link delimiters and reports an incomplete result.",
 ];
 
 function isExcluded(name: string): boolean {
@@ -107,36 +117,6 @@ function frontmatterIssue(source: string): ScanIssueCode | undefined {
     : "missing_timestamp";
 }
 
-function normalizeReference(
-  path: string,
-  reference: string,
-): string | undefined {
-  const raw = reference.split("#", 1)[0].trim();
-  let clean = raw;
-  try {
-    clean = decodeURIComponent(raw);
-  } catch {}
-  if (!clean || clean.startsWith("/") || clean.includes("://"))
-    return undefined;
-  const combined = resolve("/", dirname(path), clean);
-  const normalized = relative("/", combined).split(sep).join("/");
-  return normalized === ".." || normalized.startsWith("../")
-    ? undefined
-    : normalized;
-}
-
-function wikiReferences(source: string): string[] {
-  return [
-    ...source.matchAll(/\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g),
-  ].map((match) => match[1].trim());
-}
-
-function markdownReferences(source: string): string[] {
-  return [
-    ...source.matchAll(/(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)/g),
-  ].map((match) => match[1]);
-}
-
 export class VaultScanner {
   state: ScanState = {
     status: "idle",
@@ -148,6 +128,9 @@ export class VaultScanner {
   };
   private readonly listeners = new Set<Listener>();
   private readonly referenceHistory = new Map<string, AssetReferenceHistory>();
+  private documentLinks: DocumentLink[] = [];
+  private documentPaths: string[] = [];
+  private documentReferenceAnalysisComplete = false;
   private referenceTraversalComplete = true;
 
   constructor(
@@ -161,6 +144,30 @@ export class VaultScanner {
     return () => this.listeners.delete(listener);
   }
 
+  referencesFor(path: string): DocumentReferences {
+    return referencesForDocument(
+      path,
+      this.state.status,
+      this.documentReferenceAnalysisComplete,
+      this.documentLinks,
+    );
+  }
+
+  referenceIndex(): DocumentReferenceIndex {
+    return {
+      status: this.state.status,
+      analysisComplete:
+        this.state.status === "complete" &&
+        this.documentReferenceAnalysisComplete,
+      documents: referencesForDocuments(
+        this.documentPaths,
+        this.state.status,
+        this.documentReferenceAnalysisComplete,
+        this.documentLinks,
+      ),
+    };
+  }
+
   async start(): Promise<void> {
     if (this.state.status === "running") throw new Error("scan_in_progress");
     this.state = {
@@ -171,6 +178,9 @@ export class VaultScanner {
       orphanAnalysisComplete: false,
       orphanAssets: [],
     };
+    this.documentLinks = [];
+    this.documentPaths = [];
+    this.documentReferenceAnalysisComplete = false;
     this.publish();
     try {
       this.referenceTraversalComplete = true;
@@ -183,7 +193,7 @@ export class VaultScanner {
           .filter((candidate) => !candidate.symlink)
           .map((candidate) => candidate.path),
       );
-      const markdown = new Map<string, string>();
+      this.documentPaths = [...existingPaths];
       const referenceSources: Array<{
         kind: AssetReferenceKind;
         path: string;
@@ -205,7 +215,6 @@ export class VaultScanner {
             } else {
               const extension = extname(candidate.path).toLowerCase();
               if (extension === ".md") {
-                markdown.set(candidate.path, file.content);
                 referenceSources.push({
                   kind: "markdown",
                   path: candidate.path,
@@ -238,23 +247,23 @@ export class VaultScanner {
           this.publish();
         }
       }
-      for (const [path, source] of markdown) {
-        for (const reference of wikiReferences(source)) {
-          const exact = normalizeReference(path, reference);
-          const markdownDefault =
-            exact && extname(exact) === "" ? `${exact}.md` : exact;
-          if (
-            exact &&
-            !existingPaths.has(exact) &&
-            !(markdownDefault && existingPaths.has(markdownDefault))
-          ) {
-            this.addIssue("broken_wikilink", path);
-          }
-        }
-        for (const reference of markdownReferences(source)) {
-          const target = normalizeReference(path, reference);
-          if (target && !existingPaths.has(target))
-            this.addIssue("broken_markdown_link", path);
+      let documentReferenceAnalysisComplete = referenceAnalysisComplete;
+      this.documentLinks = indexDocumentLinks(
+        referenceSources,
+        existingPaths,
+        (path) => {
+          documentReferenceAnalysisComplete = false;
+          this.addIssue("reference_source_too_complex", path);
+        },
+      );
+      this.documentReferenceAnalysisComplete =
+        documentReferenceAnalysisComplete;
+      for (const link of this.documentLinks) {
+        if (link.targetPath) continue;
+        if (link.kind === "wiki") {
+          this.addIssue("broken_wikilink", link.sourcePath);
+        } else if (link.kind === "markdown") {
+          this.addIssue("broken_markdown_link", link.sourcePath);
         }
       }
       const observedAt = this.options.now?.() ?? new Date().toISOString();

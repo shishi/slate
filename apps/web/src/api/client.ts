@@ -1,6 +1,8 @@
 import type { BrowserApi } from "../app";
 import {
   getApiV1Files,
+  getApiV1ReferenceIndex,
+  getApiV1References,
   getApiV1ScanStatus,
   getApiV1Tree,
   postApiV1OperationsCreateDirectory,
@@ -63,6 +65,10 @@ export const browserApi: BrowserApi = {
     unwrap(await getApiV1Files({ path }, sameOrigin, networkFetch), 200),
   getScanStatus: async () => unwrap(await getApiV1ScanStatus(sameOrigin), 200),
   startScan: async () => unwrap(await postApiV1Scan(sameOrigin), 202),
+  getReferences: async (path) =>
+    unwrap(await getApiV1References({ path }, sameOrigin, networkFetch), 200),
+  getReferenceIndex: async () =>
+    unwrap(await getApiV1ReferenceIndex(sameOrigin, networkFetch), 200),
   saveText: async (request) =>
     unwrap(
       await postApiV1OperationsSave(request, sameOrigin, networkFetch),
