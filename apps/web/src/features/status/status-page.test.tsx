@@ -23,13 +23,13 @@ const available = [
   "conflict preservation",
   "Markdown Safe Preview",
   "Obsidian syntax rendering",
+  "math and Mermaid rendering",
   "HTML Safe Preview",
   "image/PDF standalone viewing",
   "document TOC",
 ] as const;
 
 const planned = [
-  "math and Mermaid rendering",
   "command palette and quick open",
   "Markdown editing helpers",
   "table/link helpers and shortcuts",

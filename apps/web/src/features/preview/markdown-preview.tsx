@@ -1,5 +1,13 @@
-import { createElement, type HTMLAttributes, type MouseEvent } from "react";
+import {
+  Children,
+  createElement,
+  type HTMLAttributes,
+  isValidElement,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkFrontmatter from "remark-frontmatter";
@@ -7,20 +15,25 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { markdownHeadingIdsByOffset } from "./document-outline";
 import { markdownSanitizeSchema } from "./markdown-preview-policy";
+import { MermaidDiagram } from "./mermaid-diagram";
 import { remarkObsidian } from "./obsidian-markdown";
 import { safeLink, vaultContentPath, vaultContentUrl } from "./safe-url";
+import "katex/dist/katex.min.css";
 
 export { markdownSanitizeSchema } from "./markdown-preview-policy";
 
 type HastNode = {
   type: string;
   tagName?: string;
+  value?: string;
   properties?: Record<string, unknown>;
   position?: { start?: { offset?: number } };
   children?: HastNode[];
 };
 
 type PositionedProps = HTMLAttributes<HTMLElement> & { node?: HastNode };
+
+type CodeChildProps = { children?: ReactNode; className?: string };
 
 function sourcePositionedComponent(tagName: string) {
   return ({ node, ...properties }: PositionedProps) => {
@@ -70,6 +83,47 @@ function assignMarkdownHeadingIds(idsByOffset: ReadonlyMap<number, string>) {
       ) {
         const id = idsByOffset.get(offset);
         if (id) node.properties = { ...node.properties, id };
+      }
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(tree);
+  };
+}
+
+function labelRenderedMath() {
+  return () => (tree: HastNode) => {
+    const textContent = (node: HastNode): string =>
+      node.type === "text"
+        ? (node.value ?? "")
+        : (node.children ?? []).map(textContent).join("");
+    const annotation = (node: HastNode): HastNode | null => {
+      if (
+        node.tagName === "annotation" &&
+        node.properties?.encoding === "application/x-tex"
+      ) {
+        return node;
+      }
+      for (const child of node.children ?? []) {
+        const found = annotation(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    const visit = (node: HastNode): void => {
+      const className = node.properties?.className;
+      if (
+        node.tagName === "span" &&
+        Array.isArray(className) &&
+        className.includes("katex")
+      ) {
+        const tex = annotation(node);
+        if (tex) {
+          node.properties = {
+            ...node.properties,
+            ariaLabel: textContent(tex),
+            role: "math",
+          };
+        }
       }
       for (const child of node.children ?? []) visit(child);
     };
@@ -252,11 +306,35 @@ export function MarkdownPreview({
         </a>
       );
     },
+    pre: ({ node, children, ...properties }) => {
+      const child =
+        Children.count(children) === 1 ? Children.only(children) : null;
+      const childProps = isValidElement<CodeChildProps>(child)
+        ? child.props
+        : null;
+      const offset = node?.position?.start?.offset;
+      const sourceAtNode =
+        typeof offset === "number" ? source.slice(offset) : "";
+      const mermaidFence =
+        childProps?.className?.split(/\s+/u).includes("language-mermaid") &&
+        /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid(?:[ \t]+[^\r\n]*)?\r?\n/iu.test(
+          sourceAtNode,
+        );
+      if (mermaidFence && childProps) {
+        return (
+          <MermaidDiagram
+            source={String(childProps.children ?? "").replace(/\n$/u, "")}
+          />
+        );
+      }
+      return <pre {...properties}>{children}</pre>;
+    },
   };
   const assignHeadingIds = assignMarkdownHeadingIds(
     markdownHeadingIdsByOffset(source),
   );
   const isolateFootnoteIds = isolateGeneratedFootnoteIds(source);
+  const labelMath = labelRenderedMath();
   const editSource = (event: MouseEvent<HTMLElement>) => {
     if (!onEditSource || !(event.target instanceof Element)) return;
     if (
@@ -285,6 +363,17 @@ export function MarkdownPreview({
           rehypeRaw,
           isolateFootnoteIds,
           [rehypeSanitize, markdownSanitizeSchema],
+          [
+            rehypeKatex,
+            {
+              maxExpand: 1_000,
+              maxSize: 20,
+              strict: "warn",
+              throwOnError: false,
+              trust: false,
+            },
+          ],
+          labelMath,
           assignHeadingIds,
         ]}
         remarkPlugins={[

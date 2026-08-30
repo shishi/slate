@@ -665,6 +665,33 @@ select:focus-visible,
   padding: 1.5rem clamp(1rem, 4vw, 3rem);
 }
 
+.safe-preview .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.35rem;
+}
+
+.mermaid-diagram {
+  min-height: 5rem;
+  margin: 1rem 0;
+  padding: 0.75rem;
+  overflow: auto;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--surface-raised) 88%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.mermaid-svg-host {
+  display: block;
+  min-width: 0;
+}
+
+.mermaid-error {
+  color: var(--danger);
+  white-space: pre-wrap;
+}
+
 .safe-preview table {
   border-collapse: collapse;
 }

@@ -688,6 +688,57 @@ describe("MarkdownPreview", () => {
     expect(source).toBe(original);
   });
 
+  test("renders inline and display math without trusting resource commands", () => {
+    const source = [
+      "Inline $E = mc^2$.",
+      "",
+      "$$",
+      String.raw`\int_0^1 x^2\,dx`,
+      "$$",
+      "",
+      String.raw`$\includegraphics{https://example.com/tracker.png}$`,
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview path="notes/math.md" source={source} />,
+    );
+
+    expect(container.querySelectorAll(".katex")).toHaveLength(3);
+    expect(container.querySelector(".katex-display")).toBeInTheDocument();
+    expect(container.querySelector("math[xmlns]")).not.toBeNull();
+    expect(container.querySelector(".katex[role='math']")).toHaveAttribute(
+      "aria-label",
+      "E = mc^2",
+    );
+    expect(container.querySelector("img,svg image")).toBeNull();
+    expect(
+      container.querySelector("[href*='example.com'],[src*='example.com']"),
+    ).toBeNull();
+  });
+
+  test("renders only authored Mermaid fences as diagrams", () => {
+    const source = [
+      "```mermaid",
+      "graph TD",
+      "A --> B",
+      "```",
+      "",
+      '<pre><code class="language-mermaid">graph TD\nRaw --&gt; HTML</code></pre>',
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview path="notes/diagram.md" source={source} />,
+    );
+
+    expect(container.querySelectorAll("figure.mermaid-diagram")).toHaveLength(
+      1,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Mermaidを描画中");
+    expect(screen.getByText(/Raw --> HTML/u).closest("code")).toHaveClass(
+      "language-mermaid",
+    );
+  });
+
   test("rewrites only canonical document-relative images for Markdown and raw HTML", () => {
     const source = [
       "![Markdown相対画像](images/pixel.png)",

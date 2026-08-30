@@ -173,6 +173,34 @@ export default async function globalSetup(): Promise<void> {
       "## Destination heading",
     ].join("\n\n"),
   );
+  await writeFile(
+    resolve(vaultRoot, "math-mermaid.md"),
+    [
+      "# Math and Mermaid fixture",
+      "",
+      "Inline $E = mc^2$.",
+      "",
+      "$$",
+      String.raw`\int_0^1 x^2\,dx`,
+      "$$",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  Source --> Preview",
+      "```",
+    ].join("\n"),
+  );
+  await writeFile(
+    resolve(vaultRoot, "unsafe-mermaid.md"),
+    [
+      "# Unsafe Mermaid fixture",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ img: "https://example.com/tracker.png", label: "Track" }',
+      "```",
+    ].join("\n"),
+  );
 
   const pixel = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5vYAAAAASUVORK5CYII=",

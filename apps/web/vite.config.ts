@@ -60,7 +60,7 @@ export default defineConfig({
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         navigateFallback: "index.html",
-        globPatterns: ["**/*.{css,html,js,svg}"],
+        globPatterns: ["**/*.{css,html,js,svg,woff2}"],
       },
     }),
   ],

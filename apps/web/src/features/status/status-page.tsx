@@ -72,6 +72,10 @@ const available: readonly Capability[] = [
       "wikiリンク、alias、見出しリンク、画像埋め込み、リンクカード、タグ、callout、脚注、ハイライト、コメント",
   },
   {
+    label: "math and Mermaid rendering",
+    description: "KaTeX数式と隔離したMermaidダイアグラムの描画",
+  },
+  {
     label: "HTML Safe Preview",
     description: "sandbox 内の HTML プレビュー",
   },
@@ -117,10 +121,6 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  {
-    label: "math and Mermaid rendering",
-    description: "数式と Mermaid の描画",
-  },
   {
     label: "command palette and quick open",
     description: "コマンドパレット、クイックオープン、モバイルツールバー",
