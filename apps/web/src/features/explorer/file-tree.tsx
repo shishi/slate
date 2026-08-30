@@ -12,14 +12,22 @@ export type FileTreeEntry = {
 export type FileTreeOperation =
   | { kind: "create_file"; parentPath: string }
   | { kind: "create_directory"; parentPath: string }
+  | { kind: "upload"; parentPath: string }
   | { kind: "move"; sourcePath: string; destinationPath?: string }
   | { kind: "duplicate"; sourcePath: string }
+  | { kind: "cut"; sourcePath: string }
+  | { kind: "copy"; sourcePath: string }
+  | { kind: "paste"; parentPath: string }
   | { kind: "trash"; path: string }
   | { kind: "copy_path"; path: string }
   | { kind: "copy_internal_link"; path: string }
   | { kind: "download"; path: string };
 
 export type FileTreeProps = {
+  clipboard?: {
+    kind: "copy" | "cut";
+    sourcePath: string;
+  } | null;
   entries: FileTreeEntry[];
   selectedPath: string | null;
   showHidden: boolean;
@@ -247,6 +255,7 @@ function flattenVisible(
 }
 
 export function FileTree({
+  clipboard = null,
   entries,
   selectedPath,
   showHidden,
@@ -505,6 +514,11 @@ export function FileTree({
         aria-expanded={isDirectory ? isExpanded : undefined}
         aria-label={accessibleLabel}
         aria-selected={entry.path === selectedPath}
+        data-clipboard={
+          clipboard?.kind === "cut" && clipboard.sourcePath === entry.path
+            ? "cut"
+            : undefined
+        }
         data-dragging={draggedPath === entry.path ? "true" : undefined}
         data-drop-target={dropTargetPath === entry.path ? "true" : undefined}
         draggable
@@ -589,7 +603,32 @@ export function FileTree({
         }}
         onKeyDown={(event) => {
           event.stopPropagation();
-          if (
+          const commandKey = event.metaKey || event.ctrlKey;
+          const key = event.key.toLowerCase();
+          if (commandKey && !event.altKey && !event.shiftKey && key === "x") {
+            event.preventDefault();
+            onOperation({ kind: "cut", sourcePath: entry.path });
+          } else if (
+            commandKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            key === "c"
+          ) {
+            event.preventDefault();
+            onOperation({ kind: "copy", sourcePath: entry.path });
+          } else if (
+            commandKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            key === "v" &&
+            clipboard
+          ) {
+            event.preventDefault();
+            onOperation({
+              kind: "paste",
+              parentPath: isDirectory ? entry.path : (parent ?? ""),
+            });
+          } else if (
             event.key === "ContextMenu" ||
             (event.shiftKey && event.key === "F10")
           ) {
@@ -690,6 +729,15 @@ export function FileTree({
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (
+          (event.metaKey || event.ctrlKey) &&
+          !event.altKey &&
+          !event.shiftKey &&
+          event.key.toLowerCase() === "v" &&
+          clipboard
+        ) {
+          event.preventDefault();
+          onOperation({ kind: "paste", parentPath: "" });
+        } else if (
           event.key !== "ContextMenu" &&
           !(event.shiftKey && event.key === "F10")
         ) {
@@ -771,6 +819,7 @@ export function FileTree({
       {contextMenu ? (
         <EntryActions
           accessibleLabel={contextMenu.accessibleLabel}
+          canPaste={clipboard !== null}
           entry={contextMenu.entry}
           key={contextMenu.entry?.path ?? "root"}
           onClose={closeContextMenu}

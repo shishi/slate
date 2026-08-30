@@ -25,7 +25,11 @@ const createFileRequest = z
   .object({ ...audit, path: z.string().min(1), content: z.string().optional() })
   .openapi("CreateFileRequest");
 const uploadFileRequest = z
-  .object({ ...audit, path: z.string().min(1) })
+  .object({
+    ...audit,
+    path: z.string().min(1),
+    deduplicate: z.enum(["true", "false"]).optional(),
+  })
   .openapi("UploadFileRequest");
 const createDirectoryRequest = z
   .object({ ...audit, path: z.string().min(1) })
@@ -267,10 +271,14 @@ export function registerOperationRoutes(
     ) {
       return context.json({ code: "invalid_request" }, 400);
     }
-    const input = context.req.valid("query");
+    const { deduplicate, ...input } = context.req.valid("query");
     const content = new Uint8Array(await context.req.arrayBuffer());
     return handle(context, coordinator, (service) =>
-      service.uploadFile({ ...input, content }),
+      service.uploadFile({
+        ...input,
+        content,
+        deduplicate: deduplicate !== "false",
+      }),
     );
   });
   app.openapi(createDirectoryRoute, (context) =>

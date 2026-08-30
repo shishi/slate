@@ -24,6 +24,7 @@
             value.default = pkgs.mkShell {
               packages = [
                 pkgs.bun
+                pkgs.coreutils
                 pkgs.nodejs
               ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ webkitRuntime ];
               shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''

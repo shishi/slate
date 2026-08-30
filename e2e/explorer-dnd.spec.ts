@@ -6,7 +6,7 @@ test("moves a file by dropping it on an Explorer directory", async ({
   await page.goto("/");
 
   const source = page.getByRole("treeitem", { name: "note.md" });
-  const directory = page.getByRole("treeitem", { name: "web" });
+  const directory = page.getByRole("treeitem", { name: "web", exact: true });
   await source.dragTo(directory.locator(":scope > .tree-entry-label"));
 
   await expect(page.getByRole("treeitem", { name: "note.md" })).toBeVisible();

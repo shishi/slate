@@ -1760,6 +1760,332 @@ describe("App", () => {
     ).toBe(5);
   });
 
+  test("uploads Explorer files into the chosen directory with portable names", async () => {
+    const uploads: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0][] = [];
+    let treeReads = 0;
+    const api = createApi({
+      getTree: async () => {
+        treeReads += 1;
+        return tree;
+      },
+      uploadFile: async (request) => {
+        uploads.push(request);
+        return operationResult(
+          request.operationId,
+          "upload",
+          request.path,
+          "uploaded",
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルをアップロード",
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText("Explorerへファイルをアップロード"),
+      {
+        target: {
+          files: [
+            new File(["temporary"], "draft.swp", {
+              type: "application/octet-stream",
+            }),
+            new File(["memo"], "memo.txt", { type: "text/plain" }),
+          ],
+        },
+      },
+    );
+
+    await waitFor(() => expect(uploads).toHaveLength(2));
+    expect(uploads.map(({ path }) => path)).toEqual([
+      "notes/draft.swp_",
+      "notes/memo.txt",
+    ]);
+    expect(uploads.map(({ deduplicate }) => deduplicate)).toEqual([
+      "false",
+      "false",
+    ]);
+    expect(new Set(uploads.map(({ operationId }) => operationId)).size).toBe(2);
+    expect(treeReads).toBeGreaterThanOrEqual(2);
+    expect(
+      screen.getByText("notes に2件のファイルをアップロードしました。"),
+    ).toBeVisible();
+  });
+
+  test("replaces stale Explorer upload feedback on each attempt", async () => {
+    let failUpload = true;
+    const api = createApi({
+      uploadFile: async (request) => {
+        if (failUpload) throw new Error("upload_failed");
+        return operationResult(
+          request.operationId,
+          "upload",
+          request.path,
+          "uploaded",
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルをアップロード",
+      }),
+    );
+    const input = screen.getByLabelText("Explorerへファイルをアップロード");
+    fireEvent.change(input, {
+      target: { files: [new File(["failed"], "failed.txt")] },
+    });
+    expect(
+      await screen.findByText("ファイルをアップロードできませんでした。"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("notes に1件のファイルをアップロードしました。"),
+    ).toBeNull();
+
+    failUpload = false;
+    fireEvent.change(input, {
+      target: { files: [new File(["success"], "success.txt")] },
+    });
+    expect(
+      await screen.findByText("notes に1件のファイルをアップロードしました。"),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    failUpload = true;
+    fireEvent.change(input, {
+      target: { files: [new File(["failed again"], "again.txt")] },
+    });
+    expect(
+      await screen.findByText("ファイルをアップロードできませんでした。"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("notes に1件のファイルをアップロードしました。"),
+    ).toBeNull();
+  });
+
+  test("copies and cuts Explorer entries through a directory paste", async () => {
+    const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
+    const moves: Parameters<BrowserApi["moveEntry"]>[0][] = [];
+    let currentTree = tree;
+    const api = createApi({
+      getTree: async () => currentTree,
+      duplicateEntry: async (request) => {
+        duplicates.push(request);
+        currentTree = {
+          entries: [
+            ...currentTree.entries,
+            {
+              path: request.destinationPath,
+              type: "file" as const,
+              hidden: false,
+              size: 8,
+            },
+          ],
+        };
+        return operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        );
+      },
+      moveEntry: async (request) => {
+        moves.push(request);
+        return operationResult(
+          request.operationId,
+          "move",
+          request.destinationPath,
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("day.md").getByRole("menuitem", { name: "コピー" }),
+    );
+    expect(screen.getByText("notes/day.md をコピーしました。")).toBeVisible();
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(duplicates).toHaveLength(1));
+    expect(duplicates[0]).toMatchObject({
+      sourcePath: "notes/day.md",
+      destinationPath: "notes/day copy.md",
+    });
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(duplicates).toHaveLength(2));
+    expect(duplicates[1]).toMatchObject({
+      sourcePath: "notes/day.md",
+      destinationPath: "notes/day copy 2.md",
+    });
+
+    fireEvent.click(
+      openEntryActions("note.md").getByRole("menuitem", { name: "切り取り" }),
+    );
+    expect(screen.getByText("note.md を切り取りました。")).toBeVisible();
+    expect(screen.getByRole("treeitem", { name: "note.md" })).toHaveAttribute(
+      "data-clipboard",
+      "cut",
+    );
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(moves).toHaveLength(1));
+    expect(moves[0]).toMatchObject({
+      sourcePath: "note.md",
+      destinationPath: "notes/note.md",
+    });
+    expect(
+      openEntryActions("notes").queryByRole("menuitem", { name: "貼り付け" }),
+    ).toBeNull();
+  });
+
+  test("reserves a successful copy name when refreshing Explorer fails", async () => {
+    const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
+    let treeReads = 0;
+    const api = createApi({
+      getTree: async () => {
+        treeReads += 1;
+        if (treeReads > 1) throw new Error("tree_unavailable");
+        return tree;
+      },
+      duplicateEntry: async (request) => {
+        duplicates.push(request);
+        return operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("day.md").getByRole("menuitem", { name: "コピー" }),
+    );
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(duplicates).toHaveLength(1));
+    expect(
+      await screen.findByText("Explorerを更新できませんでした。"),
+    ).toBeVisible();
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(duplicates).toHaveLength(2));
+    expect(duplicates.map(({ destinationPath }) => destinationPath)).toEqual([
+      "notes/day copy.md",
+      "notes/day copy 2.md",
+    ]);
+  });
+
+  test("reserves copy names while earlier pastes are still pending", async () => {
+    const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
+    const completions: Array<
+      PromiseWithResolvers<ReturnType<typeof operationResult>>
+    > = [];
+    const api = createApi({
+      duplicateEntry: async (request) => {
+        duplicates.push(request);
+        const completion =
+          Promise.withResolvers<ReturnType<typeof operationResult>>();
+        completions.push(completion);
+        return completion.promise;
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("day.md").getByRole("menuitem", { name: "コピー" }),
+    );
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(duplicates).toHaveLength(1));
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(duplicates).toHaveLength(2));
+    expect(duplicates.map(({ destinationPath }) => destinationPath)).toEqual([
+      "notes/day copy.md",
+      "notes/day copy 2.md",
+    ]);
+
+    for (const [index, completion] of completions.entries()) {
+      completion.resolve(
+        operationResult(
+          duplicates[index]?.operationId ?? `copy-${index}`,
+          "duplicate",
+          duplicates[index]?.destinationPath ?? `copy-${index}`,
+        ),
+      );
+    }
+    await settleEffects();
+  });
+
+  test("refreshes Explorer after an external paste collision before choosing the next copy name", async () => {
+    const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
+    let currentTree = tree;
+    const api = createApi({
+      getTree: async () => currentTree,
+      duplicateEntry: async (request) => {
+        duplicates.push(request);
+        if (duplicates.length === 1) {
+          currentTree = {
+            entries: [
+              ...tree.entries,
+              {
+                path: request.destinationPath,
+                type: "file" as const,
+                hidden: false,
+                size: 8,
+              },
+            ],
+          };
+          throw new Error("destination_exists");
+        }
+        return operationResult(
+          request.operationId,
+          "duplicate",
+          request.destinationPath,
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("day.md").getByRole("menuitem", { name: "コピー" }),
+    );
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    expect(
+      await screen.findByText("貼り付けを完了できませんでした。"),
+    ).toBeVisible();
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+    await waitFor(() => expect(duplicates).toHaveLength(2));
+
+    expect(duplicates.map(({ destinationPath }) => destinationPath)).toEqual([
+      "notes/day copy.md",
+      "notes/day copy 2.md",
+    ]);
+  });
+
   test("copies Explorer paths and links and downloads a file", async () => {
     const clipboardDescriptor = Object.getOwnPropertyDescriptor(
       navigator,

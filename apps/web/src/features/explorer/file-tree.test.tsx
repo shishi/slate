@@ -183,13 +183,89 @@ describe("FileTree", () => {
     const rootActions = within(
       screen.getByRole("menu", { name: "Explorer の操作" }),
     );
-    expect(rootActions.getAllByRole("menuitem")).toHaveLength(2);
+    expect(rootActions.getAllByRole("menuitem")).toHaveLength(3);
     await user.click(
-      rootActions.getByRole("menuitem", { name: "ディレクトリを作成" }),
+      rootActions.getByRole("menuitem", { name: "ファイルをアップロード" }),
     );
     expect(operations).toEqual([
       { kind: "create_file", parentPath: "notes" },
+      { kind: "upload", parentPath: "" },
+    ]);
+
+    fireEvent.contextMenu(screen.getByRole("region", { name: "Explorer" }));
+    const reopenedRootActions = within(
+      screen.getByRole("menu", { name: "Explorer の操作" }),
+    );
+    await user.click(
+      reopenedRootActions.getByRole("menuitem", {
+        name: "ディレクトリを作成",
+      }),
+    );
+    expect(operations).toEqual([
+      { kind: "create_file", parentPath: "notes" },
+      { kind: "upload", parentPath: "" },
       { kind: "create_directory", parentPath: "" },
+    ]);
+  });
+
+  test("offers cut, copy, and paste actions and marks a cut entry", async () => {
+    const user = userEvent.setup();
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        clipboard={{ kind: "cut", sourcePath: "notes/day.md" }}
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    expect(day).toHaveAttribute("data-clipboard", "cut");
+    fireEvent.contextMenu(day);
+    let actions = within(screen.getByRole("menu", { name: "day.md の操作" }));
+    await user.click(actions.getByRole("menuitem", { name: "切り取り" }));
+
+    fireEvent.contextMenu(day);
+    actions = within(screen.getByRole("menu", { name: "day.md の操作" }));
+    await user.click(actions.getByRole("menuitem", { name: "コピー" }));
+
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "notes" }));
+    actions = within(screen.getByRole("menu", { name: "notes の操作" }));
+    await user.click(actions.getByRole("menuitem", { name: "貼り付け" }));
+
+    expect(operations).toEqual([
+      { kind: "cut", sourcePath: "notes/day.md" },
+      { kind: "copy", sourcePath: "notes/day.md" },
+      { kind: "paste", parentPath: "notes" },
+    ]);
+  });
+
+  test("maps Explorer clipboard keyboard shortcuts to the focused entry", () => {
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        clipboard={{ kind: "copy", sourcePath: "readme.md" }}
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    day.focus();
+    fireEvent.keyDown(day, { ctrlKey: true, key: "x" });
+    fireEvent.keyDown(day, { ctrlKey: true, key: "c" });
+    fireEvent.keyDown(day, { ctrlKey: true, key: "v" });
+
+    expect(operations).toEqual([
+      { kind: "cut", sourcePath: "notes/day.md" },
+      { kind: "copy", sourcePath: "notes/day.md" },
+      { kind: "paste", parentPath: "notes" },
     ]);
   });
 

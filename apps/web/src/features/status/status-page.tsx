@@ -17,6 +17,11 @@ const available: readonly Capability[] = [
     description: "並べ替え、長押しメニュー、展開状態の保存",
   },
   {
+    label: "Explorer clipboard and uploads",
+    description:
+      "任意ディレクトリーへのアップロード、切り取り、コピー、貼り付け",
+  },
+  {
     label: "hidden-file default setting",
     description: "隠しファイルを既定表示し、端末設定で非表示にする",
   },
@@ -133,8 +138,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "advanced Explorer operations",
-    description:
-      "Explorerアップロード、コピー、複数選択、一括操作、一括ダウンロード",
+    description: "複数選択、一括操作、一括ダウンロード、ファイル操作のUndo",
   },
   {
     label: "symlink entries",

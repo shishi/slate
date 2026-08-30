@@ -32,6 +32,7 @@ describe("browserApi", () => {
       actor: "user",
       client: "slate-web",
       path: "_assets/image.png",
+      deduplicate: "false",
       content,
     });
 
@@ -40,6 +41,7 @@ describe("browserApi", () => {
     const [url, init] = request.mock.calls[0] as [string, RequestInit];
     expect(url).toContain("/api/v1/operations/upload?");
     expect(url).toContain("path=_assets%2Fimage.png");
+    expect(url).toContain("deduplicate=false");
     expect(init.method).toBe("POST");
     expect(init.body).toBe(content);
     expect(new Headers(init.headers).get("content-type")).toBe(

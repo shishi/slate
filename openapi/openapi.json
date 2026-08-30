@@ -946,6 +946,18 @@
             "required": true,
             "name": "path",
             "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            "required": false,
+            "name": "deduplicate",
+            "in": "query"
           }
         ],
         "requestBody": {

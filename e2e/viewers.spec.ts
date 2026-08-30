@@ -37,7 +37,7 @@ test("opens root actions from the visible blank Explorer area", async ({
 
   const rootMenu = page.getByRole("menu", { name: "Explorer の操作" });
   await expect(rootMenu).toBeVisible();
-  await expect(rootMenu.getByRole("menuitem")).toHaveCount(2);
+  await expect(rootMenu.getByRole("menuitem")).toHaveCount(3);
 });
 
 test("closes the Explorer drawer after choosing a file on mobile", async ({

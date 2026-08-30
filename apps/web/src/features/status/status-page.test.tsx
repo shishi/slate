@@ -10,6 +10,7 @@ const available = [
   "Explorer operations",
   "Explorer drag and drop",
   "Explorer sorting and mobile state",
+  "Explorer clipboard and uploads",
   "hidden-file default setting",
   "Source editing",
   "automatic timestamps",

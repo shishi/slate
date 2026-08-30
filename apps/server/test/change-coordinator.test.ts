@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -49,7 +50,17 @@ async function withCoordinator(
   }) => Promise<void>,
   options: Pick<
     ChangeCoordinatorOptions,
-    "mutationBarrier" | "uploadCommitBarrier"
+    | "mutationBarrier"
+    | "uploadCommitBarrier"
+    | "moveCommitBarrier"
+    | "moveSourceCommitBarrier"
+    | "moveAfterCommitBarrier"
+    | "trashCommitBarrier"
+    | "trashCopyReadyBarrier"
+    | "forceTrashCopyFallback"
+    | "duplicateFileReadBarrier"
+    | "duplicateCommitBarrier"
+    | "duplicateDestinationOwnedBarrier"
   > = {},
 ): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "slate-change-"));
@@ -1174,6 +1185,51 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("uploads a file at the Vault root", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      const bytes = new TextEncoder().encode("root upload\n");
+
+      const uploaded = await coordinator.uploadFile({
+        operationId: "upload-vault-root",
+        path: "root-upload.bin",
+        content: bytes,
+        ...audit,
+      });
+
+      expect(uploaded).toMatchObject({
+        kind: "upload",
+        path: "root-upload.bin",
+        revision: revision(bytes),
+      });
+      expect(
+        new Uint8Array(await readFile(join(vaultRoot, uploaded.path))),
+      ).toEqual(bytes);
+    });
+  });
+
+  test("preserves an Explorer upload name when another file has identical content", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      const bytes = new TextEncoder().encode("same text\n");
+      await writeFile(join(vaultRoot, "existing.txt"), bytes);
+
+      const uploaded = await coordinator.uploadFile({
+        operationId: "upload-without-deduplication",
+        path: "requested.txt",
+        content: bytes,
+        deduplicate: false,
+        ...audit,
+      });
+
+      expect(uploaded).toMatchObject({
+        path: "requested.txt",
+        warnings: [],
+      });
+      expect(
+        new Uint8Array(await readFile(join(vaultRoot, "requested.txt"))),
+      ).toEqual(bytes);
+    });
+  });
+
   test("fails closed when an external writer claims an upload name after scanning", async () => {
     let destination = "";
     await withCoordinator(
@@ -1358,7 +1414,476 @@ describe("ChangeCoordinator", () => {
     );
   });
 
-  test("trashes files and directories through a durable owned stage", async () => {
+  test("duplicates a directory tree and gives copied Markdown new timestamps", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const originalMarkdown =
+        "---\ncreated_at: 2020-01-01T00:00:00Z\nupdated_at: 2020-01-01T00:00:00Z\n---\nbody\n";
+      await mkdir(join(vaultRoot, "source", "nested", "empty"), {
+        recursive: true,
+      });
+      await writeFile(
+        join(vaultRoot, "source", "nested", "note.md"),
+        originalMarkdown,
+      );
+      await writeFile(
+        join(vaultRoot, "source", "nested", "binary.bin"),
+        new Uint8Array([0, 1, 255]),
+      );
+
+      const duplicated = await coordinator.duplicateEntry({
+        operationId: "duplicate-directory",
+        sourcePath: "source",
+        destinationPath: "source copy",
+        ...audit,
+      });
+
+      expect(duplicated).toMatchObject({
+        kind: "duplicate",
+        path: "source copy",
+        replayed: false,
+        warnings: [],
+      });
+      expect(
+        await Bun.file(
+          join(vaultRoot, "source copy", "nested", "note.md"),
+        ).text(),
+      ).toContain(`created_at: ${now.toISOString()}`);
+      expect(
+        await Bun.file(
+          join(vaultRoot, "source copy", "nested", "note.md"),
+        ).text(),
+      ).toContain(`updated_at: ${now.toISOString()}`);
+      expect(
+        new Uint8Array(
+          await readFile(
+            join(vaultRoot, "source copy", "nested", "binary.bin"),
+          ),
+        ),
+      ).toEqual(new Uint8Array([0, 1, 255]));
+      expect(
+        await readdir(join(vaultRoot, "source copy", "nested", "empty")),
+      ).toEqual([]);
+      expect(
+        await Bun.file(join(vaultRoot, "source", "nested", "note.md")).text(),
+      ).toBe(originalMarkdown);
+      expect(ledger.getOperation("duplicate-directory")?.state).toBe(
+        "completed",
+      );
+
+      await expect(
+        coordinator.duplicateEntry({
+          operationId: "duplicate-directory",
+          sourcePath: "source",
+          destinationPath: "source copy",
+          ...audit,
+        }),
+      ).resolves.toMatchObject({ replayed: true });
+    });
+  });
+
+  test("rejects moving or duplicating a directory into its own descendant", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "source", "child"), { recursive: true });
+      await writeFile(join(vaultRoot, "source", "note.md"), "keep\n");
+
+      await expect(
+        coordinator.moveEntry({
+          operationId: "move-into-descendant",
+          sourcePath: "source",
+          destinationPath: "source/child/moved",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_vault_path" });
+      await expect(
+        coordinator.duplicateEntry({
+          operationId: "duplicate-into-descendant",
+          sourcePath: "source",
+          destinationPath: "source/child/copied",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_vault_path" });
+      expect(await Bun.file(join(vaultRoot, "source", "note.md")).text()).toBe(
+        "keep\n",
+      );
+      expect(
+        (await stat(join(vaultRoot, "source", "child"))).isDirectory(),
+      ).toBe(true);
+    });
+  });
+
+  test("does not follow a file duplicate source replaced by an external symlink", async () => {
+    const readReached = Promise.withResolvers<void>();
+    const releaseRead = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        const outside = join(dirname(vaultRoot), "outside-duplicate.md");
+        await writeFile(outside, "outside\n");
+        await writeFile(join(vaultRoot, "source.md"), "source\n");
+        const duplicating = coordinator.duplicateEntry({
+          operationId: "duplicate-file-source-symlink",
+          sourcePath: "source.md",
+          destinationPath: "copy.md",
+          ...audit,
+        });
+        await Promise.race([
+          readReached.promise,
+          Bun.sleep(500).then(() => {
+            throw new Error("duplicate file read barrier was not reached");
+          }),
+        ]);
+        await rename(
+          join(vaultRoot, "source.md"),
+          join(vaultRoot, "source-preserved.md"),
+        );
+        await symlink(outside, join(vaultRoot, "source.md"));
+        releaseRead.resolve();
+
+        await expect(duplicating).rejects.toMatchObject({
+          code: "symlink_unsupported",
+        });
+        expect(await Bun.file(outside).text()).toBe("outside\n");
+        expect(
+          await Bun.file(join(vaultRoot, "source-preserved.md")).text(),
+        ).toBe("source\n");
+        expect(await Bun.file(join(vaultRoot, "copy.md")).exists()).toBe(false);
+        expect(
+          ledger.getOperation("duplicate-file-source-symlink"),
+        ).toBeUndefined();
+      },
+      {
+        duplicateFileReadBarrier: async () => {
+          readReached.resolve();
+          await releaseRead.promise;
+        },
+      },
+    );
+  });
+
+  test("does not replace a file created while a move is committing", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "source.md"), "source\n");
+        const moving = coordinator.moveEntry({
+          operationId: "move-external-collision",
+          sourcePath: "source.md",
+          destinationPath: "destination.md",
+          ...audit,
+        });
+        await commitReached.promise;
+        await writeFile(join(vaultRoot, "destination.md"), "external\n");
+        releaseCommit.resolve();
+
+        await expect(moving).rejects.toMatchObject({
+          code: "destination_exists",
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "source\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "destination.md")).text()).toBe(
+          "external\n",
+        );
+        expect(ledger.getOperation("move-external-collision")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        moveCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("restores a source replaced after its final move identity check", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "source.md"), "original\n");
+        const moving = coordinator.moveEntry({
+          operationId: "move-source-final-race",
+          sourcePath: "source.md",
+          destinationPath: "destination.md",
+          ...audit,
+        });
+        await Promise.race([
+          commitReached.promise,
+          Bun.sleep(500).then(() => {
+            throw new Error("final move barrier was not reached");
+          }),
+        ]);
+        await rename(
+          join(vaultRoot, "source.md"),
+          join(vaultRoot, "original-preserved.md"),
+        );
+        await writeFile(join(vaultRoot, "source.md"), "external\n");
+        releaseCommit.resolve();
+
+        await expect(moving).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "external\n",
+        );
+        expect(
+          await Bun.file(join(vaultRoot, "original-preserved.md")).text(),
+        ).toBe("original\n");
+        expect(await Bun.file(join(vaultRoot, "destination.md")).exists()).toBe(
+          false,
+        );
+        expect(ledger.getOperation("move-source-final-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        moveSourceCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("restores a same-inode file updated while a move is committing", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "source.md"), "original\n");
+        const moving = coordinator.moveEntry({
+          operationId: "move-source-content-race",
+          sourcePath: "source.md",
+          destinationPath: "destination.md",
+          baseRevision: revision("original\n"),
+          ...audit,
+        });
+        await commitReached.promise;
+        await writeFile(join(vaultRoot, "source.md"), "external update\n");
+        releaseCommit.resolve();
+
+        await expect(moving).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "external update\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "destination.md")).exists()).toBe(
+          false,
+        );
+        expect(ledger.getOperation("move-source-content-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        moveCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("does not follow a move destination parent replaced by an external symlink", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, vaultRoot }) => {
+        const outside = join(dirname(vaultRoot), "outside-move");
+        await mkdir(join(vaultRoot, "target"));
+        await mkdir(outside);
+        await writeFile(join(vaultRoot, "source.md"), "source\n");
+        const moving = coordinator.moveEntry({
+          operationId: "move-parent-symlink-race",
+          sourcePath: "source.md",
+          destinationPath: "target/moved.md",
+          ...audit,
+        });
+        await commitReached.promise;
+        await rm(join(vaultRoot, "target"), { recursive: true });
+        await symlink(outside, join(vaultRoot, "target"), "dir");
+        releaseCommit.resolve();
+
+        await expect(moving).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await readdir(outside)).toEqual([]);
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "source\n",
+        );
+      },
+      {
+        moveCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("restores a move when its destination parent is renamed during commit", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        const displacedRoot = join(dirname(vaultRoot), "displaced-move");
+        await mkdir(join(vaultRoot, "target"));
+        await mkdir(displacedRoot);
+        await writeFile(join(vaultRoot, "source.md"), "source\n");
+        const moving = coordinator.moveEntry({
+          operationId: "move-parent-renamed-race",
+          sourcePath: "source.md",
+          destinationPath: "target/moved.md",
+          ...audit,
+        });
+        await commitReached.promise;
+        await rename(join(vaultRoot, "target"), join(displacedRoot, "target"));
+        await mkdir(join(vaultRoot, "target"));
+        releaseCommit.resolve();
+
+        await expect(moving).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "source\n",
+        );
+        expect(await readdir(join(displacedRoot, "target"))).toEqual([]);
+        expect(await readdir(join(vaultRoot, "target"))).toEqual([]);
+        expect(ledger.getOperation("move-parent-renamed-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        moveAfterCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("does not replace a directory created while a duplicate is committing", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "source"));
+        await writeFile(join(vaultRoot, "source", "note.md"), "copied\n");
+
+        const duplicate = coordinator.duplicateEntry({
+          operationId: "duplicate-directory-race",
+          sourcePath: "source",
+          destinationPath: "source copy",
+          ...audit,
+        });
+        await commitReached.promise;
+        await mkdir(join(vaultRoot, "source copy"));
+        const externalDirectory = await stat(join(vaultRoot, "source copy"));
+        releaseCommit.resolve();
+
+        await expect(duplicate).rejects.toMatchObject({
+          code: "destination_exists",
+        });
+        const preservedDirectory = await stat(join(vaultRoot, "source copy"));
+        expect({
+          dev: preservedDirectory.dev,
+          ino: preservedDirectory.ino,
+        }).toEqual({ dev: externalDirectory.dev, ino: externalDirectory.ino });
+        expect(await readdir(join(vaultRoot, "source copy"))).toEqual([]);
+        expect(ledger.getOperation("duplicate-directory-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        duplicateCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("preserves external files added after a duplicate claims its destination", async () => {
+    const destinationOwned = Promise.withResolvers<void>();
+    const releaseCopy = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "source"));
+        await writeFile(join(vaultRoot, "source", "note.md"), "copied\n");
+
+        const duplicate = coordinator.duplicateEntry({
+          operationId: "duplicate-directory-external-write",
+          sourcePath: "source",
+          destinationPath: "source copy",
+          ...audit,
+        });
+        await destinationOwned.promise;
+        await writeFile(
+          join(vaultRoot, "source copy", "external.md"),
+          "external\n",
+        );
+        releaseCopy.resolve();
+
+        await expect(duplicate).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(
+          await Bun.file(join(vaultRoot, "source copy", "external.md")).text(),
+        ).toBe("external\n");
+        expect(
+          ledger.getOperation("duplicate-directory-external-write")?.state,
+        ).toBe("conflict");
+      },
+      {
+        duplicateDestinationOwnedBarrier: async () => {
+          destinationOwned.resolve();
+          await releaseCopy.promise;
+        },
+      },
+    );
+  });
+
+  test("does not follow a duplicate destination replaced by an external symlink", async () => {
+    const destinationOwned = Promise.withResolvers<void>();
+    const releaseCopy = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, vaultRoot }) => {
+        const outside = join(dirname(vaultRoot), "outside");
+        await mkdir(join(vaultRoot, "source"));
+        await mkdir(outside);
+        await writeFile(join(vaultRoot, "source", "note.md"), "copied\n");
+
+        const duplicate = coordinator.duplicateEntry({
+          operationId: "duplicate-directory-symlink-race",
+          sourcePath: "source",
+          destinationPath: "source copy",
+          ...audit,
+        });
+        await destinationOwned.promise;
+        await rm(join(vaultRoot, "source copy"), { recursive: true });
+        await symlink(outside, join(vaultRoot, "source copy"), "dir");
+        releaseCopy.resolve();
+
+        await expect(duplicate).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await readdir(outside)).toEqual([]);
+        expect(
+          (await lstat(join(vaultRoot, "source copy"))).isSymbolicLink(),
+        ).toBe(true);
+      },
+      {
+        duplicateDestinationOwnedBarrier: async () => {
+          destinationOwned.resolve();
+          await releaseCopy.promise;
+        },
+      },
+    );
+  });
+
+  test("trashes files and directories with no-replace moves", async () => {
     await withCoordinator(
       async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
         await writeFile(join(vaultRoot, "staged-file.md"), "staged file\n");
@@ -1406,18 +1931,177 @@ describe("ChangeCoordinator", () => {
           "trash-staged-directory",
         ]) {
           expect(ledger.getOperation(operationId)?.payload).toMatchObject({
-            trashPhase: "final_owned",
-            stageOwned: true,
-            trashStagePath: expect.stringMatching(
-              /^trash\/\.slate-trash-stage-/,
-            ),
+            trashPhase: "move_pending",
+            sourceIdentity: {
+              dev: expect.any(Number),
+              ino: expect.any(Number),
+            },
           });
         }
+      },
+    );
+  });
+
+  test("does not trash a source path replaced by an external writer", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        await writeFile(join(vaultRoot, "source.md"), "original\n");
+        const trashing = coordinator.trashEntry({
+          operationId: "trash-source-replaced",
+          path: "source.md",
+          baseRevision: revision("original\n"),
+          ...audit,
+        });
+        await commitReached.promise;
+        await rename(
+          join(vaultRoot, "source.md"),
+          join(vaultRoot, "original-preserved.md"),
+        );
+        await writeFile(join(vaultRoot, "source.md"), "external\n");
+        releaseCommit.resolve();
+
+        await expect(trashing).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "external\n",
+        );
         expect(
-          (await readdir(join(stateRoot, "trash"))).some((entry) =>
-            entry.startsWith(".slate-trash-stage-"),
+          await Bun.file(join(vaultRoot, "original-preserved.md")).text(),
+        ).toBe("original\n");
+        expect(await readdir(join(stateRoot, "trash"))).toEqual([]);
+        expect(ledger.getOperation("trash-source-replaced")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        trashCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("restores a same-inode file updated while Trash is committing", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        await writeFile(join(vaultRoot, "source.md"), "original\n");
+        const trashing = coordinator.trashEntry({
+          operationId: "trash-source-content-race",
+          path: "source.md",
+          baseRevision: revision("original\n"),
+          ...audit,
+        });
+        await commitReached.promise;
+        await writeFile(join(vaultRoot, "source.md"), "external update\n");
+        releaseCommit.resolve();
+
+        await expect(trashing).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "external update\n",
+        );
+        expect(await readdir(join(stateRoot, "trash"))).toEqual([]);
+        expect(ledger.getOperation("trash-source-content-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        trashCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("trashes across filesystems without retaining a source tombstone", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        await mkdir(join(vaultRoot, "folder"));
+        await writeFile(join(vaultRoot, "folder", "note.md"), "folder\n");
+
+        const trashed = await coordinator.trashEntry({
+          operationId: "trash-cross-device",
+          path: "folder",
+          ...audit,
+        });
+
+        expect(await Bun.file(join(vaultRoot, "folder")).exists()).toBe(false);
+        const tombstone = (await readdir(vaultRoot)).find((entry) =>
+          entry.startsWith(".slate-tmp-trash-"),
+        );
+        expect(tombstone).toBeUndefined();
+        expect(
+          await Bun.file(
+            join(stateRoot, "trash", trashed.trashId ?? "", "note.md"),
+          ).text(),
+        ).toBe("folder\n");
+        expect(ledger.getOperation("trash-cross-device")).toMatchObject({
+          state: "completed",
+          payload: {
+            trashPhase: "source_removed",
+          },
+        });
+      },
+      { forceTrashCopyFallback: true },
+    );
+  });
+
+  test("restores a same-inode source updated after a cross-filesystem Trash copy", async () => {
+    const copyReady = Promise.withResolvers<void>();
+    const releaseCopy = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        await writeFile(join(vaultRoot, "source.md"), "original\n");
+        const trashing = coordinator.trashEntry({
+          operationId: "trash-cross-device-source-updated",
+          path: "source.md",
+          baseRevision: revision("original\n"),
+          ...audit,
+        });
+        await Promise.race([
+          copyReady.promise,
+          Bun.sleep(500).then(() => {
+            throw new Error("Trash copy-ready barrier was not reached");
+          }),
+        ]);
+        await writeFile(join(vaultRoot, "source.md"), "external update\n");
+        releaseCopy.resolve();
+
+        await expect(trashing).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          "external update\n",
+        );
+        expect(
+          (await readdir(vaultRoot)).some((entry) =>
+            entry.startsWith(".slate-tmp-trash-"),
           ),
         ).toBe(false);
+        const operation = ledger.getOperation(
+          "trash-cross-device-source-updated",
+        );
+        expect(operation?.state).toBe("conflict");
+        expect(
+          await Bun.file(
+            join(stateRoot, operation?.trashPath ?? "missing"),
+          ).text(),
+        ).toBe("original\n");
+      },
+      {
+        forceTrashCopyFallback: true,
+        trashCopyReadyBarrier: async () => {
+          copyReady.resolve();
+          await releaseCopy.promise;
+        },
       },
     );
   });
@@ -1550,11 +2234,13 @@ describe("mutation Origin guard", () => {
         { coordinator },
       );
       const bytes = new Uint8Array([0, 255, 1, 2]);
+      await writeFile(join(vaultRoot, "_assets", "existing.bin"), bytes);
       const query = new URLSearchParams({
         operationId: "http-upload",
         actor: audit.actor,
         client: audit.client,
         path: "_assets/blob.bin",
+        deduplicate: "false",
       });
 
       const response = await app.request(

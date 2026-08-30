@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import {
   link,
@@ -36,11 +37,29 @@ async function openStableDirectory(path: string): Promise<{
   identity?: DirectoryIdentity;
   path: string;
 }> {
-  if (process.platform !== "linux") return { path };
-  const handle = await open(
-    path,
-    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-  );
+  if (process.platform !== "linux") {
+    const status = await lstat(path);
+    if (status.isSymbolicLink() || !status.isDirectory()) {
+      throw new AtomicPathChangedError();
+    }
+    return { path };
+  }
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(
+      path,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+  } catch (error) {
+    if (
+      ["ELOOP", "ENOENT", "ENOTDIR"].includes(
+        (error as NodeJS.ErrnoException).code ?? "",
+      )
+    ) {
+      throw new AtomicPathChangedError();
+    }
+    throw error;
+  }
   const status = await handle.stat();
   return {
     handle,
@@ -92,6 +111,35 @@ async function removeMatchingHardLink(
   }
 }
 
+function errno(code: string, message: string): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
+
+async function optionalEntryStatus(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+export async function hashOpenFile(
+  handle: Awaited<ReturnType<typeof open>>,
+): Promise<string> {
+  const hash = createHash("sha256");
+  const buffer = new Uint8Array(64 * 1024);
+  let position = 0;
+  while (true) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+    if (bytesRead === 0) return hash.digest("hex");
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+}
+
 export async function syncDirectory(path: string): Promise<void> {
   if (process.platform !== "linux") return;
   const handle = await open(path, constants.O_RDONLY);
@@ -111,6 +159,136 @@ export async function renameAndSync(
   const destinationParent = dirname(destination);
   await syncDirectory(destinationParent);
   if (sourceParent !== destinationParent) await syncDirectory(sourceParent);
+}
+
+export async function renameNoReplaceAndSync(
+  source: string,
+  destination: string,
+  options: {
+    afterMove?: () => Promise<void>;
+    afterSourceCheck?: () => Promise<void>;
+    beforeCommit?: () => Promise<void>;
+    expectedRevision?: string;
+    expectedSource?: DirectoryIdentity;
+  } = {},
+): Promise<void> {
+  if (process.platform !== "linux") {
+    if (await optionalEntryStatus(destination)) throw errno("EEXIST", "EEXIST");
+    await renameAndSync(source, destination);
+    return;
+  }
+  const sourceParent = await openStableDirectory(dirname(source));
+  const destinationParent = await openStableDirectory(dirname(destination));
+  try {
+    if (!sourceParent.handle || !destinationParent.handle) {
+      throw new AtomicPathChangedError();
+    }
+    const stableSource = `/proc/${process.pid}/fd/${sourceParent.handle.fd}/${basename(source)}`;
+    const stableDestination = `/proc/${process.pid}/fd/${destinationParent.handle.fd}/${basename(destination)}`;
+    const parentsDiffer =
+      sourceParent.identity?.dev !== destinationParent.identity?.dev ||
+      sourceParent.identity?.ino !== destinationParent.identity?.ino;
+    const syncParents = async () => {
+      await destinationParent.handle?.sync();
+      if (parentsDiffer) await sourceParent.handle?.sync();
+    };
+    const rollbackMove = async () => {
+      const rollback = Bun.spawn(
+        ["mv", "-nT", "--no-copy", "--", stableDestination, stableSource],
+        { stdout: "ignore", stderr: "ignore" },
+      );
+      await rollback.exited;
+      await syncParents();
+    };
+    const sourceStatus = await lstat(stableSource);
+    if (
+      options.expectedSource &&
+      (sourceStatus.dev !== options.expectedSource.dev ||
+        sourceStatus.ino !== options.expectedSource.ino)
+    ) {
+      throw new AtomicPathChangedError();
+    }
+    if (sourceStatus.dev !== destinationParent.identity?.dev) {
+      throw errno("EXDEV", "cross_device_move");
+    }
+    await options.beforeCommit?.();
+    if (
+      !(await directoryStillMatches(dirname(source), sourceParent.identity)) ||
+      !(await directoryStillMatches(
+        dirname(destination),
+        destinationParent.identity,
+      ))
+    ) {
+      throw new AtomicPathChangedError();
+    }
+    if (options.expectedSource) {
+      const currentSource = await lstat(stableSource);
+      if (
+        currentSource.dev !== options.expectedSource.dev ||
+        currentSource.ino !== options.expectedSource.ino
+      ) {
+        throw new AtomicPathChangedError();
+      }
+    }
+    await options.afterSourceCheck?.();
+    const child = Bun.spawn(
+      ["mv", "-nT", "--no-copy", "--", stableSource, stableDestination],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    const exitCode = await child.exited;
+    const stderr = await new Response(child.stderr).text();
+    const [remainingSource, movedDestination] = await Promise.all([
+      optionalEntryStatus(stableSource),
+      optionalEntryStatus(stableDestination),
+    ]);
+    if (remainingSource && movedDestination) {
+      throw errno("EEXIST", "destination_exists");
+    }
+    if (remainingSource || !movedDestination || exitCode !== 0) {
+      throw errno("EIO", stderr.trim() || "no_replace_move_failed");
+    }
+    if (
+      options.expectedSource &&
+      (movedDestination.dev !== options.expectedSource.dev ||
+        movedDestination.ino !== options.expectedSource.ino)
+    ) {
+      await rollbackMove();
+      throw new AtomicPathChangedError();
+    }
+    if (options.expectedRevision) {
+      const movedHandle = await open(
+        stableDestination,
+        constants.O_RDONLY | constants.O_NOFOLLOW,
+      );
+      let movedRevision: string;
+      try {
+        movedRevision = await hashOpenFile(movedHandle);
+      } finally {
+        await movedHandle.close();
+      }
+      if (movedRevision !== options.expectedRevision) {
+        await rollbackMove();
+        throw new AtomicPathChangedError();
+      }
+    }
+    await options.afterMove?.();
+    const sourceParentMatches = await directoryStillMatches(
+      dirname(source),
+      sourceParent.identity,
+    );
+    const destinationParentMatches = await directoryStillMatches(
+      dirname(destination),
+      destinationParent.identity,
+    );
+    if (!sourceParentMatches || !destinationParentMatches) {
+      await rollbackMove();
+      throw new AtomicPathChangedError();
+    }
+    await syncParents();
+  } finally {
+    await sourceParent.handle?.close().catch(() => {});
+    await destinationParent.handle?.close().catch(() => {});
+  }
 }
 
 export async function writeAtomicFile(
@@ -235,49 +413,76 @@ export async function copyEntryDurable(
   source: string,
   destination: string,
   onRootOwned: () => Promise<void> | void = () => {},
-): Promise<void> {
+  options: {
+    transformFile?: (input: {
+      read: () => Promise<Uint8Array>;
+      relativePath: string;
+    }) => Promise<Uint8Array | undefined>;
+  } = {},
+): Promise<{ treeRevision?: string }> {
+  const copiedEntries: Array<readonly [string, "directory" | "file", string?]> =
+    [];
+  const rootIsDirectory = (await lstat(source)).isDirectory();
   const copy = async (
     currentSource: string,
     currentDestination: string,
     root: boolean,
+    relativePath: string,
   ): Promise<void> => {
     const status = await lstat(currentSource);
     if (status.isSymbolicLink()) {
       throw new VaultError("symlink_unsupported");
     }
     if (status.isFile()) {
-      const sourceHandle = await open(currentSource, constants.O_RDONLY);
+      const contentHash = createHash("sha256");
+      const sourceHandle = await open(
+        currentSource,
+        constants.O_RDONLY | constants.O_NOFOLLOW,
+      );
       let destinationHandle: Awaited<ReturnType<typeof open>> | undefined;
       try {
+        const transformed = await options.transformFile?.({
+          read: async () => new Uint8Array(await sourceHandle.readFile()),
+          relativePath,
+        });
         destinationHandle = await open(
           currentDestination,
           constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
           status.mode & 0o777,
         );
         if (root) await onRootOwned();
-        const buffer = new Uint8Array(64 * 1024);
-        let position = 0;
-        while (true) {
-          const { bytesRead } = await sourceHandle.read(
-            buffer,
-            0,
-            buffer.length,
-            position,
-          );
-          if (bytesRead === 0) break;
-          let written = 0;
-          while (written < bytesRead) {
-            const { bytesWritten } = await destinationHandle.write(
+        if (transformed) {
+          await destinationHandle.writeFile(transformed);
+          contentHash.update(transformed);
+        } else {
+          const buffer = new Uint8Array(64 * 1024);
+          let position = 0;
+          while (true) {
+            const { bytesRead } = await sourceHandle.read(
               buffer,
-              written,
-              bytesRead - written,
+              0,
+              buffer.length,
+              position,
             );
-            if (bytesWritten === 0) throw new Error("trash_copy_stalled");
-            written += bytesWritten;
+            if (bytesRead === 0) break;
+            contentHash.update(buffer.subarray(0, bytesRead));
+            let written = 0;
+            while (written < bytesRead) {
+              const { bytesWritten } = await destinationHandle.write(
+                buffer,
+                written,
+                bytesRead - written,
+              );
+              if (bytesWritten === 0) throw new Error("trash_copy_stalled");
+              written += bytesWritten;
+            }
+            position += bytesRead;
           }
-          position += bytesRead;
         }
         await destinationHandle.sync();
+        if (relativePath) {
+          copiedEntries.push([relativePath, "file", contentHash.digest("hex")]);
+        }
       } finally {
         await destinationHandle?.close().catch(() => {});
         await sourceHandle.close().catch(() => {});
@@ -288,18 +493,124 @@ export async function copyEntryDurable(
     if (!status.isDirectory()) {
       throw new CopyEntryError();
     }
-    await mkdir(currentDestination, { mode: status.mode & 0o777 });
-    if (root) await onRootOwned();
-    await syncDirectory(dirname(currentDestination));
-    for (const entry of await readdir(currentSource)) {
-      await copy(
-        join(currentSource, entry),
-        join(currentDestination, entry),
-        false,
-      );
+    if (relativePath) copiedEntries.push([relativePath, "directory"]);
+    const stableSource = await openStableDirectory(currentSource);
+    let stableDestination:
+      | Awaited<ReturnType<typeof openStableDirectory>>
+      | undefined;
+    try {
+      await mkdir(currentDestination, { mode: status.mode & 0o777 });
+      await syncDirectory(dirname(currentDestination));
+      stableDestination = await openStableDirectory(currentDestination);
+      if (root) await onRootOwned();
+      if (
+        !(await directoryStillMatches(
+          currentDestination,
+          stableDestination.identity,
+        ))
+      ) {
+        throw new AtomicPathChangedError();
+      }
+      if (stableDestination.handle) await stableDestination.handle.sync();
+      else await syncDirectory(dirname(currentDestination));
+      const entries = await readdir(stableSource.path);
+      entries.sort((left, right) => left.localeCompare(right));
+      for (const entry of entries) {
+        await copy(
+          join(stableSource.path, entry),
+          join(stableDestination.path, entry),
+          false,
+          relativePath ? `${relativePath}/${entry}` : entry,
+        );
+      }
+      if (stableDestination.handle) await stableDestination.handle.sync();
+      else await syncDirectory(currentDestination);
+      if (
+        !(await directoryStillMatches(currentSource, stableSource.identity)) ||
+        !(await directoryStillMatches(
+          currentDestination,
+          stableDestination.identity,
+        ))
+      ) {
+        throw new AtomicPathChangedError();
+      }
+    } finally {
+      await stableDestination?.handle?.close().catch(() => {});
+      await stableSource.handle?.close().catch(() => {});
     }
-    await syncDirectory(currentDestination);
   };
 
-  await copy(source, destination, true);
+  const stableDestinationParent = await openStableDirectory(
+    dirname(destination),
+  );
+  try {
+    await copy(
+      source,
+      join(stableDestinationParent.path, basename(destination)),
+      true,
+      "",
+    );
+    if (
+      !(await directoryStillMatches(
+        dirname(destination),
+        stableDestinationParent.identity,
+      ))
+    ) {
+      throw new AtomicPathChangedError();
+    }
+  } finally {
+    await stableDestinationParent.handle?.close().catch(() => {});
+  }
+  return rootIsDirectory
+    ? {
+        treeRevision: createHash("sha256")
+          .update(JSON.stringify(copiedEntries))
+          .digest("hex"),
+      }
+    : {};
+}
+
+export async function directoryTreeRevision(root: string): Promise<string> {
+  const entries: Array<readonly [string, "directory" | "file", string?]> = [];
+  const visit = async (directory: string, prefix: string): Promise<void> => {
+    const stableDirectory = await openStableDirectory(directory);
+    try {
+      const children = await readdir(stableDirectory.path, {
+        withFileTypes: true,
+      });
+      children.sort((left, right) => left.name.localeCompare(right.name));
+      for (const child of children) {
+        const path = prefix ? `${prefix}/${child.name}` : child.name;
+        const absolutePath = join(stableDirectory.path, child.name);
+        const status = await lstat(absolutePath);
+        if (status.isSymbolicLink()) {
+          throw new VaultError("symlink_unsupported");
+        }
+        if (status.isDirectory()) {
+          entries.push([path, "directory"]);
+          await visit(absolutePath, path);
+          continue;
+        }
+        if (!status.isFile()) throw new CopyEntryError();
+        const handle = await open(
+          absolutePath,
+          constants.O_RDONLY | constants.O_NOFOLLOW,
+        );
+        try {
+          const revision = await hashOpenFile(handle);
+          entries.push([path, "file", revision]);
+        } finally {
+          await handle.close();
+        }
+      }
+      if (!(await directoryStillMatches(directory, stableDirectory.identity))) {
+        throw new AtomicPathChangedError();
+      }
+    } finally {
+      await stableDirectory.handle?.close().catch(() => {});
+    }
+  };
+
+  await visit(root, "");
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }

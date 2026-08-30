@@ -12,7 +12,9 @@ RUN bun run build
 
 FROM oven/bun:1.3.13 AS runtime
 
-RUN groupadd --system --gid 10001 slate \
+RUN mv --version >/dev/null \
+  && mv --help | grep -q -- '--no-copy' \
+  && groupadd --system --gid 10001 slate \
   && useradd --system --uid 10001 --gid slate --home-dir /app --shell /usr/sbin/nologin slate \
   && mkdir -p /app/apps/server/dist /app/apps/web/dist /vault /state \
   && chown -R slate:slate /app /vault /state

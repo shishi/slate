@@ -125,6 +125,49 @@ function internalLink(path: string): string {
   return `[[${path.replace(/\.(?:md|markdown)$/i, "")}]]`;
 }
 
+function pathParent(path: string): string {
+  const separator = path.lastIndexOf("/");
+  return separator === -1 ? "" : path.slice(0, separator);
+}
+
+function pathBasename(path: string): string {
+  return path.split("/").at(-1) ?? path;
+}
+
+function inDirectory(parentPath: string, name: string): string {
+  return parentPath ? `${parentPath}/${name}` : name;
+}
+
+function copyDestinationPath(
+  sourcePath: string,
+  parentPath: string,
+  entries: VaultTreeResponse["entries"],
+  reservedPaths: Iterable<string> = [],
+): string {
+  const name = pathBasename(sourcePath);
+  const occupied = new Set(
+    entries.map((entry) => entry.path.toLocaleLowerCase("en-US")),
+  );
+  for (const path of reservedPaths) {
+    occupied.add(path.toLocaleLowerCase("en-US"));
+  }
+  const direct = inDirectory(parentPath, name);
+  if (!occupied.has(direct.toLocaleLowerCase("en-US"))) return direct;
+
+  const source = entries.find((entry) => entry.path === sourcePath);
+  const dot = source?.type === "file" ? name.lastIndexOf(".") : -1;
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot) : "";
+  for (let suffix = 1; ; suffix += 1) {
+    const copySuffix = suffix === 1 ? " copy" : ` copy ${suffix}`;
+    const candidate = inDirectory(
+      parentPath,
+      `${stem}${copySuffix}${extension}`,
+    );
+    if (!occupied.has(candidate.toLocaleLowerCase("en-US"))) return candidate;
+  }
+}
+
 async function copyText(text: string): Promise<void> {
   try {
     if (navigator.clipboard?.writeText) {
@@ -165,10 +208,18 @@ function operationTitle(operation: FileTreeOperation): string {
       return "ファイルを作成";
     case "create_directory":
       return "ディレクトリを作成";
+    case "upload":
+      return "ファイルをアップロード";
     case "move":
       return "名前変更・移動";
     case "duplicate":
       return "複製";
+    case "cut":
+      return "切り取り";
+    case "copy":
+      return "コピー";
+    case "paste":
+      return "貼り付け";
     case "trash":
       return "Trashへの移動を確認";
     case "copy_path":
@@ -183,13 +234,20 @@ function operationTitle(operation: FileTreeOperation): string {
 function initialOperationPath(operation: FileTreeOperation): string {
   if (
     operation.kind === "create_file" ||
-    operation.kind === "create_directory"
+    operation.kind === "create_directory" ||
+    operation.kind === "upload"
   ) {
     return operation.parentPath ? `${operation.parentPath}/` : "";
   }
-  if (operation.kind === "move" || operation.kind === "duplicate") {
+  if (
+    operation.kind === "move" ||
+    operation.kind === "duplicate" ||
+    operation.kind === "cut" ||
+    operation.kind === "copy"
+  ) {
     return operation.sourcePath;
   }
+  if (operation.kind === "paste") return operation.parentPath;
   return operation.path;
 }
 
@@ -289,6 +347,10 @@ export function App({
   const [notice, setNotice] = useState<string | null>(null);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
   const [operationPath, setOperationPath] = useState("");
+  const [explorerClipboard, setExplorerClipboard] = useState<{
+    kind: "copy" | "cut";
+    sourcePath: string;
+  } | null>(null);
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [tocCollapsed, setTocCollapsed] = useState(false);
@@ -320,11 +382,14 @@ export function App({
   const documentGenerationRef = useRef(0);
   const currentDocumentRef = useRef<OpenDocument | null>(null);
   const operationDialogRef = useRef<HTMLDialogElement>(null);
+  const explorerUploadInputRef = useRef<HTMLInputElement>(null);
+  const explorerUploadParentRef = useRef("");
   const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
   const assetDirectoryPromiseRef = useRef<Promise<void> | null>(null);
   const attachmentBusyRef = useRef(0);
   const fileMutationBusyRef = useRef(0);
+  const copyReservationsRef = useRef(new Set<string>());
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
   const effectiveSavePathRef = useRef<string | null>(null);
@@ -334,6 +399,17 @@ export function App({
   useEffect(() => {
     effectiveSavePathRef.current = document?.path ?? null;
   }, [document?.path]);
+
+  useEffect(() => {
+    const visiblePaths = new Set(
+      tree.entries.map((entry) => entry.path.toLocaleLowerCase("en-US")),
+    );
+    for (const reservedPath of copyReservationsRef.current) {
+      if (visiblePaths.has(reservedPath.toLocaleLowerCase("en-US"))) {
+        copyReservationsRef.current.delete(reservedPath);
+      }
+    }
+  }, [tree.entries]);
 
   const refreshTree = useCallback(async () => {
     const nextTree = await api.getTree();
@@ -827,6 +903,26 @@ export function App({
       );
       return;
     }
+    if (nextOperation.kind === "upload") {
+      explorerUploadParentRef.current = nextOperation.parentPath;
+      explorerUploadInputRef.current?.click();
+      return;
+    }
+    if (nextOperation.kind === "cut" || nextOperation.kind === "copy") {
+      setExplorerClipboard(nextOperation);
+      setError(null);
+      setNotice(
+        `${nextOperation.sourcePath} を${
+          nextOperation.kind === "cut" ? "切り取りました" : "コピーしました"
+        }。`,
+      );
+      return;
+    }
+    if (nextOperation.kind === "paste") {
+      setError(null);
+      void pasteExplorerClipboard(nextOperation.parentPath);
+      return;
+    }
     if (
       nextOperation.kind === "copy_path" ||
       nextOperation.kind === "copy_internal_link"
@@ -925,6 +1021,143 @@ export function App({
     }
   }
 
+  async function performDuplicate(
+    sourcePath: string,
+    destinationPath: string,
+    requestAudit: Pick<
+      DuplicateEntryRequest,
+      "actor" | "client" | "operationId"
+    >,
+  ): Promise<boolean> {
+    if (attachmentBusyRef.current > 0) {
+      setNotice("添付処理中のため、コピーを中止しました。");
+      return false;
+    }
+    fileMutationBusyRef.current += 1;
+    try {
+      const selectedPath = document?.path;
+      const affectsDocument = Boolean(
+        selectedPath && isPathAtOrBelow(selectedPath, sourcePath),
+      );
+      if (affectsDocument) {
+        if (autosave.status === "error" || autosave.status === "conflict") {
+          setNotice("未解決の編集があるため、コピーを中止しました。");
+          return false;
+        }
+        const flushed = await autosave.flush();
+        if (flushed.status === "error" || flushed.status === "conflict") {
+          setNotice("保存できなかったため、コピーを中止しました。");
+          return false;
+        }
+      }
+      if (attachmentBusyRef.current > 0) {
+        setNotice("添付処理中のため、コピーを中止しました。");
+        return false;
+      }
+      await api.duplicateEntry({
+        ...requestAudit,
+        sourcePath,
+        destinationPath,
+      });
+      return true;
+    } finally {
+      fileMutationBusyRef.current -= 1;
+    }
+  }
+
+  async function pasteExplorerClipboard(parentPath: string): Promise<void> {
+    const clipboard = explorerClipboard;
+    if (!clipboard) return;
+    const source = tree.entries.find(
+      (entry) => entry.path === clipboard.sourcePath,
+    );
+    if (
+      source?.type === "directory" &&
+      (parentPath === source.path || parentPath.startsWith(`${source.path}/`))
+    ) {
+      setError("ディレクトリを自分自身の配下へ貼り付けることはできません。");
+      return;
+    }
+
+    const destinationPath =
+      clipboard.kind === "copy"
+        ? copyDestinationPath(
+            clipboard.sourcePath,
+            parentPath,
+            tree.entries,
+            copyReservationsRef.current,
+          )
+        : inDirectory(parentPath, pathBasename(clipboard.sourcePath));
+    if (
+      clipboard.kind === "cut" &&
+      pathParent(clipboard.sourcePath) === parentPath
+    ) {
+      setNotice("切り取り元と貼り付け先が同じため、移動しませんでした。");
+      return;
+    }
+    if (
+      clipboard.kind === "cut" &&
+      tree.entries.some(
+        (entry) =>
+          entry.path.toLocaleLowerCase("en-US") ===
+          destinationPath.toLocaleLowerCase("en-US"),
+      )
+    ) {
+      setError(`${destinationPath} は既に存在します。`);
+      return;
+    }
+
+    const requestAudit = { ...audit, operationId: operationId() };
+    if (clipboard.kind === "copy") {
+      copyReservationsRef.current.add(destinationPath);
+    }
+    try {
+      const completed =
+        clipboard.kind === "copy"
+          ? await performDuplicate(
+              clipboard.sourcePath,
+              destinationPath,
+              requestAudit,
+            )
+          : await performMove(
+              clipboard.sourcePath,
+              destinationPath,
+              requestAudit,
+            );
+      if (!completed) {
+        copyReservationsRef.current.delete(destinationPath);
+        return;
+      }
+      if (clipboard.kind === "cut") {
+        setExplorerClipboard((current) =>
+          current?.kind === "cut" && current.sourcePath === clipboard.sourcePath
+            ? null
+            : current,
+        );
+      }
+      setNotice(
+        `${clipboard.sourcePath} を ${destinationPath} へ${
+          clipboard.kind === "copy" ? "コピー" : "移動"
+        }しました。`,
+      );
+      try {
+        await refreshTree();
+      } catch {
+        setError("Explorerを更新できませんでした。");
+      }
+    } catch {
+      if (clipboard.kind === "copy") {
+        copyReservationsRef.current.delete(destinationPath);
+      }
+      try {
+        await refreshTree();
+      } catch {
+        // Keep the paste error as the actionable feedback.
+      }
+      setError("貼り付けを完了できませんでした。");
+    }
+  }
+
   async function submitDirectMove(sourcePath: string, destinationPath: string) {
     try {
       const moved = await performMove(sourcePath, destinationPath, {
@@ -982,11 +1215,15 @@ export function App({
           }
           break;
         case "duplicate":
-          await api.duplicateEntry({
-            ...requestAudit,
-            sourcePath: operation.sourcePath,
-            destinationPath: operationPath,
-          });
+          if (
+            !(await performDuplicate(
+              operation.sourcePath,
+              operationPath,
+              requestAudit,
+            ))
+          ) {
+            return;
+          }
           break;
         case "trash":
           {
@@ -1042,6 +1279,10 @@ export function App({
         case "copy_path":
         case "copy_internal_link":
         case "download":
+        case "upload":
+        case "cut":
+        case "copy":
+        case "paste":
           return;
       }
       closeOperation();
@@ -1228,6 +1469,58 @@ export function App({
     setActiveHeading({ id, sessionId: document.sessionId });
     setTocOpen(false);
   };
+  const uploadExplorerFiles = useCallback(
+    async (files: File[], parentPath: string): Promise<void> => {
+      setError(null);
+      setNotice(null);
+      const upload = api.uploadFile;
+      if (!upload) {
+        setError("ファイルをアップロードできません。");
+        return;
+      }
+      if (fileMutationBusyRef.current > 0) {
+        setNotice("ファイル操作中のため、アップロードを中止しました。");
+        return;
+      }
+      attachmentBusyRef.current += 1;
+      try {
+        let uploaded = 0;
+        let failed = 0;
+        for (const file of files) {
+          try {
+            await upload({
+              ...audit,
+              operationId: operationId(),
+              path: inDirectory(parentPath, safeAttachmentName(file.name)),
+              content: file,
+              deduplicate: "false",
+            });
+            uploaded += 1;
+          } catch {
+            failed += 1;
+          }
+        }
+        if (uploaded === 0) {
+          setError("ファイルをアップロードできませんでした。");
+          return;
+        }
+        try {
+          await refreshTree();
+        } catch {
+          setError("Explorerを更新できませんでした。");
+        }
+        if (failed > 0) {
+          setError(`${failed}件のファイルをアップロードできませんでした。`);
+        }
+        setNotice(
+          `${parentPath ? `${parentPath} に` : "Vaultルートへ"}${uploaded}件のファイルをアップロードしました。`,
+        );
+      } finally {
+        attachmentBusyRef.current -= 1;
+      }
+    },
+    [api.uploadFile, refreshTree],
+  );
   const documentContentUrl = document ? contentUrl(document.path) : "";
   const uploadAttachments = useCallback(
     async (files: File[]): Promise<string> => {
@@ -1458,10 +1751,28 @@ export function App({
           className={`explorer-panel ${explorerOpen ? "drawer-open" : ""}`}
         >
           <h2>Explorer</h2>
+          <input
+            aria-label="Explorerへファイルをアップロード"
+            hidden
+            multiple
+            onChange={(event) => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = "";
+              if (files.length > 0) {
+                void uploadExplorerFiles(
+                  files,
+                  explorerUploadParentRef.current,
+                );
+              }
+            }}
+            ref={explorerUploadInputRef}
+            type="file"
+          />
           {treeLoading ? (
             <p>ファイル一覧を読み込み中</p>
           ) : (
             <FileTree
+              clipboard={explorerClipboard}
               entries={tree.entries}
               onOpen={(path) => {
                 setExplorerOpen(false);

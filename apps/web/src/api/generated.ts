@@ -310,7 +310,16 @@ export type PostApiV1OperationsUploadParams = {
    * @minLength 1
    */
   path: string;
+  deduplicate?: PostApiV1OperationsUploadDeduplicate;
 };
+
+export type PostApiV1OperationsUploadDeduplicate =
+  (typeof PostApiV1OperationsUploadDeduplicate)[keyof typeof PostApiV1OperationsUploadDeduplicate];
+
+export const PostApiV1OperationsUploadDeduplicate = {
+  true: "true",
+  false: "false",
+} as const;
 
 export type getApiV1StatusResponse200 = {
   data: StatusResponse;

@@ -6,6 +6,7 @@ Vault を独自形式へ変換せず、Markdown、HTML、UTF-8 テキスト、�
 ## 前提
 
 - Bun 1.3.13
+- Linux では GNU coreutils 9.2 以上（データを上書きしない移動に `mv --no-copy` を使用）
 - 書き込み可能な Vault ディレクトリー
 - Vault の外にある書き込み可能な状態ディレクトリー
 

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, rm } from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -28,9 +30,12 @@ import {
 import type { Ledger, OperationKind } from "../storage/ledger";
 import { VaultReader } from "../vault/vault-reader";
 import {
+  AtomicPathChangedError,
   CopyEntryError,
   copyEntryDurable,
-  renameAndSync,
+  directoryTreeRevision,
+  hashOpenFile,
+  renameNoReplaceAndSync,
   syncDirectory,
   writeAtomicFile,
 } from "./atomic-file";
@@ -75,6 +80,7 @@ export type CreateFileInput = AuditInput & {
 export type UploadFileInput = AuditInput & {
   path: string;
   content: Uint8Array;
+  deduplicate?: boolean;
 };
 
 export type CreateDirectoryInput = AuditInput & { path: string };
@@ -125,6 +131,15 @@ export type ChangeCoordinatorOptions = {
   now?: () => Date;
   mutationBarrier?: () => Promise<void>;
   uploadCommitBarrier?: () => Promise<void>;
+  moveCommitBarrier?: () => Promise<void>;
+  moveSourceCommitBarrier?: () => Promise<void>;
+  moveAfterCommitBarrier?: () => Promise<void>;
+  trashCommitBarrier?: () => Promise<void>;
+  trashCopyReadyBarrier?: () => Promise<void>;
+  forceTrashCopyFallback?: boolean;
+  duplicateFileReadBarrier?: () => Promise<void>;
+  duplicateCommitBarrier?: () => Promise<void>;
+  duplicateDestinationOwnedBarrier?: () => Promise<void>;
 };
 
 export function assertStateRootOutsideVault(
@@ -163,13 +178,22 @@ function hashBytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+async function hashFile(path: string): Promise<string> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    return await hashOpenFile(handle);
+  } finally {
+    await handle.close();
+  }
+}
+
 function operationToken(operationId: string): string {
   return createHash("sha256").update(operationId).digest("hex").slice(0, 24);
 }
 
 function requestFingerprint(request: MutationRequest): string {
   const { kind, input } = request;
-  const fields: Array<readonly [string, string, string | null]> = [
+  const fields: Array<readonly [string, string, string | boolean | null]> = [
     ["kind", "string", kind],
     ["operationId", "string", input.operationId],
     ["actor", "string", input.actor],
@@ -193,6 +217,7 @@ function requestFingerprint(request: MutationRequest): string {
       fields.push(
         ["path", "string", input.path],
         ["contentSha256", "string", hashBytes(input.content)],
+        ["deduplicate", "boolean", input.deduplicate !== false],
       );
       break;
     case "create_directory":
@@ -232,6 +257,9 @@ function toChangeError(error: unknown): never {
   if (error instanceof ChangeError) throw error;
   if (error instanceof VaultError) throw new ChangeError(error.code);
   if (error instanceof CopyEntryError) throw new ChangeError(error.code);
+  if (error instanceof AtomicPathChangedError) {
+    throw new ChangeError("revision_conflict");
+  }
   throw error;
 }
 
@@ -264,6 +292,10 @@ function isExplorerExcludedName(name: string): boolean {
     name.endsWith("~") ||
     name.startsWith(".slate-tmp-")
   );
+}
+
+function isStrictDescendant(path: string, ancestor: string): boolean {
+  return path.startsWith(`${ancestor}/`);
 }
 
 function relativePath(root: string, absolute: string): string {
@@ -368,6 +400,15 @@ export class ChangeCoordinator {
   private readonly now: () => Date;
   private readonly mutationBarrier?: () => Promise<void>;
   private readonly uploadCommitBarrier?: () => Promise<void>;
+  private readonly moveCommitBarrier?: () => Promise<void>;
+  private readonly moveSourceCommitBarrier?: () => Promise<void>;
+  private readonly moveAfterCommitBarrier?: () => Promise<void>;
+  private readonly trashCommitBarrier?: () => Promise<void>;
+  private readonly trashCopyReadyBarrier?: () => Promise<void>;
+  private readonly forceTrashCopyFallback: boolean;
+  private readonly duplicateFileReadBarrier?: () => Promise<void>;
+  private readonly duplicateCommitBarrier?: () => Promise<void>;
+  private readonly duplicateDestinationOwnedBarrier?: () => Promise<void>;
   private mutationTail: Promise<void> = Promise.resolve();
 
   constructor(options: ChangeCoordinatorOptions) {
@@ -379,6 +420,16 @@ export class ChangeCoordinator {
     this.now = options.now ?? (() => new Date());
     this.mutationBarrier = options.mutationBarrier;
     this.uploadCommitBarrier = options.uploadCommitBarrier;
+    this.moveCommitBarrier = options.moveCommitBarrier;
+    this.moveSourceCommitBarrier = options.moveSourceCommitBarrier;
+    this.moveAfterCommitBarrier = options.moveAfterCommitBarrier;
+    this.trashCommitBarrier = options.trashCommitBarrier;
+    this.trashCopyReadyBarrier = options.trashCopyReadyBarrier;
+    this.forceTrashCopyFallback = options.forceTrashCopyFallback ?? false;
+    this.duplicateFileReadBarrier = options.duplicateFileReadBarrier;
+    this.duplicateCommitBarrier = options.duplicateCommitBarrier;
+    this.duplicateDestinationOwnedBarrier =
+      options.duplicateDestinationOwnedBarrier;
   }
 
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
@@ -520,11 +571,11 @@ export class ChangeCoordinator {
     if (isExplorerExcludedName(requestedName)) {
       throw new ChangeError("invalid_vault_path");
     }
-    const parentPath = dirname(requestedPath).split(sep).join("/");
-    if (!parentPath || parentPath === ".") {
-      throw new ChangeError("invalid_vault_path");
-    }
-    const parent = await this.resolveExisting(parentPath);
+    const directory = dirname(requestedPath).split(sep).join("/");
+    const parentPath = directory === "." ? "" : directory;
+    const parent = parentPath
+      ? await this.resolveExisting(parentPath)
+      : await this.resolveVaultRoot();
     if (!(await lstat(parent)).isDirectory()) {
       throw new ChangeError("vault_path_not_found");
     }
@@ -541,13 +592,16 @@ export class ChangeCoordinator {
     const entries = await readdir(parent, { withFileTypes: true });
     for (const entry of entries) {
       if (
+        input.deduplicate === false ||
         !entry.isFile() ||
         entry.name.startsWith(".slate-tmp-") ||
         extname(entry.name).toLocaleLowerCase("en-US") !== requestedExtension
       ) {
         continue;
       }
-      const existingPath = `${parentPath}/${entry.name}`;
+      const existingPath = parentPath
+        ? `${parentPath}/${entry.name}`
+        : entry.name;
       let existing: Awaited<ReturnType<VaultReader["readRaw"]>>;
       try {
         existing = await this.reader.readRaw(existingPath);
@@ -621,7 +675,9 @@ export class ChangeCoordinator {
     ) {
       destinationName = `${stem}-${suffix}${extension}`;
     }
-    const path = `${parentPath}/${destinationName}`;
+    const path = parentPath
+      ? `${parentPath}/${destinationName}`
+      : destinationName;
     await passUploadCommitBarrier();
     const observedAt = this.now();
     return this.writeFileChange({
@@ -646,6 +702,12 @@ export class ChangeCoordinator {
     const destinationPath = validateMutationPath(input.destinationPath);
     const source = await this.resolveExisting(sourcePath);
     const sourceStatus = await lstat(source);
+    if (
+      sourceStatus.isDirectory() &&
+      isStrictDescendant(destinationPath, sourcePath)
+    ) {
+      throw new ChangeError("invalid_vault_path");
+    }
     const destination = await this.resolveNewDestination(
       destinationPath,
       source,
@@ -679,9 +741,32 @@ export class ChangeCoordinator {
       intendedRevision: fileRevision,
       observedAt,
       requestFingerprint: fingerprint,
-      payload: { result },
+      payload: {
+        result,
+        sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
+      },
     });
-    await renameAndSync(source, destination);
+    try {
+      await renameNoReplaceAndSync(source, destination, {
+        afterMove: this.moveAfterCommitBarrier,
+        afterSourceCheck: this.moveSourceCommitBarrier,
+        beforeCommit: this.moveCommitBarrier,
+        expectedRevision: fileRevision,
+        expectedSource: {
+          dev: sourceStatus.dev,
+          ino: sourceStatus.ino,
+        },
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        this.ledger.markConflict(input.operationId);
+        throw new ChangeError("destination_exists");
+      }
+      if (error instanceof AtomicPathChangedError) {
+        this.ledger.markConflict(input.operationId);
+      }
+      return toChangeError(error);
+    }
     this.ledger.complete(
       input.operationId,
       result,
@@ -708,11 +793,50 @@ export class ChangeCoordinator {
     const sourcePath = validateMutationPath(input.sourcePath);
     const destinationPath = validateMutationPath(input.destinationPath);
     const source = await this.resolveExisting(sourcePath);
-    if (!(await lstat(source)).isFile()) {
+    const sourceStatus = await lstat(source);
+    if (sourceStatus.isDirectory()) {
+      if (isStrictDescendant(destinationPath, sourcePath)) {
+        throw new ChangeError("invalid_vault_path");
+      }
+      return this.duplicateDirectoryLocked({
+        input,
+        source,
+        sourcePath,
+        destinationPath,
+        requestFingerprint: fingerprint,
+      });
+    }
+    if (!sourceStatus.isFile()) {
       throw new ChangeError("unsupported_entry_type");
     }
     const destination = await this.resolveNewDestination(destinationPath);
-    const raw = new Uint8Array(await readFile(source));
+    await this.duplicateFileReadBarrier?.();
+    let sourceHandle: Awaited<ReturnType<typeof open>> | undefined;
+    let raw: Uint8Array;
+    try {
+      sourceHandle = await open(
+        source,
+        constants.O_RDONLY | constants.O_NOFOLLOW,
+      );
+      const stableStatus = await sourceHandle.stat();
+      if (
+        stableStatus.dev !== sourceStatus.dev ||
+        stableStatus.ino !== sourceStatus.ino
+      ) {
+        throw new AtomicPathChangedError();
+      }
+      raw = new Uint8Array(await sourceHandle.readFile());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+        throw new ChangeError("symlink_unsupported");
+      }
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new ChangeError("revision_conflict");
+      }
+      return toChangeError(error);
+    } finally {
+      await sourceHandle?.close().catch(() => {});
+    }
     const observedAt = this.now();
     let bytes: Uint8Array<ArrayBufferLike> = raw;
     let content: string | undefined;
@@ -743,6 +867,107 @@ export class ChangeCoordinator {
     });
   }
 
+  private async duplicateDirectoryLocked(options: {
+    input: DuplicateEntryInput;
+    source: string;
+    sourcePath: string;
+    destinationPath: string;
+    requestFingerprint: string;
+  }): Promise<ChangeResult> {
+    const destination = await this.resolveNewDestination(
+      options.destinationPath,
+    );
+    const observedAt = this.now();
+    const warnings = new Set<string>();
+    const result: ChangeResult = {
+      operationId: options.input.operationId,
+      kind: "duplicate",
+      path: options.destinationPath,
+      replayed: false,
+      warnings: [],
+    };
+    const pendingPayload = {
+      duplicateDirectory: true,
+      duplicatePhase: "copy_pending",
+      destinationOwned: false,
+      result,
+    };
+    this.ledger.recordPending({
+      ...options.input,
+      kind: "duplicate",
+      sourcePath: options.sourcePath,
+      destinationPath: options.destinationPath,
+      observedAt: observedAt.toISOString(),
+      requestFingerprint: options.requestFingerprint,
+      payload: pendingPayload,
+    });
+
+    let destinationOwned = false;
+    try {
+      await this.duplicateCommitBarrier?.();
+      const copied = await copyEntryDurable(
+        options.source,
+        destination,
+        async () => {
+          destinationOwned = true;
+          this.ledger.updatePendingPayload(options.input.operationId, {
+            duplicateDirectory: true,
+            duplicatePhase: "final_copy",
+            destinationOwned: true,
+            result,
+          });
+          await this.duplicateDestinationOwnedBarrier?.();
+        },
+        {
+          transformFile: async ({ read, relativePath: copiedPath }) => {
+            if (extname(copiedPath).toLowerCase() !== ".md") return undefined;
+            const raw = await read();
+            const decoded = decodeEditableText(raw);
+            if (!decoded.editable) {
+              throw new ChangeError("unsupported_encoding");
+            }
+            const duplicated = duplicateMarkdown(
+              normalizeNewlines(decoded.text, decoded.newline),
+              observedAt,
+              decoded.newline,
+            );
+            if (duplicated.warning) warnings.add(duplicated.warning);
+            return encodeEditableText(duplicated.content, decoded);
+          },
+        },
+      );
+      result.warnings = [...warnings];
+      const treeRevision = copied.treeRevision;
+      if (!treeRevision) throw new ChangeError("revision_conflict");
+      if ((await directoryTreeRevision(destination)) !== treeRevision) {
+        throw new ChangeError("revision_conflict");
+      }
+      this.ledger.updatePendingPayload(options.input.operationId, {
+        duplicateDirectory: true,
+        duplicatePhase: "final_ready",
+        duplicateTreeRevision: treeRevision,
+        destinationOwned: true,
+        result,
+      });
+    } catch (error) {
+      if (destinationOwned) {
+        this.ledger.markConflict(options.input.operationId);
+      }
+      if (
+        (error instanceof ChangeError && error.code === "destination_exists") ||
+        ["EEXIST", "ENOTEMPTY"].includes(
+          (error as NodeJS.ErrnoException).code ?? "",
+        )
+      ) {
+        this.ledger.markConflict(options.input.operationId);
+        throw new ChangeError("destination_exists");
+      }
+      return toChangeError(error);
+    }
+    this.ledger.complete(options.input.operationId, result);
+    return result;
+  }
+
   private async trashEntryLocked(
     input: TrashEntryInput,
   ): Promise<ChangeResult> {
@@ -765,12 +990,14 @@ export class ChangeCoordinator {
     const trashId = `${operationToken(input.operationId)}-${basename(path)}`;
     const trashRoot = await this.resolveTrashRoot();
     const destination = join(trashRoot, trashId);
-    const stageName = `.slate-trash-stage-${operationToken(input.operationId)}`;
-    const stage = join(trashRoot, stageName);
-    if ((await optionalStatus(destination)) || (await optionalStatus(stage))) {
+    if (await optionalStatus(destination)) {
       throw new ChangeError("destination_exists");
     }
-    const trashStagePath = `trash/${stageName}`;
+    await mkdir(trashRoot, { recursive: true });
+    const verifiedTrashRoot = await this.resolveTrashRoot();
+    if (verifiedTrashRoot !== trashRoot) {
+      throw new ChangeError("symlink_unsupported");
+    }
     const observedAt = this.now().toISOString();
     const result: ChangeResult = {
       operationId: input.operationId,
@@ -793,50 +1020,146 @@ export class ChangeCoordinator {
       requestFingerprint: fingerprint,
       payload: {
         result,
-        trashPhase: "copy_pending",
-        trashStagePath,
-        stageOwned: false,
+        trashPhase: "move_pending",
+        sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
       },
     });
-    await mkdir(trashRoot, { recursive: true });
-    const verifiedTrashRoot = await this.resolveTrashRoot();
-    if (verifiedTrashRoot !== trashRoot) {
-      throw new ChangeError("symlink_unsupported");
-    }
-    let stageOwned = false;
     try {
-      await copyEntryDurable(source, stage, () => {
-        stageOwned = true;
-        this.ledger.updatePendingPayload(input.operationId, {
-          result,
-          trashPhase: "copy_pending",
-          trashStagePath,
-          stageOwned: true,
-        });
-      });
-      await renameAndSync(stage, destination);
-      if (
-        fileRevision &&
-        hashBytes(new Uint8Array(await readFile(destination))) !== fileRevision
-      ) {
-        throw new ChangeError("revision_conflict");
+      if (this.forceTrashCopyFallback) {
+        throw Object.assign(new Error("cross_device_move"), { code: "EXDEV" });
       }
-      this.ledger.updatePendingPayload(input.operationId, {
-        result,
-        trashPhase: "final_owned",
-        trashStagePath,
-        stageOwned: true,
+      await renameNoReplaceAndSync(source, destination, {
+        beforeCommit: this.trashCommitBarrier,
+        expectedRevision: fileRevision,
+        expectedSource: { dev: sourceStatus.dev, ino: sourceStatus.ino },
       });
-      await rm(source, { recursive: sourceStatus.isDirectory() });
-      await syncDirectory(dirname(source));
     } catch (error) {
-      if (stageOwned) {
-        await rm(stage, { force: true, recursive: true }).catch(() => {});
+      if ((error as NodeJS.ErrnoException).code === "EXDEV") {
+        return this.trashByCopyLocked({
+          destination,
+          fileRevision,
+          input,
+          result,
+          source,
+          sourceStatus,
+        });
+      }
+      this.ledger.markConflict(input.operationId);
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new ChangeError("destination_exists");
       }
       return toChangeError(error);
     }
     this.ledger.complete(input.operationId, result);
     return result;
+  }
+
+  private async trashByCopyLocked(options: {
+    destination: string;
+    fileRevision?: string;
+    input: TrashEntryInput;
+    result: ChangeResult;
+    source: string;
+    sourceStatus: Stats;
+  }): Promise<ChangeResult> {
+    const sourceIdentity = {
+      dev: options.sourceStatus.dev,
+      ino: options.sourceStatus.ino,
+    };
+    const tombstone = join(
+      dirname(options.source),
+      `.slate-tmp-trash-${operationToken(options.input.operationId)}`,
+    );
+    let copiedRevision: string | undefined;
+    this.ledger.updatePendingPayload(options.input.operationId, {
+      result: options.result,
+      trashPhase: "copy_pending",
+      sourceIdentity,
+    });
+    try {
+      const copied = await copyEntryDurable(
+        options.source,
+        options.destination,
+        () => {
+          this.ledger.updatePendingPayload(options.input.operationId, {
+            result: options.result,
+            trashPhase: "copy_in_progress",
+            destinationOwned: true,
+            sourceIdentity,
+          });
+        },
+      );
+      copiedRevision = options.fileRevision ?? copied.treeRevision;
+      if (!copiedRevision) throw new ChangeError("revision_conflict");
+      const destinationRevision = options.fileRevision
+        ? await hashFile(options.destination)
+        : await directoryTreeRevision(options.destination);
+      if (destinationRevision !== copiedRevision) {
+        throw new ChangeError("revision_conflict");
+      }
+      if (await optionalStatus(tombstone)) {
+        throw new ChangeError("destination_exists");
+      }
+      this.ledger.updatePendingPayload(options.input.operationId, {
+        result: options.result,
+        trashPhase: "copy_ready",
+        copiedRevision,
+        destinationOwned: true,
+        sourceIdentity,
+        tombstonePath: relativePath(this.vaultRoot, tombstone),
+      });
+      await this.trashCopyReadyBarrier?.();
+      await renameNoReplaceAndSync(options.source, tombstone, {
+        expectedRevision: options.fileRevision,
+        expectedSource: sourceIdentity,
+      });
+      const tombstoneRevision = options.fileRevision
+        ? await hashFile(tombstone)
+        : await directoryTreeRevision(tombstone);
+      if (tombstoneRevision !== copiedRevision) {
+        await renameNoReplaceAndSync(tombstone, options.source, {
+          expectedSource: sourceIdentity,
+        }).catch(() => {});
+        throw new ChangeError("revision_conflict");
+      }
+      this.ledger.updatePendingPayload(options.input.operationId, {
+        result: options.result,
+        trashPhase: "source_staged",
+        copiedRevision,
+        destinationOwned: true,
+        sourceIdentity,
+        tombstonePath: relativePath(this.vaultRoot, tombstone),
+      });
+    } catch (error) {
+      this.ledger.markConflict(options.input.operationId);
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new ChangeError("destination_exists");
+      }
+      return toChangeError(error);
+    }
+    if (!copiedRevision) throw new ChangeError("revision_conflict");
+    this.ledger.updatePendingPayload(options.input.operationId, {
+      result: options.result,
+      trashPhase: "purge_in_progress",
+      copiedRevision,
+      destinationOwned: true,
+      sourceIdentity,
+      tombstonePath: relativePath(this.vaultRoot, tombstone),
+    });
+    await rm(tombstone, {
+      recursive: options.sourceStatus.isDirectory(),
+    });
+    await syncDirectory(dirname(tombstone));
+    this.ledger.updatePendingPayload(options.input.operationId, {
+      result: options.result,
+      trashPhase: "source_removed",
+      copiedRevision,
+      destinationOwned: true,
+      sourceIdentity,
+      tombstonePath: relativePath(this.vaultRoot, tombstone),
+    });
+    this.ledger.complete(options.input.operationId, options.result);
+    return options.result;
   }
 
   private replay(

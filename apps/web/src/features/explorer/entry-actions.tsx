@@ -5,6 +5,7 @@ import type { FileTreeEntry, FileTreeOperation } from "./file-tree";
 type EntryActionsProps = {
   entry: FileTreeEntry | null;
   accessibleLabel: string;
+  canPaste: boolean;
   position: { x: number; y: number };
   onClose: () => void;
   onOperation: (operation: FileTreeOperation) => void;
@@ -19,6 +20,7 @@ function menuItemsFor(menu: HTMLDivElement | null): HTMLButtonElement[] {
 export function EntryActions({
   entry,
   accessibleLabel,
+  canPaste,
   position,
   onClose,
   onOperation,
@@ -127,6 +129,28 @@ export function EntryActions({
           >
             ディレクトリを作成
           </button>
+          <button
+            onClick={() =>
+              choose({ kind: "upload", parentPath: creationParent })
+            }
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            ファイルをアップロード
+          </button>
+          {canPaste ? (
+            <button
+              onClick={() =>
+                choose({ kind: "paste", parentPath: creationParent })
+              }
+              role="menuitem"
+              tabIndex={-1}
+              type="button"
+            >
+              貼り付け
+            </button>
+          ) : null}
         </>
       ) : null}
       {entry ? (
@@ -148,6 +172,22 @@ export function EntryActions({
             type="button"
           >
             複製
+          </button>
+          <button
+            onClick={() => choose({ kind: "cut", sourcePath: entry.path })}
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            切り取り
+          </button>
+          <button
+            onClick={() => choose({ kind: "copy", sourcePath: entry.path })}
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            コピー
           </button>
           <button
             onClick={() => choose({ kind: "copy_path", path: entry.path })}

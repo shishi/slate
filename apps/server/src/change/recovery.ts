@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, rm } from "node:fs/promises";
+import { open, rm } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import { VaultError } from "../domain/errors";
 import { resolveWriteSafePath } from "../domain/path-policy";
@@ -9,8 +8,10 @@ import {
   AtomicPathChangedError,
   CopyEntryError,
   commitAtomicTempNoReplace,
-  copyEntryDurable,
+  directoryTreeRevision,
+  hashOpenFile,
   renameAndSync,
+  renameNoReplaceAndSync,
   syncDirectory,
 } from "./atomic-file";
 import type { ChangeCoordinator, ChangeResult } from "./change-coordinator";
@@ -24,8 +25,14 @@ export type RecoveryReport = {
 
 type EntryState =
   | { kind: "missing" }
-  | { kind: "file"; revision: string; updatedAt: string }
-  | { kind: "directory" }
+  | {
+      kind: "file";
+      revision: string;
+      updatedAt: string;
+      dev: number;
+      ino: number;
+    }
+  | { kind: "directory"; dev: number; ino: number }
   | { kind: "unsupported" };
 
 async function entryState(path: string): Promise<EntryState> {
@@ -43,14 +50,14 @@ async function entryState(path: string): Promise<EntryState> {
     if (status.isFile()) {
       return {
         kind: "file",
-        revision: createHash("sha256")
-          .update(await handle.readFile())
-          .digest("hex"),
+        revision: await hashOpenFile(handle),
         updatedAt: status.mtime.toISOString(),
+        dev: status.dev,
+        ino: status.ino,
       };
     }
     return status.isDirectory()
-      ? { kind: "directory" }
+      ? { kind: "directory", dev: status.dev, ino: status.ino }
       : { kind: "unsupported" };
   } finally {
     await handle.close();
@@ -128,14 +135,33 @@ function finalize(
 
 function matchesIntended(
   state: EntryState,
-  intendedRevision: string | undefined,
+  operation: StoredOperation,
 ): boolean {
-  return intendedRevision
-    ? state.kind === "file" && state.revision === intendedRevision
-    : state.kind === "directory";
+  const identity = sourceIdentity(operation);
+  const identityMatches =
+    !identity ||
+    ((state.kind === "file" || state.kind === "directory") &&
+      state.dev === identity.dev &&
+      state.ino === identity.ino);
+  return (
+    identityMatches &&
+    (operation.intendedRevision
+      ? state.kind === "file" && state.revision === operation.intendedRevision
+      : state.kind === "directory")
+  );
 }
 
 function matchesSource(state: EntryState, operation: StoredOperation): boolean {
+  const identity = sourceIdentity(operation);
+  if (
+    identity &&
+    (state.kind === "missing" ||
+      state.kind === "unsupported" ||
+      state.dev !== identity.dev ||
+      state.ino !== identity.ino)
+  ) {
+    return false;
+  }
   if (operation.intendedRevision) {
     return (
       state.kind === "file" &&
@@ -144,6 +170,19 @@ function matchesSource(state: EntryState, operation: StoredOperation): boolean {
     );
   }
   return state.kind === "directory";
+}
+
+function sourceIdentity(
+  operation: StoredOperation,
+): { dev: number; ino: number } | undefined {
+  const value = operation.payload.sourceIdentity;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const { dev, ino } = value as Record<string, unknown>;
+  return typeof dev === "number" && typeof ino === "number"
+    ? { dev, ino }
+    : undefined;
 }
 
 async function recoverDirectory(
@@ -199,10 +238,7 @@ async function recoverMove(
     entryState(sourcePath),
     entryState(destinationPath),
   ]);
-  if (
-    source.kind === "missing" &&
-    matchesIntended(destination, operation.intendedRevision)
-  ) {
+  if (source.kind === "missing" && matchesIntended(destination, operation)) {
     finalize(
       coordinator,
       operation,
@@ -212,7 +248,28 @@ async function recoverMove(
     return;
   }
   if (destination.kind === "missing" && matchesSource(source, operation)) {
-    await renameAndSync(sourcePath, destinationPath);
+    const identity = sourceIdentity(operation);
+    if (!identity) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+    try {
+      await renameNoReplaceAndSync(sourcePath, destinationPath, {
+        expectedRevision: operation.intendedRevision,
+        expectedSource: identity,
+      });
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code === "EEXIST" ||
+        error instanceof AtomicPathChangedError
+      ) {
+        coordinator.ledger.markConflict(operation.operationId);
+        report.conflicts.push(operation.operationId);
+        return;
+      }
+      throw error;
+    }
     finalize(
       coordinator,
       operation,
@@ -225,26 +282,112 @@ async function recoverMove(
   report.conflicts.push(operation.operationId);
 }
 
-type TrashMetadata = {
-  phase: "copy_pending" | "final_owned";
-  stagePath: string;
-  stageOwned: boolean;
+type DuplicateDirectoryMetadata = {
+  phase: "copy_pending" | "final_copy" | "final_ready";
+  destinationOwned: boolean;
+  treeRevision?: string;
 };
 
-function trashMetadata(operation: StoredOperation): TrashMetadata | undefined {
-  const phase = operation.payload.trashPhase;
-  const stagePath = operation.payload.trashStagePath;
+function duplicateDirectoryMetadata(
+  operation: StoredOperation,
+): DuplicateDirectoryMetadata | undefined {
+  if (operation.payload.duplicateDirectory !== true) return undefined;
+  const phase = operation.payload.duplicatePhase;
   if (
-    (phase !== "copy_pending" && phase !== "final_owned") ||
-    typeof stagePath !== "string"
+    phase !== "copy_pending" &&
+    phase !== "final_copy" &&
+    phase !== "final_ready"
   ) {
+    return undefined;
+  }
+  const treeRevision = operation.payload.duplicateTreeRevision;
+  if (treeRevision !== undefined && typeof treeRevision !== "string") {
     return undefined;
   }
   return {
     phase,
-    stagePath,
-    stageOwned: operation.payload.stageOwned === true,
+    destinationOwned: operation.payload.destinationOwned === true,
+    treeRevision,
   };
+}
+
+async function recoverDirectoryDuplicate(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const metadata = duplicateDirectoryMetadata(operation);
+  if (!metadata || !operation.destinationPath) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const destinationPath = await resolveVaultPath(
+    coordinator.vaultRoot,
+    operation.destinationPath,
+  );
+  const destination = await entryState(destinationPath);
+  if (metadata.phase === "copy_pending") {
+    if (destination.kind === "missing") {
+      coordinator.ledger.markRolledBack(operation.operationId);
+      report.rolledBack.push(operation.operationId);
+    } else {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+    }
+    return;
+  }
+  if (
+    metadata.phase === "final_copy" ||
+    !metadata.destinationOwned ||
+    !metadata.treeRevision
+  ) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const destinationMatches =
+    destination.kind === "directory" &&
+    (await directoryTreeRevision(destinationPath)) === metadata.treeRevision;
+  if (destinationMatches) {
+    finalize(coordinator, operation);
+    report.finalized.push(operation.operationId);
+    return;
+  }
+  coordinator.ledger.markConflict(operation.operationId);
+  report.conflicts.push(operation.operationId);
+}
+
+async function entryMatchesRevision(
+  state: EntryState,
+  path: string,
+  revision: string,
+): Promise<boolean> {
+  if (state.kind === "file") return state.revision === revision;
+  return (
+    state.kind === "directory" &&
+    (await directoryTreeRevision(path)) === revision
+  );
+}
+
+function entryMatchesIdentity(
+  state: EntryState,
+  identity: { dev: number; ino: number },
+): boolean {
+  return (
+    (state.kind === "file" || state.kind === "directory") &&
+    state.dev === identity.dev &&
+    state.ino === identity.ino
+  );
+}
+
+function markRecoveryConflict(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): void {
+  coordinator.ledger.markConflict(operation.operationId);
+  report.conflicts.push(operation.operationId);
 }
 
 async function recoverTrash(
@@ -252,10 +395,8 @@ async function recoverTrash(
   operation: StoredOperation,
   report: RecoveryReport,
 ): Promise<void> {
-  const metadata = trashMetadata(operation);
-  if (!operation.sourcePath || !operation.trashPath || !metadata) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+  if (!operation.sourcePath || !operation.trashPath) {
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultPath(
@@ -266,112 +407,222 @@ async function recoverTrash(
     coordinator.stateRoot,
     operation.trashPath,
   );
-  const stagePath = await statePath(coordinator.stateRoot, metadata.stagePath);
-  if (
-    dirname(stagePath) !== dirname(destinationPath) ||
-    !basename(stagePath).startsWith(".slate-trash-stage-")
-  ) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
-    return;
-  }
-  const [source, destination, stage] = await Promise.all([
+  let [source, destination] = await Promise.all([
     entryState(sourcePath),
     entryState(destinationPath),
-    entryState(stagePath),
   ]);
-
-  if (stage.kind !== "missing" && !metadata.stageOwned) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
-    return;
-  }
-
-  if (metadata.phase === "final_owned") {
-    if (!matchesIntended(destination, operation.intendedRevision)) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+  let phase = operation.payload.trashPhase;
+  if (
+    phase === "copy_ready" ||
+    phase === "source_staged" ||
+    phase === "purge_in_progress" ||
+    phase === "source_removed"
+  ) {
+    const copiedRevision = operation.payload.copiedRevision;
+    const destinationOwned = operation.payload.destinationOwned === true;
+    const destinationMatches =
+      typeof copiedRevision === "string" &&
+      (await entryMatchesRevision(
+        destination,
+        destinationPath,
+        copiedRevision,
+      ));
+    if (!destinationOwned || !destinationMatches) {
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
-    if (source.kind !== "missing") {
-      if (!matchesSource(source, operation)) {
-        coordinator.ledger.markConflict(operation.operationId);
-        report.conflicts.push(operation.operationId);
+    const identity = sourceIdentity(operation);
+    if (!identity) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    if (phase === "source_removed") {
+      if (entryMatchesIdentity(source, identity)) {
+        markRecoveryConflict(coordinator, operation, report);
         return;
       }
-      await rm(sourcePath, { recursive: source.kind === "directory" });
-      await syncDirectory(dirname(sourcePath));
+      finalize(coordinator, operation);
+      report.finalized.push(operation.operationId);
+      return;
     }
-    if (stage.kind !== "missing") {
-      await rm(stagePath, { force: true, recursive: true });
-      await syncDirectory(dirname(stagePath));
+
+    const tombstonePath = operation.payload.tombstonePath;
+    if (typeof tombstonePath !== "string") {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
     }
+    const tombstone = await resolveVaultPath(
+      coordinator.vaultRoot,
+      tombstonePath,
+    );
+    if (
+      dirname(tombstone) !== dirname(sourcePath) ||
+      !basename(tombstone).startsWith(".slate-tmp-trash-")
+    ) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    let tombstoneState = await entryState(tombstone);
+
+    if (phase === "copy_ready") {
+      if (source.kind === "missing") {
+        if (!entryMatchesIdentity(tombstoneState, identity)) {
+          markRecoveryConflict(coordinator, operation, report);
+          return;
+        }
+        if (
+          !(await entryMatchesRevision(
+            tombstoneState,
+            tombstone,
+            copiedRevision,
+          ))
+        ) {
+          try {
+            await renameNoReplaceAndSync(tombstone, sourcePath, {
+              expectedSource: identity,
+            });
+          } catch (error) {
+            if (
+              (error as NodeJS.ErrnoException).code !== "EEXIST" &&
+              !(error instanceof AtomicPathChangedError)
+            ) {
+              throw error;
+            }
+          }
+          markRecoveryConflict(coordinator, operation, report);
+          return;
+        }
+      } else if (entryMatchesIdentity(source, identity)) {
+        if (
+          tombstoneState.kind !== "missing" ||
+          !(await entryMatchesRevision(source, sourcePath, copiedRevision))
+        ) {
+          markRecoveryConflict(coordinator, operation, report);
+          return;
+        }
+        await renameNoReplaceAndSync(sourcePath, tombstone, {
+          expectedRevision: operation.intendedRevision,
+          expectedSource: identity,
+        });
+        source = { kind: "missing" };
+        tombstoneState = await entryState(tombstone);
+      } else if (
+        !entryMatchesIdentity(tombstoneState, identity) ||
+        !(await entryMatchesRevision(tombstoneState, tombstone, copiedRevision))
+      ) {
+        markRecoveryConflict(coordinator, operation, report);
+        return;
+      }
+      coordinator.ledger.updatePendingPayload(operation.operationId, {
+        ...operation.payload,
+        trashPhase: "source_staged",
+      });
+      phase = "source_staged";
+    }
+
+    if (entryMatchesIdentity(source, identity)) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    if (phase === "source_staged") {
+      if (tombstoneState.kind === "missing") {
+        coordinator.ledger.updatePendingPayload(operation.operationId, {
+          ...operation.payload,
+          trashPhase: "source_removed",
+        });
+        finalize(coordinator, operation);
+        report.finalized.push(operation.operationId);
+        return;
+      }
+      if (!entryMatchesIdentity(tombstoneState, identity)) {
+        markRecoveryConflict(coordinator, operation, report);
+        return;
+      }
+      if (
+        !(await entryMatchesRevision(tombstoneState, tombstone, copiedRevision))
+      ) {
+        if (source.kind === "missing") {
+          try {
+            await renameNoReplaceAndSync(tombstone, sourcePath, {
+              expectedSource: identity,
+            });
+          } catch (error) {
+            if (
+              (error as NodeJS.ErrnoException).code !== "EEXIST" &&
+              !(error instanceof AtomicPathChangedError)
+            ) {
+              throw error;
+            }
+          }
+        }
+        markRecoveryConflict(coordinator, operation, report);
+        return;
+      }
+      coordinator.ledger.updatePendingPayload(operation.operationId, {
+        ...operation.payload,
+        trashPhase: "purge_in_progress",
+      });
+      phase = "purge_in_progress";
+    }
+
+    if (phase !== "purge_in_progress") {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    tombstoneState = await entryState(tombstone);
+    if (
+      tombstoneState.kind !== "missing" &&
+      !entryMatchesIdentity(tombstoneState, identity)
+    ) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    if (tombstoneState.kind !== "missing") {
+      await rm(tombstone, {
+        recursive: tombstoneState.kind === "directory",
+      });
+      await syncDirectory(dirname(tombstone));
+    }
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      trashPhase: "source_removed",
+    });
     finalize(coordinator, operation);
     report.finalized.push(operation.operationId);
     return;
   }
-
-  if (destination.kind !== "missing" || !matchesSource(source, operation)) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+  if (phase !== "move_pending") {
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  let copyPendingPayload = operation.payload;
-  if (metadata.stageOwned) {
-    copyPendingPayload = {
-      ...operation.payload,
-      stageOwned: false,
-    };
-    coordinator.ledger.updatePendingPayload(
-      operation.operationId,
-      copyPendingPayload,
-    );
+  if (source.kind === "missing" && matchesIntended(destination, operation)) {
+    finalize(coordinator, operation);
+    report.finalized.push(operation.operationId);
+    return;
   }
-  if (stage.kind !== "missing") {
-    await rm(stagePath, { force: true, recursive: true });
-    await syncDirectory(dirname(stagePath));
+  const identity = sourceIdentity(operation);
+  if (
+    destination.kind !== "missing" ||
+    !matchesSource(source, operation) ||
+    !identity
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
   }
-  await mkdir(dirname(destinationPath), { recursive: true });
-  const verifiedDestination = await statePath(
-    coordinator.stateRoot,
-    operation.trashPath,
-  );
-  const verifiedStage = await statePath(
-    coordinator.stateRoot,
-    metadata.stagePath,
-  );
-  if (verifiedDestination !== destinationPath || verifiedStage !== stagePath) {
-    throw new VaultError("symlink_unsupported");
-  }
-  let stageOwned = false;
   try {
-    await copyEntryDurable(sourcePath, stagePath, () => {
-      stageOwned = true;
-      copyPendingPayload = {
-        ...copyPendingPayload,
-        stageOwned: true,
-      };
-      coordinator.ledger.updatePendingPayload(
-        operation.operationId,
-        copyPendingPayload,
-      );
+    await renameNoReplaceAndSync(sourcePath, destinationPath, {
+      expectedRevision: operation.intendedRevision,
+      expectedSource: identity,
     });
-    await renameAndSync(stagePath, destinationPath);
-    const finalState = await entryState(destinationPath);
-    if (!matchesIntended(finalState, operation.intendedRevision)) {
-      throw new Error("trash_copy_mismatch");
-    }
-    coordinator.ledger.updatePendingPayload(operation.operationId, {
-      ...copyPendingPayload,
-      trashPhase: "final_owned",
-      trashStagePath: metadata.stagePath,
-      stageOwned: true,
-    });
-    await rm(sourcePath, { recursive: source.kind === "directory" });
-    await syncDirectory(dirname(sourcePath));
   } catch (error) {
-    if (stageOwned) {
-      await rm(stagePath, { force: true, recursive: true }).catch(() => {});
+    if (
+      ["EEXIST", "EXDEV"].includes(
+        (error as NodeJS.ErrnoException).code ?? "",
+      ) ||
+      error instanceof AtomicPathChangedError
+    ) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
     }
     throw error;
   }
@@ -396,6 +647,13 @@ export async function recoverPendingChanges(
       }
       if (operation.kind === "move") {
         await recoverMove(coordinator, operation, report);
+        continue;
+      }
+      if (
+        operation.kind === "duplicate" &&
+        operation.payload.duplicateDirectory === true
+      ) {
+        await recoverDirectoryDuplicate(coordinator, operation, report);
         continue;
       }
       if (operation.kind === "trash") {
@@ -504,7 +762,8 @@ export async function recoverPendingChanges(
     } catch (error) {
       if (
         !(error instanceof VaultError) &&
-        !(error instanceof CopyEntryError)
+        !(error instanceof CopyEntryError) &&
+        !(error instanceof AtomicPathChangedError)
       ) {
         throw error;
       }

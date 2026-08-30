@@ -9,7 +9,7 @@ test("persists Explorer visibility, sorting, and expansion preferences", async (
     name: "隠しファイルを表示",
   });
   const sort = page.getByRole("combobox", { name: "並べ替え" });
-  const web = page.getByRole("treeitem", { name: "web" });
+  const web = page.getByRole("treeitem", { name: "web", exact: true });
   await expect(page.getByRole("treeitem", { name: ".obsidian" })).toBeVisible();
   await expect(hidden).toBeChecked();
   await expect(web).toHaveAttribute("aria-expanded", "true");
