@@ -3,8 +3,8 @@ import { decodeNumericCharacterReference } from "micromark-util-decode-numeric-c
 import { markdownHeadingId } from "./markdown-heading-id";
 
 type Position = {
-  start?: { offset?: number };
-  end?: { offset?: number };
+  start?: { line?: number; column?: number; offset?: number };
+  end?: { line?: number; column?: number; offset?: number };
 };
 
 type RemarkNode = {
@@ -177,7 +177,10 @@ function wikiNode(
     reference.target,
     options.availablePaths,
   );
-  const label = wikiLabel(reference);
+  const imageSize = embed && reference.alias?.match(/^(\d+)(?:x\d+)?$/u)?.[1];
+  const label = imageSize
+    ? reference.target.split("/").at(-1) || reference.target
+    : wikiLabel(reference);
   if (!target) {
     return wrappedTextNode(
       label,
@@ -203,7 +206,10 @@ function wikiNode(
       url,
       alt: label,
       data: {
-        hProperties: { className: ["obsidian-embed-image"] },
+        hProperties: {
+          className: ["obsidian-embed-image"],
+          ...(imageSize ? { width: Number(imageSize) } : {}),
+        },
       },
       position,
     };
@@ -340,6 +346,24 @@ function literalTokenSourceIndex(
   return rawIndex;
 }
 
+function sourcePoint(
+  source: string,
+  start: NonNullable<Position["start"]>,
+  offset: number,
+) {
+  const startOffset = start.offset ?? 0;
+  const before = source.slice(startOffset, offset);
+  const lines = before.split("\n");
+  return {
+    line: (start.line ?? 1) + lines.length - 1,
+    column:
+      lines.length === 1
+        ? (start.column ?? 1) + before.length
+        : (lines.at(-1)?.length ?? 0) + 1,
+    offset,
+  };
+}
+
 function transformTextValue(
   node: RemarkNode,
   options: ObsidianMarkdownOptions,
@@ -351,31 +375,45 @@ function transformTextValue(
   for (const match of value.matchAll(obsidianToken)) {
     const index = match.index;
     const token = match[0];
-    if (literalTokenSourceIndex(node, source, index, token) === null) continue;
+    const rawIndex = literalTokenSourceIndex(node, source, index, token);
+    if (rawIndex === null) continue;
     if (token.startsWith("#") && !tagTokenIsValid(value, index, token)) {
       continue;
     }
     if (index > cursor)
       output.push(textNode(value.slice(cursor, index), node.position));
     let transformed: RemarkNode | null;
+    const sourceStart = node.position?.start?.offset;
+    const positionStart = node.position?.start;
+    const tokenPosition =
+      typeof sourceStart === "number" && positionStart
+        ? {
+            start: sourcePoint(source, positionStart, sourceStart + rawIndex),
+            end: sourcePoint(
+              source,
+              positionStart,
+              sourceStart + rawIndex + token.length,
+            ),
+          }
+        : node.position;
     if (token.startsWith("[[") || token.startsWith("![[")) {
-      transformed = wikiNode(token, options, node.position);
+      transformed = wikiNode(token, options, tokenPosition);
     } else if (token.startsWith("==")) {
       transformed = wrappedTextNode(
         token.slice(2, -2),
         "mark",
         { className: ["obsidian-highlight"] },
-        node.position,
+        tokenPosition,
       );
     } else {
       transformed = wrappedTextNode(
         token,
         "span",
         { className: ["obsidian-tag"], dataTag: token.slice(1) },
-        node.position,
+        tokenPosition,
       );
     }
-    output.push(transformed ?? textNode(token, node.position));
+    output.push(transformed ?? textNode(token, tokenPosition));
     cursor = index + token.length;
   }
   if (cursor === 0) return [node];

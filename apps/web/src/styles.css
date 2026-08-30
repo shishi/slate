@@ -765,6 +765,37 @@ select:focus-visible,
   height: auto;
 }
 
+.safe-preview img {
+  max-width: 100%;
+  height: auto;
+}
+
+.markdown-resizable-image {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.markdown-image-resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 1.15rem;
+  height: 2.4rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 70%, var(--border));
+  border-radius: 0.25rem 0 0 0;
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.markdown-image-resize-handle:is(:hover, :focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  background: var(--surface-raised);
+}
+
 .obsidian-callout {
   margin-block: 1rem;
   border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));

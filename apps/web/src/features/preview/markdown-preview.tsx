@@ -2,9 +2,15 @@ import {
   Children,
   createElement,
   type HTMLAttributes,
+  type ImgHTMLAttributes,
   isValidElement,
+  type KeyboardEvent,
   type MouseEvent,
+  type PointerEvent,
   type ReactNode,
+  useEffect,
+  useRef,
+  useState,
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
@@ -14,6 +20,13 @@ import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { markdownHeadingIdsByOffset } from "./document-outline";
+import {
+  MAX_MARKDOWN_IMAGE_WIDTH,
+  MIN_MARKDOWN_IMAGE_WIDTH,
+  markdownImageAlt,
+  markdownImageWidth,
+  resizeMarkdownImage,
+} from "./markdown-image-size";
 import { markdownSanitizeSchema } from "./markdown-preview-policy";
 import { MermaidDiagram } from "./mermaid-diagram";
 import { remarkObsidian } from "./obsidian-markdown";
@@ -27,13 +40,187 @@ type HastNode = {
   tagName?: string;
   value?: string;
   properties?: Record<string, unknown>;
-  position?: { start?: { offset?: number } };
+  position?: {
+    start?: { offset?: number };
+    end?: { offset?: number };
+  };
   children?: HastNode[];
 };
 
 type PositionedProps = HTMLAttributes<HTMLElement> & { node?: HastNode };
 
 type CodeChildProps = { children?: ReactNode; className?: string };
+
+type PreviewImageProps = ImgHTMLAttributes<HTMLImageElement> & {
+  node?: HastNode;
+};
+
+type ImageResize = {
+  range: { from: number; to: number };
+  resolvedVaultPath: string | null;
+  width: number;
+};
+
+function vaultPathFromContentUrl(src: string | undefined): string | null {
+  if (!src) return null;
+  try {
+    const url = new URL(src, "https://slate.invalid/");
+    return url.pathname === "/api/v1/content"
+      ? url.searchParams.get("path")
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function ResizableMarkdownImage({
+  node,
+  onResize,
+  ...properties
+}: PreviewImageProps & { onResize?: (resize: ImageResize) => void }) {
+  const {
+    alt,
+    onLoad,
+    src,
+    style,
+    width: widthProperty,
+    ...imageProperties
+  } = properties;
+  const authoredWidth = markdownImageWidth(alt, widthProperty);
+  const [previewWidth, setPreviewWidth] = useState(authoredWidth);
+  const [reportedWidth, setReportedWidth] = useState(authoredWidth ?? 320);
+  const imageRef = useRef<HTMLImageElement>(null);
+  const drag = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+    width: number;
+  } | null>(null);
+  const from = node?.position?.start?.offset;
+  const to = node?.position?.end?.offset;
+  const canResize =
+    onResize !== undefined &&
+    typeof from === "number" &&
+    typeof to === "number" &&
+    to > from;
+
+  useEffect(() => {
+    setPreviewWidth(authoredWidth);
+    setReportedWidth(authoredWidth ?? 320);
+  }, [authoredWidth]);
+
+  const bounded = (width: number) =>
+    Math.min(
+      MAX_MARKDOWN_IMAGE_WIDTH,
+      Math.max(MIN_MARKDOWN_IMAGE_WIDTH, Math.round(width)),
+    );
+  const commit = (width: number) => {
+    if (!canResize || typeof from !== "number" || typeof to !== "number") {
+      return;
+    }
+    onResize({
+      range: { from, to },
+      resolvedVaultPath: vaultPathFromContentUrl(src),
+      width: bounded(width),
+    });
+  };
+  const handlePointerDown = (event: PointerEvent<HTMLHRElement>) => {
+    const renderedWidth = imageRef.current?.getBoundingClientRect().width ?? 0;
+    const startWidth = bounded(renderedWidth || previewWidth || 320);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    drag.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth,
+      width: startWidth,
+    };
+    setReportedWidth(startWidth);
+    event.preventDefault();
+  };
+  const handlePointerMove = (event: PointerEvent<HTMLHRElement>) => {
+    const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    current.width = bounded(
+      current.startWidth + event.clientX - current.startX,
+    );
+    setPreviewWidth(current.width);
+    setReportedWidth(current.width);
+  };
+  const finishPointerResize = (event: PointerEvent<HTMLHRElement>) => {
+    const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    drag.current = null;
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    commit(current.width);
+  };
+  const cancelPointerResize = (event: PointerEvent<HTMLHRElement>) => {
+    if (drag.current?.pointerId !== event.pointerId) return;
+    const startWidth = drag.current.startWidth;
+    drag.current = null;
+    setPreviewWidth(authoredWidth);
+    setReportedWidth(authoredWidth ?? startWidth);
+  };
+  const handleKeyDown = (event: KeyboardEvent<HTMLHRElement>) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const delta =
+      (event.shiftKey ? 50 : 10) * (event.key === "ArrowRight" ? 1 : -1);
+    const renderedWidth = imageRef.current?.getBoundingClientRect().width ?? 0;
+    const nextWidth = bounded((previewWidth ?? (renderedWidth || 320)) + delta);
+    setPreviewWidth(nextWidth);
+    setReportedWidth(nextWidth);
+    commit(nextWidth);
+    event.preventDefault();
+  };
+
+  const image = (
+    <img
+      {...imageProperties}
+      alt={markdownImageAlt(alt)}
+      onLoad={(event) => {
+        onLoad?.(event);
+        if (authoredWidth !== null) return;
+        const width =
+          event.currentTarget.getBoundingClientRect().width ||
+          event.currentTarget.naturalWidth ||
+          320;
+        setReportedWidth(bounded(width));
+      }}
+      ref={imageRef}
+      src={src}
+      style={{
+        ...style,
+        ...(previewWidth === null ? {} : { width: `${previewWidth}px` }),
+        maxWidth: "100%",
+        height: "auto",
+      }}
+    />
+  );
+  if (!canResize) return image;
+  return (
+    <span className="markdown-resizable-image">
+      {image}
+      <hr
+        aria-label="画像幅を変更"
+        aria-orientation="vertical"
+        aria-valuemax={MAX_MARKDOWN_IMAGE_WIDTH}
+        aria-valuemin={MIN_MARKDOWN_IMAGE_WIDTH}
+        aria-valuenow={reportedWidth}
+        className="markdown-image-resize-handle"
+        onKeyDown={handleKeyDown}
+        onFocus={() => {
+          if (previewWidth !== null) return;
+          const width = imageRef.current?.getBoundingClientRect().width ?? 0;
+          setReportedWidth(bounded(width || 320));
+        }}
+        onPointerCancel={cancelPointerResize}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishPointerResize}
+        tabIndex={0}
+      />
+    </span>
+  );
+}
 
 function sourcePositionedComponent(tagName: string) {
   return ({ node, ...properties }: PositionedProps) => {
@@ -274,6 +461,7 @@ export function MarkdownPreview({
   path,
   onOpenVaultFile,
   onEditSource,
+  onChangeSource,
   availablePaths,
 }: {
   source: string;
@@ -281,6 +469,7 @@ export function MarkdownPreview({
   availablePaths?: readonly string[];
   onOpenVaultFile?: (path: string, headingId?: string) => void;
   onEditSource?: (offset: number) => void;
+  onChangeSource?: (source: string) => void;
 }) {
   const components: Components = {
     ...sourcePositionedComponents,
@@ -306,6 +495,25 @@ export function MarkdownPreview({
         </a>
       );
     },
+    img: ({ node, ...properties }) => (
+      <ResizableMarkdownImage
+        {...properties}
+        node={node as HastNode}
+        onResize={
+          onChangeSource
+            ? ({ range, resolvedVaultPath, width }) => {
+                const nextSource = resizeMarkdownImage(source, {
+                  documentPath: path,
+                  range,
+                  resolvedVaultPath: resolvedVaultPath ?? undefined,
+                  width,
+                });
+                if (nextSource !== null) onChangeSource(nextSource);
+              }
+            : undefined
+        }
+      />
+    ),
     pre: ({ node, children, ...properties }) => {
       const child =
         Children.count(children) === 1 ? Children.only(children) : null;

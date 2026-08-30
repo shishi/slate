@@ -2862,6 +2862,9 @@ export function App({
                       availablePaths={tree.entries
                         .filter((entry) => entry.type === "file")
                         .map((entry) => entry.path)}
+                      onChangeSource={(value) =>
+                        updateDocumentValue(value, true)
+                      }
                       onEditSource={(offset) => navigateSource(offset, true)}
                       onOpenVaultFile={(path, headingId) => {
                         void openFile(path).then((opened) => {

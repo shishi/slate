@@ -109,6 +109,11 @@ const available: readonly Capability[] = [
     description:
       "画像のpan・fullscreen・SVG表示、音声・動画の標準controls、その他バイナリーファイルの情報表示",
   },
+  {
+    label: "Markdown image resizing",
+    description:
+      "プレビュー上のドラッグ・キーボード操作、32〜4096pxのMarkdown書き戻し、縦横比と画面幅の維持",
+  },
 ];
 
 const availableWithLimitations: readonly Capability[] = [
@@ -171,8 +176,8 @@ const planned: readonly Capability[] = [
     description: "設定可能なアセット配置、OS共有、オフライン添付",
   },
   {
-    label: "image embed resizing and orphan assets",
-    description: "画像幅の書き戻しと未参照アセットの確認",
+    label: "orphan asset detection",
+    description: "未参照アセット候補の検出、参照履歴と内容確認、明示的なTrash",
   },
   { label: "full-text bigram search", description: "bigram による全文検索" },
   {

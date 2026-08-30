@@ -32,6 +32,7 @@ const available = [
   "Markdown table helpers",
   "Markdown link helpers",
   "image/audio/video/file viewers",
+  "Markdown image resizing",
 ] as const;
 
 const planned = [
@@ -41,7 +42,7 @@ const planned = [
   "symlink entries",
   "Trash restore and manual purge",
   "asset management and attachments",
-  "image embed resizing and orphan assets",
+  "orphan asset detection",
   "full-text bigram search",
   "regular-expression replace",
   "revision content store and UI",

@@ -5,6 +5,7 @@ import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import { applyMarkdownEdit } from "../workspace/markdown-editing";
 import { markdownOutline } from "./document-outline";
+import { resizeMarkdownImage } from "./markdown-image-size";
 import { MarkdownPreview, markdownSanitizeSchema } from "./markdown-preview";
 
 type ResourceLoader = {
@@ -527,6 +528,171 @@ describe("MarkdownPreview", () => {
       screen.getByRole("link", { name: "linked paragraph" }),
     );
     expect(onEditSource).toHaveBeenCalledOnce();
+  });
+
+  test("resizes only the dragged image and writes the width to Markdown", () => {
+    const onChangeSource = vi.fn();
+    const source =
+      "![[../_assets/first.png|100]] ![[../_assets/second.png|120]]";
+    render(
+      <MarkdownPreview
+        availablePaths={[
+          "notes/day.md",
+          "_assets/first.png",
+          "_assets/second.png",
+        ]}
+        onChangeSource={onChangeSource}
+        path="notes/day.md"
+        source={source}
+      />,
+    );
+
+    const handles = screen.getAllByRole("separator", {
+      name: "画像幅を変更",
+    });
+    const secondImage = screen.getByRole("img", { name: "second.png" });
+    vi.spyOn(secondImage, "getBoundingClientRect").mockReturnValue({
+      bottom: 80,
+      height: 80,
+      left: 0,
+      right: 120,
+      top: 0,
+      width: 120,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(handles[1], { clientX: 0, pointerId: 7 });
+    fireEvent.pointerMove(handles[1], { clientX: 80, pointerId: 7 });
+    expect(secondImage).toHaveStyle({ width: "200px", height: "auto" });
+    fireEvent.pointerUp(handles[1], { clientX: 80, pointerId: 7 });
+
+    expect(onChangeSource).toHaveBeenCalledWith(
+      "![[../_assets/first.png|100]] ![[../_assets/second.png|200]]",
+    );
+  });
+
+  test("supports keyboard resizing and keeps authored widths within the viewport", () => {
+    const onChangeSource = vi.fn();
+    const { container } = render(
+      <MarkdownPreview
+        onChangeSource={onChangeSource}
+        path="notes/day.md"
+        source="![Diagram|140](../_assets/diagram.png)"
+      />,
+    );
+
+    const image = screen.getByRole("img", { name: "Diagram" });
+    expect(image).toHaveStyle({ width: "140px", maxWidth: "100%" });
+    fireEvent.keyDown(screen.getByRole("separator", { name: "画像幅を変更" }), {
+      key: "ArrowRight",
+      shiftKey: true,
+    });
+
+    expect(onChangeSource).toHaveBeenCalledWith(
+      "![Diagram|190](../_assets/diagram.png)",
+    );
+    expect(container.querySelector(".markdown-resizable-image")).not.toBeNull();
+  });
+
+  test("uses a stable keyboard width before an unsized image has loaded", () => {
+    const onChangeSource = vi.fn();
+    render(
+      <MarkdownPreview
+        onChangeSource={onChangeSource}
+        path="notes/day.md"
+        source="![Diagram](../_assets/diagram.png)"
+      />,
+    );
+
+    fireEvent.keyDown(screen.getByRole("separator", { name: "画像幅を変更" }), {
+      key: "ArrowRight",
+    });
+
+    expect(onChangeSource).toHaveBeenCalledWith(
+      "![Diagram|330](../_assets/diagram.png)",
+    );
+  });
+
+  test("reports and uses the rendered width after an unsized image loads", () => {
+    const onChangeSource = vi.fn();
+    render(
+      <MarkdownPreview
+        onChangeSource={onChangeSource}
+        path="notes/day.md"
+        source="![Diagram](../_assets/diagram.png)"
+      />,
+    );
+    const image = screen.getByRole("img", { name: "Diagram" });
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue({
+      bottom: 450,
+      height: 450,
+      left: 0,
+      right: 800,
+      top: 0,
+      width: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent.load(image);
+    const handle = screen.getByRole("separator", { name: "画像幅を変更" });
+
+    expect(handle).toHaveAttribute("aria-valuenow", "800");
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+
+    expect(onChangeSource).toHaveBeenCalledWith(
+      "![Diagram|810](../_assets/diagram.png)",
+    );
+  });
+
+  test("cancels a pointer resize without changing Markdown", () => {
+    const onChangeSource = vi.fn();
+    render(
+      <MarkdownPreview
+        onChangeSource={onChangeSource}
+        path="notes/day.md"
+        source="![Diagram|140](../_assets/diagram.png)"
+      />,
+    );
+    const image = screen.getByRole("img", { name: "Diagram" });
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue({
+      bottom: 80,
+      height: 80,
+      left: 0,
+      right: 140,
+      top: 0,
+      width: 140,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const handle = screen.getByRole("separator", { name: "画像幅を変更" });
+
+    fireEvent.pointerDown(handle, { clientX: 0, pointerId: 8 });
+    fireEvent.pointerMove(handle, { clientX: 60, pointerId: 8 });
+    expect(image).toHaveStyle({ width: "200px" });
+    fireEvent.pointerCancel(handle, { pointerId: 8 });
+
+    expect(image).toHaveStyle({ width: "140px" });
+    expect(onChangeSource).not.toHaveBeenCalled();
+  });
+
+  test("keeps a collapsed image reference resolved after adding a width", () => {
+    const original = "![Photo][]\n\n[Photo]: ../_assets/photo.png";
+    const resized = resizeMarkdownImage(original, {
+      range: { from: 0, to: "![Photo][]".length },
+      width: 300,
+    });
+    expect(resized).not.toBeNull();
+
+    render(<MarkdownPreview path="notes/day.md" source={resized ?? ""} />);
+
+    expect(screen.getByRole("img", { name: "Photo" })).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=_assets%2Fphoto.png",
+    );
   });
 
   test("opens a bounded Vault-relative link in the Slate workspace", () => {

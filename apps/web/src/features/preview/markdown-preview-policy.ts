@@ -71,6 +71,7 @@ export const markdownSanitizeSchema = {
     img: [
       ...(defaultSchema.attributes?.img ?? []),
       ["className", "obsidian-embed-image"] as const,
+      ["width", /^\d+$/] as const,
     ],
     mark: [["className", "obsidian-highlight"] as const],
     span: [
