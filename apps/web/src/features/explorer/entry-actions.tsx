@@ -150,6 +150,36 @@ export function EntryActions({
             複製
           </button>
           <button
+            onClick={() => choose({ kind: "copy_path", path: entry.path })}
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            パスをコピー
+          </button>
+          {entry.type === "file" ? (
+            <>
+              <button
+                onClick={() =>
+                  choose({ kind: "copy_internal_link", path: entry.path })
+                }
+                role="menuitem"
+                tabIndex={-1}
+                type="button"
+              >
+                内部リンクをコピー
+              </button>
+              <button
+                onClick={() => choose({ kind: "download", path: entry.path })}
+                role="menuitem"
+                tabIndex={-1}
+                type="button"
+              >
+                ダウンロード
+              </button>
+            </>
+          ) : null}
+          <button
             onClick={() => choose({ kind: "trash", path: entry.path })}
             role="menuitem"
             tabIndex={-1}

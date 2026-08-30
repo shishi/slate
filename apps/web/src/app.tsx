@@ -113,6 +113,44 @@ function contentUrl(path: string): string {
   return `/api/v1/content?path=${encodeURIComponent(path)}`;
 }
 
+function internalLink(path: string): string {
+  return `[[${path.replace(/\.(?:md|markdown)$/i, "")}]]`;
+}
+
+async function copyText(text: string): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch {
+    // Fall back for LAN HTTP and denied Clipboard API permissions.
+  }
+  const textarea = globalThis.document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  globalThis.document.body.append(textarea);
+  textarea.select();
+  try {
+    if (!globalThis.document.execCommand("copy")) {
+      throw new Error("clipboard_unavailable");
+    }
+  } finally {
+    textarea.remove();
+  }
+}
+
+function downloadFile(path: string): void {
+  const anchor = globalThis.document.createElement("a");
+  anchor.href = contentUrl(path);
+  anchor.download = path.split("/").at(-1) ?? path;
+  globalThis.document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
 function operationTitle(operation: FileTreeOperation): string {
   switch (operation.kind) {
     case "create_file":
@@ -125,6 +163,12 @@ function operationTitle(operation: FileTreeOperation): string {
       return "複製";
     case "trash":
       return "Trashへの移動を確認";
+    case "copy_path":
+      return "パスをコピー";
+    case "copy_internal_link":
+      return "内部リンクをコピー";
+    case "download":
+      return "ダウンロード";
   }
 }
 
@@ -724,6 +768,25 @@ export function App({
       );
       return;
     }
+    if (
+      nextOperation.kind === "copy_path" ||
+      nextOperation.kind === "copy_internal_link"
+    ) {
+      const text =
+        nextOperation.kind === "copy_path"
+          ? nextOperation.path
+          : internalLink(nextOperation.path);
+      setError(null);
+      void copyText(text)
+        .then(() => setNotice(`${text} をコピーしました。`))
+        .catch(() => setError("クリップボードへコピーできませんでした。"));
+      return;
+    }
+    if (nextOperation.kind === "download") {
+      downloadFile(nextOperation.path);
+      setNotice(`${nextOperation.path} のダウンロードを開始しました。`);
+      return;
+    }
     operationTriggerRef.current =
       globalThis.document.activeElement instanceof HTMLElement
         ? globalThis.document.activeElement
@@ -888,6 +951,10 @@ export function App({
             if (affectsDocument) setDocument(null);
           }
           break;
+        case "copy_path":
+        case "copy_internal_link":
+        case "download":
+          return;
       }
       closeOperation();
       await refreshTree();

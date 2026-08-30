@@ -38,6 +38,38 @@ test("persists Explorer visibility, sorting, and expansion preferences", async (
   );
 });
 
+test("copies Explorer references and downloads a file", async ({
+  context,
+  page,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  const openActions = async (name: string) => {
+    await page.getByRole("treeitem", { name }).click({ button: "right" });
+    return page.getByRole("menu", { name: `${name} の操作` });
+  };
+
+  await (await openActions("preview.md"))
+    .getByRole("menuitem", { name: "パスをコピー" })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("preview.md");
+
+  await (await openActions("preview.md"))
+    .getByRole("menuitem", { name: "内部リンクをコピー" })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("[[preview]]");
+
+  const download = page.waitForEvent("download");
+  await (await openActions("image.png"))
+    .getByRole("menuitem", { name: "ダウンロード" })
+    .click();
+  expect((await download).suggestedFilename()).toBe("image.png");
+});
+
 test.describe("touch Explorer", () => {
   test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
 

@@ -123,6 +123,40 @@ describe("FileTree", () => {
     expect(day).toHaveFocus();
   });
 
+  test("offers path, internal-link, and download actions for files", async () => {
+    const user = userEvent.setup();
+    const operations: unknown[] = [];
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const openActions = () => {
+      fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+      return within(screen.getByRole("menu", { name: "day.md の操作" }));
+    };
+
+    await user.click(
+      openActions().getByRole("menuitem", { name: "パスをコピー" }),
+    );
+    await user.click(
+      openActions().getByRole("menuitem", { name: "内部リンクをコピー" }),
+    );
+    await user.click(
+      openActions().getByRole("menuitem", { name: "ダウンロード" }),
+    );
+
+    expect(operations).toEqual([
+      { kind: "copy_path", path: "notes/day.md" },
+      { kind: "copy_internal_link", path: "notes/day.md" },
+      { kind: "download", path: "notes/day.md" },
+    ]);
+  });
+
   test("offers creation actions for directories and the explorer root", async () => {
     const user = userEvent.setup();
     const operations: FileTreeOperation[] = [];

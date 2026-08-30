@@ -1159,6 +1159,110 @@ describe("App", () => {
     ).toBe(5);
   });
 
+  test("copies Explorer paths and links and downloads a file", async () => {
+    const clipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const anchorClick = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    try {
+      render(<App api={createApi()} />);
+      await settleEffects();
+
+      fireEvent.click(
+        openEntryActions("note.md").getByRole("menuitem", {
+          name: "パスをコピー",
+        }),
+      );
+      await settleEffects();
+      expect(writeText).toHaveBeenLastCalledWith("note.md");
+
+      fireEvent.click(
+        openEntryActions("note.md").getByRole("menuitem", {
+          name: "内部リンクをコピー",
+        }),
+      );
+      await settleEffects();
+      expect(writeText).toHaveBeenLastCalledWith("[[note]]");
+
+      fireEvent.click(
+        openEntryActions("note.md").getByRole("menuitem", {
+          name: "ダウンロード",
+        }),
+      );
+      const anchor = anchorClick.mock.instances.at(-1) as
+        | HTMLAnchorElement
+        | undefined;
+      expect(anchorClick).toHaveBeenCalledTimes(1);
+      expect(anchor?.download).toBe("note.md");
+      expect(anchor?.getAttribute("href")).toBe("/api/v1/content?path=note.md");
+    } finally {
+      anchorClick.mockRestore();
+      if (clipboardDescriptor) {
+        Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  test("copies through the legacy browser command when LAN HTTP has no Clipboard API", async () => {
+    const clipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const execCommandDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      "execCommand",
+    );
+    const execCommand = vi.fn(() => true);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommand,
+    });
+    try {
+      render(<App api={createApi()} />);
+      await settleEffects();
+
+      fireEvent.click(
+        openEntryActions("note.md").getByRole("menuitem", {
+          name: "パスをコピー",
+        }),
+      );
+      await settleEffects();
+
+      expect(execCommand).toHaveBeenCalledWith("copy");
+      expect(document.querySelector("textarea[readonly]")).toBeNull();
+      expect(
+        screen.getByText("note.md をコピーしました。", {
+          selector: 'p[role="status"]',
+        }),
+      ).toBeVisible();
+    } finally {
+      if (clipboardDescriptor) {
+        Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+      if (execCommandDescriptor) {
+        Object.defineProperty(document, "execCommand", execCommandDescriptor);
+      } else {
+        Reflect.deleteProperty(document, "execCommand");
+      }
+    }
+  });
+
   test("keeps the loaded tree usable when scan status is unavailable", async () => {
     const api: BrowserApi = {
       getTree: async () => tree,

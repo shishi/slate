@@ -14,7 +14,10 @@ export type FileTreeOperation =
   | { kind: "create_directory"; parentPath: string }
   | { kind: "move"; sourcePath: string; destinationPath?: string }
   | { kind: "duplicate"; sourcePath: string }
-  | { kind: "trash"; path: string };
+  | { kind: "trash"; path: string }
+  | { kind: "copy_path"; path: string }
+  | { kind: "copy_internal_link"; path: string }
+  | { kind: "download"; path: string };
 
 export type FileTreeProps = {
   entries: FileTreeEntry[];
