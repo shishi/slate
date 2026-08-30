@@ -177,29 +177,90 @@ test("preserves text typed over a pending attachment selection", async () => {
   );
 });
 
-test("restores and reports the source scroll position", () => {
+test.each([0, 72])(
+  "restores and reports the source scroll position from %i",
+  (initialScrollTop) => {
+    const onScroll = vi.fn();
+    const onUserScrollIntent = vi.fn();
+    render(
+      <SourceEditor
+        documentKey="note-session"
+        initialScrollTop={initialScrollTop}
+        language="markdown"
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        onScroll={onScroll}
+        onUserScrollIntent={onUserScrollIntent}
+        readOnly={false}
+        value={Array.from({ length: 80 }, (_, index) => `line ${index}`).join(
+          "\n",
+        )}
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+
+    expect(view.scrollDOM.scrollTop).toBe(initialScrollTop);
+    fireEvent.scroll(view.scrollDOM);
+    expect(onScroll).toHaveBeenLastCalledWith(
+      initialScrollTop,
+      expect.any(Number),
+      "restore",
+    );
+    fireEvent.keyDown(view.scrollDOM, { key: "PageDown" });
+    expect(onUserScrollIntent).toHaveBeenCalledOnce();
+    view.scrollDOM.scrollTop = 93;
+    fireEvent.scroll(view.scrollDOM);
+
+    expect(onScroll).toHaveBeenLastCalledWith(93, expect.any(Number), "user");
+  },
+);
+
+test("reveals a requested source offset and moves the cursor only for explicit navigation", () => {
+  const value = "first\nsecond\nthird";
   const onScroll = vi.fn();
-  render(
+  const onSourceNavigationHandled = vi.fn();
+  const props = {
+    documentKey: "note-session",
+    initialScrollTop: 72,
+    language: "markdown" as const,
+    onBlur: vi.fn(),
+    onChange: vi.fn(),
+    onScroll,
+    onSourceNavigationHandled,
+    readOnly: false,
+    value,
+  };
+  const result = render(<SourceEditor {...props} />);
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "ソースエディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  vi.spyOn(view, "lineBlockAtHeight").mockReturnValue(view.lineBlockAt(0));
+  const dispatch = vi.spyOn(view, "dispatch");
+  const second = value.indexOf("second");
+
+  result.rerender(
     <SourceEditor
-      documentKey="note-session"
-      initialScrollTop={72}
-      language="markdown"
-      onBlur={vi.fn()}
-      onChange={vi.fn()}
-      onScroll={onScroll}
-      readOnly={false}
-      value={Array.from({ length: 80 }, (_, index) => `line ${index}`).join(
-        "\n",
-      )}
+      {...props}
+      sourceNavigation={{ focus: false, offset: second, requestId: 1 }}
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
-  const view = EditorView.findFromDOM(editor);
-  if (!view) throw new Error("CodeMirror EditorView was not created");
-
-  expect(view.scrollDOM.scrollTop).toBe(72);
-  view.scrollDOM.scrollTop = 93;
+  expect(dispatch).toHaveBeenCalled();
+  expect(onSourceNavigationHandled).toHaveBeenLastCalledWith(1);
+  expect(view.state.selection.main.anchor).toBe(0);
+  view.scrollDOM.scrollTop = 11;
   fireEvent.scroll(view.scrollDOM);
+  expect(onScroll).toHaveBeenLastCalledWith(11, expect.any(Number), "user");
 
-  expect(onScroll).toHaveBeenLastCalledWith(93);
+  const third = value.indexOf("third");
+  result.rerender(
+    <SourceEditor
+      {...props}
+      sourceNavigation={{ focus: true, offset: third, requestId: 2 }}
+    />,
+  );
+  expect(view.state.selection.main.anchor).toBe(third);
+  expect(onSourceNavigationHandled).toHaveBeenLastCalledWith(2);
 });

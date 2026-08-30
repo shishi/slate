@@ -2,6 +2,7 @@ import {
   type CSSProperties,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -49,10 +50,15 @@ import {
   togglePanel,
   type WorkspacePanel,
 } from "./features/workspace/layout-state";
+import {
+  previewOffsetForSource,
+  sourceOffsetAtPreviewTop,
+} from "./features/workspace/markdown-scroll-sync";
 import { SaveState } from "./features/workspace/save-state";
 import {
   SourceEditor,
   type SourceLanguage,
+  type SourceNavigation,
 } from "./features/workspace/source-editor";
 import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
 import {
@@ -405,6 +411,9 @@ export function App({
     id: string;
     sessionId: string;
   } | null>(null);
+  const [sourceNavigation, setSourceNavigation] = useState<
+    (SourceNavigation & { sessionId: string }) | null
+  >(null);
   const [conflictServer, setConflictServer] = useState<OpenDocument | null>(
     null,
   );
@@ -446,6 +455,16 @@ export function App({
   } | null>(null);
   const workspaceRestoredRef = useRef(false);
   const workspaceRef = useRef(workspace);
+  const previewRestoredSessionRef = useRef<string | null>(null);
+  const sourceNavigationSequenceRef = useRef(0);
+  const programmaticPreviewScrollRef = useRef<{
+    sessionId: string;
+    expiresAt: number;
+  } | null>(null);
+  const programmaticSourceOffsetRef = useRef<{
+    offset: number;
+    expiresAt: number;
+  } | null>(null);
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
   const effectiveSavePathRef = useRef<string | null>(null);
@@ -1607,6 +1626,14 @@ export function App({
     });
   }, [document?.sessionId, documentOutline]);
 
+  useLayoutEffect(() => {
+    setSourceNavigation((current) =>
+      current?.sessionId === document?.sessionId ? current : null,
+    );
+    programmaticPreviewScrollRef.current = null;
+    programmaticSourceOffsetRef.current = null;
+  }, [document?.sessionId]);
+
   useEffect(() => {
     if (!pendingTocNavigation) return;
     if (
@@ -1651,6 +1678,27 @@ export function App({
       setLayoutState((current) =>
         setLayoutViewMode(current, documentLanguage, mode),
       );
+    }
+  };
+  const navigateSource = (offset: number, focus: boolean) => {
+    if (!document || documentLanguage !== "markdown") return;
+    const boundedOffset = Math.min(document.value.length, Math.max(0, offset));
+    if (!focus) {
+      programmaticSourceOffsetRef.current = {
+        offset:
+          document.value.lastIndexOf("\n", Math.max(0, boundedOffset - 1)) + 1,
+        expiresAt: Date.now() + 500,
+      };
+    }
+    sourceNavigationSequenceRef.current += 1;
+    setSourceNavigation({
+      focus,
+      offset: boundedOffset,
+      requestId: sourceNavigationSequenceRef.current,
+      sessionId: document.sessionId,
+    });
+    if (focus && documentViewMode === "safe") {
+      chooseDocumentViewMode("source");
     }
   };
   const uploadExplorerFiles = useCallback(
@@ -1709,10 +1757,20 @@ export function App({
   const activeWorkspaceTab = workspace.tabs.find(
     ({ path }) => path === document?.path,
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
     const preview = markdownPreviewRef.current;
     if (!preview || !activeWorkspaceTab || !document?.sessionId) return;
-    preview.scrollTop = activeWorkspaceTab.previewScrollTop;
+    if (previewRestoredSessionRef.current === document.sessionId) return;
+    previewRestoredSessionRef.current = document.sessionId;
+    programmaticPreviewScrollRef.current = {
+      sessionId: document.sessionId,
+      expiresAt: Date.now() + 500,
+    };
+    if (
+      Math.abs(preview.scrollTop - activeWorkspaceTab.previewScrollTop) >= 1
+    ) {
+      preview.scrollTop = activeWorkspaceTab.previewScrollTop;
+    }
   }, [activeWorkspaceTab, document?.sessionId]);
   const uploadAttachments = useCallback(
     async (files: File[]): Promise<string> => {
@@ -1822,12 +1880,50 @@ export function App({
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
       onAttachmentError={() => setError("ファイルを添付できませんでした。")}
       onChange={(value) => updateDocumentValue(value)}
-      onScroll={(scrollTop) =>
+      onScroll={(scrollTop, sourceOffset, origin) => {
         setWorkspace((current) =>
           setWorkspaceScroll(current, document.path, "source", scrollTop),
-        )
-      }
+        );
+        if (origin === "restore") return;
+        if (
+          documentLanguage !== "markdown" ||
+          documentViewMode !== "split" ||
+          !layoutState.scrollSyncEnabled
+        ) {
+          return;
+        }
+        const expectedSource = programmaticSourceOffsetRef.current;
+        if (expectedSource && expectedSource.expiresAt >= Date.now()) {
+          if (expectedSource.offset === sourceOffset) {
+            programmaticSourceOffsetRef.current = null;
+          }
+          return;
+        }
+        programmaticSourceOffsetRef.current = null;
+        const preview = markdownPreviewRef.current;
+        if (!preview) return;
+        const target = previewOffsetForSource(preview, sourceOffset);
+        if (target === null || Math.abs(preview.scrollTop - target) < 1) return;
+        programmaticPreviewScrollRef.current = {
+          sessionId: document.sessionId,
+          expiresAt: Date.now() + 500,
+        };
+        preview.scrollTop = target;
+      }}
+      onSourceNavigationHandled={(requestId) => {
+        setSourceNavigation((current) =>
+          current?.requestId === requestId ? null : current,
+        );
+      }}
+      onUserScrollIntent={() => {
+        programmaticSourceOffsetRef.current = null;
+      }}
       readOnly={document.readOnly}
+      sourceNavigation={
+        sourceNavigation?.sessionId === document.sessionId
+          ? sourceNavigation
+          : null
+      }
       value={document.value}
     />
   ) : null;
@@ -2199,6 +2295,22 @@ export function App({
                 >
                   分割
                 </button>
+                {documentLanguage === "markdown" ? (
+                  <button
+                    aria-label="スクロール同期"
+                    aria-pressed={layoutState.scrollSyncEnabled}
+                    onClick={() =>
+                      setLayoutState((current) => ({
+                        ...current,
+                        scrollSyncEnabled: !current.scrollSyncEnabled,
+                      }))
+                    }
+                    title="分割表示のソースとプレビューを同期"
+                    type="button"
+                  >
+                    同期
+                  </button>
+                ) : null}
               </fieldset>
             ) : null}
             {sync?.draftStatus === "quota_error" ||
@@ -2405,11 +2517,42 @@ export function App({
                         scrollTop,
                       ),
                     );
+                    const expectedPreview =
+                      programmaticPreviewScrollRef.current;
+                    if (
+                      expectedPreview?.sessionId === document.sessionId &&
+                      expectedPreview.expiresAt >= Date.now()
+                    ) {
+                      return;
+                    }
+                    programmaticPreviewScrollRef.current = null;
+                    if (
+                      documentViewMode !== "split" ||
+                      !layoutState.scrollSyncEnabled
+                    ) {
+                      return;
+                    }
+                    const sourceOffset = sourceOffsetAtPreviewTop(
+                      event.currentTarget,
+                    );
+                    if (sourceOffset !== null) {
+                      navigateSource(sourceOffset, false);
+                    }
+                  }}
+                  onPointerDown={() => {
+                    programmaticPreviewScrollRef.current = null;
+                  }}
+                  onTouchStart={() => {
+                    programmaticPreviewScrollRef.current = null;
+                  }}
+                  onWheel={() => {
+                    programmaticPreviewScrollRef.current = null;
                   }}
                   ref={markdownPreviewRef}
                 >
                   {documentLanguage === "markdown" ? (
                     <MarkdownPreview
+                      onEditSource={(offset) => navigateSource(offset, true)}
                       onOpenVaultFile={(path) => void openFile(path)}
                       path={document.path}
                       source={document.value}

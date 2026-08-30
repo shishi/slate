@@ -77,6 +77,122 @@ test("restores HTML Safe Preview scrolling after switching tabs", async ({
     .toBe(savedScrollTop);
 });
 
+test("synchronizes Markdown source and preview scrolling and opens preview source", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 720 });
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
+  await page.getByRole("button", { name: "分割" }).click();
+
+  const sync = page.getByRole("button", { name: "スクロール同期" });
+  await expect(sync).toHaveAttribute("aria-pressed", "true");
+  const source = page.locator(".cm-scroller");
+  const preview = page.locator(".document-preview-pane");
+  await source.evaluate((element) => {
+    element.dispatchEvent(new WheelEvent("wheel"));
+    element.scrollTop = element.scrollHeight;
+    element.dispatchEvent(new Event("scroll"));
+  });
+  await expect
+    .poll(() => preview.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(0);
+
+  await preview.evaluate((element) => {
+    element.dispatchEvent(new WheelEvent("wheel", { bubbles: true }));
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event("scroll"));
+  });
+  await expect
+    .poll(() => source.evaluate((element) => element.scrollTop))
+    .toBeLessThan(40);
+
+  await sync.click();
+  await expect(sync).toHaveAttribute("aria-pressed", "false");
+  const previewBefore = await preview.evaluate((element) => element.scrollTop);
+  await source.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+    element.dispatchEvent(new Event("scroll"));
+  });
+  await expect
+    .poll(() => preview.evaluate((element) => element.scrollTop))
+    .toBe(previewBefore);
+
+  await page
+    .getByRole("heading", { name: "Markdown final section" })
+    .dblclick();
+  await expect
+    .poll(() => source.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(40);
+  await page.reload();
+  await expect(sync).toHaveAttribute("aria-pressed", "false");
+});
+
+test("restores independent Markdown source and preview positions without synchronizing them", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 720 });
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
+  await page.getByRole("button", { name: "分割" }).click();
+  const sync = page.getByRole("button", { name: "スクロール同期" });
+  await sync.click();
+  await expect(sync).toHaveAttribute("aria-pressed", "false");
+
+  const source = page.locator(".cm-scroller");
+  const preview = page.locator(".document-preview-pane");
+  await source.evaluate((element) => {
+    element.scrollTop = 1200;
+    element.dispatchEvent(new Event("scroll"));
+  });
+  await preview.evaluate((element) => {
+    element.scrollTop = 200;
+    element.dispatchEvent(new Event("scroll"));
+  });
+  const saved = await page.evaluate(() => {
+    const state = JSON.parse(
+      localStorage.getItem("slate.workspace.v1") ?? "null",
+    );
+    return state.tabs.find((tab) => tab.path === "preview.md");
+  });
+  expect(saved).toMatchObject({
+    sourceScrollTop: 1200,
+    previewScrollTop: 200,
+  });
+
+  await sync.click();
+  await page.getByRole("treeitem", { name: "note.md" }).press("Enter");
+  await expect(page.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await page.getByRole("tab", { name: "preview.md" }).click();
+  await expect
+    .poll(() =>
+      source.evaluate((element) => element.scrollHeight - element.clientHeight),
+    )
+    .toBeGreaterThanOrEqual(1200);
+  await expect
+    .poll(() => source.evaluate((element) => element.scrollTop))
+    .toBe(1200);
+  await expect
+    .poll(() => preview.evaluate((element) => element.scrollTop))
+    .toBe(200);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const state = JSON.parse(
+          localStorage.getItem("slate.workspace.v1") ?? "null",
+        );
+        const tab = state.tabs.find(
+          (candidate) => candidate.path === "preview.md",
+        );
+        return [tab?.sourceScrollTop, tab?.previewScrollTop];
+      }),
+    )
+    .toEqual([1200, 200]);
+});
+
 test("navigates Markdown and switches the TOC pane at the 800px boundary", async ({
   page,
 }) => {

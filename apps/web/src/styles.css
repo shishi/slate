@@ -422,6 +422,15 @@ select:focus-visible,
   min-inline-size: 0;
   min-block-size: 0;
   block-size: 100%;
+}
+
+.document-source-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.document-preview-pane {
   overflow: auto;
 }
 
@@ -543,8 +552,12 @@ select:focus-visible,
   grid-template-columns: minmax(8rem, 1fr) minmax(8rem, 1fr) auto;
 }
 
+.source-editor-frame,
 .source-editor {
-  min-height: calc(100vh - 6.25rem);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .source-editor-toolbar {
@@ -561,7 +574,8 @@ select:focus-visible,
 }
 
 .source-editor .cm-editor {
-  min-height: inherit;
+  flex: 1;
+  min-height: 0;
   background: var(--background);
   color: var(--text);
   font-size: 0.95rem;

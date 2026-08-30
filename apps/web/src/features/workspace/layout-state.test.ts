@@ -29,6 +29,7 @@ describe("workspace layout state", () => {
       splitPercent: 75,
       markdownViewMode: "split",
       htmlViewMode: "source",
+      scrollSyncEnabled: true,
     });
   });
 
@@ -46,10 +47,18 @@ describe("workspace layout state", () => {
       splitPercent: 44,
       markdownViewMode: "safe" as const,
       htmlViewMode: "split" as const,
+      scrollSyncEnabled: false,
     };
     saveLayoutState(state, adapter);
     expect(storage.has(LAYOUT_STATE_KEY)).toBe(true);
     expect(loadLayoutState(adapter)).toEqual(state);
+
+    const { scrollSyncEnabled: _scrollSyncEnabled, ...legacyState } = state;
+    storage.set(LAYOUT_STATE_KEY, JSON.stringify(legacyState));
+    expect(loadLayoutState(adapter)).toEqual({
+      ...legacyState,
+      scrollSyncEnabled: true,
+    });
 
     storage.set(
       LAYOUT_STATE_KEY,

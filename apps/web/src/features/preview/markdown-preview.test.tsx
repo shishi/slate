@@ -149,6 +149,36 @@ function schemaAllowsResourceLoader(
 }
 
 describe("MarkdownPreview", () => {
+  test("marks rendered headings and paragraphs with source offsets and opens source on double click", () => {
+    const onEditSource = vi.fn();
+    const source =
+      "# Heading\n\nFirst paragraph.\n\n[linked paragraph](note.md)";
+    render(
+      <MarkdownPreview
+        onEditSource={onEditSource}
+        path="notes/day.md"
+        source={source}
+      />,
+    );
+
+    const heading = screen.getByRole("heading", { name: "Heading" });
+    const paragraph = screen.getByText("First paragraph.");
+    expect(heading).toHaveAttribute("data-slate-source-offset", "0");
+    expect(paragraph).toHaveAttribute(
+      "data-slate-source-offset",
+      String(source.indexOf("First paragraph.")),
+    );
+
+    fireEvent.doubleClick(paragraph);
+    expect(onEditSource).toHaveBeenCalledWith(
+      source.indexOf("First paragraph."),
+    );
+    fireEvent.doubleClick(
+      screen.getByRole("link", { name: "linked paragraph" }),
+    );
+    expect(onEditSource).toHaveBeenCalledOnce();
+  });
+
   test("opens a bounded Vault-relative link in the Slate workspace", () => {
     const onOpenVaultFile = vi.fn();
     render(

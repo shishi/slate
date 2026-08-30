@@ -40,6 +40,11 @@ const available: readonly Capability[] = [
       "Explorer、編集・プレビュー、TOCの幅と折り畳み、表示モードを端末保存",
   },
   {
+    label: "source/preview scroll sync",
+    description:
+      "Markdownの見出し・段落単位の双方向同期、端末別切替、プレビューからソースへの移動",
+  },
+  {
     label: "automatic timestamps",
     description: "Markdown の日時プロパティー更新",
   },
@@ -102,10 +107,6 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  {
-    label: "source/preview scroll sync",
-    description: "ソースとプレビューの双方向スクロール同期",
-  },
   {
     label: "Obsidian syntax rendering",
     description: "wiki リンク、埋め込み、コールアウトなどの解析と表示",

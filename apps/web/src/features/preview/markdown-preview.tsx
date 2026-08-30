@@ -1,3 +1,4 @@
+import { createElement, type HTMLAttributes, type MouseEvent } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
@@ -17,6 +18,30 @@ type HastNode = {
   position?: { start?: { offset?: number } };
   children?: HastNode[];
 };
+
+type PositionedProps = HTMLAttributes<HTMLElement> & { node?: HastNode };
+
+function sourcePositionedComponent(tagName: string) {
+  return ({ node, ...properties }: PositionedProps) => {
+    const offset = node?.position?.start?.offset;
+    return createElement(tagName, {
+      ...properties,
+      ...(typeof offset === "number"
+        ? { "data-slate-source-offset": offset }
+        : {}),
+    });
+  };
+}
+
+const sourcePositionedComponents = {
+  p: sourcePositionedComponent("p"),
+  h1: sourcePositionedComponent("h1"),
+  h2: sourcePositionedComponent("h2"),
+  h3: sourcePositionedComponent("h3"),
+  h4: sourcePositionedComponent("h4"),
+  h5: sourcePositionedComponent("h5"),
+  h6: sourcePositionedComponent("h6"),
+} as Components;
 
 function markdownLinkHref(documentPath: string, rawUrl: string): string | null {
   const link = safeLink(rawUrl);
@@ -55,12 +80,15 @@ export function MarkdownPreview({
   source,
   path,
   onOpenVaultFile,
+  onEditSource,
 }: {
   source: string;
   path: string;
   onOpenVaultFile?: (path: string) => void;
+  onEditSource?: (offset: number) => void;
 }) {
   const components: Components = {
+    ...sourcePositionedComponents,
     a: ({ href, children, ...properties }) => {
       const link = href ? safeLink(href) : null;
       const vaultPath = href ? vaultContentPath(path, href) : null;
@@ -83,8 +111,28 @@ export function MarkdownPreview({
   const assignHeadingIds = assignMarkdownHeadingIds(
     markdownHeadingIdsByOffset(source),
   );
+  const editSource = (event: MouseEvent<HTMLElement>) => {
+    if (!onEditSource || !(event.target instanceof Element)) return;
+    if (
+      event.target.closest(
+        "a,button,input,select,textarea,summary,[contenteditable=true]",
+      )
+    ) {
+      return;
+    }
+    const positioned = event.target.closest<HTMLElement>(
+      "[data-slate-source-offset]",
+    );
+    if (!positioned || !event.currentTarget.contains(positioned)) return;
+    const offset = Number(positioned.dataset.slateSourceOffset);
+    if (Number.isSafeInteger(offset) && offset >= 0) onEditSource(offset);
+  };
   return (
-    <section aria-label="Markdown Safeプレビュー" className="safe-preview">
+    <section
+      aria-label="Markdown Safeプレビュー"
+      className="safe-preview"
+      onDoubleClick={editSource}
+    >
       <ReactMarkdown
         components={components}
         rehypePlugins={[

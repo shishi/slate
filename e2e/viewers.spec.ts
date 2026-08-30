@@ -108,7 +108,7 @@ test("switches editing, preview, and split layouts at every width", async ({
     previewMinInlineSize: "0px",
     previewOverflow: "auto",
     sourceMinInlineSize: "0px",
-    sourceOverflow: "auto",
+    sourceOverflow: "hidden",
   });
 
   const originalEditor = await editor.elementHandle();

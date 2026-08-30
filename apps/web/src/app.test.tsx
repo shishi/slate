@@ -260,6 +260,59 @@ describe("App", () => {
     ).toEqual(savedWorkspace);
   });
 
+  test("persists Markdown scroll synchronization and opens preview blocks in source", async () => {
+    const source = [
+      "# First",
+      "",
+      ...Array.from({ length: 40 }, (_, index) => `Paragraph ${index}.`),
+      "",
+      "## Last",
+      "",
+      "Last paragraph.",
+    ].join("\n\n");
+    const api = createApi({
+      readFile: async () => ({
+        kind: "text",
+        content: source,
+        revision: "scroll-revision",
+        size: source.length,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+    });
+    const { container } = render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    const sync = screen.getByRole("button", { name: "スクロール同期" });
+    expect(sync).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(sync);
+    expect(sync).toHaveAttribute("aria-pressed", "false");
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("slate.workspace-layout.v1") ?? "null"),
+      ).toMatchObject({ scrollSyncEnabled: false }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    fireEvent.doubleClick(screen.getByText("Last paragraph."));
+
+    await waitFor(() =>
+      expect(container.querySelector(".document-workspace")).toHaveAttribute(
+        "data-view-mode",
+        "source",
+      ),
+    );
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    expect(view?.state.selection.main.anchor).toBe(
+      source.indexOf("Last paragraph."),
+    );
+  });
+
   test("closes the active tab only after selecting or saving its neighbor", async () => {
     render(<App api={createApi()} />);
     await settleEffects();
@@ -2472,6 +2525,7 @@ describe("App", () => {
         splitPercent: 50,
         markdownViewMode: "source",
         htmlViewMode: "safe",
+        scrollSyncEnabled: true,
       }),
     );
 

@@ -15,6 +15,7 @@ const available = [
   "Source editing",
   "tabs and session restore",
   "resizable workspace",
+  "source/preview scroll sync",
   "automatic timestamps",
   "recovery drafts",
   "basic offline replica/sync",
@@ -26,7 +27,6 @@ const available = [
 ] as const;
 
 const planned = [
-  "source/preview scroll sync",
   "Obsidian syntax rendering",
   "math and Mermaid rendering",
   "command palette and quick open",

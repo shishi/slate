@@ -17,6 +17,14 @@ import { useEffect, useRef } from "react";
 
 export type SourceLanguage = "markdown" | "html" | "plain";
 
+export type SourceNavigation = {
+  requestId: number;
+  offset: number;
+  focus: boolean;
+};
+
+export type SourceScrollOrigin = "restore" | "user";
+
 export type SourceEditorProps = {
   value: string;
   language: SourceLanguage;
@@ -26,7 +34,14 @@ export type SourceEditorProps = {
   onChange: (value: string) => void;
   onBlur: () => void;
   initialScrollTop?: number;
-  onScroll?: (scrollTop: number) => void;
+  onScroll?: (
+    scrollTop: number,
+    sourceOffset: number,
+    origin: SourceScrollOrigin,
+  ) => void;
+  sourceNavigation?: SourceNavigation | null;
+  onSourceNavigationHandled?: (requestId: number) => void;
+  onUserScrollIntent?: () => void;
   onAttachFiles?: (files: File[]) => Promise<string>;
   onAttachmentError?: () => void;
 };
@@ -47,6 +62,9 @@ export function SourceEditor({
   onBlur,
   initialScrollTop = 0,
   onScroll,
+  sourceNavigation = null,
+  onSourceNavigationHandled,
+  onUserScrollIntent,
   onAttachFiles,
   onAttachmentError,
 }: SourceEditorProps) {
@@ -64,8 +82,11 @@ export function SourceEditor({
   const onChangeRef = useRef(onChange);
   const onBlurRef = useRef(onBlur);
   const onScrollRef = useRef(onScroll);
+  const onSourceNavigationHandledRef = useRef(onSourceNavigationHandled);
+  const onUserScrollIntentRef = useRef(onUserScrollIntent);
   const onAttachFilesRef = useRef(onAttachFiles);
   const onAttachmentErrorRef = useRef(onAttachmentError);
+  const cancelInitialScrollRef = useRef<() => void>(() => undefined);
   const applyingExternalRef = useRef(false);
   const documentKeyRef = useRef(documentKey);
   const languageCompartmentRef = useRef(new Compartment());
@@ -74,6 +95,8 @@ export function SourceEditor({
   onChangeRef.current = onChange;
   onBlurRef.current = onBlur;
   onScrollRef.current = onScroll;
+  onSourceNavigationHandledRef.current = onSourceNavigationHandled;
+  onUserScrollIntentRef.current = onUserScrollIntent;
   onAttachFilesRef.current = onAttachFiles;
   onAttachmentErrorRef.current = onAttachmentError;
 
@@ -216,18 +239,86 @@ export function SourceEditor({
       ],
     });
     const view = new EditorView({ state, parent });
-    view.scrollDOM.scrollTop = initialScrollTopRef.current;
+    const restoredScrollTop = initialScrollTopRef.current;
+    let initialScrollPending = true;
+    let restoreFrame: number | null = null;
+    let restoreTimer: number | null = null;
+    let restoreDeadline: number | null = null;
+    const editorWindow = view.scrollDOM.ownerDocument.defaultView;
+    view.scrollDOM.scrollTop = restoredScrollTop;
+    const restoreInitialScroll = (timestamp: number) => {
+      restoreFrame = null;
+      restoreDeadline ??= timestamp + 500;
+      if (!active || !initialScrollPending || restoreDeadline < timestamp) {
+        initialScrollPending = false;
+        return;
+      }
+      if (Math.abs(view.scrollDOM.scrollTop - restoredScrollTop) >= 1) {
+        view.scrollDOM.scrollTop = restoredScrollTop;
+      }
+      restoreFrame =
+        editorWindow?.requestAnimationFrame(restoreInitialScroll) ?? null;
+    };
+    if (restoredScrollTop > 0) {
+      restoreFrame =
+        editorWindow?.requestAnimationFrame(restoreInitialScroll) ?? null;
+    } else {
+      restoreTimer =
+        editorWindow?.setTimeout(() => {
+          restoreTimer = null;
+          initialScrollPending = false;
+        }, 500) ?? null;
+    }
+    const cancelInitialScroll = () => {
+      initialScrollPending = false;
+    };
+    const markUserScroll = () => {
+      cancelInitialScroll();
+      onUserScrollIntentRef.current?.();
+    };
+    cancelInitialScrollRef.current = cancelInitialScroll;
     const handleScroll = () => {
-      onScrollRef.current?.(view.scrollDOM.scrollTop);
+      const viewportTop = Math.max(
+        0,
+        view.scrollDOM.getBoundingClientRect().top - view.documentTop,
+      );
+      const restoring = initialScrollPending;
+      onScrollRef.current?.(
+        view.scrollDOM.scrollTop,
+        view.lineBlockAtHeight(viewportTop).from,
+        restoring ? "restore" : "user",
+      );
+      if (!restoring) initialScrollPending = false;
     };
     view.scrollDOM.addEventListener("scroll", handleScroll, { passive: true });
+    view.scrollDOM.addEventListener("wheel", markUserScroll, { passive: true });
+    view.scrollDOM.addEventListener("keydown", markUserScroll, {
+      passive: true,
+    });
+    view.scrollDOM.addEventListener("pointerdown", markUserScroll, {
+      passive: true,
+    });
+    view.scrollDOM.addEventListener("touchstart", markUserScroll, {
+      passive: true,
+    });
     viewRef.current = view;
     return () => {
       active = false;
       pendingAttachments.clear();
       attachFilesAtRef.current = undefined;
+      cancelInitialScrollRef.current = () => undefined;
       viewRef.current = null;
+      if (restoreFrame !== null) {
+        editorWindow?.cancelAnimationFrame(restoreFrame);
+      }
+      if (restoreTimer !== null) {
+        editorWindow?.clearTimeout(restoreTimer);
+      }
       view.scrollDOM.removeEventListener("scroll", handleScroll);
+      view.scrollDOM.removeEventListener("wheel", markUserScroll);
+      view.scrollDOM.removeEventListener("keydown", markUserScroll);
+      view.scrollDOM.removeEventListener("pointerdown", markUserScroll);
+      view.scrollDOM.removeEventListener("touchstart", markUserScroll);
       view.destroy();
     };
   }, []);
@@ -296,6 +387,22 @@ export function SourceEditor({
       applyingExternalRef.current = false;
     }
   }, [value, documentKey, addExternalChangesToHistory]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !sourceNavigation) return;
+    cancelInitialScrollRef.current();
+    const offset = Math.min(
+      view.state.doc.length,
+      Math.max(0, sourceNavigation.offset),
+    );
+    view.dispatch({
+      effects: EditorView.scrollIntoView(offset, { y: "start" }),
+      ...(sourceNavigation.focus ? { selection: { anchor: offset } } : {}),
+    });
+    if (sourceNavigation.focus) view.focus();
+    onSourceNavigationHandledRef.current?.(sourceNavigation.requestId);
+  }, [sourceNavigation]);
 
   return (
     <div className="source-editor-frame">

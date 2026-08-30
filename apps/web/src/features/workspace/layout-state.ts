@@ -18,6 +18,7 @@ export type LayoutState = {
   splitPercent: number;
   markdownViewMode: PersistedDocumentViewMode;
   htmlViewMode: PersistedDocumentViewMode;
+  scrollSyncEnabled: boolean;
 };
 
 export const DEFAULT_LAYOUT_STATE: LayoutState = {
@@ -28,6 +29,7 @@ export const DEFAULT_LAYOUT_STATE: LayoutState = {
   splitPercent: 50,
   markdownViewMode: "source",
   htmlViewMode: "safe",
+  scrollSyncEnabled: true,
 };
 
 function widthKey(panel: WorkspacePanel): "explorerWidth" | "tocWidth" {
@@ -119,7 +121,9 @@ function parseLayoutState(value: unknown): LayoutState | null {
     candidate.splitPercent < 25 ||
     candidate.splitPercent > 75 ||
     !isViewMode(candidate.markdownViewMode) ||
-    !isViewMode(candidate.htmlViewMode)
+    !isViewMode(candidate.htmlViewMode) ||
+    (candidate.scrollSyncEnabled !== undefined &&
+      typeof candidate.scrollSyncEnabled !== "boolean")
   ) {
     return null;
   }
@@ -131,6 +135,7 @@ function parseLayoutState(value: unknown): LayoutState | null {
     splitPercent: candidate.splitPercent,
     markdownViewMode: candidate.markdownViewMode,
     htmlViewMode: candidate.htmlViewMode,
+    scrollSyncEnabled: candidate.scrollSyncEnabled ?? true,
   };
 }
 
