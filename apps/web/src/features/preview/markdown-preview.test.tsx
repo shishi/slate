@@ -149,6 +149,327 @@ function schemaAllowsResourceLoader(
 }
 
 describe("MarkdownPreview", () => {
+  test("renders Obsidian wiki links, aliases, heading links, and image embeds", () => {
+    const onOpenVaultFile = vi.fn();
+    const source = [
+      "# Current heading",
+      "",
+      "[[Target Note|Alias]] [[Target Note#Details|Deep link]] [[#Current heading]]",
+      "",
+      "![[../_assets/pixel.png|Pixel asset]]",
+    ].join("\n");
+    const original = `${source}`;
+
+    render(
+      <MarkdownPreview
+        onOpenVaultFile={onOpenVaultFile}
+        path="notes/day.md"
+        source={source}
+      />,
+    );
+
+    const alias = screen.getByRole("link", { name: "Alias" });
+    expect(alias).toHaveClass("obsidian-wiki-link");
+    fireEvent.click(alias);
+    expect(onOpenVaultFile).toHaveBeenLastCalledWith("notes/Target Note.md");
+    fireEvent.click(screen.getByRole("link", { name: "Deep link" }));
+    expect(onOpenVaultFile).toHaveBeenLastCalledWith(
+      "notes/Target Note.md",
+      "details",
+    );
+    expect(
+      screen.getByRole("link", { name: "Current heading" }),
+    ).toHaveAttribute("href", "#current-heading");
+    expect(screen.getByAltText("Pixel asset")).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=_assets%2Fpixel.png",
+    );
+    expect(source).toBe(original);
+  });
+
+  test("renders highlights, tags, callouts, and footnotes while hiding Obsidian comments", () => {
+    const source = [
+      "Visible ==marked text== #project/slate %%hidden note%%",
+      "",
+      "> [!WARNING] Check this",
+      "> Safe body",
+      "",
+      "Footnote reference[^1].",
+      "",
+      "[^1]: Footnote body",
+    ].join("\n");
+    const original = `${source}`;
+
+    const { container } = render(
+      <MarkdownPreview path="notes/day.md" source={source} />,
+    );
+
+    expect(screen.getByText("marked text").tagName).toBe("MARK");
+    expect(screen.getByText("#project/slate")).toHaveClass("obsidian-tag");
+    expect(screen.queryByText("hidden note")).not.toBeInTheDocument();
+    expect(screen.getByText("Check this")).toHaveClass(
+      "obsidian-callout-title",
+    );
+    expect(screen.getByText("Safe body")).toBeVisible();
+    expect(container.querySelector(".obsidian-callout-warning")).toBeVisible();
+    expect(screen.getByText("Footnote body")).toBeVisible();
+    const footnoteReference = screen.getByRole("link", { name: "1" });
+    expect(footnoteReference).not.toHaveAttribute("node");
+    const footnoteDefinitionId = footnoteReference
+      .getAttribute("href")
+      ?.slice(1);
+    expect(footnoteDefinitionId).toBeTruthy();
+    expect(document.getElementById(footnoteDefinitionId ?? "")).not.toBeNull();
+    const backReference = screen.getByRole("link", {
+      name: "Back to reference 1",
+    });
+    const referenceId = backReference.getAttribute("href")?.slice(1);
+    expect(referenceId).toBeTruthy();
+    expect(document.getElementById(referenceId ?? "")).not.toBeNull();
+    expect(source).toBe(original);
+  });
+
+  test("supports folded callouts and comments spanning formatted blocks", () => {
+    const source = [
+      "Before %%**secret**",
+      "",
+      "still secret%% After",
+      "",
+      "> [!TIP]- Folded title",
+      "> Folded body",
+      "",
+      "> [!INFO]+ Open title",
+      "> Open body",
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview path="notes/day.md" source={source} />,
+    );
+
+    expect(screen.getByText("Before")).toBeVisible();
+    expect(screen.getByText("After")).toBeVisible();
+    expect(screen.queryByText("secret")).not.toBeInTheDocument();
+    expect(screen.queryByText("still secret")).not.toBeInTheDocument();
+    const folded = screen.getByText("Folded title").closest("details");
+    expect(folded).not.toHaveAttribute("open");
+    expect(folded).toHaveAttribute("data-callout", "tip");
+    const opened = screen.getByText("Open title").closest("details");
+    expect(opened).toHaveAttribute("open");
+    expect(opened).toHaveAttribute("data-callout", "info");
+    expect(container.querySelectorAll("summary")).toHaveLength(2);
+  });
+
+  test("keeps escaped Obsidian syntax literal and marks unresolved wiki links", () => {
+    const source = [
+      String.raw`\[[Literal note]] \==literal mark== \#literal-tag \%%literal comment\%% [[Missing note]]`,
+      "",
+      String.raw`> \[!NOTE] Literal callout`,
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview
+        availablePaths={["notes/day.md"]}
+        path="notes/day.md"
+        source={source}
+      />,
+    );
+
+    expect(screen.queryByRole("link", { name: "Literal note" })).toBeNull();
+    expect(container.querySelector("p")).toHaveTextContent(
+      "[[Literal note]] ==literal mark== #literal-tag %%literal comment%% Missing note",
+    );
+    expect(container.querySelector("mark")).toBeNull();
+    expect(container.querySelector(".obsidian-tag")).toBeNull();
+    expect(screen.getByText("Missing note")).toHaveClass(
+      "obsidian-wiki-link",
+      "is-unresolved",
+    );
+    expect(container.querySelector("a[href*='Missing']")).toBeNull();
+    expect(
+      screen.getByText("[!NOTE] Literal callout").closest("blockquote"),
+    ).not.toHaveClass("obsidian-callout");
+  });
+
+  test("does not interpret HTML entities as Obsidian delimiters", () => {
+    const source = [
+      "&#91;[Entity note]] &#61;=entity mark== &#37;%visible comment%%",
+      "&lbrack;[Named note]] &equals;=named mark== &num;named-tag",
+      "&#99999999; remains renderable",
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview path="notes/day.md" source={source} />,
+    );
+
+    expect(container.querySelector("p")).toHaveTextContent(
+      "[[Entity note]] ==entity mark== %%visible comment%% [[Named note]] ==named mark== #named-tag &#99999999; remains renderable",
+    );
+    expect(container.querySelector("a,mark,.obsidian-tag")).toBeNull();
+  });
+
+  test("maps general character references and CommonMark escapes to raw source", () => {
+    const source = [
+      "&nbsp; ==Marked after entity==",
+      String.raw`\a [[After backslash]]`,
+      "&#x110000; [[After invalid entity]]",
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview
+        availablePaths={[
+          "notes/After backslash.md",
+          "notes/After invalid entity.md",
+        ]}
+        path="notes/day.md"
+        source={source}
+      />,
+    );
+
+    expect(container.querySelector("mark")).toHaveTextContent(
+      "Marked after entity",
+    );
+    expect(
+      screen.getByRole("link", { name: "After backslash" }),
+    ).toHaveAttribute("href", "After%20backslash.md");
+    expect(
+      screen.getByRole("link", { name: "After invalid entity" }),
+    ).toHaveAttribute("href", "After%20invalid%20entity.md");
+  });
+
+  test("keeps raw positions after removing comments around other syntax", () => {
+    const source = [
+      "%%hidden%% [[A]]",
+      "visible %%hidden%% ==marked==",
+      "[[A]] %%hidden%% [[B]]",
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview
+        availablePaths={["notes/A.md", "notes/B.md"]}
+        path="notes/day.md"
+        source={source}
+      />,
+    );
+
+    expect(screen.getAllByRole("link", { name: "A" })).toHaveLength(2);
+    expect(screen.getByRole("link", { name: "B" })).toBeInTheDocument();
+    expect(container.querySelector("mark")).toHaveTextContent("marked");
+    expect(container).not.toHaveTextContent("hidden");
+  });
+
+  test("keeps generated footnote targets separate from authored HTML IDs", () => {
+    const source = [
+      '<a id="fn-1">Authored anchor</a>',
+      '<a id="user-content-fn-1">Prefixed authored anchor</a>',
+      "",
+      "Reference[^1]",
+      "",
+      "[^1]: Generated footnote",
+    ].join("\n");
+
+    render(<MarkdownPreview path="notes/day.md" source={source} />);
+
+    const authored = screen.getByText("Authored anchor");
+    const prefixedAuthored = screen.getByText("Prefixed authored anchor");
+    const reference = screen.getByRole("link", { name: "1" });
+    const definitionId = reference.getAttribute("href")?.slice(1) ?? "";
+    const definition = document.getElementById(definitionId);
+    expect(authored).toHaveAttribute("id", "user-content-fn-1");
+    expect(prefixedAuthored).toHaveAttribute(
+      "id",
+      "user-content-user-content-fn-1",
+    );
+    expect(definition).not.toBe(authored);
+    expect(definition).not.toBe(prefixedAuthored);
+    expect(definition).toHaveTextContent("Generated footnote");
+    expect(
+      document.querySelectorAll(`#${CSS.escape(definitionId)}`),
+    ).toHaveLength(1);
+  });
+
+  test("does not confuse authored footnote attributes with generated nodes", () => {
+    const source = [
+      '<h2 id="footnote-label">Authored footnote label</h2>',
+      "",
+      'Reference[^1] <a id="user-content-fnref-1" data-footnote-ref="">Spoof reference</a>',
+      "",
+      "[^1]: Generated footnote",
+    ].join("\n");
+
+    render(<MarkdownPreview path="notes/day.md" source={source} />);
+
+    const reference = screen.getByRole("link", { name: "1" });
+    const definition = document.getElementById(
+      reference.getAttribute("href")?.slice(1) ?? "",
+    );
+    const backlink = definition?.querySelector<HTMLAnchorElement>(
+      "a[data-footnote-backref]",
+    );
+    const spoof = screen.getByText("Spoof reference");
+    const backlinkTarget = document.getElementById(
+      backlink?.getAttribute("href")?.slice(1) ?? "",
+    );
+    const labelId = reference.getAttribute("aria-describedby") ?? "";
+    const generatedLabel = document.getElementById(labelId);
+
+    expect(backlinkTarget).toBe(reference);
+    expect(backlinkTarget).not.toBe(spoof);
+    expect(generatedLabel).toHaveTextContent("Footnotes");
+    expect(generatedLabel).not.toBe(
+      screen.getByText("Authored footnote label"),
+    );
+    expect(document.querySelectorAll(`#${CSS.escape(labelId)}`)).toHaveLength(
+      1,
+    );
+  });
+
+  test("keeps inline Markdown inside callout titles and highlights", () => {
+    const source = [
+      "> [!NOTE] **Bold title**",
+      "> Body",
+      "",
+      "==before **bold highlight** after==",
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview path="notes/day.md" source={source} />,
+    );
+
+    const calloutTitle = container.querySelector(".obsidian-callout-title");
+    expect(calloutTitle).toHaveTextContent("Bold title");
+    expect(calloutTitle?.querySelector("strong")).toHaveTextContent(
+      "Bold title",
+    );
+    const highlight = container.querySelector("mark.obsidian-highlight");
+    expect(highlight).toHaveTextContent("before bold highlight after");
+    expect(highlight?.querySelector("strong")).toHaveTextContent(
+      "bold highlight",
+    );
+  });
+
+  test("keeps source positions after transforming repeated highlights and callouts", () => {
+    const source = [
+      "> [!NOTE] ==Marked title==",
+      "> Body",
+      "",
+      "==one **bold1** end== and ==two **bold2** end==",
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownPreview path="notes/day.md" source={source} />,
+    );
+
+    expect(
+      container.querySelector(".obsidian-callout-title mark"),
+    ).toHaveTextContent("Marked title");
+    const highlights = container.querySelectorAll(
+      "p > mark.obsidian-highlight",
+    );
+    expect(highlights).toHaveLength(2);
+    expect(highlights[0]).toHaveTextContent("one bold1 end");
+    expect(highlights[1]).toHaveTextContent("two bold2 end");
+  });
+
   test("marks rendered headings and paragraphs with source offsets and opens source on double click", () => {
     const onEditSource = vi.fn();
     const source =
@@ -201,7 +522,7 @@ describe("MarkdownPreview", () => {
     render(
       <MarkdownPreview
         path="notes/day.md"
-        source="[escape](../../outside.md) [encoded](%2e%2e/outside.md) [fragment](#heading)"
+        source="[escape](../../outside.md) [encoded](%2e%2e/outside.md) [fragment](#heading) [invalid fragment](#%ZZ)"
       />,
     );
 
@@ -213,6 +534,7 @@ describe("MarkdownPreview", () => {
       "href",
       "#heading",
     );
+    expect(screen.getByText("invalid fragment")).not.toHaveAttribute("href");
   });
 
   test("matches outline labels to sanitized rendered Markdown headings", () => {

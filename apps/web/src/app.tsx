@@ -2550,8 +2550,25 @@ export function App({
                 >
                   {documentLanguage === "markdown" ? (
                     <MarkdownPreview
+                      availablePaths={tree.entries
+                        .filter((entry) => entry.type === "file")
+                        .map((entry) => entry.path)}
                       onEditSource={(offset) => navigateSource(offset, true)}
-                      onOpenVaultFile={(path) => void openFile(path)}
+                      onOpenVaultFile={(path, headingId) => {
+                        void openFile(path).then((opened) => {
+                          if (!opened || !headingId) return;
+                          const latest = currentDocumentRef.current;
+                          if (!latest || latest.path !== path) return;
+                          setDocumentViewMode("safe");
+                          setLayoutState((current) =>
+                            setLayoutViewMode(current, "markdown", "safe"),
+                          );
+                          setPendingTocNavigation({
+                            id: headingId,
+                            sessionId: latest.sessionId,
+                          });
+                        });
+                      }}
                       path={document.path}
                       source={document.value}
                     />

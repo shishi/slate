@@ -67,6 +67,11 @@ const available: readonly Capability[] = [
     description: "サニタイズした Markdown プレビュー",
   },
   {
+    label: "Obsidian syntax rendering",
+    description:
+      "wikiリンク、alias、見出しリンク、画像埋め込み、リンクカード、タグ、callout、脚注、ハイライト、コメント",
+  },
+  {
     label: "HTML Safe Preview",
     description: "sandbox 内の HTML プレビュー",
   },
@@ -112,10 +117,6 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  {
-    label: "Obsidian syntax rendering",
-    description: "wiki リンク、埋め込み、コールアウトなどの解析と表示",
-  },
   {
     label: "math and Mermaid rendering",
     description: "数式と Mermaid の描画",

@@ -7,6 +7,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { markdownHeadingIdsByOffset } from "./document-outline";
 import { markdownSanitizeSchema } from "./markdown-preview-policy";
+import { remarkObsidian } from "./obsidian-markdown";
 import { safeLink, vaultContentPath, vaultContentUrl } from "./safe-url";
 
 export { markdownSanitizeSchema } from "./markdown-preview-policy";
@@ -76,22 +77,165 @@ function assignMarkdownHeadingIds(idsByOffset: ReadonlyMap<number, string>) {
   };
 }
 
+function isolateGeneratedFootnoteIds(source: string) {
+  return () => (tree: HastNode) => {
+    const beginsAtFootnoteSyntax = (node: HastNode): boolean => {
+      const offset = node.position?.start?.offset;
+      return (
+        typeof offset === "number" && source.slice(offset, offset + 2) === "[^"
+      );
+    };
+    const generatedReferences = new Set<HastNode>();
+    const generatedDefinitions = new Set<HastNode>();
+    const collectGeneratedSyntax = (node: HastNode): void => {
+      const properties = node.properties;
+      if (
+        node.tagName === "a" &&
+        properties !== undefined &&
+        "dataFootnoteRef" in properties &&
+        beginsAtFootnoteSyntax(node)
+      ) {
+        generatedReferences.add(node);
+      }
+      if (
+        node.tagName === "li" &&
+        typeof properties?.id === "string" &&
+        /^user-content-fn-/u.test(properties.id) &&
+        beginsAtFootnoteSyntax(node)
+      ) {
+        generatedDefinitions.add(node);
+      }
+      for (const child of node.children ?? []) collectGeneratedSyntax(child);
+    };
+    collectGeneratedSyntax(tree);
+
+    const containsGeneratedDefinition = (node: HastNode): boolean => {
+      if (generatedDefinitions.has(node)) return true;
+      return (node.children ?? []).some(containsGeneratedDefinition);
+    };
+    const generatedIdNodes = new Set<HastNode>([
+      ...generatedReferences,
+      ...generatedDefinitions,
+    ]);
+    const collectGeneratedLabels = (node: HastNode): void => {
+      if (node.tagName === "section" && containsGeneratedDefinition(node)) {
+        for (const child of node.children ?? []) {
+          if (
+            /^h[1-6]$/u.test(child.tagName ?? "") &&
+            typeof child.properties?.id === "string" &&
+            child.position === undefined
+          ) {
+            generatedIdNodes.add(child);
+          }
+        }
+        return;
+      }
+      for (const child of node.children ?? []) collectGeneratedLabels(child);
+    };
+    collectGeneratedLabels(tree);
+
+    const authoredIds = new Set<string>();
+    const collectAuthoredIds = (node: HastNode): void => {
+      const id = node.properties?.id;
+      if (typeof id === "string") {
+        if (!generatedIdNodes.has(node)) authoredIds.add(id);
+      }
+      for (const child of node.children ?? []) {
+        collectAuthoredIds(child);
+      }
+    };
+    collectAuthoredIds(tree);
+
+    const generatedIds = new Map<string, string>();
+    const assignedIds = new Set<string>();
+    for (const node of generatedIdNodes) {
+      const id = node.properties?.id;
+      if (typeof id !== "string") continue;
+      let candidate = `slate-${id}`;
+      let suffix = 2;
+      while (authoredIds.has(candidate) || assignedIds.has(candidate)) {
+        candidate = `slate-${suffix}-${id}`;
+        suffix += 1;
+      }
+      generatedIds.set(id, candidate);
+      assignedIds.add(candidate);
+      node.properties = { ...node.properties, id: candidate };
+    }
+
+    const alignLinks = (
+      node: HastNode,
+      inGeneratedDefinition: boolean,
+    ): void => {
+      const properties = node.properties;
+      const href = properties?.href;
+      const generatedReference = generatedReferences.has(node);
+      const generatedDefinition =
+        inGeneratedDefinition || generatedDefinitions.has(node);
+      if (
+        node.type === "element" &&
+        typeof href === "string" &&
+        href.startsWith("#") &&
+        properties &&
+        (generatedReference ||
+          (generatedDefinition && "dataFootnoteBackref" in properties))
+      ) {
+        const target = generatedIds.get(href.slice(1));
+        if (target) {
+          node.properties = {
+            ...properties,
+            href: `#user-content-${target}`,
+          };
+        }
+      }
+      if (generatedReference && properties) {
+        const describedBy = properties.ariaDescribedBy;
+        const identifiers = Array.isArray(describedBy)
+          ? describedBy
+          : typeof describedBy === "string"
+            ? [describedBy]
+            : [];
+        if (identifiers.length > 0) {
+          node.properties = {
+            ...node.properties,
+            ariaDescribedBy: identifiers.map((identifier) => {
+              const generated =
+                typeof identifier === "string"
+                  ? generatedIds.get(identifier)
+                  : undefined;
+              return generated ?? identifier;
+            }),
+          };
+        }
+      }
+      for (const child of node.children ?? []) {
+        alignLinks(child, generatedDefinition);
+      }
+    };
+    alignLinks(tree, false);
+  };
+}
+
 export function MarkdownPreview({
   source,
   path,
   onOpenVaultFile,
   onEditSource,
+  availablePaths,
 }: {
   source: string;
   path: string;
-  onOpenVaultFile?: (path: string) => void;
+  availablePaths?: readonly string[];
+  onOpenVaultFile?: (path: string, headingId?: string) => void;
   onEditSource?: (offset: number) => void;
 }) {
   const components: Components = {
     ...sourcePositionedComponents,
-    a: ({ href, children, ...properties }) => {
+    a: ({ node: _node, href, children, ...properties }) => {
       const link = href ? safeLink(href) : null;
       const vaultPath = href ? vaultContentPath(path, href) : null;
+      const fragment = href?.includes("#")
+        ? decodeURIComponent(href.slice(href.indexOf("#") + 1))
+        : undefined;
       return (
         <a
           {...properties}
@@ -99,7 +243,8 @@ export function MarkdownPreview({
           onClick={(event) => {
             if (!vaultPath || !onOpenVaultFile) return;
             event.preventDefault();
-            onOpenVaultFile(vaultPath);
+            if (fragment) onOpenVaultFile(vaultPath, fragment);
+            else onOpenVaultFile(vaultPath);
           }}
           rel={link?.external ? "noreferrer noopener" : undefined}
         >
@@ -111,6 +256,7 @@ export function MarkdownPreview({
   const assignHeadingIds = assignMarkdownHeadingIds(
     markdownHeadingIdsByOffset(source),
   );
+  const isolateFootnoteIds = isolateGeneratedFootnoteIds(source);
   const editSource = (event: MouseEvent<HTMLElement>) => {
     if (!onEditSource || !(event.target instanceof Element)) return;
     if (
@@ -137,10 +283,16 @@ export function MarkdownPreview({
         components={components}
         rehypePlugins={[
           rehypeRaw,
+          isolateFootnoteIds,
           [rehypeSanitize, markdownSanitizeSchema],
           assignHeadingIds,
         ]}
-        remarkPlugins={[remarkGfm, remarkFrontmatter, remarkMath]}
+        remarkPlugins={[
+          remarkGfm,
+          remarkFrontmatter,
+          remarkMath,
+          [remarkObsidian, { availablePaths, documentPath: path }],
+        ]}
         urlTransform={(url, key) =>
           key === "src"
             ? vaultContentUrl(path, url)

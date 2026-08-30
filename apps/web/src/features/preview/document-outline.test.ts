@@ -48,6 +48,18 @@ describe("markdownOutline", () => {
     ]);
   });
 
+  test("uses the rendered Obsidian syntax label for headings", () => {
+    const source = "# ==Highlighted== [[Note|Alias]] #project/slate %%hidden%%";
+
+    expect(markdownOutline(source)).toEqual([
+      {
+        id: "highlighted-alias-projectslate",
+        level: 1,
+        label: "Highlighted Alias #project/slate",
+      },
+    ]);
+  });
+
   test("normalizes Unicode slugs and resolves duplicate and natural suffix collisions", () => {
     const source = [
       "# Ａ",

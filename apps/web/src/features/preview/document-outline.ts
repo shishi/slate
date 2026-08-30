@@ -7,7 +7,9 @@ import rehypeSanitize from "rehype-sanitize";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { markdownHeadingId } from "./markdown-heading-id";
 import { markdownSanitizeSchema } from "./markdown-preview-policy";
+import { remarkObsidian } from "./obsidian-markdown";
 
 export type DocumentHeading = {
   id: string;
@@ -66,23 +68,12 @@ function normalizedLabel(label: string): string {
   return label.replace(/\s+/gu, " ").trim();
 }
 
-function slugBase(label: string): string {
-  const slug = label
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/\s+/gu, "-")
-    .replace(/[^\p{Letter}\p{Number}-]+/gu, "")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  return slug || "section";
-}
-
 function allocateId(
   label: string,
   usedIds: Set<string>,
   isAllowed: (id: string) => boolean = () => true,
 ): string {
-  const base = slugBase(label);
+  const base = markdownHeadingId(label);
   let suffix = 1;
   while (true) {
     const id = suffix === 1 ? base : `${base}-${suffix}`;
@@ -160,7 +151,12 @@ function renderedMarkdownHeadings(
     children: source,
     components: outlineHeadingComponents,
     rehypePlugins: [rehypeRaw, [rehypeSanitize, markdownSanitizeSchema]],
-    remarkPlugins: [remarkGfm, remarkFrontmatter, remarkMath],
+    remarkPlugins: [
+      remarkGfm,
+      remarkFrontmatter,
+      remarkMath,
+      [remarkObsidian, { documentPath: "outline.md" }],
+    ],
   });
   const headings: (Omit<DocumentHeading, "id"> & { offset: number })[] = [];
 

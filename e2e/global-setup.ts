@@ -141,6 +141,38 @@ export default async function globalSetup(): Promise<void> {
     resolve(vaultRoot, "attachment.md"),
     "# Attachment fixture\n\nAttach files below.\n",
   );
+  await writeFile(
+    resolve(vaultRoot, "obsidian.md"),
+    [
+      "# Obsidian fixture",
+      "",
+      "[[wiki-target#Destination heading|Open destination]]",
+      "",
+      "==Highlighted text== #project/slate %%hidden comment%%",
+      "",
+      "> [!WARNING] Review this",
+      "> Callout body",
+      "",
+      "![[image.png|Embedded image]]",
+      "",
+      "Reference[^1]",
+      "",
+      "[^1]: Footnote body",
+    ].join("\n"),
+  );
+  await writeFile(
+    resolve(vaultRoot, "wiki-target.md"),
+    [
+      "# Target document",
+      "",
+      ...Array.from(
+        { length: 50 },
+        (_, index) => `Navigation spacer ${index + 1}`,
+      ),
+      "",
+      "## Destination heading",
+    ].join("\n\n"),
+  );
 
   const pixel = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5vYAAAAASUVORK5CYII=",

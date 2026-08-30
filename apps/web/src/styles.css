@@ -591,6 +591,74 @@ select:focus-visible,
   padding-block: 0.75rem;
 }
 
+.obsidian-wiki-link,
+.obsidian-tag {
+  color: var(--accent);
+}
+
+.obsidian-wiki-link.is-unresolved,
+.obsidian-embed.is-unresolved {
+  color: var(--muted);
+  text-decoration: underline dotted;
+}
+
+.obsidian-tag {
+  display: inline-block;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 999px;
+  padding-inline: 0.35rem;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.obsidian-highlight {
+  border-radius: 0.15rem;
+  padding-inline: 0.1rem;
+  background: #675d19;
+  color: var(--text);
+}
+
+.obsidian-embed {
+  display: block;
+  margin-block: 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  padding: 0.75rem;
+  background: var(--surface);
+}
+
+.obsidian-embed-image {
+  max-width: 100%;
+  height: auto;
+}
+
+.obsidian-callout {
+  margin-block: 1rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-inline-start-width: 0.3rem;
+  border-radius: 0.4rem;
+  padding: 0.75rem 0.9rem;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+.obsidian-callout-title {
+  margin-block-end: 0.5rem;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.obsidian-callout-warning,
+.obsidian-callout-caution,
+.obsidian-callout-danger {
+  border-color: color-mix(in srgb, var(--danger) 65%, var(--border));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+
+.obsidian-callout-warning > .obsidian-callout-title,
+.obsidian-callout-caution > .obsidian-callout-title,
+.obsidian-callout-danger > .obsidian-callout-title {
+  color: var(--danger);
+}
+
 .safe-preview {
   min-height: calc(100vh - 6.25rem);
   overflow: auto;

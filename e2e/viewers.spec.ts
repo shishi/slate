@@ -3,16 +3,25 @@ import { expect, test } from "@playwright/test";
 test("opens root actions from the visible blank Explorer area", async ({
   page,
 }) => {
-  const viewportHeight = 1200;
+  let viewportHeight = 1200;
   await page.setViewportSize({ width: 1280, height: viewportHeight });
   await page.goto("/");
 
   const panel = page.locator(".explorer-panel");
   const lastEntry = page.getByRole("treeitem").last();
-  const panelBounds = await panel.boundingBox();
-  const lastEntryBounds = await lastEntry.boundingBox();
+  let panelBounds = await panel.boundingBox();
+  let lastEntryBounds = await lastEntry.boundingBox();
   if (!panelBounds || !lastEntryBounds) {
     throw new Error("Explorer bounds are unavailable");
+  }
+  if (lastEntryBounds.y + lastEntryBounds.height >= viewportHeight - 48) {
+    viewportHeight = Math.ceil(lastEntryBounds.y + lastEntryBounds.height + 96);
+    await page.setViewportSize({ width: 1280, height: viewportHeight });
+    panelBounds = await panel.boundingBox();
+    lastEntryBounds = await lastEntry.boundingBox();
+    if (!panelBounds || !lastEntryBounds) {
+      throw new Error("Explorer bounds are unavailable after resize");
+    }
   }
   const blankX = panelBounds.x + panelBounds.width / 2;
   const blankY =
