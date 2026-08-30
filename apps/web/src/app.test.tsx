@@ -1296,6 +1296,42 @@ describe("App", () => {
     expect(afterMoveView.state.doc.toString()).toBe("dirty move");
   });
 
+  test("executes an Explorer drop immediately without opening the move dialog", async () => {
+    const moves: Parameters<BrowserApi["moveEntry"]>[0][] = [];
+    const api = createApi({
+      moveEntry: async (request) => {
+        moves.push(request);
+        return operationResult(
+          request.operationId,
+          "move",
+          request.destinationPath,
+        );
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+
+    fireEvent.dragStart(screen.getByRole("treeitem", { name: "note.md" }), {
+      dataTransfer,
+    });
+    const destination = screen.getByRole("treeitem", { name: "notes" });
+    fireEvent.dragOver(destination, { dataTransfer });
+    fireEvent.drop(destination, { dataTransfer });
+    await settleEffects();
+
+    expect(moves).toHaveLength(1);
+    expect(moves[0]).toMatchObject({
+      sourcePath: "note.md",
+      destinationPath: "notes/note.md",
+    });
+    expect(screen.queryByRole("dialog", { name: "名前変更・移動" })).toBeNull();
+  });
+
   test("explains when unresolved local work blocks a move", async () => {
     const api = createApi({
       moveEntry: async () => {

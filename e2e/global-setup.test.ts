@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { onePagePdf } from "./global-setup";
+import { onePagePdf, previewPng } from "./global-setup";
+
+describe("E2E image fixture", () => {
+  test("is large enough to inspect image-viewer behavior", () => {
+    const png = previewPng();
+
+    expect(png.subarray(1, 4).toString("ascii")).toBe("PNG");
+    expect(png.readUInt32BE(16)).toBe(640);
+    expect(png.readUInt32BE(20)).toBe(360);
+  });
+});
 
 describe("E2E PDF fixture", () => {
   test("creates a one-page PDF with a resolvable cross-reference table", () => {

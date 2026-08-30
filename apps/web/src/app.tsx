@@ -716,6 +716,14 @@ export function App({
   };
 
   const beginOperation = (nextOperation: FileTreeOperation) => {
+    if (nextOperation.kind === "move" && nextOperation.destinationPath) {
+      setError(null);
+      void submitDirectMove(
+        nextOperation.sourcePath,
+        nextOperation.destinationPath,
+      );
+      return;
+    }
     operationTriggerRef.current =
       globalThis.document.activeElement instanceof HTMLElement
         ? globalThis.document.activeElement
@@ -739,6 +747,65 @@ export function App({
     }
     finishOperationClose();
   }, [finishOperationClose]);
+
+  async function performMove(
+    sourcePath: string,
+    destinationPath: string,
+    requestAudit: Pick<MoveEntryRequest, "actor" | "client" | "operationId">,
+  ): Promise<boolean> {
+    const selectedPath = document?.path;
+    const affectsDocument = Boolean(
+      selectedPath && isPathAtOrBelow(selectedPath, sourcePath),
+    );
+    let savedRevision = autosave.revision;
+    if (affectsDocument) {
+      if (autosave.status === "error" || autosave.status === "conflict") {
+        setNotice("未解決の編集があるため、移動を中止しました。");
+        return false;
+      }
+      const flushed = await autosave.flush();
+      if (flushed.status === "error" || flushed.status === "conflict") {
+        setNotice("保存できなかったため、移動を中止しました。");
+        return false;
+      }
+      savedRevision = flushed.revision;
+    }
+    await api.moveEntry({
+      ...requestAudit,
+      sourcePath,
+      destinationPath,
+      baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
+    });
+    if (affectsDocument && selectedPath) {
+      setDocument((current) =>
+        current?.path === selectedPath
+          ? {
+              ...current,
+              path: movePath(selectedPath, sourcePath, destinationPath),
+              revision: savedRevision,
+            }
+          : current,
+      );
+    }
+    return true;
+  }
+
+  async function submitDirectMove(sourcePath: string, destinationPath: string) {
+    try {
+      const moved = await performMove(sourcePath, destinationPath, {
+        ...audit,
+        operationId: operationId(),
+      });
+      if (moved) await refreshTree();
+    } catch (operationError) {
+      setError(
+        operationError instanceof Error &&
+          operationError.message === "move_blocked_by_unsynced_work"
+          ? "未解決のローカル編集があるため、移動を中止しました。"
+          : "操作を完了できませんでした。",
+      );
+    }
+  }
 
   useEffect(() => {
     if (!operation) return;
@@ -771,51 +838,12 @@ export function App({
           break;
         case "move":
           {
-            const selectedPath = document?.path;
-            const affectsDocument = Boolean(
-              selectedPath &&
-                isPathAtOrBelow(selectedPath, operation.sourcePath),
+            const moved = await performMove(
+              operation.sourcePath,
+              operationPath,
+              requestAudit,
             );
-            let savedRevision = autosave.revision;
-            if (affectsDocument) {
-              if (
-                autosave.status === "error" ||
-                autosave.status === "conflict"
-              ) {
-                setNotice("未解決の編集があるため、移動を中止しました。");
-                return;
-              }
-              const flushed = await autosave.flush();
-              if (flushed.status === "error" || flushed.status === "conflict") {
-                setNotice("保存できなかったため、移動を中止しました。");
-                return;
-              }
-              savedRevision = flushed.revision;
-            }
-            await api.moveEntry({
-              ...requestAudit,
-              sourcePath: operation.sourcePath,
-              destinationPath: operationPath,
-              baseRevision:
-                selectedPath === operation.sourcePath
-                  ? savedRevision
-                  : undefined,
-            });
-            if (affectsDocument && selectedPath) {
-              setDocument((current) =>
-                current?.path === selectedPath
-                  ? {
-                      ...current,
-                      path: movePath(
-                        selectedPath,
-                        operation.sourcePath,
-                        operationPath,
-                      ),
-                      revision: savedRevision,
-                    }
-                  : current,
-              );
-            }
+            if (!moved) return;
           }
           break;
         case "duplicate":

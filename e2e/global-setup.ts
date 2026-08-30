@@ -1,5 +1,53 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { deflateSync } from "node:zlib";
+
+function crc32(buffer: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typeBuffer = Buffer.from(type, "ascii");
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE(crc32(Buffer.concat([typeBuffer, data])));
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  return Buffer.concat([length, typeBuffer, data, checksum]);
+}
+
+export function previewPng(): Buffer {
+  const width = 640;
+  const height = 360;
+  const stride = 1 + width * 3;
+  const pixels = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y += 1) {
+    pixels[y * stride] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const offset = y * stride + 1 + x * 3;
+      const lightTile = (Math.floor(x / 80) + Math.floor(y / 60)) % 2 === 0;
+      pixels[offset] = lightTile ? 72 : 36;
+      pixels[offset + 1] = lightTile ? 112 : 58;
+      pixels[offset + 2] = lightTile ? 168 : 102;
+    }
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(pixels)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
 export function onePagePdf(): Buffer {
   const header = "%PDF-1.4\n%Slate\n";
@@ -92,7 +140,7 @@ export default async function globalSetup(): Promise<void> {
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5vYAAAAASUVORK5CYII=",
     "base64",
   );
-  await writeFile(resolve(vaultRoot, "image.png"), pixel);
+  await writeFile(resolve(vaultRoot, "image.png"), previewPng());
   await mkdir(resolve(vaultRoot, "web/assets"), { recursive: true });
   await writeFile(resolve(vaultRoot, "web/assets/pixel.png"), pixel);
   await writeFile(

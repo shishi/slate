@@ -394,4 +394,181 @@ describe("FileTree", () => {
     await user.keyboard("{Home}");
     expect(notes).toHaveFocus();
   });
+
+  test("moves an entry directly when it is dropped on a directory", () => {
+    const operations: FileTreeOperation[] = [];
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    const source = screen.getByRole("treeitem", { name: "readme.md" });
+    const destination = screen.getByRole("treeitem", { name: "notes" });
+    fireEvent.dragStart(source, { dataTransfer });
+    fireEvent.dragOver(destination, { dataTransfer });
+
+    expect(destination).toHaveAttribute("data-drop-target", "true");
+
+    fireEvent.drop(destination, { dataTransfer });
+
+    expect(operations).toEqual([
+      {
+        kind: "move",
+        sourcePath: "readme.md",
+        destinationPath: "notes/readme.md",
+      },
+    ]);
+    expect(destination).not.toHaveAttribute("data-drop-target");
+  });
+
+  test("moves a nested entry to the Explorer root", () => {
+    const operations: FileTreeOperation[] = [];
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    fireEvent.dragStart(screen.getByRole("treeitem", { name: "day.md" }), {
+      dataTransfer,
+    });
+    const explorer = screen.getByRole("region", { name: "Explorer" });
+    fireEvent.dragOver(explorer, { dataTransfer });
+    fireEvent.drop(explorer, { dataTransfer });
+
+    expect(operations).toEqual([
+      {
+        kind: "move",
+        sourcePath: "notes/day.md",
+        destinationPath: "day.md",
+      },
+    ]);
+  });
+
+  test("does not offer invalid or no-op Explorer drops", () => {
+    const operations: FileTreeOperation[] = [];
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    const notes = screen.getByRole("treeitem", { name: "notes" });
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    fireEvent.dragStart(notes, { dataTransfer });
+    fireEvent.dragOver(notes, { dataTransfer });
+    fireEvent.drop(notes, { dataTransfer });
+    fireEvent.dragOver(day, { dataTransfer });
+    fireEvent.drop(day, { dataTransfer });
+
+    fireEvent.dragStart(day, { dataTransfer });
+    fireEvent.dragOver(notes, { dataTransfer });
+    fireEvent.drop(notes, { dataTransfer });
+
+    expect(operations).toEqual([]);
+    expect(notes).not.toHaveAttribute("data-drop-target");
+  });
+
+  test("does not bubble an invalid nested drop into an ancestor move", () => {
+    const operations: FileTreeOperation[] = [];
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    render(
+      <FileTree
+        entries={[
+          { path: "grand", type: "directory", hidden: false },
+          { path: "grand/parent", type: "directory", hidden: false },
+          {
+            path: "grand/parent/child.md",
+            type: "file",
+            hidden: false,
+          },
+          { path: "archive", type: "directory", hidden: false },
+          { path: "archive/file.md", type: "file", hidden: false },
+        ]}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    const child = screen.getByRole("treeitem", { name: "child.md" });
+    fireEvent.dragStart(child, { dataTransfer });
+    const currentParent = screen.getByRole("treeitem", { name: "parent" });
+    fireEvent.dragOver(currentParent, { dataTransfer });
+    fireEvent.drop(currentParent, { dataTransfer });
+
+    fireEvent.dragStart(child, { dataTransfer });
+    const file = screen.getByRole("treeitem", { name: "file.md" });
+    fireEvent.dragOver(file, { dataTransfer });
+    fireEvent.drop(file, { dataTransfer });
+
+    expect(operations).toEqual([]);
+  });
+
+  test("shows recognizable icons for common Explorer entry kinds", () => {
+    render(
+      <FileTree
+        entries={[
+          ...entries,
+          { path: "page.html", type: "file", hidden: false },
+          { path: "photo.png", type: "file", hidden: false },
+          { path: "guide.pdf", type: "file", hidden: false },
+          { path: "archive.zip", type: "file", hidden: false },
+        ]}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    const kinds = [
+      ["notes", "directory"],
+      ["readme.md", "markdown"],
+      ["page.html", "html"],
+      ["photo.png", "image"],
+      ["guide.pdf", "pdf"],
+      ["archive.zip", "file"],
+    ] as const;
+    for (const [name, kind] of kinds) {
+      expect(
+        screen
+          .getByRole("treeitem", { name })
+          .querySelector(`[data-file-kind="${kind}"]`),
+      ).not.toBeNull();
+    }
+  });
 });

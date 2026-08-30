@@ -56,8 +56,13 @@ bun run test
 bun run typecheck
 bun run lint
 bun run build
-bun --bun playwright test
+bun run test:e2e
+nix develop -c bun run test:e2e:webkit
 ```
+
+Playwright の test runner は Node.js で起動します。`bun --bun playwright`
+は複数 spec の収集時に空の `BuildMessage` で停止するため使用しません。
+アプリケーションと build は Bun のままです。
 
 `bun run build` は OpenAPI 3.1 文書とブラウザークライアントも更新します。
 ビルド済みサーバーは次のコマンドで起動します。

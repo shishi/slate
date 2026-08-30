@@ -491,6 +491,7 @@ select:focus-visible,
 }
 
 [role="tree"] {
+  min-block-size: 4rem;
   padding-left: 0;
 }
 
@@ -503,12 +504,77 @@ select:focus-visible,
 
 .tree-entry-label {
   display: flex;
+  align-items: center;
   gap: 0.35rem;
-  padding: 0.25rem;
+  min-block-size: 1.75rem;
+  border-radius: 0.25rem;
+  padding: 0.25rem 0.4rem;
+}
+
+[role="treeitem"]:hover > .tree-entry-label {
+  background: color-mix(in srgb, var(--surface-raised) 80%, transparent);
+}
+
+[role="treeitem"]:focus-visible > .tree-entry-label {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+[role="treeitem"][data-dragging="true"] > .tree-entry-label {
+  opacity: 0.45;
+}
+
+[role="treeitem"][data-drop-target="true"] > .tree-entry-label,
+[role="tree"][data-drop-target="true"],
+.file-tree[data-drop-target="true"] {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tree-entry-chevron {
+  inline-size: 0.75rem;
+  flex: 0 0 0.75rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.tree-entry-icon {
+  inline-size: 1rem;
+  block-size: 1rem;
+  flex: 0 0 1rem;
+  fill: none;
+  stroke: currentcolor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.35;
+  color: var(--muted);
+}
+
+.tree-entry-icon[data-file-kind="directory"] {
+  fill: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--accent);
+}
+
+.tree-entry-icon[data-file-kind="markdown"] {
+  color: #8fb8ff;
+}
+
+.tree-entry-icon[data-file-kind="html"] {
+  color: #e8a36f;
+}
+
+.tree-entry-icon[data-file-kind="image"] {
+  color: #7bcfa7;
+}
+
+.tree-entry-icon[data-file-kind="pdf"] {
+  color: #ef8b8b;
 }
 
 [role="treeitem"][aria-selected="true"] > .tree-entry-label {
   color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .entry-actions-menu {

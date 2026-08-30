@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "bun --filter '*' dev",
     "test": "bun test apps/server/test e2e/outage-marker.test.ts e2e/global-setup.test.ts && bun --bun vitest run --config apps/web/vite.config.ts",
+    "test:e2e": "playwright test --project=chromium",
+    "test:e2e:webkit": "playwright test --project=webkit",
     "typecheck": "tsc -b",
     "lint": "biome check .",
     "build": "bun run generate:api && bun --filter '*' build",

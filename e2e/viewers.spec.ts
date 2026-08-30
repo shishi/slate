@@ -183,10 +183,19 @@ test("uses Safe previews and semantic standalone media viewers", async ({
   await expect(
     page.getByRole("region", { name: "画像ビューアー" }),
   ).toBeVisible();
-  await expect(page.getByRole("img", { name: "image.png" })).toHaveAttribute(
+  const standaloneImage = page.getByRole("img", { name: "image.png" });
+  await expect(standaloneImage).toHaveAttribute(
     "src",
     "/api/v1/content?path=image.png",
   );
+  await expect
+    .poll(() =>
+      standaloneImage.evaluate((image: HTMLImageElement) => ({
+        height: image.naturalHeight,
+        width: image.naturalWidth,
+      })),
+    )
+    .toEqual({ height: 360, width: 640 });
 
   await page.getByRole("treeitem", { name: "guide.pdf" }).press("Enter");
   await expect(

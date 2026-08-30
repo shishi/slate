@@ -9,6 +9,10 @@ const available: readonly Capability[] = [
   { label: "real-file Vault", description: "通常のファイルを直接扱う Vault" },
   { label: "Explorer operations", description: "Explorer の基本操作" },
   {
+    label: "Explorer drag and drop",
+    description: "ファイルとディレクトリーの内部ドラッグ＆ドロップ移動",
+  },
+  {
     label: "Source editing",
     description: "Markdown、HTML、テキストのソース編集",
   },
@@ -70,15 +74,92 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  { label: "Live Preview", description: "ライブプレビュー" },
-  { label: "Reading View extensions", description: "閲覧ビューの拡張" },
+  {
+    label: "tabs and session restore",
+    description: "複数タブと端末別セッション復元",
+  },
+  {
+    label: "resizable workspace",
+    description: "Explorer、プレビュー、TOC のサイズ変更と状態保存",
+  },
+  {
+    label: "source/preview scroll sync",
+    description: "ソースとプレビューの双方向スクロール同期",
+  },
+  {
+    label: "Obsidian syntax rendering",
+    description: "wiki リンク、埋め込み、コールアウトなどの解析と表示",
+  },
+  {
+    label: "math and Mermaid rendering",
+    description: "数式と Mermaid の描画",
+  },
+  {
+    label: "command palette and quick open",
+    description: "コマンドパレット、クイックオープン、モバイルツールバー",
+  },
+  {
+    label: "Markdown editing helpers",
+    description: "主要な Markdown 構文の挿入支援",
+  },
   {
     label: "table/link helpers and shortcuts",
     description: "表・リンク支援とショートカット",
   },
+  {
+    label: "link maintenance",
+    description: "移動時のリンク更新と壊れたリンクの修復",
+  },
+  {
+    label: "references pane",
+    description: "バックリンク、外向きリンク、未参照アセットなどの右ペイン",
+  },
+  {
+    label: "extended syntax highlighting",
+    description: "JSON、CSS、JavaScript などの構文強調",
+  },
+  {
+    label: "advanced Explorer operations",
+    description: "アップロード、コピー、複数選択、一括操作、ダウンロード",
+  },
+  {
+    label: "Explorer sorting and mobile state",
+    description: "並べ替え、長押しメニュー、展開状態の保存",
+  },
+  {
+    label: "hidden-file default setting",
+    description: "隠しファイルを既定表示し、端末設定で非表示にする",
+  },
+  {
+    label: "symlink entries",
+    description: "リンク先を辿らないシンボリックリンク自体の表示と操作",
+  },
+  {
+    label: "Trash restore and manual purge",
+    description: "Trash の復元と明示操作による物理削除",
+  },
+  {
+    label: "asset management and attachments",
+    description: "設定可能なアセット配置、重複排除、あらゆる形式の添付",
+  },
+  {
+    label: "image embed resizing and orphan assets",
+    description: "画像幅の書き戻しと未参照アセットの確認",
+  },
   { label: "full-text bigram search", description: "bigram による全文検索" },
-  { label: "reference graph", description: "参照関係のモデル" },
-  { label: "backlinks pane", description: "バックリンクのペイン" },
+  {
+    label: "regular-expression replace",
+    description: "RE2 互換の検索、差分確認、原子的な一括置換",
+  },
+  {
+    label: "revision content store and UI",
+    description: "旧内容を保持する履歴、差分、復元 UI",
+  },
+  { label: "operation undo", description: "ファイル操作単位の Undo" },
+  {
+    label: "backup and safe migration",
+    description: "整合バックアップ、dry-run 復元、安全な DB migration",
+  },
   {
     label: "vault-wide property type registry",
     description: "Vault全体で共有する属性表示型の登録",
@@ -87,31 +168,106 @@ const planned: readonly Capability[] = [
     label: "bulk property conversion",
     description: "属性値の型を確認付きで一括変換",
   },
-  { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
-  { label: "revision UI", description: "リビジョン履歴の UI" },
-  { label: "Trash restore UI", description: "Trash から復元する UI" },
-  { label: "Remote MCP", description: "リモート MCP 接続" },
-  { label: "backup command", description: "バックアップコマンド" },
   {
-    label: "advanced multi-device merge",
-    description: "複数端末の高度なマージ",
+    label: "HTML site Safe Preview",
+    description: "相対依存とリンク移動を扱う HTML サイト表示",
+  },
+  { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
+  {
+    label: "advanced media viewers",
+    description: "画像、PDF、音声、動画、その他ファイルの拡張ビューアー",
+  },
+  {
+    label: "full offline mutations",
+    description: "オフラインでの構造変更と添付",
+  },
+  {
+    label: "replica priority and storage UI",
+    description: "複製優先順位と容量・除外状態の確認",
+  },
+  {
+    label: "multi-device merge",
+    description: "3-way テキスト統合とバイナリー競合の両版保持",
+  },
+  {
+    label: "single-writer tab coordination",
+    description: "同一端末の複数タブにおける編集権の調停",
+  },
+  {
+    label: "external-change reconciliation",
+    description: "Watcher を補う走査と外部変更の管理日時反映",
+  },
+  {
+    label: "timestamp repair",
+    description: "不足した管理日時の推定と確認付き修復",
+  },
+  {
+    label: "local replica erase",
+    description: "端末内 Vault データの明示消去",
+  },
+  { label: "Remote MCP", description: "リモート MCP 接続" },
+  {
+    label: "MCP audit activity",
+    description: "Remote MCP の保持上限付き監査記録と表示",
+  },
+  {
+    label: "OCI and Tailscale deployment",
+    description: "Main と Run の OCI 構成と Tailscale Serve 配備例",
+  },
+  {
+    label: "settings and Japanese catalog",
+    description: "端末・サーバー設定の分離と日本語文言カタログ",
+  },
+  {
+    label: "cross-browser release tests",
+    description: "Desktop、Android、WebKit、iPhone、iPad のリリース検査",
   },
 ];
 
 const unsupported: readonly Capability[] = [
+  { label: "multiple Vaults", description: "複数 Vault の同時利用" },
+  {
+    label: "built-in authentication and agents",
+    description: "Slate 内蔵の認証と agent ランタイム",
+  },
+  {
+    label: "non-MCP agent integration",
+    description: "MCP を使えないクライアント専用の agent 連携経路",
+  },
   {
     label: "Obsidian community plugins",
     description: "Obsidian コミュニティープラグイン",
   },
+  { label: "Dataview", description: "Obsidian Dataview" },
   { label: "Canvas", description: "Obsidian Canvas" },
   { label: "Bases", description: "Obsidian Bases" },
+  { label: "block references", description: "ブロック参照" },
   { label: "graph visualization", description: "グラフの可視化" },
   {
     label: "arbitrary app plugins",
     description: "任意のアプリプラグイン",
   },
+  {
+    label: "inline editor Live Preview",
+    description: "Obsidian 式のエディター内 Live Preview",
+  },
+  { label: "arbitrary split panes", description: "任意の縦横分割ペイン" },
+  { label: "arbitrary shortcuts", description: "ショートカットの任意変更" },
   { label: "symlink traversal", description: "シンボリックリンクの走査" },
-  { label: "physical delete", description: "Vault ファイルの物理削除" },
+  { label: "automatic Trash purge", description: "Trash の自動空化" },
+  {
+    label: "PDF text extraction/search and OCR",
+    description: "PDF 本文抽出、PDF の Vault 全文検索、OCR",
+  },
+  {
+    label: "HTML Run network and storage",
+    description: "HTML Run からの外部通信と永続ストレージ",
+  },
+  {
+    label: "public Internet MCP",
+    description: "公開インターネットから到達できる MCP",
+  },
+  { label: "light theme", description: "ライトテーマ" },
 ];
 
 function CapabilitySection({
