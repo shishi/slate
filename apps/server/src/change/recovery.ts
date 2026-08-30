@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, rm } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import { VaultError } from "../domain/errors";
 import { resolveWriteSafePath } from "../domain/path-policy";
@@ -19,45 +20,39 @@ export type RecoveryReport = {
   conflicts: string[];
 };
 
-async function fileRevision(path: string): Promise<string | undefined> {
-  let status: Awaited<ReturnType<typeof lstat>>;
-  try {
-    status = await lstat(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  if (!status.isFile()) return "non_regular_entry";
-  return createHash("sha256")
-    .update(await readFile(path))
-    .digest("hex");
-}
-
 type EntryState =
   | { kind: "missing" }
-  | { kind: "file"; revision: string }
+  | { kind: "file"; revision: string; updatedAt: string }
   | { kind: "directory" }
   | { kind: "unsupported" };
 
 async function entryState(path: string): Promise<EntryState> {
-  let status: Awaited<ReturnType<typeof lstat>>;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    status = await lstat(path);
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { kind: "missing" };
     }
     throw error;
   }
-  if (status.isFile()) {
-    return {
-      kind: "file",
-      revision: createHash("sha256")
-        .update(await readFile(path))
-        .digest("hex"),
-    };
+  try {
+    const status = await handle.stat();
+    if (status.isFile()) {
+      return {
+        kind: "file",
+        revision: createHash("sha256")
+          .update(await handle.readFile())
+          .digest("hex"),
+        updatedAt: status.mtime.toISOString(),
+      };
+    }
+    return status.isDirectory()
+      ? { kind: "directory" }
+      : { kind: "unsupported" };
+  } finally {
+    await handle.close();
   }
-  return status.isDirectory() ? { kind: "directory" } : { kind: "unsupported" };
 }
 
 async function resolveVaultPath(root: string, path: string): Promise<string> {
@@ -108,8 +103,12 @@ function resultFor(operation: StoredOperation): ChangeResult {
 function finalize(
   coordinator: ChangeCoordinator,
   operation: StoredOperation,
+  updatedAt?: string,
 ): void {
-  const result = resultFor(operation);
+  const result = {
+    ...resultFor(operation),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
   coordinator.ledger.complete(
     operation.operationId,
     result,
@@ -202,13 +201,21 @@ async function recoverMove(
     source.kind === "missing" &&
     matchesIntended(destination, operation.intendedRevision)
   ) {
-    finalize(coordinator, operation);
+    finalize(
+      coordinator,
+      operation,
+      destination.kind === "file" ? destination.updatedAt : undefined,
+    );
     report.finalized.push(operation.operationId);
     return;
   }
   if (destination.kind === "missing" && matchesSource(source, operation)) {
     await renameAndSync(sourcePath, destinationPath);
-    finalize(coordinator, operation);
+    finalize(
+      coordinator,
+      operation,
+      source.kind === "file" ? source.updatedAt : undefined,
+    );
     report.retried.push(operation.operationId);
     return;
   }
@@ -403,10 +410,26 @@ export async function recoverPendingChanges(
         report.conflicts.push(operation.operationId);
         continue;
       }
-      const destinationRevision = await fileRevision(paths.destination);
-      const tempRevision = await fileRevision(paths.temp);
+      const destination = await entryState(paths.destination);
+      const temp = await entryState(paths.temp);
+      const destinationRevision =
+        destination.kind === "file"
+          ? destination.revision
+          : destination.kind === "missing"
+            ? undefined
+            : "non_regular_entry";
+      const tempRevision =
+        temp.kind === "file"
+          ? temp.revision
+          : temp.kind === "missing"
+            ? undefined
+            : "non_regular_entry";
       if (destinationRevision === operation.intendedRevision) {
-        finalize(coordinator, operation);
+        finalize(
+          coordinator,
+          operation,
+          destination.kind === "file" ? destination.updatedAt : undefined,
+        );
         if (tempRevision === operation.intendedRevision) {
           await rm(paths.temp, { force: true });
         }
@@ -418,7 +441,11 @@ export async function recoverPendingChanges(
         (destinationRevision === undefined && operation.kind !== "save");
       if (destinationIsBase && tempRevision === operation.intendedRevision) {
         await renameAndSync(paths.temp, paths.destination);
-        finalize(coordinator, operation);
+        finalize(
+          coordinator,
+          operation,
+          temp.kind === "file" ? temp.updatedAt : undefined,
+        );
         report.retried.push(operation.operationId);
         continue;
       }

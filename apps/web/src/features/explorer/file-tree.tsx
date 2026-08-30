@@ -5,6 +5,7 @@ export type FileTreeEntry = {
   path: string;
   type: "directory" | "file";
   hidden: boolean;
+  updatedAt?: string;
   size?: number;
 };
 
@@ -39,6 +40,53 @@ type ContextMenuState = {
   position: { x: number; y: number };
   origin: HTMLElement;
 };
+
+type SortOrder = "name" | "updated" | "type";
+
+type ExplorerPreferences = {
+  showHidden: boolean;
+  sortOrder: SortOrder;
+  collapsedPaths?: string[];
+};
+
+const EXPLORER_PREFERENCES_KEY = "slate.explorer.preferences.v1";
+const LONG_PRESS_DELAY_MS = 550;
+const LONG_PRESS_MOVE_LIMIT_PX = 10;
+
+function loadPreferences(defaultShowHidden: boolean): ExplorerPreferences {
+  try {
+    const value = localStorage.getItem(EXPLORER_PREFERENCES_KEY);
+    if (!value) return { showHidden: defaultShowHidden, sortOrder: "name" };
+    const stored = JSON.parse(value) as Partial<ExplorerPreferences>;
+    const sortOrder = ["name", "updated", "type"].includes(
+      stored.sortOrder ?? "",
+    )
+      ? stored.sortOrder
+      : "name";
+    return {
+      showHidden:
+        typeof stored.showHidden === "boolean"
+          ? stored.showHidden
+          : defaultShowHidden,
+      sortOrder: sortOrder as SortOrder,
+      collapsedPaths: Array.isArray(stored.collapsedPaths)
+        ? stored.collapsedPaths.filter(
+            (path): path is string => typeof path === "string",
+          )
+        : undefined,
+    };
+  } catch {
+    return { showHidden: defaultShowHidden, sortOrder: "name" };
+  }
+}
+
+function savePreferences(preferences: ExplorerPreferences): void {
+  try {
+    localStorage.setItem(EXPLORER_PREFERENCES_KEY, JSON.stringify(preferences));
+  } catch {
+    // Browser storage may be unavailable; the in-memory preference remains usable.
+  }
+}
 
 function parentPath(path: string): string | undefined {
   const separator = path.lastIndexOf("/");
@@ -113,7 +161,43 @@ function FileKindIcon({ entry }: { entry: FileTreeEntry }) {
   );
 }
 
-function toTree(entries: FileTreeEntry[]): TreeNode[] {
+function entryName(entry: FileTreeEntry): string {
+  return basename(entry.path);
+}
+
+function compareNames(left: FileTreeEntry, right: FileTreeEntry): number {
+  return entryName(left).localeCompare(entryName(right), "ja", {
+    numeric: true,
+    sensitivity: "base",
+  });
+}
+
+function compareTreeEntries(sortOrder: SortOrder) {
+  return (left: TreeNode, right: TreeNode): number => {
+    if (left.entry.type !== right.entry.type) {
+      return left.entry.type === "directory" ? -1 : 1;
+    }
+    if (left.entry.type === "directory") {
+      return compareNames(left.entry, right.entry);
+    }
+    if (sortOrder === "updated") {
+      const difference =
+        Date.parse(right.entry.updatedAt ?? "") -
+        Date.parse(left.entry.updatedAt ?? "");
+      if (Number.isFinite(difference) && difference !== 0) return difference;
+    } else if (sortOrder === "type") {
+      const leftExtension = entryName(left.entry).split(".").at(-1) ?? "";
+      const rightExtension = entryName(right.entry).split(".").at(-1) ?? "";
+      const difference = leftExtension.localeCompare(rightExtension, "en", {
+        sensitivity: "base",
+      });
+      if (difference !== 0) return difference;
+    }
+    return compareNames(left.entry, right.entry);
+  };
+}
+
+function toTree(entries: FileTreeEntry[], sortOrder: SortOrder): TreeNode[] {
   const nodes = new Map(
     entries.map((entry) => [entry.path, { entry, children: [] as TreeNode[] }]),
   );
@@ -126,6 +210,12 @@ function toTree(entries: FileTreeEntry[]): TreeNode[] {
     if (parentNode) parentNode.children.push(node);
     else roots.push(node);
   }
+  const compare = compareTreeEntries(sortOrder);
+  const sortNodes = (treeNodes: TreeNode[]) => {
+    treeNodes.sort(compare);
+    for (const node of treeNodes) sortNodes(node.children);
+  };
+  sortNodes(roots);
   return roots;
 }
 
@@ -160,15 +250,26 @@ export function FileTree({
   onOpen,
   onOperation,
 }: FileTreeProps) {
-  const [hiddenVisible, setHiddenVisible] = useState(showHidden);
-  const [expanded, setExpanded] = useState(
-    () =>
-      new Set(
-        entries
-          .filter((entry) => entry.type === "directory")
-          .map((entry) => entry.path),
-      ),
+  const [initialPreferences] = useState(() => loadPreferences(showHidden));
+  const [hiddenVisible, setHiddenVisible] = useState(
+    initialPreferences.showHidden,
   );
+  const [sortOrder, setSortOrder] = useState<SortOrder>(
+    initialPreferences.sortOrder,
+  );
+  const collapsedPathsRef = useRef(
+    new Set(initialPreferences.collapsedPaths ?? []),
+  );
+  const [expanded, setExpanded] = useState(() => {
+    const directories = new Set(
+      entries
+        .filter((entry) => entry.type === "directory")
+        .map((entry) => entry.path),
+    );
+    return new Set(
+      [...directories].filter((path) => !collapsedPathsRef.current.has(path)),
+    );
+  });
   const [activePath, setActivePath] = useState<string | null>(() => {
     if (selectedPath && entries.some((entry) => entry.path === selectedPath)) {
       return selectedPath;
@@ -180,8 +281,21 @@ export function FileTree({
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const explorerRef = useRef<HTMLElement>(null);
+  const knownDirectoryPathsRef = useRef(
+    new Set(
+      entries
+        .filter((entry) => entry.type === "directory")
+        .map((entry) => entry.path),
+    ),
+  );
+  const longPressRef = useRef<{
+    timer: ReturnType<typeof setTimeout>;
+    x: number;
+    y: number;
+  } | null>(null);
+  const suppressClickPathRef = useRef<string | null>(null);
   const previousSelectedPathRef = useRef(selectedPath);
-  const nodes = useMemo(() => toTree(entries), [entries]);
+  const nodes = useMemo(() => toTree(entries, sortOrder), [entries, sortOrder]);
   const basenameCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const entry of entries) {
@@ -195,18 +309,59 @@ export function FileTree({
     [expanded, hiddenVisible, nodes],
   );
 
-  useEffect(() => setHiddenVisible(showHidden), [showHidden]);
+  const persistPreferences = (
+    nextHiddenVisible = hiddenVisible,
+    nextSortOrder = sortOrder,
+  ) => {
+    savePreferences({
+      showHidden: nextHiddenVisible,
+      sortOrder: nextSortOrder,
+      collapsedPaths: [...collapsedPathsRef.current],
+    });
+  };
   useEffect(() => {
+    const previousDirectories = knownDirectoryPathsRef.current;
+    const currentDirectories = new Set(
+      entries
+        .filter((entry) => entry.type === "directory")
+        .map((entry) => entry.path),
+    );
+    let preferencesChanged = false;
+    for (const path of previousDirectories) {
+      if (!currentDirectories.has(path)) {
+        preferencesChanged =
+          collapsedPathsRef.current.delete(path) || preferencesChanged;
+      }
+    }
+    if (preferencesChanged) {
+      savePreferences({
+        showHidden: hiddenVisible,
+        sortOrder,
+        collapsedPaths: [...collapsedPathsRef.current],
+      });
+    }
     setExpanded((current) => {
-      const next = new Set(current);
-      for (const entry of entries) {
-        if (entry.type === "directory" && !current.has(entry.path)) {
-          next.add(entry.path);
+      const next = new Set(
+        [...current].filter((path) => currentDirectories.has(path)),
+      );
+      for (const path of currentDirectories) {
+        if (
+          !previousDirectories.has(path) &&
+          !collapsedPathsRef.current.has(path)
+        ) {
+          next.add(path);
         }
       }
       return next;
     });
-  }, [entries]);
+    knownDirectoryPathsRef.current = currentDirectories;
+  }, [entries, hiddenVisible, sortOrder]);
+  useEffect(
+    () => () => {
+      if (longPressRef.current) clearTimeout(longPressRef.current.timer);
+    },
+    [],
+  );
   useEffect(() => {
     const selectionChanged = previousSelectedPathRef.current !== selectedPath;
     previousSelectedPathRef.current = selectedPath;
@@ -235,6 +390,9 @@ export function FileTree({
   }, [selectedPath, visibleNodes]);
 
   const setDirectoryExpanded = (path: string, value: boolean) => {
+    if (value) collapsedPathsRef.current.delete(path);
+    else collapsedPathsRef.current.add(path);
+    persistPreferences();
     setExpanded((current) => {
       const next = new Set(current);
       if (value) next.add(path);
@@ -249,9 +407,14 @@ export function FileTree({
     itemRefs.current.get(path)?.focus();
   };
 
+  const dismissContextMenu = () => {
+    suppressClickPathRef.current = null;
+    setContextMenu(null);
+  };
+
   const closeContextMenu = () => {
     const origin = contextMenu?.origin;
-    setContextMenu(null);
+    dismissContextMenu();
     origin?.focus();
   };
 
@@ -269,6 +432,11 @@ export function FileTree({
       position: { x, y },
       origin,
     });
+  };
+
+  const cancelLongPress = () => {
+    if (longPressRef.current) clearTimeout(longPressRef.current.timer);
+    longPressRef.current = null;
   };
 
   const clearDragState = () => {
@@ -320,7 +488,7 @@ export function FileTree({
     const isDirectory = entry.type === "directory";
     const isExpanded = isDirectory && expanded.has(entry.path);
     const activate = () => {
-      setContextMenu(null);
+      dismissContextMenu();
       if (isDirectory) setDirectoryExpanded(entry.path, !isExpanded);
       else onOpen(entry.path);
     };
@@ -340,6 +508,11 @@ export function FileTree({
         key={entry.path}
         onClick={(event) => {
           event.stopPropagation();
+          if (suppressClickPathRef.current === entry.path) {
+            event.preventDefault();
+            suppressClickPathRef.current = null;
+            return;
+          }
           activate();
         }}
         onFocus={(event) => {
@@ -360,7 +533,7 @@ export function FileTree({
           event.dataTransfer.setData("text/plain", entry.path);
           setDraggedPath(entry.path);
           setDropTargetPath(null);
-          setContextMenu(null);
+          dismissContextMenu();
         }}
         onDrop={(event) => {
           if (isDirectory) dropInDirectory(event, entry.path);
@@ -369,6 +542,36 @@ export function FileTree({
             clearDragState();
           }
         }}
+        onPointerCancel={cancelLongPress}
+        onPointerDown={(event) => {
+          if (event.pointerType !== "touch") return;
+          event.stopPropagation();
+          cancelLongPress();
+          const origin = event.currentTarget;
+          const startX = event.clientX;
+          const startY = event.clientY;
+          longPressRef.current = {
+            x: startX,
+            y: startY,
+            timer: setTimeout(() => {
+              longPressRef.current = null;
+              suppressClickPathRef.current = entry.path;
+              setActivePath(entry.path);
+              openContextMenu(entry, accessibleLabel, origin, startX, startY);
+            }, LONG_PRESS_DELAY_MS),
+          };
+        }}
+        onPointerMove={(event) => {
+          const pending = longPressRef.current;
+          if (!pending || event.pointerType !== "touch") return;
+          if (
+            Math.hypot(event.clientX - pending.x, event.clientY - pending.y) >
+            LONG_PRESS_MOVE_LIMIT_PX
+          ) {
+            cancelLongPress();
+          }
+        }}
+        onPointerUp={cancelLongPress}
         onContextMenu={(event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -503,14 +706,36 @@ export function FileTree({
       // biome-ignore lint/a11y/noNoninteractiveTabindex: the Explorer root owns a context menu that must be keyboard reachable.
       tabIndex={0}
     >
-      <label className="hidden-toggle">
-        <input
-          checked={hiddenVisible}
-          onChange={(event) => setHiddenVisible(event.currentTarget.checked)}
-          type="checkbox"
-        />
-        隠しファイルを表示
-      </label>
+      <div className="explorer-controls">
+        <label className="hidden-toggle">
+          <input
+            checked={hiddenVisible}
+            onChange={(event) => {
+              const next = event.currentTarget.checked;
+              setHiddenVisible(next);
+              persistPreferences(next);
+            }}
+            type="checkbox"
+          />
+          隠しファイルを表示
+        </label>
+        <label className="sort-control">
+          並べ替え
+          <select
+            aria-label="並べ替え"
+            onChange={(event) => {
+              const next = event.currentTarget.value as SortOrder;
+              setSortOrder(next);
+              persistPreferences(hiddenVisible, next);
+            }}
+            value={sortOrder}
+          >
+            <option value="name">名前</option>
+            <option value="updated">更新日時</option>
+            <option value="type">種類</option>
+          </select>
+        </label>
+      </div>
       <div
         aria-label="ファイル"
         data-drop-target={dropTargetPath === "" ? "true" : undefined}

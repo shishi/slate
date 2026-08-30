@@ -65,6 +65,7 @@ const operationResponse = z
     replayed: z.boolean(),
     warnings: z.array(z.string()),
     revision: z.string().optional(),
+    updatedAt: z.string().datetime().optional(),
     content: z.string().optional(),
     destinationPath: z.string().optional(),
     originalPath: z.string().optional(),

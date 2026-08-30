@@ -17,6 +17,7 @@ export type ReplicaRecord = {
   onlineOnly: boolean;
   entryType?: "directory" | "file";
   hidden?: boolean;
+  updatedAt?: string;
 };
 
 export type PendingOperationRecord = {
@@ -40,6 +41,7 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
   localValue: string;
   serverValue: string;
   serverRevision: string;
+  serverUpdatedAt?: string;
 };
 
 export type DraftMutationClaim = {

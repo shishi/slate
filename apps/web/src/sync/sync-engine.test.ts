@@ -116,6 +116,7 @@ describe("SyncEngine", () => {
           status: "saved",
           revision: "server-2",
           content: canonical,
+          updatedAt: "2026-08-30T08:15:00.000Z",
         }),
       }),
     });
@@ -141,6 +142,7 @@ describe("SyncEngine", () => {
       revision: "server-2",
       size: encoder.encode(canonical).byteLength,
       synced: true,
+      updatedAt: "2026-08-30T08:15:00.000Z",
     });
     const receipt = await database?.get(
       "settings",
@@ -2396,6 +2398,7 @@ describe("SyncEngine", () => {
           status: "conflict",
           serverValue: "server choice",
           serverRevision: "server-2",
+          serverUpdatedAt: "2026-08-30T08:16:00.000Z",
         }),
       }),
     });
@@ -2425,6 +2428,9 @@ describe("SyncEngine", () => {
     expect(
       await database?.get("conflicts", localChoice.operationId),
     ).toBeUndefined();
+    expect(await database?.get("replica", "server.md")).toMatchObject({
+      updatedAt: "2026-08-30T08:16:00.000Z",
+    });
     expect(replacement).toMatchObject({
       path: "local.md",
       baseRevision: "server-2",

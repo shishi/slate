@@ -422,6 +422,7 @@ export class BrowserSyncTransport implements SyncTransport {
           size: 0,
           entryType: "directory",
           hidden: entry.hidden,
+          updatedAt: entry.updatedAt,
         });
         continue;
       }
@@ -434,6 +435,7 @@ export class BrowserSyncTransport implements SyncTransport {
         size: file.size,
         entryType: "file",
         hidden: entry.hidden,
+        updatedAt: entry.updatedAt,
       });
     }
     return entries;
@@ -480,6 +482,7 @@ export class BrowserSyncTransport implements SyncTransport {
           status: "conflict",
           serverValue: server.content,
           serverRevision: server.revision,
+          serverUpdatedAt: server.updatedAt,
         };
       } catch (readError) {
         return transportFailure(readError);
@@ -499,6 +502,7 @@ export class BrowserSyncTransport implements SyncTransport {
       status: "saved",
       revision: result.revision,
       content: result.content,
+      updatedAt: result.updatedAt,
     };
   }
 }
@@ -570,6 +574,7 @@ async function cacheTree(
       onlineOnly: current?.onlineOnly ?? entry.type === "file",
       entryType: entry.type,
       hidden: entry.hidden,
+      updatedAt: entry.updatedAt,
     });
   }
 }
@@ -811,6 +816,7 @@ async function cacheFile(
     entryType: "file",
     hidden:
       current?.hidden ?? path.split("/").some((part) => part.startsWith(".")),
+    updatedAt: current?.updatedAt,
   });
 }
 
@@ -894,6 +900,7 @@ export function createOfflineApi(
             path: entry.path,
             type: entry.entryType as "directory" | "file",
             hidden: entry.hidden ?? false,
+            updatedAt: entry.updatedAt,
             size: entry.entryType === "file" ? entry.size : undefined,
           }));
         if (entries.length === 0) throw new Error("offline_tree_unavailable");

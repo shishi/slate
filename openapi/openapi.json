@@ -68,6 +68,10 @@
           "hidden": {
             "type": "boolean"
           },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
           "size": {
             "type": "number"
           }
@@ -104,6 +108,10 @@
           },
           "revision": {
             "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
           },
           "size": {
             "type": "number"
@@ -242,6 +250,10 @@
           },
           "revision": {
             "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
           },
           "content": {
             "type": "string"

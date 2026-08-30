@@ -37,7 +37,7 @@ export async function writeAtomicFile(
   destination: string,
   tempPath: string,
   bytes: Uint8Array,
-): Promise<void> {
+): Promise<{ updatedAt: string }> {
   if (dirname(destination) !== dirname(tempPath)) {
     throw new Error("atomic_temp_not_sibling");
   }
@@ -52,9 +52,11 @@ export async function writeAtomicFile(
     owned = true;
     await handle.writeFile(bytes);
     await handle.sync();
+    const updatedAt = (await handle.stat()).mtime.toISOString();
     await handle.close();
     handle = undefined;
     await renameAndSync(tempPath, destination);
+    return { updatedAt };
   } catch (error) {
     await handle?.close().catch(() => {});
     if (owned) await rm(tempPath, { force: true }).catch(() => {});

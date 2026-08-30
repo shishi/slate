@@ -23,6 +23,7 @@ export type RemoteEntry = {
   size: number;
   entryType?: "directory" | "file";
   hidden?: boolean;
+  updatedAt?: string;
 };
 
 export type SyncOperation = PendingOperationRecord;
@@ -35,12 +36,18 @@ export type EnqueueOperation = Omit<
 };
 
 export type SaveResult =
-  | { status: "saved"; revision: string; content?: string }
+  | {
+      status: "saved";
+      revision: string;
+      content?: string;
+      updatedAt?: string;
+    }
   | { status: "failed"; kind: "network" | "server" | "protocol" }
   | {
       status: "conflict";
       serverValue: string;
       serverRevision: string;
+      serverUpdatedAt?: string;
     };
 
 export type OperationSynchronizationOutcome =
@@ -667,6 +674,9 @@ export class SyncEngine {
           localValue: content,
           serverValue: result.serverValue,
           serverRevision: result.serverRevision,
+          ...(result.serverUpdatedAt
+            ? { serverUpdatedAt: result.serverUpdatedAt }
+            : {}),
         };
         await this.#mutationGate.runExclusive(async () => {
           const transaction = this.#database.transaction(
@@ -739,6 +749,7 @@ export class SyncEngine {
               onlineOnly: false,
               entryType: current?.entryType ?? "file",
               hidden: current?.hidden,
+              updatedAt: result.updatedAt ?? current?.updatedAt,
             }),
           ];
           requests.push(pendingOperations.delete(operation.operationId));
@@ -862,6 +873,7 @@ export class SyncEngine {
           onlineOnly: false,
           entryType: "file",
           hidden: current?.hidden,
+          updatedAt: conflict.serverUpdatedAt ?? current?.updatedAt,
         });
         await transaction.objectStore("conflicts").delete(operationId);
         await transaction.done;
@@ -1030,6 +1042,7 @@ export class SyncEngine {
           localValue: draft.content,
           serverValue: serverContent,
           serverRevision: remote.revision,
+          ...(remote.updatedAt ? { serverUpdatedAt: remote.updatedAt } : {}),
           createdAt: draft.updatedAt,
         };
         const transaction = this.#database.transaction(

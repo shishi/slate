@@ -14,6 +14,7 @@ export type VaultEntry = {
   path: string;
   type: "directory" | "file";
   hidden: boolean;
+  updatedAt?: string;
   size?: number;
 };
 
@@ -21,6 +22,7 @@ export type TextRead = {
   kind: "text";
   content: string;
   revision: string;
+  updatedAt: string;
   size: number;
   warning?: "large_file";
 } & DecodedText & { editable: true };
@@ -28,6 +30,7 @@ export type TextRead = {
 export type BinaryRead = {
   kind: "binary";
   revision: string;
+  updatedAt: string;
   size: number;
   mediaType: string;
   reason?: "file_too_large" | "unsupported_encoding";
@@ -36,6 +39,7 @@ export type BinaryRead = {
 export type RawRead = {
   bytes: Uint8Array<ArrayBuffer>;
   revision: string;
+  updatedAt: string;
   size: number;
   mediaType: string;
 };
@@ -199,10 +203,21 @@ export class VaultReader {
         const path = relative(root, child.absolute).split(sep).join("/");
         const hidden = inheritedHidden || child.name.startsWith(".");
         if (child.directory) {
-          directories.push({ path, type: "directory", hidden });
+          directories.push({
+            path,
+            type: "directory",
+            hidden,
+            updatedAt: child.status.mtime.toISOString(),
+          });
           await visit(child.absolute, hidden);
         } else if (child.status.isFile()) {
-          files.push({ path, type: "file", hidden, size: child.status.size });
+          files.push({
+            path,
+            type: "file",
+            hidden,
+            updatedAt: child.status.mtime.toISOString(),
+            size: child.status.size,
+          });
         }
       }
     };
@@ -218,6 +233,7 @@ export class VaultReader {
         return {
           kind: "binary",
           revision: file.revision,
+          updatedAt: file.updatedAt,
           size: file.size,
           mediaType: file.mediaType,
           reason: "file_too_large",
@@ -230,6 +246,7 @@ export class VaultReader {
         return {
           kind: "binary",
           revision: file.revision,
+          updatedAt: file.updatedAt,
           size: file.size,
           mediaType: file.mediaType,
         };
@@ -241,6 +258,7 @@ export class VaultReader {
         return {
           kind: "binary",
           revision: file.revision,
+          updatedAt: file.updatedAt,
           size: file.size,
           mediaType: file.mediaType,
           reason: decoded.reason,
@@ -250,6 +268,7 @@ export class VaultReader {
         kind: "text",
         content: decoded.text,
         revision: file.revision,
+        updatedAt: file.updatedAt,
         size: file.size,
         ...decoded,
         warning: file.size > LARGE_FILE_BYTES ? "large_file" : undefined,
@@ -266,6 +285,7 @@ export class VaultReader {
       return {
         bytes,
         revision: file.revision,
+        updatedAt: file.updatedAt,
         size: file.size,
         mediaType: file.mediaType,
       };
@@ -284,6 +304,7 @@ export class VaultReader {
     };
     return {
       revision: file.revision,
+      updatedAt: file.updatedAt,
       size: file.size,
       mediaType: contentMediaTypeFor(basename(file.absolute)),
       stream: (range) => {
@@ -313,6 +334,7 @@ export class VaultReader {
         absolute,
         handle,
         revision: await revisionForHandle(handle),
+        updatedAt: fileStatus.mtime.toISOString(),
         size: fileStatus.size,
         mediaType: mediaTypeFor(basename(absolute)),
       };

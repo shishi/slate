@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -8,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import { FileTree, type FileTreeOperation } from "./file-tree";
 
@@ -24,6 +25,11 @@ const entries = [
   { path: "notes/day.md", type: "file" as const, hidden: false, size: 8 },
   { path: "readme.md", type: "file" as const, hidden: false, size: 12 },
 ];
+
+afterEach(() => {
+  localStorage.clear();
+  vi.useRealTimers();
+});
 
 describe("FileTree", () => {
   test("renders a hierarchical semantic tree and reveals hidden entries on request", async () => {
@@ -570,5 +576,350 @@ describe("FileTree", () => {
           .querySelector(`[data-file-kind="${kind}"]`),
       ).not.toBeNull();
     }
+  });
+
+  test("persists hidden visibility and directory expansion on this device", async () => {
+    const user = userEvent.setup();
+    const first = render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
+    );
+    await user.click(screen.getByRole("treeitem", { name: "notes" }));
+    first.unmount();
+
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    expect(
+      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
+    ).not.toBeChecked();
+    expect(screen.queryByRole("treeitem", { name: ".obsidian" })).toBeNull();
+    expect(screen.getByRole("treeitem", { name: "notes" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
+  test("restores collapsed directories after an asynchronous tree load", async () => {
+    const user = userEvent.setup();
+    const first = render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    await user.click(screen.getByRole("treeitem", { name: "notes" }));
+    first.unmount();
+
+    const second = render(
+      <FileTree
+        entries={[]}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    second.rerender(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("treeitem", { name: "notes" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
+  test("forgets collapsed state after a directory is removed and recreated", async () => {
+    const user = userEvent.setup();
+    const view = render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    await user.click(screen.getByRole("treeitem", { name: "notes" }));
+
+    view.rerender(
+      <FileTree
+        entries={entries.filter((entry) => !entry.path.startsWith("notes"))}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    view.rerender(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("treeitem", { name: "notes" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  });
+
+  test("sorts each directory by name, newest update, or file type and persists the choice", async () => {
+    const user = userEvent.setup();
+    const sortableEntries = [
+      {
+        path: "z.md",
+        type: "file" as const,
+        hidden: false,
+        updatedAt: "2026-08-30T03:00:00.000Z",
+      },
+      {
+        path: "a.txt",
+        type: "file" as const,
+        hidden: false,
+        updatedAt: "2026-08-30T01:00:00.000Z",
+      },
+      {
+        path: "m.html",
+        type: "file" as const,
+        hidden: false,
+        updatedAt: "2026-08-30T02:00:00.000Z",
+      },
+    ];
+    const first = render(
+      <FileTree
+        entries={sortableEntries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    const labels = () =>
+      screen.getAllByRole("treeitem").map((entry) => entry.textContent);
+
+    expect(labels()).toEqual(["a.txt", "m.html", "z.md"]);
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "並べ替え" }),
+      "updated",
+    );
+    expect(labels()).toEqual(["z.md", "m.html", "a.txt"]);
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "並べ替え" }),
+      "type",
+    );
+    expect(labels()).toEqual(["m.html", "z.md", "a.txt"]);
+    first.unmount();
+
+    render(
+      <FileTree
+        entries={sortableEntries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("combobox", { name: "並べ替え" })).toHaveValue(
+      "type",
+    );
+    expect(labels()).toEqual(["m.html", "z.md", "a.txt"]);
+  });
+
+  test("sorts children independently inside each directory", async () => {
+    const user = userEvent.setup();
+    render(
+      <FileTree
+        entries={[
+          { path: "notes", type: "directory", hidden: false },
+          {
+            path: "notes/old.md",
+            type: "file",
+            hidden: false,
+            updatedAt: "2026-08-29T01:00:00.000Z",
+          },
+          {
+            path: "notes/new.md",
+            type: "file",
+            hidden: false,
+            updatedAt: "2026-08-30T01:00:00.000Z",
+          },
+        ]}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "並べ替え" }),
+      "updated",
+    );
+
+    const children = within(
+      screen.getByRole("treeitem", { name: "notes" }),
+    ).getAllByRole("treeitem");
+    expect(children.map((entry) => entry.textContent)).toEqual([
+      "new.md",
+      "old.md",
+    ]);
+  });
+
+  test("sorts directories by name even when their names contain dots", async () => {
+    const user = userEvent.setup();
+    render(
+      <FileTree
+        entries={[
+          { path: "alpha.z", type: "directory", hidden: false },
+          { path: "zulu.a", type: "directory", hidden: false },
+        ]}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "並べ替え" }),
+      "type",
+    );
+
+    expect(
+      screen
+        .getAllByRole("treeitem")
+        .map((entry) => entry.getAttribute("aria-label")),
+    ).toEqual(["alpha.z", "zulu.a"]);
+  });
+
+  test("opens an entry menu after a touch long press without opening the file", () => {
+    vi.useFakeTimers();
+    const onOpen = vi.fn();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={onOpen}
+        onOperation={() => undefined}
+      />,
+    );
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+
+    fireEvent.pointerDown(day, {
+      pointerType: "touch",
+      clientX: 40,
+      clientY: 80,
+    });
+    act(() => vi.advanceTimersByTime(550));
+    fireEvent.pointerUp(day, { pointerType: "touch" });
+    fireEvent.click(day);
+
+    expect(screen.getByRole("menu", { name: "day.md の操作" })).toBeVisible();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  test("does not open an entry menu for a short tap or a moved touch", () => {
+    vi.useFakeTimers();
+    const onOpen = vi.fn();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={onOpen}
+        onOperation={() => undefined}
+      />,
+    );
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+
+    fireEvent.pointerDown(day, {
+      pointerType: "touch",
+      clientX: 40,
+      clientY: 80,
+    });
+    act(() => vi.advanceTimersByTime(549));
+    fireEvent.pointerUp(day, { pointerType: "touch" });
+    fireEvent.click(day);
+
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+    expect(onOpen).toHaveBeenCalledTimes(1);
+
+    fireEvent.pointerDown(day, {
+      pointerType: "touch",
+      clientX: 40,
+      clientY: 80,
+    });
+    fireEvent.pointerMove(day, {
+      pointerType: "touch",
+      clientX: 51,
+      clientY: 80,
+    });
+    act(() => vi.advanceTimersByTime(550));
+
+    expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
+  });
+
+  test("does not suppress a later tap when long press produced no click", () => {
+    vi.useFakeTimers();
+    const onOpen = vi.fn();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={onOpen}
+        onOperation={() => undefined}
+      />,
+    );
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    fireEvent.pointerDown(day, {
+      pointerType: "touch",
+      clientX: 40,
+      clientY: 80,
+    });
+    act(() => vi.advanceTimersByTime(550));
+    fireEvent.pointerUp(day, { pointerType: "touch" });
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "day.md の操作" })).getByRole(
+        "menuitem",
+        { name: "名前変更・移動" },
+      ),
+    );
+
+    fireEvent.click(day);
+
+    expect(onOpen).toHaveBeenCalledWith("notes/day.md");
   });
 });

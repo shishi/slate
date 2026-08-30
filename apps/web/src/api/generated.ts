@@ -44,6 +44,7 @@ export interface VaultEntry {
   path: string;
   type: VaultEntryType;
   hidden: boolean;
+  updatedAt?: string;
   size?: number;
 }
 
@@ -99,6 +100,7 @@ export interface VaultFileResponse {
   kind: VaultFileResponseKind;
   content?: string;
   revision: string;
+  updatedAt?: string;
   size: number;
   mediaType?: string;
   reason?: VaultFileResponseReason;
@@ -154,6 +156,7 @@ export interface OperationResult {
   replayed: boolean;
   warnings: string[];
   revision?: string;
+  updatedAt?: string;
   content?: string;
   destinationPath?: string;
   originalPath?: string;

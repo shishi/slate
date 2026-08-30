@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -80,6 +81,9 @@ describe("VaultReader", () => {
           hidden: true,
         },
       );
+      expect(entries.find((entry) => entry.path === "zeta.txt")).toMatchObject({
+        updatedAt: (await lstat(join(root, "zeta.txt"))).mtime.toISOString(),
+      });
       expect(entries.some((entry) => entry.path.startsWith(".git"))).toBe(
         false,
       );

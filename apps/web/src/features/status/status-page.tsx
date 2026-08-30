@@ -13,6 +13,14 @@ const available: readonly Capability[] = [
     description: "ファイルとディレクトリーの内部ドラッグ＆ドロップ移動",
   },
   {
+    label: "Explorer sorting and mobile state",
+    description: "並べ替え、長押しメニュー、展開状態の保存",
+  },
+  {
+    label: "hidden-file default setting",
+    description: "隠しファイルを既定表示し、端末設定で非表示にする",
+  },
+  {
     label: "Source editing",
     description: "Markdown、HTML、テキストのソース編集",
   },
@@ -121,14 +129,6 @@ const planned: readonly Capability[] = [
   {
     label: "advanced Explorer operations",
     description: "アップロード、コピー、複数選択、一括操作、ダウンロード",
-  },
-  {
-    label: "Explorer sorting and mobile state",
-    description: "並べ替え、長押しメニュー、展開状態の保存",
-  },
-  {
-    label: "hidden-file default setting",
-    description: "隠しファイルを既定表示し、端末設定で非表示にする",
   },
   {
     label: "symlink entries",

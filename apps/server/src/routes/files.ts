@@ -15,6 +15,7 @@ const treeEntry = z
     path: z.string(),
     type: z.enum(["directory", "file"]),
     hidden: z.boolean(),
+    updatedAt: z.string().datetime().optional(),
     size: z.number().optional(),
   })
   .openapi("VaultEntry");
@@ -26,6 +27,7 @@ const fileResponse = z
     kind: z.enum(["text", "binary"]),
     content: z.string().optional(),
     revision: z.string(),
+    updatedAt: z.string().datetime().optional(),
     size: z.number(),
     mediaType: z.string().optional(),
     reason: z.enum(["file_too_large", "unsupported_encoding"]).optional(),

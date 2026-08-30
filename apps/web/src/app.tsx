@@ -1250,7 +1250,7 @@ export function App({
               }}
               onOperation={beginOperation}
               selectedPath={document?.path ?? null}
-              showHidden={false}
+              showHidden
             />
           )}
         </aside>

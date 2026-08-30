@@ -8,6 +8,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -173,6 +174,7 @@ describe("ChangeCoordinator", () => {
       expect(bytes.slice(0, 2)).toEqual(new Uint8Array([0xff, 0xfe]));
       expect(saved.content?.replaceAll("\r\n", "")).not.toContain("\n");
       expect(saved.revision).toBe(revision(bytes));
+      expect(saved.updatedAt).toBe((await stat(notePath)).mtime.toISOString());
     });
   });
 
@@ -193,6 +195,28 @@ describe("ChangeCoordinator", () => {
         "belongs to another operation\n",
       );
       expect(await Bun.file(destination).exists()).toBe(false);
+    });
+  });
+
+  test("reports the mtime of the atomically written file even after its path is replaced", async () => {
+    await withCoordinator(async ({ vaultRoot }) => {
+      const destination = join(vaultRoot, "destination.md");
+      const tempPath = join(vaultRoot, ".slate-tmp-owned");
+      const written = (await writeAtomicFile(
+        destination,
+        tempPath,
+        new TextEncoder().encode("owned bytes\n"),
+      )) as unknown as { updatedAt: string };
+      const ownedUpdatedAt = (await stat(destination)).mtime.toISOString();
+
+      await writeFile(destination, "external replacement\n");
+      const replacementTime = new Date("2000-01-02T03:04:05.000Z");
+      await utimes(destination, replacementTime, replacementTime);
+
+      expect(written.updatedAt).toBe(ownedUpdatedAt);
+      expect(written.updatedAt).not.toBe(
+        (await stat(destination)).mtime.toISOString(),
+      );
     });
   });
 

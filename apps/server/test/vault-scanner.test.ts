@@ -270,7 +270,13 @@ describe("VaultScanner", () => {
       const scanner = new VaultScanner(reader);
 
       expect(await reader.listTree()).toEqual([
-        { path: "good.md", type: "file", hidden: false, size: 74 },
+        expect.objectContaining({
+          path: "good.md",
+          type: "file",
+          hidden: false,
+          size: 74,
+          updatedAt: expect.any(String),
+        }),
       ]);
       await scanner.start();
       expect(scanner.state.issues).toEqual([

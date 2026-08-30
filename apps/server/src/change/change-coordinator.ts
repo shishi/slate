@@ -105,6 +105,7 @@ export type ChangeResult = Record<string, unknown> & {
   replayed: boolean;
   warnings: string[];
   revision?: string;
+  updatedAt?: string;
   content?: string;
   destinationPath?: string;
   originalPath?: string;
@@ -849,7 +850,8 @@ export class ChangeCoordinator {
       requestFingerprint: options.requestFingerprint,
       payload: { result },
     });
-    await writeAtomicFile(destination, tempPath, options.bytes);
+    const written = await writeAtomicFile(destination, tempPath, options.bytes);
+    result.updatedAt = written.updatedAt;
     this.ledger.complete(options.input.operationId, result, {
       path: options.path,
       revision: intendedRevision,

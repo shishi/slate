@@ -100,6 +100,29 @@ function openEntryActions(label: string) {
 describe("App", () => {
   afterEach(() => vi.useRealTimers());
 
+  test("shows hidden Vault entries by default", async () => {
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          {
+            path: ".obsidian",
+            type: "directory",
+            hidden: true,
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} />);
+    await settleEffects();
+
+    expect(screen.getByRole("treeitem", { name: ".obsidian" })).toBeVisible();
+    expect(
+      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
+    ).toBeChecked();
+  });
+
   test("adopts canonical save content once without scheduling a follow-up autosave", async () => {
     vi.useFakeTimers();
     const canonical =

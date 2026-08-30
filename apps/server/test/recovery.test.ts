@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readdir,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -257,6 +258,14 @@ describe("recoverPendingChanges", () => {
       expect(ledger.completedResult("temp-only")).toMatchObject({
         content: "intended temp-only",
         revision: revision("intended temp-only"),
+        updatedAt: (
+          await stat(join(vaultRoot, "temp-only.md"))
+        ).mtime.toISOString(),
+      });
+      expect(ledger.completedResult("already-intended")).toMatchObject({
+        updatedAt: (
+          await stat(join(vaultRoot, "already-intended.md"))
+        ).mtime.toISOString(),
       });
       expect(ledger.getOperation("still-base")?.state).toBe("rolled_back");
       expect(ledger.getOperation("unrelated")?.state).toBe("conflict");

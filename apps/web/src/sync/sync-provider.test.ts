@@ -231,6 +231,7 @@ describe("createOfflineApi", () => {
     database = await openSlateDatabase(databaseName);
     const canonical =
       "---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T00:00:00.000Z\n---\nbody 🐈";
+    const updatedAt = "2026-08-30T08:15:00.000Z";
     const remote = {
       saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
         operationId: request.operationId,
@@ -239,6 +240,7 @@ describe("createOfflineApi", () => {
         replayed: false,
         warnings: [],
         revision: "server-2",
+        updatedAt,
         content: canonical,
       }),
     } as unknown as BrowserApi;
@@ -276,6 +278,7 @@ describe("createOfflineApi", () => {
     expect(await database.get("replica", "note.md")).toMatchObject({
       revision: "server-2",
       size: new TextEncoder().encode(canonical).byteLength,
+      updatedAt,
     });
   });
 
@@ -1569,6 +1572,7 @@ describe("createOfflineApi", () => {
     let online = true;
     let remotePath = "journey.md";
     const content = "# Journey\n\nrenamed offline";
+    const updatedAt = "2026-08-30T09:15:00.000Z";
     const remote = {
       getTree: async () => {
         if (!online) throw new TypeError("offline");
@@ -1578,6 +1582,7 @@ describe("createOfflineApi", () => {
               path: remotePath,
               type: "file" as const,
               hidden: false,
+              updatedAt,
               size: content.length,
             },
           ],
@@ -1641,6 +1646,7 @@ describe("createOfflineApi", () => {
           path: "renamed.md",
           type: "file",
           hidden: false,
+          updatedAt,
           size: content.length,
         },
       ],

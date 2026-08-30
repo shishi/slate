@@ -118,6 +118,8 @@ export default async function globalSetup(): Promise<void> {
     resolve(vaultRoot, "invalid-properties.md"),
     "---\nbroken: [one\n---\n# Invalid property fixture\n",
   );
+  await mkdir(resolve(vaultRoot, ".obsidian"), { recursive: true });
+  await writeFile(resolve(vaultRoot, ".obsidian/workspace.json"), "{}\n");
   await writeFile(
     resolve(vaultRoot, "preview.md"),
     [
