@@ -100,9 +100,9 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
   await recent.selectOption({ label: "note.md" });
   await expect(page.locator(".editor-toolbar strong")).toHaveText(/note\.md$/);
   await expect(recent.locator("option:checked")).toHaveText("note.md");
-  await page.getByRole("button", { name: "編集" }).click();
-  await expect(page.getByRole("button", { name: "編集" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  const modeGroup = page.getByRole("group", { name: "表示モード" });
+  await modeGroup.getByRole("button", { name: "編集", exact: true }).click();
+  await expect(
+    modeGroup.getByRole("button", { name: "編集", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
 });

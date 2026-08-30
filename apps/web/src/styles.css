@@ -322,6 +322,108 @@ select:focus-visible,
   border-bottom: 1px solid var(--border);
 }
 
+.mobile-editor-toolbar {
+  display: none;
+}
+
+.command-switcher {
+  position: fixed;
+  z-index: 30;
+  inset: 12vh auto auto 50%;
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: 76vh;
+  transform: translateX(-50%);
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 0;
+  overflow: hidden;
+  box-shadow: 0 1.25rem 5rem #000b;
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.command-switcher::backdrop {
+  background: #0009;
+}
+
+.command-switcher-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.command-switcher-heading h2 {
+  margin: 0;
+  padding: 0.8rem 1rem 0.35rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.command-switcher-heading button {
+  margin: 0.45rem 0.55rem 0 0;
+  border: 0;
+  padding: 0.2rem 0.45rem;
+  background: transparent;
+  color: var(--muted);
+}
+
+.command-switcher > input {
+  display: block;
+  width: calc(100% - 1.25rem);
+  margin: 0.3rem 0.625rem 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  padding: 0.7rem 0.8rem;
+  background: var(--background);
+  color: var(--text);
+}
+
+.command-switcher > [role="status"] {
+  margin: 0;
+  padding: 1rem;
+  color: var(--muted);
+}
+
+.command-switcher-results {
+  max-height: 60vh;
+  overflow-y: auto;
+  border-block-start: 1px solid var(--border);
+  padding: 0.35rem;
+}
+
+.command-switcher-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  border-radius: 0.35rem;
+  padding: 0.55rem 0.65rem;
+  cursor: pointer;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+}
+
+.command-switcher-option[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  color: var(--accent);
+}
+
+.command-switcher-option[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.command-switcher-option small {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .view-mode-switch,
 .viewer-toolbar {
   display: flex;
@@ -980,6 +1082,22 @@ select:focus-visible,
   .mobile-recent-files select {
     min-inline-size: 0;
     flex: 1;
+  }
+
+  .mobile-editor-toolbar {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 0.35rem;
+    padding: 0.35rem 0.5rem;
+    overflow-x: auto;
+    border-block-end: 1px solid var(--border);
+    background: var(--surface);
+  }
+
+  .mobile-editor-toolbar button {
+    flex: 0 0 auto;
+    padding: 0.3rem 0.5rem;
+    font-size: 0.8rem;
   }
 
   .explorer-panel,

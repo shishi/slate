@@ -1,0 +1,118 @@
+// @vitest-environment jsdom
+
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, test, vi } from "vitest";
+import "../../test/setup";
+import {
+  CommandSwitcher,
+  rankSwitcherItems,
+  type SwitcherItem,
+} from "./command-switcher";
+
+const items: SwitcherItem[] = [
+  {
+    id: "save",
+    label: "現在のファイルを保存",
+    detail: "Ctrl+S",
+    searchText: "save write",
+  },
+  {
+    id: "day",
+    label: "day.md",
+    detail: "notes/day.md",
+    searchText: "notes/day.md",
+  },
+  {
+    id: "draft",
+    label: "draft.md",
+    detail: "archive/draft.md",
+    searchText: "archive/draft.md",
+  },
+];
+
+test("ranks prefix matches before fuzzy path matches", () => {
+  expect(rankSwitcherItems(items, "day").map(({ id }) => id)).toEqual(["day"]);
+  expect(rankSwitcherItems(items, "ntdy").map(({ id }) => id)).toEqual(["day"]);
+  expect(rankSwitcherItems(items, "md").map(({ id }) => id)).toEqual([
+    "day",
+    "draft",
+  ]);
+});
+
+test("limits an unfiltered result set to 100 items", () => {
+  const manyItems = Array.from({ length: 101 }, (_, index) => ({
+    id: String(index),
+    label: `note-${index}.md`,
+  }));
+
+  expect(rankSwitcherItems(manyItems, "")).toHaveLength(100);
+});
+
+test("filters, navigates, selects, and closes from the keyboard", async () => {
+  const user = userEvent.setup();
+  const onClose = vi.fn();
+  const onSelect = vi.fn();
+  render(
+    <CommandSwitcher
+      items={items}
+      label="クイックオープン"
+      onClose={onClose}
+      onSelect={onSelect}
+      placeholder="ファイル名を入力"
+    />,
+  );
+
+  const input = screen.getByRole("combobox", { name: "クイックオープン" });
+  expect(input).toHaveFocus();
+  await user.type(input, "md");
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["day.mdnotes/day.md", "draft.mdarchive/draft.md"]);
+  for (const option of screen.getAllByRole("option")) {
+    expect(option).toHaveAttribute("tabindex", "-1");
+  }
+
+  const draftOption = screen.getByRole("option", { name: /draft\.md/u });
+  const scrollIntoView = vi.fn();
+  draftOption.scrollIntoView = scrollIntoView;
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  expect(draftOption).toHaveAttribute("aria-selected", "true");
+  await waitFor(() =>
+    expect(scrollIntoView).toHaveBeenCalledWith({
+      block: "nearest",
+    }),
+  );
+  expect(input).toHaveFocus();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSelect).toHaveBeenCalledWith(
+    expect.objectContaining({ id: "draft" }),
+  );
+
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test("reports an empty result without leaving a stale active option", async () => {
+  const user = userEvent.setup();
+  render(
+    <CommandSwitcher
+      emptyMessage="一致するファイルがありません"
+      items={items}
+      label="クイックオープン"
+      onClose={() => undefined}
+      onSelect={() => undefined}
+      placeholder="ファイル名を入力"
+    />,
+  );
+
+  const input = screen.getByRole("combobox", { name: "クイックオープン" });
+  await user.type(input, "zzzzzz");
+
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "一致するファイルがありません",
+  );
+  expect(input).not.toHaveAttribute("aria-activedescendant");
+  expect(input).toHaveAttribute("aria-expanded", "false");
+  expect(input).not.toHaveAttribute("aria-controls");
+});

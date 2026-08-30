@@ -38,6 +38,10 @@ import { MarkdownProperties } from "./features/properties/markdown-properties";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
 import { PdfViewer } from "./features/viewers/pdf-viewer";
+import {
+  CommandSwitcher,
+  type SwitcherItem,
+} from "./features/workspace/command-switcher";
 import { DocumentToc } from "./features/workspace/document-toc";
 import {
   adjustPanelWidth,
@@ -111,6 +115,7 @@ type OpenDocument = {
 type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 
 type DocumentViewMode = "source" | "safe" | "split";
+type SwitcherMode = "commands" | "quick-open";
 
 const audit = { actor: "user", client: "slate-web" } as const;
 const STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT = 512;
@@ -385,6 +390,7 @@ export function App({
   const [scanError, setScanError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
+  const [switcherMode, setSwitcherMode] = useState<SwitcherMode | null>(null);
   const [operationPath, setOperationPath] = useState("");
   const [explorerClipboard, setExplorerClipboard] = useState<{
     kind: "copy" | "cut";
@@ -431,6 +437,7 @@ export function App({
   const explorerUploadParentRef = useRef("");
   const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
+  const switcherTriggerRef = useRef<HTMLElement | null>(null);
   const assetDirectoryPromiseRef = useRef<Promise<void> | null>(null);
   const attachmentBusyRef = useRef(0);
   const fileMutationBusyRef = useRef(0);
@@ -770,21 +777,26 @@ export function App({
       if (globalThis.document.visibilityState === "hidden") flush();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        flush();
-      }
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== "s"
+      )
+        return;
+      event.preventDefault();
+      if (!event.isComposing && !event.repeat) flush();
     };
     globalThis.document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("pagehide", flush);
-    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
     return () => {
       globalThis.document.removeEventListener(
         "visibilitychange",
         handleVisibility,
       );
       window.removeEventListener("pagehide", flush);
-      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [flushDocument]);
 
@@ -1049,6 +1061,24 @@ export function App({
     }
   };
 
+  const showOperation = useCallback(
+    (
+      nextOperation: FileTreeOperation,
+      returnFocus: HTMLElement | null | undefined = undefined,
+    ) => {
+      operationTriggerRef.current =
+        returnFocus === undefined
+          ? globalThis.document.activeElement instanceof HTMLElement
+            ? globalThis.document.activeElement
+            : null
+          : returnFocus;
+      setOperation(nextOperation);
+      setOperationPath(initialOperationPath(nextOperation));
+      setError(null);
+    },
+    [],
+  );
+
   const beginOperation = (nextOperation: FileTreeOperation) => {
     if (nextOperation.kind === "move" && nextOperation.destinationPath) {
       setError(null);
@@ -1097,19 +1127,17 @@ export function App({
       setNotice(`${nextOperation.path} のダウンロードを開始しました。`);
       return;
     }
-    operationTriggerRef.current =
-      globalThis.document.activeElement instanceof HTMLElement
-        ? globalThis.document.activeElement
-        : null;
-    setOperation(nextOperation);
-    setOperationPath(initialOperationPath(nextOperation));
-    setError(null);
+    showOperation(nextOperation);
   };
 
   const finishOperationClose = useCallback(() => {
+    const returnFocus = operationTriggerRef.current;
+    operationTriggerRef.current = null;
     setOperation(null);
     setOperationPath("");
-    queueMicrotask(() => operationTriggerRef.current?.focus());
+    queueMicrotask(() => {
+      if (returnFocus?.isConnected) returnFocus.focus();
+    });
   }, []);
 
   const closeOperation = useCallback(() => {
@@ -1667,14 +1695,17 @@ export function App({
     setActiveHeading({ id, sessionId: document.sessionId });
     setTocOpen(false);
   };
-  const chooseDocumentViewMode = (mode: DocumentViewMode) => {
-    setDocumentViewMode(mode);
-    if (documentLanguage === "markdown" || documentLanguage === "html") {
-      setLayoutState((current) =>
-        setLayoutViewMode(current, documentLanguage, mode),
-      );
-    }
-  };
+  const chooseDocumentViewMode = useCallback(
+    (mode: DocumentViewMode) => {
+      setDocumentViewMode(mode);
+      if (documentLanguage === "markdown" || documentLanguage === "html") {
+        setLayoutState((current) =>
+          setLayoutViewMode(current, documentLanguage, mode),
+        );
+      }
+    },
+    [documentLanguage],
+  );
   const navigateSource = (offset: number, focus: boolean) => {
     if (!document || documentLanguage !== "markdown") return;
     const boundedOffset = Math.min(document.value.length, Math.max(0, offset));
@@ -1832,41 +1863,248 @@ export function App({
     },
     [api, ensureAssetDirectory, refreshTree],
   );
-  const closeOpenTab = async (path: string) => {
-    const nextWorkspace = closeWorkspacePath(workspace, path);
-    if (workspace.activePath !== path) {
+  const closeOpenTab = useCallback(
+    async (path: string) => {
+      const nextWorkspace = closeWorkspacePath(workspace, path);
+      if (workspace.activePath !== path) {
+        setWorkspace(nextWorkspace);
+        return;
+      }
+      if (nextWorkspace.activePath) {
+        if (await openFile(nextWorkspace.activePath)) {
+          setWorkspace((current) => closeWorkspacePath(current, path));
+        }
+        return;
+      }
+      if (document?.path === path) {
+        if (autosave.status === "error" || autosave.status === "conflict") {
+          setNotice("未解決の編集があるため、タブを閉じませんでした。");
+          return;
+        }
+        let flushed: Awaited<ReturnType<typeof autosave.flush>>;
+        try {
+          await sync?.flushDrafts();
+          flushed = await autosave.flush();
+        } catch {
+          setNotice("保存できなかったため、タブを閉じませんでした。");
+          return;
+        }
+        if (flushed.status === "error" || flushed.status === "conflict") {
+          setNotice("保存できなかったため、タブを閉じませんでした。");
+          return;
+        }
+        documentGenerationRef.current += 1;
+        currentDocumentRef.current = null;
+        setDocument(null);
+      }
       setWorkspace(nextWorkspace);
-      return;
+    },
+    [autosave, document?.path, openFile, sync, workspace],
+  );
+  const openSwitcher = useCallback((mode: SwitcherMode) => {
+    switcherTriggerRef.current =
+      globalThis.document.activeElement instanceof HTMLElement
+        ? globalThis.document.activeElement
+        : null;
+    setSwitcherMode(mode);
+  }, []);
+  const closeSwitcher = useCallback((restoreFocus = true) => {
+    const returnFocus = switcherTriggerRef.current;
+    switcherTriggerRef.current = null;
+    setSwitcherMode(null);
+    if (restoreFocus) {
+      queueMicrotask(() => {
+        if (returnFocus?.isConnected) returnFocus.focus();
+      });
     }
-    if (nextWorkspace.activePath) {
-      if (await openFile(nextWorkspace.activePath)) {
-        setWorkspace((current) => closeWorkspacePath(current, path));
-      }
-      return;
+  }, []);
+  const toggleSourcePreview = useCallback(() => {
+    if (!safePreviewAvailable) return;
+    chooseDocumentViewMode(documentViewMode === "source" ? "safe" : "source");
+  }, [chooseDocumentViewMode, documentViewMode, safePreviewAvailable]);
+  const newNote = useCallback(
+    (returnFocus?: HTMLElement | null) => {
+      showOperation(
+        {
+          kind: "create_file",
+          parentPath: document ? pathParent(document.path) : "",
+        },
+        returnFocus,
+      );
+    },
+    [document, showOperation],
+  );
+  const quickOpenItems: SwitcherItem[] = useMemo(
+    () =>
+      tree.entries
+        .filter((entry) => entry.type === "file")
+        .map((entry) => ({
+          id: `open:${entry.path}`,
+          label: pathBasename(entry.path),
+          detail: entry.path,
+          searchText: entry.path,
+        })),
+    [tree.entries],
+  );
+  const commandItems: SwitcherItem[] = useMemo(
+    () => [
+      {
+        id: "quick-open",
+        label: "クイックオープン",
+        detail: "Ctrl/Cmd+O",
+        searchText: "file switcher open",
+      },
+      {
+        id: "new-note",
+        label: "新しいノートを作成",
+        detail: "Ctrl/Cmd+N",
+        searchText: "create file note",
+      },
+      {
+        id: "save",
+        label: "現在のファイルを保存",
+        detail: "Ctrl/Cmd+S",
+        searchText: "save write",
+        disabled: !document || document.readOnly,
+      },
+      {
+        id: "toggle-preview",
+        label: "編集とプレビューを切り替える",
+        detail: "Ctrl/Cmd+E",
+        searchText: "source safe preview",
+        disabled: !safePreviewAvailable,
+      },
+      {
+        id: "split-view",
+        label: "分割表示にする",
+        searchText: "split source preview",
+        disabled: !safePreviewAvailable,
+      },
+      {
+        id: "close-tab",
+        label: "現在のタブを閉じる",
+        detail: "Ctrl/Cmd+W",
+        searchText: "close file tab",
+        disabled: !document,
+      },
+      {
+        id: "toggle-pin",
+        label: activeWorkspaceTab?.pinned
+          ? "現在のタブの固定を解除"
+          : "現在のタブを固定",
+        searchText: "pin tab",
+        disabled: !document,
+      },
+      {
+        id: "toggle-explorer",
+        label: layoutState.explorerCollapsed
+          ? "Explorerを展開"
+          : "Explorerを折りたたむ",
+        searchText: "files panel sidebar",
+      },
+      {
+        id: "toggle-toc",
+        label: layoutState.tocCollapsed
+          ? "目次パネルを展開"
+          : "目次パネルを折りたたむ",
+        searchText: "toc outline panel sidebar",
+      },
+    ],
+    [
+      activeWorkspaceTab?.pinned,
+      document,
+      layoutState.explorerCollapsed,
+      layoutState.tocCollapsed,
+      safePreviewAvailable,
+    ],
+  );
+  const runCommand = (item: SwitcherItem) => {
+    switch (item.id) {
+      case "quick-open":
+        setSwitcherMode("quick-open");
+        return;
+      case "new-note":
+        {
+          const returnFocus = switcherTriggerRef.current;
+          closeSwitcher(false);
+          newNote(returnFocus);
+        }
+        return;
+      case "save":
+        closeSwitcher();
+        void flushDocument();
+        return;
+      case "toggle-preview":
+        closeSwitcher();
+        toggleSourcePreview();
+        return;
+      case "split-view":
+        closeSwitcher();
+        chooseDocumentViewMode("split");
+        return;
+      case "close-tab":
+        closeSwitcher();
+        if (document) void closeOpenTab(document.path);
+        return;
+      case "toggle-pin":
+        closeSwitcher();
+        if (document) {
+          setWorkspace((current) => toggleWorkspacePin(current, document.path));
+        }
+        return;
+      case "toggle-explorer":
+        closeSwitcher();
+        setLayoutState((current) => togglePanel(current, "explorer"));
+        return;
+      case "toggle-toc":
+        closeSwitcher();
+        setLayoutState((current) => togglePanel(current, "toc"));
+        return;
     }
-    if (document?.path === path) {
-      if (autosave.status === "error" || autosave.status === "conflict") {
-        setNotice("未解決の編集があるため、タブを閉じませんでした。");
-        return;
-      }
-      let flushed: Awaited<ReturnType<typeof autosave.flush>>;
-      try {
-        await sync?.flushDrafts();
-        flushed = await autosave.flush();
-      } catch {
-        setNotice("保存できなかったため、タブを閉じませんでした。");
-        return;
-      }
-      if (flushed.status === "error" || flushed.status === "conflict") {
-        setNotice("保存できなかったため、タブを閉じませんでした。");
-        return;
-      }
-      documentGenerationRef.current += 1;
-      currentDocumentRef.current = null;
-      setDocument(null);
-    }
-    setWorkspace(nextWorkspace);
   };
+
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
+        return;
+      }
+      const key = event.key.toLocaleLowerCase("en-US");
+      if (
+        key !== "p" &&
+        key !== "o" &&
+        key !== "n" &&
+        key !== "e" &&
+        key !== "w"
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (event.isComposing || event.repeat || switcherMode || operation)
+        return;
+      if (key === "p") {
+        openSwitcher("commands");
+      } else if (key === "o") {
+        openSwitcher("quick-open");
+      } else if (key === "n") {
+        newNote();
+      } else if (key === "e" && safePreviewAvailable) {
+        toggleSourcePreview();
+      } else if (key === "w" && document) {
+        void closeOpenTab(document.path);
+      }
+    };
+    window.addEventListener("keydown", handleShortcut, true);
+    return () => window.removeEventListener("keydown", handleShortcut, true);
+  }, [
+    closeOpenTab,
+    document,
+    newNote,
+    openSwitcher,
+    operation,
+    safePreviewAvailable,
+    switcherMode,
+    toggleSourcePreview,
+  ]);
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
@@ -1947,6 +2185,29 @@ export function App({
           </button>
         </nav>
       </header>
+      {switcherMode === "commands" ? (
+        <CommandSwitcher
+          items={commandItems}
+          key="commands"
+          label="コマンドパレット"
+          onClose={closeSwitcher}
+          onSelect={runCommand}
+          placeholder="コマンドを検索"
+        />
+      ) : switcherMode === "quick-open" ? (
+        <CommandSwitcher
+          emptyMessage="一致するファイルがありません"
+          items={quickOpenItems}
+          key="quick-open"
+          label="クイックオープン"
+          onClose={closeSwitcher}
+          onSelect={(item) => {
+            closeSwitcher();
+            void openFile(item.id.slice("open:".length));
+          }}
+          placeholder="ファイル名またはパスを入力"
+        />
+      ) : null}
       {error ? <p role="alert">{error}</p> : null}
       {scanError ? <p role="alert">{scanError}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
@@ -2379,6 +2640,25 @@ export function App({
             ) : (
               <SaveState status={autosave.status} />
             )}
+          </div>
+          <div
+            aria-label="モバイル編集"
+            className="mobile-editor-toolbar"
+            role="toolbar"
+          >
+            <button onClick={() => openSwitcher("quick-open")} type="button">
+              クイックオープン
+            </button>
+            <button onClick={() => openSwitcher("commands")} type="button">
+              コマンド
+            </button>
+            <button
+              disabled={!document || document.readOnly}
+              onClick={() => void flushDocument()}
+              type="button"
+            >
+              保存
+            </button>
           </div>
           {fileLoading ? <p>ファイルを読み込み中</p> : null}
           {document?.warning ? <p role="status">{document.warning}</p> : null}

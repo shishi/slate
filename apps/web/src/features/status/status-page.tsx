@@ -84,6 +84,11 @@ const available: readonly Capability[] = [
     description: "画像と PDF の単独表示",
   },
   { label: "document TOC", description: "Markdown と HTML の文書内目次" },
+  {
+    label: "command palette and quick open",
+    description:
+      "最大100件のファイル候補をあいまい検索するクイックオープン、コマンドパレット、固定ショートカット、モバイルコマンドツールバー",
+  },
 ];
 
 const availableWithLimitations: readonly Capability[] = [
@@ -122,12 +127,8 @@ const availableWithLimitations: readonly Capability[] = [
 
 const planned: readonly Capability[] = [
   {
-    label: "command palette and quick open",
-    description: "コマンドパレット、クイックオープン、モバイルツールバー",
-  },
-  {
     label: "Markdown editing helpers",
-    description: "主要な Markdown 構文の挿入支援",
+    description: "主要な Markdown 構文の挿入支援とモバイル編集ツールバー",
   },
   {
     label: "table/link helpers and shortcuts",

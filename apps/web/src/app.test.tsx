@@ -4650,4 +4650,139 @@ describe("App", () => {
       expect(container.querySelector(".markdown-properties")).toBeNull();
     }
   });
+
+  test("quick-opens Vault files with a fixed keyboard shortcut", async () => {
+    const readFile = vi.fn(createApi().readFile);
+    render(<App api={createApi({ readFile })} />);
+    await settleEffects();
+
+    fireEvent.keyDown(window, { ctrlKey: true, key: "o" });
+    const switcher = screen.getByRole("dialog", { name: "クイックオープン" });
+    const query = within(switcher).getByRole("combobox", {
+      name: "クイックオープン",
+    });
+    expect(query).toHaveFocus();
+    expect(
+      within(switcher)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["note.mdnote.md", "day.mdnotes/day.md"]);
+
+    fireEvent.change(query, { target: { value: "day" } });
+    fireEvent.keyDown(query, { key: "Enter" });
+
+    await waitFor(() => expect(readFile).toHaveBeenCalledWith("notes/day.md"));
+    expect(
+      screen.queryByRole("dialog", { name: "クイックオープン" }),
+    ).toBeNull();
+  });
+
+  test("captures reserved shortcuts from Explorer and restores focus across nested dialogs", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+
+    const treeItem = screen.getByRole("treeitem", {
+      name: "note.md",
+    });
+    treeItem.focus();
+    const openPalette = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+      key: "p",
+    });
+    treeItem.dispatchEvent(openPalette);
+
+    expect(openPalette.defaultPrevented).toBe(true);
+    const palette = await screen.findByRole("dialog", {
+      name: "コマンドパレット",
+    });
+    const paletteInput = within(palette).getByRole("combobox");
+    fireEvent.change(paletteInput, { target: { value: "新しいノート" } });
+    fireEvent.keyDown(paletteInput, { key: "Enter" });
+
+    const operation = await screen.findByRole("dialog", {
+      name: "ファイルを作成",
+    });
+    expect(within(operation).getByRole("textbox")).toHaveFocus();
+    fireEvent.click(
+      within(operation).getByRole("button", { name: "キャンセル" }),
+    );
+    await waitFor(() => expect(treeItem).toHaveFocus());
+
+    const closeBrowserTab = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+      key: "w",
+      repeat: true,
+    });
+    treeItem.dispatchEvent(closeBrowserTab);
+    expect(closeBrowserTab.defaultPrevented).toBe(true);
+
+    const save = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+      key: "s",
+    });
+    treeItem.dispatchEvent(save);
+    expect(save.defaultPrevented).toBe(true);
+  });
+
+  test("runs commands from the palette and exposes the same entry points on mobile", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+
+    const mobileToolbar = screen.getByRole("toolbar", {
+      name: "モバイル編集",
+    });
+    expect(
+      within(mobileToolbar).getByRole("button", { name: "クイックオープン" }),
+    ).toBeInTheDocument();
+    expect(
+      within(mobileToolbar).getByRole("button", { name: "コマンド" }),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+    const query = within(palette).getByRole("combobox", {
+      name: "コマンドパレット",
+    });
+    fireEvent.change(query, { target: { value: "新しいノート" } });
+    fireEvent.keyDown(query, { key: "Enter" });
+
+    expect(
+      await screen.findByRole("dialog", { name: "ファイルを作成" }),
+    ).toBeVisible();
+  });
+
+  test("maps fixed new, preview, and close shortcuts to workspace commands", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+
+    fireEvent.keyDown(window, { metaKey: true, key: "n" });
+    expect(
+      screen.getByRole("dialog", { name: "ファイルを作成" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    fireEvent.keyDown(window, { metaKey: true, key: "e" });
+    expect(screen.getByRole("button", { name: "プレビュー" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.keyDown(window, { metaKey: true, key: "w" });
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "note.md" })).toBeNull(),
+    );
+  });
 });
