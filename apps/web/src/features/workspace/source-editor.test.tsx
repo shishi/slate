@@ -294,6 +294,45 @@ test("inserts a Callout with an in-range editable selection", () => {
   ).toBe("内容");
 });
 
+test("inserts a Markdown table with its dedicated shortcut", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value=""
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+
+  fireEvent.keyDown(editor, { ctrlKey: true, key: "t", shiftKey: true });
+
+  expect(view.state.doc.toString()).toContain("| 列 1 | 列 2 |");
+  expect(screen.getByRole("combobox", { name: "表編集" })).toBeVisible();
+  for (const name of [
+    "表を挿入",
+    "表を整形",
+    "上に行を追加",
+    "下に行を追加",
+    "行を削除",
+    "行を上へ移動",
+    "行を下へ移動",
+    "左に列を追加",
+    "右に列を追加",
+    "列を削除",
+    "列を左へ移動",
+    "列を右へ移動",
+    "左揃え",
+    "中央揃え",
+    "右揃え",
+  ]) {
+    expect(screen.getByRole("option", { name })).toBeInTheDocument();
+  }
+});
+
 test.each([
   ["drop", "drop"],
   ["paste", "paste"],

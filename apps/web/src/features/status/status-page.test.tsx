@@ -29,10 +29,11 @@ const available = [
   "document TOC",
   "command palette and quick open",
   "Markdown editing helpers",
+  "Markdown table helpers",
 ] as const;
 
 const planned = [
-  "table/link helpers and shortcuts",
+  "link helpers and shortcuts",
   "link maintenance",
   "references pane",
   "advanced Explorer operations",

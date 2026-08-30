@@ -94,6 +94,11 @@ const available: readonly Capability[] = [
     description:
       "主要な Markdown 構文の挿入支援、固定ショートカット、モバイル編集ツールバー",
   },
+  {
+    label: "Markdown table helpers",
+    description:
+      "GFM表の挿入、整形、行列操作、配置変更、固定ショートカット、モバイル編集ツールバー",
+  },
 ];
 
 const availableWithLimitations: readonly Capability[] = [
@@ -132,8 +137,8 @@ const availableWithLimitations: readonly Capability[] = [
 
 const planned: readonly Capability[] = [
   {
-    label: "table/link helpers and shortcuts",
-    description: "表・リンク支援とショートカット",
+    label: "link helpers and shortcuts",
+    description: "リンクの挿入・補完とショートカット",
   },
   {
     label: "link maintenance",

@@ -23,6 +23,10 @@ import {
   applyMarkdownEdit,
   type MarkdownEditCommand,
 } from "./markdown-editing";
+import {
+  applyMarkdownTableEdit,
+  type MarkdownTableCommand,
+} from "./markdown-table";
 import type { SourceLanguage } from "./source-language";
 
 export type { SourceLanguage } from "./source-language";
@@ -105,6 +109,27 @@ function applyMarkdownCommand(
   return true;
 }
 
+function applyMarkdownTableCommand(
+  view: EditorView,
+  command: MarkdownTableCommand,
+): boolean {
+  if (view.state.readOnly) return false;
+  const selection = view.state.selection.main;
+  const edit = applyMarkdownTableEdit(
+    view.state.doc.toString(),
+    { from: selection.from, to: selection.to },
+    command,
+  );
+  if (!edit) return false;
+  view.dispatch({
+    changes: edit.changes,
+    selection: edit.selection,
+    scrollIntoView: true,
+  });
+  view.focus();
+  return true;
+}
+
 const markdownInsertCommands: readonly {
   command: MarkdownEditCommand;
   label: string;
@@ -128,6 +153,27 @@ const markdownInsertCommands: readonly {
   { command: "code-block", label: "コードブロック" },
   { command: "math-block", label: "数式ブロック" },
   { command: "mermaid", label: "Mermaid" },
+];
+
+const markdownTableCommands: readonly {
+  command: MarkdownTableCommand;
+  label: string;
+}[] = [
+  { command: "insert-table", label: "表を挿入" },
+  { command: "format-table", label: "表を整形" },
+  { command: "table-row-before", label: "上に行を追加" },
+  { command: "table-row-after", label: "下に行を追加" },
+  { command: "table-row-delete", label: "行を削除" },
+  { command: "table-row-up", label: "行を上へ移動" },
+  { command: "table-row-down", label: "行を下へ移動" },
+  { command: "table-column-before", label: "左に列を追加" },
+  { command: "table-column-after", label: "右に列を追加" },
+  { command: "table-column-delete", label: "列を削除" },
+  { command: "table-column-left", label: "列を左へ移動" },
+  { command: "table-column-right", label: "列を右へ移動" },
+  { command: "table-align-left", label: "左揃え" },
+  { command: "table-align-center", label: "中央揃え" },
+  { command: "table-align-right", label: "右揃え" },
 ];
 
 export function SourceEditor({
@@ -254,6 +300,12 @@ export function SourceEditor({
             run: (view) =>
               languageRef.current === "markdown" &&
               applyMarkdownCommand(view, "highlight"),
+          },
+          {
+            key: "Mod-Shift-t",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownTableCommand(view, "insert-table"),
           },
           ...defaultKeymap,
           ...historyKeymap,
@@ -558,6 +610,29 @@ export function SourceEditor({
                   挿入…
                 </option>
                 {markdownInsertCommands.map(({ command, label }) => (
+                  <option key={command} value={command}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="表編集"
+                defaultValue=""
+                onChange={(event) => {
+                  const view = viewRef.current;
+                  if (view) {
+                    applyMarkdownTableCommand(
+                      view,
+                      event.currentTarget.value as MarkdownTableCommand,
+                    );
+                  }
+                  event.currentTarget.value = "";
+                }}
+              >
+                <option disabled value="">
+                  表…
+                </option>
+                {markdownTableCommands.map(({ command, label }) => (
                   <option key={command} value={command}>
                     {label}
                   </option>
