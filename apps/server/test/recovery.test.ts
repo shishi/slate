@@ -50,6 +50,223 @@ async function directoryRevision(root: string): Promise<string> {
 }
 
 describe("recoverPendingChanges", () => {
+  test("finalizes a file-operation Undo after its inverse Trash completed", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-operation-undo-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      const created = await coordinator.createFile({
+        operationId: "created-before-interrupted-undo",
+        path: "created.md",
+        content: "created\n",
+        actor: "recovery-test",
+        client: "test",
+      });
+      const inverse = await coordinator.trashEntry({
+        operationId: "interrupted-operation-undo:inverse",
+        path: "created.md",
+        baseRevision: created.revision,
+        actor: "recovery-test",
+        client: "test",
+      });
+      const result = {
+        operationId: "interrupted-operation-undo",
+        kind: "undo",
+        path: "created.md",
+        undoneOperationId: "created-before-interrupted-undo",
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: "interrupted-operation-undo",
+        kind: "undo",
+        sourcePath: "created.md",
+        baseRevision: created.revision,
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          operationUndo: {
+            version: 1,
+            phase: "inverse_pending",
+            targetOperationId: "created-before-interrupted-undo",
+            inverseOperationId: "interrupted-operation-undo:inverse",
+            inverseKind: "trash",
+            result,
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: ["interrupted-operation-undo"],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(
+        ledger.completedResult("interrupted-operation-undo"),
+      ).toMatchObject({
+        ...result,
+        trashId: inverse.trashId,
+        originalPath: "created.md",
+        revision: created.revision,
+      });
+      expect(await Bun.file(join(vaultRoot, "created.md")).exists()).toBe(
+        false,
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("starts a missing inverse operation for an interrupted file-operation Undo", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-missing-inverse-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      const created = await coordinator.createFile({
+        operationId: "created-before-missing-inverse",
+        path: "created.md",
+        content: "created\n",
+        actor: "recovery-test",
+        client: "test",
+      });
+      const result = {
+        operationId: "undo-with-missing-inverse",
+        kind: "undo",
+        path: "created.md",
+        undoneOperationId: "created-before-missing-inverse",
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: "undo-with-missing-inverse",
+        kind: "undo",
+        sourcePath: "created.md",
+        baseRevision: created.revision,
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          operationUndo: {
+            version: 1,
+            phase: "inverse_pending",
+            targetOperationId: "created-before-missing-inverse",
+            inverseOperationId: "undo-with-missing-inverse:inverse",
+            inverseKind: "trash",
+            result,
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: ["undo-with-missing-inverse"],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(
+        ledger.getOperation("undo-with-missing-inverse:inverse"),
+      ).toMatchObject({
+        state: "completed",
+        payload: {
+          batchParentOperationId: "undo-with-missing-inverse",
+        },
+      });
+      expect(await Bun.file(join(vaultRoot, "created.md")).exists()).toBe(
+        false,
+      );
+      expect((await coordinator.listTrash()).items).toHaveLength(1);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("starts a missing inverse Restore for an interrupted Trash Undo", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-trash-undo-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "trashed.txt"), "trashed\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      const trashed = await coordinator.trashEntry({
+        operationId: "trash-before-interrupted-undo",
+        path: "trashed.txt",
+        baseRevision: revision("trashed\n"),
+        actor: "recovery-test",
+        client: "test",
+      });
+      const result = {
+        operationId: "interrupted-trash-undo",
+        kind: "undo",
+        path: "trashed.txt",
+        destinationPath: "trashed.txt",
+        undoneOperationId: "trash-before-interrupted-undo",
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: "interrupted-trash-undo",
+        kind: "undo",
+        sourcePath: `trash/${trashed.trashId}`,
+        destinationPath: "trashed.txt",
+        baseRevision: trashed.revision,
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          operationUndo: {
+            version: 1,
+            phase: "inverse_pending",
+            targetOperationId: "trash-before-interrupted-undo",
+            inverseOperationId: "interrupted-trash-undo:inverse",
+            inverseKind: "restore",
+            result,
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: ["interrupted-trash-undo"],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(
+        ledger.getOperation("interrupted-trash-undo:inverse"),
+      ).toMatchObject({
+        state: "completed",
+        payload: {
+          batchParentOperationId: "interrupted-trash-undo",
+        },
+      });
+      expect(await Bun.file(join(vaultRoot, "trashed.txt")).text()).toBe(
+        "trashed\n",
+      );
+      expect((await coordinator.listTrash()).items).toEqual([]);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("restores completed children of an interrupted batch Trash", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-recovery-batch-trash-"));
     const vaultRoot = join(root, "vault");
@@ -1800,6 +2017,55 @@ describe("recoverPendingChanges", () => {
       ]) {
         expect(ledger.getOperation(operationId)?.state).toBe("completed");
       }
+      expect(ledger.completedResult("mkdir-finished")).toMatchObject({
+        revision: await directoryRevision(join(vaultRoot, "created")),
+      });
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("does not claim a pending created directory that gained content", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-mkdir-race-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(join(vaultRoot, "created"), { recursive: true });
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "created", "external.txt"), "external\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId: "mkdir-gained-content",
+        kind: "create_directory",
+        destinationPath: "created",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: "mkdir-gained-content",
+            kind: "create_directory",
+            path: "created",
+            replayed: false,
+            warnings: [],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: ["mkdir-gained-content"],
+      });
+      expect(ledger.getOperation("mkdir-gained-content")?.state).toBe(
+        "conflict",
+      );
+      expect(
+        await Bun.file(join(vaultRoot, "created", "external.txt")).text(),
+      ).toBe("external\n");
     } finally {
       ledger.close();
       await rm(root, { recursive: true, force: true });

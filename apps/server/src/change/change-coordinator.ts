@@ -304,6 +304,7 @@ export type ChangeCoordinatorOptions = {
   ledger: Ledger;
   now?: () => Date;
   mutationBarrier?: () => Promise<void>;
+  createDirectoryCommitBarrier?: () => Promise<void>;
   writeFileTempSyncedBarrier?: () => Promise<void>;
   writeFileDestinationReplacedBarrier?: () => Promise<void>;
   uploadCommitBarrier?: () => Promise<void>;
@@ -383,6 +384,10 @@ async function hashFile(path: string): Promise<string> {
 function operationToken(operationId: string): string {
   return createHash("sha256").update(operationId).digest("hex").slice(0, 24);
 }
+
+const EMPTY_DIRECTORY_TREE_REVISION = createHash("sha256")
+  .update("[]")
+  .digest("hex");
 
 function requestFingerprint(request: MutationRequest): string {
   const { kind, input } = request;
@@ -667,6 +672,7 @@ export class ChangeCoordinator {
   private readonly reader: VaultReader;
   private readonly now: () => Date;
   private readonly mutationBarrier?: () => Promise<void>;
+  private readonly createDirectoryCommitBarrier?: () => Promise<void>;
   private readonly writeFileTempSyncedBarrier?: () => Promise<void>;
   private readonly writeFileDestinationReplacedBarrier?: () => Promise<void>;
   private readonly uploadCommitBarrier?: () => Promise<void>;
@@ -714,6 +720,7 @@ export class ChangeCoordinator {
     this.reader = new VaultReader(this.vaultRoot);
     this.now = options.now ?? (() => new Date());
     this.mutationBarrier = options.mutationBarrier;
+    this.createDirectoryCommitBarrier = options.createDirectoryCommitBarrier;
     this.writeFileTempSyncedBarrier = options.writeFileTempSyncedBarrier;
     this.writeFileDestinationReplacedBarrier =
       options.writeFileDestinationReplacedBarrier;
@@ -850,6 +857,15 @@ export class ChangeCoordinator {
     return this.runMutation(() => this.trashEntryLocked(input));
   }
 
+  async trashOwnedEntry(
+    input: TrashEntryInput,
+    parentOperationId: string,
+  ): Promise<ChangeResult> {
+    return this.runMutation(() =>
+      this.trashEntryLocked(input, parentOperationId),
+    );
+  }
+
   async trashEntries(input: BatchTrashInput): Promise<ChangeResult> {
     return this.runMutation(() => this.trashEntriesLocked(input));
   }
@@ -860,6 +876,15 @@ export class ChangeCoordinator {
 
   async restoreTrash(input: RestoreTrashInput): Promise<ChangeResult> {
     return this.runMutation(() => this.restoreTrashLocked(input));
+  }
+
+  async restoreOwnedTrash(
+    input: RestoreTrashInput,
+    parentOperationId: string,
+  ): Promise<ChangeResult> {
+    return this.runMutation(() =>
+      this.restoreTrashLocked(input, parentOperationId),
+    );
   }
 
   async purgeTrash(input: PurgeTrashInput): Promise<ChangeResult> {
@@ -995,6 +1020,13 @@ export class ChangeCoordinator {
     });
     await mkdir(destination);
     await syncDirectory(dirname(destination));
+    await this.createDirectoryCommitBarrier?.();
+    result.revision = await directoryTreeRevision(destination);
+    if (result.revision !== EMPTY_DIRECTORY_TREE_REVISION) {
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("revision_conflict");
+    }
+    this.ledger.updatePendingPayload(input.operationId, { result });
     this.ledger.complete(input.operationId, result);
     return result;
   }
@@ -1625,6 +1657,19 @@ export class ChangeCoordinator {
       return this.undoBatchMoveLocked(input, target, fingerprint);
     }
     if (
+      target?.state === "completed" &&
+      (target.kind === "create_file" ||
+        target.kind === "create_directory" ||
+        target.kind === "duplicate" ||
+        target.kind === "restore" ||
+        (target.kind === "upload" && target.payload.uploadReused !== true))
+    ) {
+      return this.undoCreatedEntryLocked(input, target, fingerprint);
+    }
+    if (target?.state === "completed" && target.kind === "trash") {
+      return this.undoTrashOperationLocked(input, target, fingerprint);
+    }
+    if (
       target?.state !== "completed" ||
       target.kind !== "move" ||
       !target.sourcePath ||
@@ -1811,6 +1856,180 @@ export class ChangeCoordinator {
     }
     this.ledger.complete(input.operationId, result, [...revisions.values()]);
     return result;
+  }
+
+  private async undoCreatedEntryLocked(
+    input: UndoOperationInput,
+    target: StoredOperation,
+    fingerprint: string,
+  ): Promise<ChangeResult> {
+    const path = target.destinationPath
+      ? validateMutationPath(target.destinationPath)
+      : undefined;
+    const revision =
+      typeof target.result?.revision === "string"
+        ? target.result.revision
+        : (target.intendedRevision ??
+          (typeof target.payload.duplicateTreeRevision === "string"
+            ? target.payload.duplicateTreeRevision
+            : undefined));
+    if (!path || !revision) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const inverseOperationId = `${input.operationId}:inverse`;
+    this.assertNewOperation(inverseOperationId);
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "undo",
+      path,
+      undoneOperationId: target.operationId,
+      replayed: false,
+      warnings: [],
+    };
+    const operationUndo = {
+      version: 1,
+      phase: "inverse_pending",
+      targetOperationId: target.operationId,
+      inverseOperationId,
+      inverseKind: "trash",
+      result,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "undo",
+      sourcePath: path,
+      baseRevision: revision,
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { operationUndo },
+    });
+    let inverse: ChangeResult;
+    try {
+      inverse = await this.trashEntryLocked(
+        {
+          operationId: inverseOperationId,
+          actor: input.actor,
+          client: input.client,
+          path,
+          baseRevision: revision,
+        },
+        input.operationId,
+      );
+    } catch (error) {
+      this.settleFailedOperationUndo(input.operationId, inverseOperationId);
+      throw error;
+    }
+    Object.assign(result, {
+      trashId: inverse.trashId,
+      originalPath: inverse.originalPath,
+      revision: inverse.revision,
+      updatedAt: inverse.updatedAt,
+      warnings: inverse.warnings,
+    });
+    this.ledger.updatePendingPayload(input.operationId, {
+      operationUndo: {
+        ...operationUndo,
+        phase: "inverse_complete",
+        result,
+      },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async undoTrashOperationLocked(
+    input: UndoOperationInput,
+    target: StoredOperation,
+    fingerprint: string,
+  ): Promise<ChangeResult> {
+    const trashId =
+      typeof target.result?.trashId === "string"
+        ? target.result.trashId
+        : undefined;
+    const path =
+      typeof target.result?.originalPath === "string"
+        ? validateMutationPath(target.result.originalPath)
+        : undefined;
+    const revision =
+      typeof target.result?.revision === "string"
+        ? target.result.revision
+        : target.intendedRevision;
+    if (!trashId || !path || !revision) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const inverseOperationId = `${input.operationId}:inverse`;
+    this.assertNewOperation(inverseOperationId);
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "undo",
+      path,
+      destinationPath: path,
+      undoneOperationId: target.operationId,
+      replayed: false,
+      warnings: [],
+    };
+    const operationUndo = {
+      version: 1,
+      phase: "inverse_pending",
+      targetOperationId: target.operationId,
+      inverseOperationId,
+      inverseKind: "restore",
+      result,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "undo",
+      sourcePath: target.trashPath,
+      destinationPath: path,
+      baseRevision: revision,
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { operationUndo },
+    });
+    let inverse: ChangeResult;
+    try {
+      inverse = await this.restoreTrashLocked(
+        {
+          operationId: inverseOperationId,
+          actor: input.actor,
+          client: input.client,
+          trashId,
+          baseRevision: revision,
+          destinationPath: path,
+        },
+        input.operationId,
+      );
+    } catch (error) {
+      this.settleFailedOperationUndo(input.operationId, inverseOperationId);
+      throw error;
+    }
+    Object.assign(result, {
+      destinationPath: inverse.destinationPath,
+      revision: inverse.revision,
+      updatedAt: inverse.updatedAt,
+      warnings: inverse.warnings,
+    });
+    this.ledger.updatePendingPayload(input.operationId, {
+      operationUndo: {
+        ...operationUndo,
+        phase: "inverse_complete",
+        result,
+      },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private settleFailedOperationUndo(
+    operationId: string,
+    inverseOperationId: string,
+  ): void {
+    const inverse = this.ledger.getOperation(inverseOperationId);
+    if (!inverse || inverse.state === "rolled_back") {
+      this.ledger.markRolledBack(operationId);
+    } else if (inverse.state === "conflict") {
+      this.ledger.markConflict(operationId);
+    }
   }
 
   private async assertMoveOperationUndoable(
@@ -3030,6 +3249,7 @@ export class ChangeCoordinator {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EXDEV") {
         return this.trashByCopyLocked({
+          parentOperationId: batchParentOperationId,
           destination,
           fileRevision,
           input,
@@ -3241,6 +3461,7 @@ export class ChangeCoordinator {
     destination: string;
     fileRevision?: string;
     input: TrashEntryInput;
+    parentOperationId?: string;
     result: ChangeResult;
     source: string;
     sourceRevision: string;
@@ -3255,7 +3476,11 @@ export class ChangeCoordinator {
       `.slate-tmp-trash-${operationToken(options.input.operationId)}`,
     );
     let copiedRevision: string | undefined;
+    const ownership = options.parentOperationId
+      ? { batchParentOperationId: options.parentOperationId }
+      : {};
     this.ledger.updatePendingPayload(options.input.operationId, {
+      ...ownership,
       result: options.result,
       trashPhase: "copy_pending",
       sourceIdentity,
@@ -3266,6 +3491,7 @@ export class ChangeCoordinator {
         options.destination,
         () => {
           this.ledger.updatePendingPayload(options.input.operationId, {
+            ...ownership,
             result: options.result,
             trashPhase: "copy_in_progress",
             destinationOwned: true,
@@ -3287,6 +3513,7 @@ export class ChangeCoordinator {
         throw new ChangeError("destination_exists");
       }
       this.ledger.updatePendingPayload(options.input.operationId, {
+        ...ownership,
         result: options.result,
         trashPhase: "copy_ready",
         copiedRevision,
@@ -3312,6 +3539,7 @@ export class ChangeCoordinator {
         throw new ChangeError("revision_conflict");
       }
       this.ledger.updatePendingPayload(options.input.operationId, {
+        ...ownership,
         result: options.result,
         trashPhase: "source_staged",
         copiedRevision,
@@ -3328,6 +3556,7 @@ export class ChangeCoordinator {
     }
     if (!copiedRevision) throw new ChangeError("revision_conflict");
     this.ledger.updatePendingPayload(options.input.operationId, {
+      ...ownership,
       result: options.result,
       trashPhase: "purge_in_progress",
       copiedRevision,
@@ -3340,6 +3569,7 @@ export class ChangeCoordinator {
     });
     await syncDirectory(dirname(tombstone));
     this.ledger.updatePendingPayload(options.input.operationId, {
+      ...ownership,
       result: options.result,
       trashPhase: "source_removed",
       copiedRevision,
@@ -3388,6 +3618,7 @@ export class ChangeCoordinator {
 
   private async restoreTrashLocked(
     input: RestoreTrashInput,
+    parentOperationId?: string,
   ): Promise<ChangeResult> {
     const fingerprint = requestFingerprint({ kind: "restore", input });
     const replay = this.replay(input.operationId, fingerprint);
@@ -3455,6 +3686,9 @@ export class ChangeCoordinator {
         restorePhase: "move_pending",
         sourceIdentity,
         sourceIsDirectory: sourceStatus.isDirectory(),
+        ...(parentOperationId
+          ? { batchParentOperationId: parentOperationId }
+          : {}),
       },
     });
     try {
@@ -3473,6 +3707,7 @@ export class ChangeCoordinator {
         return this.restoreByCopyLocked({
           destination,
           input,
+          parentOperationId,
           result,
           source,
           sourceRevision,
@@ -3494,6 +3729,7 @@ export class ChangeCoordinator {
   private async restoreByCopyLocked(options: {
     destination: string;
     input: RestoreTrashInput;
+    parentOperationId?: string;
     result: ChangeResult;
     source: string;
     sourceRevision: string;
@@ -3507,7 +3743,11 @@ export class ChangeCoordinator {
     };
     const tombstone = join(options.trashRoot, options.tombstoneName);
     let destinationIdentity: { dev: number; ino: number } | undefined;
+    const ownership = options.parentOperationId
+      ? { batchParentOperationId: options.parentOperationId }
+      : {};
     this.ledger.updatePendingPayload(options.input.operationId, {
+      ...ownership,
       result: options.result,
       restorePhase: "copy_pending",
       sourceIdentity,
@@ -3524,6 +3764,7 @@ export class ChangeCoordinator {
             ino: destinationStatus.ino,
           };
           this.ledger.updatePendingPayload(options.input.operationId, {
+            ...ownership,
             result: options.result,
             restorePhase: "copy_in_progress",
             destinationOwned: true,
@@ -3546,6 +3787,7 @@ export class ChangeCoordinator {
         throw new ChangeError("revision_conflict");
       }
       this.ledger.updatePendingPayload(options.input.operationId, {
+        ...ownership,
         result: options.result,
         restorePhase: "copy_ready",
         copiedRevision,
@@ -3564,6 +3806,7 @@ export class ChangeCoordinator {
         expectedSource: sourceIdentity,
       });
       this.ledger.updatePendingPayload(options.input.operationId, {
+        ...ownership,
         result: options.result,
         restorePhase: "source_staged",
         copiedRevision,
@@ -3573,6 +3816,7 @@ export class ChangeCoordinator {
         sourceIsDirectory: options.sourceStatus.isDirectory(),
       });
       this.ledger.updatePendingPayload(options.input.operationId, {
+        ...ownership,
         result: options.result,
         restorePhase: "purge_in_progress",
         copiedRevision,
@@ -3584,6 +3828,7 @@ export class ChangeCoordinator {
       await rm(tombstone, { recursive: options.sourceStatus.isDirectory() });
       await syncDirectory(options.trashRoot);
       this.ledger.updatePendingPayload(options.input.operationId, {
+        ...ownership,
         result: options.result,
         restorePhase: "source_removed",
         copiedRevision,

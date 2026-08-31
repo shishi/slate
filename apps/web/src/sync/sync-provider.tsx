@@ -1005,6 +1005,7 @@ async function applyUndoResult(
   vault: LocalVault,
   result: OperationResult,
 ): Promise<void> {
+  await advanceMutationEpoch(database);
   if (result.movedEntries) {
     for (const move of result.movedEntries) {
       await moveCachedEntries(
@@ -1021,6 +1022,9 @@ async function applyUndoResult(
       result.originalPath,
       result.destinationPath,
     );
+  } else {
+    const tree = await remote.getTree();
+    await cacheTree(database, vault, tree);
   }
   await refreshUpdatedLinkCaches(remote, database, vault, result);
 }
@@ -1200,6 +1204,16 @@ async function cacheFile(
 async function mutationEpoch(database: SlateDatabase): Promise<number> {
   const record = await database.get("settings", "mutationEpoch");
   return typeof record?.value === "number" ? record.value : 0;
+}
+
+async function advanceMutationEpoch(database: SlateDatabase): Promise<void> {
+  const transaction = database.transaction("settings", "readwrite");
+  const current = await transaction.store.get("mutationEpoch");
+  await transaction.store.put({
+    key: "mutationEpoch",
+    value: typeof current?.value === "number" ? current.value + 1 : 1,
+  });
+  await transaction.done;
 }
 
 const MAX_COHERENT_READ_REFETCHES = 2;

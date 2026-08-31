@@ -169,6 +169,11 @@ const availableWithLimitations: readonly Capability[] = [
       "単一・一括移動前の標準Markdown・wikiリンク影響確認、確認後の一括更新、クラッシュ復旧、対象が変わっていない場合の操作単位Undo",
   },
   {
+    label: "single-operation file Undo",
+    description:
+      "作成、複製、Explorer新規アップロード、単一Trash、復元の直前1操作を、対象が変わっていない場合だけ元に戻す。操作種別と対象パスを表示し、複数項目操作は最後の1項目だけ対象",
+  },
+  {
     label: "Trash restore and manual purge",
     description:
       "元パス・別パスへの復元、競合時の復元先選択、確認付き完全削除。別ファイルシステムのコピー途中停止時は両方を保持して競合にする",
@@ -186,8 +191,9 @@ const planned: readonly Capability[] = [
     description: "外部変更で壊れたリンクの修復候補と確認付き一括修復",
   },
   {
-    label: "advanced Explorer operations",
-    description: "移動以外のファイル操作の Undo",
+    label: "aggregate non-move Undo",
+    description:
+      "一括Trash、複数アップロード、複数項目の貼り付けを1操作として元に戻す",
   },
   {
     label: "symlink entries",

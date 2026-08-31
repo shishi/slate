@@ -164,6 +164,15 @@ type UndoableMove =
       preview: BatchMovePreviewResponse;
     };
 
+type UndoableOperation =
+  | UndoableMove
+  | {
+      kind: "file";
+      operationId: string;
+      action: "作成" | "複製" | "アップロード" | "Trashへの移動" | "復元";
+      path: string;
+    };
+
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
   "toc",
   "orphan-assets",
@@ -519,7 +528,8 @@ export function App({
   );
   const [batchMovePreview, setBatchMovePreview] =
     useState<BatchMovePreviewResponse | null>(null);
-  const [undoableMove, setUndoableMove] = useState<UndoableMove | null>(null);
+  const [undoableOperation, setUndoableOperation] =
+    useState<UndoableOperation | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
   const [operationSubmitting, setOperationSubmitting] = useState(false);
   const [switcherMode, setSwitcherMode] = useState<SwitcherMode | null>(null);
@@ -1490,7 +1500,7 @@ export function App({
         baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
         confirmationId: preview.confirmationId,
       });
-      setUndoableMove({
+      setUndoableOperation({
         kind: "single",
         operationId: result.operationId,
         sourcePath,
@@ -1538,11 +1548,14 @@ export function App({
     }
   }
 
-  async function undoLastMove(): Promise<void> {
-    const undo = undoableMove;
+  async function undoLastOperation(): Promise<void> {
+    const undo = undoableOperation;
     if (!undo || undoBusy) return;
+    const operationLabel = undo.kind === "file" ? "ファイル操作" : "移動";
     if (attachmentBusyRef.current > 0 || fileMutationBusyRef.current > 0) {
-      setNotice("ファイル操作中のため、移動を元に戻せませんでした。");
+      setNotice(
+        `ファイル操作中のため、${operationLabel}を元に戻せませんでした。`,
+      );
       return;
     }
 
@@ -1553,17 +1566,23 @@ export function App({
       const selected = currentDocumentRef.current;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice("未解決の編集があるため、移動を元に戻せませんでした。");
+          setNotice(
+            `未解決の編集があるため、${operationLabel}を元に戻せませんでした。`,
+          );
           return;
         }
         const flushed = await autosave.flush();
         if (flushed.status !== "synced") {
-          setNotice("保存できなかったため、移動を元に戻せませんでした。");
+          setNotice(
+            `保存できなかったため、${operationLabel}を元に戻せませんでした。`,
+          );
           return;
         }
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice("添付処理中のため、移動を元に戻せませんでした。");
+        setNotice(
+          `添付処理中のため、${operationLabel}を元に戻せませんでした。`,
+        );
         return;
       }
 
@@ -1572,6 +1591,44 @@ export function App({
         operationId: operationId(),
         targetOperationId: undo.operationId,
       });
+
+      if (undo.kind === "file") {
+        setUndoableOperation(null);
+        setNotice("ファイル操作を元に戻しました。");
+        try {
+          const nextTree = await refreshTree();
+          const existingFiles = nextTree.entries
+            .filter((entry) => entry.type === "file")
+            .map((entry) => entry.path);
+          const existingFileSet = new Set(existingFiles);
+          setWorkspace((current) =>
+            reconcileWorkspaceState(current, existingFiles),
+          );
+          if (selected && existingFileSet.has(selected.path)) {
+            try {
+              const file = await api.readFile(selected.path);
+              const refreshed = toOpenDocument(selected.path, file);
+              const nextDocument = {
+                ...refreshed,
+                sessionId: selected.sessionId,
+              };
+              currentDocumentRef.current = nextDocument;
+              setDocument(nextDocument);
+            } catch {
+              currentDocumentRef.current = null;
+              setDocument(null);
+            }
+          } else if (selected) {
+            currentDocumentRef.current = null;
+            setDocument(null);
+          }
+        } catch {
+          setError(
+            "ファイル操作は元に戻りましたが、Explorerを更新できませんでした。",
+          );
+        }
+        return;
+      }
 
       if (undo.kind === "batch") {
         setWorkspace((current) =>
@@ -1647,7 +1704,7 @@ export function App({
           }
         }
       }
-      setUndoableMove(null);
+      setUndoableOperation(null);
       setNotice("移動を元に戻しました。");
       try {
         await refreshTree();
@@ -1696,7 +1753,7 @@ export function App({
           setDocument(null);
           // The partial-operation error remains the primary failure.
         }
-        setUndoableMove(null);
+        setUndoableOperation(null);
         setError(
           refreshed
             ? "一括移動のUndoが一部だけ完了しました。Explorerを更新したので対象を確認してください。"
@@ -1705,7 +1762,7 @@ export function App({
         return;
       }
       setError(
-        "移動を元に戻せませんでした。移動後に対象が変更されていないか確認してください。",
+        `${operationLabel}を元に戻せませんでした。操作後に対象が変更されていないか確認してください。`,
       );
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -1826,10 +1883,16 @@ export function App({
         setNotice("添付処理中のため、コピーを中止しました。");
         return false;
       }
-      await api.duplicateEntry({
+      const result = await api.duplicateEntry({
         ...requestAudit,
         sourcePath,
         destinationPath,
+      });
+      setUndoableOperation({
+        kind: "file",
+        operationId: result.operationId,
+        action: "複製",
+        path: result.path,
       });
       return true;
     } finally {
@@ -2023,15 +2086,33 @@ export function App({
     try {
       switch (operation.kind) {
         case "create_file":
-          await api.createFile({
+          {
+            const result = await api.createFile({
+              ...requestAudit,
+              path: operationPath,
+              content: "",
+            });
+            setUndoableOperation({
+              kind: "file",
+              operationId: result.operationId,
+              action: "作成",
+              path: result.path,
+            });
+          }
+          break;
+        case "create_directory": {
+          const result = await api.createDirectory({
             ...requestAudit,
             path: operationPath,
-            content: "",
+          });
+          setUndoableOperation({
+            kind: "file",
+            operationId: result.operationId,
+            action: "作成",
+            path: result.path,
           });
           break;
-        case "create_directory":
-          await api.createDirectory({ ...requestAudit, path: operationPath });
-          break;
+        }
         case "move":
           {
             const preview =
@@ -2141,7 +2222,7 @@ export function App({
                 moves: preview.moves,
                 confirmationId: preview.confirmationId,
               });
-              setUndoableMove({
+              setUndoableOperation({
                 kind: "batch",
                 operationId: result.operationId,
                 moves: preview.moves,
@@ -2248,11 +2329,17 @@ export function App({
                 setNotice("添付処理中のため、Trashへの移動を中止しました。");
                 return;
               }
-              await api.trashEntry({
+              const result = await api.trashEntry({
                 ...requestAudit,
                 path: operation.path,
                 baseRevision:
                   selectedPath === operation.path ? savedRevision : undefined,
+              });
+              setUndoableOperation({
+                kind: "file",
+                operationId: result.operationId,
+                action: "Trashへの移動",
+                path: result.path,
               });
               setScan((current) =>
                 current
@@ -2721,9 +2808,10 @@ export function App({
       try {
         let uploaded = 0;
         let failed = 0;
+        let lastUndoableUpload: OperationResult | undefined;
         for (const file of files) {
           try {
-            await upload({
+            const result = await upload({
               ...audit,
               operationId: operationId(),
               path: inDirectory(parentPath, safeAttachmentName(file.name)),
@@ -2731,6 +2819,7 @@ export function App({
               deduplicate: "false",
             });
             uploaded += 1;
+            lastUndoableUpload = result;
           } catch {
             failed += 1;
           }
@@ -2746,6 +2835,14 @@ export function App({
         }
         if (failed > 0) {
           setError(`${failed}件のファイルをアップロードできませんでした。`);
+        }
+        if (lastUndoableUpload) {
+          setUndoableOperation({
+            kind: "file",
+            operationId: lastUndoableUpload.operationId,
+            action: "アップロード",
+            path: lastUndoableUpload.path,
+          });
         }
         setNotice(
           `${parentPath ? `${parentPath} に` : "Vaultルートへ"}${uploaded}件のファイルをアップロードしました。`,
@@ -3105,7 +3202,14 @@ export function App({
     [api],
   );
   const handleTrashRestored = useCallback(
-    (path: string) => {
+    (result: OperationResult) => {
+      const path = result.path;
+      setUndoableOperation({
+        kind: "file",
+        operationId: result.operationId,
+        action: "復元",
+        path,
+      });
       void refreshTree()
         .then((nextTree) => {
           setExplorerView("files");
@@ -3231,16 +3335,26 @@ export function App({
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
       {scanError ? <p role="alert">{scanError}</p> : null}
-      {notice || undoableMove ? (
+      {notice || undoableOperation ? (
         <div className="operation-notice">
           {notice ? <p role="status">{notice}</p> : null}
-          {undoableMove ? (
+          {undoableOperation?.kind === "file" ? (
+            <p>
+              元に戻せる操作: {undoableOperation.action} —{" "}
+              {undoableOperation.path}
+            </p>
+          ) : null}
+          {undoableOperation ? (
             <button
               disabled={undoBusy}
-              onClick={() => void undoLastMove()}
+              onClick={() => void undoLastOperation()}
               type="button"
             >
-              {undoBusy ? "元に戻しています…" : "移動を元に戻す"}
+              {undoBusy
+                ? "元に戻しています…"
+                : undoableOperation.kind === "file"
+                  ? "ファイル操作を元に戻す"
+                  : "移動を元に戻す"}
             </button>
           ) : null}
         </div>

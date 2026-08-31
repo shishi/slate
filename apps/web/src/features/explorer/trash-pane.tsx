@@ -16,7 +16,7 @@ type TrashPaneProps = {
     trashId: string,
     baseRevision: string,
   ) => Promise<OperationResult>;
-  onRestored: (path: string) => void;
+  onRestored: (result: OperationResult) => void;
 };
 
 type PendingAction = "restore_as" | "purge" | null;
@@ -100,7 +100,7 @@ export function TrashPane({
       setPendingAction(null);
       setPendingTarget(null);
       await refresh();
-      onRestored(result.path);
+      onRestored(result);
     } catch (nextError) {
       const code = errorCode(nextError);
       setError(displayError(code));

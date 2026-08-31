@@ -996,6 +996,233 @@ describe("createOfflineApi", () => {
     );
   });
 
+  test("removes a created entry from the offline replica after Undo", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const getTree = vi.fn(async () => ({ entries: [] }));
+    const remote = {
+      undoOperation: async () => ({
+        operationId: "undo-created-entry",
+        kind: "undo" as const,
+        path: "created.md",
+        undoneOperationId: "create-entry",
+        trashId: "trash-created-entry",
+        replayed: false,
+        warnings: [],
+      }),
+      getTree,
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "created.md",
+      kind: "text",
+      revision: "created-revision",
+      size: 8,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await vault.write("created.md", new TextEncoder().encode("created\n"));
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+
+    await api.undoOperation({
+      operationId: "undo-created-entry",
+      actor: "user",
+      client: "slate-web",
+      targetOperationId: "create-entry",
+    });
+
+    expect(getTree).toHaveBeenCalledOnce();
+    expect(await database.get("replica", "created.md")).toBeUndefined();
+    expect(await vault.read("created.md")).toBeUndefined();
+  });
+
+  test("adds a restored entry to the offline replica after Trash Undo", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const getTree = vi.fn(async () => ({
+      entries: [
+        {
+          path: "restored.md",
+          type: "file" as const,
+          hidden: false,
+          size: 9,
+        },
+      ],
+    }));
+    const remote = {
+      undoOperation: async () => ({
+        operationId: "undo-trash-entry",
+        kind: "undo" as const,
+        path: "restored.md",
+        destinationPath: "restored.md",
+        undoneOperationId: "trash-entry",
+        revision: "restored-revision",
+        replayed: false,
+        warnings: [],
+      }),
+      getTree,
+    } as unknown as BrowserApi;
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+
+    await api.undoOperation({
+      operationId: "undo-trash-entry",
+      actor: "user",
+      client: "slate-web",
+      targetOperationId: "trash-entry",
+    });
+
+    expect(getTree).toHaveBeenCalledOnce();
+    expect(await database.get("replica", "restored.md")).toMatchObject({
+      path: "restored.md",
+      kind: "metadata",
+      revision: "metadata",
+      onlineOnly: true,
+      entryType: "file",
+    });
+  });
+
+  test("discards a file response started before Undo removed its path", async () => {
+    database = await openSlateDatabase(databaseName);
+    secondDatabase = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const gates = new TestMutationGateCoordinator();
+    const staleFileStarted = deferred<void>();
+    const releaseStaleFile = deferred<void>();
+    let firstFile = true;
+    let fileExists = true;
+    const remote = {
+      getTree: async () => ({
+        entries: fileExists
+          ? [
+              {
+                path: "created.md",
+                type: "file" as const,
+                hidden: false,
+                size: 14,
+              },
+            ]
+          : [],
+      }),
+      readFile: async () => {
+        if (!firstFile) throw new Error("not_found");
+        firstFile = false;
+        staleFileStarted.resolve();
+        await releaseStaleFile.promise;
+        return {
+          kind: "text" as const,
+          content: "stale response",
+          revision: "created-revision",
+          size: 14,
+          encoding: "utf-8" as const,
+          bom: false,
+          newline: "lf" as const,
+        };
+      },
+      undoOperation: async (request: { operationId: string }) => {
+        fileExists = false;
+        return {
+          operationId: request.operationId,
+          kind: "undo" as const,
+          path: "created.md",
+          undoneOperationId: "create-entry",
+          trashId: "trash-created-entry",
+          replayed: false,
+          warnings: [],
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "created.md",
+      kind: "text",
+      revision: "created-revision",
+      size: 14,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await vault.write("created.md", new TextEncoder().encode("server value\n"));
+    const readerGate = gates.client();
+    const undoGate = gates.client();
+    const readerEngine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: readerGate,
+    });
+    const undoEngine = new SyncEngine({
+      database: secondDatabase,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: undoGate,
+    });
+    const reader = createOfflineApi(
+      remote,
+      database,
+      vault,
+      readerEngine,
+      new DraftQueue({ database, mutationGate: readerGate }),
+      readerGate,
+    );
+    const undoer = createOfflineApi(
+      remote,
+      secondDatabase,
+      vault,
+      undoEngine,
+      new DraftQueue({ database: secondDatabase, mutationGate: undoGate }),
+      undoGate,
+    );
+
+    const staleRead = reader.readFile("created.md");
+    await staleFileStarted.promise;
+    await undoer.undoOperation({
+      operationId: "undo-created-entry",
+      actor: "user",
+      client: "slate-web",
+      targetOperationId: "create-entry",
+    });
+    releaseStaleFile.resolve();
+
+    await expect(staleRead).rejects.toThrow("offline_file_unavailable");
+    expect(await database.get("replica", "created.md")).toBeUndefined();
+    expect(await vault.read("created.md")).toBeUndefined();
+  });
+
   test("replays an ambiguously completed Undo with the same operation ID after reconnecting", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

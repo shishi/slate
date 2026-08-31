@@ -53,6 +53,7 @@ async function withCoordinator(
   options: Pick<
     ChangeCoordinatorOptions,
     | "mutationBarrier"
+    | "createDirectoryCommitBarrier"
     | "writeFileTempSyncedBarrier"
     | "writeFileDestinationReplacedBarrier"
     | "uploadCommitBarrier"
@@ -2591,6 +2592,491 @@ describe("ChangeCoordinator", () => {
           ...audit,
         }),
       ).resolves.toMatchObject({ replayed: true });
+    });
+  });
+
+  test("undoes a created file by moving it to recoverable Trash", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await coordinator.createFile({
+        operationId: "create-before-undo",
+        path: "created.md",
+        content: "created body\n",
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-created-file",
+        targetOperationId: "create-before-undo",
+        ...audit,
+      });
+      const replay = await coordinator.undoOperation({
+        operationId: "undo-created-file",
+        targetOperationId: "create-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        operationId: "undo-created-file",
+        kind: "undo",
+        path: "created.md",
+        undoneOperationId: "create-before-undo",
+        trashId: expect.any(String),
+        replayed: false,
+      });
+      expect(replay).toMatchObject({
+        operationId: "undo-created-file",
+        undoneOperationId: "create-before-undo",
+        replayed: true,
+      });
+      expect(await Bun.file(join(vaultRoot, "created.md")).exists()).toBe(
+        false,
+      );
+      expect(await coordinator.listTrash()).toMatchObject({
+        items: [
+          {
+            trashId: undone.trashId,
+            originalPath: "created.md",
+            revision: revision(
+              "---\ncreated_at: 2026-08-28T01:02:03.000Z\nupdated_at: 2026-08-28T01:02:03.000Z\n---\ncreated body\n",
+            ),
+          },
+        ],
+      });
+      expect(ledger.getOperation("undo-created-file")?.state).toBe("completed");
+    });
+  });
+
+  test("keeps a copied inverse Trash owned by its parent Undo", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await coordinator.createFile({
+          operationId: "create-before-copied-undo",
+          path: "copied-undo.md",
+          content: "created\n",
+          ...audit,
+        });
+
+        await coordinator.undoOperation({
+          operationId: "copied-create-undo",
+          targetOperationId: "create-before-copied-undo",
+          ...audit,
+        });
+
+        expect(ledger.getOperation("copied-create-undo:inverse")).toMatchObject(
+          {
+            state: "completed",
+            payload: { batchParentOperationId: "copied-create-undo" },
+          },
+        );
+        await expect(
+          coordinator.undoOperation({
+            operationId: "undo-copied-inverse-trash",
+            targetOperationId: "copied-create-undo:inverse",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_not_undoable" });
+        expect(await Bun.file(join(vaultRoot, "copied-undo.md")).exists()).toBe(
+          false,
+        );
+      },
+      { forceTrashCopyFallback: true },
+    );
+  });
+
+  test("marks a parent Undo conflicted when its inverse conflicts", async () => {
+    let target = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        target = join(vaultRoot, "changed-during-undo.md");
+        await coordinator.createFile({
+          operationId: "create-before-conflicted-undo",
+          path: "changed-during-undo.md",
+          content: "created\n",
+          ...audit,
+        });
+
+        await expect(
+          coordinator.undoOperation({
+            operationId: "conflicted-create-undo",
+            targetOperationId: "create-before-conflicted-undo",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+
+        expect(ledger.getOperation("conflicted-create-undo")?.state).toBe(
+          "conflict",
+        );
+        expect(
+          ledger.getOperation("conflicted-create-undo:inverse")?.state,
+        ).toBe("conflict");
+        expect(await Bun.file(target).text()).toBe("external\n");
+      },
+      {
+        trashCommitBarrier: async () => {
+          await writeFile(target, "external\n");
+        },
+      },
+    );
+  });
+
+  test("undoes an unchanged created directory without deleting it", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await coordinator.createDirectory({
+        operationId: "create-directory-before-undo",
+        path: "created-directory",
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-created-directory",
+        targetOperationId: "create-directory-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        kind: "undo",
+        path: "created-directory",
+        undoneOperationId: "create-directory-before-undo",
+        trashId: expect.any(String),
+      });
+      expect(
+        await Bun.file(join(vaultRoot, "created-directory")).exists(),
+      ).toBe(false);
+      expect(await coordinator.listTrash()).toMatchObject({
+        items: [
+          {
+            trashId: undone.trashId,
+            originalPath: "created-directory",
+            type: "directory",
+          },
+        ],
+      });
+    });
+  });
+
+  test("rejects Undo when a created directory gained content", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await coordinator.createDirectory({
+        operationId: "create-directory-before-change",
+        path: "changed-directory",
+        ...audit,
+      });
+      await writeFile(
+        join(vaultRoot, "changed-directory", "external.txt"),
+        "external\n",
+      );
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-changed-directory",
+          targetOperationId: "create-directory-before-change",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "revision_conflict" });
+      expect(
+        await Bun.file(
+          join(vaultRoot, "changed-directory", "external.txt"),
+        ).text(),
+      ).toBe("external\n");
+      expect((await coordinator.listTrash()).items).toEqual([]);
+    });
+  });
+
+  test("does not claim content added while creating a directory", async () => {
+    let destination = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        destination = join(vaultRoot, "created-during-race");
+
+        await expect(
+          coordinator.createDirectory({
+            operationId: "create-directory-race",
+            path: "created-during-race",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+        expect(await Bun.file(join(destination, "external.txt")).text()).toBe(
+          "external\n",
+        );
+        expect(ledger.getOperation("create-directory-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        createDirectoryCommitBarrier: async () => {
+          await writeFile(join(destination, "external.txt"), "external\n");
+        },
+      },
+    );
+  });
+
+  test("undoes a duplicated file while preserving its source", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "source.txt"), "source\n");
+      await coordinator.duplicateEntry({
+        operationId: "duplicate-before-undo",
+        sourcePath: "source.txt",
+        destinationPath: "copy.txt",
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-duplicated-file",
+        targetOperationId: "duplicate-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        kind: "undo",
+        path: "copy.txt",
+        undoneOperationId: "duplicate-before-undo",
+        trashId: expect.any(String),
+      });
+      expect(await Bun.file(join(vaultRoot, "source.txt")).text()).toBe(
+        "source\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "copy.txt")).exists()).toBe(false);
+      expect(await coordinator.listTrash()).toMatchObject({
+        items: [
+          {
+            trashId: undone.trashId,
+            originalPath: "copy.txt",
+            revision: revision("source\n"),
+          },
+        ],
+      });
+    });
+  });
+
+  test("rejects Undo when a duplicated directory changed", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "source-directory"));
+      await writeFile(
+        join(vaultRoot, "source-directory", "source.txt"),
+        "source\n",
+      );
+      await coordinator.duplicateEntry({
+        operationId: "duplicate-directory-before-change",
+        sourcePath: "source-directory",
+        destinationPath: "copied-directory",
+        ...audit,
+      });
+      await writeFile(
+        join(vaultRoot, "copied-directory", "external.txt"),
+        "external\n",
+      );
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-changed-duplicate-directory",
+          targetOperationId: "duplicate-directory-before-change",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "revision_conflict" });
+      expect(
+        await Bun.file(
+          join(vaultRoot, "copied-directory", "external.txt"),
+        ).text(),
+      ).toBe("external\n");
+      expect((await coordinator.listTrash()).items).toEqual([]);
+    });
+  });
+
+  test("undoes a newly uploaded file by moving it to Trash", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      const bytes = new Uint8Array([0, 1, 2, 255]);
+      const uploaded = await coordinator.uploadFile({
+        operationId: "upload-before-undo",
+        path: "uploaded.bin",
+        content: bytes,
+        deduplicate: false,
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-uploaded-file",
+        targetOperationId: "upload-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        kind: "undo",
+        path: uploaded.path,
+        undoneOperationId: "upload-before-undo",
+        trashId: expect.any(String),
+      });
+      expect(await Bun.file(join(vaultRoot, uploaded.path)).exists()).toBe(
+        false,
+      );
+      expect(await coordinator.listTrash()).toMatchObject({
+        items: [
+          {
+            trashId: undone.trashId,
+            originalPath: uploaded.path,
+            revision: revision(bytes),
+          },
+        ],
+      });
+    });
+  });
+
+  test("does not Undo an upload that reused an existing asset", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const bytes = new Uint8Array([0, 1, 2, 255]);
+      await writeFile(join(vaultRoot, "existing.bin"), bytes);
+      const reused = await coordinator.uploadFile({
+        operationId: "reused-upload-before-undo",
+        path: "different.bin",
+        content: bytes,
+        ...audit,
+      });
+      expect(reused).toMatchObject({
+        path: "existing.bin",
+        warnings: ["asset_reused"],
+      });
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-reused-upload",
+          targetOperationId: "reused-upload-before-undo",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_not_undoable" });
+      expect(
+        new Uint8Array(await readFile(join(vaultRoot, "existing.bin"))),
+      ).toEqual(bytes);
+      expect((await coordinator.listTrash()).items).toEqual([]);
+      expect(ledger.getOperation("undo-reused-upload")).toBeUndefined();
+    });
+  });
+
+  test("undoes a Trash operation by restoring its entry", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "trashed.txt"), "trashed\n");
+      await coordinator.trashEntry({
+        operationId: "trash-before-undo",
+        path: "trashed.txt",
+        baseRevision: revision("trashed\n"),
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-trash",
+        targetOperationId: "trash-before-undo",
+        ...audit,
+      });
+      const replay = await coordinator.undoOperation({
+        operationId: "undo-trash",
+        targetOperationId: "trash-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        operationId: "undo-trash",
+        kind: "undo",
+        path: "trashed.txt",
+        destinationPath: "trashed.txt",
+        undoneOperationId: "trash-before-undo",
+        revision: revision("trashed\n"),
+        replayed: false,
+      });
+      expect(replay).toMatchObject({
+        operationId: "undo-trash",
+        undoneOperationId: "trash-before-undo",
+        replayed: true,
+      });
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-internal-restore",
+          targetOperationId: "undo-trash:inverse",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_not_undoable" });
+      expect(await Bun.file(join(vaultRoot, "trashed.txt")).text()).toBe(
+        "trashed\n",
+      );
+      expect((await coordinator.listTrash()).items).toEqual([]);
+    });
+  });
+
+  test("keeps a copied inverse Restore owned by its parent Undo", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "copied-restore.txt"), "restore\n");
+        await coordinator.trashEntry({
+          operationId: "trash-before-copied-restore",
+          path: "copied-restore.txt",
+          baseRevision: revision("restore\n"),
+          ...audit,
+        });
+
+        await coordinator.undoOperation({
+          operationId: "copied-trash-undo",
+          targetOperationId: "trash-before-copied-restore",
+          ...audit,
+        });
+
+        expect(ledger.getOperation("copied-trash-undo:inverse")).toMatchObject({
+          state: "completed",
+          payload: { batchParentOperationId: "copied-trash-undo" },
+        });
+        await expect(
+          coordinator.undoOperation({
+            operationId: "undo-copied-inverse-restore",
+            targetOperationId: "copied-trash-undo:inverse",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_not_undoable" });
+        expect(
+          await Bun.file(join(vaultRoot, "copied-restore.txt")).text(),
+        ).toBe("restore\n");
+      },
+      { forceRestoreCopyFallback: true },
+    );
+  });
+
+  test("undoes a Trash Restore by moving the restored entry back to Trash", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "restored.txt"), "restored\n");
+      const trashed = await coordinator.trashEntry({
+        operationId: "trash-before-restore-undo",
+        path: "restored.txt",
+        baseRevision: revision("restored\n"),
+        ...audit,
+      });
+      const restored = await coordinator.restoreTrash({
+        operationId: "restore-before-undo",
+        trashId: trashed.trashId ?? "",
+        baseRevision: trashed.revision ?? "",
+        destinationPath: "restored.txt",
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-restore",
+        targetOperationId: "restore-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        kind: "undo",
+        path: restored.destinationPath,
+        undoneOperationId: "restore-before-undo",
+        trashId: expect.any(String),
+        revision: restored.revision,
+      });
+      expect(await Bun.file(join(vaultRoot, "restored.txt")).exists()).toBe(
+        false,
+      );
+      expect(await coordinator.listTrash()).toMatchObject({
+        items: [
+          {
+            trashId: undone.trashId,
+            originalPath: "restored.txt",
+            revision: revision("restored\n"),
+          },
+        ],
+      });
     });
   });
 

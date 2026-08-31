@@ -55,7 +55,7 @@ describe("TrashPane", () => {
         undefined,
       ),
     );
-    expect(onRestored).toHaveBeenCalledWith("notes/note.md");
+    expect(onRestored).toHaveBeenCalledWith(restored("notes/note.md"));
   });
 
   test("asks for an alternate path when the original path is occupied", async () => {

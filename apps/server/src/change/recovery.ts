@@ -30,6 +30,7 @@ import {
   type StagedLinkUpdate,
   type StagedUndoMove,
 } from "./move-operation";
+import { parseStoredOperationUndo } from "./operation-undo";
 import { parseStoredBatchTrash } from "./trash-operation";
 
 export type RecoveryReport = {
@@ -38,6 +39,10 @@ export type RecoveryReport = {
   rolledBack: string[];
   conflicts: string[];
 };
+
+const EMPTY_DIRECTORY_TREE_REVISION = createHash("sha256")
+  .update("[]")
+  .digest("hex");
 
 type EntryState =
   | { kind: "missing" }
@@ -1360,6 +1365,111 @@ async function recoverUndo(
   (retried ? report.retried : report.finalized).push(operation.operationId);
 }
 
+async function recoverOperationUndo(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const metadata = parseStoredOperationUndo(operation.payload.operationUndo);
+  if (!metadata) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  let inverse = coordinator.ledger.getOperation(metadata.inverseOperationId);
+  if (!inverse) {
+    try {
+      if (
+        metadata.inverseKind === "trash" &&
+        operation.sourcePath &&
+        operation.baseRevision
+      ) {
+        await coordinator.trashOwnedEntry(
+          {
+            operationId: metadata.inverseOperationId,
+            actor: operation.actor,
+            client: operation.client,
+            path: operation.sourcePath,
+            baseRevision: operation.baseRevision,
+          },
+          operation.operationId,
+        );
+      } else if (
+        metadata.inverseKind === "restore" &&
+        operation.destinationPath &&
+        operation.baseRevision
+      ) {
+        const target = coordinator.ledger.getOperation(
+          metadata.targetOperationId,
+        );
+        const trashId = target?.result?.trashId;
+        if (typeof trashId !== "string") throw new Error("missing_trash_id");
+        await coordinator.restoreOwnedTrash(
+          {
+            operationId: metadata.inverseOperationId,
+            actor: operation.actor,
+            client: operation.client,
+            trashId,
+            baseRevision: operation.baseRevision,
+            destinationPath: operation.destinationPath,
+          },
+          operation.operationId,
+        );
+      } else {
+        throw new Error("invalid_operation_undo");
+      }
+      inverse = coordinator.ledger.getOperation(metadata.inverseOperationId);
+    } catch {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+  }
+  if (inverse?.state === "rolled_back") {
+    coordinator.ledger.markRolledBack(operation.operationId);
+    report.rolledBack.push(operation.operationId);
+    return;
+  }
+  if (inverse?.state !== "completed" || !inverse.result) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const result = {
+    ...metadata.result,
+    operationId: operation.operationId,
+    kind: "undo",
+    undoneOperationId: metadata.targetOperationId,
+    replayed: false,
+    warnings: Array.isArray(inverse.result.warnings)
+      ? inverse.result.warnings
+      : [],
+    ...(metadata.inverseKind === "trash"
+      ? {
+          trashId: inverse.result.trashId,
+          originalPath: inverse.result.originalPath,
+          revision: inverse.result.revision,
+          updatedAt: inverse.result.updatedAt,
+        }
+      : {
+          destinationPath: inverse.result.destinationPath,
+          revision: inverse.result.revision,
+          updatedAt: inverse.result.updatedAt,
+        }),
+  };
+  coordinator.ledger.updatePendingPayload(operation.operationId, {
+    ...operation.payload,
+    operationUndo: {
+      ...metadata,
+      version: 1,
+      phase: "inverse_complete",
+      result,
+    },
+  });
+  coordinator.ledger.complete(operation.operationId, result);
+  report.finalized.push(operation.operationId);
+}
+
 async function recoverDirectory(
   coordinator: ChangeCoordinator,
   operation: StoredOperation,
@@ -1376,7 +1486,21 @@ async function recoverDirectory(
   );
   const state = await entryState(destination);
   if (state.kind === "directory") {
-    finalize(coordinator, operation);
+    const revision = await directoryTreeRevision(destination);
+    if (revision !== EMPTY_DIRECTORY_TREE_REVISION) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+    const result = {
+      ...resultFor(operation),
+      revision,
+    };
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      result,
+    });
+    coordinator.ledger.complete(operation.operationId, result);
     report.finalized.push(operation.operationId);
   } else if (state.kind === "missing") {
     coordinator.ledger.markRolledBack(operation.operationId);
@@ -2503,10 +2627,12 @@ export async function recoverPendingChanges(
     const leftParent =
       left.kind === "batch_move" ||
       left.kind === "batch_trash" ||
+      Boolean(parseStoredOperationUndo(left.payload.operationUndo)) ||
       Boolean(parseStoredBatchUndo(left.payload.batchUndo));
     const rightParent =
       right.kind === "batch_move" ||
       right.kind === "batch_trash" ||
+      Boolean(parseStoredOperationUndo(right.payload.operationUndo)) ||
       Boolean(parseStoredBatchUndo(right.payload.batchUndo));
     return Number(leftParent) - Number(rightParent);
   });
@@ -2533,6 +2659,13 @@ export async function recoverPendingChanges(
         parseStoredBatchUndo(operation.payload.batchUndo)
       ) {
         await recoverBatchUndo(coordinator, operation, report);
+        continue;
+      }
+      if (
+        operation.kind === "undo" &&
+        parseStoredOperationUndo(operation.payload.operationUndo)
+      ) {
+        await recoverOperationUndo(coordinator, operation, report);
         continue;
       }
       if (operation.kind === "undo") {

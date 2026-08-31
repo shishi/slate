@@ -199,14 +199,20 @@ describe("App", () => {
 
   test("opens Trash from the Explorer header and restores its selected item", async () => {
     let restored = false;
+    let restoreOperationId = "";
     const restoreTrash = vi.fn(async (request) => {
       restored = true;
+      restoreOperationId = request.operationId;
       return operationResult(
         request.operationId,
         "restore",
         request.destinationPath ?? "deleted.md",
       );
     });
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "deleted.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
     const api = createApi({
       getTree: async () => ({
         entries: restored
@@ -231,6 +237,7 @@ describe("App", () => {
         ],
       }),
       restoreTrash,
+      undoOperation,
     });
 
     render(<App api={api} />);
@@ -255,6 +262,13 @@ describe("App", () => {
       expect(screen.getByRole("heading", { name: "Explorer" })).toBeVisible(),
     );
     expect(screen.getByRole("treeitem", { name: "deleted.md" })).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({ targetOperationId: restoreOperationId }),
+    );
   });
 
   test("persists ordered pinned tabs, the active file, recency, and source scroll", async () => {
@@ -2132,8 +2146,243 @@ describe("App", () => {
     ).toBe(5);
   });
 
+  test("offers operation Undo after creating a file and refreshes Explorer", async () => {
+    const creates: Parameters<BrowserApi["createFile"]>[0][] = [];
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "notes/new.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    const getTree = vi.fn(async () => tree);
+    render(
+      <App
+        api={createApi({
+          createFile: async (request) => {
+            creates.push(request);
+            return operationResult(
+              request.operationId,
+              "create_file",
+              request.path,
+            );
+          },
+          getTree,
+          undoOperation,
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルを作成",
+      }),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+      { target: { value: "notes/new.md" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await waitFor(() => expect(creates).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: creates[0]?.operationId,
+      }),
+    );
+    expect(getTree).toHaveBeenCalledTimes(3);
+  });
+
+  test("reports a completed file Undo when only the Explorer refresh fails", async () => {
+    let treeReads = 0;
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "notes/new.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    render(
+      <App
+        api={createApi({
+          createFile: async (request) =>
+            operationResult(request.operationId, "create_file", request.path),
+          getTree: async () => {
+            treeReads += 1;
+            if (treeReads === 3) throw new Error("tree refresh failed");
+            return tree;
+          },
+          undoOperation,
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルを作成",
+      }),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+      { target: { value: "notes/new.md" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "ファイル操作は元に戻りましたが、Explorerを更新できませんでした。",
+    );
+    expect(
+      screen.queryByRole("button", { name: "ファイル操作を元に戻す" }),
+    ).toBeNull();
+  });
+
+  test("offers operation Undo after creating a directory", async () => {
+    const creates: Parameters<BrowserApi["createDirectory"]>[0][] = [];
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "notes/new-directory"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    render(
+      <App
+        api={createApi({
+          createDirectory: async (request) => {
+            creates.push(request);
+            return operationResult(
+              request.operationId,
+              "create_directory",
+              request.path,
+            );
+          },
+          undoOperation,
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ディレクトリを作成",
+      }),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいディレクトリのパス" }),
+      { target: { value: "notes/new-directory" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await waitFor(() => expect(creates).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: creates[0]?.operationId,
+      }),
+    );
+  });
+
+  test("offers operation Undo after duplicating an entry", async () => {
+    const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "copy.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    render(
+      <App
+        api={createApi({
+          duplicateEntry: async (request) => {
+            duplicates.push(request);
+            return operationResult(
+              request.operationId,
+              "duplicate",
+              request.destinationPath,
+            );
+          },
+          undoOperation,
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("note.md").getByRole("menuitem", { name: "複製" }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "複製先のパス" }), {
+      target: { value: "copy.md" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "複製" }));
+    await waitFor(() => expect(duplicates).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: duplicates[0]?.operationId,
+      }),
+    );
+  });
+
+  test("offers operation Undo after moving an entry to Trash", async () => {
+    const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "note.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    render(
+      <App
+        api={createApi({
+          trashEntry: async (request) => {
+            trashes.push(request);
+            return operationResult(request.operationId, "trash", request.path);
+          },
+          undoOperation,
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("note.md").getByRole("menuitem", {
+        name: "Trashへ移動",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    await waitFor(() => expect(trashes).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: trashes[0]?.operationId,
+      }),
+    );
+  });
+
   test("uploads Explorer files into the chosen directory with portable names", async () => {
     const uploads: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0][] = [];
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "notes/memo.txt"),
+      undoneOperationId: request.targetOperationId,
+    }));
     let treeReads = 0;
     const api = createApi({
       getTree: async () => {
@@ -2149,6 +2398,7 @@ describe("App", () => {
           "uploaded",
         );
       },
+      undoOperation,
     });
     render(<App api={api} />);
     await settleEffects();
@@ -2186,6 +2436,18 @@ describe("App", () => {
     expect(
       screen.getByText("notes に2件のファイルをアップロードしました。"),
     ).toBeVisible();
+    expect(
+      screen.getByText("元に戻せる操作: アップロード — notes/memo.txt"),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: uploads.at(-1)?.operationId,
+      }),
+    );
   });
 
   test("replaces stale Explorer upload feedback on each attempt", async () => {
