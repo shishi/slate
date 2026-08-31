@@ -31,8 +31,10 @@ import type { Ledger, OperationKind, StoredOperation } from "../storage/ledger";
 import type { ReferenceSource } from "../vault/asset-references";
 import {
   type DocumentLinkMovePlan,
+  type DocumentLinkMovesPlan,
   type LinkRewrite,
   planDocumentLinkMove,
+  planDocumentLinkMoves,
   UnsafeWikiTargetError,
 } from "../vault/link-maintenance";
 import { isMarkdownPath } from "../vault/markdown-path";
@@ -43,16 +45,28 @@ import {
   AtomicWriteCommittedError,
   CopyEntryError,
   copyEntryDurable,
+  type DirectoryTreeSnapshotEntry,
   directoryTreeRevision,
+  directoryTreeSnapshot,
   hashOpenFile,
   renameNoReplaceAndSync,
   syncDirectory,
   trashDirectoryRevision,
   writeAtomicFile,
 } from "./atomic-file";
-import { parseStagedLinkMove, type StagedLinkUpdate } from "./move-operation";
+import {
+  completedBatchMoveRevisions,
+  parseStagedLinkMove,
+  parseStagedUndoMove,
+  parseStoredBatchMove,
+  parseStoredBatchUndo,
+  type StagedLinkUpdate,
+  type StoredBatchUndo,
+} from "./move-operation";
 
 export type ChangeErrorCode =
+  | "batch_move_partial"
+  | "batch_undo_partial"
   | "destination_exists"
   | "confirmation_expired"
   | "confirmation_invalid"
@@ -129,6 +143,34 @@ export type MovePreview = {
   totalOccurrences: number;
 };
 
+export type BatchMoveItem = {
+  sourcePath: string;
+  destinationPath: string;
+  baseRevision?: string;
+};
+
+export type BatchMoveInput = AuditInput & {
+  moves: BatchMoveItem[];
+  confirmationId?: string;
+};
+
+export type BatchMovePreviewInput = Omit<
+  BatchMoveInput,
+  "operationId" | "confirmationId"
+>;
+
+export type BatchMovePreview = {
+  confirmationId: string;
+  expiresAt: string;
+  moves: BatchMoveItem[];
+  files: Array<{
+    path: string;
+    movedPath: string;
+    rewrites: LinkRewrite[];
+  }>;
+  totalOccurrences: number;
+};
+
 export type DuplicateEntryInput = AuditInput & {
   sourcePath: string;
   destinationPath: string;
@@ -167,6 +209,7 @@ type MutationRequest =
   | { kind: "upload"; input: UploadFileInput }
   | { kind: "create_directory"; input: CreateDirectoryInput }
   | { kind: "move"; input: MoveEntryInput }
+  | { kind: "batch_move"; input: BatchMoveInput }
   | { kind: "undo"; input: UndoOperationInput }
   | { kind: "duplicate"; input: DuplicateEntryInput }
   | { kind: "trash"; input: TrashEntryInput }
@@ -189,6 +232,7 @@ export type ChangeResult = Record<string, unknown> & {
   updatedLinkOccurrences?: number;
   updatedLinks?: Array<{ path: string; revision: string }>;
   undoneOperationId?: string;
+  movedEntries?: BatchMoveItem[];
 };
 
 type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
@@ -200,6 +244,17 @@ type PreparedMovePlan = {
   fingerprint: string;
   sourceRevision?: string;
   linkPlan: DocumentLinkMovePlan;
+  files: PreparedLinkRewrite[];
+  entrySnapshot: Array<readonly ["directory" | "file", string]>;
+  markdownSnapshot: Array<readonly [string, string]>;
+};
+
+type PreparedBatchMovePlan = {
+  fingerprint: string;
+  moves: BatchMoveItem[];
+  sourceRevisions: Array<readonly [string, string]>;
+  sourceTreeEntries: Array<DirectoryTreeSnapshotEntry[] | null>;
+  linkPlan: DocumentLinkMovesPlan;
   files: PreparedLinkRewrite[];
   entrySnapshot: Array<readonly ["directory" | "file", string]>;
   markdownSnapshot: Array<readonly [string, string]>;
@@ -218,6 +273,14 @@ type MoveConfirmation = {
   expiresAtMs: number;
 };
 
+type BatchMoveConfirmation = {
+  actor: string;
+  client: string;
+  moves: BatchMoveItem[];
+  fingerprint: string;
+  expiresAtMs: number;
+};
+
 export type ChangeCoordinatorOptions = {
   vaultRoot: string;
   stateRoot: string;
@@ -232,6 +295,9 @@ export type ChangeCoordinatorOptions = {
   moveAfterCommitBarrier?: () => Promise<void>;
   moveLinksStagedBarrier?: () => Promise<void>;
   moveLinkWriteBarrier?: (index: number) => Promise<void>;
+  moveSnapshotValidationBarrier?: () => Promise<void>;
+  batchMoveChildrenCompletedBarrier?: () => Promise<void>;
+  batchUndoChildCompletedBarrier?: (index: number) => Promise<void>;
   linkDestinationReplacedBarrier?: (
     kind: "move" | "undo",
     index: number,
@@ -337,6 +403,12 @@ function requestFingerprint(request: MutationRequest): string {
         ["sourcePath", "string", input.sourcePath],
         ["destinationPath", "string", input.destinationPath],
         ["baseRevision", "string|null", input.baseRevision ?? null],
+        ["confirmationId", "string|null", input.confirmationId ?? null],
+      );
+      break;
+    case "batch_move":
+      fields.push(
+        ["moves", "string", JSON.stringify(input.moves)],
         ["confirmationId", "string|null", input.confirmationId ?? null],
       );
       break;
@@ -582,6 +654,11 @@ export class ChangeCoordinator {
   private readonly moveAfterCommitBarrier?: () => Promise<void>;
   private readonly moveLinksStagedBarrier?: () => Promise<void>;
   private readonly moveLinkWriteBarrier?: (index: number) => Promise<void>;
+  private readonly moveSnapshotValidationBarrier?: () => Promise<void>;
+  private readonly batchMoveChildrenCompletedBarrier?: () => Promise<void>;
+  private readonly batchUndoChildCompletedBarrier?: (
+    index: number,
+  ) => Promise<void>;
   private readonly linkDestinationReplacedBarrier?: (
     kind: "move" | "undo",
     index: number,
@@ -599,6 +676,10 @@ export class ChangeCoordinator {
   private readonly duplicateCommitBarrier?: () => Promise<void>;
   private readonly duplicateDestinationOwnedBarrier?: () => Promise<void>;
   private readonly moveConfirmations = new Map<string, MoveConfirmation>();
+  private readonly batchMoveConfirmations = new Map<
+    string,
+    BatchMoveConfirmation
+  >();
   private mutationTail: Promise<void> = Promise.resolve();
 
   constructor(options: ChangeCoordinatorOptions) {
@@ -618,6 +699,11 @@ export class ChangeCoordinator {
     this.moveAfterCommitBarrier = options.moveAfterCommitBarrier;
     this.moveLinksStagedBarrier = options.moveLinksStagedBarrier;
     this.moveLinkWriteBarrier = options.moveLinkWriteBarrier;
+    this.moveSnapshotValidationBarrier = options.moveSnapshotValidationBarrier;
+    this.batchMoveChildrenCompletedBarrier =
+      options.batchMoveChildrenCompletedBarrier;
+    this.batchUndoChildCompletedBarrier =
+      options.batchUndoChildCompletedBarrier;
     this.linkDestinationReplacedBarrier =
       options.linkDestinationReplacedBarrier;
     this.recoveryLinkWriteBarrier = options.recoveryLinkWriteBarrier;
@@ -650,6 +736,44 @@ export class ChangeCoordinator {
 
   async moveEntry(input: MoveEntryInput): Promise<ChangeResult> {
     return this.runMutation(() => this.moveEntryLocked(input));
+  }
+
+  async moveEntries(input: BatchMoveInput): Promise<ChangeResult> {
+    return this.runMutation(() => this.moveEntriesLocked(input));
+  }
+
+  async previewMoveEntries(
+    input: BatchMovePreviewInput,
+  ): Promise<BatchMovePreview> {
+    return this.runMutation(async () => {
+      const prepared = await this.prepareBatchMovePlan(input);
+      const currentTimeMs = this.now().getTime();
+      for (const [id, confirmation] of this.batchMoveConfirmations) {
+        if (currentTimeMs >= confirmation.expiresAtMs) {
+          this.batchMoveConfirmations.delete(id);
+        }
+      }
+      const confirmationId = randomUUID();
+      const expiresAtMs = currentTimeMs + 5 * 60 * 1_000;
+      this.batchMoveConfirmations.set(confirmationId, {
+        actor: input.actor,
+        client: input.client,
+        moves: prepared.moves,
+        fingerprint: prepared.fingerprint,
+        expiresAtMs,
+      });
+      return {
+        confirmationId,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        moves: prepared.moves,
+        files: prepared.linkPlan.files.map(({ path, movedPath, rewrites }) => ({
+          path,
+          movedPath,
+          rewrites,
+        })),
+        totalOccurrences: prepared.linkPlan.totalOccurrences,
+      };
+    });
   }
 
   async previewMove(input: MovePreviewInput): Promise<MovePreview> {
@@ -714,6 +838,24 @@ export class ChangeCoordinator {
 
   async undoOperation(input: UndoOperationInput): Promise<ChangeResult> {
     return this.runMutation(() => this.undoOperationLocked(input));
+  }
+
+  async undoBatchChild(
+    input: UndoOperationInput,
+    batchParentOperationId: string,
+  ): Promise<ChangeResult> {
+    return this.runMutation(() =>
+      this.undoOperationLocked(input, batchParentOperationId),
+    );
+  }
+
+  async redoBatchUndoChild(
+    input: UndoOperationInput,
+    batchUndoOperationId: string,
+  ): Promise<ChangeResult> {
+    return this.runMutation(() =>
+      this.redoBatchUndoChildLocked(input, batchUndoOperationId),
+    );
   }
 
   async passRecoveryLinkWriteBarrier(
@@ -961,18 +1103,235 @@ export class ChangeCoordinator {
     });
   }
 
-  private async moveEntryLocked(input: MoveEntryInput): Promise<ChangeResult> {
+  private async moveEntriesLocked(
+    input: BatchMoveInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "batch_move", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    const confirmation = input.confirmationId
+      ? this.batchMoveConfirmations.get(input.confirmationId)
+      : undefined;
+    if (input.confirmationId) {
+      this.batchMoveConfirmations.delete(input.confirmationId);
+    }
+    if (!confirmation) {
+      throw new ChangeError(
+        input.confirmationId ? "confirmation_invalid" : "confirmation_required",
+      );
+    }
+    if (this.now().getTime() >= confirmation.expiresAtMs) {
+      throw new ChangeError("confirmation_expired");
+    }
+    const prepared = await this.prepareBatchMovePlan(input);
+    if (
+      confirmation.actor !== input.actor ||
+      confirmation.client !== input.client ||
+      JSON.stringify(confirmation.moves) !== JSON.stringify(prepared.moves)
+    ) {
+      throw new ChangeError("confirmation_invalid");
+    }
+    if (confirmation.fingerprint !== prepared.fingerprint) {
+      throw new ChangeError("confirmation_stale");
+    }
+    const childOperationIds = prepared.moves.map(
+      (_, index) => `${input.operationId}:move:${index}`,
+    );
+    for (const childOperationId of childOperationIds) {
+      this.assertNewOperation(childOperationId);
+    }
+    const observedAt = this.now().toISOString();
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "batch_move",
+      path: prepared.moves[0]?.destinationPath ?? "",
+      destinationPath: prepared.moves[0]?.destinationPath,
+      replayed: false,
+      warnings: [],
+      movedEntries: prepared.moves,
+      updatedLinkFiles: prepared.linkPlan.files.length,
+      updatedLinkOccurrences: prepared.linkPlan.totalOccurrences,
+    };
+    const batchMove = {
+      version: 1,
+      phase: "moves_pending",
+      moves: prepared.moves,
+      childOperationIds,
+      sourceTreeEntries: prepared.sourceTreeEntries,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "batch_move",
+      observedAt,
+      requestFingerprint: fingerprint,
+      payload: { result, batchMove },
+    });
+    const completed: string[] = [];
+    const warnings = new Set<string>();
+    try {
+      for (const [index, move] of prepared.moves.entries()) {
+        const childInput: MoveEntryInput = {
+          operationId: childOperationIds[index] ?? "",
+          actor: input.actor,
+          client: input.client,
+          sourcePath: move.sourcePath,
+          destinationPath: move.destinationPath,
+        };
+        const isLast = index === prepared.moves.length - 1;
+        const priorMoves = prepared.moves.slice(0, index);
+        const movePriorPath = (path: string) =>
+          priorMoves.reduce(
+            (currentPath, priorMove) =>
+              movedSnapshotPath(
+                currentPath,
+                priorMove.sourcePath,
+                priorMove.destinationPath,
+              ),
+            path,
+          );
+        const adjustedEntrySnapshot = prepared.entrySnapshot.map(
+          ([type, path]) => [type, movePriorPath(path)] as const,
+        );
+        const adjustedMarkdownSnapshot = prepared.markdownSnapshot.map(
+          ([path, revision]) => [movePriorPath(path), revision] as const,
+        );
+        let adjustedFiles: PreparedLinkRewrite[] = [];
+        if (isLast) {
+          const finalFiles = await Promise.all(
+            prepared.files.map(async (file) => {
+              const path = movePriorPath(file.path);
+              const current = await this.readEditable(path);
+              return {
+                ...file,
+                path,
+                movedPath: prepared.moves.reduce(
+                  (currentPath, batchMoveItem) =>
+                    movedSnapshotPath(
+                      currentPath,
+                      batchMoveItem.sourcePath,
+                      batchMoveItem.destinationPath,
+                    ),
+                  file.path,
+                ),
+                revision: current.revision,
+                format: current.format,
+              };
+            }),
+          );
+          adjustedFiles = finalFiles;
+        }
+        const childPrepared: PreparedMovePlan = {
+          fingerprint: prepared.fingerprint,
+          sourceRevision: prepared.sourceRevisions[index]?.[1],
+          linkPlan: {
+            sourcePath: move.sourcePath,
+            destinationPath: move.destinationPath,
+            files: adjustedFiles,
+            totalOccurrences: isLast ? prepared.linkPlan.totalOccurrences : 0,
+          },
+          files: adjustedFiles,
+          entrySnapshot: adjustedEntrySnapshot,
+          markdownSnapshot: adjustedMarkdownSnapshot,
+        };
+        const childResult = await this.moveEntryLocked(
+          childInput,
+          childPrepared,
+          {
+            skipPreparedSnapshotChecks: !isLast,
+            batchParentOperationId: input.operationId,
+          },
+        );
+        completed.push(childResult.operationId);
+        for (const warning of childResult.warnings) warnings.add(warning);
+      }
+    } catch (error) {
+      this.ledger.updatePendingPayload(input.operationId, {
+        result,
+        batchMove: { ...batchMove, phase: "rollback_pending" },
+      });
+      const failedChildOperationId = childOperationIds[completed.length];
+      const failedChild = failedChildOperationId
+        ? this.ledger.getOperation(failedChildOperationId)
+        : undefined;
+      let rolledBack =
+        failedChild === undefined || failedChild.state === "rolled_back";
+      const rollbackTargets =
+        failedChild?.state === "completed"
+          ? [...completed, failedChild.operationId]
+          : completed;
+      for (const targetOperationId of [...rollbackTargets].reverse()) {
+        const childIndex = childOperationIds.indexOf(targetOperationId);
+        try {
+          await this.undoOperationLocked(
+            {
+              operationId: `${input.operationId}:rollback:${childIndex}`,
+              actor: input.actor,
+              client: input.client,
+              targetOperationId,
+            },
+            input.operationId,
+          );
+        } catch {
+          rolledBack = false;
+        }
+      }
+      if (rolledBack) {
+        this.ledger.markRolledBack(input.operationId);
+        return toChangeError(error);
+      }
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_move_partial");
+    }
+    await this.batchMoveChildrenCompletedBarrier?.();
+    const updatedLinks: NonNullable<ChangeResult["updatedLinks"]> = [];
+    for (const path of prepared.linkPlan.files
+      .map((file) => file.movedPath)
+      .sort()) {
+      const current = await this.reader.readRaw(path);
+      updatedLinks.push({ path, revision: current.revision });
+    }
+    result.warnings = [...warnings];
+    result.updatedLinks = updatedLinks;
+    const storedBatchMove = parseStoredBatchMove(batchMove);
+    if (!storedBatchMove) throw new ChangeError("vault_unavailable");
+    const completedSourceRevisions = completedBatchMoveRevisions(
+      storedBatchMove,
+      childOperationIds.map((id) => this.ledger.getOperation(id)),
+    );
+    this.ledger.updatePendingPayload(input.operationId, {
+      result,
+      batchMove: {
+        ...batchMove,
+        phase: "moves_complete",
+        ...(completedSourceRevisions ? { completedSourceRevisions } : {}),
+      },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async moveEntryLocked(
+    input: MoveEntryInput,
+    confirmedPrepared?: PreparedMovePlan,
+    options: {
+      skipPreparedSnapshotChecks?: boolean;
+      batchParentOperationId?: string;
+    } = {},
+  ): Promise<ChangeResult> {
     const fingerprint = requestFingerprint({ kind: "move", input });
     const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const sourcePath = validateMutationPath(input.sourcePath);
     const destinationPath = validateMutationPath(input.destinationPath);
-    const prepared = await this.confirmMovePlan({
-      ...input,
-      sourcePath,
-      destinationPath,
-    });
+    const prepared =
+      confirmedPrepared ??
+      (await this.confirmMovePlan({
+        ...input,
+        sourcePath,
+        destinationPath,
+      }));
     const source = await this.resolveExisting(sourcePath);
     const sourceStatus = await lstat(source);
     if (
@@ -1010,7 +1369,9 @@ export class ChangeCoordinator {
         observedAt,
       );
       await this.moveLinksStagedBarrier?.();
-      await this.assertPreparedMoveSnapshot(prepared);
+      if (!options.skipPreparedSnapshotChecks) {
+        await this.assertPreparedMoveSnapshot(prepared);
+      }
     } catch (error) {
       await this.removeStagedLinkData(input.operationId);
       throw error;
@@ -1049,6 +1410,9 @@ export class ChangeCoordinator {
         result,
         sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
         linkMove,
+        ...(options.batchParentOperationId
+          ? { batchParentOperationId: options.batchParentOperationId }
+          : {}),
       },
     });
     let moved = false;
@@ -1068,32 +1432,42 @@ export class ChangeCoordinator {
         },
       });
       moved = true;
-      await this.assertPreparedMoveSnapshot(prepared, {
-        sourcePath,
-        destinationPath,
-        writtenLinks: [],
-      });
+      if (!options.skipPreparedSnapshotChecks) {
+        await this.assertPreparedMoveSnapshot(prepared, {
+          sourcePath,
+          destinationPath,
+          writtenLinks: [],
+        });
+      }
       this.ledger.updatePendingPayload(input.operationId, {
         result,
         sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
         linkMove: { ...linkMove, phase: "links_pending" },
+        ...(options.batchParentOperationId
+          ? { batchParentOperationId: options.batchParentOperationId }
+          : {}),
       });
       await this.writeStagedMovedLinks(
         stagedLinks,
         input.operationId,
         writtenLinks,
       );
-      await this.assertPreparedMoveSnapshot(prepared, {
-        sourcePath,
-        destinationPath,
-        writtenLinks,
-      });
+      if (!options.skipPreparedSnapshotChecks) {
+        await this.assertPreparedMoveSnapshot(prepared, {
+          sourcePath,
+          destinationPath,
+          writtenLinks,
+        });
+      }
     } catch (error) {
       if (moved) {
         this.ledger.updatePendingPayload(input.operationId, {
           result,
           sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
           linkMove: { ...linkMove, phase: "rollback_pending" },
+          ...(options.batchParentOperationId
+            ? { batchParentOperationId: options.batchParentOperationId }
+            : {}),
         });
         const rolledBack = await this.rollbackMovedLinks(
           writtenLinks,
@@ -1137,6 +1511,9 @@ export class ChangeCoordinator {
         phase: "links_complete",
         completedSourceRevision,
       },
+      ...(options.batchParentOperationId
+        ? { batchParentOperationId: options.batchParentOperationId }
+        : {}),
     });
     const revisions = new Map<
       string,
@@ -1200,12 +1577,23 @@ export class ChangeCoordinator {
 
   private async undoOperationLocked(
     input: UndoOperationInput,
+    authorizedBatchParentOperationId?: string,
   ): Promise<ChangeResult> {
     const fingerprint = requestFingerprint({ kind: "undo", input });
     const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const target = this.ledger.getOperation(input.targetOperationId);
+    const batchParentOperationId = target?.payload.batchParentOperationId;
+    if (
+      typeof batchParentOperationId === "string" &&
+      batchParentOperationId !== authorizedBatchParentOperationId
+    ) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    if (target?.state === "completed" && target.kind === "batch_move") {
+      return this.undoBatchMoveLocked(input, target, fingerprint);
+    }
     if (
       target?.state !== "completed" ||
       target.kind !== "move" ||
@@ -1395,6 +1783,401 @@ export class ChangeCoordinator {
     return result;
   }
 
+  private async assertMoveOperationUndoable(
+    target: StoredOperation,
+    expectedSourceRevision?: string,
+  ): Promise<void> {
+    if (
+      target.state !== "completed" ||
+      target.kind !== "move" ||
+      !target.sourcePath ||
+      !target.destinationPath
+    ) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const sourcePath = validateMutationPath(target.destinationPath);
+    const destinationPath = validateMutationPath(target.sourcePath);
+    const source = await this.resolveExisting(sourcePath);
+    const sourceStatus = await lstat(source);
+    await this.resolveNewDestination(destinationPath, source);
+    const storedLinkMove = parseStagedLinkMove(target.payload.linkMove);
+    const linkMove =
+      storedLinkMove ??
+      (target.intendedRevision
+        ? {
+            phase: "links_complete" as const,
+            files: [],
+            completedSourceRevision: target.intendedRevision,
+          }
+        : undefined);
+    if (!linkMove?.completedSourceRevision) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const currentSourceRevision = sourceStatus.isFile()
+      ? await hashFile(source)
+      : sourceStatus.isDirectory()
+        ? await directoryTreeRevision(source)
+        : undefined;
+    if (!currentSourceRevision) {
+      throw new ChangeError("unsupported_entry_type");
+    }
+    if (
+      currentSourceRevision !==
+      (expectedSourceRevision ?? linkMove.completedSourceRevision)
+    ) {
+      throw new ChangeError("revision_conflict");
+    }
+    for (const file of linkMove.files) {
+      const absolute = await resolveWriteSafePath(
+        this.vaultRoot,
+        file.movedPath,
+      );
+      if ((await hashFile(absolute)) !== file.afterRevision) {
+        throw new ChangeError("revision_conflict");
+      }
+      await this.readStagedBytes(file.beforeStatePath, file.beforeRevision);
+      await this.readStagedBytes(file.afterStatePath, file.afterRevision);
+    }
+  }
+
+  private async undoBatchMoveLocked(
+    input: UndoOperationInput,
+    target: StoredOperation,
+    fingerprint: string,
+  ): Promise<ChangeResult> {
+    const batch = parseStoredBatchMove(target.payload.batchMove);
+    if (
+      batch?.phase !== "moves_complete" ||
+      batch.completedSourceRevisions?.length !== batch.childOperationIds.length
+    ) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const childTargets = batch.childOperationIds.map((id) =>
+      this.ledger.getOperation(id),
+    );
+    if (childTargets.some((child) => !child)) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    for (const [index, child] of childTargets.entries()) {
+      await this.assertMoveOperationUndoable(
+        child as StoredOperation,
+        batch.completedSourceRevisions[index],
+      );
+    }
+    const childUndoOperationIds = batch.childOperationIds.map(
+      (_, index) => `${input.operationId}:undo:${index}`,
+    );
+    for (const childUndoOperationId of childUndoOperationIds) {
+      this.assertNewOperation(childUndoOperationId);
+    }
+    const reversedMoves = batch.moves.map((move) => ({
+      sourcePath: move.destinationPath,
+      destinationPath: move.sourcePath,
+    }));
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "undo",
+      path: batch.moves[0]?.sourcePath ?? "",
+      destinationPath: batch.moves[0]?.sourcePath,
+      originalPath: batch.moves[0]?.destinationPath,
+      undoneOperationId: target.operationId,
+      replayed: false,
+      warnings: [],
+      movedEntries: reversedMoves,
+      updatedLinkFiles: target.result?.updatedLinkFiles as number | undefined,
+      updatedLinkOccurrences: target.result?.updatedLinkOccurrences as
+        | number
+        | undefined,
+    };
+    const batchUndo = {
+      version: 1,
+      phase: "undos_pending",
+      targetOperationId: target.operationId,
+      childTargetOperationIds: batch.childOperationIds,
+      childUndoOperationIds,
+      result,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "undo",
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { batchUndo },
+    });
+    const warnings = new Set<string>();
+    const updatedLinks = new Map<string, string>();
+    try {
+      for (let index = childTargets.length - 1; index >= 0; index -= 1) {
+        const child = childTargets[index] as StoredOperation;
+        const childResult = await this.undoOperationLocked(
+          {
+            operationId: childUndoOperationIds[index] ?? "",
+            actor: input.actor,
+            client: input.client,
+            targetOperationId: child.operationId,
+          },
+          target.operationId,
+        );
+        for (const warning of childResult.warnings) warnings.add(warning);
+        for (const updated of childResult.updatedLinks ?? []) {
+          const finalPath = reversedMoves.reduce(
+            (path, move) =>
+              movedSnapshotPath(path, move.sourcePath, move.destinationPath),
+            updated.path,
+          );
+          updatedLinks.set(finalPath, updated.revision);
+        }
+        await this.batchUndoChildCompletedBarrier?.(index);
+      }
+    } catch (error) {
+      const rollingBack: StoredBatchUndo = {
+        ...batchUndo,
+        phase: "rollback_pending",
+      };
+      this.ledger.updatePendingPayload(input.operationId, {
+        batchUndo: { ...rollingBack, version: 1 },
+      });
+      const rolledBack = await this.rollbackCompletedBatchUndoChildren(
+        input,
+        rollingBack,
+      );
+      if (rolledBack) {
+        this.ledger.markRolledBack(input.operationId);
+        return toChangeError(error);
+      }
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_undo_partial");
+    }
+    result.warnings = [...warnings];
+    result.updatedLinks = [...updatedLinks]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([path, revision]) => ({ path, revision }));
+    this.ledger.updatePendingPayload(input.operationId, {
+      batchUndo: { ...batchUndo, phase: "undos_complete", result },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async redoBatchUndoChildLocked(
+    input: UndoOperationInput,
+    batchUndoOperationId: string,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "undo", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    const childUndo = this.ledger.getOperation(input.targetOperationId);
+    const completedUndo = childUndo
+      ? parseStagedUndoMove(childUndo.payload.undoMove)
+      : undefined;
+    const target = completedUndo
+      ? this.ledger.getOperation(completedUndo.targetOperationId)
+      : undefined;
+    if (
+      childUndo?.state !== "completed" ||
+      childUndo.kind !== "undo" ||
+      completedUndo?.phase !== "links_complete" ||
+      target?.state !== "completed" ||
+      target.kind !== "move" ||
+      !target.sourcePath ||
+      !target.destinationPath
+    ) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const sourcePath = validateMutationPath(target.sourcePath);
+    const destinationPath = validateMutationPath(target.destinationPath);
+    const source = await this.resolveExisting(sourcePath);
+    const sourceStatus = await lstat(source);
+    const destination = await this.resolveNewDestination(
+      destinationPath,
+      source,
+    );
+    const currentSourceRevision = sourceStatus.isFile()
+      ? await hashFile(source)
+      : sourceStatus.isDirectory()
+        ? await directoryTreeRevision(source)
+        : undefined;
+    if (!currentSourceRevision) {
+      throw new ChangeError("unsupported_entry_type");
+    }
+    const targetMove = parseStagedLinkMove(target.payload.linkMove);
+    if (
+      !targetMove?.sourceRevision ||
+      currentSourceRevision !== targetMove.sourceRevision
+    ) {
+      throw new ChangeError("revision_conflict");
+    }
+    const files = completedUndo.files.map((file) => ({
+      path: file.movedPath,
+      movedPath: file.path,
+      beforeRevision: file.afterRevision,
+      afterRevision: file.beforeRevision,
+      beforeStatePath: file.afterStatePath,
+      afterStatePath: file.beforeStatePath,
+      ...(file.warning ? { warning: file.warning } : {}),
+    }));
+    const staged = await Promise.all(
+      files.map(async (file) => {
+        const currentPath = await resolveWriteSafePath(
+          this.vaultRoot,
+          file.movedPath,
+        );
+        if ((await hashFile(currentPath)) !== file.afterRevision) {
+          throw new ChangeError("revision_conflict");
+        }
+        const [beforeBytes, afterBytes] = await Promise.all([
+          this.readStagedBytes(file.beforeStatePath, file.beforeRevision),
+          this.readStagedBytes(file.afterStatePath, file.afterRevision),
+        ]);
+        return { file, beforeBytes, afterBytes };
+      }),
+    );
+    const observedAt = this.now().toISOString();
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "undo",
+      path: destinationPath,
+      destinationPath,
+      originalPath: sourcePath,
+      undoneOperationId: childUndo.operationId,
+      revision: targetMove.completedSourceRevision,
+      replayed: false,
+      warnings: [],
+      updatedLinkFiles: files.length,
+      updatedLinkOccurrences: 0,
+    };
+    const undoMove = {
+      version: 1,
+      phase: "move_pending",
+      targetOperationId: childUndo.operationId,
+      completedSourceRevision: currentSourceRevision,
+      files,
+      result,
+      sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "undo",
+      sourcePath,
+      destinationPath,
+      baseRevision: currentSourceRevision,
+      intendedRevision: result.revision,
+      observedAt,
+      requestFingerprint: fingerprint,
+      payload: { undoMove, batchParentOperationId: batchUndoOperationId },
+    });
+    let moved = false;
+    const written: typeof staged = [];
+    try {
+      await renameNoReplaceAndSync(source, destination, {
+        expectedRevision: sourceStatus.isFile()
+          ? currentSourceRevision
+          : undefined,
+        expectedTreeRevision: sourceStatus.isDirectory()
+          ? currentSourceRevision
+          : undefined,
+        expectedSource: { dev: sourceStatus.dev, ino: sourceStatus.ino },
+      });
+      moved = true;
+      this.ledger.updatePendingPayload(input.operationId, {
+        undoMove: { ...undoMove, phase: "links_pending" },
+        batchParentOperationId: batchUndoOperationId,
+      });
+      for (const [index, item] of staged.entries()) {
+        const absolute = await resolveWriteSafePath(
+          this.vaultRoot,
+          item.file.path,
+        );
+        try {
+          await writeAtomicFile(
+            absolute,
+            join(
+              dirname(absolute),
+              `.slate-tmp-${operationToken(input.operationId)}-undo-${index}`,
+            ),
+            item.beforeBytes,
+            {
+              expectedRevision: item.file.afterRevision,
+              onDestinationReplaced: () =>
+                this.passLinkDestinationReplacedBarrier("undo", index, false),
+            },
+          );
+        } catch (error) {
+          if (error instanceof AtomicWriteCommittedError) written.push(item);
+          throw error;
+        }
+        written.push(item);
+      }
+    } catch (error) {
+      if (moved) {
+        this.ledger.updatePendingPayload(input.operationId, {
+          undoMove: { ...undoMove, phase: "rollback_pending" },
+          batchParentOperationId: batchUndoOperationId,
+        });
+        const rolledBack = await this.rollbackUndoMove(
+          written,
+          source,
+          destination,
+          input.operationId,
+        );
+        if (rolledBack) this.ledger.markRolledBack(input.operationId);
+        else this.ledger.markConflict(input.operationId);
+      }
+      return toChangeError(error);
+    }
+    result.updatedLinks = files.map((file) => ({
+      path: file.path,
+      revision: file.beforeRevision,
+    }));
+    this.ledger.updatePendingPayload(input.operationId, {
+      undoMove: { ...undoMove, phase: "links_complete" },
+      batchParentOperationId: batchUndoOperationId,
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async rollbackCompletedBatchUndoChildren(
+    input: Pick<UndoOperationInput, "operationId" | "actor" | "client">,
+    batchUndo: StoredBatchUndo,
+  ): Promise<boolean> {
+    let rolledBack = true;
+    for (const [
+      index,
+      childUndoOperationId,
+    ] of batchUndo.childUndoOperationIds.entries()) {
+      const childUndo = this.ledger.getOperation(childUndoOperationId);
+      if (!childUndo) continue;
+      if (childUndo.state === "rolled_back") continue;
+      if (childUndo.state !== "completed") {
+        rolledBack = false;
+        continue;
+      }
+      const rollbackOperationId = `${input.operationId}:rollback:${index}`;
+      const existingRollback = this.ledger.getOperation(rollbackOperationId);
+      if (existingRollback?.state === "completed") continue;
+      if (existingRollback) {
+        rolledBack = false;
+        continue;
+      }
+      try {
+        await this.redoBatchUndoChildLocked(
+          {
+            operationId: rollbackOperationId,
+            actor: input.actor,
+            client: input.client,
+            targetOperationId: childUndoOperationId,
+          },
+          input.operationId,
+        );
+      } catch {
+        rolledBack = false;
+      }
+    }
+    return rolledBack;
+  }
+
   private async readStagedBytes(
     path: string,
     revision: string,
@@ -1453,6 +2236,148 @@ export class ChangeCoordinator {
     } catch {
       return false;
     }
+  }
+
+  private async prepareBatchMovePlan(
+    input: BatchMovePreviewInput,
+  ): Promise<PreparedBatchMovePlan> {
+    if (!Array.isArray(input.moves) || input.moves.length < 1) {
+      throw new ChangeError("invalid_vault_path");
+    }
+    const moves = input.moves.map((move) => ({
+      sourcePath: validateMutationPath(move.sourcePath),
+      destinationPath: validateMutationPath(move.destinationPath),
+      ...(move.baseRevision ? { baseRevision: move.baseRevision } : {}),
+    }));
+    for (const [index, move] of moves.entries()) {
+      const sourceKey = move.sourcePath.toLocaleLowerCase("en-US");
+      const destinationKey = move.destinationPath.toLocaleLowerCase("en-US");
+      if (sourceKey === destinationKey) {
+        throw new ChangeError("invalid_vault_path");
+      }
+      for (const [otherIndex, other] of moves.entries()) {
+        if (index === otherIndex) continue;
+        const otherSourceKey = other.sourcePath.toLocaleLowerCase("en-US");
+        const otherDestinationKey =
+          other.destinationPath.toLocaleLowerCase("en-US");
+        if (
+          sourceKey === otherSourceKey ||
+          destinationKey === otherDestinationKey ||
+          isStrictDescendant(move.sourcePath, other.sourcePath) ||
+          isStrictDescendant(move.destinationPath, other.destinationPath) ||
+          isStrictDescendant(move.destinationPath, other.sourcePath) ||
+          destinationKey === otherSourceKey
+        ) {
+          throw new ChangeError("invalid_vault_path");
+        }
+      }
+    }
+
+    const sourceRevisions: Array<readonly [string, string]> = [];
+    const sourceTreeEntries: Array<DirectoryTreeSnapshotEntry[] | null> = [];
+    for (const move of moves) {
+      const source = await this.resolveExisting(move.sourcePath);
+      const status = await lstat(source);
+      if (
+        status.isDirectory() &&
+        isStrictDescendant(move.destinationPath, move.sourcePath)
+      ) {
+        throw new ChangeError("invalid_vault_path");
+      }
+      await this.resolveNewDestination(move.destinationPath, source);
+      let sourceRevision: string;
+      if (status.isFile()) {
+        sourceRevision = (await this.reader.readRaw(move.sourcePath)).revision;
+        sourceTreeEntries.push(null);
+        if (move.baseRevision && move.baseRevision !== sourceRevision) {
+          throw new ChangeError("revision_conflict");
+        }
+      } else if (status.isDirectory()) {
+        const snapshot = await directoryTreeSnapshot(source);
+        sourceRevision = snapshot.revision;
+        sourceTreeEntries.push(snapshot.entries);
+        if (move.baseRevision && move.baseRevision !== sourceRevision) {
+          throw new ChangeError("revision_conflict");
+        }
+      } else {
+        throw new ChangeError("unsupported_entry_type");
+      }
+      sourceRevisions.push([move.sourcePath, sourceRevision]);
+    }
+
+    const scanner = new VaultScanner(this.reader);
+    await scanner.start();
+    if (!scanner.referenceIndex().analysisComplete) {
+      throw new ChangeError("reference_analysis_incomplete");
+    }
+    const entries = await this.reader.listTree();
+    const existingPaths = new Set(
+      entries
+        .filter((entry) => entry.type === "file")
+        .map((entry) => entry.path),
+    );
+    const sources: ReferenceSource[] = [];
+    const markdownSnapshot: Array<readonly [string, string]> = [];
+    const metadata = new Map<
+      string,
+      { revision: string; format: TextFormat }
+    >();
+    for (const entry of entries) {
+      if (entry.type !== "file" || !isMarkdownPath(entry.path)) continue;
+      const file = await this.reader.read(entry.path);
+      if (file.kind !== "text") {
+        throw new ChangeError("reference_analysis_incomplete");
+      }
+      sources.push({
+        kind: "markdown",
+        path: entry.path,
+        source: file.content,
+      });
+      markdownSnapshot.push([entry.path, file.revision]);
+      metadata.set(entry.path, {
+        revision: file.revision,
+        format: {
+          encoding: file.encoding,
+          bom: file.bom,
+          newline: file.newline,
+        },
+      });
+    }
+    let linkPlan: DocumentLinkMovesPlan;
+    try {
+      linkPlan = planDocumentLinkMoves({ moves, existingPaths, sources });
+    } catch (error) {
+      if (error instanceof UnsafeWikiTargetError) {
+        throw new ChangeError("reference_analysis_incomplete");
+      }
+      throw error;
+    }
+    const files = linkPlan.files.map((file) => {
+      const details = metadata.get(file.path);
+      if (!details) throw new ChangeError("reference_analysis_incomplete");
+      return { ...file, ...details };
+    });
+    const fingerprint = createHash("sha256")
+      .update(
+        JSON.stringify([
+          "slate-batch-move-preview-v1",
+          moves,
+          sourceRevisions,
+          entries.map((entry) => [entry.type, entry.path]),
+          markdownSnapshot,
+        ]),
+      )
+      .digest("hex");
+    return {
+      fingerprint,
+      moves,
+      sourceRevisions,
+      sourceTreeEntries,
+      linkPlan,
+      files,
+      entrySnapshot: entries.map((entry) => [entry.type, entry.path]),
+      markdownSnapshot,
+    };
   }
 
   private async prepareMovePlan(
@@ -1573,6 +2498,7 @@ export class ChangeCoordinator {
       writtenLinks: readonly WrittenLinkUpdate[];
     },
   ): Promise<void> {
+    await this.moveSnapshotValidationBarrier?.();
     try {
       const entries = await this.reader.listTree();
       const compareSnapshotEntry = (
@@ -2569,6 +3495,14 @@ export class ChangeCoordinator {
     if (!operation) return undefined;
     if (operation.requestFingerprint !== fingerprint) {
       throw new ChangeError("operation_id_conflict");
+    }
+    if (operation.state === "conflict") {
+      if (operation.kind === "batch_move") {
+        throw new ChangeError("batch_move_partial");
+      }
+      if (parseStoredBatchUndo(operation.payload.batchUndo)) {
+        throw new ChangeError("batch_undo_partial");
+      }
     }
     if (operation.state === "pending") {
       throw new ChangeError("operation_pending");

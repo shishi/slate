@@ -737,10 +737,22 @@ export async function copyEntryDurable(
     : {};
 }
 
+export type DirectoryTreeSnapshotEntry = readonly [
+  string,
+  "directory" | "file",
+  string?,
+];
+
 async function directorySnapshotRevision(
   root: string,
   allowUnsupported: boolean,
-): Promise<{ revision: string; unsupported: boolean }> {
+): Promise<{
+  revision: string;
+  unsupported: boolean;
+  entries: Array<
+    readonly [string, "directory" | "file" | "symlink" | "unsupported", string?]
+  >;
+}> {
   const entries: Array<
     readonly [string, "directory" | "file" | "symlink" | "unsupported", string?]
   > = [];
@@ -821,11 +833,22 @@ async function directorySnapshotRevision(
       .update(JSON.stringify(entries))
       .digest("hex"),
     unsupported,
+    entries,
   };
 }
 
 export async function directoryTreeRevision(root: string): Promise<string> {
   return (await directorySnapshotRevision(root, false)).revision;
+}
+
+export async function directoryTreeSnapshot(
+  root: string,
+): Promise<{ revision: string; entries: DirectoryTreeSnapshotEntry[] }> {
+  const snapshot = await directorySnapshotRevision(root, false);
+  return {
+    revision: snapshot.revision,
+    entries: snapshot.entries as DirectoryTreeSnapshotEntry[],
+  };
 }
 
 export async function trashDirectoryRevision(

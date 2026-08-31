@@ -131,6 +131,21 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       files: [],
       totalOccurrences: 0,
     }),
+    moveEntries: async (request) => ({
+      operationId: request.operationId,
+      kind: "batch_move",
+      path: request.moves[0]?.destinationPath ?? "",
+      replayed: false,
+      warnings: [],
+      movedEntries: request.moves,
+    }),
+    previewMoveEntries: async (request) => ({
+      confirmationId: "00000000-0000-4000-8000-000000000004",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      moves: request.moves,
+      files: [],
+      totalOccurrences: 0,
+    }),
     duplicateEntry: async (request) => ({
       operationId: request.operationId,
       kind: "duplicate",

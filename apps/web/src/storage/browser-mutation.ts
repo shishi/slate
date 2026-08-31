@@ -7,6 +7,7 @@ import type {
   ReplicaRecord,
   SlateDatabase,
 } from "./database";
+import { moveIntentMoves } from "./database";
 import type { DraftSnapshot } from "./draft-queue";
 
 const mutationLockName = "slate-browser-mutation";
@@ -84,14 +85,13 @@ function resolveActiveMove(
   intent: MoveIntentRecord,
   path: string,
 ): MutationPathResolution | undefined {
-  if (
-    intent.status === "completed" ||
-    !isPathAtOrBelow(path, intent.sourcePath)
-  ) {
-    return undefined;
-  }
+  if (intent.status === "completed") return undefined;
+  const move = moveIntentMoves(intent).find(({ sourcePath }) =>
+    isPathAtOrBelow(path, sourcePath),
+  );
+  if (!move) return undefined;
   return {
-    path: movedPath(path, intent.sourcePath, intent.destinationPath),
+    path: movedPath(path, move.sourcePath, move.destinationPath),
     error: new MutationPathError(
       intent.status === "moving"
         ? "move_reconciliation_pending"

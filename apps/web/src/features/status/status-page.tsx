@@ -22,6 +22,11 @@ const available: readonly Capability[] = [
       "任意ディレクトリーへのアップロード、切り取り、コピー、貼り付け",
   },
   {
+    label: "Explorer batch operations",
+    description:
+      "キーボード・タッチ対応の複数選択、一括移動、一括ダウンロード、一括移動の操作単位Undo",
+  },
+  {
     label: "hidden-file default setting",
     description: "隠しファイルを既定表示し、端末設定で非表示にする",
   },
@@ -161,12 +166,17 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "move link maintenance",
     description:
-      "移動前の標準Markdown・wikiリンク影響確認、確認後の一括更新、クラッシュ復旧、対象が変わっていない場合の1段階Undo",
+      "単一・一括移動前の標準Markdown・wikiリンク影響確認、確認後の一括更新、クラッシュ復旧、対象が変わっていない場合の操作単位Undo",
   },
   {
     label: "Trash restore and manual purge",
     description:
       "元パス・別パスへの復元、競合時の復元先選択、確認付き完全削除。別ファイルシステムのコピー途中停止時は両方を保持して競合にする",
+  },
+  {
+    label: "online batch Trash",
+    description:
+      "1回の確認と確認できた途中失敗の補償復元に対応。応答喪失やタブ終了をまたぐサーバー側一括台帳は未実装",
   },
 ];
 
@@ -177,7 +187,8 @@ const planned: readonly Capability[] = [
   },
   {
     label: "advanced Explorer operations",
-    description: "複数選択、一括操作、一括ダウンロード、ファイル操作のUndo",
+    description:
+      "一括Trashのサーバー側クラッシュ復旧と、移動以外のファイル操作のUndo",
   },
   {
     label: "symlink entries",
@@ -196,7 +207,6 @@ const planned: readonly Capability[] = [
     label: "revision content store and UI",
     description: "旧内容を保持する履歴、差分、復元 UI",
   },
-  { label: "operation undo", description: "ファイル操作単位の Undo" },
   {
     label: "backup and safe migration",
     description: "整合バックアップ、dry-run 復元、安全な DB migration",

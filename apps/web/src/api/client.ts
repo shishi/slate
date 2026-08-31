@@ -10,6 +10,8 @@ import {
   postApiV1OperationsCreateFile,
   postApiV1OperationsDuplicate,
   postApiV1OperationsMove,
+  postApiV1OperationsMoveBatch,
+  postApiV1OperationsMoveBatchPreview,
   postApiV1OperationsMovePreview,
   postApiV1OperationsPurgeTrash,
   postApiV1OperationsRestoreTrash,
@@ -101,6 +103,20 @@ export const browserApi: BrowserApi = {
   previewMove: async (request) =>
     unwrap(
       await postApiV1OperationsMovePreview(request, sameOrigin, networkFetch),
+      200,
+    ),
+  moveEntries: async (request) =>
+    unwrap(
+      await postApiV1OperationsMoveBatch(request, sameOrigin, networkFetch),
+      200,
+    ),
+  previewMoveEntries: async (request) =>
+    unwrap(
+      await postApiV1OperationsMoveBatchPreview(
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
       200,
     ),
   duplicateEntry: async (request) =>

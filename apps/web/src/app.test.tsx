@@ -44,6 +44,7 @@ function operationResult(
     | "upload"
     | "create_directory"
     | "move"
+    | "batch_move"
     | "undo"
     | "duplicate"
     | "trash"
@@ -104,6 +105,21 @@ function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
       expiresAt: "2026-08-28T01:07:03.000Z",
       sourcePath: request.sourcePath,
       destinationPath: request.destinationPath,
+      files: [],
+      totalOccurrences: 0,
+    }),
+    moveEntries: async (request) => ({
+      ...operationResult(
+        request.operationId,
+        "batch_move",
+        request.moves[0]?.destinationPath ?? "",
+      ),
+      movedEntries: request.moves,
+    }),
+    previewMoveEntries: async (request) => ({
+      confirmationId: "00000000-0000-4000-8000-000000000004",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      moves: request.moves,
       files: [],
       totalOccurrences: 0,
     }),
@@ -209,7 +225,9 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Trashを開く" }));
 
     expect(await screen.findByRole("heading", { name: "Trash" })).toBeVisible();
-    expect(screen.queryByRole("treeitem", { name: "note.md" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByRole("treeitem", { name: "note.md" })).toBeNull(),
+    );
     const restoreButton = screen.getByRole("button", {
       name: "元の場所へ復元",
     });
@@ -2858,6 +2876,680 @@ describe("App", () => {
     });
     expect(previewMove).toHaveBeenCalledOnce();
     expect(screen.queryByRole("dialog", { name: "名前変更・移動" })).toBeNull();
+  });
+
+  test("moves a multi-selection into one directory", async () => {
+    const batches: Parameters<BrowserApi["moveEntries"]>[0][] = [];
+    const previewMoveEntries = vi.fn(async (request) => ({
+      confirmationId: "00000000-0000-4000-8000-000000000004",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      moves: request.moves,
+      files: [],
+      totalOccurrences: 0,
+    }));
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "note.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    const api = createApi({
+      previewMoveEntries,
+      undoOperation,
+      moveEntries: async (request) => {
+        batches.push(request);
+        return {
+          ...operationResult(
+            request.operationId,
+            "batch_move",
+            request.moves[0]?.destinationPath ?? "",
+          ),
+          movedEntries: request.moves,
+        };
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を移動" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      { target: { value: "archive" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
+
+    await waitFor(() => expect(batches).toHaveLength(1));
+    expect(previewMoveEntries).toHaveBeenCalledOnce();
+    expect(
+      batches[0]?.moves.map(({ sourcePath, destinationPath }) => [
+        sourcePath,
+        destinationPath,
+      ]),
+    ).toEqual([
+      ["note.md", "archive/note.md"],
+      ["notes/day.md", "archive/day.md"],
+    ]);
+    expect(batches[0]?.confirmationId).toBe(
+      "00000000-0000-4000-8000-000000000004",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "移動を元に戻す" }));
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({ targetOperationId: batches[0]?.operationId }),
+    );
+  });
+
+  test("refreshes the Explorer after a partial aggregate batch Undo", async () => {
+    const movedTree = {
+      entries: [
+        { path: "archive", type: "directory" as const, hidden: false },
+        {
+          path: "archive/note.md",
+          type: "file" as const,
+          hidden: false,
+          size: 10,
+        },
+        {
+          path: "archive/day.md",
+          type: "file" as const,
+          hidden: false,
+          size: 8,
+        },
+        { path: "notes", type: "directory" as const, hidden: false },
+      ],
+    };
+    const partialTree = {
+      entries: [
+        { path: "archive", type: "directory" as const, hidden: false },
+        {
+          path: "archive/day.md",
+          type: "file" as const,
+          hidden: false,
+          size: 8,
+        },
+        { path: "notes", type: "directory" as const, hidden: false },
+        {
+          path: "note.md",
+          type: "file" as const,
+          hidden: false,
+          size: 10,
+        },
+      ],
+    };
+    const getTree = vi
+      .fn<BrowserApi["getTree"]>()
+      .mockResolvedValueOnce(tree)
+      .mockResolvedValueOnce(movedTree)
+      .mockResolvedValue(partialTree);
+    const moveEntries = vi.fn(async (request) => ({
+      ...operationResult(
+        request.operationId,
+        "batch_move",
+        request.moves[0]?.destinationPath ?? "",
+      ),
+      movedEntries: request.moves,
+    }));
+    render(
+      <App
+        api={createApi({
+          getTree,
+          moveEntries,
+          undoOperation: async () => {
+            throw { code: "batch_undo_partial" };
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を移動" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      { target: { value: "archive" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
+    await waitFor(() => expect(moveEntries).toHaveBeenCalledOnce());
+    await waitFor(() => expect(getTree).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByRole("button", { name: "移動を元に戻す" }));
+
+    await waitFor(() => expect(getTree).toHaveBeenCalledTimes(3));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "一括移動のUndoが一部だけ完了しました。",
+    );
+    expect(screen.getByRole("treeitem", { name: "note.md" })).toBeVisible();
+    expect(
+      screen.getByRole("treeitem", { name: "day.md" }).parentElement
+        ?.parentElement,
+    ).toHaveAttribute("aria-label", "archive");
+  });
+
+  test("closes the active document when a partial batch Undo cannot refresh the tree", async () => {
+    const initialTree = {
+      entries: [
+        ...tree.entries,
+        { path: "index.md", type: "file" as const, hidden: false, size: 5 },
+      ],
+    };
+    const movedTree = {
+      entries: [
+        { path: "archive", type: "directory" as const, hidden: false },
+        {
+          path: "archive/note.md",
+          type: "file" as const,
+          hidden: false,
+          size: 10,
+        },
+        {
+          path: "archive/day.md",
+          type: "file" as const,
+          hidden: false,
+          size: 8,
+        },
+        { path: "notes", type: "directory" as const, hidden: false },
+        { path: "index.md", type: "file" as const, hidden: false, size: 5 },
+      ],
+    };
+    const getTree = vi
+      .fn<BrowserApi["getTree"]>()
+      .mockResolvedValueOnce(initialTree)
+      .mockResolvedValueOnce(movedTree)
+      .mockRejectedValue(new Error("offline"));
+    const moveEntries = vi.fn(async (request) => ({
+      ...operationResult(
+        request.operationId,
+        "batch_move",
+        request.moves[0]?.destinationPath ?? "",
+      ),
+      movedEntries: request.moves,
+    }));
+    render(
+      <App
+        api={createApi({
+          getTree,
+          moveEntries,
+          undoOperation: async () => {
+            throw { code: "batch_undo_partial" };
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+
+    const index = screen.getByRole("treeitem", { name: "index.md" });
+    fireEvent.click(index);
+    await screen.findByRole("textbox", { name: "ソースエディター" });
+    fireEvent.click(index, { ctrlKey: true });
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を移動" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      { target: { value: "archive" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
+    await waitFor(() => expect(getTree).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByRole("button", { name: "移動を元に戻す" }));
+
+    await waitFor(() => expect(getTree).toHaveBeenCalledTimes(3));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "一括移動のUndoが一部だけ完了しました。Explorerを更新できなかった",
+    );
+    expect(
+      screen.queryByRole("textbox", { name: "ソースエディター" }),
+    ).toBeNull();
+  });
+
+  test("leaves selected entries already in the batch destination in place", async () => {
+    const batches: Parameters<BrowserApi["moveEntries"]>[0][] = [];
+    const api = createApi({
+      moveEntries: async (request) => {
+        batches.push(request);
+        return {
+          ...operationResult(
+            request.operationId,
+            "batch_move",
+            request.moves[0]?.destinationPath ?? "",
+          ),
+          movedEntries: request.moves,
+        };
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を移動" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      { target: { value: "notes" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
+
+    await waitFor(() => expect(batches).toHaveLength(1));
+    expect(batches[0]?.moves).toEqual([
+      { sourcePath: "note.md", destinationPath: "notes/note.md" },
+    ]);
+  });
+
+  test("delegates batch rollback to the aggregate server operation", async () => {
+    const moveEntries = vi.fn(async () => {
+      throw new Error("move failed");
+    });
+    const undoOperation = vi.fn(async (request) =>
+      operationResult(request.operationId, "undo", "note.md"),
+    );
+    render(<App api={createApi({ moveEntries, undoOperation })} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を移動" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      { target: { value: "archive" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
+
+    await waitFor(() => expect(moveEntries).toHaveBeenCalledOnce());
+    expect(undoOperation).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "操作を完了できませんでした。",
+    );
+  });
+
+  test("refreshes the Explorer after a partial aggregate batch move", async () => {
+    const getTree = vi
+      .fn<BrowserApi["getTree"]>()
+      .mockResolvedValueOnce(tree)
+      .mockResolvedValue({
+        entries: [
+          { path: "archive", type: "directory", hidden: false },
+          {
+            path: "archive/note.md",
+            type: "file",
+            hidden: false,
+            size: 10,
+          },
+          { path: "notes", type: "directory", hidden: false },
+          {
+            path: "notes/day.md",
+            type: "file",
+            hidden: false,
+            size: 8,
+          },
+        ],
+      });
+    render(
+      <App
+        api={createApi({
+          getTree,
+          moveEntries: async () => {
+            throw { code: "batch_move_partial" };
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を移動" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      { target: { value: "archive" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
+
+    await waitFor(() => expect(getTree).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "一括移動の一部だけが完了し、元に戻せませんでした。",
+    );
+    await waitFor(() => {
+      const movedNote = screen.getByRole("treeitem", { name: "note.md" });
+      expect(movedNote.parentElement).toHaveAttribute("role", "group");
+      expect(movedNote.parentElement?.parentElement).toHaveAttribute(
+        "aria-label",
+        "archive",
+      );
+    });
+  });
+
+  test("reloads the active document after a partial aggregate batch move", async () => {
+    const initialTree = {
+      entries: [
+        ...tree.entries,
+        { path: "index.md", type: "file" as const, hidden: false, size: 5 },
+      ],
+    };
+    const partialTree = {
+      entries: [
+        { path: "archive", type: "directory" as const, hidden: false },
+        {
+          path: "archive/note.md",
+          type: "file" as const,
+          hidden: false,
+          size: 10,
+        },
+        { path: "notes", type: "directory" as const, hidden: false },
+        {
+          path: "notes/day.md",
+          type: "file" as const,
+          hidden: false,
+          size: 8,
+        },
+        { path: "index.md", type: "file" as const, hidden: false, size: 9 },
+      ],
+    };
+    const getTree = vi
+      .fn<BrowserApi["getTree"]>()
+      .mockResolvedValueOnce(initialTree)
+      .mockResolvedValue(partialTree);
+    let readCount = 0;
+    const readFile = vi.fn<BrowserApi["readFile"]>(async (path) => {
+      readCount += 1;
+      const content =
+        path === "index.md" && readCount > 1
+          ? "canonical links"
+          : "stale links";
+      return {
+        kind: "text",
+        content,
+        revision: `revision-${readCount}`,
+        size: content.length,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      };
+    });
+    render(
+      <App
+        api={createApi({
+          getTree,
+          readFile,
+          moveEntries: async () => {
+            throw { code: "batch_move_partial" };
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+
+    const index = screen.getByRole("treeitem", { name: "index.md" });
+    fireEvent.click(index);
+    await waitFor(() => expect(readFile).toHaveBeenCalledOnce());
+    const editor = await screen.findByRole("textbox", {
+      name: "ソースエディター",
+    });
+    expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+      "stale links",
+    );
+    fireEvent.click(index, { ctrlKey: true });
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を移動" },
+      ),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      { target: { value: "archive" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
+
+    await waitFor(() => expect(readFile).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+        "canonical links",
+      ),
+    );
+  });
+
+  test("moves a multi-selection to Trash after one confirmation", async () => {
+    const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];
+    const api = createApi({
+      trashEntry: async (request) => {
+        trashes.push(request);
+        return operationResult(request.operationId, "trash", request.path);
+      },
+    });
+    render(<App api={api} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目をTrashへ移動" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+    );
+
+    await waitFor(() => expect(trashes).toHaveLength(2));
+    expect(trashes.map(({ path }) => path)).toEqual([
+      "note.md",
+      "notes/day.md",
+    ]);
+  });
+
+  test("restores completed Trash entries when a later batch Trash fails", async () => {
+    const trashEntry = vi.fn(async (request) => {
+      if (trashEntry.mock.calls.length === 2) throw new Error("trash failed");
+      return {
+        ...operationResult(
+          request.operationId,
+          "trash",
+          request.path,
+          "trash-revision",
+        ),
+        trashId: "trash-first",
+        originalPath: request.path,
+      };
+    });
+    const restoreTrash = vi.fn(async (request) =>
+      operationResult(
+        request.operationId,
+        "restore",
+        request.destinationPath ?? "note.md",
+      ),
+    );
+    render(<App api={createApi({ trashEntry, restoreTrash })} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目をTrashへ移動" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+    );
+
+    await waitFor(() => expect(restoreTrash).toHaveBeenCalledOnce());
+    expect(restoreTrash).toHaveBeenCalledWith(
+      expect.objectContaining({
+        trashId: "trash-first",
+        baseRevision: "trash-revision",
+        destinationPath: "note.md",
+      }),
+    );
+  });
+
+  test("reports a partial batch Trash when compensating restore fails", async () => {
+    const trashEntry = vi.fn(async (request) => {
+      if (trashEntry.mock.calls.length === 2) throw new Error("trash failed");
+      return {
+        ...operationResult(
+          request.operationId,
+          "trash",
+          request.path,
+          "trash-revision",
+        ),
+        trashId: "trash-first",
+        originalPath: request.path,
+      };
+    });
+    const restoreTrash = vi.fn(async () => {
+      throw new Error("restore failed");
+    });
+    const getTree = vi
+      .fn<BrowserApi["getTree"]>()
+      .mockResolvedValueOnce(tree)
+      .mockResolvedValue({
+        entries: tree.entries.filter((entry) => entry.path !== "note.md"),
+      });
+    render(<App api={createApi({ getTree, trashEntry, restoreTrash })} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await screen.findByRole("textbox", { name: "ソースエディター" });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目をTrashへ移動" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+    );
+
+    await waitFor(() => expect(restoreTrash).toHaveBeenCalledOnce());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。",
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "note.md" })).toBeNull(),
+    );
+    expect(
+      screen.queryByRole("textbox", { name: "ソースエディター" }),
+    ).toBeNull();
+  });
+
+  test("downloads every file in a multi-selection", async () => {
+    const anchorClick = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    try {
+      render(<App api={createApi()} />);
+      await settleEffects();
+
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+        ctrlKey: true,
+      });
+      fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+        ctrlKey: true,
+      });
+      fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+      fireEvent.click(
+        within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+          "menuitem",
+          { name: "選択項目をダウンロード" },
+        ),
+      );
+
+      expect(anchorClick).toHaveBeenCalledTimes(2);
+      expect(
+        anchorClick.mock.instances.map((instance) =>
+          (instance as HTMLAnchorElement).getAttribute("href"),
+        ),
+      ).toEqual([
+        "/api/v1/content?path=note.md",
+        "/api/v1/content?path=notes%2Fday.md",
+      ]);
+    } finally {
+      anchorClick.mockRestore();
+    }
   });
 
   test("shows the original Explorer drop error when no operation dialog is open", async () => {

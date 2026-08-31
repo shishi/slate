@@ -229,6 +229,7 @@ export const OperationResultKind = {
   upload: "upload",
   create_directory: "create_directory",
   move: "move",
+  batch_move: "batch_move",
   undo: "undo",
   duplicate: "duplicate",
   trash: "trash",
@@ -240,6 +241,15 @@ export const OperationResultKind = {
 export type OperationResultUpdatedLinksItem = {
   path: string;
   revision: string;
+};
+
+export type OperationResultMovedEntriesItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+  /** @minLength 1 */
+  baseRevision?: string;
 };
 
 export interface OperationResult {
@@ -260,6 +270,7 @@ export interface OperationResult {
   updatedLinkOccurrences?: number;
   updatedLinks?: OperationResultUpdatedLinksItem[];
   undoneOperationId?: string;
+  movedEntries?: OperationResultMovedEntriesItem[];
 }
 
 export interface OperationErrorResponse {
@@ -362,6 +373,85 @@ export interface MovePreviewRequest {
   destinationPath: string;
   /** @minLength 1 */
   baseRevision?: string;
+}
+
+export type BatchMoveRequestMovesItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+  /** @minLength 1 */
+  baseRevision?: string;
+};
+
+export interface BatchMoveRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minItems 1 */
+  moves: BatchMoveRequestMovesItem[];
+  confirmationId?: string;
+}
+
+export type BatchMovePreviewResponseMovesItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+  /** @minLength 1 */
+  baseRevision?: string;
+};
+
+export type BatchMovePreviewResponseFilesItemRewritesItemKind =
+  (typeof BatchMovePreviewResponseFilesItemRewritesItemKind)[keyof typeof BatchMovePreviewResponseFilesItemRewritesItemKind];
+
+export const BatchMovePreviewResponseFilesItemRewritesItemKind = {
+  markdown: "markdown",
+  wiki: "wiki",
+} as const;
+
+export type BatchMovePreviewResponseFilesItemRewritesItem = {
+  kind: BatchMovePreviewResponseFilesItemRewritesItemKind;
+  oldTarget: string;
+  newTarget: string;
+  /** @exclusiveMinimum 0 */
+  occurrences: number;
+};
+
+export type BatchMovePreviewResponseFilesItem = {
+  path: string;
+  movedPath: string;
+  rewrites: BatchMovePreviewResponseFilesItemRewritesItem[];
+};
+
+export interface BatchMovePreviewResponse {
+  confirmationId: string;
+  expiresAt: string;
+  moves: BatchMovePreviewResponseMovesItem[];
+  files: BatchMovePreviewResponseFilesItem[];
+  /** @minimum 0 */
+  totalOccurrences: number;
+}
+
+export type BatchMovePreviewRequestMovesItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+  /** @minLength 1 */
+  baseRevision?: string;
+};
+
+export interface BatchMovePreviewRequest {
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minItems 1 */
+  moves: BatchMovePreviewRequestMovesItem[];
 }
 
 export interface DuplicateEntryRequest {
@@ -1516,6 +1606,195 @@ export const postApiV1OperationsMovePreview = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsMovePreviewResponse;
+};
+
+export type postApiV1OperationsMoveBatchResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsMoveBatchResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsMoveBatchResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsMoveBatchResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsMoveBatchResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsMoveBatchResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsMoveBatchResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsMoveBatchResponseSuccess =
+  postApiV1OperationsMoveBatchResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsMoveBatchResponseError = (
+  | postApiV1OperationsMoveBatchResponse400
+  | postApiV1OperationsMoveBatchResponse403
+  | postApiV1OperationsMoveBatchResponse404
+  | postApiV1OperationsMoveBatchResponse409
+  | postApiV1OperationsMoveBatchResponse500
+  | postApiV1OperationsMoveBatchResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsMoveBatchResponse =
+  | postApiV1OperationsMoveBatchResponseSuccess
+  | postApiV1OperationsMoveBatchResponseError;
+
+export const getPostApiV1OperationsMoveBatchUrl = () => {
+  return `/api/v1/operations/move-batch`;
+};
+
+export const postApiV1OperationsMoveBatch = async (
+  batchMoveRequest: BatchMoveRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsMoveBatchResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsMoveBatchUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(batchMoveRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsMoveBatchResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsMoveBatchResponse;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse200 = {
+  data: BatchMovePreviewResponse;
+  status: 200;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponseSuccess =
+  postApiV1OperationsMoveBatchPreviewResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsMoveBatchPreviewResponseError = (
+  | postApiV1OperationsMoveBatchPreviewResponse400
+  | postApiV1OperationsMoveBatchPreviewResponse403
+  | postApiV1OperationsMoveBatchPreviewResponse404
+  | postApiV1OperationsMoveBatchPreviewResponse409
+  | postApiV1OperationsMoveBatchPreviewResponse500
+  | postApiV1OperationsMoveBatchPreviewResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsMoveBatchPreviewResponse =
+  | postApiV1OperationsMoveBatchPreviewResponseSuccess
+  | postApiV1OperationsMoveBatchPreviewResponseError;
+
+export const getPostApiV1OperationsMoveBatchPreviewUrl = () => {
+  return `/api/v1/operations/move-batch-preview`;
+};
+
+export const postApiV1OperationsMoveBatchPreview = async (
+  batchMovePreviewRequest: BatchMovePreviewRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsMoveBatchPreviewResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsMoveBatchPreviewUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(batchMovePreviewRequest),
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsMoveBatchPreviewResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsMoveBatchPreviewResponse;
 };
 
 export type postApiV1OperationsDuplicateResponse200 = {

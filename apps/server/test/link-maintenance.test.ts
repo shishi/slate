@@ -1,5 +1,53 @@
 import { describe, expect, test } from "bun:test";
-import { planDocumentLinkMove } from "../src/vault/link-maintenance";
+import {
+  planDocumentLinkMove,
+  planDocumentLinkMoves,
+} from "../src/vault/link-maintenance";
+
+describe("planDocumentLinkMoves", () => {
+  test("plans multiple moves against one final Vault layout", () => {
+    const index = "[A](a.md) [B](b.md)";
+    const a = "[B](b.md)";
+    const b = "[A](a.md)";
+
+    const plan = planDocumentLinkMoves({
+      moves: [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ],
+      existingPaths: new Set(["index.md", "a.md", "b.md"]),
+      sources: [
+        { kind: "markdown", path: "index.md", source: index },
+        { kind: "markdown", path: "a.md", source: a },
+        { kind: "markdown", path: "b.md", source: b },
+      ],
+    });
+
+    expect(plan.files).toEqual([
+      {
+        path: "index.md",
+        movedPath: "index.md",
+        source: index,
+        rewrittenSource: "[A](archive/a.md) [B](archive/b.md)",
+        rewrites: [
+          {
+            kind: "markdown",
+            oldTarget: "a.md",
+            newTarget: "archive/a.md",
+            occurrences: 1,
+          },
+          {
+            kind: "markdown",
+            oldTarget: "b.md",
+            newTarget: "archive/b.md",
+            occurrences: 1,
+          },
+        ],
+      },
+    ]);
+    expect(plan.totalOccurrences).toBe(2);
+  });
+});
 
 describe("planDocumentLinkMove", () => {
   test("rewrites Markdown and wiki targets without changing titles, headings, or aliases", () => {

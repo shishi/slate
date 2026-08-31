@@ -38,9 +38,26 @@ export type DocumentLinkMovePlan = {
   totalOccurrences: number;
 };
 
+export type LinkMove = {
+  sourcePath: string;
+  destinationPath: string;
+};
+
+export type DocumentLinkMovesPlan = {
+  moves: LinkMove[];
+  files: LinkRewriteFile[];
+  totalOccurrences: number;
+};
+
 type PlanDocumentLinkMoveInput = {
   sourcePath: string;
   destinationPath: string;
+  existingPaths: ReadonlySet<string>;
+  sources: readonly ReferenceSource[];
+};
+
+type PlanDocumentLinkMovesInput = {
+  moves: readonly LinkMove[];
   existingPaths: ReadonlySet<string>;
   sources: readonly ReferenceSource[];
 };
@@ -49,9 +66,10 @@ function pathAtOrBelow(path: string, root: string): boolean {
   return path === root || path.startsWith(`${root}/`);
 }
 
-function movedPath(path: string, sourcePath: string, destinationPath: string) {
-  return pathAtOrBelow(path, sourcePath)
-    ? `${destinationPath}${path.slice(sourcePath.length)}`
+function movedPath(path: string, moves: readonly LinkMove[]) {
+  const move = moves.find(({ sourcePath }) => pathAtOrBelow(path, sourcePath));
+  return move
+    ? `${move.destinationPath}${path.slice(move.sourcePath.length)}`
     : path;
 }
 
@@ -179,13 +197,11 @@ function rewrittenWikiTarget(
   );
 }
 
-export function planDocumentLinkMove(
-  input: PlanDocumentLinkMoveInput,
-): DocumentLinkMovePlan {
+export function planDocumentLinkMoves(
+  input: PlanDocumentLinkMovesInput,
+): DocumentLinkMovesPlan {
   const existingAfter = new Set(
-    [...input.existingPaths].map((path) =>
-      movedPath(path, input.sourcePath, input.destinationPath),
-    ),
+    [...input.existingPaths].map((path) => movedPath(path, input.moves)),
   );
   const basenamesBefore = wikiBasenameIndex(input.existingPaths);
   const basenamesAfter = wikiBasenameIndex(existingAfter);
@@ -194,11 +210,7 @@ export function planDocumentLinkMove(
 
   for (const source of input.sources) {
     if (source.kind !== "markdown") continue;
-    const newSourcePath = movedPath(
-      source.path,
-      input.sourcePath,
-      input.destinationPath,
-    );
+    const newSourcePath = movedPath(source.path, input.moves);
     const replacements: Array<{
       start: number;
       end: number;
@@ -220,11 +232,7 @@ export function planDocumentLinkMove(
               input.existingPaths,
             );
       if (!oldTargetPath) continue;
-      const newTargetPath = movedPath(
-        oldTargetPath,
-        input.sourcePath,
-        input.destinationPath,
-      );
+      const newTargetPath = movedPath(oldTargetPath, input.moves);
       const unchangedTargetPath =
         occurrence.kind === "wiki"
           ? wikiTarget(
@@ -286,9 +294,29 @@ export function planDocumentLinkMove(
   }
 
   return {
-    sourcePath: input.sourcePath,
-    destinationPath: input.destinationPath,
+    moves: input.moves.map((move) => ({ ...move })),
     files,
     totalOccurrences,
+  };
+}
+
+export function planDocumentLinkMove(
+  input: PlanDocumentLinkMoveInput,
+): DocumentLinkMovePlan {
+  const plan = planDocumentLinkMoves({
+    moves: [
+      {
+        sourcePath: input.sourcePath,
+        destinationPath: input.destinationPath,
+      },
+    ],
+    existingPaths: input.existingPaths,
+    sources: input.sources,
+  });
+  return {
+    sourcePath: input.sourcePath,
+    destinationPath: input.destinationPath,
+    files: plan.files,
+    totalOccurrences: plan.totalOccurrences,
   };
 }

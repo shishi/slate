@@ -21,8 +21,11 @@ import {
 } from "./atomic-file";
 import type { ChangeCoordinator, ChangeResult } from "./change-coordinator";
 import {
+  completedBatchMoveRevisions,
   parseStagedLinkMove,
   parseStagedUndoMove,
+  parseStoredBatchMove,
+  parseStoredBatchUndo,
   type StagedLinkMove,
   type StagedLinkUpdate,
   type StagedUndoMove,
@@ -179,6 +182,67 @@ function resultFor(operation: StoredOperation): ChangeResult {
     revision: operation.intendedRevision,
     replayed: false,
     warnings: operation.warnings,
+  };
+}
+
+function aggregateChildResults(
+  base: Record<string, unknown>,
+  children: Array<StoredOperation | undefined>,
+): Record<string, unknown> {
+  const warnings = new Set<string>();
+  const updatedLinks = new Map<string, string>();
+  const collect = (result: Record<string, unknown> | undefined) => {
+    if (!result) return;
+    if (Array.isArray(result.warnings)) {
+      for (const warning of result.warnings) {
+        if (typeof warning === "string") warnings.add(warning);
+      }
+    }
+    if (Array.isArray(result.updatedLinks)) {
+      for (const value of result.updatedLinks) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          continue;
+        }
+        const { path, revision } = value as Record<string, unknown>;
+        if (typeof path === "string" && typeof revision === "string") {
+          updatedLinks.set(path, revision);
+        }
+      }
+    }
+  };
+  collect(base);
+  for (const child of children) collect(child?.result);
+  return {
+    ...base,
+    warnings: [...warnings],
+    updatedLinks: [...updatedLinks]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([path, revision]) => ({ path, revision })),
+  };
+}
+
+function remapResultUpdatedLinks(
+  result: Record<string, unknown>,
+  moves: Array<{ sourcePath: string; destinationPath: string }>,
+): Record<string, unknown> {
+  if (!Array.isArray(result.updatedLinks)) return result;
+  return {
+    ...result,
+    updatedLinks: result.updatedLinks.map((value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return value;
+      }
+      const link = value as Record<string, unknown>;
+      if (typeof link.path !== "string") return value;
+      return {
+        ...link,
+        path: moves.reduce(
+          (path, move) =>
+            recoveryMovedPath(path, move.sourcePath, move.destinationPath),
+          link.path,
+        ),
+      };
+    }),
   };
 }
 
@@ -2095,6 +2159,199 @@ async function recoverPurge(
   report.finalized.push(operation.operationId);
 }
 
+async function recoverBatchMove(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const batch = parseStoredBatchMove(operation.payload.batchMove);
+  if (!batch) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const children = batch.childOperationIds.map((id) =>
+    coordinator.ledger.getOperation(id),
+  );
+  if (
+    batch.phase !== "rollback_pending" &&
+    children.every((child) => child?.state === "completed")
+  ) {
+    const completedSourceRevisions = completedBatchMoveRevisions(
+      batch,
+      children,
+    );
+    const payload = {
+      ...operation.payload,
+      result: aggregateChildResults(resultFor(operation), children),
+      batchMove: {
+        ...batch,
+        phase: "moves_complete",
+        ...(completedSourceRevisions ? { completedSourceRevisions } : {}),
+        version: 1,
+      },
+    };
+    coordinator.ledger.updatePendingPayload(operation.operationId, payload);
+    finalize(coordinator, { ...operation, payload });
+    report.finalized.push(operation.operationId);
+    return;
+  }
+  let rollbackFailed = false;
+  const childConflict = children.some((child) => child?.state === "conflict");
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index];
+    if (child?.state !== "completed") continue;
+    const rollbackOperationId = `${operation.operationId}:rollback:${index}`;
+    const rollback = coordinator.ledger.getOperation(rollbackOperationId);
+    if (rollback?.state === "completed") continue;
+    if (rollback) {
+      rollbackFailed = true;
+      continue;
+    }
+    try {
+      await coordinator.undoBatchChild(
+        {
+          operationId: rollbackOperationId,
+          actor: operation.actor,
+          client: operation.client,
+          targetOperationId: child.operationId,
+        },
+        operation.operationId,
+      );
+    } catch {
+      rollbackFailed = true;
+    }
+  }
+  if (childConflict || rollbackFailed) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+  } else {
+    coordinator.ledger.markRolledBack(operation.operationId);
+    report.rolledBack.push(operation.operationId);
+  }
+}
+
+async function recoverBatchUndo(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const batchUndo = parseStoredBatchUndo(operation.payload.batchUndo);
+  if (!batchUndo) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const rollbackCompletedChildren = async (): Promise<void> => {
+    let rolledBack = true;
+    for (const [
+      index,
+      childUndoOperationId,
+    ] of batchUndo.childUndoOperationIds.entries()) {
+      const childUndo = coordinator.ledger.getOperation(childUndoOperationId);
+      if (!childUndo) continue;
+      if (childUndo.state === "rolled_back") continue;
+      if (childUndo.state !== "completed") {
+        rolledBack = false;
+        continue;
+      }
+      const rollbackOperationId = `${operation.operationId}:rollback:${index}`;
+      const rollback = coordinator.ledger.getOperation(rollbackOperationId);
+      if (rollback?.state === "completed") continue;
+      if (rollback) {
+        rolledBack = false;
+        continue;
+      }
+      try {
+        await coordinator.redoBatchUndoChild(
+          {
+            operationId: rollbackOperationId,
+            actor: operation.actor,
+            client: operation.client,
+            targetOperationId: childUndoOperationId,
+          },
+          operation.operationId,
+        );
+      } catch {
+        rolledBack = false;
+      }
+    }
+    if (rolledBack) {
+      coordinator.ledger.markRolledBack(operation.operationId);
+      report.rolledBack.push(operation.operationId);
+    } else {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+    }
+  };
+  if (batchUndo.phase === "rollback_pending") {
+    await rollbackCompletedChildren();
+    return;
+  }
+  for (
+    let index = batchUndo.childTargetOperationIds.length - 1;
+    index >= 0;
+    index -= 1
+  ) {
+    const operationId = batchUndo.childUndoOperationIds[index] ?? "";
+    const targetOperationId = batchUndo.childTargetOperationIds[index] ?? "";
+    const child = coordinator.ledger.getOperation(operationId);
+    if (child?.state === "completed") continue;
+    if (child) {
+      coordinator.ledger.updatePendingPayload(operation.operationId, {
+        ...operation.payload,
+        batchUndo: { ...batchUndo, version: 1, phase: "rollback_pending" },
+      });
+      await rollbackCompletedChildren();
+      return;
+    }
+    try {
+      const target = coordinator.ledger.getOperation(targetOperationId);
+      const batchParentOperationId = target?.payload.batchParentOperationId;
+      if (typeof batchParentOperationId !== "string") {
+        throw new Error("batch_child_owner_missing");
+      }
+      await coordinator.undoBatchChild(
+        {
+          operationId,
+          actor: operation.actor,
+          client: operation.client,
+          targetOperationId,
+        },
+        batchParentOperationId,
+      );
+    } catch {
+      coordinator.ledger.updatePendingPayload(operation.operationId, {
+        ...operation.payload,
+        batchUndo: { ...batchUndo, version: 1, phase: "rollback_pending" },
+      });
+      await rollbackCompletedChildren();
+      return;
+    }
+  }
+  const childUndos = batchUndo.childUndoOperationIds.map((id) =>
+    coordinator.ledger.getOperation(id),
+  );
+  const target = coordinator.ledger.getOperation(batchUndo.targetOperationId);
+  const targetBatch = target
+    ? parseStoredBatchMove(target.payload.batchMove)
+    : undefined;
+  const recoveredResult = aggregateChildResults(batchUndo.result, childUndos);
+  coordinator.ledger.complete(
+    operation.operationId,
+    targetBatch
+      ? remapResultUpdatedLinks(
+          recoveredResult,
+          targetBatch.moves.map((move) => ({
+            sourcePath: move.destinationPath,
+            destinationPath: move.sourcePath,
+          })),
+        )
+      : recoveredResult,
+  );
+  report.finalized.push(operation.operationId);
+}
+
 export async function recoverPendingChanges(
   coordinator: ChangeCoordinator,
 ): Promise<RecoveryReport> {
@@ -2105,14 +2362,34 @@ export async function recoverPendingChanges(
     conflicts: [],
   };
   await removeOrphanedLinkData(coordinator);
-  for (const operation of coordinator.ledger.listPending()) {
+  const pending = coordinator.ledger.listPending().sort((left, right) => {
+    const leftParent =
+      left.kind === "batch_move" ||
+      Boolean(parseStoredBatchUndo(left.payload.batchUndo));
+    const rightParent =
+      right.kind === "batch_move" ||
+      Boolean(parseStoredBatchUndo(right.payload.batchUndo));
+    return Number(leftParent) - Number(rightParent);
+  });
+  for (const operation of pending) {
     try {
+      if (operation.kind === "batch_move") {
+        await recoverBatchMove(coordinator, operation, report);
+        continue;
+      }
       if (operation.kind === "create_directory") {
         await recoverDirectory(coordinator, operation, report);
         continue;
       }
       if (operation.kind === "move") {
         await recoverMove(coordinator, operation, report);
+        continue;
+      }
+      if (
+        operation.kind === "undo" &&
+        parseStoredBatchUndo(operation.payload.batchUndo)
+      ) {
+        await recoverBatchUndo(coordinator, operation, report);
         continue;
       }
       if (operation.kind === "undo") {

@@ -9,6 +9,9 @@ import {
   useState,
 } from "react";
 import type {
+  BatchMovePreviewRequest,
+  BatchMovePreviewResponse,
+  BatchMoveRequest,
   CreateDirectoryRequest,
   CreateFileRequest,
   DocumentReferenceIndexResponse,
@@ -113,6 +116,10 @@ export type BrowserApi = {
   ) => Promise<OperationResult>;
   moveEntry: (request: MoveEntryRequest) => Promise<OperationResult>;
   previewMove: (request: MovePreviewRequest) => Promise<MovePreviewResponse>;
+  moveEntries: (request: BatchMoveRequest) => Promise<OperationResult>;
+  previewMoveEntries: (
+    request: BatchMovePreviewRequest,
+  ) => Promise<BatchMovePreviewResponse>;
   duplicateEntry: (request: DuplicateEntryRequest) => Promise<OperationResult>;
   trashEntry: (request: TrashEntryRequest) => Promise<OperationResult>;
   listTrash: () => Promise<TrashListResponse>;
@@ -140,12 +147,20 @@ type DocumentViewMode = "source" | "safe" | "split";
 type SwitcherMode = "commands" | "quick-open";
 type RightPaneView = "toc" | "orphan-assets" | "properties" | "links";
 
-type UndoableMove = {
-  operationId: string;
-  sourcePath: string;
-  destinationPath: string;
-  preview: MovePreviewResponse;
-};
+type UndoableMove =
+  | {
+      kind: "single";
+      operationId: string;
+      sourcePath: string;
+      destinationPath: string;
+      preview: MovePreviewResponse;
+    }
+  | {
+      kind: "batch";
+      operationId: string;
+      moves: BatchMovePreviewResponse["moves"];
+      preview: BatchMovePreviewResponse;
+    };
 
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
   "toc",
@@ -354,6 +369,12 @@ function operationTitle(operation: FileTreeOperation): string {
       return "内部リンクをコピー";
     case "download":
       return "ダウンロード";
+    case "batch_move":
+      return `${operation.sourcePaths.length}項目を移動`;
+    case "batch_trash":
+      return `${operation.paths.length}項目のTrashへの移動を確認`;
+    case "batch_download":
+      return `${operation.paths.length}項目をダウンロード`;
   }
 }
 
@@ -374,7 +395,18 @@ function initialOperationPath(operation: FileTreeOperation): string {
     return operation.sourcePath;
   }
   if (operation.kind === "paste") return operation.parentPath;
-  return operation.path;
+  if (operation.kind === "batch_move") {
+    return operation.destinationParentPath ?? "";
+  }
+  if (
+    operation.kind === "trash" ||
+    operation.kind === "copy_path" ||
+    operation.kind === "copy_internal_link" ||
+    operation.kind === "download"
+  ) {
+    return operation.path;
+  }
+  return "";
 }
 
 function isPathAtOrBelow(path: string, ancestor: string): boolean {
@@ -483,6 +515,8 @@ export function App({
   const [movePreview, setMovePreview] = useState<MovePreviewResponse | null>(
     null,
   );
+  const [batchMovePreview, setBatchMovePreview] =
+    useState<BatchMovePreviewResponse | null>(null);
   const [undoableMove, setUndoableMove] = useState<UndoableMove | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
   const [operationSubmitting, setOperationSubmitting] = useState(false);
@@ -1275,6 +1309,7 @@ export function App({
       setOperation(nextOperation);
       setOperationPath(initialOperationPath(nextOperation));
       setMovePreview(null);
+      setBatchMovePreview(null);
       setError(null);
     },
     [],
@@ -1380,6 +1415,13 @@ export function App({
       setNotice(`${nextOperation.path} のダウンロードを開始しました。`);
       return;
     }
+    if (nextOperation.kind === "batch_download") {
+      for (const path of nextOperation.paths) downloadFile(path);
+      setNotice(
+        `${nextOperation.paths.length}項目のダウンロードを開始しました。`,
+      );
+      return;
+    }
     orphanTrashPathRef.current = null;
     showOperation(nextOperation);
   };
@@ -1391,6 +1433,7 @@ export function App({
     setOperation(null);
     setOperationPath("");
     setMovePreview(null);
+    setBatchMovePreview(null);
     queueMicrotask(() => {
       if (returnFocus?.isConnected) returnFocus.focus();
     });
@@ -1446,6 +1489,7 @@ export function App({
         confirmationId: preview.confirmationId,
       });
       setUndoableMove({
+        kind: "single",
         operationId: result.operationId,
         sourcePath,
         destinationPath,
@@ -1527,46 +1571,78 @@ export function App({
         targetOperationId: undo.operationId,
       });
 
-      setWorkspace((current) =>
-        moveWorkspacePaths(current, undo.destinationPath, undo.sourcePath),
-      );
-      if (selected) {
-        const rewrittenActive = undo.preview.files.find(
-          (file) => file.movedPath === selected.path,
+      if (undo.kind === "batch") {
+        setWorkspace((current) =>
+          undo.moves.reduceRight(
+            (next, move) =>
+              moveWorkspacePaths(next, move.destinationPath, move.sourcePath),
+            current,
+          ),
         );
-        if (rewrittenActive) {
-          setDocument((current) =>
-            current ? { ...current, path: rewrittenActive.path } : current,
+        if (selected) {
+          const restoredPath = undo.moves.reduceRight(
+            (path, move) =>
+              isPathAtOrBelow(path, move.destinationPath)
+                ? movePath(path, move.destinationPath, move.sourcePath)
+                : path,
+            selected.path,
           );
           try {
-            const file = await api.readFile(rewrittenActive.path);
-            const refreshed = toOpenDocument(rewrittenActive.path, file);
+            const file = await api.readFile(restoredPath);
+            const refreshed = toOpenDocument(restoredPath, file);
             setDocument((current) =>
               current
-                ? {
-                    ...refreshed,
-                    sessionId: current.sessionId,
-                  }
+                ? { ...refreshed, sessionId: current.sessionId }
                 : current,
             );
           } catch {
             setError(
-              "移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
+              "一括移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
             );
           }
-        } else if (isPathAtOrBelow(selected.path, undo.destinationPath)) {
-          setDocument((current) =>
-            current
-              ? {
-                  ...current,
-                  path: movePath(
-                    selected.path,
-                    undo.destinationPath,
-                    undo.sourcePath,
-                  ),
-                }
-              : current,
+        }
+      } else {
+        setWorkspace((current) =>
+          moveWorkspacePaths(current, undo.destinationPath, undo.sourcePath),
+        );
+        if (selected) {
+          const rewrittenActive = undo.preview.files.find(
+            (file) => file.movedPath === selected.path,
           );
+          if (rewrittenActive) {
+            setDocument((current) =>
+              current ? { ...current, path: rewrittenActive.path } : current,
+            );
+            try {
+              const file = await api.readFile(rewrittenActive.path);
+              const refreshed = toOpenDocument(rewrittenActive.path, file);
+              setDocument((current) =>
+                current
+                  ? {
+                      ...refreshed,
+                      sessionId: current.sessionId,
+                    }
+                  : current,
+              );
+            } catch {
+              setError(
+                "移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
+              );
+            }
+          } else if (isPathAtOrBelow(selected.path, undo.destinationPath)) {
+            setDocument((current) =>
+              current
+                ? {
+                    ...current,
+                    path: movePath(
+                      selected.path,
+                      undo.destinationPath,
+                      undo.sourcePath,
+                    ),
+                  }
+                : current,
+            );
+          }
         }
       }
       setUndoableMove(null);
@@ -1576,7 +1652,56 @@ export function App({
       } catch {
         setError("Explorerを更新できませんでした。");
       }
-    } catch {
+    } catch (operationError) {
+      const operationCode =
+        operationError &&
+        typeof operationError === "object" &&
+        "code" in operationError
+          ? String(operationError.code)
+          : undefined;
+      if (operationCode === "batch_undo_partial") {
+        let refreshed = false;
+        try {
+          const nextTree = await refreshTree();
+          const existingFiles = nextTree.entries
+            .filter((entry) => entry.type === "file")
+            .map((entry) => entry.path);
+          const existingFileSet = new Set(existingFiles);
+          setWorkspace((current) =>
+            reconcileWorkspaceState(current, existingFiles),
+          );
+          const activeDocument = currentDocumentRef.current;
+          if (activeDocument && existingFileSet.has(activeDocument.path)) {
+            try {
+              const file = await api.readFile(activeDocument.path);
+              const canonical = toOpenDocument(activeDocument.path, file);
+              currentDocumentRef.current = {
+                ...canonical,
+                sessionId: activeDocument.sessionId,
+              };
+              setDocument(currentDocumentRef.current);
+            } catch {
+              currentDocumentRef.current = null;
+              setDocument(null);
+            }
+          } else if (activeDocument) {
+            currentDocumentRef.current = null;
+            setDocument(null);
+          }
+          refreshed = true;
+        } catch {
+          currentDocumentRef.current = null;
+          setDocument(null);
+          // The partial-operation error remains the primary failure.
+        }
+        setUndoableMove(null);
+        setError(
+          refreshed
+            ? "一括移動のUndoが一部だけ完了しました。Explorerを更新したので対象を確認してください。"
+            : "一括移動のUndoが一部だけ完了しました。Explorerを更新できなかったため、再読込して対象を確認してください。",
+        );
+        return;
+      }
       setError(
         "移動を元に戻せませんでした。移動後に対象が変更されていないか確認してください。",
       );
@@ -1619,6 +1744,47 @@ export function App({
         sourcePath,
         destinationPath,
         baseRevision: selected?.path === sourcePath ? savedRevision : undefined,
+      });
+    } finally {
+      fileMutationBusyRef.current -= 1;
+    }
+  }
+
+  async function prepareBatchMovePreview(
+    moves: BatchMovePreviewRequest["moves"],
+  ): Promise<BatchMovePreviewResponse | null> {
+    if (attachmentBusyRef.current > 0) {
+      setNotice("添付処理中のため、一括移動を中止しました。");
+      return null;
+    }
+    fileMutationBusyRef.current += 1;
+    try {
+      const selected = currentDocumentRef.current;
+      let savedRevision = autosave.revision;
+      if (selected && !selected.readOnly) {
+        if (autosave.status === "error" || autosave.status === "conflict") {
+          setNotice("未解決の編集があるため、一括移動を中止しました。");
+          return null;
+        }
+        const flushed = await autosave.flush();
+        if (flushed.status !== "synced") {
+          setNotice("保存できなかったため、一括移動を中止しました。");
+          return null;
+        }
+        savedRevision = flushed.revision;
+      }
+      if (attachmentBusyRef.current > 0) {
+        setNotice("添付処理中のため、一括移動を中止しました。");
+        return null;
+      }
+      return await api.previewMoveEntries({
+        ...audit,
+        moves: moves.map((move) => ({
+          ...move,
+          ...(selected?.path === move.sourcePath
+            ? { baseRevision: savedRevision }
+            : {}),
+        })),
       });
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -1805,6 +1971,9 @@ export function App({
         "code" in operationError
           ? String(operationError.code)
           : undefined;
+      const operationMessage =
+        operationCode ??
+        (operationError instanceof Error ? operationError.message : undefined);
       if (
         operationCode === "confirmation_expired" ||
         operationCode === "confirmation_invalid" ||
@@ -1819,10 +1988,13 @@ export function App({
         return;
       }
       setError(
-        operationError instanceof Error &&
-          operationError.message === "move_blocked_by_unsynced_work"
+        operationMessage === "move_blocked_by_unsynced_work"
           ? "未解決のローカル編集があるため、移動を中止しました。"
-          : "操作を完了できませんでした。",
+          : operationMessage === "batch_move_partial"
+            ? "一括移動の一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。"
+            : operationMessage === "batch_trash_partial"
+              ? "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。ExplorerとTrashを確認してください。"
+              : "操作を完了できませんでした。",
       );
     }
   }
@@ -1897,6 +2069,119 @@ export function App({
             ))
           ) {
             return;
+          }
+          break;
+        case "batch_move":
+          {
+            const destinations = operation.sourcePaths
+              .map((sourcePath) => ({
+                sourcePath,
+                destinationPath: inDirectory(
+                  operationPath,
+                  pathBasename(sourcePath),
+                ),
+              }))
+              .filter(
+                ({ sourcePath, destinationPath }) =>
+                  sourcePath !== destinationPath,
+              );
+            const normalizedDestinations = new Set(
+              destinations.map(({ destinationPath }) =>
+                destinationPath.toLocaleLowerCase("en-US"),
+              ),
+            );
+            if (normalizedDestinations.size !== destinations.length) {
+              setError(
+                "同じ名前の項目が含まれるため、この移動先へ一括移動できません。",
+              );
+              return;
+            }
+            const occupiedPaths = new Set(
+              tree.entries.map(({ path }) => path.toLocaleLowerCase("en-US")),
+            );
+            const occupiedDestination = destinations.find(
+              ({ destinationPath }) =>
+                occupiedPaths.has(destinationPath.toLocaleLowerCase("en-US")),
+            );
+            if (occupiedDestination) {
+              setError(
+                `${occupiedDestination.destinationPath} は既に存在します。`,
+              );
+              return;
+            }
+            if (destinations.length === 0) {
+              setNotice("選択項目は既に移動先にあります。");
+              break;
+            }
+            const previewMatches =
+              batchMovePreview?.moves.length === destinations.length &&
+              batchMovePreview.moves.every(
+                (move, index) =>
+                  move.sourcePath === destinations[index]?.sourcePath &&
+                  move.destinationPath === destinations[index]?.destinationPath,
+              );
+            const preview = previewMatches
+              ? batchMovePreview
+              : await prepareBatchMovePreview(destinations);
+            if (!preview) return;
+            if (preview.totalOccurrences > 0 && !previewMatches) {
+              setBatchMovePreview(preview);
+              return;
+            }
+            if (attachmentBusyRef.current > 0) {
+              setNotice("添付処理中のため、一括移動を中止しました。");
+              return;
+            }
+            fileMutationBusyRef.current += 1;
+            try {
+              const result = await api.moveEntries({
+                ...requestAudit,
+                moves: preview.moves,
+                confirmationId: preview.confirmationId,
+              });
+              setUndoableMove({
+                kind: "batch",
+                operationId: result.operationId,
+                moves: preview.moves,
+                preview,
+              });
+            } finally {
+              fileMutationBusyRef.current -= 1;
+            }
+            setWorkspace((current) =>
+              destinations.reduce(
+                (next, { sourcePath, destinationPath }) =>
+                  moveWorkspacePaths(next, sourcePath, destinationPath),
+                current,
+              ),
+            );
+            const activeDocument = currentDocumentRef.current;
+            if (activeDocument) {
+              const finalPath = destinations.reduce(
+                (path, { sourcePath, destinationPath }) =>
+                  isPathAtOrBelow(path, sourcePath)
+                    ? movePath(path, sourcePath, destinationPath)
+                    : path,
+                activeDocument.path,
+              );
+              try {
+                const file = await api.readFile(finalPath);
+                const refreshed = toOpenDocument(finalPath, file);
+                const nextDocument = {
+                  ...refreshed,
+                  sessionId: activeDocument.sessionId,
+                };
+                currentDocumentRef.current = nextDocument;
+                setDocument(nextDocument);
+              } catch {
+                setError(
+                  "一括移動は完了しましたが、編集中のファイルを再読込できませんでした。",
+                );
+              }
+            }
+            setNotice(
+              `${destinations.length}項目を ${operationPath || "Vaultルート"} へ移動しました。`,
+            );
           }
           break;
         case "trash":
@@ -2001,9 +2286,155 @@ export function App({
             }
           }
           break;
+        case "batch_trash":
+          {
+            if (attachmentBusyRef.current > 0) {
+              setNotice("添付処理中のため、Trashへの一括移動を中止しました。");
+              return;
+            }
+            fileMutationBusyRef.current += 1;
+            try {
+              const selectedPath = document?.path;
+              const affectsDocument = Boolean(
+                selectedPath &&
+                  operation.paths.some((path) =>
+                    isPathAtOrBelow(selectedPath, path),
+                  ),
+              );
+              let savedRevision = autosave.revision;
+              if (affectsDocument) {
+                if (
+                  autosave.status === "error" ||
+                  autosave.status === "conflict"
+                ) {
+                  setNotice(
+                    "未解決の編集があるため、Trashへの一括移動を中止しました。",
+                  );
+                  return;
+                }
+                const flushed = await autosave.flush();
+                if (
+                  flushed.status === "error" ||
+                  flushed.status === "conflict"
+                ) {
+                  setNotice(
+                    "保存できなかったため、Trashへの一括移動を中止しました。",
+                  );
+                  return;
+                }
+                savedRevision = flushed.revision;
+              }
+              if (attachmentBusyRef.current > 0) {
+                setNotice(
+                  "添付処理中のため、Trashへの一括移動を中止しました。",
+                );
+                return;
+              }
+              const completed: OperationResult[] = [];
+              try {
+                for (const path of operation.paths) {
+                  completed.push(
+                    await api.trashEntry({
+                      ...audit,
+                      operationId: operationId(),
+                      path,
+                      baseRevision:
+                        selectedPath === path ? savedRevision : undefined,
+                    }),
+                  );
+                }
+              } catch (batchError) {
+                let rollbackFailed = false;
+                for (const trashed of completed.toReversed()) {
+                  if (
+                    !trashed.trashId ||
+                    !trashed.revision ||
+                    !trashed.originalPath
+                  ) {
+                    rollbackFailed = true;
+                    continue;
+                  }
+                  try {
+                    await api.restoreTrash({
+                      ...audit,
+                      operationId: operationId(),
+                      trashId: trashed.trashId,
+                      baseRevision: trashed.revision,
+                      destinationPath: trashed.originalPath,
+                    });
+                  } catch {
+                    rollbackFailed = true;
+                  }
+                }
+                if (rollbackFailed) {
+                  try {
+                    const nextTree = await refreshTree();
+                    const existingFiles = nextTree.entries
+                      .filter((entry) => entry.type === "file")
+                      .map((entry) => entry.path);
+                    const existingFileSet = new Set(existingFiles);
+                    setWorkspace((current) =>
+                      reconcileWorkspaceState(current, existingFiles),
+                    );
+                    const activeDocument = currentDocumentRef.current;
+                    if (
+                      activeDocument &&
+                      !existingFileSet.has(activeDocument.path)
+                    ) {
+                      currentDocumentRef.current = null;
+                      setDocument(null);
+                    }
+                  } catch {
+                    // The partial-operation error remains the actionable result.
+                  }
+                  throw new Error("batch_trash_partial");
+                }
+                throw batchError;
+              }
+              setScan((current) =>
+                current
+                  ? {
+                      ...current,
+                      orphanAssets: current.orphanAssets.filter(
+                        (asset) =>
+                          !operation.paths.some((path) =>
+                            isPathAtOrBelow(asset.path, path),
+                          ),
+                      ),
+                    }
+                  : current,
+              );
+              let nextWorkspace = workspaceRef.current;
+              for (const path of operation.paths) {
+                nextWorkspace = removeWorkspacePaths(nextWorkspace, path);
+              }
+              const displayedDocument = currentDocumentRef.current;
+              const displayedDocumentWasRemoved = Boolean(
+                displayedDocument &&
+                  operation.paths.some((path) =>
+                    isPathAtOrBelow(displayedDocument.path, path),
+                  ),
+              );
+              setWorkspace(
+                displayedDocumentWasRemoved
+                  ? { ...nextWorkspace, activePath: null }
+                  : nextWorkspace,
+              );
+              if (displayedDocumentWasRemoved) {
+                currentDocumentRef.current = null;
+                setDocument(null);
+                setPendingWorkspaceOpenPath(nextWorkspace.activePath);
+              }
+              setNotice(`${operation.paths.length}項目をTrashへ移動しました。`);
+            } finally {
+              fileMutationBusyRef.current -= 1;
+            }
+          }
+          break;
         case "copy_path":
         case "copy_internal_link":
         case "download":
+        case "batch_download":
         case "upload":
         case "cut":
         case "copy":
@@ -2019,13 +2450,17 @@ export function App({
         "code" in operationError
           ? String(operationError.code)
           : undefined;
+      const operationMessage =
+        operationCode ??
+        (operationError instanceof Error ? operationError.message : undefined);
       if (
-        operation.kind === "move" &&
+        (operation.kind === "move" || operation.kind === "batch_move") &&
         (operationCode === "confirmation_expired" ||
           operationCode === "confirmation_invalid" ||
           operationCode === "confirmation_stale")
       ) {
         setMovePreview(null);
+        setBatchMovePreview(null);
         setError(
           operationCode === "confirmation_expired"
             ? "移動の確認期限が切れました。もう一度確認してください。"
@@ -2033,9 +2468,58 @@ export function App({
         );
         return;
       }
+      if (operationMessage === "batch_move_partial") {
+        let refreshed = false;
+        try {
+          const nextTree = await refreshTree();
+          const existingFiles = nextTree.entries
+            .filter((entry) => entry.type === "file")
+            .map((entry) => entry.path);
+          const existingFileSet = new Set(existingFiles);
+          setWorkspace((current) =>
+            reconcileWorkspaceState(current, existingFiles),
+          );
+          const activeDocument = currentDocumentRef.current;
+          if (activeDocument && existingFileSet.has(activeDocument.path)) {
+            try {
+              const file = await api.readFile(activeDocument.path);
+              const canonical = toOpenDocument(activeDocument.path, file);
+              currentDocumentRef.current = {
+                ...canonical,
+                sessionId: activeDocument.sessionId,
+              };
+              setDocument(currentDocumentRef.current);
+            } catch {
+              currentDocumentRef.current = null;
+              setDocument(null);
+            }
+          } else if (activeDocument) {
+            currentDocumentRef.current = null;
+            setDocument(null);
+          }
+          refreshed = true;
+        } catch {
+          currentDocumentRef.current = null;
+          setDocument(null);
+          // The partial-operation error remains the primary failure.
+        }
+        closeOperation();
+        setError(
+          refreshed
+            ? "一括移動の一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。"
+            : "一括移動の一部だけが完了し、元に戻せませんでした。Explorerの更新にも失敗しました。",
+        );
+        return;
+      }
+      if (operationMessage === "batch_trash_partial") {
+        closeOperation();
+        setError(
+          "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。ExplorerとTrashを確認してください。",
+        );
+        return;
+      }
       setError(
-        operationError instanceof Error &&
-          operationError.message === "move_blocked_by_unsynced_work"
+        operationMessage === "move_blocked_by_unsynced_work"
           ? "未解決のローカル編集があるため、移動を中止しました。"
           : "操作を完了できませんでした。",
       );
@@ -3015,7 +3499,7 @@ export function App({
                 entries={tree.entries}
                 onOpen={(path) => {
                   setExplorerOpen(false);
-                  void openFile(path);
+                  return openFile(path);
                 }}
                 onOperation={beginOperation}
                 selectedPath={document?.path ?? null}
@@ -3755,8 +4239,13 @@ export function App({
           ref={operationDialogRef}
         >
           <h2 id="operation-title">{operationTitle(operation)}</h2>
-          {operation.kind === "trash" ? (
-            <p>{operation.path} を物理削除せず Trash へ移動します。</p>
+          {operation.kind === "trash" || operation.kind === "batch_trash" ? (
+            <p>
+              {operation.kind === "trash"
+                ? operation.path
+                : `${operation.paths.length}項目`}{" "}
+              を物理削除せず Trash へ移動します。
+            </p>
           ) : (
             <label>
               {operation.kind === "create_file"
@@ -3765,12 +4254,15 @@ export function App({
                   ? "新しいディレクトリのパス"
                   : operation.kind === "move"
                     ? "移動先のパス"
-                    : "複製先のパス"}
+                    : operation.kind === "batch_move"
+                      ? "移動先ディレクトリ"
+                      : "複製先のパス"}
               <input
                 data-initial-focus="true"
                 onChange={(event) => {
                   setOperationPath(event.currentTarget.value);
                   setMovePreview(null);
+                  setBatchMovePreview(null);
                 }}
                 value={operationPath}
               />
@@ -3800,25 +4292,57 @@ export function App({
               </ul>
             </section>
           ) : null}
+          {operation.kind === "batch_move" && batchMovePreview ? (
+            <section aria-label="リンク更新の影響" className="move-impact">
+              <p>{batchMovePreview.totalOccurrences}件のリンクを更新します</p>
+              <ul>
+                {batchMovePreview.files.map((file) => (
+                  <li key={file.path}>
+                    <strong>{file.path}</strong>
+                    <ul>
+                      {file.rewrites.map((rewrite) => (
+                        <li
+                          key={`${rewrite.kind}:${rewrite.oldTarget}:${rewrite.newTarget}`}
+                        >
+                          {rewrite.oldTarget} → {rewrite.newTarget}
+                          {rewrite.occurrences > 1
+                            ? `（${rewrite.occurrences}件）`
+                            : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
           <div className="dialog-actions">
             <button onClick={closeOperation} type="button">
               キャンセル
             </button>
             <button
               disabled={operationSubmitting}
-              data-initial-focus={operation.kind === "trash" || undefined}
+              data-initial-focus={
+                operation.kind === "trash" || operation.kind === "batch_trash"
+                  ? "true"
+                  : undefined
+              }
               onClick={() => void submitOperation()}
               type="button"
             >
               {operation.kind === "trash"
                 ? "Trashへ移動する"
-                : operation.kind === "move"
-                  ? movePreview
-                    ? "リンクを更新して移動"
-                    : "移動"
-                  : operation.kind === "duplicate"
-                    ? "複製"
-                    : "作成"}
+                : operation.kind === "batch_trash"
+                  ? `${operation.paths.length}項目をTrashへ移動する`
+                  : operation.kind === "move"
+                    ? movePreview
+                      ? "リンクを更新して移動"
+                      : "移動"
+                    : operation.kind === "batch_move"
+                      ? `${operation.sourcePaths.length}項目を移動`
+                      : operation.kind === "duplicate"
+                        ? "複製"
+                        : "作成"}
             </button>
           </div>
         </dialog>

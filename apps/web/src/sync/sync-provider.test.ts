@@ -1281,6 +1281,559 @@ describe("createOfflineApi", () => {
     ).toMatchObject({ status: "moving" });
   });
 
+  test("replays an ambiguous batch move with its durable operation and confirmation", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const requests: Parameters<BrowserApi["moveEntries"]>[0][] = [];
+    const completedResult = {
+      operationId: "ambiguous-batch-move",
+      kind: "batch_move" as const,
+      path: "archive/a.md",
+      replayed: true,
+      warnings: [],
+      updatedLinks: [],
+      movedEntries: [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ],
+    };
+    const remote = {
+      moveEntries: async (
+        request: Parameters<BrowserApi["moveEntries"]>[0],
+      ) => {
+        requests.push(request);
+        if (requests.length === 1) {
+          throw new NetworkError(new TypeError("response lost"));
+        }
+        if (requests.length === 2) return completedResult;
+        throw new Error("unexpected_new_batch");
+      },
+    } as unknown as BrowserApi;
+    for (const path of ["a.md", "b.md"]) {
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: `${path}-revision`,
+        size: 1,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+        hidden: false,
+      });
+      await vault.write(path, new TextEncoder().encode(path[0]));
+    }
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+    const request = {
+      operationId: "ambiguous-batch-move",
+      actor: "user",
+      client: "slate-web",
+      moves: [
+        {
+          sourcePath: "a.md",
+          destinationPath: "archive/a.md",
+          baseRevision: "a.md-revision",
+        },
+        {
+          sourcePath: "b.md",
+          destinationPath: "archive/b.md",
+          baseRevision: "b.md-revision",
+        },
+      ],
+      confirmationId: "00000000-0000-4000-8000-000000000020",
+    };
+
+    await expect(api.moveEntries(request)).rejects.toThrow(
+      "network_request_failed",
+    );
+    expect(
+      await database.get("moveIntents", "ambiguous-batch-move"),
+    ).toMatchObject({
+      status: "moving",
+      moves: request.moves,
+      confirmationId: request.confirmationId,
+    });
+
+    await expect(
+      api.moveEntries({ ...request, operationId: "retry-batch-move" }),
+    ).resolves.toEqual(completedResult);
+
+    expect(requests).toEqual([request, request]);
+    expect(
+      await database.get("moveIntents", "ambiguous-batch-move"),
+    ).toBeUndefined();
+    expect(await database.get("replica", "a.md")).toBeUndefined();
+    expect(await database.get("replica", "b.md")).toBeUndefined();
+    expect(await database.get("replica", "archive/a.md")).toMatchObject({
+      revision: "a.md-revision",
+    });
+    expect(await database.get("replica", "archive/b.md")).toMatchObject({
+      revision: "b.md-revision",
+    });
+    expect(new TextDecoder().decode(await vault.read("archive/a.md"))).toBe(
+      "a",
+    );
+    expect(new TextDecoder().decode(await vault.read("archive/b.md"))).toBe(
+      "b",
+    );
+  });
+
+  test("does not return a reconciled batch result for a single move", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let singleMoveCalls = 0;
+    const moves = [
+      { sourcePath: "a.md", destinationPath: "archive/a.md" },
+      { sourcePath: "b.md", destinationPath: "archive/b.md" },
+    ];
+    const remote = {
+      moveEntries: async () => ({
+        operationId: "interrupted-batch",
+        kind: "batch_move" as const,
+        path: "archive/a.md",
+        replayed: true,
+        warnings: [],
+        movedEntries: moves,
+      }),
+      moveEntry: async () => {
+        singleMoveCalls += 1;
+        throw new ApiError(404, "vault_path_not_found");
+      },
+    } as unknown as BrowserApi;
+    for (const path of ["a.md", "b.md"]) {
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: `${path}-revision`,
+        size: 1,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+        hidden: false,
+      });
+    }
+    await database.put("moveIntents", {
+      operationId: "interrupted-batch",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: moves[0]?.sourcePath ?? "",
+      destinationPath: moves[0]?.destinationPath ?? "",
+      moves,
+      confirmationId: "00000000-0000-4000-8000-000000000021",
+      createdAt: 1,
+      status: "moving",
+      mappings: [],
+    });
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+
+    await expect(
+      api.moveEntry({
+        operationId: "stale-single-move",
+        actor: "user",
+        client: "slate-web",
+        sourcePath: "a.md",
+        destinationPath: "archive/a.md",
+      }),
+    ).rejects.toThrow("vault_path_not_found");
+    expect(singleMoveCalls).toBe(1);
+  });
+
+  test("keeps a partial batch move conflicted until an authoritative tree refresh", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let batchCalls = 0;
+    const remote = {
+      moveEntries: async () => {
+        batchCalls += 1;
+        throw new ApiError(409, "batch_move_partial");
+      },
+      getTree: async () => ({
+        entries: [
+          {
+            path: "archive",
+            type: "directory" as const,
+            hidden: false,
+          },
+          {
+            path: "archive/a.md",
+            type: "file" as const,
+            hidden: false,
+            size: 1,
+          },
+          { path: "b.md", type: "file" as const, hidden: false, size: 1 },
+          {
+            path: "index.md",
+            type: "file" as const,
+            hidden: false,
+            size: 7,
+          },
+        ],
+      }),
+    } as unknown as BrowserApi;
+    for (const path of ["a.md", "b.md"]) {
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: `${path}-revision`,
+        size: 1,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+        hidden: false,
+      });
+      await vault.write(path, new TextEncoder().encode(path[0]));
+    }
+    await database.put("replica", {
+      path: "index.md",
+      kind: "text",
+      revision: "stale-index-revision",
+      size: 5,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await vault.write("index.md", new TextEncoder().encode("stale"));
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+    const request = {
+      operationId: "partial-batch",
+      actor: "user",
+      client: "slate-web",
+      moves: [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ],
+      confirmationId: "00000000-0000-4000-8000-000000000022",
+    };
+
+    await expect(api.moveEntries(request)).rejects.toThrow(
+      "batch_move_partial",
+    );
+    expect(await database.get("moveIntents", "partial-batch")).toMatchObject({
+      status: "conflict",
+      moves: request.moves,
+    });
+
+    await expect(api.getTree()).resolves.toMatchObject({
+      entries: expect.arrayContaining([
+        expect.objectContaining({ path: "archive/a.md" }),
+        expect.objectContaining({ path: "b.md" }),
+      ]),
+    });
+    expect(batchCalls).toBe(1);
+    expect(await database.get("moveIntents", "partial-batch")).toBeUndefined();
+    expect(await database.get("replica", "a.md")).toBeUndefined();
+    expect(await database.get("replica", "archive/a.md")).toBeDefined();
+    expect(await database.get("replica", "b.md")).toBeDefined();
+    expect(await vault.read("index.md")).toBeUndefined();
+    expect(await database.get("replica", "index.md")).toMatchObject({
+      kind: "metadata",
+      revision: "metadata",
+      onlineOnly: true,
+    });
+  });
+
+  test("does not fall back to a cached tree while a partial batch move is unresolved", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    await database.put("replica", {
+      path: "a.md",
+      kind: "text",
+      revision: "stale-revision",
+      size: 1,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+      hidden: false,
+    });
+    await database.put("moveIntents", {
+      operationId: "unresolved-partial-batch",
+      actor: "user",
+      client: "slate-web",
+      sourcePath: "a.md",
+      destinationPath: "archive/a.md",
+      moves: [{ sourcePath: "a.md", destinationPath: "archive/a.md" }],
+      confirmationId: "00000000-0000-4000-8000-000000000023",
+      createdAt: 1,
+      status: "conflict",
+      mappings: [],
+    });
+    const remote = {
+      getTree: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+    } as unknown as BrowserApi;
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+
+    await expect(api.getTree()).rejects.toThrow("network_request_failed");
+    expect(
+      await database.get("moveIntents", "unresolved-partial-batch"),
+    ).toMatchObject({ status: "conflict" });
+  });
+
+  test("invalidates stale files when a partial batch move races an in-flight tree read", async () => {
+    database = await openSlateDatabase(databaseName);
+    secondDatabase = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const gates = new TestMutationGateCoordinator();
+    const staleTreeStarted = deferred<void>();
+    const releaseStaleTree = deferred<void>();
+    let firstTree = true;
+    const authoritativeEntries = [
+      { path: "archive", type: "directory" as const, hidden: false },
+      {
+        path: "archive/a.md",
+        type: "file" as const,
+        hidden: false,
+        size: 1,
+      },
+      { path: "b.md", type: "file" as const, hidden: false, size: 1 },
+      { path: "index.md", type: "file" as const, hidden: false, size: 7 },
+    ];
+    const remote = {
+      getTree: async () => {
+        if (firstTree) {
+          firstTree = false;
+          staleTreeStarted.resolve();
+          await releaseStaleTree.promise;
+          return {
+            entries: [
+              { path: "a.md", type: "file" as const, hidden: false, size: 1 },
+              { path: "b.md", type: "file" as const, hidden: false, size: 1 },
+              {
+                path: "index.md",
+                type: "file" as const,
+                hidden: false,
+                size: 5,
+              },
+            ],
+          };
+        }
+        return { entries: authoritativeEntries };
+      },
+      moveEntries: async () => {
+        throw new ApiError(409, "batch_move_partial");
+      },
+    } as unknown as BrowserApi;
+    for (const path of ["a.md", "b.md", "index.md"]) {
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: `stale-${path}`,
+        size: 5,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+        hidden: false,
+      });
+      await vault.write(path, new TextEncoder().encode("stale"));
+    }
+    const readerGate = gates.client();
+    const moverGate = gates.client();
+    const readerEngine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: readerGate,
+    });
+    const moverEngine = new SyncEngine({
+      database: secondDatabase,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: moverGate,
+    });
+    const reader = createOfflineApi(
+      remote,
+      database,
+      vault,
+      readerEngine,
+      new DraftQueue({ database, mutationGate: readerGate }),
+      readerGate,
+    );
+    const mover = createOfflineApi(
+      remote,
+      secondDatabase,
+      vault,
+      moverEngine,
+      new DraftQueue({ database: secondDatabase, mutationGate: moverGate }),
+      moverGate,
+    );
+
+    const staleRead = reader.getTree();
+    await staleTreeStarted.promise;
+    await expect(
+      mover.moveEntries({
+        operationId: "racing-partial-batch",
+        actor: "user",
+        client: "slate-web",
+        moves: [
+          { sourcePath: "a.md", destinationPath: "archive/a.md" },
+          { sourcePath: "b.md", destinationPath: "archive/b.md" },
+        ],
+        confirmationId: "00000000-0000-4000-8000-000000000024",
+      }),
+    ).rejects.toThrow("batch_move_partial");
+    releaseStaleTree.resolve();
+
+    await expect(staleRead).resolves.toEqual({ entries: authoritativeEntries });
+    expect(
+      await database.get("moveIntents", "racing-partial-batch"),
+    ).toBeUndefined();
+    expect(await vault.read("index.md")).toBeUndefined();
+    expect(await database.get("replica", "index.md")).toMatchObject({
+      kind: "metadata",
+      revision: "metadata",
+      onlineOnly: true,
+    });
+  });
+
+  test("refreshes the authoritative tree and invalidates stale files after a partial batch Undo", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let treeCalls = 0;
+    const remote = {
+      undoOperation: async () => {
+        throw new ApiError(409, "batch_undo_partial");
+      },
+      getTree: async () => {
+        treeCalls += 1;
+        return {
+          entries: [
+            { path: "a.md", type: "file" as const, hidden: false, size: 1 },
+            {
+              path: "index.md",
+              type: "file" as const,
+              hidden: false,
+              size: 7,
+            },
+          ],
+        };
+      },
+    } as unknown as BrowserApi;
+    for (const path of ["archive/a.md", "index.md"]) {
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: `stale-${path}`,
+        size: 5,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+        hidden: false,
+      });
+      await vault.write(path, new TextEncoder().encode("stale"));
+    }
+    const gate = new TestMutationGateCoordinator().client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+
+    await expect(
+      api.undoOperation({
+        operationId: "partial-batch-undo",
+        targetOperationId: "batch-before-partial-undo",
+        actor: "user",
+        client: "slate-web",
+      }),
+    ).rejects.toThrow("batch_undo_partial");
+
+    expect(treeCalls).toBe(1);
+    expect(
+      await database.get("undoIntents", "partial-batch-undo"),
+    ).toBeUndefined();
+    expect(await database.get("replica", "archive/a.md")).toBeUndefined();
+    expect(await database.get("replica", "a.md")).toMatchObject({
+      kind: "metadata",
+      onlineOnly: true,
+    });
+    expect(await vault.read("index.md")).toBeUndefined();
+    expect(await database.get("replica", "index.md")).toMatchObject({
+      kind: "metadata",
+      revision: "metadata",
+      onlineOnly: true,
+    });
+  });
+
   test("preserves a writer at the destination while an ambiguous move is replayed", async () => {
     database = await openSlateDatabase(databaseName);
     secondDatabase = await openSlateDatabase(databaseName);

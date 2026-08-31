@@ -61,6 +61,9 @@ async function withCoordinator(
     | "moveAfterCommitBarrier"
     | "moveLinksStagedBarrier"
     | "moveLinkWriteBarrier"
+    | "moveSnapshotValidationBarrier"
+    | "batchMoveChildrenCompletedBarrier"
+    | "batchUndoChildCompletedBarrier"
     | "linkDestinationReplacedBarrier"
     | "trashCommitBarrier"
     | "trashCopyReadyBarrier"
@@ -1677,6 +1680,511 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("previews and commits multiple moves as one confirmed operation", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "archive"));
+      await writeFile(join(vaultRoot, "a.md"), "[B](b.md)\n");
+      await writeFile(join(vaultRoot, "b.md"), "[A](a.md)\n");
+      await writeFile(join(vaultRoot, "index.md"), "[A](a.md) [B](b.md)\n");
+      const moves = [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ];
+
+      const preview = await coordinator.previewMoveEntries({ moves, ...audit });
+
+      expect(preview).toMatchObject({
+        moves,
+        totalOccurrences: 2,
+        files: [
+          {
+            path: "index.md",
+            movedPath: "index.md",
+            rewrites: [
+              {
+                kind: "markdown",
+                oldTarget: "a.md",
+                newTarget: "archive/a.md",
+                occurrences: 1,
+              },
+              {
+                kind: "markdown",
+                oldTarget: "b.md",
+                newTarget: "archive/b.md",
+                occurrences: 1,
+              },
+            ],
+          },
+        ],
+      });
+
+      const moved = await coordinator.moveEntries({
+        operationId: "batch-move",
+        moves,
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      expect(moved).toMatchObject({
+        operationId: "batch-move",
+        kind: "batch_move",
+        movedEntries: moves,
+        updatedLinkOccurrences: 2,
+      });
+      expect(await Bun.file(join(vaultRoot, "archive", "a.md")).text()).toBe(
+        "[B](b.md)\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "archive", "b.md")).text()).toBe(
+        "[A](a.md)\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toContain(
+        "[A](archive/a.md) [B](archive/b.md)",
+      );
+      expect(ledger.getOperation("batch-move")?.state).toBe("completed");
+    });
+  });
+
+  test("commits a 100-file batch without rescanning the Vault per child", async () => {
+    let snapshotValidations = 0;
+    await withCoordinator(
+      async ({ coordinator, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "archive"));
+        const moves = Array.from({ length: 100 }, (_, index) => ({
+          sourcePath: `note-${index}.md`,
+          destinationPath: `archive/note-${index}.md`,
+        }));
+        await Promise.all(
+          moves.map((move) =>
+            writeFile(join(vaultRoot, move.sourcePath), `${move.sourcePath}\n`),
+          ),
+        );
+        const preview = await coordinator.previewMoveEntries({
+          moves,
+          ...audit,
+        });
+
+        await coordinator.moveEntries({
+          operationId: "one-hundred-file-batch",
+          moves,
+          confirmationId: preview.confirmationId,
+          ...audit,
+        });
+
+        expect(snapshotValidations).toBe(3);
+        expect(
+          await Bun.file(join(vaultRoot, "archive", "note-99.md")).text(),
+        ).toBe("note-99.md\n");
+      },
+      {
+        moveSnapshotValidationBarrier: async () => {
+          snapshotValidations += 1;
+        },
+      },
+    );
+  }, 15_000);
+
+  test("rejects every batch move when the confirmed Vault snapshot changed", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "archive"));
+      await writeFile(join(vaultRoot, "a.md"), "a\n");
+      await writeFile(join(vaultRoot, "b.md"), "b\n");
+      await writeFile(join(vaultRoot, "index.md"), "unchanged\n");
+      const moves = [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ];
+      const preview = await coordinator.previewMoveEntries({ moves, ...audit });
+      await writeFile(join(vaultRoot, "index.md"), "external change\n");
+
+      await expect(
+        coordinator.moveEntries({
+          operationId: "stale-batch-move",
+          moves,
+          confirmationId: preview.confirmationId,
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "confirmation_stale" });
+
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("a\n");
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe("b\n");
+      expect(await Bun.file(join(vaultRoot, "archive", "a.md")).exists()).toBe(
+        false,
+      );
+      expect(ledger.getOperation("stale-batch-move")).toBeUndefined();
+    });
+  });
+
+  test("undoes every child of a batch move and restores exact link bytes", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "archive"));
+      const index = "[A](a.md) [B](b.md)\r\n";
+      const a = "[X](x.md)\n";
+      await writeFile(join(vaultRoot, "a.md"), a);
+      await writeFile(join(vaultRoot, "b.md"), "b\n");
+      await writeFile(join(vaultRoot, "x.md"), "x\n");
+      await writeFile(join(vaultRoot, "index.md"), index);
+      const moves = [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ];
+      const preview = await coordinator.previewMoveEntries({ moves, ...audit });
+      await coordinator.moveEntries({
+        operationId: "batch-before-undo",
+        moves,
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-batch",
+        targetOperationId: "batch-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        operationId: "undo-batch",
+        kind: "undo",
+        undoneOperationId: "batch-before-undo",
+        updatedLinks: expect.arrayContaining([
+          { path: "a.md", revision: revision(a) },
+          { path: "index.md", revision: revision(index) },
+        ]),
+      });
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe(a);
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe("b\n");
+      expect(
+        new Uint8Array(
+          await Bun.file(join(vaultRoot, "index.md")).arrayBuffer(),
+        ),
+      ).toEqual(new TextEncoder().encode(index));
+      expect(await Bun.file(join(vaultRoot, "archive", "a.md")).exists()).toBe(
+        false,
+      );
+      expect(ledger.getOperation("undo-batch")?.state).toBe("completed");
+    });
+  });
+
+  test("restores the moved state when a batch undo aborts after a completed child", async () => {
+    let abortUndo = true;
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "archive"));
+        await writeFile(join(vaultRoot, "a.md"), "a\n");
+        await writeFile(join(vaultRoot, "b.md"), "b\n");
+        await writeFile(join(vaultRoot, "index.md"), "[A](a.md) [B](b.md)\r\n");
+        const moves = [
+          { sourcePath: "a.md", destinationPath: "archive/a.md" },
+          { sourcePath: "b.md", destinationPath: "archive/b.md" },
+        ];
+        const preview = await coordinator.previewMoveEntries({
+          moves,
+          ...audit,
+        });
+        await coordinator.moveEntries({
+          operationId: "batch-before-aborted-undo",
+          moves,
+          confirmationId: preview.confirmationId,
+          ...audit,
+        });
+        const movedSnapshot = await snapshotVault(vaultRoot);
+
+        await expect(
+          coordinator.undoOperation({
+            operationId: "aborted-batch-undo",
+            targetOperationId: "batch-before-aborted-undo",
+            ...audit,
+          }),
+        ).rejects.toThrow("injected_batch_undo_abort");
+
+        expect(await Bun.file(join(vaultRoot, "a.md")).exists()).toBe(false);
+        expect(await Bun.file(join(vaultRoot, "b.md")).exists()).toBe(false);
+        expect(await Bun.file(join(vaultRoot, "archive", "a.md")).text()).toBe(
+          "a\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "archive", "b.md")).text()).toBe(
+          "b\n",
+        );
+        expect(ledger.getOperation("aborted-batch-undo")?.state).toBe(
+          "rolled_back",
+        );
+        expect(
+          ledger.getOperation("aborted-batch-undo:rollback:1")?.state,
+        ).toBe("completed");
+        expect(await snapshotVault(vaultRoot)).toEqual(movedSnapshot);
+
+        await expect(
+          coordinator.undoOperation({
+            operationId: "retry-aborted-batch-undo",
+            targetOperationId: "batch-before-aborted-undo",
+            ...audit,
+          }),
+        ).resolves.toMatchObject({
+          undoneOperationId: "batch-before-aborted-undo",
+        });
+        expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("a\n");
+        expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe("b\n");
+      },
+      {
+        batchUndoChildCompletedBarrier: async () => {
+          if (!abortUndo) return;
+          abortUndo = false;
+          throw new Error("injected_batch_undo_abort");
+        },
+      },
+    );
+  });
+
+  test("keeps an externally edited child visible when batch Undo compensation conflicts", async () => {
+    let vaultPath = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        vaultPath = vaultRoot;
+        await mkdir(join(vaultRoot, "archive"));
+        await writeFile(join(vaultRoot, "a.md"), "a\n");
+        await writeFile(join(vaultRoot, "b.md"), "b\n");
+        const moves = [
+          { sourcePath: "a.md", destinationPath: "archive/a.md" },
+          { sourcePath: "b.md", destinationPath: "archive/b.md" },
+        ];
+        const preview = await coordinator.previewMoveEntries({
+          moves,
+          ...audit,
+        });
+        await coordinator.moveEntries({
+          operationId: "batch-before-conflicted-undo",
+          moves,
+          confirmationId: preview.confirmationId,
+          ...audit,
+        });
+        const request = {
+          operationId: "conflicted-batch-undo",
+          targetOperationId: "batch-before-conflicted-undo",
+          ...audit,
+        };
+
+        await expect(coordinator.undoOperation(request)).rejects.toMatchObject({
+          code: "batch_undo_partial",
+        });
+
+        expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe(
+          "external\n",
+        );
+        expect(
+          await Bun.file(join(vaultRoot, "archive", "b.md")).exists(),
+        ).toBe(false);
+        expect(ledger.getOperation(request.operationId)?.state).toBe(
+          "conflict",
+        );
+        await expect(coordinator.undoOperation(request)).rejects.toMatchObject({
+          code: "batch_undo_partial",
+        });
+      },
+      {
+        batchUndoChildCompletedBarrier: async () => {
+          await writeFile(join(vaultPath, "b.md"), "external\n");
+          throw new Error("injected_batch_undo_abort");
+        },
+      },
+    );
+  });
+
+  test("undoes a batch when a later child rewrote a file in an earlier directory", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "adir"));
+      await mkdir(join(vaultRoot, "archive"));
+      const original = "[X](../x.md)\n";
+      await writeFile(join(vaultRoot, "adir", "note.md"), original);
+      await writeFile(join(vaultRoot, "x.md"), "x\n");
+      await writeFile(join(vaultRoot, "b.md"), "b\n");
+      const moves = [
+        { sourcePath: "adir", destinationPath: "archive/adir" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ];
+      const preview = await coordinator.previewMoveEntries({ moves, ...audit });
+      const moved = await coordinator.moveEntries({
+        operationId: "batch-with-earlier-directory-link",
+        moves,
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      expect(moved.updatedLinkOccurrences).toBe(1);
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-batch-with-earlier-directory-link",
+          targetOperationId: moved.operationId,
+          ...audit,
+        }),
+      ).resolves.toMatchObject({ kind: "undo" });
+      expect(await Bun.file(join(vaultRoot, "adir", "note.md")).text()).toBe(
+        original,
+      );
+      expect(await Bun.file(join(vaultRoot, "archive", "adir")).exists()).toBe(
+        false,
+      );
+    });
+  });
+
+  test("undoes a single-directory batch after rewriting a file inside it", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "zdir"));
+      await mkdir(join(vaultRoot, "archive"));
+      const original = "[X](../x.md)\n";
+      await writeFile(join(vaultRoot, "zdir", "note.md"), original);
+      await writeFile(join(vaultRoot, "x.md"), "x\n");
+      const moves = [{ sourcePath: "zdir", destinationPath: "archive/zdir" }];
+      const preview = await coordinator.previewMoveEntries({ moves, ...audit });
+      const moved = await coordinator.moveEntries({
+        operationId: "single-directory-batch",
+        moves,
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-single-directory-batch",
+          targetOperationId: moved.operationId,
+          ...audit,
+        }),
+      ).resolves.toMatchObject({ kind: "undo" });
+      expect(await Bun.file(join(vaultRoot, "zdir", "note.md")).text()).toBe(
+        original,
+      );
+    });
+  });
+
+  test("rejects direct Undo of a child owned by a completed batch", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "archive"));
+      await writeFile(join(vaultRoot, "a.md"), "a\n");
+      await writeFile(join(vaultRoot, "b.md"), "b\n");
+      const moves = [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ];
+      const preview = await coordinator.previewMoveEntries({ moves, ...audit });
+      await coordinator.moveEntries({
+        operationId: "batch-with-owned-children",
+        moves,
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "forbidden-child-undo",
+          targetOperationId: "batch-with-owned-children:move:0",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_not_undoable" });
+
+      expect(await Bun.file(join(vaultRoot, "a.md")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "archive", "a.md")).text()).toBe(
+        "a\n",
+      );
+      expect(ledger.getOperation("forbidden-child-undo")).toBeUndefined();
+      expect(ledger.getOperation("batch-with-owned-children")?.state).toBe(
+        "completed",
+      );
+    });
+  });
+
+  test("does not bless an external edit after the last batch child completed", async () => {
+    let changedPath = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "archive"));
+        await writeFile(join(vaultRoot, "a.md"), "a\n");
+        await writeFile(join(vaultRoot, "b.md"), "b\n");
+        changedPath = join(vaultRoot, "archive", "a.md");
+        const moves = [
+          { sourcePath: "a.md", destinationPath: "archive/a.md" },
+          { sourcePath: "b.md", destinationPath: "archive/b.md" },
+        ];
+        const preview = await coordinator.previewMoveEntries({
+          moves,
+          ...audit,
+        });
+        await coordinator.moveEntries({
+          operationId: "batch-edited-after-children",
+          moves,
+          confirmationId: preview.confirmationId,
+          ...audit,
+        });
+
+        await expect(
+          coordinator.undoOperation({
+            operationId: "undo-edited-after-children",
+            targetOperationId: "batch-edited-after-children",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+
+        expect(await Bun.file(changedPath).text()).toBe("external\n");
+        expect(await Bun.file(join(vaultRoot, "archive", "b.md")).text()).toBe(
+          "b\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "a.md")).exists()).toBe(false);
+        expect(await Bun.file(join(vaultRoot, "b.md")).exists()).toBe(false);
+        expect(
+          ledger.getOperation("undo-edited-after-children"),
+        ).toBeUndefined();
+      },
+      {
+        batchMoveChildrenCompletedBarrier: async () => {
+          await writeFile(changedPath, "external\n");
+        },
+      },
+    );
+  });
+
+  test("rolls back completed children when a later batch move fails", async () => {
+    let staged = 0;
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "archive"));
+        await writeFile(join(vaultRoot, "a.md"), "a\n");
+        await writeFile(join(vaultRoot, "b.md"), "b\n");
+        const moves = [
+          { sourcePath: "a.md", destinationPath: "archive/a.md" },
+          { sourcePath: "b.md", destinationPath: "archive/b.md" },
+        ];
+        const preview = await coordinator.previewMoveEntries({
+          moves,
+          ...audit,
+        });
+
+        await expect(
+          coordinator.moveEntries({
+            operationId: "failed-batch-move",
+            moves,
+            confirmationId: preview.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toThrow("second move failed");
+
+        expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("a\n");
+        expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe("b\n");
+        expect(
+          await Bun.file(join(vaultRoot, "archive", "a.md")).exists(),
+        ).toBe(false);
+        expect(
+          await Bun.file(join(vaultRoot, "archive", "b.md")).exists(),
+        ).toBe(false);
+        expect(ledger.getOperation("failed-batch-move")?.state).toBe(
+          "rolled_back",
+        );
+      },
+      {
+        moveLinksStagedBarrier: async () => {
+          staged += 1;
+          if (staged === 2) throw new Error("second move failed");
+        },
+      },
+    );
+  });
+
   test("consumes a move confirmation and rejects the whole move when a referenced file changed", async () => {
     await withCoordinator(async ({ coordinator, vaultRoot }) => {
       await writeFile(join(vaultRoot, "target.md"), "target\n");
@@ -1762,6 +2270,66 @@ describe("ChangeCoordinator", () => {
       {
         moveLinksStagedBarrier: async () => {
           await writeFile(latePath, "[[target]]\n");
+        },
+      },
+    );
+  });
+
+  test("marks the batch conflicted when the failing child cannot roll back", async () => {
+    let changedPath = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "archive"));
+        await writeFile(join(vaultRoot, "a.md"), "a\n");
+        await writeFile(join(vaultRoot, "b.md"), "b\n");
+        await writeFile(join(vaultRoot, "i1.md"), "[B](b.md)\n");
+        await writeFile(join(vaultRoot, "i2.md"), "[B](b.md)\n");
+        changedPath = join(vaultRoot, "i1.md");
+        const moves = [
+          { sourcePath: "a.md", destinationPath: "archive/a.md" },
+          { sourcePath: "b.md", destinationPath: "archive/b.md" },
+        ];
+        const preview = await coordinator.previewMoveEntries({
+          moves,
+          ...audit,
+        });
+
+        await expect(
+          coordinator.moveEntries({
+            operationId: "partially-rolled-back-batch",
+            moves,
+            confirmationId: preview.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "batch_move_partial" });
+
+        expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("a\n");
+        expect(await Bun.file(join(vaultRoot, "b.md")).exists()).toBe(false);
+        expect(
+          await Bun.file(join(vaultRoot, "archive", "a.md")).exists(),
+        ).toBe(false);
+        expect(await Bun.file(join(vaultRoot, "archive", "b.md")).text()).toBe(
+          "b\n",
+        );
+        expect(await Bun.file(changedPath).text()).toBe("external\n");
+        expect(ledger.getOperation("partially-rolled-back-batch")?.state).toBe(
+          "conflict",
+        );
+        expect(
+          ledger.getOperation("partially-rolled-back-batch:move:1")?.state,
+        ).toBe("conflict");
+        await expect(
+          coordinator.moveEntries({
+            operationId: "partially-rolled-back-batch",
+            moves,
+            confirmationId: preview.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "batch_move_partial" });
+      },
+      {
+        moveLinkWriteBarrier: async (index) => {
+          if (index === 1) await writeFile(changedPath, "external\n");
         },
       },
     );
@@ -3456,6 +4024,59 @@ describe("mutation Origin guard", () => {
         path: "note.md",
       });
       expect(await coordinator.listTrash()).toEqual({ items: [] });
+    });
+  });
+
+  test("exposes aggregate batch move preview and commit routes", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await mkdir(join(vaultRoot, "archive"));
+      await writeFile(join(vaultRoot, "a.md"), "a\n");
+      await writeFile(join(vaultRoot, "b.md"), "b\n");
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+      const moves = [
+        { sourcePath: "a.md", destinationPath: "archive/a.md" },
+        { sourcePath: "b.md", destinationPath: "archive/b.md" },
+      ];
+
+      const previewResponse = await app.request(
+        "/api/v1/operations/move-batch-preview",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ moves, ...audit }),
+        },
+      );
+      expect(previewResponse.status).toBe(200);
+      const preview = (await previewResponse.json()) as {
+        confirmationId: string;
+      };
+
+      const moveResponse = await app.request("/api/v1/operations/move-batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operationId: "http-batch-move",
+          moves,
+          confirmationId: preview.confirmationId,
+          ...audit,
+        }),
+      });
+      expect(moveResponse.status).toBe(200);
+      expect(await moveResponse.json()).toMatchObject({
+        operationId: "http-batch-move",
+        kind: "batch_move",
+        movedEntries: moves,
+      });
     });
   });
 

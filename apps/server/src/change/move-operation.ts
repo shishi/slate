@@ -1,3 +1,12 @@
+import { createHash } from "node:crypto";
+import type { StoredOperation } from "../storage/ledger";
+
+type StoredDirectoryTreeEntry = readonly [
+  string,
+  "directory" | "file",
+  string?,
+];
+
 export type StagedLinkUpdate = {
   path: string;
   movedPath: string;
@@ -34,6 +43,83 @@ export type StagedUndoMove = {
   result: Record<string, unknown>;
   sourceIdentity: { dev: number; ino: number };
 };
+
+export type StoredBatchMove = {
+  phase: "moves_pending" | "moves_complete" | "rollback_pending";
+  moves: Array<{
+    sourcePath: string;
+    destinationPath: string;
+    baseRevision?: string;
+  }>;
+  childOperationIds: string[];
+  completedSourceRevisions?: string[];
+  sourceTreeEntries?: Array<StoredDirectoryTreeEntry[] | null>;
+};
+
+export type StoredBatchUndo = {
+  phase: "undos_pending" | "undos_complete" | "rollback_pending";
+  targetOperationId: string;
+  childTargetOperationIds: string[];
+  childUndoOperationIds: string[];
+  result: Record<string, unknown>;
+};
+
+export function completedBatchMoveRevisions(
+  batch: StoredBatchMove,
+  children: Array<StoredOperation | undefined>,
+): string[] | undefined {
+  if (
+    children.length !== batch.moves.length ||
+    children.some((child) => child?.state !== "completed")
+  ) {
+    return undefined;
+  }
+  const revisions: string[] = [];
+  for (const [index, move] of batch.moves.entries()) {
+    const child = children[index];
+    if (!child) return undefined;
+    const childMove = parseStagedLinkMove(child.payload.linkMove);
+    if (
+      childMove?.phase !== "links_complete" ||
+      !childMove.completedSourceRevision
+    ) {
+      return undefined;
+    }
+    let revision = childMove.completedSourceRevision;
+    const treeEntries = batch.sourceTreeEntries?.[index]?.map(
+      (entry) => [...entry] as StoredDirectoryTreeEntry,
+    );
+    let treeChangedByLaterChild = false;
+    for (const laterChild of children.slice(index + 1)) {
+      if (!laterChild) return undefined;
+      const laterMove = parseStagedLinkMove(laterChild.payload.linkMove);
+      if (laterMove?.phase !== "links_complete") return undefined;
+      for (const file of laterMove.files) {
+        if (file.movedPath === move.destinationPath) {
+          revision = file.afterRevision;
+        } else if (file.movedPath.startsWith(`${move.destinationPath}/`)) {
+          if (!treeEntries) return undefined;
+          const relativePath = file.movedPath.slice(
+            move.destinationPath.length + 1,
+          );
+          const entryIndex = treeEntries.findIndex(
+            ([path, kind]) => path === relativePath && kind === "file",
+          );
+          if (entryIndex === -1) return undefined;
+          treeEntries[entryIndex] = [relativePath, "file", file.afterRevision];
+          treeChangedByLaterChild = true;
+        }
+      }
+    }
+    if (treeEntries && treeChangedByLaterChild) {
+      revision = createHash("sha256")
+        .update(JSON.stringify(treeEntries))
+        .digest("hex");
+    }
+    revisions.push(revision);
+  }
+  return revisions;
+}
 
 function parseStagedLinkUpdates(
   value: unknown,
@@ -212,5 +298,132 @@ export function parseStagedUndoMove(
     files,
     result: result as Record<string, unknown>,
     sourceIdentity: { dev, ino },
+  };
+}
+
+export function parseStoredBatchMove(
+  value: unknown,
+): StoredBatchMove | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record.version !== 1 ||
+    (record.phase !== "moves_pending" &&
+      record.phase !== "moves_complete" &&
+      record.phase !== "rollback_pending") ||
+    !Array.isArray(record.moves) ||
+    record.moves.length < 1 ||
+    !Array.isArray(record.childOperationIds) ||
+    record.childOperationIds.length !== record.moves.length ||
+    !record.childOperationIds.every((id) => typeof id === "string") ||
+    (record.completedSourceRevisions !== undefined &&
+      (!Array.isArray(record.completedSourceRevisions) ||
+        record.completedSourceRevisions.length !== record.moves.length ||
+        !record.completedSourceRevisions.every(
+          (revision) => typeof revision === "string",
+        ))) ||
+    (record.sourceTreeEntries !== undefined &&
+      (!Array.isArray(record.sourceTreeEntries) ||
+        record.sourceTreeEntries.length !== record.moves.length))
+  ) {
+    return undefined;
+  }
+  const moves: StoredBatchMove["moves"] = [];
+  for (const item of record.moves) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return undefined;
+    }
+    const move = item as Record<string, unknown>;
+    if (
+      typeof move.sourcePath !== "string" ||
+      typeof move.destinationPath !== "string" ||
+      (move.baseRevision !== undefined && typeof move.baseRevision !== "string")
+    ) {
+      return undefined;
+    }
+    moves.push({
+      sourcePath: move.sourcePath,
+      destinationPath: move.destinationPath,
+      ...(typeof move.baseRevision === "string"
+        ? { baseRevision: move.baseRevision }
+        : {}),
+    });
+  }
+  let sourceTreeEntries: StoredBatchMove["sourceTreeEntries"];
+  if (Array.isArray(record.sourceTreeEntries)) {
+    sourceTreeEntries = [];
+    for (const snapshot of record.sourceTreeEntries) {
+      if (snapshot === null) {
+        sourceTreeEntries.push(null);
+        continue;
+      }
+      if (!Array.isArray(snapshot)) return undefined;
+      const entries: StoredDirectoryTreeEntry[] = [];
+      for (const value of snapshot) {
+        if (
+          !Array.isArray(value) ||
+          (value.length !== 2 && value.length !== 3) ||
+          typeof value[0] !== "string" ||
+          (value[1] !== "directory" && value[1] !== "file") ||
+          (value[2] !== undefined && typeof value[2] !== "string") ||
+          (value[1] === "file" && typeof value[2] !== "string")
+        ) {
+          return undefined;
+        }
+        entries.push(
+          value[1] === "file"
+            ? [value[0], "file", value[2] as string]
+            : [value[0], "directory"],
+        );
+      }
+      sourceTreeEntries.push(entries);
+    }
+  }
+  return {
+    phase: record.phase,
+    moves,
+    childOperationIds: record.childOperationIds as string[],
+    ...(Array.isArray(record.completedSourceRevisions)
+      ? {
+          completedSourceRevisions: record.completedSourceRevisions as string[],
+        }
+      : {}),
+    ...(sourceTreeEntries ? { sourceTreeEntries } : {}),
+  };
+}
+
+export function parseStoredBatchUndo(
+  value: unknown,
+): StoredBatchUndo | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record.version !== 1 ||
+    (record.phase !== "undos_pending" &&
+      record.phase !== "undos_complete" &&
+      record.phase !== "rollback_pending") ||
+    typeof record.targetOperationId !== "string" ||
+    !Array.isArray(record.childTargetOperationIds) ||
+    !record.childTargetOperationIds.every((id) => typeof id === "string") ||
+    !Array.isArray(record.childUndoOperationIds) ||
+    record.childUndoOperationIds.length !==
+      record.childTargetOperationIds.length ||
+    !record.childUndoOperationIds.every((id) => typeof id === "string") ||
+    !record.result ||
+    typeof record.result !== "object" ||
+    Array.isArray(record.result)
+  ) {
+    return undefined;
+  }
+  return {
+    phase: record.phase,
+    targetOperationId: record.targetOperationId,
+    childTargetOperationIds: record.childTargetOperationIds as string[],
+    childUndoOperationIds: record.childUndoOperationIds as string[],
+    result: record.result as Record<string, unknown>,
   };
 }

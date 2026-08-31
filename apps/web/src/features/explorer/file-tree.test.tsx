@@ -89,6 +89,322 @@ describe("FileTree", () => {
     expect(notes).toHaveAttribute("aria-expanded", "true");
   });
 
+  test("keeps Mod-click selections together and applies a context action to the selected set", async () => {
+    const user = userEvent.setup();
+    const onOpen = vi.fn();
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={onOpen}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+
+    fireEvent.click(readme, { ctrlKey: true });
+    expect(day).toHaveAttribute("aria-selected", "true");
+    expect(readme).toHaveAttribute("aria-selected", "true");
+    expect(onOpen).not.toHaveBeenCalled();
+
+    fireEvent.contextMenu(readme);
+    const actions = within(screen.getByRole("menu", { name: "2項目 の操作" }));
+    expect(
+      actions.getByRole("menuitem", { name: "選択項目を移動" }),
+    ).toBeVisible();
+    expect(
+      actions.getByRole("menuitem", { name: "選択項目をダウンロード" }),
+    ).toBeVisible();
+    await user.click(
+      actions.getByRole("menuitem", { name: "選択項目をTrashへ移動" }),
+    );
+
+    expect(operations).toEqual([
+      {
+        kind: "batch_trash",
+        paths: ["notes/day.md", "readme.md"],
+      },
+    ]);
+  });
+
+  test("opens the selected set actions from the keyboard context-menu shortcut", async () => {
+    const user = userEvent.setup();
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+    fireEvent.click(readme, { ctrlKey: true });
+
+    readme.focus();
+    await user.keyboard("{Shift>}{F10}{/Shift}");
+    const actions = within(screen.getByRole("menu", { name: "2項目 の操作" }));
+    await user.click(
+      actions.getByRole("menuitem", { name: "選択項目をTrashへ移動" }),
+    );
+
+    expect(operations).toEqual([
+      { kind: "batch_trash", paths: ["notes/day.md", "readme.md"] },
+    ]);
+  });
+
+  test("excludes a selected hidden entry after hidden files are concealed", async () => {
+    const user = userEvent.setup();
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const hidden = screen.getByRole("treeitem", { name: ".obsidian" });
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+    fireEvent.click(hidden, { ctrlKey: true });
+    fireEvent.click(readme, { ctrlKey: true });
+
+    await user.click(
+      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
+    );
+    fireEvent.contextMenu(readme);
+    const actions = within(
+      screen.getByRole("menu", { name: "readme.md の操作" }),
+    );
+    await user.click(actions.getByRole("menuitem", { name: "Trashへ移動" }));
+
+    expect(operations).toEqual([{ kind: "trash", path: "readme.md" }]);
+  });
+
+  test("builds a multi-selection without modifier keys in selection mode", async () => {
+    const user = userEvent.setup();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "複数選択を開始" }));
+    await user.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await user.click(screen.getByRole("treeitem", { name: "readme.md" }));
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "readme.md" }));
+
+    expect(screen.getByRole("menu", { name: "2項目 の操作" })).toBeVisible();
+  });
+
+  test("toggles focused entries with Control+Space", async () => {
+    const user = userEvent.setup();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+    day.focus();
+    await user.keyboard("{Control>} {/Control}");
+    readme.focus();
+    await user.keyboard("{Control>} {/Control}");
+    fireEvent.contextMenu(readme);
+
+    expect(screen.getByRole("menu", { name: "2項目 の操作" })).toBeVisible();
+  });
+
+  test("restores selection when a synchronous open is rejected", async () => {
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={() => false}
+        onOperation={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "readme.md" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("treeitem", { name: "day.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.getByRole("treeitem", { name: "readme.md" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+  });
+
+  test("restores the Explorer selection and anchor when an asynchronous open is rejected", async () => {
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={async () => false}
+        onOperation={() => undefined}
+      />,
+    );
+    const notes = screen.getByRole("treeitem", { name: "notes" });
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+
+    fireEvent.click(notes, { ctrlKey: true });
+    fireEvent.click(readme);
+
+    await waitFor(() => expect(notes).toHaveAttribute("aria-selected", "true"));
+    expect(day).toHaveAttribute("aria-selected", "true");
+    expect(readme).toHaveAttribute("aria-selected", "false");
+    expect(notes).toHaveAttribute("tabindex", "0");
+
+    fireEvent.click(readme, { shiftKey: true });
+    expect(notes).toHaveAttribute("aria-selected", "true");
+    expect(day).toHaveAttribute("aria-selected", "true");
+    expect(readme).toHaveAttribute("aria-selected", "true");
+  });
+
+  test("selects a visible range with Shift and resets to one item on a plain click", () => {
+    const onOpen = vi.fn();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={onOpen}
+        onOperation={() => undefined}
+      />,
+    );
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+
+    fireEvent.click(readme, { shiftKey: true });
+    expect(day).toHaveAttribute("aria-selected", "true");
+    expect(readme).toHaveAttribute("aria-selected", "true");
+    expect(onOpen).not.toHaveBeenCalled();
+
+    fireEvent.click(readme);
+    expect(day).toHaveAttribute("aria-selected", "false");
+    expect(readme).toHaveAttribute("aria-selected", "true");
+    expect(onOpen).toHaveBeenCalledWith("readme.md");
+  });
+
+  test("moves the selected set together when one selected entry is dragged", () => {
+    const operations: FileTreeOperation[] = [];
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    render(
+      <FileTree
+        entries={[
+          ...entries,
+          { path: "archive", type: "directory", hidden: false },
+        ]}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+    const archive = screen.getByRole("treeitem", { name: "archive" });
+    fireEvent.click(readme, { ctrlKey: true });
+
+    fireEvent.dragStart(readme, { dataTransfer });
+    fireEvent.dragOver(archive, { dataTransfer });
+    fireEvent.drop(archive, { dataTransfer });
+
+    expect(operations).toEqual([
+      {
+        kind: "batch_move",
+        sourcePaths: ["notes/day.md", "readme.md"],
+        destinationParentPath: "archive",
+      },
+    ]);
+    expect(dataTransfer.setData).toHaveBeenCalledWith(
+      "text/plain",
+      "notes/day.md\nreadme.md",
+    );
+  });
+
+  test("drops the movable subset when part of the selection is already in the destination", () => {
+    const operations: FileTreeOperation[] = [];
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+    const notes = screen.getByRole("treeitem", { name: "notes" });
+    fireEvent.click(readme, { ctrlKey: true });
+
+    fireEvent.dragStart(readme, { dataTransfer });
+    fireEvent.dragOver(notes, { dataTransfer });
+    fireEvent.drop(notes, { dataTransfer });
+
+    expect(operations).toEqual([
+      {
+        kind: "move",
+        sourcePath: "readme.md",
+        destinationPath: "notes/readme.md",
+      },
+    ]);
+  });
+
+  test("reduces a selected parent and descendant to the parent for batch operations", async () => {
+    const user = userEvent.setup();
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const notes = screen.getByRole("treeitem", { name: "notes" });
+    fireEvent.click(notes, { ctrlKey: true });
+    fireEvent.contextMenu(notes);
+    const actions = within(screen.getByRole("menu", { name: "2項目 の操作" }));
+
+    expect(
+      actions.queryByRole("menuitem", { name: "選択項目をダウンロード" }),
+    ).toBeNull();
+    await user.click(
+      actions.getByRole("menuitem", { name: "選択項目をTrashへ移動" }),
+    );
+    expect(operations).toEqual([{ kind: "batch_trash", paths: ["notes"] }]);
+  });
+
   test("opens file actions only from its context menu without creation actions", async () => {
     const user = userEvent.setup();
     const operations: FileTreeOperation[] = [];

@@ -21,7 +21,14 @@ export type FileTreeOperation =
   | { kind: "trash"; path: string }
   | { kind: "copy_path"; path: string }
   | { kind: "copy_internal_link"; path: string }
-  | { kind: "download"; path: string };
+  | { kind: "download"; path: string }
+  | {
+      kind: "batch_move";
+      sourcePaths: string[];
+      destinationParentPath?: string;
+    }
+  | { kind: "batch_trash"; paths: string[] }
+  | { kind: "batch_download"; paths: string[] };
 
 export type FileTreeProps = {
   clipboard?: {
@@ -31,7 +38,7 @@ export type FileTreeProps = {
   entries: FileTreeEntry[];
   selectedPath: string | null;
   showHidden: boolean;
-  onOpen: (path: string) => void;
+  onOpen: (path: string) => boolean | undefined | Promise<boolean | undefined>;
   onOperation: (operation: FileTreeOperation) => void;
 };
 
@@ -47,6 +54,8 @@ type VisibleNode = {
 
 type ContextMenuState = {
   entry: FileTreeEntry | null;
+  selectedEntries: FileTreeEntry[];
+  operationPaths: string[];
   accessibleLabel: string;
   position: { x: number; y: number };
   origin: HTMLElement;
@@ -118,6 +127,18 @@ function canDrop(sourcePath: string | null, directoryPath: string): boolean {
   if (sourcePath === directoryPath) return false;
   if (directoryPath.startsWith(`${sourcePath}/`)) return false;
   return (parentPath(sourcePath) ?? "") !== directoryPath;
+}
+
+function topLevelPaths(paths: Iterable<string>): string[] {
+  const sorted = [...new Set(paths)].sort((left, right) =>
+    left.localeCompare(right, "ja", { numeric: true }),
+  );
+  return sorted.filter(
+    (path) =>
+      !sorted.some(
+        (candidate) => candidate !== path && path.startsWith(`${candidate}/`),
+      ),
+  );
 }
 
 type FileKind = "directory" | "markdown" | "html" | "image" | "pdf" | "file";
@@ -288,9 +309,14 @@ export function FileTree({
     }
     return entries.find((entry) => showHidden || !entry.hidden)?.path ?? null;
   });
+  const [selectedPaths, setSelectedPaths] = useState(
+    () => new Set(selectedPath ? [selectedPath] : []),
+  );
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const selectionAnchorRef = useRef<string | null>(selectedPath);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [draggedPath, setDraggedPath] = useState<string | null>(null);
-  const draggedPathRef = useRef<string | null>(null);
+  const [draggedPaths, setDraggedPaths] = useState<Set<string>>(new Set());
+  const draggedPathsRef = useRef<string[]>([]);
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const explorerRef = useRef<HTMLElement>(null);
@@ -307,6 +333,18 @@ export function FileTree({
     y: number;
   } | null>(null);
   const suppressClickPathRef = useRef<string | null>(null);
+  const pendingOpenSelectionRef = useRef<{
+    path: string;
+    selectedPaths: Set<string>;
+    anchorPath: string | null;
+    activePath: string | null;
+  } | null>(null);
+  const pointerSelectionSnapshotRef = useRef<{
+    path: string;
+    selectedPaths: Set<string>;
+    anchorPath: string | null;
+    activePath: string | null;
+  } | null>(null);
   const previousSelectedPathRef = useRef(selectedPath);
   const nodes = useMemo(() => toTree(entries, sortOrder), [entries, sortOrder]);
   const basenameCounts = useMemo(() => {
@@ -321,6 +359,10 @@ export function FileTree({
     () => flattenVisible(nodes, expanded, hiddenVisible),
     [expanded, hiddenVisible, nodes],
   );
+  const visiblePaths = useMemo(
+    () => new Set(visibleNodes.map(({ node }) => node.entry.path)),
+    [visibleNodes],
+  );
 
   const persistPreferences = (
     nextHiddenVisible = hiddenVisible,
@@ -333,6 +375,7 @@ export function FileTree({
     });
   };
   useEffect(() => {
+    pendingOpenSelectionRef.current = null;
     const previousDirectories = knownDirectoryPathsRef.current;
     const currentDirectories = new Set(
       entries
@@ -368,7 +411,29 @@ export function FileTree({
       return next;
     });
     knownDirectoryPathsRef.current = currentDirectories;
+    const currentPaths = new Set(entries.map(({ path }) => path));
+    setSelectedPaths((current) => {
+      const next = new Set(
+        [...current].filter((path) => currentPaths.has(path)),
+      );
+      return next.size === current.size ? current : next;
+    });
   }, [entries, hiddenVisible, sortOrder]);
+  useEffect(() => {
+    pendingOpenSelectionRef.current = null;
+    setSelectedPaths((current) => {
+      const next = new Set(
+        [...current].filter((path) => visiblePaths.has(path)),
+      );
+      return next.size === current.size ? current : next;
+    });
+    if (
+      selectionAnchorRef.current &&
+      !visiblePaths.has(selectionAnchorRef.current)
+    ) {
+      selectionAnchorRef.current = null;
+    }
+  }, [visiblePaths]);
   useEffect(
     () => () => {
       if (longPressRef.current) clearTimeout(longPressRef.current.timer);
@@ -378,6 +443,17 @@ export function FileTree({
   useEffect(() => {
     const selectionChanged = previousSelectedPathRef.current !== selectedPath;
     previousSelectedPathRef.current = selectedPath;
+    if (selectionChanged) {
+      pendingOpenSelectionRef.current = null;
+      setSelectedPaths(
+        new Set(
+          selectedPath && entries.some(({ path }) => path === selectedPath)
+            ? [selectedPath]
+            : [],
+        ),
+      );
+      selectionAnchorRef.current = selectedPath;
+    }
     setActivePath((current) => {
       if (
         selectionChanged &&
@@ -400,7 +476,7 @@ export function FileTree({
       }
       return visibleNodes[0]?.node.entry.path ?? null;
     });
-  }, [selectedPath, visibleNodes]);
+  }, [entries, selectedPath, visibleNodes]);
 
   const setDirectoryExpanded = (path: string, value: boolean) => {
     if (value) collapsedPathsRef.current.delete(path);
@@ -437,14 +513,34 @@ export function FileTree({
     origin: HTMLElement,
     x: number,
     y: number,
+    menuEntries: FileTreeEntry[] = entry ? [entry] : [],
   ) => {
     origin.focus();
     setContextMenu({
       entry,
+      selectedEntries: menuEntries,
+      operationPaths: topLevelPaths(menuEntries.map(({ path }) => path)),
       accessibleLabel,
       position: { x, y },
       origin,
     });
+  };
+
+  const contextSelection = (entry: FileTreeEntry): FileTreeEntry[] => {
+    pendingOpenSelectionRef.current = null;
+    const paths = selectedPaths.has(entry.path)
+      ? selectedPaths
+      : new Set([entry.path]);
+    if (!selectedPaths.has(entry.path)) {
+      setSelectedPaths(paths);
+      selectionAnchorRef.current = entry.path;
+    }
+    return visibleNodes
+      .map(({ node }) => node.entry)
+      .filter((candidate) => paths.has(candidate.path))
+      .sort((left, right) =>
+        left.path.localeCompare(right.path, "ja", { numeric: true }),
+      );
   };
 
   const cancelLongPress = () => {
@@ -453,8 +549,8 @@ export function FileTree({
   };
 
   const clearDragState = () => {
-    draggedPathRef.current = null;
-    setDraggedPath(null);
+    draggedPathsRef.current = [];
+    setDraggedPaths(new Set());
     setDropTargetPath(null);
   };
 
@@ -463,8 +559,13 @@ export function FileTree({
     directoryPath: string,
   ) => {
     event.stopPropagation();
-    const sourcePath = draggedPathRef.current;
-    if (!canDrop(sourcePath, directoryPath)) {
+    const sourcePaths = draggedPathsRef.current.filter(
+      (sourcePath) => destinationPath(sourcePath, directoryPath) !== sourcePath,
+    );
+    if (
+      sourcePaths.length === 0 ||
+      !sourcePaths.every((sourcePath) => canDrop(sourcePath, directoryPath))
+    ) {
       setDropTargetPath(null);
       return;
     }
@@ -478,17 +579,31 @@ export function FileTree({
     directoryPath: string,
   ) => {
     event.stopPropagation();
-    const sourcePath = draggedPathRef.current;
-    if (!canDrop(sourcePath, directoryPath) || !sourcePath) {
+    const sourcePaths = draggedPathsRef.current.filter(
+      (sourcePath) => destinationPath(sourcePath, directoryPath) !== sourcePath,
+    );
+    if (
+      sourcePaths.length === 0 ||
+      !sourcePaths.every((sourcePath) => canDrop(sourcePath, directoryPath))
+    ) {
       clearDragState();
       return;
     }
     event.preventDefault();
-    onOperation({
-      kind: "move",
-      sourcePath,
-      destinationPath: destinationPath(sourcePath, directoryPath),
-    });
+    if (sourcePaths.length === 1) {
+      const [sourcePath] = sourcePaths;
+      onOperation({
+        kind: "move",
+        sourcePath,
+        destinationPath: destinationPath(sourcePath, directoryPath),
+      });
+    } else {
+      onOperation({
+        kind: "batch_move",
+        sourcePaths,
+        destinationParentPath: directoryPath,
+      });
+    }
     clearDragState();
   };
 
@@ -505,25 +620,101 @@ export function FileTree({
     const isExpanded = isDirectory && expanded.has(entry.path);
     const activate = () => {
       dismissContextMenu();
-      if (isDirectory) setDirectoryExpanded(entry.path, !isExpanded);
-      else onOpen(entry.path);
+      if (isDirectory) {
+        setDirectoryExpanded(entry.path, !isExpanded);
+        return undefined;
+      }
+      return onOpen(entry.path);
     };
     const visibleIndex = visibleNodes.findIndex(
       ({ node: visible }) => visible.entry.path === entry.path,
     );
     const visibleNode = visibleNodes[visibleIndex];
+    const selectFromClick = (event: React.MouseEvent<HTMLElement>) => {
+      const pointerSnapshot = pointerSelectionSnapshotRef.current;
+      pointerSelectionSnapshotRef.current = null;
+      pendingOpenSelectionRef.current = null;
+      const commandKey = event.metaKey || event.ctrlKey;
+      if (event.shiftKey) {
+        const anchorPath = selectionAnchorRef.current ?? activePath;
+        const anchorIndex = visibleNodes.findIndex(
+          ({ node: visible }) => visible.entry.path === anchorPath,
+        );
+        if (anchorIndex !== -1) {
+          const start = Math.min(anchorIndex, visibleIndex);
+          const end = Math.max(anchorIndex, visibleIndex);
+          setSelectedPaths(
+            new Set(
+              visibleNodes
+                .slice(start, end + 1)
+                .map(({ node: visible }) => visible.entry.path),
+            ),
+          );
+          setActivePath(entry.path);
+          dismissContextMenu();
+          return;
+        }
+      }
+      if (commandKey || multiSelectMode) {
+        setSelectedPaths((current) => {
+          const next = new Set(current);
+          if (next.has(entry.path)) next.delete(entry.path);
+          else next.add(entry.path);
+          return next;
+        });
+        selectionAnchorRef.current = entry.path;
+        setActivePath(entry.path);
+        dismissContextMenu();
+        return;
+      }
+      const previousSelection =
+        pointerSnapshot?.path === entry.path
+          ? pointerSnapshot
+          : {
+              path: entry.path,
+              selectedPaths: new Set(selectedPaths),
+              anchorPath: selectionAnchorRef.current,
+              activePath,
+            };
+      const pendingOpen = {
+        path: entry.path,
+        selectedPaths: previousSelection.selectedPaths,
+        anchorPath: previousSelection.anchorPath,
+        activePath: previousSelection.activePath,
+      };
+      pendingOpenSelectionRef.current = pendingOpen;
+      setSelectedPaths(new Set([entry.path]));
+      selectionAnchorRef.current = entry.path;
+      setActivePath(entry.path);
+      const opened = activate();
+      void Promise.resolve(opened).then((accepted) => {
+        if (pendingOpenSelectionRef.current !== pendingOpen) return;
+        pendingOpenSelectionRef.current = null;
+        if (accepted !== false) return;
+        setSelectedPaths((current) => {
+          if (current.size !== 1 || !current.has(entry.path)) return current;
+          return new Set(
+            [...pendingOpen.selectedPaths].filter((path) =>
+              visiblePaths.has(path),
+            ),
+          );
+        });
+        selectionAnchorRef.current = pendingOpen.anchorPath;
+        setActivePath(pendingOpen.activePath);
+      });
+    };
 
     return (
       <div
         aria-expanded={isDirectory ? isExpanded : undefined}
         aria-label={accessibleLabel}
-        aria-selected={entry.path === selectedPath}
+        aria-selected={selectedPaths.has(entry.path)}
         data-clipboard={
           clipboard?.kind === "cut" && clipboard.sourcePath === entry.path
             ? "cut"
             : undefined
         }
-        data-dragging={draggedPath === entry.path ? "true" : undefined}
+        data-dragging={draggedPaths.has(entry.path) ? "true" : undefined}
         data-drop-target={dropTargetPath === entry.path ? "true" : undefined}
         draggable
         key={entry.path}
@@ -534,11 +725,20 @@ export function FileTree({
             suppressClickPathRef.current = null;
             return;
           }
-          activate();
+          selectFromClick(event);
         }}
         onFocus={(event) => {
           event.stopPropagation();
           setActivePath(entry.path);
+        }}
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          pointerSelectionSnapshotRef.current = {
+            path: entry.path,
+            selectedPaths: new Set(selectedPaths),
+            anchorPath: selectionAnchorRef.current,
+            activePath,
+          };
         }}
         onDragEnd={clearDragState}
         onDragOver={(event) => {
@@ -550,10 +750,22 @@ export function FileTree({
         }}
         onDragStart={(event) => {
           event.stopPropagation();
+          const sourcePaths =
+            selectedPaths.has(entry.path) && selectedPaths.size > 1
+              ? topLevelPaths(
+                  [...selectedPaths].filter((path) => visiblePaths.has(path)),
+                )
+              : [entry.path];
+          if (!selectedPaths.has(entry.path)) {
+            pendingOpenSelectionRef.current = null;
+            setSelectedPaths(new Set([entry.path]));
+            selectionAnchorRef.current = entry.path;
+            setActivePath(entry.path);
+          }
           event.dataTransfer.effectAllowed = "move";
-          event.dataTransfer.setData("text/plain", entry.path);
-          draggedPathRef.current = entry.path;
-          setDraggedPath(entry.path);
+          event.dataTransfer.setData("text/plain", sourcePaths.join("\n"));
+          draggedPathsRef.current = sourcePaths;
+          setDraggedPaths(new Set(sourcePaths));
           setDropTargetPath(null);
           dismissContextMenu();
         }}
@@ -579,7 +791,17 @@ export function FileTree({
               longPressRef.current = null;
               suppressClickPathRef.current = entry.path;
               setActivePath(entry.path);
-              openContextMenu(entry, accessibleLabel, origin, startX, startY);
+              const menuEntries = contextSelection(entry);
+              openContextMenu(
+                entry,
+                menuEntries.length > 1
+                  ? `${menuEntries.length}項目`
+                  : accessibleLabel,
+                origin,
+                startX,
+                startY,
+                menuEntries,
+              );
             }, LONG_PRESS_DELAY_MS),
           };
         }}
@@ -598,19 +820,45 @@ export function FileTree({
           event.preventDefault();
           event.stopPropagation();
           setActivePath(entry.path);
+          const menuEntries = contextSelection(entry);
           openContextMenu(
             entry,
-            accessibleLabel,
+            menuEntries.length > 1
+              ? `${menuEntries.length}項目`
+              : accessibleLabel,
             event.currentTarget,
             event.clientX,
             event.clientY,
+            menuEntries,
           );
         }}
         onKeyDown={(event) => {
           event.stopPropagation();
           const commandKey = event.metaKey || event.ctrlKey;
           const key = event.key.toLowerCase();
-          if (commandKey && !event.altKey && !event.shiftKey && key === "x") {
+          if (
+            commandKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            event.key === " "
+          ) {
+            event.preventDefault();
+            pendingOpenSelectionRef.current = null;
+            setSelectedPaths((current) => {
+              const next = new Set(current);
+              if (next.has(entry.path)) next.delete(entry.path);
+              else next.add(entry.path);
+              return next;
+            });
+            selectionAnchorRef.current = entry.path;
+            setActivePath(entry.path);
+            dismissContextMenu();
+          } else if (
+            commandKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            key === "x"
+          ) {
             event.preventDefault();
             onOperation({ kind: "cut", sourcePath: entry.path });
           } else if (
@@ -639,12 +887,16 @@ export function FileTree({
           ) {
             event.preventDefault();
             const bounds = event.currentTarget.getBoundingClientRect();
+            const menuEntries = contextSelection(entry);
             openContextMenu(
               entry,
-              accessibleLabel,
+              menuEntries.length > 1
+                ? `${menuEntries.length}項目`
+                : accessibleLabel,
               event.currentTarget,
               bounds.left + 16,
               bounds.top + 16,
+              menuEntries,
             );
           } else if (event.key === "Enter") {
             event.preventDefault();
@@ -763,6 +1015,14 @@ export function FileTree({
       tabIndex={0}
     >
       <div className="explorer-controls">
+        <button
+          aria-pressed={multiSelectMode}
+          className="multi-select-toggle"
+          onClick={() => setMultiSelectMode((current) => !current)}
+          type="button"
+        >
+          {multiSelectMode ? "複数選択を終了" : "複数選択を開始"}
+        </button>
         <label className="hidden-toggle">
           <input
             checked={hiddenVisible}
@@ -794,6 +1054,7 @@ export function FileTree({
       </div>
       <div
         aria-label="ファイル"
+        aria-multiselectable="true"
         data-drop-target={dropTargetPath === "" ? "true" : undefined}
         onDragOver={(event) => {
           if (event.target !== event.currentTarget) return;
@@ -826,6 +1087,8 @@ export function FileTree({
           accessibleLabel={contextMenu.accessibleLabel}
           canPaste={clipboard !== null}
           entry={contextMenu.entry}
+          operationPaths={contextMenu.operationPaths}
+          selectedEntries={contextMenu.selectedEntries}
           key={contextMenu.entry?.path ?? "root"}
           onClose={closeContextMenu}
           onOperation={onOperation}

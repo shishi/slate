@@ -4,6 +4,8 @@ import type { FileTreeEntry, FileTreeOperation } from "./file-tree";
 
 type EntryActionsProps = {
   entry: FileTreeEntry | null;
+  selectedEntries: FileTreeEntry[];
+  operationPaths: string[];
   accessibleLabel: string;
   canPaste: boolean;
   position: { x: number; y: number };
@@ -19,6 +21,8 @@ function menuItemsFor(menu: HTMLDivElement | null): HTMLButtonElement[] {
 
 export function EntryActions({
   entry,
+  selectedEntries,
+  operationPaths,
   accessibleLabel,
   canPaste,
   position,
@@ -28,6 +32,7 @@ export function EntryActions({
   const menuRef = useRef<HTMLDivElement>(null);
   const [visiblePosition, setVisiblePosition] = useState(position);
   const canCreate = entry === null || entry.type === "directory";
+  const multiple = selectedEntries.length > 1;
   const creationParent = entry?.path ?? "";
   const choose = (operation: FileTreeOperation) => {
     onClose();
@@ -104,7 +109,42 @@ export function EntryActions({
       role="menu"
       style={{ left: visiblePosition.x, top: visiblePosition.y }}
     >
-      {canCreate ? (
+      {multiple ? (
+        <>
+          <button
+            onClick={() =>
+              choose({ kind: "batch_move", sourcePaths: operationPaths })
+            }
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            選択項目を移動
+          </button>
+          {selectedEntries.every(({ type }) => type === "file") ? (
+            <button
+              onClick={() =>
+                choose({ kind: "batch_download", paths: operationPaths })
+              }
+              role="menuitem"
+              tabIndex={-1}
+              type="button"
+            >
+              選択項目をダウンロード
+            </button>
+          ) : null}
+          <button
+            onClick={() =>
+              choose({ kind: "batch_trash", paths: operationPaths })
+            }
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            選択項目をTrashへ移動
+          </button>
+        </>
+      ) : canCreate ? (
         <>
           <button
             onClick={() =>
@@ -153,7 +193,7 @@ export function EntryActions({
           ) : null}
         </>
       ) : null}
-      {entry ? (
+      {entry && !multiple ? (
         <>
           <button
             onClick={() => choose({ kind: "move", sourcePath: entry.path })}

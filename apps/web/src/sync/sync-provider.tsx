@@ -29,6 +29,7 @@ import {
   type DraftMutationClaim,
   type MoveIntentRecord,
   type MutationClaim,
+  moveIntentMoves,
   openSlateDatabase,
   type PendingMutationClaim,
   type SettingRecord,
@@ -479,6 +480,20 @@ function isDefinitiveMutationRejection(error: unknown): boolean {
   );
 }
 
+function mutationErrorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error
+    ? String(error.code)
+    : undefined;
+}
+
+function isPartialBatchMove(error: unknown): boolean {
+  return mutationErrorCode(error) === "batch_move_partial";
+}
+
+function isPartialBatchUndo(error: unknown): boolean {
+  return mutationErrorCode(error) === "batch_undo_partial";
+}
+
 function kindFor(path: string, file: VaultFileResponse): RemoteEntry["kind"] {
   if (file.kind !== "text") return "binary";
   return /\.html?$/i.test(path) ? "html" : "text";
@@ -602,12 +617,9 @@ export class BrowserSyncTransport implements SyncTransport {
   }
 }
 
-async function cacheTree(
+async function protectedReplicaPaths(
   database: SlateDatabase,
-  vault: LocalVault,
-  tree: VaultTreeResponse,
-): Promise<void> {
-  const remotePaths = new Set(tree.entries.map((entry) => entry.path));
+): Promise<Set<string>> {
   const protectedPaths = new Set([
     ...(await database.getAll("drafts")).map((draft) => draft.path),
     ...(await database.getAll("pendingOperations")).map(
@@ -622,8 +634,11 @@ async function cacheTree(
     protectedPaths.add(claim.effectivePath);
   }
   for (const intent of await database.getAll("moveIntents")) {
-    protectedPaths.add(intent.sourcePath);
-    protectedPaths.add(intent.destinationPath);
+    if (intent.status === "conflict") continue;
+    for (const move of moveIntentMoves(intent)) {
+      protectedPaths.add(move.sourcePath);
+      protectedPaths.add(move.destinationPath);
+    }
     for (const mapping of intent.mappings) {
       protectedPaths.add(mapping.sourcePath);
       protectedPaths.add(mapping.destinationPath);
@@ -635,6 +650,16 @@ async function cacheTree(
       protectedPaths.add(segments.slice(0, index).join("/"));
     }
   }
+  return protectedPaths;
+}
+
+async function cacheTree(
+  database: SlateDatabase,
+  vault: LocalVault,
+  tree: VaultTreeResponse,
+): Promise<void> {
+  const remotePaths = new Set(tree.entries.map((entry) => entry.path));
+  const protectedPaths = await protectedReplicaPaths(database);
   for (const cached of await database.getAll("replica")) {
     const neededLegacyAncestor =
       cached.entryType === undefined &&
@@ -668,6 +693,33 @@ async function cacheTree(
       lastAccessed: current?.lastAccessed ?? Date.now(),
       onlineOnly: current?.onlineOnly ?? entry.type === "file",
       entryType: entry.type,
+      hidden: entry.hidden,
+      updatedAt: entry.updatedAt,
+    });
+  }
+}
+
+async function cacheTreeAfterPartialMutation(
+  database: SlateDatabase,
+  vault: LocalVault,
+  tree: VaultTreeResponse,
+): Promise<void> {
+  await cacheTree(database, vault, tree);
+  const protectedPaths = await protectedReplicaPaths(database);
+  for (const entry of tree.entries) {
+    if (entry.type !== "file" || protectedPaths.has(entry.path)) continue;
+    const current = await database.get("replica", entry.path);
+    if (current && !current.synced) continue;
+    await vault.remove(entry.path);
+    await database.put("replica", {
+      path: entry.path,
+      kind: "metadata",
+      revision: "metadata",
+      size: entry.size ?? current?.size ?? 0,
+      synced: true,
+      lastAccessed: Date.now(),
+      onlineOnly: true,
+      entryType: "file",
       hidden: entry.hidden,
       updatedAt: entry.updatedAt,
     });
@@ -714,8 +766,22 @@ function mutationClaim(record: SettingRecord): MutationClaim | undefined {
 
 async function createMoveIntent(
   database: SlateDatabase,
-  request: Parameters<BrowserApi["moveEntry"]>[0],
+  request:
+    | Parameters<BrowserApi["moveEntry"]>[0]
+    | Parameters<BrowserApi["moveEntries"]>[0],
 ): Promise<MoveIntentRecord> {
+  const moves =
+    "moves" in request
+      ? request.moves
+      : [
+          {
+            sourcePath: request.sourcePath,
+            destinationPath: request.destinationPath,
+            baseRevision: request.baseRevision,
+          },
+        ];
+  const firstMove = moves[0];
+  if (!firstMove) throw new Error("move_requires_entries");
   const transaction = database.transaction(
     [
       "drafts",
@@ -744,35 +810,42 @@ async function createMoveIntent(
     ...pendingOperations.map((record) => record.path),
     ...conflicts.map((record) => record.path),
     ...claims.flatMap((claim) => [claim.requestedPath, claim.effectivePath]),
-  ].some((path) => isPathAtOrBelow(path, request.sourcePath));
+  ].some((path) =>
+    moves.some(({ sourcePath }) => isPathAtOrBelow(path, sourcePath)),
+  );
   if (hasUnsyncedWork) {
     await transaction.done;
     throw new Error("move_blocked_by_unsynced_work");
   }
   const epoch = settings.find((record) => record.key === "mutationEpoch");
   const nextEpoch = typeof epoch?.value === "number" ? epoch.value + 1 : 1;
-  const mappings = replicas
-    .filter(
-      (entry) =>
-        entry.entryType === "file" &&
-        isPathAtOrBelow(entry.path, request.sourcePath),
-    )
-    .map((entry) => ({
-      sourcePath: entry.path,
-      destinationPath: movedPath(
-        entry.path,
-        request.sourcePath,
-        request.destinationPath,
-      ),
-      baseRevision: entry.revision,
-    }));
+  const mappings = replicas.flatMap((entry) => {
+    if (entry.entryType !== "file") return [];
+    const move = moves.find(({ sourcePath }) =>
+      isPathAtOrBelow(entry.path, sourcePath),
+    );
+    return move
+      ? [
+          {
+            sourcePath: entry.path,
+            destinationPath: movedPath(
+              entry.path,
+              move.sourcePath,
+              move.destinationPath,
+            ),
+            baseRevision: entry.revision,
+          },
+        ]
+      : [];
+  });
   const intent: MoveIntentRecord = {
     operationId: request.operationId,
     actor: request.actor,
     client: request.client,
-    sourcePath: request.sourcePath,
-    destinationPath: request.destinationPath,
-    baseRevision: request.baseRevision,
+    sourcePath: firstMove.sourcePath,
+    destinationPath: firstMove.destinationPath,
+    baseRevision: "moves" in request ? undefined : request.baseRevision,
+    moves: "moves" in request ? request.moves : undefined,
     confirmationId: request.confirmationId,
     createdAt: Date.now(),
     status: "moving",
@@ -844,6 +917,51 @@ async function rollBackMoveClaims(
   await transaction.done;
 }
 
+async function markMoveIntentConflict(
+  database: SlateDatabase,
+  intent: MoveIntentRecord,
+): Promise<void> {
+  await database.put("moveIntents", { ...intent, status: "conflict" });
+}
+
+async function retireConflictedMoveIntents(
+  database: SlateDatabase,
+): Promise<void> {
+  const transaction = database.transaction(
+    ["settings", "moveIntents"],
+    "readwrite",
+  );
+  const settings = transaction.objectStore("settings");
+  const moveIntents = transaction.objectStore("moveIntents");
+  const conflicts = (await moveIntents.getAll()).filter(
+    (intent) => intent.status === "conflict",
+  );
+  if (conflicts.length === 0) {
+    await transaction.done;
+    return;
+  }
+  const conflictIds = new Set(conflicts.map((intent) => intent.operationId));
+  for (const record of await settings.getAll()) {
+    const claim = mutationClaim(record);
+    if (!claim?.moveIntentId || !conflictIds.has(claim.moveIntentId)) continue;
+    await settings.put({
+      key: record.key as `mutationClaim:${string}`,
+      value: {
+        ...claim,
+        moveIntentId: undefined,
+        errorCode: "stale_mutation_path",
+      },
+    });
+  }
+  for (const intent of conflicts) await moveIntents.delete(intent.operationId);
+  const epoch = await settings.get("mutationEpoch");
+  await settings.put({
+    key: "mutationEpoch",
+    value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+  });
+  await transaction.done;
+}
+
 async function persistUndoIntent(
   database: SlateDatabase,
   request: Parameters<BrowserApi["undoOperation"]>[0],
@@ -860,13 +978,43 @@ async function deleteUndoIntent(
   await database.delete("undoIntents", operationId);
 }
 
+async function refreshAfterPartialUndo(
+  remote: BrowserApi,
+  database: SlateDatabase,
+  vault: LocalVault,
+  operationId: string,
+): Promise<void> {
+  const tree = await remote.getTree();
+  await cacheTreeAfterPartialMutation(database, vault, tree);
+  const transaction = database.transaction(
+    ["settings", "undoIntents"],
+    "readwrite",
+  );
+  const epoch = await transaction.objectStore("settings").get("mutationEpoch");
+  await transaction.objectStore("settings").put({
+    key: "mutationEpoch",
+    value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+  });
+  await transaction.objectStore("undoIntents").delete(operationId);
+  await transaction.done;
+}
+
 async function applyUndoResult(
   remote: BrowserApi,
   database: SlateDatabase,
   vault: LocalVault,
   result: OperationResult,
 ): Promise<void> {
-  if (result.originalPath && result.destinationPath) {
+  if (result.movedEntries) {
+    for (const move of result.movedEntries) {
+      await moveCachedEntries(
+        database,
+        vault,
+        move.sourcePath,
+        move.destinationPath,
+      );
+    }
+  } else if (result.originalPath && result.destinationPath) {
     await moveCachedEntries(
       database,
       vault,
@@ -896,6 +1044,19 @@ async function reconcileUndoIntents(
           targetOperationId: intent.targetOperationId,
         });
       } catch (error) {
+        if (isPartialBatchUndo(error)) {
+          try {
+            await refreshAfterPartialUndo(
+              remote,
+              database,
+              vault,
+              intent.operationId,
+            );
+          } catch {
+            throw error;
+          }
+          continue;
+        }
         if (isDefinitiveMutationRejection(error)) {
           await deleteUndoIntent(database, intent.operationId);
           continue;
@@ -927,30 +1088,45 @@ async function reconcileMoveIntents(
         if (intent.result) completed.push({ intent, result: intent.result });
         continue;
       }
+      if (intent.status === "conflict") continue;
       let result: OperationResult;
       try {
-        result = await remote.moveEntry({
-          operationId: intent.operationId,
-          actor: intent.actor,
-          client: intent.client,
-          sourcePath: intent.sourcePath,
-          destinationPath: intent.destinationPath,
-          baseRevision: intent.baseRevision,
-          confirmationId: intent.confirmationId,
-        });
+        result = intent.moves
+          ? await remote.moveEntries({
+              operationId: intent.operationId,
+              actor: intent.actor,
+              client: intent.client,
+              moves: intent.moves,
+              confirmationId: intent.confirmationId,
+            })
+          : await remote.moveEntry({
+              operationId: intent.operationId,
+              actor: intent.actor,
+              client: intent.client,
+              sourcePath: intent.sourcePath,
+              destinationPath: intent.destinationPath,
+              baseRevision: intent.baseRevision,
+              confirmationId: intent.confirmationId,
+            });
       } catch (error) {
+        if (isPartialBatchMove(error)) {
+          await markMoveIntentConflict(database, intent);
+          continue;
+        }
         if (isDefinitiveMutationRejection(error)) {
           await rollBackMoveClaims(database, intent);
           continue;
         }
         throw error;
       }
-      await moveCachedEntries(
-        database,
-        vault,
-        intent.sourcePath,
-        intent.destinationPath,
-      );
+      for (const move of moveIntentMoves(intent)) {
+        await moveCachedEntries(
+          database,
+          vault,
+          move.sourcePath,
+          move.destinationPath,
+        );
+      }
       await refreshUpdatedLinkCaches(remote, database, vault, result);
       await completeMoveIntent(database, intent, result);
       completed.push({ intent, result });
@@ -1176,13 +1352,29 @@ export function createOfflineApi(
     getTree: async () => {
       await reconcileMutationIntents();
       try {
-        return await fetchAndCacheCoherently(
+        const nextTree = await fetchAndCacheCoherently(
           database,
           mutationGate,
           () => remote.getTree(),
-          (tree) => cacheTree(database, vault, tree),
+          async (tree) => {
+            const hasPartialMove = (await database.getAll("moveIntents")).some(
+              (intent) => intent.status === "conflict",
+            );
+            if (hasPartialMove) {
+              await cacheTreeAfterPartialMutation(database, vault, tree);
+              await retireConflictedMoveIntents(database);
+              return;
+            }
+            await cacheTree(database, vault, tree);
+          },
         );
-      } catch {
+        await engine.resumeAfterMoveRecovery();
+        return nextTree;
+      } catch (error) {
+        const hasPartialMove = (await database.getAll("moveIntents")).some(
+          (intent) => intent.status === "conflict",
+        );
+        if (hasPartialMove) throw error;
         const entries = (await database.getAll("replica"))
           .filter((entry) => entry.entryType !== undefined)
           .map((entry) => ({
@@ -1335,6 +1527,7 @@ export function createOfflineApi(
       await engine.resumeAfterMoveRecovery();
       const matching = reconciledMoves.find(
         ({ intent }) =>
+          intent.moves === undefined &&
           intent.actor === request.actor &&
           intent.client === request.client &&
           intent.sourcePath === request.sourcePath &&
@@ -1367,6 +1560,58 @@ export function createOfflineApi(
         return result;
       });
     },
+    moveEntries: async (request) => {
+      const reconciledMoves = await reconcileMoveIntents(
+        remote,
+        database,
+        vault,
+        mutationGate,
+      );
+      await reconcileUndoIntents(remote, database, vault, mutationGate);
+      await engine.resumeAfterMoveRecovery();
+      const matching = reconciledMoves.find(
+        ({ intent }) =>
+          intent.actor === request.actor &&
+          intent.client === request.client &&
+          intent.moves?.length === request.moves.length &&
+          intent.moves.every(
+            (move, index) =>
+              move.sourcePath === request.moves[index]?.sourcePath &&
+              move.destinationPath === request.moves[index]?.destinationPath &&
+              move.baseRevision === request.moves[index]?.baseRevision,
+          ),
+      );
+      if (matching) {
+        await completeMoveIntent(database, matching.intent, matching.result);
+        return matching.result;
+      }
+      await queue.flush();
+      return mutationGate.runExclusive(async () => {
+        const intent = await createMoveIntent(database, request);
+        let result: OperationResult;
+        try {
+          result = await remote.moveEntries(request);
+        } catch (error) {
+          if (isPartialBatchMove(error)) {
+            await markMoveIntentConflict(database, intent);
+          } else if (isDefinitiveMutationRejection(error)) {
+            await rollBackMoveClaims(database, intent);
+          }
+          throw error;
+        }
+        for (const move of request.moves) {
+          await moveCachedEntries(
+            database,
+            vault,
+            move.sourcePath,
+            move.destinationPath,
+          );
+        }
+        await refreshUpdatedLinkCaches(remote, database, vault, result);
+        await completeMoveIntent(database, intent, result);
+        return result;
+      });
+    },
     undoOperation: async (request) => {
       await reconcileMoveIntents(remote, database, vault, mutationGate);
       const reconciled = await reconcileUndoIntents(
@@ -1387,6 +1632,19 @@ export function createOfflineApi(
         try {
           result = await remote.undoOperation(request);
         } catch (error) {
+          if (isPartialBatchUndo(error)) {
+            try {
+              await refreshAfterPartialUndo(
+                remote,
+                database,
+                vault,
+                request.operationId,
+              );
+            } catch {
+              // Keep the intent so the authoritative refresh can be retried.
+            }
+            throw error;
+          }
           if (isDefinitiveMutationRejection(error)) {
             await deleteUndoIntent(database, request.operationId);
           }

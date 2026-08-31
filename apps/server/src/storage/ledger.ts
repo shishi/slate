@@ -9,6 +9,7 @@ export type OperationKind =
   | "upload"
   | "create_directory"
   | "move"
+  | "batch_move"
   | "undo"
   | "duplicate"
   | "trash"

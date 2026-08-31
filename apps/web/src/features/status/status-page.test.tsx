@@ -11,6 +11,7 @@ const available = [
   "Explorer drag and drop",
   "Explorer sorting and mobile state",
   "Explorer clipboard and uploads",
+  "Explorer batch operations",
   "hidden-file default setting",
   "Source editing",
   "extended syntax highlighting",
@@ -43,7 +44,6 @@ const planned = [
   "full-text bigram search",
   "regular-expression replace",
   "revision content store and UI",
-  "operation undo",
   "backup and safe migration",
   "vault-wide property type registry",
   "bulk property conversion",
@@ -98,6 +98,7 @@ const availableWithLimitations = [
   "references pane",
   "move link maintenance",
   "Trash restore and manual purge",
+  "online batch Trash",
 ] as const;
 
 const expectedByCategory = [

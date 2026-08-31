@@ -51,6 +51,25 @@ const movePreviewRequest = z
     baseRevision: z.string().min(1).optional(),
   })
   .openapi("MovePreviewRequest");
+const batchMoveItem = z.object({
+  sourcePath: z.string().min(1),
+  destinationPath: z.string().min(1),
+  baseRevision: z.string().min(1).optional(),
+});
+const batchMoveRequest = z
+  .object({
+    ...audit,
+    moves: z.array(batchMoveItem).min(1),
+    confirmationId: z.string().uuid().optional(),
+  })
+  .openapi("BatchMoveRequest");
+const batchMovePreviewRequest = z
+  .object({
+    actor: z.string().min(1),
+    client: z.string().min(1),
+    moves: z.array(batchMoveItem).min(1),
+  })
+  .openapi("BatchMovePreviewRequest");
 const linkRewrite = z.object({
   kind: z.enum(["markdown", "wiki"]),
   oldTarget: z.string(),
@@ -73,6 +92,21 @@ const movePreviewResponse = z
     totalOccurrences: z.number().int().nonnegative(),
   })
   .openapi("MovePreviewResponse");
+const batchMovePreviewResponse = z
+  .object({
+    confirmationId: z.string().uuid(),
+    expiresAt: z.string().datetime(),
+    moves: z.array(batchMoveItem),
+    files: z.array(
+      z.object({
+        path: z.string(),
+        movedPath: z.string(),
+        rewrites: z.array(linkRewrite),
+      }),
+    ),
+    totalOccurrences: z.number().int().nonnegative(),
+  })
+  .openapi("BatchMovePreviewResponse");
 const duplicateRequest = z
   .object({
     ...audit,
@@ -128,6 +162,7 @@ const operationResponse = z
       "upload",
       "create_directory",
       "move",
+      "batch_move",
       "undo",
       "duplicate",
       "trash",
@@ -150,6 +185,7 @@ const operationResponse = z
       .array(z.object({ path: z.string(), revision: z.string() }))
       .optional(),
     undoneOperationId: z.string().optional(),
+    movedEntries: z.array(batchMoveItem).optional(),
   })
   .openapi("OperationResult");
 const operationError = z
@@ -269,6 +305,39 @@ const movePreviewRoute = createRoute({
     503: responseDefinitions[503],
   },
 });
+const batchMoveRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/move-batch",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: batchMoveRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const batchMovePreviewRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/move-batch-preview",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: batchMovePreviewRequest } },
+    },
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: batchMovePreviewResponse } },
+      description: "Batch move impact preview with a one-time confirmation ID",
+    },
+    400: responseDefinitions[400],
+    403: responseDefinitions[403],
+    404: responseDefinitions[404],
+    409: responseDefinitions[409],
+    500: responseDefinitions[500],
+    503: responseDefinitions[503],
+  },
+});
 const duplicateRoute = createRoute({
   method: "post",
   path: "/api/v1/operations/duplicate",
@@ -345,6 +414,8 @@ function statusFor(error: ChangeError): 400 | 404 | 409 | 503 {
   if (error.code === "operation_pending") return 503;
   if (
     error.code === "revision_conflict" ||
+    error.code === "batch_move_partial" ||
+    error.code === "batch_undo_partial" ||
     error.code === "destination_exists" ||
     error.code === "operation_id_conflict" ||
     error.code === "operation_not_undoable" ||
@@ -443,6 +514,16 @@ export function registerOperationRoutes(
   app.openapi(movePreviewRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.previewMove(context.req.valid("json")),
+    ),
+  );
+  app.openapi(batchMoveRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.moveEntries(context.req.valid("json")),
+    ),
+  );
+  app.openapi(batchMovePreviewRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.previewMoveEntries(context.req.valid("json")),
     ),
   );
   app.openapi(duplicateRoute, (context) =>

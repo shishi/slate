@@ -109,6 +109,12 @@ export type MoveRedirectMapping = {
   baseRevision: string;
 };
 
+export type MoveIntentMove = {
+  sourcePath: string;
+  destinationPath: string;
+  baseRevision?: string;
+};
+
 export type MoveIntentRecord = {
   operationId: string;
   actor: string;
@@ -116,12 +122,25 @@ export type MoveIntentRecord = {
   sourcePath: string;
   destinationPath: string;
   baseRevision?: string;
+  moves?: MoveIntentMove[];
   confirmationId?: string;
   createdAt: number;
   status: "moving" | "completed" | "conflict";
   mappings: MoveRedirectMapping[];
   result?: OperationResult;
 };
+
+export function moveIntentMoves(intent: MoveIntentRecord): MoveIntentMove[] {
+  return (
+    intent.moves ?? [
+      {
+        sourcePath: intent.sourcePath,
+        destinationPath: intent.destinationPath,
+        baseRevision: intent.baseRevision,
+      },
+    ]
+  );
+}
 
 export type UndoIntentRecord = {
   operationId: string;
