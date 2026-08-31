@@ -2503,6 +2503,19 @@ async function recoverBatchUndo(
     report.conflicts.push(operation.operationId);
     return;
   }
+  const childTargets = batchUndo.childTargetOperationIds.map((id) =>
+    coordinator.ledger.getOperation(id),
+  );
+  if (
+    childTargets.some(
+      (child) =>
+        child?.payload.batchParentOperationId !== batchUndo.targetOperationId,
+    )
+  ) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
   const rollbackCompletedChildren = async (): Promise<void> => {
     let rolledBack = true;
     for (const [
@@ -2569,7 +2582,7 @@ async function recoverBatchUndo(
     try {
       const target = coordinator.ledger.getOperation(targetOperationId);
       const batchParentOperationId = target?.payload.batchParentOperationId;
-      if (typeof batchParentOperationId !== "string") {
+      if (batchParentOperationId !== batchUndo.targetOperationId) {
         throw new Error("batch_child_owner_missing");
       }
       await coordinator.undoBatchChild(
@@ -2623,19 +2636,20 @@ export async function recoverPendingChanges(
     conflicts: [],
   };
   await removeOrphanedLinkData(coordinator);
-  const pending = coordinator.ledger.listPending().sort((left, right) => {
-    const leftParent =
-      left.kind === "batch_move" ||
-      left.kind === "batch_trash" ||
-      Boolean(parseStoredOperationUndo(left.payload.operationUndo)) ||
-      Boolean(parseStoredBatchUndo(left.payload.batchUndo));
-    const rightParent =
-      right.kind === "batch_move" ||
-      right.kind === "batch_trash" ||
-      Boolean(parseStoredOperationUndo(right.payload.operationUndo)) ||
-      Boolean(parseStoredBatchUndo(right.payload.batchUndo));
-    return Number(leftParent) - Number(rightParent);
-  });
+  const recoveryDepth = (operation: StoredOperation): number => {
+    if (parseStoredBatchUndo(operation.payload.batchUndo)) return 2;
+    if (
+      operation.kind === "batch_move" ||
+      operation.kind === "batch_trash" ||
+      parseStoredOperationUndo(operation.payload.operationUndo)
+    ) {
+      return 1;
+    }
+    return 0;
+  };
+  const pending = coordinator.ledger
+    .listPending()
+    .sort((left, right) => recoveryDepth(left) - recoveryDepth(right));
   for (const operation of pending) {
     try {
       if (operation.kind === "batch_move") {

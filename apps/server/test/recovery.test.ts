@@ -1223,6 +1223,134 @@ describe("recoverPendingChanges", () => {
     }
   });
 
+  test("finalizes a pending child before continuing its interrupted batch Trash Undo", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-batch-trash-undo-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "first.md"), "first\n");
+    await writeFile(join(vaultRoot, "second.md"), "second\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const batchOperationId = "batch-trash-before-interrupted-undo";
+    const undoOperationId = "interrupted-batch-trash-undo";
+    const childTargetOperationIds = [
+      `${batchOperationId}:trash:0`,
+      `${batchOperationId}:trash:1`,
+    ];
+    const childUndoOperationIds = [
+      `${undoOperationId}:undo:0`,
+      `${undoOperationId}:undo:1`,
+    ];
+    try {
+      await coordinator.trashEntries({
+        operationId: batchOperationId,
+        items: [{ path: "first.md" }, { path: "second.md" }],
+        actor: "recovery-test",
+        client: "test",
+      });
+      ledger.recordPending({
+        operationId: undoOperationId,
+        kind: "undo",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          batchUndo: {
+            version: 1,
+            phase: "undos_pending",
+            targetOperationId: batchOperationId,
+            childTargetOperationIds,
+            childUndoOperationIds,
+            result: {
+              operationId: undoOperationId,
+              kind: "undo",
+              path: "first.md",
+              replayed: false,
+              warnings: [],
+              undoneOperationId: batchOperationId,
+            },
+          },
+        },
+      });
+      const completedChildTarget = ledger.getOperation(
+        childTargetOperationIds[1] ?? "",
+      );
+      const completedChildResult = completedChildTarget?.result;
+      if (
+        !completedChildTarget ||
+        typeof completedChildTarget.trashPath !== "string" ||
+        typeof completedChildResult?.trashId !== "string" ||
+        typeof completedChildResult.originalPath !== "string" ||
+        typeof completedChildResult.revision !== "string"
+      ) {
+        throw new Error("test_setup_failed");
+      }
+      const pendingChildUndoOperationId = childUndoOperationIds[1] ?? "";
+      const pendingChildResult = {
+        operationId: pendingChildUndoOperationId,
+        kind: "undo",
+        path: completedChildResult.originalPath,
+        destinationPath: completedChildResult.originalPath,
+        undoneOperationId: completedChildTarget.operationId,
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: pendingChildUndoOperationId,
+        kind: "undo",
+        sourcePath: completedChildTarget.trashPath,
+        destinationPath: completedChildResult.originalPath,
+        baseRevision: completedChildResult.revision,
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          operationUndo: {
+            version: 1,
+            phase: "inverse_pending",
+            targetOperationId: completedChildTarget.operationId,
+            inverseOperationId: `${pendingChildUndoOperationId}:inverse`,
+            inverseKind: "restore",
+            result: pendingChildResult,
+          },
+        },
+      });
+      await coordinator.restoreOwnedTrash(
+        {
+          operationId: `${pendingChildUndoOperationId}:inverse`,
+          actor: "recovery-test",
+          client: "test",
+          trashId: completedChildResult.trashId,
+          baseRevision: completedChildResult.revision,
+          destinationPath: completedChildResult.originalPath,
+        },
+        pendingChildUndoOperationId,
+      );
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [pendingChildUndoOperationId, undoOperationId],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "first.md")).text()).toBe(
+        "first\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "second.md")).text()).toBe(
+        "second\n",
+      );
+      expect((await coordinator.listTrash()).items).toEqual([]);
+      expect(ledger.getOperation(undoOperationId)?.state).toBe("completed");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("resumes rollback of an interrupted batch Undo", async () => {
     const root = await mkdtemp(
       join(tmpdir(), "slate-recovery-batch-undo-rollback-"),

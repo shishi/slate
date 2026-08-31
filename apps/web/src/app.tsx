@@ -169,7 +169,13 @@ type UndoableOperation =
   | {
       kind: "file";
       operationId: string;
-      action: "作成" | "複製" | "アップロード" | "Trashへの移動" | "復元";
+      action:
+        | "作成"
+        | "複製"
+        | "アップロード"
+        | "Trashへの移動"
+        | "一括Trash"
+        | "復元";
       path: string;
     };
 
@@ -1719,6 +1725,10 @@ export function App({
           ? String(operationError.code)
           : undefined;
       if (operationCode === "batch_undo_partial") {
+        const partialOperation =
+          undo.kind === "file" && undo.action === "一括Trash"
+            ? "一括Trash"
+            : "一括移動";
         let refreshed = false;
         try {
           const nextTree = await refreshTree();
@@ -1756,8 +1766,8 @@ export function App({
         setUndoableOperation(null);
         setError(
           refreshed
-            ? "一括移動のUndoが一部だけ完了しました。Explorerを更新したので対象を確認してください。"
-            : "一括移動のUndoが一部だけ完了しました。Explorerを更新できなかったため、再読込して対象を確認してください。",
+            ? `${partialOperation}のUndoが一部だけ完了しました。Explorerを更新したので対象を確認してください。`
+            : `${partialOperation}のUndoが一部だけ完了しました。Explorerを更新できなかったため、再読込して対象を確認してください。`,
         );
         return;
       }
@@ -2419,13 +2429,19 @@ export function App({
                 );
                 return;
               }
-              await api.trashEntries({
+              const result = await api.trashEntries({
                 ...requestAudit,
                 items: operation.paths.map((path) => ({
                   path,
                   baseRevision:
                     selectedPath === path ? savedRevision : undefined,
                 })),
+              });
+              setUndoableOperation({
+                kind: "file",
+                operationId: result.operationId,
+                action: "一括Trash",
+                path: operation.paths.join("、"),
               });
               setScan((current) =>
                 current

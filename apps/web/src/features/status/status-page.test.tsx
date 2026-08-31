@@ -38,7 +38,7 @@ const available = [
 
 const planned = [
   "link maintenance",
-  "aggregate non-move Undo",
+  "aggregate upload and paste Undo",
   "symlink entries",
   "asset management and attachments",
   "full-text bigram search",
@@ -97,7 +97,7 @@ const availableWithLimitations = [
   "orphan asset detection",
   "references pane",
   "move link maintenance",
-  "single-operation file Undo",
+  "recoverable file Undo",
   "Trash restore and manual purge",
   "durable online batch Trash",
 ] as const;
@@ -169,10 +169,10 @@ describe("StatusPage", () => {
     const fileUndo = within(
       screen.getByRole("region", { name: /Available with limitations$/ }),
     )
-      .getByText("single-operation file Undo")
+      .getByText("recoverable file Undo")
       .closest("li");
     expect(fileUndo).toHaveTextContent(
-      "作成、複製、Explorer新規アップロード、単一Trash、復元の直前1操作を、対象が変わっていない場合だけ元に戻す。操作種別と対象パスを表示し、複数項目操作は最後の1項目だけ対象",
+      "作成、複製、Explorer新規アップロード、単一Trash、復元と一括Trashを、対象が変わっていない場合だけ元に戻す。操作種別と対象パスを表示し、複数アップロードは最後の1項目だけ対象",
     );
   });
 });

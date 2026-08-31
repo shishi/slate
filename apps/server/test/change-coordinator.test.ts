@@ -3689,6 +3689,226 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("restores every entry when undoing one completed batch Trash operation", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "first.md"), "first\n");
+      await writeFile(join(vaultRoot, "second.md"), "second\n");
+      await coordinator.trashEntries({
+        operationId: "batch-trash-to-undo",
+        items: [
+          { path: "first.md", baseRevision: revision("first\n") },
+          { path: "second.md", baseRevision: revision("second\n") },
+        ],
+        ...audit,
+      });
+
+      const result = await coordinator.undoOperation({
+        operationId: "undo-batch-trash",
+        targetOperationId: "batch-trash-to-undo",
+        ...audit,
+      });
+
+      expect(result).toMatchObject({
+        operationId: "undo-batch-trash",
+        kind: "undo",
+        path: "first.md",
+        undoneOperationId: "batch-trash-to-undo",
+      });
+      expect(await Bun.file(join(vaultRoot, "first.md")).text()).toBe(
+        "first\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "second.md")).text()).toBe(
+        "second\n",
+      );
+      expect((await coordinator.listTrash()).items).toEqual([]);
+      expect(ledger.getOperation("undo-batch-trash")?.state).toBe("completed");
+    });
+  });
+
+  test("rejects batch Trash Undo before restoring any entry when one destination is occupied", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "first.md"), "first\n");
+      await writeFile(join(vaultRoot, "second.md"), "second\n");
+      await coordinator.trashEntries({
+        operationId: "batch-trash-preflight",
+        items: [{ path: "first.md" }, { path: "second.md" }],
+        ...audit,
+      });
+      await writeFile(join(vaultRoot, "first.md"), "external\n");
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-batch-trash-preflight",
+          targetOperationId: "batch-trash-preflight",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "destination_exists" });
+
+      expect(await Bun.file(join(vaultRoot, "first.md")).text()).toBe(
+        "external\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "second.md")).exists()).toBe(false);
+      expect((await coordinator.listTrash()).items).toHaveLength(2);
+      expect(ledger.getOperation("undo-batch-trash-preflight")).toBeUndefined();
+    });
+  });
+
+  test("rejects batch Trash Undo before restoring any entry when one Trash revision changed", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, stateRoot, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "first.md"), "first\n");
+        await writeFile(join(vaultRoot, "second.md"), "second\n");
+        await coordinator.trashEntries({
+          operationId: "batch-trash-revision-preflight",
+          items: [{ path: "first.md" }, { path: "second.md" }],
+          ...audit,
+        });
+        const second = (await coordinator.listTrash()).items.find(
+          (item) => item.originalPath === "second.md",
+        );
+        if (!second) throw new Error("test_setup_failed");
+        await writeFile(join(stateRoot, "trash", second.trashId), "changed\n");
+
+        await expect(
+          coordinator.undoOperation({
+            operationId: "undo-batch-trash-revision-preflight",
+            targetOperationId: "batch-trash-revision-preflight",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+
+        expect(await Bun.file(join(vaultRoot, "first.md")).exists()).toBe(
+          false,
+        );
+        expect(await Bun.file(join(vaultRoot, "second.md")).exists()).toBe(
+          false,
+        );
+        expect((await coordinator.listTrash()).items).toHaveLength(2);
+        expect(
+          ledger.getOperation("undo-batch-trash-revision-preflight"),
+        ).toBeUndefined();
+      },
+    );
+  });
+
+  test("rejects batch Trash Undo before restoring a child not owned by its target batch", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "standalone.md"), "standalone\n");
+      await writeFile(join(vaultRoot, "foreign.md"), "foreign\n");
+      const standalone = await coordinator.trashEntry({
+        operationId: "standalone-trash-child",
+        path: "standalone.md",
+        ...audit,
+      });
+      await coordinator.trashEntries({
+        operationId: "foreign-batch-trash",
+        items: [{ path: "foreign.md" }],
+        ...audit,
+      });
+      const foreignChildOperationId = "foreign-batch-trash:trash:0";
+      const foreignChild = ledger.getOperation(foreignChildOperationId);
+      if (!foreignChild?.result) throw new Error("test_setup_failed");
+      const fakeBatchOperationId = "batch-trash-with-unowned-child";
+      const fakeResult = {
+        operationId: fakeBatchOperationId,
+        kind: "batch_trash",
+        path: "foreign.md",
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: fakeBatchOperationId,
+        kind: "batch_trash",
+        actor: audit.actor,
+        client: audit.client,
+        observedAt: new Date().toISOString(),
+        payload: {
+          result: fakeResult,
+          batchTrash: {
+            version: 1,
+            phase: "trash_complete",
+            items: [
+              {
+                path: "foreign.md",
+                baseRevision: foreignChild.result.revision,
+              },
+              { path: "standalone.md", baseRevision: standalone.revision },
+            ],
+            childOperationIds: [
+              foreignChildOperationId,
+              "standalone-trash-child",
+            ],
+            restoreOperationIds: ["unused-foreign", "unused-standalone"],
+          },
+        },
+      });
+      ledger.complete(fakeBatchOperationId, fakeResult);
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-batch-trash-with-unowned-child",
+          targetOperationId: fakeBatchOperationId,
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_not_undoable" });
+
+      expect(await Bun.file(join(vaultRoot, "standalone.md")).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "foreign.md")).exists()).toBe(
+        false,
+      );
+      expect((await coordinator.listTrash()).items).toHaveLength(2);
+      expect(
+        ledger.getOperation("undo-batch-trash-with-unowned-child"),
+      ).toBeUndefined();
+    });
+  });
+
+  test("reports a partial batch Trash Undo when a preflighted Trash entry changes", async () => {
+    let changedTrashPath = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, stateRoot, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "first.md"), "first\n");
+        await writeFile(join(vaultRoot, "second.md"), "second\n");
+        await coordinator.trashEntries({
+          operationId: "batch-trash-undo-race",
+          items: [{ path: "first.md" }, { path: "second.md" }],
+          ...audit,
+        });
+        const first = (await coordinator.listTrash()).items.find(
+          (item) => item.originalPath === "first.md",
+        );
+        if (!first) throw new Error("test_setup_failed");
+        changedTrashPath = join(stateRoot, "trash", first.trashId);
+
+        await expect(
+          coordinator.undoOperation({
+            operationId: "undo-batch-trash-race",
+            targetOperationId: "batch-trash-undo-race",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "batch_undo_partial" });
+
+        expect(await Bun.file(join(vaultRoot, "first.md")).exists()).toBe(
+          false,
+        );
+        expect(await Bun.file(join(vaultRoot, "second.md")).text()).toBe(
+          "second\n",
+        );
+        expect(await Bun.file(changedTrashPath).text()).toBe("changed\n");
+        expect(ledger.getOperation("undo-batch-trash-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        batchUndoChildCompletedBarrier: async (index) => {
+          if (index === 1) await writeFile(changedTrashPath, "changed\n");
+        },
+      },
+    );
+  });
+
   test("restores completed children when a later batch Trash child conflicts", async () => {
     let currentVaultRoot = "";
     await withCoordinator(

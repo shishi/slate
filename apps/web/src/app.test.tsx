@@ -3684,6 +3684,101 @@ describe("App", () => {
     );
   });
 
+  test("offers one Undo for every entry in a completed batch Trash", async () => {
+    const trashEntries = vi.fn(async () => ({
+      ...operationResult("completed-batch-trash", "batch_trash", "note.md"),
+      trashedEntries: [
+        {
+          trashId: "trash-0",
+          originalPath: "note.md",
+          revision: "revision-0",
+        },
+        {
+          trashId: "trash-1",
+          originalPath: "notes/day.md",
+          revision: "revision-1",
+        },
+      ],
+    }));
+    const undoOperation = vi.fn(createApi().undoOperation);
+    render(<App api={createApi({ trashEntries, undoOperation })} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目をTrashへ移動" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+    );
+
+    await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
+    expect(
+      await screen.findByText(
+        "元に戻せる操作: 一括Trash — note.md、notes/day.md",
+      ),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: "completed-batch-trash",
+      }),
+    );
+  });
+
+  test("identifies a partial batch Trash Undo without calling it a move", async () => {
+    const trashEntries = vi.fn(async () => ({
+      ...operationResult("partial-batch-trash", "batch_trash", "note.md"),
+      trashedEntries: [],
+    }));
+    const undoOperation = vi.fn(async () => {
+      throw { code: "batch_undo_partial" };
+    });
+    render(<App api={createApi({ trashEntries, undoOperation })} />);
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目をTrashへ移動" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "ファイル操作を元に戻す",
+      }),
+    );
+
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "一括TrashのUndoが一部だけ完了しました。",
+    );
+    expect(screen.getByRole("alert")).not.toHaveTextContent("一括移動");
+  });
+
   test("leaves failed batch Trash compensation to the server", async () => {
     const trashEntry = vi.fn(createApi().trashEntry);
     const restoreTrash = vi.fn(createApi().restoreTrash);

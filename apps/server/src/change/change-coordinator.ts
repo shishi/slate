@@ -1656,6 +1656,9 @@ export class ChangeCoordinator {
     if (target?.state === "completed" && target.kind === "batch_move") {
       return this.undoBatchMoveLocked(input, target, fingerprint);
     }
+    if (target?.state === "completed" && target.kind === "batch_trash") {
+      return this.undoBatchTrashLocked(input, target, fingerprint);
+    }
     if (
       target?.state === "completed" &&
       (target.kind === "create_file" ||
@@ -2203,6 +2206,125 @@ export class ChangeCoordinator {
       .map(([path, revision]) => ({ path, revision }));
     this.ledger.updatePendingPayload(input.operationId, {
       batchUndo: { ...batchUndo, phase: "undos_complete", result },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async undoBatchTrashLocked(
+    input: UndoOperationInput,
+    target: StoredOperation,
+    fingerprint: string,
+  ): Promise<ChangeResult> {
+    const batch = parseStoredBatchTrash(target.payload.batchTrash);
+    if (batch?.phase !== "trash_complete") {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const childTargets = batch.childOperationIds.map((id) =>
+      this.ledger.getOperation(id),
+    );
+    if (
+      new Set(batch.childOperationIds).size !==
+        batch.childOperationIds.length ||
+      childTargets.some(
+        (child, index) =>
+          child?.state !== "completed" ||
+          child.kind !== "trash" ||
+          child.payload.batchParentOperationId !== target.operationId ||
+          child.sourcePath !== batch.items[index]?.path,
+      )
+    ) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const childUndoOperationIds = batch.childOperationIds.map(
+      (_, index) => `${input.operationId}:undo:${index}`,
+    );
+    for (const childUndoOperationId of childUndoOperationIds) {
+      this.assertNewOperation(childUndoOperationId);
+    }
+    for (const [index, child] of childTargets.entries()) {
+      const childResult = child?.result;
+      const trashId = childResult?.trashId;
+      const originalPath = childResult?.originalPath;
+      const revision = childResult?.revision;
+      if (
+        typeof trashId !== "string" ||
+        typeof originalPath !== "string" ||
+        typeof revision !== "string" ||
+        originalPath !== batch.items[index]?.path ||
+        (batch.items[index]?.baseRevision !== undefined &&
+          revision !== batch.items[index]?.baseRevision)
+      ) {
+        throw new ChangeError("operation_not_undoable");
+      }
+      const inverseOperationId = `${childUndoOperationIds[index]}:inverse`;
+      this.assertNewOperation(inverseOperationId);
+      await this.prepareTrashRestore({
+        operationId: inverseOperationId,
+        actor: input.actor,
+        client: input.client,
+        trashId,
+        baseRevision: revision,
+        destinationPath: originalPath,
+      });
+    }
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "undo",
+      path: batch.items[0]?.path ?? "",
+      undoneOperationId: target.operationId,
+      replayed: false,
+      warnings: [],
+    };
+    const batchUndo: StoredBatchUndo = {
+      phase: "undos_pending",
+      targetOperationId: target.operationId,
+      childTargetOperationIds: batch.childOperationIds,
+      childUndoOperationIds,
+      result,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "undo",
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { batchUndo: { ...batchUndo, version: 1 } },
+    });
+    const warnings = new Set<string>();
+    try {
+      for (let index = childTargets.length - 1; index >= 0; index -= 1) {
+        const child = childTargets[index] as StoredOperation;
+        const childResult = await this.undoOperationLocked(
+          {
+            operationId: childUndoOperationIds[index] ?? "",
+            actor: input.actor,
+            client: input.client,
+            targetOperationId: child.operationId,
+          },
+          target.operationId,
+        );
+        for (const warning of childResult.warnings) warnings.add(warning);
+        await this.batchUndoChildCompletedBarrier?.(index);
+      }
+    } catch {
+      this.ledger.updatePendingPayload(input.operationId, {
+        batchUndo: {
+          ...batchUndo,
+          version: 1,
+          phase: "rollback_pending",
+        },
+      });
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_undo_partial");
+    }
+    result.warnings = [...warnings];
+    this.ledger.updatePendingPayload(input.operationId, {
+      batchUndo: {
+        ...batchUndo,
+        version: 1,
+        phase: "undos_complete",
+        result,
+      },
     });
     this.ledger.complete(input.operationId, result);
     return result;
@@ -3624,39 +3746,15 @@ export class ChangeCoordinator {
     const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
-    const trashId = validateTrashId(input.trashId);
-    const trashOperation = activeTrashOperation(
-      this.ledger.listOperations(),
+    const {
       trashId,
-    );
-    const originalPath = trashOperation?.sourcePath;
-    if (!input.destinationPath && !originalPath) {
-      throw new ChangeError("vault_path_not_found");
-    }
-    const destinationPath = validateMutationPath(
-      input.destinationPath ?? originalPath ?? "",
-    );
-    const trashRoot = await this.resolveTrashRoot();
-    const source = await resolveWriteSafePath(trashRoot, trashId);
-    const sourceStatus = await optionalStatus(source);
-    if (!sourceStatus) throw new ChangeError("vault_path_not_found");
-    if (!sourceStatus.isFile() && !sourceStatus.isDirectory()) {
-      throw new ChangeError("unsupported_entry_type");
-    }
-    const destination = await this.resolveNewDestination(destinationPath);
-    const sourceSnapshot = sourceStatus.isDirectory()
-      ? await trashDirectoryRevision(source)
-      : undefined;
-    if (sourceSnapshot?.unsupported) {
-      throw new ChangeError("unsupported_entry_type");
-    }
-    const sourceRevision = sourceStatus.isFile()
-      ? await hashFile(source)
-      : sourceSnapshot?.revision;
-    if (!sourceRevision) throw new ChangeError("revision_conflict");
-    if (sourceRevision !== input.baseRevision) {
-      throw new ChangeError("revision_conflict");
-    }
+      originalPath,
+      destinationPath,
+      source,
+      sourceStatus,
+      destination,
+      sourceRevision,
+    } = await this.prepareTrashRestore(input);
     const observedAt = this.now().toISOString();
     const result: ChangeResult = {
       operationId: input.operationId,
@@ -3713,7 +3811,7 @@ export class ChangeCoordinator {
           sourceRevision,
           sourceStatus,
           tombstoneName,
-          trashRoot,
+          trashRoot: await this.resolveTrashRoot(),
         });
       }
       this.ledger.markConflict(input.operationId);
@@ -3724,6 +3822,59 @@ export class ChangeCoordinator {
     }
     this.ledger.complete(input.operationId, result);
     return result;
+  }
+
+  private async prepareTrashRestore(input: RestoreTrashInput): Promise<{
+    trashId: string;
+    originalPath: string | undefined;
+    destinationPath: string;
+    source: string;
+    sourceStatus: Stats;
+    destination: string;
+    sourceRevision: string;
+  }> {
+    const trashId = validateTrashId(input.trashId);
+    const trashOperation = activeTrashOperation(
+      this.ledger.listOperations(),
+      trashId,
+    );
+    const originalPath = trashOperation?.sourcePath;
+    if (!input.destinationPath && !originalPath) {
+      throw new ChangeError("vault_path_not_found");
+    }
+    const destinationPath = validateMutationPath(
+      input.destinationPath ?? originalPath ?? "",
+    );
+    const trashRoot = await this.resolveTrashRoot();
+    const source = await resolveWriteSafePath(trashRoot, trashId);
+    const sourceStatus = await optionalStatus(source);
+    if (!sourceStatus) throw new ChangeError("vault_path_not_found");
+    if (!sourceStatus.isFile() && !sourceStatus.isDirectory()) {
+      throw new ChangeError("unsupported_entry_type");
+    }
+    const destination = await this.resolveNewDestination(destinationPath);
+    const sourceSnapshot = sourceStatus.isDirectory()
+      ? await trashDirectoryRevision(source)
+      : undefined;
+    if (sourceSnapshot?.unsupported) {
+      throw new ChangeError("unsupported_entry_type");
+    }
+    const sourceRevision = sourceStatus.isFile()
+      ? await hashFile(source)
+      : sourceSnapshot?.revision;
+    if (!sourceRevision) throw new ChangeError("revision_conflict");
+    if (sourceRevision !== input.baseRevision) {
+      throw new ChangeError("revision_conflict");
+    }
+    return {
+      trashId,
+      originalPath,
+      destinationPath,
+      source,
+      sourceStatus,
+      destination,
+      sourceRevision,
+    };
   }
 
   private async restoreByCopyLocked(options: {
