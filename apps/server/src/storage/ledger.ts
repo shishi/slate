@@ -12,6 +12,8 @@ export type OperationKind =
   | "undo"
   | "duplicate"
   | "trash"
+  | "restore"
+  | "purge"
   | "external";
 
 export type OperationState =

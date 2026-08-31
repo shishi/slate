@@ -4,12 +4,15 @@ import {
   getApiV1ReferenceIndex,
   getApiV1References,
   getApiV1ScanStatus,
+  getApiV1Trash,
   getApiV1Tree,
   postApiV1OperationsCreateDirectory,
   postApiV1OperationsCreateFile,
   postApiV1OperationsDuplicate,
   postApiV1OperationsMove,
   postApiV1OperationsMovePreview,
+  postApiV1OperationsPurgeTrash,
+  postApiV1OperationsRestoreTrash,
   postApiV1OperationsSave,
   postApiV1OperationsTrash,
   postApiV1OperationsUndo,
@@ -104,6 +107,18 @@ export const browserApi: BrowserApi = {
     unwrap(await postApiV1OperationsDuplicate(request, sameOrigin), 200),
   trashEntry: async (request) =>
     unwrap(await postApiV1OperationsTrash(request, sameOrigin), 200),
+  listTrash: async () =>
+    unwrap(await getApiV1Trash(sameOrigin, networkFetch), 200),
+  restoreTrash: async (request) =>
+    unwrap(
+      await postApiV1OperationsRestoreTrash(request, sameOrigin, networkFetch),
+      200,
+    ),
+  purgeTrash: async (request) =>
+    unwrap(
+      await postApiV1OperationsPurgeTrash(request, sameOrigin, networkFetch),
+      200,
+    ),
   undoOperation: async (request) =>
     unwrap(
       await postApiV1OperationsUndo(request, sameOrigin, networkFetch),

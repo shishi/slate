@@ -27,7 +27,7 @@ import {
   encodeEditableText,
   type TextFormat,
 } from "../domain/text-codec";
-import type { Ledger, OperationKind } from "../storage/ledger";
+import type { Ledger, OperationKind, StoredOperation } from "../storage/ledger";
 import type { ReferenceSource } from "../vault/asset-references";
 import {
   type DocumentLinkMovePlan,
@@ -47,6 +47,7 @@ import {
   hashOpenFile,
   renameNoReplaceAndSync,
   syncDirectory,
+  trashDirectoryRevision,
   writeAtomicFile,
 } from "./atomic-file";
 import { parseStagedLinkMove, type StagedLinkUpdate } from "./move-operation";
@@ -138,6 +139,26 @@ export type TrashEntryInput = AuditInput & {
   baseRevision?: string;
 };
 
+export type RestoreTrashInput = AuditInput & {
+  trashId: string;
+  baseRevision: string;
+  destinationPath?: string;
+};
+
+export type PurgeTrashInput = AuditInput & {
+  trashId: string;
+  baseRevision: string;
+};
+
+export type TrashItem = {
+  trashId: string;
+  originalPath?: string;
+  trashedAt?: string;
+  type: "file" | "directory" | "unsupported";
+  size?: number;
+  revision?: string;
+};
+
 export type UndoOperationInput = AuditInput & { targetOperationId: string };
 
 type MutationRequest =
@@ -148,7 +169,9 @@ type MutationRequest =
   | { kind: "move"; input: MoveEntryInput }
   | { kind: "undo"; input: UndoOperationInput }
   | { kind: "duplicate"; input: DuplicateEntryInput }
-  | { kind: "trash"; input: TrashEntryInput };
+  | { kind: "trash"; input: TrashEntryInput }
+  | { kind: "restore"; input: RestoreTrashInput }
+  | { kind: "purge"; input: PurgeTrashInput };
 
 export type ChangeResult = Record<string, unknown> & {
   operationId: string;
@@ -221,6 +244,7 @@ export type ChangeCoordinatorOptions = {
   trashCommitBarrier?: () => Promise<void>;
   trashCopyReadyBarrier?: () => Promise<void>;
   forceTrashCopyFallback?: boolean;
+  forceRestoreCopyFallback?: boolean;
   duplicateFileReadBarrier?: () => Promise<void>;
   duplicateCommitBarrier?: () => Promise<void>;
   duplicateDestinationOwnedBarrier?: () => Promise<void>;
@@ -331,10 +355,48 @@ function requestFingerprint(request: MutationRequest): string {
         ["baseRevision", "string|null", input.baseRevision ?? null],
       );
       break;
+    case "restore":
+      fields.push(
+        ["trashId", "string", input.trashId],
+        ["baseRevision", "string", input.baseRevision],
+        ["destinationPath", "string|null", input.destinationPath ?? null],
+      );
+      break;
+    case "purge":
+      fields.push(
+        ["trashId", "string", input.trashId],
+        ["baseRevision", "string", input.baseRevision],
+      );
+      break;
   }
   return createHash("sha256")
     .update(JSON.stringify(["slate-mutation-request-v1", ...fields]))
     .digest("hex");
+}
+
+function activeTrashOperation(
+  operations: readonly StoredOperation[],
+  trashId: string,
+): StoredOperation | undefined {
+  const trashPath = `trash/${trashId}`;
+  if (
+    operations.some(
+      (operation) =>
+        (operation.kind === "restore" || operation.kind === "purge") &&
+        operation.state === "completed" &&
+        operation.trashPath === trashPath,
+    )
+  ) {
+    return undefined;
+  }
+  return [...operations]
+    .reverse()
+    .find(
+      (operation) =>
+        operation.kind === "trash" &&
+        operation.state === "completed" &&
+        operation.trashPath === trashPath,
+    );
 }
 
 function normalizeNewlines(content: string, newline: "lf" | "crlf"): string {
@@ -370,6 +432,20 @@ function validateMutationPath(path: string): string {
     }
   }
   return safePath;
+}
+
+function validateTrashId(trashId: string): string {
+  if (
+    !trashId ||
+    trashId === "." ||
+    trashId === ".." ||
+    basename(trashId) !== trashId ||
+    includesControlCharacter(trashId) ||
+    trashId.startsWith(".slate-tmp-")
+  ) {
+    throw new ChangeError("invalid_vault_path");
+  }
+  return trashId;
 }
 
 function isExplorerExcludedName(name: string): boolean {
@@ -518,6 +594,7 @@ export class ChangeCoordinator {
   private readonly trashCommitBarrier?: () => Promise<void>;
   private readonly trashCopyReadyBarrier?: () => Promise<void>;
   private readonly forceTrashCopyFallback: boolean;
+  private readonly forceRestoreCopyFallback: boolean;
   private readonly duplicateFileReadBarrier?: () => Promise<void>;
   private readonly duplicateCommitBarrier?: () => Promise<void>;
   private readonly duplicateDestinationOwnedBarrier?: () => Promise<void>;
@@ -547,6 +624,7 @@ export class ChangeCoordinator {
     this.trashCommitBarrier = options.trashCommitBarrier;
     this.trashCopyReadyBarrier = options.trashCopyReadyBarrier;
     this.forceTrashCopyFallback = options.forceTrashCopyFallback ?? false;
+    this.forceRestoreCopyFallback = options.forceRestoreCopyFallback ?? false;
     this.duplicateFileReadBarrier = options.duplicateFileReadBarrier;
     this.duplicateCommitBarrier = options.duplicateCommitBarrier;
     this.duplicateDestinationOwnedBarrier =
@@ -620,6 +698,18 @@ export class ChangeCoordinator {
 
   async trashEntry(input: TrashEntryInput): Promise<ChangeResult> {
     return this.runMutation(() => this.trashEntryLocked(input));
+  }
+
+  async listTrash(): Promise<{ items: TrashItem[] }> {
+    return this.runMutation(() => this.listTrashLocked());
+  }
+
+  async restoreTrash(input: RestoreTrashInput): Promise<ChangeResult> {
+    return this.runMutation(() => this.restoreTrashLocked(input));
+  }
+
+  async purgeTrash(input: PurgeTrashInput): Promise<ChangeResult> {
+    return this.runMutation(() => this.purgeTrashLocked(input));
   }
 
   async undoOperation(input: UndoOperationInput): Promise<ChangeResult> {
@@ -1919,13 +2009,18 @@ export class ChangeCoordinator {
     const source = await this.resolveExisting(path);
     const sourceStatus = await lstat(source);
     let fileRevision: string | undefined;
+    let treeRevision: string | undefined;
     if (sourceStatus.isFile()) {
       fileRevision = (await this.reader.readRaw(path)).revision;
-      if (input.baseRevision && input.baseRevision !== fileRevision) {
-        throw new ChangeError("revision_conflict");
-      }
+    } else if (sourceStatus.isDirectory()) {
+      treeRevision = await directoryTreeRevision(source);
     } else if (!sourceStatus.isDirectory()) {
       throw new ChangeError("unsupported_entry_type");
+    }
+    const sourceRevision = fileRevision ?? treeRevision;
+    if (!sourceRevision) throw new ChangeError("revision_conflict");
+    if (input.baseRevision && input.baseRevision !== sourceRevision) {
+      throw new ChangeError("revision_conflict");
     }
     const trashId = `${operationToken(input.operationId)}-${basename(path)}`;
     const trashRoot = await this.resolveTrashRoot();
@@ -1945,7 +2040,7 @@ export class ChangeCoordinator {
       path,
       originalPath: path,
       trashId,
-      revision: fileRevision,
+      revision: sourceRevision,
       replayed: false,
       warnings: [],
     };
@@ -1954,8 +2049,8 @@ export class ChangeCoordinator {
       kind: "trash",
       sourcePath: path,
       trashPath: `trash/${trashId}`,
-      baseRevision: fileRevision,
-      intendedRevision: fileRevision,
+      baseRevision: sourceRevision,
+      intendedRevision: sourceRevision,
       observedAt,
       requestFingerprint: fingerprint,
       payload: {
@@ -1971,6 +2066,7 @@ export class ChangeCoordinator {
       await renameNoReplaceAndSync(source, destination, {
         beforeCommit: this.trashCommitBarrier,
         expectedRevision: fileRevision,
+        expectedTreeRevision: treeRevision,
         expectedSource: { dev: sourceStatus.dev, ino: sourceStatus.ino },
       });
     } catch (error) {
@@ -1981,6 +2077,7 @@ export class ChangeCoordinator {
           input,
           result,
           source,
+          sourceRevision,
           sourceStatus,
         });
       }
@@ -2000,6 +2097,7 @@ export class ChangeCoordinator {
     input: TrashEntryInput;
     result: ChangeResult;
     source: string;
+    sourceRevision: string;
     sourceStatus: Stats;
   }): Promise<ChangeResult> {
     const sourceIdentity = {
@@ -2030,7 +2128,9 @@ export class ChangeCoordinator {
         },
       );
       copiedRevision = options.fileRevision ?? copied.treeRevision;
-      if (!copiedRevision) throw new ChangeError("revision_conflict");
+      if (!copiedRevision || copiedRevision !== options.sourceRevision) {
+        throw new ChangeError("revision_conflict");
+      }
       const destinationRevision = options.fileRevision
         ? await hashFile(options.destination)
         : await directoryTreeRevision(options.destination);
@@ -2051,6 +2151,9 @@ export class ChangeCoordinator {
       await this.trashCopyReadyBarrier?.();
       await renameNoReplaceAndSync(options.source, tombstone, {
         expectedRevision: options.fileRevision,
+        expectedTreeRevision: options.sourceStatus.isDirectory()
+          ? options.sourceRevision
+          : undefined,
         expectedSource: sourceIdentity,
       });
       const tombstoneRevision = options.fileRevision
@@ -2100,6 +2203,362 @@ export class ChangeCoordinator {
     });
     this.ledger.complete(options.input.operationId, options.result);
     return options.result;
+  }
+
+  private async listTrashLocked(): Promise<{ items: TrashItem[] }> {
+    const trashRoot = await this.resolveTrashRoot();
+    const rootStatus = await optionalStatus(trashRoot);
+    if (!rootStatus) return { items: [] };
+    const operations = this.ledger.listOperations();
+    const items: TrashItem[] = [];
+    const entries = await readdir(trashRoot, { withFileTypes: true });
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith(".slate-tmp-")) continue;
+      const path = join(trashRoot, entry.name);
+      const status = await lstat(path);
+      const operation = activeTrashOperation(operations, entry.name);
+      let type: TrashItem["type"] = "unsupported";
+      let revision: string | undefined;
+      if (status.isFile()) {
+        type = "file";
+        revision = await hashFile(path);
+      } else if (status.isDirectory()) {
+        const snapshot = await trashDirectoryRevision(path);
+        type = snapshot.unsupported ? "unsupported" : "directory";
+        revision = snapshot.revision;
+      }
+      items.push({
+        trashId: entry.name,
+        originalPath: operation?.sourcePath,
+        trashedAt: operation?.observedAt,
+        type,
+        size: status.isFile() ? status.size : undefined,
+        revision,
+      });
+    }
+    return { items };
+  }
+
+  private async restoreTrashLocked(
+    input: RestoreTrashInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "restore", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    const trashId = validateTrashId(input.trashId);
+    const trashOperation = activeTrashOperation(
+      this.ledger.listOperations(),
+      trashId,
+    );
+    const originalPath = trashOperation?.sourcePath;
+    if (!input.destinationPath && !originalPath) {
+      throw new ChangeError("vault_path_not_found");
+    }
+    const destinationPath = validateMutationPath(
+      input.destinationPath ?? originalPath ?? "",
+    );
+    const trashRoot = await this.resolveTrashRoot();
+    const source = await resolveWriteSafePath(trashRoot, trashId);
+    const sourceStatus = await optionalStatus(source);
+    if (!sourceStatus) throw new ChangeError("vault_path_not_found");
+    if (!sourceStatus.isFile() && !sourceStatus.isDirectory()) {
+      throw new ChangeError("unsupported_entry_type");
+    }
+    const destination = await this.resolveNewDestination(destinationPath);
+    const sourceSnapshot = sourceStatus.isDirectory()
+      ? await trashDirectoryRevision(source)
+      : undefined;
+    if (sourceSnapshot?.unsupported) {
+      throw new ChangeError("unsupported_entry_type");
+    }
+    const sourceRevision = sourceStatus.isFile()
+      ? await hashFile(source)
+      : sourceSnapshot?.revision;
+    if (!sourceRevision) throw new ChangeError("revision_conflict");
+    if (sourceRevision !== input.baseRevision) {
+      throw new ChangeError("revision_conflict");
+    }
+    const observedAt = this.now().toISOString();
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "restore",
+      path: destinationPath,
+      destinationPath,
+      originalPath,
+      trashId,
+      revision: sourceRevision,
+      replayed: false,
+      warnings: [],
+    };
+    const sourceIdentity = { dev: sourceStatus.dev, ino: sourceStatus.ino };
+    const tombstoneName = `.slate-tmp-restore-${operationToken(input.operationId)}`;
+    this.ledger.recordPending({
+      ...input,
+      kind: "restore",
+      sourcePath: originalPath,
+      destinationPath,
+      trashPath: `trash/${trashId}`,
+      tempPath: `trash/${tombstoneName}`,
+      intendedRevision: sourceRevision,
+      observedAt,
+      requestFingerprint: fingerprint,
+      payload: {
+        result,
+        restorePhase: "move_pending",
+        sourceIdentity,
+        sourceIsDirectory: sourceStatus.isDirectory(),
+      },
+    });
+    try {
+      if (this.forceRestoreCopyFallback) {
+        throw Object.assign(new Error("cross_device_move"), { code: "EXDEV" });
+      }
+      await renameNoReplaceAndSync(source, destination, {
+        expectedRevision: sourceStatus.isFile() ? sourceRevision : undefined,
+        expectedTreeRevision: sourceStatus.isDirectory()
+          ? sourceRevision
+          : undefined,
+        expectedSource: sourceIdentity,
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EXDEV") {
+        return this.restoreByCopyLocked({
+          destination,
+          input,
+          result,
+          source,
+          sourceRevision,
+          sourceStatus,
+          tombstoneName,
+          trashRoot,
+        });
+      }
+      this.ledger.markConflict(input.operationId);
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new ChangeError("destination_exists");
+      }
+      return toChangeError(error);
+    }
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async restoreByCopyLocked(options: {
+    destination: string;
+    input: RestoreTrashInput;
+    result: ChangeResult;
+    source: string;
+    sourceRevision: string;
+    sourceStatus: Stats;
+    tombstoneName: string;
+    trashRoot: string;
+  }): Promise<ChangeResult> {
+    const sourceIdentity = {
+      dev: options.sourceStatus.dev,
+      ino: options.sourceStatus.ino,
+    };
+    const tombstone = join(options.trashRoot, options.tombstoneName);
+    let destinationIdentity: { dev: number; ino: number } | undefined;
+    this.ledger.updatePendingPayload(options.input.operationId, {
+      result: options.result,
+      restorePhase: "copy_pending",
+      sourceIdentity,
+      sourceIsDirectory: options.sourceStatus.isDirectory(),
+    });
+    try {
+      const copied = await copyEntryDurable(
+        options.source,
+        options.destination,
+        async () => {
+          const destinationStatus = await lstat(options.destination);
+          destinationIdentity = {
+            dev: destinationStatus.dev,
+            ino: destinationStatus.ino,
+          };
+          this.ledger.updatePendingPayload(options.input.operationId, {
+            result: options.result,
+            restorePhase: "copy_in_progress",
+            destinationOwned: true,
+            destinationIdentity,
+            sourceIdentity,
+            sourceIsDirectory: options.sourceStatus.isDirectory(),
+          });
+        },
+      );
+      const copiedRevision = options.sourceStatus.isFile()
+        ? options.sourceRevision
+        : copied.treeRevision;
+      if (!copiedRevision || copiedRevision !== options.sourceRevision) {
+        throw new ChangeError("revision_conflict");
+      }
+      const destinationRevision = options.sourceStatus.isFile()
+        ? await hashFile(options.destination)
+        : await directoryTreeRevision(options.destination);
+      if (destinationRevision !== copiedRevision || !destinationIdentity) {
+        throw new ChangeError("revision_conflict");
+      }
+      this.ledger.updatePendingPayload(options.input.operationId, {
+        result: options.result,
+        restorePhase: "copy_ready",
+        copiedRevision,
+        destinationOwned: true,
+        destinationIdentity,
+        sourceIdentity,
+        sourceIsDirectory: options.sourceStatus.isDirectory(),
+      });
+      await renameNoReplaceAndSync(options.source, tombstone, {
+        expectedRevision: options.sourceStatus.isFile()
+          ? options.sourceRevision
+          : undefined,
+        expectedTreeRevision: options.sourceStatus.isDirectory()
+          ? options.sourceRevision
+          : undefined,
+        expectedSource: sourceIdentity,
+      });
+      this.ledger.updatePendingPayload(options.input.operationId, {
+        result: options.result,
+        restorePhase: "source_staged",
+        copiedRevision,
+        destinationOwned: true,
+        destinationIdentity,
+        sourceIdentity,
+        sourceIsDirectory: options.sourceStatus.isDirectory(),
+      });
+      this.ledger.updatePendingPayload(options.input.operationId, {
+        result: options.result,
+        restorePhase: "purge_in_progress",
+        copiedRevision,
+        destinationOwned: true,
+        destinationIdentity,
+        sourceIdentity,
+        sourceIsDirectory: options.sourceStatus.isDirectory(),
+      });
+      await rm(tombstone, { recursive: options.sourceStatus.isDirectory() });
+      await syncDirectory(options.trashRoot);
+      this.ledger.updatePendingPayload(options.input.operationId, {
+        result: options.result,
+        restorePhase: "source_removed",
+        copiedRevision,
+        destinationOwned: true,
+        destinationIdentity,
+        sourceIdentity,
+        sourceIsDirectory: options.sourceStatus.isDirectory(),
+      });
+    } catch (error) {
+      this.ledger.markConflict(options.input.operationId);
+      if (
+        ["EEXIST", "ENOTEMPTY"].includes(
+          (error as NodeJS.ErrnoException).code ?? "",
+        )
+      ) {
+        throw new ChangeError("destination_exists");
+      }
+      return toChangeError(error);
+    }
+    this.ledger.complete(options.input.operationId, options.result);
+    return options.result;
+  }
+
+  private async purgeTrashLocked(
+    input: PurgeTrashInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "purge", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    const trashId = validateTrashId(input.trashId);
+    const trashRoot = await this.resolveTrashRoot();
+    const source = await resolveWriteSafePath(trashRoot, trashId);
+    const sourceStatus = await optionalStatus(source);
+    if (!sourceStatus) throw new ChangeError("vault_path_not_found");
+    if (!sourceStatus.isFile() && !sourceStatus.isDirectory()) {
+      throw new ChangeError("unsupported_entry_type");
+    }
+    const trashOperation = activeTrashOperation(
+      this.ledger.listOperations(),
+      trashId,
+    );
+    const originalPath = trashOperation?.sourcePath;
+    const directorySnapshot = sourceStatus.isDirectory()
+      ? await trashDirectoryRevision(source)
+      : undefined;
+    const sourceRevision = sourceStatus.isFile()
+      ? await hashFile(source)
+      : directorySnapshot?.revision;
+    if (!sourceRevision) throw new ChangeError("revision_conflict");
+    if (sourceRevision !== input.baseRevision) {
+      throw new ChangeError("revision_conflict");
+    }
+    const sourceIdentity = { dev: sourceStatus.dev, ino: sourceStatus.ino };
+    const purgeRevisionScheme = directorySnapshot?.unsupported
+      ? "trash-tree-v1"
+      : undefined;
+    const tombstoneName = `.slate-tmp-purge-${operationToken(input.operationId)}`;
+    const tombstone = join(trashRoot, tombstoneName);
+    if (await optionalStatus(tombstone)) {
+      throw new ChangeError("destination_exists");
+    }
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "purge",
+      path: originalPath ?? trashId,
+      originalPath,
+      trashId,
+      revision: sourceRevision,
+      replayed: false,
+      warnings: [],
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "purge",
+      sourcePath: originalPath,
+      trashPath: `trash/${trashId}`,
+      tempPath: `trash/${tombstoneName}`,
+      intendedRevision: sourceRevision,
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: {
+        result,
+        purgePhase: "stage_pending",
+        purgeRevisionScheme,
+        sourceIdentity,
+        sourceIsDirectory: sourceStatus.isDirectory(),
+      },
+    });
+    try {
+      await renameNoReplaceAndSync(source, tombstone, {
+        expectedRevision: sourceStatus.isFile() ? sourceRevision : undefined,
+        expectedTreeRevision: sourceStatus.isDirectory()
+          ? sourceRevision
+          : undefined,
+        expectedSource: sourceIdentity,
+        treeRevision: sourceStatus.isDirectory()
+          ? async (path) => (await trashDirectoryRevision(path)).revision
+          : undefined,
+      });
+      this.ledger.updatePendingPayload(input.operationId, {
+        result,
+        purgePhase: "purge_in_progress",
+        purgeRevisionScheme,
+        sourceIdentity,
+        sourceIsDirectory: sourceStatus.isDirectory(),
+      });
+      await rm(tombstone, { recursive: sourceStatus.isDirectory() });
+      await syncDirectory(trashRoot);
+      this.ledger.updatePendingPayload(input.operationId, {
+        result,
+        purgePhase: "source_removed",
+        purgeRevisionScheme,
+        sourceIdentity,
+        sourceIsDirectory: sourceStatus.isDirectory(),
+      });
+    } catch (error) {
+      return toChangeError(error);
+    }
+    this.ledger.complete(input.operationId, result);
+    return result;
   }
 
   private replay(

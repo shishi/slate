@@ -163,6 +163,11 @@ const availableWithLimitations: readonly Capability[] = [
     description:
       "移動前の標準Markdown・wikiリンク影響確認、確認後の一括更新、クラッシュ復旧、対象が変わっていない場合の1段階Undo",
   },
+  {
+    label: "Trash restore and manual purge",
+    description:
+      "元パス・別パスへの復元、競合時の復元先選択、確認付き完全削除。別ファイルシステムのコピー途中停止時は両方を保持して競合にする",
+  },
 ];
 
 const planned: readonly Capability[] = [
@@ -177,10 +182,6 @@ const planned: readonly Capability[] = [
   {
     label: "symlink entries",
     description: "リンク先を辿らないシンボリックリンク自体の表示と操作",
-  },
-  {
-    label: "Trash restore and manual purge",
-    description: "Trash の復元と明示操作による物理削除",
   },
   {
     label: "asset management and attachments",

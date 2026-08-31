@@ -1138,6 +1138,14 @@ export function createOfflineApi(
       await reconcileMutationIntents();
       return remote.trashEntry(request);
     },
+    restoreTrash: async (request) => {
+      await reconcileMutationIntents();
+      return remote.restoreTrash(request);
+    },
+    purgeTrash: async (request) => {
+      await reconcileMutationIntents();
+      return remote.purgeTrash(request);
+    },
     getScanStatus: async () => {
       const status = await remote.getScanStatus();
       if (status.status === "complete") {

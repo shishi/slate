@@ -65,6 +65,7 @@ async function withCoordinator(
     | "trashCommitBarrier"
     | "trashCopyReadyBarrier"
     | "forceTrashCopyFallback"
+    | "forceRestoreCopyFallback"
     | "duplicateFileReadBarrier"
     | "duplicateCommitBarrier"
     | "duplicateDestinationOwnedBarrier"
@@ -2584,6 +2585,408 @@ describe("ChangeCoordinator", () => {
     );
   });
 
+  test("lists Trash entries and restores them to the original or an alternate path without overwrite", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "note.md"), "trashed note\n");
+      const trashed = await coordinator.trashEntry({
+        operationId: "trash-for-restore",
+        path: "note.md",
+        baseRevision: revision("trashed note\n"),
+        ...audit,
+      });
+      const trashId = trashed.trashId ?? "";
+
+      expect(await coordinator.listTrash()).toEqual({
+        items: [
+          {
+            trashId,
+            originalPath: "note.md",
+            trashedAt: now.toISOString(),
+            type: "file",
+            size: 13,
+            revision: revision("trashed note\n"),
+          },
+        ],
+      });
+
+      await writeFile(join(vaultRoot, "note.md"), "new occupant\n");
+      await expect(
+        coordinator.restoreTrash({
+          operationId: "restore-conflicting-note",
+          trashId,
+          baseRevision: revision("trashed note\n"),
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "destination_exists" });
+      expect(await Bun.file(join(vaultRoot, "note.md")).text()).toBe(
+        "new occupant\n",
+      );
+
+      const restored = await coordinator.restoreTrash({
+        operationId: "restore-note-alternate",
+        trashId,
+        baseRevision: revision("trashed note\n"),
+        destinationPath: "recovered-note.md",
+        ...audit,
+      });
+
+      expect(restored).toMatchObject({
+        kind: "restore",
+        path: "recovered-note.md",
+        destinationPath: "recovered-note.md",
+        originalPath: "note.md",
+        trashId,
+        revision: revision("trashed note\n"),
+        replayed: false,
+      });
+      expect(await Bun.file(join(vaultRoot, "recovered-note.md")).text()).toBe(
+        "trashed note\n",
+      );
+      expect(await coordinator.listTrash()).toEqual({ items: [] });
+      expect(ledger.getOperation("restore-note-alternate")).toMatchObject({
+        kind: "restore",
+        state: "completed",
+        destinationPath: "recovered-note.md",
+        trashPath: `trash/${trashId}`,
+      });
+      await expect(
+        coordinator.restoreTrash({
+          operationId: "restore-note-alternate",
+          trashId,
+          baseRevision: revision("trashed note\n"),
+          destinationPath: "recovered-note.md",
+          ...audit,
+        }),
+      ).resolves.toMatchObject({ replayed: true });
+      await expect(
+        coordinator.restoreTrash({
+          operationId: "restore-note-alternate",
+          trashId,
+          baseRevision: "different-listed-revision",
+          destinationPath: "recovered-note.md",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_id_conflict" });
+      await expect(
+        coordinator.restoreTrash({
+          operationId: "restore-note-alternate",
+          trashId,
+          baseRevision: revision("trashed note\n"),
+          destinationPath: "different.md",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "operation_id_conflict" });
+    });
+  });
+
+  test("purges a selected Trash entry without automatically removing the others", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, stateRoot, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "purge.md"), "purge me\n");
+        await writeFile(join(vaultRoot, "keep.md"), "keep me\n");
+        const purged = await coordinator.trashEntry({
+          operationId: "trash-for-purge",
+          path: "purge.md",
+          ...audit,
+        });
+        const kept = await coordinator.trashEntry({
+          operationId: "trash-to-keep",
+          path: "keep.md",
+          ...audit,
+        });
+        await writeFile(
+          join(stateRoot, "trash", ".slate-tmp-restore-interrupted"),
+          "internal staging bytes\n",
+        );
+
+        const result = await coordinator.purgeTrash({
+          operationId: "purge-one-entry",
+          trashId: purged.trashId ?? "",
+          baseRevision: revision("purge me\n"),
+          ...audit,
+        });
+
+        expect(result).toMatchObject({
+          kind: "purge",
+          path: "purge.md",
+          originalPath: "purge.md",
+          trashId: purged.trashId,
+          replayed: false,
+        });
+        expect(
+          await Bun.file(
+            join(stateRoot, "trash", purged.trashId ?? "missing"),
+          ).exists(),
+        ).toBe(false);
+        await expect(
+          coordinator.purgeTrash({
+            operationId: "purge-one-entry",
+            trashId: purged.trashId ?? "",
+            baseRevision: revision("purge me\n"),
+            ...audit,
+          }),
+        ).resolves.toMatchObject({ replayed: true });
+        await expect(
+          coordinator.purgeTrash({
+            operationId: "purge-one-entry",
+            trashId: purged.trashId ?? "",
+            baseRevision: "different-listed-revision",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        await expect(
+          coordinator.purgeTrash({
+            operationId: "purge-one-entry",
+            trashId: kept.trashId ?? "",
+            baseRevision: revision("keep me\n"),
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "operation_id_conflict" });
+        expect(
+          await Bun.file(
+            join(stateRoot, "trash", kept.trashId ?? "missing"),
+          ).text(),
+        ).toBe("keep me\n");
+        expect((await coordinator.listTrash()).items).toHaveLength(1);
+        expect((await coordinator.listTrash()).items[0]?.trashId).toBe(
+          kept.trashId ?? "",
+        );
+        expect(ledger.getOperation("purge-one-entry")).toMatchObject({
+          state: "completed",
+          payload: { purgePhase: "source_removed" },
+        });
+      },
+    );
+  });
+
+  test("restores a Trash directory across filesystems without retaining a tombstone", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, stateRoot, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "folder"));
+        await writeFile(join(vaultRoot, "folder", "note.md"), "restored\n");
+        const trashed = await coordinator.trashEntry({
+          operationId: "trash-before-cross-device-restore",
+          path: "folder",
+          ...audit,
+        });
+        const baseRevision = (await coordinator.listTrash()).items.find(
+          ({ trashId }) => trashId === trashed.trashId,
+        )?.revision;
+        if (!baseRevision) throw new Error("Trash revision is missing");
+
+        const restored = await coordinator.restoreTrash({
+          operationId: "restore-cross-device",
+          trashId: trashed.trashId ?? "",
+          baseRevision,
+          ...audit,
+        });
+
+        expect(restored).toMatchObject({
+          kind: "restore",
+          path: "folder",
+          originalPath: "folder",
+          trashId: trashed.trashId,
+        });
+        expect(
+          await Bun.file(join(vaultRoot, "folder", "note.md")).text(),
+        ).toBe("restored\n");
+        expect(
+          (await readdir(join(stateRoot, "trash"))).some((entry) =>
+            entry.startsWith(".slate-tmp-restore-"),
+          ),
+        ).toBe(false);
+        expect(ledger.getOperation("restore-cross-device")).toMatchObject({
+          state: "completed",
+          payload: { restorePhase: "source_removed" },
+        });
+      },
+      { forceRestoreCopyFallback: true },
+    );
+  });
+
+  test("rejects restore and permanent deletion when a listed Trash revision changed", async () => {
+    await withCoordinator(async ({ coordinator, stateRoot, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "restore.md"), "listed restore\n");
+      await writeFile(join(vaultRoot, "purge.md"), "listed purge\n");
+      const restoreEntry = await coordinator.trashEntry({
+        operationId: "trash-before-stale-restore",
+        path: "restore.md",
+        ...audit,
+      });
+      const purgeEntry = await coordinator.trashEntry({
+        operationId: "trash-before-stale-purge",
+        path: "purge.md",
+        ...audit,
+      });
+      const listed = await coordinator.listTrash();
+      const restoreRevision = listed.items.find(
+        ({ trashId }) => trashId === restoreEntry.trashId,
+      )?.revision;
+      const purgeRevision = listed.items.find(
+        ({ trashId }) => trashId === purgeEntry.trashId,
+      )?.revision;
+      if (!restoreRevision || !purgeRevision) {
+        throw new Error("listed Trash revision is missing");
+      }
+      await writeFile(
+        join(stateRoot, "trash", restoreEntry.trashId ?? "missing"),
+        "external restore replacement\n",
+      );
+      await writeFile(
+        join(stateRoot, "trash", purgeEntry.trashId ?? "missing"),
+        "external purge replacement\n",
+      );
+
+      await expect(
+        coordinator.restoreTrash({
+          operationId: "reject-stale-restore",
+          trashId: restoreEntry.trashId ?? "",
+          destinationPath: "restored.md",
+          baseRevision: restoreRevision,
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "revision_conflict" });
+      await expect(
+        coordinator.purgeTrash({
+          operationId: "reject-stale-purge",
+          trashId: purgeEntry.trashId ?? "",
+          baseRevision: purgeRevision,
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "revision_conflict" });
+      expect(await Bun.file(join(vaultRoot, "restored.md")).exists()).toBe(
+        false,
+      );
+      expect(
+        await Bun.file(
+          join(stateRoot, "trash", restoreEntry.trashId ?? "missing"),
+        ).text(),
+      ).toBe("external restore replacement\n");
+      expect(
+        await Bun.file(
+          join(stateRoot, "trash", purgeEntry.trashId ?? "missing"),
+        ).text(),
+      ).toBe("external purge replacement\n");
+    });
+  });
+
+  test("lists a Trash directory containing a symlink without hiding other entries and purges it without following the link", async () => {
+    await withCoordinator(async ({ coordinator, stateRoot, vaultRoot }) => {
+      const outside = join(dirname(vaultRoot), "outside-trash-target.md");
+      await writeFile(outside, "outside must survive\n");
+      await mkdir(join(vaultRoot, "linked-folder"));
+      await writeFile(join(vaultRoot, "linked-folder", "note.md"), "inside\n");
+      await writeFile(join(vaultRoot, "ordinary.md"), "ordinary\n");
+      const linked = await coordinator.trashEntry({
+        operationId: "trash-linked-directory",
+        path: "linked-folder",
+        ...audit,
+      });
+      await symlink(
+        outside,
+        join(stateRoot, "trash", linked.trashId ?? "missing", "outside.md"),
+      );
+      const ordinary = await coordinator.trashEntry({
+        operationId: "trash-ordinary-alongside-linked",
+        path: "ordinary.md",
+        ...audit,
+      });
+
+      const listed = await coordinator.listTrash();
+      expect(listed.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            trashId: linked.trashId,
+            type: "unsupported",
+            revision: expect.any(String),
+          }),
+          expect.objectContaining({
+            trashId: ordinary.trashId,
+            type: "file",
+          }),
+        ]),
+      );
+      const linkedRevision = listed.items.find(
+        ({ trashId }) => trashId === linked.trashId,
+      )?.revision;
+      if (!linkedRevision) throw new Error("linked Trash revision is missing");
+
+      await coordinator.purgeTrash({
+        operationId: "purge-linked-directory",
+        trashId: linked.trashId ?? "",
+        baseRevision: linkedRevision,
+        ...audit,
+      });
+
+      expect(await Bun.file(outside).text()).toBe("outside must survive\n");
+      expect(
+        await Bun.file(
+          join(stateRoot, "trash", linked.trashId ?? "missing"),
+        ).exists(),
+      ).toBe(false);
+      expect((await coordinator.listTrash()).items).toHaveLength(1);
+    });
+  });
+
+  test("refuses to Trash a directory containing a symlink that could not be restored", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      const outside = join(dirname(vaultRoot), "outside-live-target.md");
+      await writeFile(outside, "outside\n");
+      await mkdir(join(vaultRoot, "linked-folder"));
+      await writeFile(join(vaultRoot, "linked-folder", "note.md"), "inside\n");
+      await symlink(outside, join(vaultRoot, "linked-folder", "outside.md"));
+
+      await expect(
+        coordinator.trashEntry({
+          operationId: "reject-linked-directory-trash",
+          path: "linked-folder",
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "symlink_unsupported" });
+      expect(
+        await Bun.file(join(vaultRoot, "linked-folder", "note.md")).text(),
+      ).toBe("inside\n");
+      expect(await Bun.file(outside).text()).toBe("outside\n");
+    });
+  });
+
+  test("does not attach consumed Trash metadata to an external replacement using the same id", async () => {
+    await withCoordinator(async ({ coordinator, stateRoot, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "consumed.md"), "original\n");
+      const trashed = await coordinator.trashEntry({
+        operationId: "trash-before-external-replacement",
+        path: "consumed.md",
+        ...audit,
+      });
+      const listed = await coordinator.listTrash();
+      const baseRevision = listed.items[0]?.revision;
+      if (!baseRevision) throw new Error("Trash revision is missing");
+      await coordinator.restoreTrash({
+        operationId: "consume-trash-before-external-replacement",
+        trashId: trashed.trashId ?? "",
+        baseRevision,
+        ...audit,
+      });
+      await writeFile(
+        join(stateRoot, "trash", trashed.trashId ?? "missing"),
+        "external replacement\n",
+      );
+
+      expect(await coordinator.listTrash()).toEqual({
+        items: [
+          {
+            trashId: trashed.trashId ?? "",
+            originalPath: undefined,
+            trashedAt: undefined,
+            type: "file",
+            size: 21,
+            revision: revision("external replacement\n"),
+          },
+        ],
+      });
+    });
+  });
+
   test("does not trash a source path replaced by an external writer", async () => {
     const commitReached = Promise.withResolvers<void>();
     const releaseCommit = Promise.withResolvers<void>();
@@ -2651,6 +3054,45 @@ describe("ChangeCoordinator", () => {
         );
         expect(await readdir(join(stateRoot, "trash"))).toEqual([]);
         expect(ledger.getOperation("trash-source-content-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        trashCommitBarrier: async () => {
+          commitReached.resolve();
+          await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("rolls back a directory Trash when an external writer adds a symlink during commit", async () => {
+    const commitReached = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        const outside = join(dirname(vaultRoot), "outside-trash-race.md");
+        await writeFile(outside, "outside survives\n");
+        await mkdir(join(vaultRoot, "folder"));
+        await writeFile(join(vaultRoot, "folder", "note.md"), "inside\n");
+        const trashing = coordinator.trashEntry({
+          operationId: "trash-directory-symlink-race",
+          path: "folder",
+          ...audit,
+        });
+        await commitReached.promise;
+        await symlink(outside, join(vaultRoot, "folder", "outside.md"));
+        releaseCommit.resolve();
+
+        await expect(trashing).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(
+          await Bun.file(join(vaultRoot, "folder", "note.md")).text(),
+        ).toBe("inside\n");
+        expect(await Bun.file(outside).text()).toBe("outside survives\n");
+        expect(await readdir(join(stateRoot, "trash"))).toEqual([]);
+        expect(ledger.getOperation("trash-directory-symlink-race")?.state).toBe(
           "conflict",
         );
       },
@@ -2930,6 +3372,90 @@ describe("mutation Origin guard", () => {
         path: "target.md",
         undoneOperationId: "http-confirmed-move",
       });
+    });
+  });
+
+  test("lists, restores, and manually purges Trash through the OpenAPI routes", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await writeFile(join(vaultRoot, "note.md"), "Trash API\n");
+      const trashed = await coordinator.trashEntry({
+        operationId: "trash-before-http-restore",
+        path: "note.md",
+        ...audit,
+      });
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+
+      const listResponse = await app.request("/api/v1/trash");
+      expect(listResponse.status).toBe(200);
+      expect(await listResponse.json()).toMatchObject({
+        items: [
+          {
+            trashId: trashed.trashId,
+            originalPath: "note.md",
+            type: "file",
+          },
+        ],
+      });
+
+      const restoreResponse = await app.request(
+        "/api/v1/operations/restore-trash",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Origin: "http://localhost:5173",
+          },
+          body: JSON.stringify({
+            operationId: "http-restore-trash",
+            trashId: trashed.trashId,
+            baseRevision: revision("Trash API\n"),
+            ...audit,
+          }),
+        },
+      );
+      expect(restoreResponse.status).toBe(200);
+      expect(await restoreResponse.json()).toMatchObject({
+        kind: "restore",
+        path: "note.md",
+      });
+
+      const trashedAgain = await coordinator.trashEntry({
+        operationId: "trash-before-http-purge",
+        path: "note.md",
+        ...audit,
+      });
+      const purgeResponse = await app.request(
+        "/api/v1/operations/purge-trash",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Origin: "http://localhost:5173",
+          },
+          body: JSON.stringify({
+            operationId: "http-purge-trash",
+            trashId: trashedAgain.trashId,
+            baseRevision: revision("Trash API\n"),
+            ...audit,
+          }),
+        },
+      );
+      expect(purgeResponse.status).toBe(200);
+      expect(await purgeResponse.json()).toMatchObject({
+        kind: "purge",
+        path: "note.md",
+      });
+      expect(await coordinator.listTrash()).toEqual({ items: [] });
     });
   });
 

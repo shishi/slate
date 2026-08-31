@@ -180,6 +180,32 @@ test("@chromium completes the first usable Vault journey", async ({
     .poll(async () => readdir(resolve(stateRoot, "trash")))
     .toEqual([expect.stringMatching(/-copy\.md$/)]);
 
+  await page.getByRole("button", { name: "Trashを開く" }).click();
+  await expect(page.getByRole("heading", { name: "Trash" })).toBeVisible();
+  await expect(
+    page.getByText("copy.md", { exact: true }).first(),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "元の場所へ復元" }).click();
+  await expect(page.getByRole("heading", { name: "Explorer" })).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: "copy.md" })).toBeVisible();
+
+  await page
+    .getByRole("treeitem", { name: "copy.md" })
+    .click({ button: "right" });
+  await page
+    .getByRole("menu", { name: "copy.md の操作" })
+    .getByRole("menuitem", { name: "Trashへ移動" })
+    .click();
+  await page.getByRole("button", { name: "Trashへ移動する" }).click();
+  await page.getByRole("button", { name: "Trashを開く" }).click();
+  await page.getByRole("button", { name: "完全に削除" }).click();
+  await page.getByRole("button", { name: "完全削除を実行" }).click();
+  await expect(page.getByText("Trashは空です")).toBeVisible();
+  await expect
+    .poll(async () => readdir(resolve(stateRoot, "trash")))
+    .toEqual([]);
+  await page.getByRole("button", { name: "ファイルを表示" }).click();
+
   await page.getByRole("button", { name: "プレビュー" }).click();
   await expect(
     page.getByRole("region", { name: "Markdown Safeプレビュー" }),

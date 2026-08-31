@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { trashDirectoryRevision } from "../src/change/atomic-file";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { recoverPendingChanges } from "../src/change/recovery";
 import { Ledger } from "../src/storage/ledger";
@@ -640,6 +641,70 @@ describe("recoverPendingChanges", () => {
       ]) {
         expect(ledger.getOperation(operationId)?.state).toBe("completed");
       }
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes and retries directory Trash moves using their tree revision", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-trash-dir-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    await mkdir(join(vaultRoot, "retry-folder"), { recursive: true });
+    await writeFile(join(vaultRoot, "retry-folder", "note.md"), "retry\n");
+    await mkdir(join(trashRoot, "finished-folder"), { recursive: true });
+    await writeFile(
+      join(trashRoot, "finished-folder", "note.md"),
+      "finished\n",
+    );
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      for (const item of [
+        {
+          operationId: "trash-directory-retry",
+          sourcePath: "retry-folder",
+          trashPath: "trash/retry-folder",
+          activePath: join(vaultRoot, "retry-folder"),
+        },
+        {
+          operationId: "trash-directory-finished",
+          sourcePath: "finished-folder",
+          trashPath: "trash/finished-folder",
+          activePath: join(trashRoot, "finished-folder"),
+        },
+      ]) {
+        const treeRevision = await directoryRevision(item.activePath);
+        const identity = await stat(item.activePath);
+        ledger.recordPending({
+          operationId: item.operationId,
+          kind: "trash",
+          sourcePath: item.sourcePath,
+          trashPath: item.trashPath,
+          baseRevision: treeRevision,
+          intendedRevision: treeRevision,
+          actor: "recovery-test",
+          client: "test",
+          observedAt,
+          payload: {
+            sourceIdentity: { dev: identity.dev, ino: identity.ino },
+            trashPhase: "move_pending",
+          },
+        });
+      }
+
+      const report = await recoverPendingChanges(coordinator);
+      expect(report).toEqual({
+        finalized: ["trash-directory-finished"],
+        retried: ["trash-directory-retry"],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(
+        await Bun.file(join(trashRoot, "retry-folder", "note.md")).text(),
+      ).toBe("retry\n");
     } finally {
       ledger.close();
       await rm(root, { recursive: true, force: true });
@@ -2465,6 +2530,424 @@ describe("recoverPendingChanges", () => {
         "external replacement\n",
       );
       expect(await Bun.file(join(trashRoot, "copied.md")).text()).toBe(content);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes a Trash restore committed before its phase was recorded", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-restore-moved-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    const operationId = "restore-moved-before-ledger";
+    const content = "restored safely\n";
+    await mkdir(vaultRoot);
+    await mkdir(trashRoot, { recursive: true });
+    await writeFile(join(vaultRoot, "restored.md"), content);
+    const identity = await stat(join(vaultRoot, "restored.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "restore",
+        sourcePath: "original.md",
+        destinationPath: "restored.md",
+        trashPath: "trash/trashed.md",
+        intendedRevision: revision(content),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          restorePhase: "move_pending",
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          sourceIsDirectory: false,
+          result: {
+            operationId,
+            kind: "restore",
+            path: "restored.md",
+            destinationPath: "restored.md",
+            originalPath: "original.md",
+            trashId: "trashed.md",
+            revision: revision(content),
+            replayed: false,
+            warnings: [],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [operationId],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "restored.md")).text()).toBe(
+        content,
+      );
+      expect(ledger.getOperation(operationId)?.state).toBe("completed");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finishes a cross-filesystem Trash restore after its source was staged", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-restore-staged-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    const operationId = "restore-source-staged";
+    const trashId = "trashed.md";
+    const tombstoneName = `.slate-tmp-restore-${operationToken(operationId)}`;
+    const content = "copied restore\n";
+    await mkdir(vaultRoot);
+    await mkdir(trashRoot, { recursive: true });
+    await writeFile(join(vaultRoot, "restored.md"), content);
+    await writeFile(join(trashRoot, tombstoneName), content);
+    const destinationIdentity = await stat(join(vaultRoot, "restored.md"));
+    const sourceIdentity = await stat(join(trashRoot, tombstoneName));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "restore",
+        sourcePath: "original.md",
+        destinationPath: "restored.md",
+        trashPath: `trash/${trashId}`,
+        tempPath: `trash/${tombstoneName}`,
+        intendedRevision: revision(content),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          restorePhase: "source_staged",
+          copiedRevision: revision(content),
+          destinationOwned: true,
+          destinationIdentity: {
+            dev: destinationIdentity.dev,
+            ino: destinationIdentity.ino,
+          },
+          sourceIdentity: { dev: sourceIdentity.dev, ino: sourceIdentity.ino },
+          sourceIsDirectory: false,
+          result: {
+            operationId,
+            kind: "restore",
+            path: "restored.md",
+            destinationPath: "restored.md",
+            originalPath: "original.md",
+            trashId,
+            revision: revision(content),
+            replayed: false,
+            warnings: [],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [operationId],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(trashRoot, tombstoneName)).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "restored.md")).text()).toBe(
+        content,
+      );
+      expect(ledger.getOperation(operationId)).toMatchObject({
+        state: "completed",
+        payload: { restorePhase: "source_removed" },
+      });
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves both copies when a cross-filesystem Trash restore stopped during copy", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-restore-copy-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    const operationId = "restore-copy-in-progress";
+    const content = "original Trash bytes\n";
+    await mkdir(vaultRoot);
+    await mkdir(trashRoot, { recursive: true });
+    await writeFile(join(trashRoot, "trashed.md"), content);
+    await writeFile(join(vaultRoot, "restored.md"), "partial");
+    const sourceIdentity = await stat(join(trashRoot, "trashed.md"));
+    const destinationIdentity = await stat(join(vaultRoot, "restored.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "restore",
+        sourcePath: "original.md",
+        destinationPath: "restored.md",
+        trashPath: "trash/trashed.md",
+        tempPath: `trash/.slate-tmp-restore-${operationToken(operationId)}`,
+        intendedRevision: revision(content),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          restorePhase: "copy_in_progress",
+          destinationOwned: true,
+          destinationIdentity: {
+            dev: destinationIdentity.dev,
+            ino: destinationIdentity.ino,
+          },
+          sourceIdentity: { dev: sourceIdentity.dev, ino: sourceIdentity.ino },
+          sourceIsDirectory: false,
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [operationId],
+      });
+      expect(await Bun.file(join(trashRoot, "trashed.md")).text()).toBe(
+        content,
+      );
+      expect(await Bun.file(join(vaultRoot, "restored.md")).text()).toBe(
+        "partial",
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finishes a manual Trash purge staged before its phase was recorded", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-purge-staged-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    const operationId = "purge-staged-before-ledger";
+    const trashId = "trashed.md";
+    const tombstoneName = `.slate-tmp-purge-${operationToken(operationId)}`;
+    const content = "delete explicitly\n";
+    await mkdir(vaultRoot);
+    await mkdir(trashRoot, { recursive: true });
+    await writeFile(join(trashRoot, tombstoneName), content);
+    const identity = await stat(join(trashRoot, tombstoneName));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "purge",
+        sourcePath: "original.md",
+        trashPath: `trash/${trashId}`,
+        tempPath: `trash/${tombstoneName}`,
+        intendedRevision: revision(content),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          purgePhase: "stage_pending",
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          sourceIsDirectory: false,
+          result: {
+            operationId,
+            kind: "purge",
+            path: "original.md",
+            originalPath: "original.md",
+            trashId,
+            revision: revision(content),
+            replayed: false,
+            warnings: [],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [operationId],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(trashRoot, tombstoneName)).exists()).toBe(
+        false,
+      );
+      expect(ledger.getOperation(operationId)?.state).toBe("completed");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("resumes manual removal of an owned partially purged Trash directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-purge-partial-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    const operationId = "purge-partial-directory";
+    const tombstoneName = `.slate-tmp-purge-${operationToken(operationId)}`;
+    const tombstone = join(trashRoot, tombstoneName);
+    await mkdir(vaultRoot);
+    await mkdir(tombstone, { recursive: true });
+    await writeFile(join(tombstone, "remaining.md"), "remaining\n");
+    const identity = await stat(tombstone);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "purge",
+        sourcePath: "folder",
+        trashPath: "trash/trashed-folder",
+        tempPath: `trash/${tombstoneName}`,
+        intendedRevision: "tree-before-partial-removal",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          purgePhase: "purge_in_progress",
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          sourceIsDirectory: true,
+          result: {
+            operationId,
+            kind: "purge",
+            path: "folder",
+            originalPath: "folder",
+            trashId: "trashed-folder",
+            replayed: false,
+            warnings: [],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [operationId],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(tombstone).exists()).toBe(false);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes a durable manual purge while preserving a replacement at the old Trash path", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-purge-done-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    const operationId = "purge-source-removed";
+    const trashId = "trashed.md";
+    const removed = join(trashRoot, "removed.md");
+    await mkdir(vaultRoot);
+    await mkdir(trashRoot, { recursive: true });
+    await writeFile(removed, "explicitly removed\n");
+    const identity = await stat(removed);
+    await rm(removed);
+    await writeFile(join(trashRoot, trashId), "external replacement\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "purge",
+        sourcePath: "original.md",
+        trashPath: `trash/${trashId}`,
+        tempPath: `trash/.slate-tmp-purge-${operationToken(operationId)}`,
+        intendedRevision: revision("explicitly removed\n"),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          purgePhase: "source_removed",
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          sourceIsDirectory: false,
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [operationId],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(trashRoot, trashId)).text()).toBe(
+        "external replacement\n",
+      );
+      expect(ledger.getOperation(operationId)?.state).toBe("completed");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("recovers unsupported Trash directories before and after purge staging without following links", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-purge-unsupported-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const trashRoot = join(stateRoot, "trash");
+    const outside = join(root, "outside.md");
+    await mkdir(vaultRoot);
+    await mkdir(trashRoot, { recursive: true });
+    await writeFile(outside, "outside survives\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const operationIds: string[] = [];
+    try {
+      for (const staged of [false, true]) {
+        const operationId = staged
+          ? "purge-unsupported-already-staged"
+          : "purge-unsupported-before-staging";
+        operationIds.push(operationId);
+        const trashId = `${operationId}-folder`;
+        const tombstoneName = `.slate-tmp-purge-${operationToken(operationId)}`;
+        const activePath = join(trashRoot, staged ? tombstoneName : trashId);
+        await mkdir(activePath);
+        await writeFile(join(activePath, "inside.md"), "inside\n");
+        await symlink(outside, join(activePath, "outside.md"));
+        const identity = await stat(activePath);
+        const treeRevision = (await trashDirectoryRevision(activePath))
+          .revision;
+        ledger.recordPending({
+          operationId,
+          kind: "purge",
+          sourcePath: "folder",
+          trashPath: `trash/${trashId}`,
+          tempPath: `trash/${tombstoneName}`,
+          intendedRevision: treeRevision,
+          actor: "recovery-test",
+          client: "test",
+          observedAt,
+          payload: {
+            purgePhase: "stage_pending",
+            purgeRevisionScheme: "trash-tree-v1",
+            sourceIdentity: { dev: identity.dev, ino: identity.ino },
+            sourceIsDirectory: true,
+          },
+        });
+      }
+
+      const report = await recoverPendingChanges(coordinator);
+      expect(report).toEqual({
+        finalized: operationIds,
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(outside).text()).toBe("outside survives\n");
+      expect(await readdir(trashRoot)).toEqual([]);
     } finally {
       ledger.close();
       await rm(root, { recursive: true, force: true });

@@ -6,6 +6,7 @@ import {
   mkdir,
   open,
   readdir,
+  readlink,
   rename,
   rm,
 } from "node:fs/promises";
@@ -216,18 +217,27 @@ export async function renameNoReplaceAndSync(
     expectedRevision?: string;
     expectedTreeRevision?: string;
     expectedSource?: DirectoryIdentity;
+    treeRevision?: (path: string) => Promise<string>;
   } = {},
 ): Promise<void> {
   if (process.platform !== "linux") {
     if (await optionalEntryStatus(destination)) throw errno("EEXIST", "EEXIST");
     await renameAndSync(source, destination);
-    if (
-      options.expectedTreeRevision &&
-      (await directoryTreeRevision(destination)) !==
-        options.expectedTreeRevision
-    ) {
-      await renameAndSync(destination, source);
-      throw new AtomicPathChangedError();
+    if (options.expectedTreeRevision) {
+      let matches = false;
+      try {
+        matches =
+          (await (options.treeRevision ?? directoryTreeRevision)(
+            destination,
+          )) === options.expectedTreeRevision;
+      } catch {
+        await renameAndSync(destination, source);
+        throw new AtomicPathChangedError();
+      }
+      if (!matches) {
+        await renameAndSync(destination, source);
+        throw new AtomicPathChangedError();
+      }
     }
     return;
   }
@@ -310,29 +320,41 @@ export async function renameNoReplaceAndSync(
       throw new AtomicPathChangedError();
     }
     if (options.expectedRevision) {
-      const movedHandle = await open(
-        stableDestination,
-        constants.O_RDONLY | constants.O_NOFOLLOW,
-      );
-      let movedRevision: string;
+      let movedHandle: Awaited<ReturnType<typeof open>> | undefined;
       try {
-        movedRevision = await hashOpenFile(movedHandle);
+        movedHandle = await open(
+          stableDestination,
+          constants.O_RDONLY | constants.O_NOFOLLOW,
+        );
+        const movedRevision = await hashOpenFile(movedHandle);
+        if (movedRevision !== options.expectedRevision) {
+          await rollbackMove();
+          throw new AtomicPathChangedError();
+        }
+      } catch (error) {
+        if (error instanceof AtomicPathChangedError) throw error;
+        await rollbackMove();
+        throw new AtomicPathChangedError();
       } finally {
-        await movedHandle.close();
+        await movedHandle?.close().catch(() => {});
       }
-      if (movedRevision !== options.expectedRevision) {
+    }
+    if (options.expectedTreeRevision) {
+      let matches = false;
+      try {
+        matches =
+          movedDestination.isDirectory() &&
+          (await (options.treeRevision ?? directoryTreeRevision)(
+            stableDestination,
+          )) === options.expectedTreeRevision;
+      } catch {
         await rollbackMove();
         throw new AtomicPathChangedError();
       }
-    }
-    if (
-      options.expectedTreeRevision &&
-      (!movedDestination.isDirectory() ||
-        (await directoryTreeRevision(stableDestination)) !==
-          options.expectedTreeRevision)
-    ) {
-      await rollbackMove();
-      throw new AtomicPathChangedError();
+      if (!matches) {
+        await rollbackMove();
+        throw new AtomicPathChangedError();
+      }
     }
     await options.afterMove?.();
     const sourceParentMatches = await directoryStillMatches(
@@ -715,8 +737,14 @@ export async function copyEntryDurable(
     : {};
 }
 
-export async function directoryTreeRevision(root: string): Promise<string> {
-  const entries: Array<readonly [string, "directory" | "file", string?]> = [];
+async function directorySnapshotRevision(
+  root: string,
+  allowUnsupported: boolean,
+): Promise<{ revision: string; unsupported: boolean }> {
+  const entries: Array<
+    readonly [string, "directory" | "file" | "symlink" | "unsupported", string?]
+  > = [];
+  let unsupported = false;
   const visit = async (directory: string, prefix: string): Promise<void> => {
     const stableDirectory = await openStableDirectory(directory);
     try {
@@ -729,14 +757,45 @@ export async function directoryTreeRevision(root: string): Promise<string> {
         const absolutePath = join(stableDirectory.path, child.name);
         const status = await lstat(absolutePath);
         if (status.isSymbolicLink()) {
-          throw new VaultError("symlink_unsupported");
+          if (!allowUnsupported) throw new VaultError("symlink_unsupported");
+          const target = await readlink(absolutePath);
+          const current = await lstat(absolutePath);
+          if (
+            !current.isSymbolicLink() ||
+            current.dev !== status.dev ||
+            current.ino !== status.ino
+          ) {
+            throw new AtomicPathChangedError();
+          }
+          entries.push([
+            path,
+            "symlink",
+            JSON.stringify([target, status.dev, status.ino]),
+          ]);
+          unsupported = true;
+          continue;
         }
         if (status.isDirectory()) {
           entries.push([path, "directory"]);
           await visit(absolutePath, path);
           continue;
         }
-        if (!status.isFile()) throw new CopyEntryError();
+        if (!status.isFile()) {
+          if (!allowUnsupported) throw new CopyEntryError();
+          entries.push([
+            path,
+            "unsupported",
+            JSON.stringify([
+              status.dev,
+              status.ino,
+              status.mode,
+              status.rdev,
+              status.size,
+            ]),
+          ]);
+          unsupported = true;
+          continue;
+        }
         const handle = await open(
           absolutePath,
           constants.O_RDONLY | constants.O_NOFOLLOW,
@@ -757,5 +816,20 @@ export async function directoryTreeRevision(root: string): Promise<string> {
   };
 
   await visit(root, "");
-  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+  return {
+    revision: createHash("sha256")
+      .update(JSON.stringify(entries))
+      .digest("hex"),
+    unsupported,
+  };
+}
+
+export async function directoryTreeRevision(root: string): Promise<string> {
+  return (await directorySnapshotRevision(root, false)).revision;
+}
+
+export async function trashDirectoryRevision(
+  root: string,
+): Promise<{ revision: string; unsupported: boolean }> {
+  return directorySnapshotRevision(root, true);
 }

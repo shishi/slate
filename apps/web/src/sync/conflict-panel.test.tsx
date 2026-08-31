@@ -145,6 +145,21 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       replayed: false,
       warnings: [],
     }),
+    listTrash: async () => ({ items: [] }),
+    restoreTrash: async (request) => ({
+      operationId: request.operationId,
+      kind: "restore",
+      path: request.destinationPath ?? "restored.md",
+      replayed: false,
+      warnings: [],
+    }),
+    purgeTrash: async (request) => ({
+      operationId: request.operationId,
+      kind: "purge",
+      path: request.trashId,
+      replayed: false,
+      warnings: [],
+    }),
     undoOperation: async (request) => ({
       operationId: request.operationId,
       kind: "undo",

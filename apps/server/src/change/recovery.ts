@@ -16,6 +16,7 @@ import {
   renameAndSync,
   renameNoReplaceAndSync,
   syncDirectory,
+  trashDirectoryRevision,
   writeAtomicFile,
 } from "./atomic-file";
 import type { ChangeCoordinator, ChangeResult } from "./change-coordinator";
@@ -250,6 +251,19 @@ function sourceIdentity(
   const value =
     operation.payload.sourceIdentity ??
     parseStagedUndoMove(operation.payload.undoMove)?.sourceIdentity;
+  return parseIdentity(value);
+}
+
+function payloadIdentity(
+  operation: StoredOperation,
+  key: string,
+): { dev: number; ino: number } | undefined {
+  return parseIdentity(operation.payload[key]);
+}
+
+function parseIdentity(
+  value: unknown,
+): { dev: number; ino: number } | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
   }
@@ -1471,6 +1485,37 @@ async function entryMatchesRevision(
   );
 }
 
+async function entryMatchesPurgeRevision(
+  operation: StoredOperation,
+  state: EntryState,
+  path: string,
+): Promise<boolean> {
+  if (!operation.intendedRevision) return false;
+  if (
+    operation.payload.purgeRevisionScheme === "trash-tree-v1" &&
+    state.kind === "directory"
+  ) {
+    return (
+      (await trashDirectoryRevision(path)).revision ===
+      operation.intendedRevision
+    );
+  }
+  return entryMatchesRevision(state, path, operation.intendedRevision);
+}
+
+async function trashEntryMatches(
+  operation: StoredOperation,
+  state: EntryState,
+  path: string,
+): Promise<boolean> {
+  const identity = sourceIdentity(operation);
+  if (identity && !entryMatchesIdentity(state, identity)) return false;
+  if (operation.intendedRevision) {
+    return entryMatchesRevision(state, path, operation.intendedRevision);
+  }
+  return state.kind === "directory";
+}
+
 function entryMatchesIdentity(
   state: EntryState,
   identity: { dev: number; ino: number },
@@ -1602,7 +1647,9 @@ async function recoverTrash(
           return;
         }
         await renameNoReplaceAndSync(sourcePath, tombstone, {
-          expectedRevision: operation.intendedRevision,
+          expectedRevision: source.kind === "file" ? copiedRevision : undefined,
+          expectedTreeRevision:
+            source.kind === "directory" ? copiedRevision : undefined,
           expectedSource: identity,
         });
         source = { kind: "missing" };
@@ -1696,7 +1743,10 @@ async function recoverTrash(
     markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  if (source.kind === "missing" && matchesIntended(destination, operation)) {
+  if (
+    source.kind === "missing" &&
+    (await trashEntryMatches(operation, destination, destinationPath))
+  ) {
     finalize(coordinator, operation);
     report.finalized.push(operation.operationId);
     return;
@@ -1704,7 +1754,7 @@ async function recoverTrash(
   const identity = sourceIdentity(operation);
   if (
     destination.kind !== "missing" ||
-    !matchesSource(source, operation) ||
+    !(await trashEntryMatches(operation, source, sourcePath)) ||
     !identity
   ) {
     markRecoveryConflict(coordinator, operation, report);
@@ -1712,7 +1762,10 @@ async function recoverTrash(
   }
   try {
     await renameNoReplaceAndSync(sourcePath, destinationPath, {
-      expectedRevision: operation.intendedRevision,
+      expectedRevision:
+        source.kind === "file" ? operation.intendedRevision : undefined,
+      expectedTreeRevision:
+        source.kind === "directory" ? operation.intendedRevision : undefined,
       expectedSource: identity,
     });
   } catch (error) {
@@ -1729,6 +1782,317 @@ async function recoverTrash(
   }
   finalize(coordinator, operation);
   report.retried.push(operation.operationId);
+}
+
+async function recoverRestore(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  if (
+    !operation.destinationPath ||
+    !operation.trashPath ||
+    !operation.intendedRevision
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  const sourcePath = await statePath(
+    coordinator.stateRoot,
+    operation.trashPath,
+  );
+  const destinationPath = await resolveVaultPath(
+    coordinator.vaultRoot,
+    operation.destinationPath,
+  );
+  const identity = sourceIdentity(operation);
+  if (!identity) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  let [source, destination] = await Promise.all([
+    entryState(sourcePath),
+    entryState(destinationPath),
+  ]);
+  const sourceMatches =
+    entryMatchesIdentity(source, identity) &&
+    (await entryMatchesRevision(
+      source,
+      sourcePath,
+      operation.intendedRevision,
+    ));
+  const destinationMatches =
+    entryMatchesIdentity(destination, identity) &&
+    (await entryMatchesRevision(
+      destination,
+      destinationPath,
+      operation.intendedRevision,
+    ));
+  let phase = operation.payload.restorePhase;
+  if (phase === "move_pending") {
+    if (source.kind === "missing" && destinationMatches) {
+      finalize(coordinator, operation);
+      report.finalized.push(operation.operationId);
+      return;
+    }
+    if (!sourceMatches || destination.kind !== "missing") {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    try {
+      await renameNoReplaceAndSync(sourcePath, destinationPath, {
+        expectedRevision:
+          source.kind === "file" ? operation.intendedRevision : undefined,
+        expectedTreeRevision:
+          source.kind === "directory" ? operation.intendedRevision : undefined,
+        expectedSource: identity,
+      });
+    } catch (error) {
+      if (
+        ["EEXIST", "EXDEV"].includes(
+          (error as NodeJS.ErrnoException).code ?? "",
+        ) ||
+        error instanceof AtomicPathChangedError
+      ) {
+        markRecoveryConflict(coordinator, operation, report);
+        return;
+      }
+      throw error;
+    }
+    finalize(coordinator, operation);
+    report.retried.push(operation.operationId);
+    return;
+  }
+
+  if (phase === "copy_pending" || phase === "copy_in_progress") {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  if (
+    phase !== "copy_ready" &&
+    phase !== "source_staged" &&
+    phase !== "purge_in_progress" &&
+    phase !== "source_removed"
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  const copiedRevision = operation.payload.copiedRevision;
+  const destinationIdentity = payloadIdentity(operation, "destinationIdentity");
+  const destinationMatchesCopy =
+    operation.payload.destinationOwned === true &&
+    typeof copiedRevision === "string" &&
+    copiedRevision === operation.intendedRevision &&
+    !!destinationIdentity &&
+    entryMatchesIdentity(destination, destinationIdentity) &&
+    (await entryMatchesRevision(destination, destinationPath, copiedRevision));
+  if (!destinationMatchesCopy || !operation.tempPath) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  const tombstonePath = await statePath(
+    coordinator.stateRoot,
+    operation.tempPath,
+  );
+  if (
+    dirname(tombstonePath) !== dirname(sourcePath) ||
+    !basename(tombstonePath).startsWith(".slate-tmp-restore-")
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  let tombstone = await entryState(tombstonePath);
+  if (phase === "copy_ready") {
+    if (sourceMatches && tombstone.kind === "missing") {
+      await renameNoReplaceAndSync(sourcePath, tombstonePath, {
+        expectedRevision:
+          source.kind === "file" ? operation.intendedRevision : undefined,
+        expectedTreeRevision:
+          source.kind === "directory" ? operation.intendedRevision : undefined,
+        expectedSource: identity,
+      });
+      source = { kind: "missing" };
+      tombstone = await entryState(tombstonePath);
+    } else if (
+      !entryMatchesIdentity(tombstone, identity) ||
+      !(await entryMatchesRevision(
+        tombstone,
+        tombstonePath,
+        operation.intendedRevision,
+      ))
+    ) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      restorePhase: "source_staged",
+    });
+    phase = "source_staged";
+  }
+  if (phase === "source_staged") {
+    if (
+      !entryMatchesIdentity(tombstone, identity) ||
+      !(await entryMatchesRevision(
+        tombstone,
+        tombstonePath,
+        operation.intendedRevision,
+      ))
+    ) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      restorePhase: "purge_in_progress",
+    });
+    phase = "purge_in_progress";
+  }
+  if (phase === "purge_in_progress") {
+    tombstone = await entryState(tombstonePath);
+    if (
+      tombstone.kind !== "missing" &&
+      !entryMatchesIdentity(tombstone, identity)
+    ) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    if (tombstone.kind !== "missing") {
+      await rm(tombstonePath, { recursive: tombstone.kind === "directory" });
+      await syncDirectory(dirname(tombstonePath));
+    }
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      restorePhase: "source_removed",
+    });
+    phase = "source_removed";
+  }
+  if (phase !== "source_removed") {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  tombstone = await entryState(tombstonePath);
+  destination = await entryState(destinationPath);
+  if (
+    tombstone.kind !== "missing" ||
+    !entryMatchesIdentity(destination, destinationIdentity) ||
+    !(await entryMatchesRevision(
+      destination,
+      destinationPath,
+      operation.intendedRevision,
+    ))
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  finalize(coordinator, operation);
+  report.finalized.push(operation.operationId);
+}
+
+async function recoverPurge(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  if (
+    !operation.trashPath ||
+    !operation.tempPath ||
+    !operation.intendedRevision
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  const sourcePath = await statePath(
+    coordinator.stateRoot,
+    operation.trashPath,
+  );
+  const tombstonePath = await statePath(
+    coordinator.stateRoot,
+    operation.tempPath,
+  );
+  if (
+    dirname(sourcePath) !== dirname(tombstonePath) ||
+    !basename(tombstonePath).startsWith(".slate-tmp-purge-")
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  const identity = sourceIdentity(operation);
+  if (!identity) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  let [source, tombstone] = await Promise.all([
+    entryState(sourcePath),
+    entryState(tombstonePath),
+  ]);
+  let phase = operation.payload.purgePhase;
+  if (phase === "source_removed") {
+    if (
+      tombstone.kind !== "missing" ||
+      entryMatchesIdentity(source, identity)
+    ) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    finalize(coordinator, operation);
+    report.finalized.push(operation.operationId);
+    return;
+  }
+  if (phase === "stage_pending") {
+    const sourceMatches =
+      entryMatchesIdentity(source, identity) &&
+      (await entryMatchesPurgeRevision(operation, source, sourcePath));
+    const tombstoneMatches =
+      entryMatchesIdentity(tombstone, identity) &&
+      (await entryMatchesPurgeRevision(operation, tombstone, tombstonePath));
+    if (sourceMatches && tombstone.kind === "missing") {
+      await renameNoReplaceAndSync(sourcePath, tombstonePath, {
+        expectedRevision:
+          source.kind === "file" ? operation.intendedRevision : undefined,
+        expectedTreeRevision:
+          source.kind === "directory" ? operation.intendedRevision : undefined,
+        expectedSource: identity,
+        treeRevision:
+          source.kind === "directory" &&
+          operation.payload.purgeRevisionScheme === "trash-tree-v1"
+            ? async (path) => (await trashDirectoryRevision(path)).revision
+            : undefined,
+      });
+      source = { kind: "missing" };
+      tombstone = await entryState(tombstonePath);
+    } else if (!tombstoneMatches || entryMatchesIdentity(source, identity)) {
+      markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      purgePhase: "purge_in_progress",
+    });
+    phase = "purge_in_progress";
+  }
+  if (phase !== "purge_in_progress") {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  tombstone = await entryState(tombstonePath);
+  if (
+    tombstone.kind !== "missing" &&
+    !entryMatchesIdentity(tombstone, identity)
+  ) {
+    markRecoveryConflict(coordinator, operation, report);
+    return;
+  }
+  if (tombstone.kind !== "missing") {
+    await rm(tombstonePath, { recursive: tombstone.kind === "directory" });
+    await syncDirectory(dirname(tombstonePath));
+  }
+  coordinator.ledger.updatePendingPayload(operation.operationId, {
+    ...operation.payload,
+    purgePhase: "source_removed",
+  });
+  finalize(coordinator, operation);
+  report.finalized.push(operation.operationId);
 }
 
 export async function recoverPendingChanges(
@@ -1764,6 +2128,14 @@ export async function recoverPendingChanges(
       }
       if (operation.kind === "trash") {
         await recoverTrash(coordinator, operation, report);
+        continue;
+      }
+      if (operation.kind === "restore") {
+        await recoverRestore(coordinator, operation, report);
+        continue;
+      }
+      if (operation.kind === "purge") {
+        await recoverPurge(coordinator, operation, report);
         continue;
       }
       if (operation.kind === "upload" && operation.payload.uploadReused) {

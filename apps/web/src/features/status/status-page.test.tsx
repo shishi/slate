@@ -39,7 +39,6 @@ const planned = [
   "link maintenance",
   "advanced Explorer operations",
   "symlink entries",
-  "Trash restore and manual purge",
   "asset management and attachments",
   "full-text bigram search",
   "regular-expression replace",
@@ -98,6 +97,7 @@ const availableWithLimitations = [
   "orphan asset detection",
   "references pane",
   "move link maintenance",
+  "Trash restore and manual purge",
 ] as const;
 
 const expectedByCategory = [

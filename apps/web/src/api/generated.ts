@@ -232,6 +232,8 @@ export const OperationResultKind = {
   undo: "undo",
   duplicate: "duplicate",
   trash: "trash",
+  restore: "restore",
+  purge: "purge",
   external: "external",
 } as const;
 
@@ -386,6 +388,57 @@ export interface TrashEntryRequest {
   path: string;
   /** @minLength 1 */
   baseRevision?: string;
+}
+
+export interface RestoreTrashRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minLength 1 */
+  trashId: string;
+  /** @minLength 1 */
+  baseRevision: string;
+  /** @minLength 1 */
+  destinationPath?: string;
+}
+
+export interface PurgeTrashRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minLength 1 */
+  trashId: string;
+  /** @minLength 1 */
+  baseRevision: string;
+}
+
+export type TrashListResponseItemsItemType =
+  (typeof TrashListResponseItemsItemType)[keyof typeof TrashListResponseItemsItemType];
+
+export const TrashListResponseItemsItemType = {
+  file: "file",
+  directory: "directory",
+  unsupported: "unsupported",
+} as const;
+
+export type TrashListResponseItemsItem = {
+  trashId: string;
+  originalPath?: string;
+  trashedAt?: string;
+  type: TrashListResponseItemsItemType;
+  /** @minimum 0 */
+  size?: number;
+  revision?: string;
+};
+
+export interface TrashListResponse {
+  items: TrashListResponseItemsItem[];
 }
 
 export interface UndoOperationRequest {
@@ -1649,6 +1702,265 @@ export const postApiV1OperationsTrash = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsTrashResponse;
+};
+
+export type postApiV1OperationsRestoreTrashResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsRestoreTrashResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsRestoreTrashResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsRestoreTrashResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsRestoreTrashResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsRestoreTrashResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsRestoreTrashResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsRestoreTrashResponseSuccess =
+  postApiV1OperationsRestoreTrashResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsRestoreTrashResponseError = (
+  | postApiV1OperationsRestoreTrashResponse400
+  | postApiV1OperationsRestoreTrashResponse403
+  | postApiV1OperationsRestoreTrashResponse404
+  | postApiV1OperationsRestoreTrashResponse409
+  | postApiV1OperationsRestoreTrashResponse500
+  | postApiV1OperationsRestoreTrashResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsRestoreTrashResponse =
+  | postApiV1OperationsRestoreTrashResponseSuccess
+  | postApiV1OperationsRestoreTrashResponseError;
+
+export const getPostApiV1OperationsRestoreTrashUrl = () => {
+  return `/api/v1/operations/restore-trash`;
+};
+
+export const postApiV1OperationsRestoreTrash = async (
+  restoreTrashRequest: RestoreTrashRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsRestoreTrashResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsRestoreTrashUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(restoreTrashRequest),
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsRestoreTrashResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsRestoreTrashResponse;
+};
+
+export type postApiV1OperationsPurgeTrashResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsPurgeTrashResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsPurgeTrashResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsPurgeTrashResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsPurgeTrashResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsPurgeTrashResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsPurgeTrashResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsPurgeTrashResponseSuccess =
+  postApiV1OperationsPurgeTrashResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsPurgeTrashResponseError = (
+  | postApiV1OperationsPurgeTrashResponse400
+  | postApiV1OperationsPurgeTrashResponse403
+  | postApiV1OperationsPurgeTrashResponse404
+  | postApiV1OperationsPurgeTrashResponse409
+  | postApiV1OperationsPurgeTrashResponse500
+  | postApiV1OperationsPurgeTrashResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsPurgeTrashResponse =
+  | postApiV1OperationsPurgeTrashResponseSuccess
+  | postApiV1OperationsPurgeTrashResponseError;
+
+export const getPostApiV1OperationsPurgeTrashUrl = () => {
+  return `/api/v1/operations/purge-trash`;
+};
+
+export const postApiV1OperationsPurgeTrash = async (
+  purgeTrashRequest: PurgeTrashRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsPurgeTrashResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsPurgeTrashUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(purgeTrashRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsPurgeTrashResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsPurgeTrashResponse;
+};
+
+export type getApiV1TrashResponse200 = {
+  data: TrashListResponse;
+  status: 200;
+};
+
+export type getApiV1TrashResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type getApiV1TrashResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type getApiV1TrashResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type getApiV1TrashResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type getApiV1TrashResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type getApiV1TrashResponseSuccess = getApiV1TrashResponse200 & {
+  headers: Headers;
+};
+export type getApiV1TrashResponseError = (
+  | getApiV1TrashResponse400
+  | getApiV1TrashResponse404
+  | getApiV1TrashResponse409
+  | getApiV1TrashResponse500
+  | getApiV1TrashResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1TrashResponse =
+  | getApiV1TrashResponseSuccess
+  | getApiV1TrashResponseError;
+
+export const getGetApiV1TrashUrl = () => {
+  return `/api/v1/trash`;
+};
+
+export const getApiV1Trash = async (
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1TrashResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1TrashUrl(), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1TrashResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1TrashResponse;
 };
 
 export type postApiV1OperationsUndoResponse200 = {

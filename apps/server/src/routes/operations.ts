@@ -87,6 +87,32 @@ const trashRequest = z
     baseRevision: z.string().min(1).optional(),
   })
   .openapi("TrashEntryRequest");
+const restoreTrashRequest = z
+  .object({
+    ...audit,
+    trashId: z.string().min(1),
+    baseRevision: z.string().min(1),
+    destinationPath: z.string().min(1).optional(),
+  })
+  .openapi("RestoreTrashRequest");
+const purgeTrashRequest = z
+  .object({
+    ...audit,
+    trashId: z.string().min(1),
+    baseRevision: z.string().min(1),
+  })
+  .openapi("PurgeTrashRequest");
+const trashItem = z.object({
+  trashId: z.string(),
+  originalPath: z.string().optional(),
+  trashedAt: z.string().datetime().optional(),
+  type: z.enum(["file", "directory", "unsupported"]),
+  size: z.number().int().nonnegative().optional(),
+  revision: z.string().optional(),
+});
+const trashListResponse = z
+  .object({ items: z.array(trashItem) })
+  .openapi("TrashListResponse");
 const undoRequest = z
   .object({
     ...audit,
@@ -105,6 +131,8 @@ const operationResponse = z
       "undo",
       "duplicate",
       "trash",
+      "restore",
+      "purge",
       "external",
     ]),
     path: z.string(),
@@ -263,6 +291,43 @@ const trashRoute = createRoute({
   },
   responses: responseDefinitions,
 });
+const restoreTrashRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/restore-trash",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: restoreTrashRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const purgeTrashRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/purge-trash",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: purgeTrashRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const trashListRoute = createRoute({
+  method: "get",
+  path: "/api/v1/trash",
+  responses: {
+    200: {
+      content: { "application/json": { schema: trashListResponse } },
+      description: "Physical Trash entries",
+    },
+    400: responseDefinitions[400],
+    404: responseDefinitions[404],
+    409: responseDefinitions[409],
+    500: responseDefinitions[500],
+    503: responseDefinitions[503],
+  },
+});
 const undoRoute = createRoute({
   method: "post",
   path: "/api/v1/operations/undo",
@@ -389,6 +454,19 @@ export function registerOperationRoutes(
     handle(context, coordinator, (service) =>
       service.trashEntry(context.req.valid("json")),
     ),
+  );
+  app.openapi(restoreTrashRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.restoreTrash(context.req.valid("json")),
+    ),
+  );
+  app.openapi(purgeTrashRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.purgeTrash(context.req.valid("json")),
+    ),
+  );
+  app.openapi(trashListRoute, (context) =>
+    handle(context, coordinator, (service) => service.listTrash()),
   );
   app.openapi(undoRoute, (context) =>
     handle(context, coordinator, (service) =>

@@ -19,9 +19,12 @@ import type {
   MovePreviewResponse,
   OperationResult,
   PostApiV1OperationsUploadParams,
+  PurgeTrashRequest,
+  RestoreTrashRequest,
   SaveTextRequest,
   ScanStatusResponse,
   TrashEntryRequest,
+  TrashListResponse,
   UndoOperationRequest,
   VaultFileResponse,
   VaultTreeResponse,
@@ -35,6 +38,7 @@ import {
   FileTree,
   type FileTreeOperation,
 } from "./features/explorer/file-tree";
+import { TrashPane } from "./features/explorer/trash-pane";
 import {
   htmlOutline,
   markdownOutline,
@@ -111,6 +115,9 @@ export type BrowserApi = {
   previewMove: (request: MovePreviewRequest) => Promise<MovePreviewResponse>;
   duplicateEntry: (request: DuplicateEntryRequest) => Promise<OperationResult>;
   trashEntry: (request: TrashEntryRequest) => Promise<OperationResult>;
+  listTrash: () => Promise<TrashListResponse>;
+  restoreTrash: (request: RestoreTrashRequest) => Promise<OperationResult>;
+  purgeTrash: (request: PurgeTrashRequest) => Promise<OperationResult>;
   undoOperation: (request: UndoOperationRequest) => Promise<OperationResult>;
 };
 
@@ -486,6 +493,7 @@ export function App({
     sourcePath: string;
   } | null>(null);
   const [explorerOpen, setExplorerOpen] = useState(false);
+  const [explorerView, setExplorerView] = useState<"files" | "trash">("files");
   const [tocOpen, setTocOpen] = useState(false);
   const [rightPaneView, setRightPaneView] = useState<RightPaneView>("toc");
   const [orphanRefreshPath, setOrphanRefreshPath] = useState<string | null>(
@@ -634,6 +642,7 @@ export function App({
   const refreshTree = useCallback(async () => {
     const nextTree = await api.getTree();
     setTree(nextTree);
+    return nextTree;
   }, [api]);
 
   const refreshScan = useCallback(async (): Promise<ScanStatusResponse> => {
@@ -2640,6 +2649,46 @@ export function App({
     switcherMode,
     toggleSourcePreview,
   ]);
+  const listTrashItems = useCallback(() => api.listTrash(), [api]);
+  const restoreTrashItem = useCallback(
+    (trashId: string, baseRevision: string, destinationPath?: string) =>
+      api.restoreTrash({
+        ...audit,
+        operationId: operationId(),
+        trashId,
+        baseRevision,
+        destinationPath,
+      }),
+    [api],
+  );
+  const purgeTrashItem = useCallback(
+    (trashId: string, baseRevision: string) =>
+      api.purgeTrash({
+        ...audit,
+        operationId: operationId(),
+        trashId,
+        baseRevision,
+      }),
+    [api],
+  );
+  const handleTrashRestored = useCallback(
+    (path: string) => {
+      void refreshTree()
+        .then((nextTree) => {
+          setExplorerView("files");
+          setNotice(`${path} を復元しました。`);
+          if (
+            nextTree.entries.some(
+              (entry) => entry.path === path && entry.type === "file",
+            )
+          ) {
+            void openFile(path);
+          }
+        })
+        .catch(() => setError("復元後のVaultを読み込めませんでした。"));
+    },
+    [openFile, refreshTree],
+  );
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
@@ -2897,26 +2946,48 @@ export function App({
           className={`explorer-panel ${explorerOpen ? "drawer-open" : ""} ${layoutState.explorerCollapsed ? "panel-collapsed" : ""}`}
         >
           <div className="panel-heading">
-            {!layoutState.explorerCollapsed ? <h2>Explorer</h2> : null}
-            <button
-              aria-expanded={!layoutState.explorerCollapsed}
-              aria-label={
-                layoutState.explorerCollapsed
-                  ? "Explorerを展開"
-                  : "Explorerを折りたたむ"
-              }
-              onClick={() =>
-                setLayoutState((current) => togglePanel(current, "explorer"))
-              }
-              title={
-                layoutState.explorerCollapsed
-                  ? "Explorerを展開"
-                  : "Explorerを折りたたむ"
-              }
-              type="button"
-            >
-              {layoutState.explorerCollapsed ? "›" : "‹"}
-            </button>
+            {!layoutState.explorerCollapsed ? (
+              <h2>{explorerView === "files" ? "Explorer" : "Trash"}</h2>
+            ) : null}
+            <div className="panel-heading-actions">
+              {!layoutState.explorerCollapsed ? (
+                <button
+                  aria-label={
+                    explorerView === "files" ? "Trashを開く" : "ファイルを表示"
+                  }
+                  onClick={() =>
+                    setExplorerView((current) =>
+                      current === "files" ? "trash" : "files",
+                    )
+                  }
+                  title={
+                    explorerView === "files" ? "Trashを開く" : "ファイルを表示"
+                  }
+                  type="button"
+                >
+                  {explorerView === "files" ? "♲" : "⌂"}
+                </button>
+              ) : null}
+              <button
+                aria-expanded={!layoutState.explorerCollapsed}
+                aria-label={
+                  layoutState.explorerCollapsed
+                    ? "Explorerを展開"
+                    : "Explorerを折りたたむ"
+                }
+                onClick={() =>
+                  setLayoutState((current) => togglePanel(current, "explorer"))
+                }
+                title={
+                  layoutState.explorerCollapsed
+                    ? "Explorerを展開"
+                    : "Explorerを折りたたむ"
+                }
+                type="button"
+              >
+                {layoutState.explorerCollapsed ? "›" : "‹"}
+              </button>
+            </div>
           </div>
           <input
             aria-label="Explorerへファイルをアップロード"
@@ -2935,7 +3006,7 @@ export function App({
             ref={explorerUploadInputRef}
             type="file"
           />
-          {!layoutState.explorerCollapsed ? (
+          {!layoutState.explorerCollapsed && explorerView === "files" ? (
             treeLoading ? (
               <p>ファイル一覧を読み込み中</p>
             ) : (
@@ -2951,6 +3022,14 @@ export function App({
                 showHidden
               />
             )
+          ) : null}
+          {!layoutState.explorerCollapsed && explorerView === "trash" ? (
+            <TrashPane
+              listTrash={listTrashItems}
+              onRestored={handleTrashRestored}
+              purgeTrash={purgeTrashItem}
+              restoreTrash={restoreTrashItem}
+            />
           ) : null}
           {!layoutState.explorerCollapsed ? (
             <hr

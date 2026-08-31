@@ -46,7 +46,9 @@ function operationResult(
     | "move"
     | "undo"
     | "duplicate"
-    | "trash",
+    | "trash"
+    | "restore"
+    | "purge",
   path: string,
   revision?: string,
   content?: string,
@@ -113,6 +115,15 @@ function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
       ),
     trashEntry: async (request) =>
       operationResult(request.operationId, "trash", request.path),
+    listTrash: async () => ({ items: [] }),
+    restoreTrash: async (request) =>
+      operationResult(
+        request.operationId,
+        "restore",
+        request.destinationPath ?? "restored.md",
+      ),
+    purgeTrash: async (request) =>
+      operationResult(request.operationId, "purge", request.trashId),
     undoOperation: async (request) =>
       operationResult(request.operationId, "undo", "restored.md"),
     ...overrides,
@@ -155,6 +166,64 @@ describe("App", () => {
     expect(
       screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
     ).toBeChecked();
+  });
+
+  test("opens Trash from the Explorer header and restores its selected item", async () => {
+    let restored = false;
+    const restoreTrash = vi.fn(async (request) => {
+      restored = true;
+      return operationResult(
+        request.operationId,
+        "restore",
+        request.destinationPath ?? "deleted.md",
+      );
+    });
+    const api = createApi({
+      getTree: async () => ({
+        entries: restored
+          ? [
+              ...tree.entries,
+              {
+                path: "deleted.md",
+                type: "file" as const,
+                hidden: false,
+              },
+            ]
+          : tree.entries,
+      }),
+      listTrash: async () => ({
+        items: [
+          {
+            trashId: "trash-deleted",
+            originalPath: "deleted.md",
+            type: "file",
+            revision: "revision-deleted",
+          },
+        ],
+      }),
+      restoreTrash,
+    });
+
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "Trashを開く" }));
+
+    expect(await screen.findByRole("heading", { name: "Trash" })).toBeVisible();
+    expect(screen.queryByRole("treeitem", { name: "note.md" })).toBeNull();
+    const restoreButton = screen.getByRole("button", {
+      name: "元の場所へ復元",
+    });
+    await waitFor(() => expect(restoreButton).toBeEnabled());
+    fireEvent.click(restoreButton);
+
+    await waitFor(() => expect(restoreTrash).toHaveBeenCalledOnce());
+    expect(restoreTrash).toHaveBeenCalledWith(
+      expect.objectContaining({ baseRevision: "revision-deleted" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Explorer" })).toBeVisible(),
+    );
+    expect(screen.getByRole("treeitem", { name: "deleted.md" })).toBeVisible();
   });
 
   test("persists ordered pinned tabs, the active file, recency, and source scroll", async () => {
