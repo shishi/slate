@@ -54,6 +54,8 @@ import {
   trashDirectoryRevision,
   writeAtomicFile,
 } from "./atomic-file";
+import { parseStoredBatchDuplicate } from "./batch-duplicate-operation";
+import { parseStoredBatchUpload } from "./batch-upload-operation";
 import {
   completedBatchMoveRevisions,
   parseStagedLinkMove,
@@ -66,7 +68,9 @@ import {
 import { parseStoredBatchTrash } from "./trash-operation";
 
 export type ChangeErrorCode =
+  | "batch_duplicate_partial"
   | "batch_move_partial"
+  | "batch_upload_partial"
   | "batch_trash_partial"
   | "batch_undo_partial"
   | "destination_exists"
@@ -116,6 +120,15 @@ export type UploadFileInput = AuditInput & {
   path: string;
   content: Uint8Array;
   deduplicate?: boolean;
+};
+
+export type BatchUploadItem = {
+  path: string;
+  content: Uint8Array;
+};
+
+export type BatchUploadInput = AuditInput & {
+  items: BatchUploadItem[];
 };
 
 export type CreateDirectoryInput = AuditInput & { path: string };
@@ -178,6 +191,15 @@ export type DuplicateEntryInput = AuditInput & {
   destinationPath: string;
 };
 
+export type BatchDuplicateItem = {
+  sourcePath: string;
+  destinationPath: string;
+};
+
+export type BatchDuplicateInput = AuditInput & {
+  items: BatchDuplicateItem[];
+};
+
 export type TrashEntryInput = AuditInput & {
   path: string;
   baseRevision?: string;
@@ -218,11 +240,13 @@ type MutationRequest =
   | { kind: "save"; input: SaveTextInput }
   | { kind: "create_file"; input: CreateFileInput }
   | { kind: "upload"; input: UploadFileInput }
+  | { kind: "batch_upload"; input: BatchUploadInput }
   | { kind: "create_directory"; input: CreateDirectoryInput }
   | { kind: "move"; input: MoveEntryInput }
   | { kind: "batch_move"; input: BatchMoveInput }
   | { kind: "undo"; input: UndoOperationInput }
   | { kind: "duplicate"; input: DuplicateEntryInput }
+  | { kind: "batch_duplicate"; input: BatchDuplicateInput }
   | { kind: "trash"; input: TrashEntryInput }
   | { kind: "batch_trash"; input: BatchTrashInput }
   | { kind: "restore"; input: RestoreTrashInput }
@@ -250,6 +274,8 @@ export type ChangeResult = Record<string, unknown> & {
     originalPath: string;
     revision: string;
   }>;
+  uploadedEntries?: Array<{ path: string; revision: string }>;
+  duplicatedEntries?: BatchDuplicateItem[];
 };
 
 type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
@@ -308,6 +334,8 @@ export type ChangeCoordinatorOptions = {
   writeFileTempSyncedBarrier?: () => Promise<void>;
   writeFileDestinationReplacedBarrier?: () => Promise<void>;
   uploadCommitBarrier?: () => Promise<void>;
+  batchUploadChildCompletedBarrier?: (index: number) => Promise<void>;
+  batchDuplicateChildCompletedBarrier?: (index: number) => Promise<void>;
   moveCommitBarrier?: () => Promise<void>;
   moveSourceCommitBarrier?: () => Promise<void>;
   moveAfterCommitBarrier?: () => Promise<void>;
@@ -418,6 +446,15 @@ function requestFingerprint(request: MutationRequest): string {
         ["deduplicate", "boolean", input.deduplicate !== false],
       );
       break;
+    case "batch_upload":
+      fields.push([
+        "items",
+        "string",
+        JSON.stringify(
+          input.items.map((item) => [item.path, hashBytes(item.content)]),
+        ),
+      ]);
+      break;
     case "create_directory":
       fields.push(["path", "string", input.path]);
       break;
@@ -443,6 +480,9 @@ function requestFingerprint(request: MutationRequest): string {
         ["sourcePath", "string", input.sourcePath],
         ["destinationPath", "string", input.destinationPath],
       );
+      break;
+    case "batch_duplicate":
+      fields.push(["items", "string", JSON.stringify(input.items)]);
       break;
     case "trash":
       fields.push(
@@ -676,6 +716,12 @@ export class ChangeCoordinator {
   private readonly writeFileTempSyncedBarrier?: () => Promise<void>;
   private readonly writeFileDestinationReplacedBarrier?: () => Promise<void>;
   private readonly uploadCommitBarrier?: () => Promise<void>;
+  private readonly batchUploadChildCompletedBarrier?: (
+    index: number,
+  ) => Promise<void>;
+  private readonly batchDuplicateChildCompletedBarrier?: (
+    index: number,
+  ) => Promise<void>;
   private readonly moveCommitBarrier?: () => Promise<void>;
   private readonly moveSourceCommitBarrier?: () => Promise<void>;
   private readonly moveAfterCommitBarrier?: () => Promise<void>;
@@ -725,6 +771,10 @@ export class ChangeCoordinator {
     this.writeFileDestinationReplacedBarrier =
       options.writeFileDestinationReplacedBarrier;
     this.uploadCommitBarrier = options.uploadCommitBarrier;
+    this.batchUploadChildCompletedBarrier =
+      options.batchUploadChildCompletedBarrier;
+    this.batchDuplicateChildCompletedBarrier =
+      options.batchDuplicateChildCompletedBarrier;
     this.moveCommitBarrier = options.moveCommitBarrier;
     this.moveSourceCommitBarrier = options.moveSourceCommitBarrier;
     this.moveAfterCommitBarrier = options.moveAfterCommitBarrier;
@@ -761,6 +811,10 @@ export class ChangeCoordinator {
 
   async uploadFile(input: UploadFileInput): Promise<ChangeResult> {
     return this.runMutation(() => this.uploadFileLocked(input));
+  }
+
+  async uploadFiles(input: BatchUploadInput): Promise<ChangeResult> {
+    return this.runMutation(() => this.uploadFilesLocked(input));
   }
 
   async createDirectory(input: CreateDirectoryInput): Promise<ChangeResult> {
@@ -851,6 +905,10 @@ export class ChangeCoordinator {
 
   async duplicateEntry(input: DuplicateEntryInput): Promise<ChangeResult> {
     return this.runMutation(() => this.duplicateEntryLocked(input));
+  }
+
+  async duplicateEntries(input: BatchDuplicateInput): Promise<ChangeResult> {
+    return this.runMutation(() => this.duplicateEntriesLocked(input));
   }
 
   async trashEntry(input: TrashEntryInput): Promise<ChangeResult> {
@@ -1033,6 +1091,7 @@ export class ChangeCoordinator {
 
   private async uploadFileLocked(
     input: UploadFileInput,
+    batchParentOperationId?: string,
   ): Promise<ChangeResult> {
     const fingerprint = requestFingerprint({ kind: "upload", input });
     const replay = this.replay(input.operationId, fingerprint);
@@ -1122,7 +1181,7 @@ export class ChangeCoordinator {
         intendedRevision,
         observedAt,
         requestFingerprint: fingerprint,
-        payload: { result, uploadReused: true },
+        payload: { result, uploadReused: true, batchParentOperationId },
       });
       this.ledger.complete(input.operationId, result, {
         path: existingPath,
@@ -1162,7 +1221,119 @@ export class ChangeCoordinator {
       destination: await resolveWriteSafePath(this.vaultRoot, path),
       replaceExisting: false,
       requestFingerprint: fingerprint,
+      payload: { batchParentOperationId },
     });
+  }
+
+  private async uploadFilesLocked(
+    input: BatchUploadInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "batch_upload", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    if (input.items.length === 0) {
+      throw new ChangeError("invalid_vault_path");
+    }
+    const childOperationIds = input.items.map(
+      (_, index) => `${input.operationId}:upload:${index}`,
+    );
+    for (const childOperationId of childOperationIds) {
+      this.assertNewOperation(childOperationId);
+    }
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "batch_upload",
+      path: input.items[0]?.path ?? "",
+      replayed: false,
+      warnings: [],
+      uploadedEntries: [],
+    };
+    const batchUpload = {
+      version: 1,
+      phase: "uploads_pending",
+      items: input.items.map((item) => ({
+        path: item.path,
+        revision: hashBytes(item.content),
+      })),
+      childOperationIds,
+      rollbackOperationIds: childOperationIds.map(
+        (_, index) => `${input.operationId}:rollback:${index}`,
+      ),
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "batch_upload",
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { result, batchUpload },
+    });
+    const completedChildOperationIds: string[] = [];
+    try {
+      for (const [index, item] of input.items.entries()) {
+        const child = await this.uploadFileLocked(
+          {
+            operationId: childOperationIds[index] ?? "",
+            actor: input.actor,
+            client: input.client,
+            path: item.path,
+            content: item.content,
+            deduplicate: false,
+          },
+          input.operationId,
+        );
+        completedChildOperationIds.push(child.operationId);
+        result.uploadedEntries?.push({
+          path: child.path,
+          revision: child.revision ?? "",
+        });
+        await this.batchUploadChildCompletedBarrier?.(index);
+      }
+    } catch (error) {
+      this.ledger.updatePendingPayload(input.operationId, {
+        result,
+        batchUpload: { ...batchUpload, phase: "rollback_pending" },
+      });
+      const failedChild = this.ledger.getOperation(
+        childOperationIds[completedChildOperationIds.length] ?? "",
+      );
+      let rolledBack =
+        !failedChild ||
+        failedChild.state === "rolled_back" ||
+        failedChild.state === "completed";
+      const rollbackTargets =
+        failedChild?.state === "completed"
+          ? [...completedChildOperationIds, failedChild.operationId]
+          : completedChildOperationIds;
+      for (const targetOperationId of [...rollbackTargets].reverse()) {
+        const index = childOperationIds.indexOf(targetOperationId);
+        try {
+          await this.undoOperationLocked(
+            {
+              operationId: `${input.operationId}:rollback:${index}`,
+              actor: input.actor,
+              client: input.client,
+              targetOperationId,
+            },
+            input.operationId,
+          );
+        } catch {
+          rolledBack = false;
+        }
+      }
+      if (rolledBack) {
+        this.ledger.markRolledBack(input.operationId);
+        return toChangeError(error);
+      }
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_upload_partial");
+    }
+    this.ledger.updatePendingPayload(input.operationId, {
+      result,
+      batchUpload: { ...batchUpload, phase: "uploads_complete" },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
   }
 
   private async moveEntriesLocked(
@@ -1655,6 +1826,12 @@ export class ChangeCoordinator {
     }
     if (target?.state === "completed" && target.kind === "batch_move") {
       return this.undoBatchMoveLocked(input, target, fingerprint);
+    }
+    if (target?.state === "completed" && target.kind === "batch_upload") {
+      return this.undoBatchUploadLocked(input, target, fingerprint);
+    }
+    if (target?.state === "completed" && target.kind === "batch_duplicate") {
+      return this.undoBatchDuplicateLocked(input, target, fingerprint);
     }
     if (target?.state === "completed" && target.kind === "batch_trash") {
       return this.undoBatchTrashLocked(input, target, fingerprint);
@@ -2206,6 +2383,233 @@ export class ChangeCoordinator {
       .map(([path, revision]) => ({ path, revision }));
     this.ledger.updatePendingPayload(input.operationId, {
       batchUndo: { ...batchUndo, phase: "undos_complete", result },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async undoBatchDuplicateLocked(
+    input: UndoOperationInput,
+    target: StoredOperation,
+    fingerprint: string,
+  ): Promise<ChangeResult> {
+    const batch = parseStoredBatchDuplicate(target.payload.batchDuplicate);
+    if (batch?.phase !== "duplicates_complete") {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const childTargets = batch.childOperationIds.map((id) =>
+      this.ledger.getOperation(id),
+    );
+    if (
+      new Set(batch.childOperationIds).size !==
+        batch.childOperationIds.length ||
+      childTargets.some(
+        (child, index) =>
+          child?.state !== "completed" ||
+          child.kind !== "duplicate" ||
+          child.payload.batchParentOperationId !== target.operationId ||
+          child.sourcePath !== batch.items[index]?.sourcePath ||
+          child.destinationPath !== batch.items[index]?.destinationPath,
+      )
+    ) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const childUndoOperationIds = batch.childOperationIds.map(
+      (_, index) => `${input.operationId}:undo:${index}`,
+    );
+    for (const [index, child] of childTargets.entries()) {
+      const operation = child as StoredOperation;
+      const path = operation.destinationPath;
+      const revision =
+        typeof operation.result?.revision === "string"
+          ? operation.result.revision
+          : typeof operation.payload.duplicateTreeRevision === "string"
+            ? operation.payload.duplicateTreeRevision
+            : undefined;
+      if (!path || !revision) {
+        throw new ChangeError("operation_not_undoable");
+      }
+      const absolute = await this.resolveExisting(path);
+      const status = await lstat(absolute);
+      const currentRevision = status.isFile()
+        ? await hashFile(absolute)
+        : status.isDirectory()
+          ? await directoryTreeRevision(absolute)
+          : undefined;
+      if (!currentRevision || currentRevision !== revision) {
+        throw new ChangeError("revision_conflict");
+      }
+      this.assertNewOperation(childUndoOperationIds[index] ?? "");
+      this.assertNewOperation(`${childUndoOperationIds[index]}:inverse`);
+    }
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "undo",
+      path: batch.items[0]?.destinationPath ?? "",
+      undoneOperationId: target.operationId,
+      replayed: false,
+      warnings: [],
+    };
+    const batchUndo: StoredBatchUndo = {
+      phase: "undos_pending",
+      targetOperationId: target.operationId,
+      childTargetOperationIds: batch.childOperationIds,
+      childUndoOperationIds,
+      result,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "undo",
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { batchUndo: { ...batchUndo, version: 1 } },
+    });
+    const warnings = new Set<string>();
+    try {
+      for (let index = childTargets.length - 1; index >= 0; index -= 1) {
+        const child = childTargets[index] as StoredOperation;
+        const childResult = await this.undoOperationLocked(
+          {
+            operationId: childUndoOperationIds[index] ?? "",
+            actor: input.actor,
+            client: input.client,
+            targetOperationId: child.operationId,
+          },
+          target.operationId,
+        );
+        for (const warning of childResult.warnings) warnings.add(warning);
+        await this.batchUndoChildCompletedBarrier?.(index);
+      }
+    } catch {
+      this.ledger.updatePendingPayload(input.operationId, {
+        batchUndo: {
+          ...batchUndo,
+          version: 1,
+          phase: "rollback_pending",
+        },
+      });
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_undo_partial");
+    }
+    result.warnings = [...warnings];
+    this.ledger.updatePendingPayload(input.operationId, {
+      batchUndo: {
+        ...batchUndo,
+        version: 1,
+        phase: "undos_complete",
+        result,
+      },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async undoBatchUploadLocked(
+    input: UndoOperationInput,
+    target: StoredOperation,
+    fingerprint: string,
+  ): Promise<ChangeResult> {
+    const batch = parseStoredBatchUpload(target.payload.batchUpload);
+    if (batch?.phase !== "uploads_complete") {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const childTargets = batch.childOperationIds.map((id) =>
+      this.ledger.getOperation(id),
+    );
+    if (
+      new Set(batch.childOperationIds).size !==
+        batch.childOperationIds.length ||
+      childTargets.some(
+        (child, index) =>
+          child?.state !== "completed" ||
+          child.kind !== "upload" ||
+          child.payload.uploadReused === true ||
+          child.payload.batchParentOperationId !== target.operationId ||
+          child.sourcePath !== batch.items[index]?.path ||
+          child.intendedRevision !== batch.items[index]?.revision,
+      )
+    ) {
+      throw new ChangeError("operation_not_undoable");
+    }
+    const childUndoOperationIds = batch.childOperationIds.map(
+      (_, index) => `${input.operationId}:undo:${index}`,
+    );
+    for (const [index, child] of childTargets.entries()) {
+      const operation = child as StoredOperation;
+      const path = operation.destinationPath;
+      const revision = operation.result?.revision;
+      if (
+        typeof path !== "string" ||
+        typeof revision !== "string" ||
+        revision !== batch.items[index]?.revision
+      ) {
+        throw new ChangeError("operation_not_undoable");
+      }
+      const absolute = await this.resolveExisting(path);
+      const status = await lstat(absolute);
+      if (!status.isFile() || (await hashFile(absolute)) !== revision) {
+        throw new ChangeError("revision_conflict");
+      }
+      this.assertNewOperation(childUndoOperationIds[index] ?? "");
+      this.assertNewOperation(`${childUndoOperationIds[index]}:inverse`);
+    }
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "undo",
+      path: batch.items[0]?.path ?? "",
+      undoneOperationId: target.operationId,
+      replayed: false,
+      warnings: [],
+    };
+    const batchUndo: StoredBatchUndo = {
+      phase: "undos_pending",
+      targetOperationId: target.operationId,
+      childTargetOperationIds: batch.childOperationIds,
+      childUndoOperationIds,
+      result,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "undo",
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { batchUndo: { ...batchUndo, version: 1 } },
+    });
+    const warnings = new Set<string>();
+    try {
+      for (let index = childTargets.length - 1; index >= 0; index -= 1) {
+        const child = childTargets[index] as StoredOperation;
+        const childResult = await this.undoOperationLocked(
+          {
+            operationId: childUndoOperationIds[index] ?? "",
+            actor: input.actor,
+            client: input.client,
+            targetOperationId: child.operationId,
+          },
+          target.operationId,
+        );
+        for (const warning of childResult.warnings) warnings.add(warning);
+        await this.batchUndoChildCompletedBarrier?.(index);
+      }
+    } catch {
+      this.ledger.updatePendingPayload(input.operationId, {
+        batchUndo: {
+          ...batchUndo,
+          version: 1,
+          phase: "rollback_pending",
+        },
+      });
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_undo_partial");
+    }
+    result.warnings = [...warnings];
+    this.ledger.updatePendingPayload(input.operationId, {
+      batchUndo: {
+        ...batchUndo,
+        version: 1,
+        phase: "undos_complete",
+        result,
+      },
     });
     this.ledger.complete(input.operationId, result);
     return result;
@@ -3110,8 +3514,147 @@ export class ChangeCoordinator {
     }
   }
 
+  private async duplicateEntriesLocked(
+    input: BatchDuplicateInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "batch_duplicate", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    if (input.items.length === 0) {
+      throw new ChangeError("invalid_vault_path");
+    }
+    const items = input.items.map((item) => ({
+      sourcePath: validateMutationPath(item.sourcePath),
+      destinationPath: validateMutationPath(item.destinationPath),
+    }));
+    for (const [index, item] of items.entries()) {
+      for (const [otherIndex, other] of items.entries()) {
+        if (index === otherIndex) continue;
+        if (
+          item.sourcePath === other.sourcePath ||
+          item.destinationPath.toLocaleLowerCase("en-US") ===
+            other.destinationPath.toLocaleLowerCase("en-US") ||
+          isStrictDescendant(item.sourcePath, other.sourcePath) ||
+          isStrictDescendant(other.sourcePath, item.sourcePath) ||
+          isStrictDescendant(item.destinationPath, other.destinationPath) ||
+          isStrictDescendant(other.destinationPath, item.destinationPath)
+        ) {
+          throw new ChangeError("invalid_vault_path");
+        }
+      }
+      const source = await this.resolveExisting(item.sourcePath);
+      const status = await lstat(source);
+      if (!status.isFile() && !status.isDirectory()) {
+        throw new ChangeError("unsupported_entry_type");
+      }
+      if (
+        status.isDirectory() &&
+        isStrictDescendant(item.destinationPath, item.sourcePath)
+      ) {
+        throw new ChangeError("invalid_vault_path");
+      }
+      await this.resolveNewDestination(item.destinationPath);
+    }
+    const childOperationIds = items.map(
+      (_, index) => `${input.operationId}:duplicate:${index}`,
+    );
+    const rollbackOperationIds = items.map(
+      (_, index) => `${input.operationId}:rollback:${index}`,
+    );
+    for (const operationId of [...childOperationIds, ...rollbackOperationIds]) {
+      this.assertNewOperation(operationId);
+    }
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "batch_duplicate",
+      path: items[0]?.destinationPath ?? "",
+      replayed: false,
+      warnings: [],
+      duplicatedEntries: items,
+    };
+    const batchDuplicate = {
+      version: 1,
+      phase: "duplicates_pending",
+      items,
+      childOperationIds,
+      rollbackOperationIds,
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "batch_duplicate",
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { result, batchDuplicate },
+    });
+    const completed: string[] = [];
+    const warnings = new Set<string>();
+    try {
+      for (const [index, item] of items.entries()) {
+        const child = await this.duplicateEntryLocked(
+          {
+            operationId: childOperationIds[index] ?? "",
+            actor: input.actor,
+            client: input.client,
+            ...item,
+          },
+          input.operationId,
+        );
+        completed.push(child.operationId);
+        for (const warning of child.warnings) warnings.add(warning);
+        await this.batchDuplicateChildCompletedBarrier?.(index);
+      }
+    } catch (error) {
+      this.ledger.updatePendingPayload(input.operationId, {
+        result,
+        batchDuplicate: { ...batchDuplicate, phase: "rollback_pending" },
+      });
+      const failedChild = this.ledger.getOperation(
+        childOperationIds[completed.length] ?? "",
+      );
+      let rolledBack =
+        !failedChild ||
+        failedChild.state === "rolled_back" ||
+        failedChild.state === "completed";
+      const rollbackTargets =
+        failedChild?.state === "completed"
+          ? [...completed, failedChild.operationId]
+          : completed;
+      for (const targetOperationId of [...rollbackTargets].reverse()) {
+        const index = childOperationIds.indexOf(targetOperationId);
+        try {
+          await this.undoOperationLocked(
+            {
+              operationId: rollbackOperationIds[index] ?? "",
+              actor: input.actor,
+              client: input.client,
+              targetOperationId,
+            },
+            input.operationId,
+          );
+        } catch {
+          rolledBack = false;
+        }
+      }
+      if (rolledBack) {
+        this.ledger.markRolledBack(input.operationId);
+        return toChangeError(error);
+      }
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_duplicate_partial");
+    }
+    result.warnings = [...warnings];
+    this.ledger.updatePendingPayload(input.operationId, {
+      result,
+      batchDuplicate: { ...batchDuplicate, phase: "duplicates_complete" },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
   private async duplicateEntryLocked(
     input: DuplicateEntryInput,
+    batchParentOperationId?: string,
   ): Promise<ChangeResult> {
     const fingerprint = requestFingerprint({ kind: "duplicate", input });
     const replay = this.replay(input.operationId, fingerprint);
@@ -3131,6 +3674,7 @@ export class ChangeCoordinator {
         sourcePath,
         destinationPath,
         requestFingerprint: fingerprint,
+        batchParentOperationId,
       });
     }
     if (!sourceStatus.isFile()) {
@@ -3191,6 +3735,7 @@ export class ChangeCoordinator {
       observedAt,
       destination,
       requestFingerprint: fingerprint,
+      payload: { batchParentOperationId },
     });
   }
 
@@ -3200,6 +3745,7 @@ export class ChangeCoordinator {
     sourcePath: string;
     destinationPath: string;
     requestFingerprint: string;
+    batchParentOperationId?: string;
   }): Promise<ChangeResult> {
     const destination = await this.resolveNewDestination(
       options.destinationPath,
@@ -3218,6 +3764,9 @@ export class ChangeCoordinator {
       duplicatePhase: "copy_pending",
       destinationOwned: false,
       result,
+      ...(options.batchParentOperationId
+        ? { batchParentOperationId: options.batchParentOperationId }
+        : {}),
     };
     this.ledger.recordPending({
       ...options.input,
@@ -3242,6 +3791,9 @@ export class ChangeCoordinator {
             duplicatePhase: "final_copy",
             destinationOwned: true,
             result,
+            ...(options.batchParentOperationId
+              ? { batchParentOperationId: options.batchParentOperationId }
+              : {}),
           });
           await this.duplicateDestinationOwnedBarrier?.();
         },
@@ -3275,6 +3827,9 @@ export class ChangeCoordinator {
         duplicateTreeRevision: treeRevision,
         destinationOwned: true,
         result,
+        ...(options.batchParentOperationId
+          ? { batchParentOperationId: options.batchParentOperationId }
+          : {}),
       });
     } catch (error) {
       if (destinationOwned) {
@@ -4113,6 +4668,12 @@ export class ChangeCoordinator {
       throw new ChangeError("operation_id_conflict");
     }
     if (operation.state === "conflict") {
+      if (operation.kind === "batch_duplicate") {
+        throw new ChangeError("batch_duplicate_partial");
+      }
+      if (operation.kind === "batch_upload") {
+        throw new ChangeError("batch_upload_partial");
+      }
       if (operation.kind === "batch_move") {
         throw new ChangeError("batch_move_partial");
       }
@@ -4254,6 +4815,7 @@ export class ChangeCoordinator {
     destination?: string;
     replaceExisting?: boolean;
     requestFingerprint: string;
+    payload?: Record<string, unknown>;
   }): Promise<ChangeResult> {
     const destination =
       options.destination ??
@@ -4285,7 +4847,7 @@ export class ChangeCoordinator {
       client: options.input.client,
       observedAt,
       requestFingerprint: options.requestFingerprint,
-      payload: { result },
+      payload: { ...options.payload, result },
     });
     let written: Awaited<ReturnType<typeof writeAtomicFile>>;
     try {

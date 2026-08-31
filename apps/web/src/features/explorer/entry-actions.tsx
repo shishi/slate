@@ -112,6 +112,24 @@ export function EntryActions({
       {multiple ? (
         <>
           <button
+            onClick={() => choose({ kind: "cut", sourcePaths: operationPaths })}
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            選択項目を切り取り
+          </button>
+          <button
+            onClick={() =>
+              choose({ kind: "copy", sourcePaths: operationPaths })
+            }
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            選択項目をコピー
+          </button>
+          <button
             onClick={() =>
               choose({ kind: "batch_move", sourcePaths: operationPaths })
             }
@@ -214,7 +232,7 @@ export function EntryActions({
             複製
           </button>
           <button
-            onClick={() => choose({ kind: "cut", sourcePath: entry.path })}
+            onClick={() => choose({ kind: "cut", sourcePaths: [entry.path] })}
             role="menuitem"
             tabIndex={-1}
             type="button"
@@ -222,7 +240,7 @@ export function EntryActions({
             切り取り
           </button>
           <button
-            onClick={() => choose({ kind: "copy", sourcePath: entry.path })}
+            onClick={() => choose({ kind: "copy", sourcePaths: [entry.path] })}
             role="menuitem"
             tabIndex={-1}
             type="button"

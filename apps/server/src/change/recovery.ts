@@ -19,6 +19,8 @@ import {
   trashDirectoryRevision,
   writeAtomicFile,
 } from "./atomic-file";
+import { parseStoredBatchDuplicate } from "./batch-duplicate-operation";
+import { parseStoredBatchUpload } from "./batch-upload-operation";
 import type { ChangeCoordinator, ChangeResult } from "./change-coordinator";
 import {
   completedBatchMoveRevisions,
@@ -2492,6 +2494,202 @@ async function recoverBatchTrash(
   }
 }
 
+async function recoverBatchUpload(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const batch = parseStoredBatchUpload(operation.payload.batchUpload);
+  if (!batch) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const children = batch.childOperationIds.map((id) =>
+    coordinator.ledger.getOperation(id),
+  );
+  if (
+    new Set(batch.childOperationIds).size !== batch.childOperationIds.length ||
+    children.some(
+      (child, index) =>
+        child !== undefined &&
+        (child.kind !== "upload" ||
+          child.payload.batchParentOperationId !== operation.operationId ||
+          child.sourcePath !== batch.items[index]?.path ||
+          child.intendedRevision !== batch.items[index]?.revision),
+    )
+  ) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  if (
+    batch.phase !== "rollback_pending" &&
+    children.every((child) => child?.state === "completed")
+  ) {
+    const uploadedEntries = children.map((child, index) => {
+      const path = child?.result?.path;
+      const revision = child?.result?.revision;
+      return typeof path === "string" &&
+        typeof revision === "string" &&
+        revision === batch.items[index]?.revision
+        ? { path, revision }
+        : undefined;
+    });
+    if (uploadedEntries.some((entry) => !entry)) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+    const payload = {
+      ...operation.payload,
+      result: {
+        ...resultFor(operation),
+        uploadedEntries,
+      },
+      batchUpload: { ...batch, version: 1, phase: "uploads_complete" },
+    };
+    coordinator.ledger.updatePendingPayload(operation.operationId, payload);
+    finalize(coordinator, { ...operation, payload });
+    report.finalized.push(operation.operationId);
+    return;
+  }
+  if (batch.phase !== "rollback_pending") {
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      batchUpload: { ...batch, version: 1, phase: "rollback_pending" },
+    });
+  }
+  let rollbackFailed = children.some(
+    (child) => child?.state === "pending" || child?.state === "conflict",
+  );
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index];
+    if (!child || child.state === "rolled_back") continue;
+    if (child.state !== "completed") continue;
+    const rollbackOperationId = batch.rollbackOperationIds[index] ?? "";
+    const rollback = coordinator.ledger.getOperation(rollbackOperationId);
+    if (rollback?.state === "completed") continue;
+    if (rollback) {
+      rollbackFailed = true;
+      continue;
+    }
+    try {
+      await coordinator.undoBatchChild(
+        {
+          operationId: rollbackOperationId,
+          actor: operation.actor,
+          client: operation.client,
+          targetOperationId: child.operationId,
+        },
+        operation.operationId,
+      );
+    } catch {
+      rollbackFailed = true;
+    }
+  }
+  if (rollbackFailed) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+  } else {
+    coordinator.ledger.markRolledBack(operation.operationId);
+    report.rolledBack.push(operation.operationId);
+  }
+}
+
+async function recoverBatchDuplicate(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const batch = parseStoredBatchDuplicate(operation.payload.batchDuplicate);
+  if (!batch) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const children = batch.childOperationIds.map((id) =>
+    coordinator.ledger.getOperation(id),
+  );
+  if (
+    new Set(batch.childOperationIds).size !== batch.childOperationIds.length ||
+    children.some(
+      (child, index) =>
+        child !== undefined &&
+        (child.kind !== "duplicate" ||
+          child.payload.batchParentOperationId !== operation.operationId ||
+          child.sourcePath !== batch.items[index]?.sourcePath ||
+          child.destinationPath !== batch.items[index]?.destinationPath),
+    )
+  ) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  if (
+    batch.phase !== "rollback_pending" &&
+    children.every((child) => child?.state === "completed")
+  ) {
+    const payload = {
+      ...operation.payload,
+      result: {
+        ...resultFor(operation),
+        duplicatedEntries: batch.items,
+      },
+      batchDuplicate: {
+        ...batch,
+        version: 1,
+        phase: "duplicates_complete",
+      },
+    };
+    coordinator.ledger.updatePendingPayload(operation.operationId, payload);
+    finalize(coordinator, { ...operation, payload });
+    report.finalized.push(operation.operationId);
+    return;
+  }
+  if (batch.phase !== "rollback_pending") {
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      batchDuplicate: { ...batch, version: 1, phase: "rollback_pending" },
+    });
+  }
+  let rollbackFailed = children.some(
+    (child) => child?.state === "pending" || child?.state === "conflict",
+  );
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index];
+    if (!child || child.state === "rolled_back") continue;
+    if (child.state !== "completed") continue;
+    const rollbackOperationId = batch.rollbackOperationIds[index] ?? "";
+    const rollback = coordinator.ledger.getOperation(rollbackOperationId);
+    if (rollback?.state === "completed") continue;
+    if (rollback) {
+      rollbackFailed = true;
+      continue;
+    }
+    try {
+      await coordinator.undoBatchChild(
+        {
+          operationId: rollbackOperationId,
+          actor: operation.actor,
+          client: operation.client,
+          targetOperationId: child.operationId,
+        },
+        operation.operationId,
+      );
+    } catch {
+      rollbackFailed = true;
+    }
+  }
+  if (rollbackFailed) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+  } else {
+    coordinator.ledger.markRolledBack(operation.operationId);
+    report.rolledBack.push(operation.operationId);
+  }
+}
+
 async function recoverBatchUndo(
   coordinator: ChangeCoordinator,
   operation: StoredOperation,
@@ -2640,11 +2838,13 @@ export async function recoverPendingChanges(
     if (parseStoredBatchUndo(operation.payload.batchUndo)) return 2;
     if (
       operation.kind === "batch_move" ||
-      operation.kind === "batch_trash" ||
-      parseStoredOperationUndo(operation.payload.operationUndo)
+      operation.kind === "batch_duplicate" ||
+      operation.kind === "batch_upload" ||
+      operation.kind === "batch_trash"
     ) {
-      return 1;
+      return 2;
     }
+    if (parseStoredOperationUndo(operation.payload.operationUndo)) return 1;
     return 0;
   };
   const pending = coordinator.ledger
@@ -2654,6 +2854,14 @@ export async function recoverPendingChanges(
     try {
       if (operation.kind === "batch_move") {
         await recoverBatchMove(coordinator, operation, report);
+        continue;
+      }
+      if (operation.kind === "batch_duplicate") {
+        await recoverBatchDuplicate(coordinator, operation, report);
+        continue;
+      }
+      if (operation.kind === "batch_upload") {
+        await recoverBatchUpload(coordinator, operation, report);
         continue;
       }
       if (operation.kind === "batch_trash") {

@@ -9,6 +9,7 @@ import {
   postApiV1OperationsCreateDirectory,
   postApiV1OperationsCreateFile,
   postApiV1OperationsDuplicate,
+  postApiV1OperationsDuplicateBatch,
   postApiV1OperationsMove,
   postApiV1OperationsMoveBatch,
   postApiV1OperationsMoveBatchPreview,
@@ -94,6 +95,17 @@ export const browserApi: BrowserApi = {
       ),
       200,
     ),
+  uploadFiles: async ({ files, ...request }) => {
+    const query = new URLSearchParams(request);
+    const form = new FormData();
+    for (const file of files) form.append("files", file);
+    const response = await networkFetch(
+      `/api/v1/operations/upload-batch?${query.toString()}`,
+      { ...sameOrigin, method: "POST", body: form },
+    );
+    const data = await response.json();
+    return unwrap({ data, status: response.status }, 200);
+  },
   createDirectory: async (request) =>
     unwrap(await postApiV1OperationsCreateDirectory(request, sameOrigin), 200),
   moveEntry: async (request) =>
@@ -122,6 +134,15 @@ export const browserApi: BrowserApi = {
     ),
   duplicateEntry: async (request) =>
     unwrap(await postApiV1OperationsDuplicate(request, sameOrigin), 200),
+  duplicateEntries: async (request) =>
+    unwrap(
+      await postApiV1OperationsDuplicateBatch(
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
   trashEntry: async (request) =>
     unwrap(await postApiV1OperationsTrash(request, sameOrigin), 200),
   trashEntries: async (request) =>

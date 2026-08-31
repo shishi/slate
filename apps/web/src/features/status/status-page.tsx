@@ -24,7 +24,7 @@ const available: readonly Capability[] = [
   {
     label: "Explorer batch operations",
     description:
-      "キーボード・タッチ対応の複数選択、一括移動、一括ダウンロード、一括移動の操作単位Undo",
+      "キーボード・タッチ対応の複数選択、一括移動、一括コピー・切り取り貼り付け、一括ダウンロード、複数アップロードの操作単位Undo",
   },
   {
     label: "hidden-file default setting",
@@ -171,7 +171,7 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "recoverable file Undo",
     description:
-      "作成、複製、Explorer新規アップロード、単一Trash、復元と一括Trashを、対象が変わっていない場合だけ元に戻す。操作種別と対象パスを表示し、複数アップロードは最後の1項目だけ対象",
+      "作成、単一・一括複製、Explorer単一・複数アップロード、単一Trash、復元と一括Trashを、対象が変わっていない場合だけ元に戻す。複数項目の作成処理は1操作として扱い、作成途中の失敗は補償する。Undo中に外部変更で一部だけ処理できた場合は上書きせず部分競合にする",
   },
   {
     label: "Trash restore and manual purge",
@@ -189,10 +189,6 @@ const planned: readonly Capability[] = [
   {
     label: "link maintenance",
     description: "外部変更で壊れたリンクの修復候補と確認付き一括修復",
-  },
-  {
-    label: "aggregate upload and paste Undo",
-    description: "複数アップロードと複数項目の貼り付けを1操作として元に戻す",
   },
   {
     label: "symlink entries",

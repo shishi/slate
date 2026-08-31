@@ -38,7 +38,6 @@ const available = [
 
 const planned = [
   "link maintenance",
-  "aggregate upload and paste Undo",
   "symlink entries",
   "asset management and attachments",
   "full-text bigram search",
@@ -172,7 +171,7 @@ describe("StatusPage", () => {
       .getByText("recoverable file Undo")
       .closest("li");
     expect(fileUndo).toHaveTextContent(
-      "作成、複製、Explorer新規アップロード、単一Trash、復元と一括Trashを、対象が変わっていない場合だけ元に戻す。操作種別と対象パスを表示し、複数アップロードは最後の1項目だけ対象",
+      "作成、単一・一括複製、Explorer単一・複数アップロード、単一Trash、復元と一括Trashを、対象が変わっていない場合だけ元に戻す。複数項目の作成処理は1操作として扱い、作成途中の失敗は補償する。Undo中に外部変更で一部だけ処理できた場合は上書きせず部分競合にする",
     );
   });
 });

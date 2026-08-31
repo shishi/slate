@@ -30,6 +30,19 @@ const uploadFileRequest = z
     deduplicate: z.enum(["true", "false"]).optional(),
   })
   .openapi("UploadFileRequest");
+const batchUploadRequest = z
+  .object({
+    ...audit,
+    parentPath: z.string().optional(),
+  })
+  .openapi("BatchUploadRequest");
+const multipartFile = z.file().openapi({ type: "string", format: "binary" });
+const batchUploadForm = z.object({
+  files: z.preprocess(
+    (value) => (Array.isArray(value) ? value : [value]),
+    z.array(multipartFile).min(1),
+  ),
+});
 const createDirectoryRequest = z
   .object({ ...audit, path: z.string().min(1) })
   .openapi("CreateDirectoryRequest");
@@ -114,6 +127,16 @@ const duplicateRequest = z
     destinationPath: z.string().min(1),
   })
   .openapi("DuplicateEntryRequest");
+const batchDuplicateItem = z.object({
+  sourcePath: z.string().min(1),
+  destinationPath: z.string().min(1),
+});
+const batchDuplicateRequest = z
+  .object({
+    ...audit,
+    items: z.array(batchDuplicateItem).min(1),
+  })
+  .openapi("BatchDuplicateRequest");
 const trashRequest = z
   .object({
     ...audit,
@@ -170,6 +193,8 @@ const operationResponse = z
       "save",
       "create_file",
       "upload",
+      "batch_upload",
+      "batch_duplicate",
       "create_directory",
       "move",
       "batch_move",
@@ -206,6 +231,10 @@ const operationResponse = z
         }),
       )
       .optional(),
+    uploadedEntries: z
+      .array(z.object({ path: z.string(), revision: z.string() }))
+      .optional(),
+    duplicatedEntries: z.array(batchDuplicateItem).optional(),
   })
   .openapi("OperationResult");
 const operationError = z
@@ -292,6 +321,20 @@ const uploadFileRoute = createRoute({
   },
   responses: responseDefinitions,
 });
+const batchUploadRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/upload-batch",
+  request: {
+    query: batchUploadRequest,
+    body: {
+      required: true,
+      content: {
+        "multipart/form-data": { schema: batchUploadForm },
+      },
+    },
+  },
+  responses: responseDefinitions,
+});
 const moveRoute = createRoute({
   method: "post",
   path: "/api/v1/operations/move",
@@ -365,6 +408,17 @@ const duplicateRoute = createRoute({
     body: {
       required: true,
       content: { "application/json": { schema: duplicateRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const batchDuplicateRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/duplicate-batch",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: batchDuplicateRequest } },
     },
   },
   responses: responseDefinitions,
@@ -445,7 +499,9 @@ function statusFor(error: ChangeError): 400 | 404 | 409 | 503 {
   if (error.code === "operation_pending") return 503;
   if (
     error.code === "revision_conflict" ||
+    error.code === "batch_duplicate_partial" ||
     error.code === "batch_move_partial" ||
+    error.code === "batch_upload_partial" ||
     error.code === "batch_trash_partial" ||
     error.code === "batch_undo_partial" ||
     error.code === "destination_exists" ||
@@ -533,6 +589,22 @@ export function registerOperationRoutes(
       }),
     );
   });
+  app.openapi(batchUploadRoute, async (context) => {
+    const { parentPath = "", ...input } = context.req.valid("query");
+    const validated = context.req.valid("form");
+    const files = Array.isArray(validated.files)
+      ? validated.files
+      : [validated.files];
+    const items = await Promise.all(
+      files.map(async (file) => ({
+        path: parentPath ? `${parentPath}/${file.name}` : file.name,
+        content: new Uint8Array(await file.arrayBuffer()),
+      })),
+    );
+    return handle(context, coordinator, (service) =>
+      service.uploadFiles({ ...input, items }),
+    );
+  });
   app.openapi(createDirectoryRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.createDirectory(context.req.valid("json")),
@@ -561,6 +633,11 @@ export function registerOperationRoutes(
   app.openapi(duplicateRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.duplicateEntry(context.req.valid("json")),
+    ),
+  );
+  app.openapi(batchDuplicateRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.duplicateEntries(context.req.valid("json")),
     ),
   );
   app.openapi(trashRoute, (context) =>

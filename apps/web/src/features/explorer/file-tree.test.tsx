@@ -130,6 +130,35 @@ describe("FileTree", () => {
     ]);
   });
 
+  test("copies the selected set into the Explorer clipboard", async () => {
+    const user = userEvent.setup();
+    const operations: FileTreeOperation[] = [];
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath="notes/day.md"
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+    const readme = screen.getByRole("treeitem", { name: "readme.md" });
+    fireEvent.click(readme, { ctrlKey: true });
+    fireEvent.contextMenu(readme);
+    const actions = within(screen.getByRole("menu", { name: "2項目 の操作" }));
+
+    await user.click(
+      actions.getByRole("menuitem", { name: "選択項目をコピー" }),
+    );
+
+    expect(operations).toEqual([
+      {
+        kind: "copy",
+        sourcePaths: ["notes/day.md", "readme.md"],
+      },
+    ]);
+  });
+
   test("opens the selected set actions from the keyboard context-menu shortcut", async () => {
     const user = userEvent.setup();
     const operations: FileTreeOperation[] = [];
@@ -529,7 +558,7 @@ describe("FileTree", () => {
     const operations: FileTreeOperation[] = [];
     render(
       <FileTree
-        clipboard={{ kind: "cut", sourcePath: "notes/day.md" }}
+        clipboard={{ kind: "cut", sourcePaths: ["notes/day.md"] }}
         entries={entries}
         selectedPath={null}
         showHidden={false}
@@ -553,8 +582,8 @@ describe("FileTree", () => {
     await user.click(actions.getByRole("menuitem", { name: "貼り付け" }));
 
     expect(operations).toEqual([
-      { kind: "cut", sourcePath: "notes/day.md" },
-      { kind: "copy", sourcePath: "notes/day.md" },
+      { kind: "cut", sourcePaths: ["notes/day.md"] },
+      { kind: "copy", sourcePaths: ["notes/day.md"] },
       { kind: "paste", parentPath: "notes" },
     ]);
   });
@@ -563,7 +592,7 @@ describe("FileTree", () => {
     const operations: FileTreeOperation[] = [];
     render(
       <FileTree
-        clipboard={{ kind: "copy", sourcePath: "readme.md" }}
+        clipboard={{ kind: "copy", sourcePaths: ["readme.md"] }}
         entries={entries}
         selectedPath={null}
         showHidden={false}
@@ -579,8 +608,8 @@ describe("FileTree", () => {
     fireEvent.keyDown(day, { ctrlKey: true, key: "v" });
 
     expect(operations).toEqual([
-      { kind: "cut", sourcePath: "notes/day.md" },
-      { kind: "copy", sourcePath: "notes/day.md" },
+      { kind: "cut", sourcePaths: ["notes/day.md"] },
+      { kind: "copy", sourcePaths: ["notes/day.md"] },
       { kind: "paste", parentPath: "notes" },
     ]);
   });

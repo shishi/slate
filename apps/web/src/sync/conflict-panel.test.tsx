@@ -153,6 +153,14 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       replayed: false,
       warnings: [],
     }),
+    duplicateEntries: async (request) => ({
+      operationId: request.operationId,
+      kind: "batch_duplicate",
+      path: request.items[0]?.destinationPath ?? "",
+      replayed: false,
+      warnings: [],
+      duplicatedEntries: request.items,
+    }),
     trashEntry: async (request) => ({
       operationId: request.operationId,
       kind: "trash",

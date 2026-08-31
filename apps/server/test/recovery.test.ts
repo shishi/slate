@@ -4506,4 +4506,295 @@ describe("recoverPendingChanges", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test("rolls back completed children of an interrupted batch upload", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-batch-upload-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const parentOperationId = "interrupted-batch-upload";
+    const childOperationIds = [
+      `${parentOperationId}:upload:0`,
+      `${parentOperationId}:upload:1`,
+    ];
+    const rollbackOperationIds = [
+      `${parentOperationId}:rollback:0`,
+      `${parentOperationId}:rollback:1`,
+    ];
+    const firstContent = "first upload\n";
+    const items = [
+      { path: "first.txt", revision: revision(firstContent) },
+      { path: "second.txt", revision: revision("second upload\n") },
+    ];
+    try {
+      await writeFile(join(vaultRoot, "first.txt"), firstContent);
+      const childResult = {
+        operationId: childOperationIds[0] ?? "",
+        kind: "upload",
+        path: "first.txt",
+        revision: items[0]?.revision,
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: childOperationIds[0] ?? "",
+        kind: "upload",
+        sourcePath: "first.txt",
+        destinationPath: "first.txt",
+        intendedRevision: items[0]?.revision,
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: childResult,
+          batchParentOperationId: parentOperationId,
+        },
+      });
+      ledger.complete(childOperationIds[0] ?? "", childResult);
+      ledger.recordPending({
+        operationId: parentOperationId,
+        kind: "batch_upload",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: parentOperationId,
+            kind: "batch_upload",
+            path: "first.txt",
+            replayed: false,
+            warnings: [],
+            uploadedEntries: [
+              { path: "first.txt", revision: items[0]?.revision },
+            ],
+          },
+          batchUpload: {
+            version: 1,
+            phase: "uploads_pending",
+            items,
+            childOperationIds,
+            rollbackOperationIds,
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [parentOperationId],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "first.txt")).exists()).toBe(false);
+      expect(ledger.getOperation(parentOperationId)?.state).toBe("rolled_back");
+      expect(ledger.getOperation(rollbackOperationIds[0] ?? "")?.state).toBe(
+        "completed",
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back completed children of an interrupted batch duplicate", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-batch-duplicate-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const parentOperationId = "interrupted-batch-duplicate";
+    const childOperationIds = [
+      `${parentOperationId}:duplicate:0`,
+      `${parentOperationId}:duplicate:1`,
+    ];
+    const rollbackOperationIds = [
+      `${parentOperationId}:rollback:0`,
+      `${parentOperationId}:rollback:1`,
+    ];
+    const items = [
+      { sourcePath: "first.txt", destinationPath: "copies/first.txt" },
+      { sourcePath: "second.txt", destinationPath: "copies/second.txt" },
+    ];
+    try {
+      await mkdir(join(vaultRoot, "copies"));
+      await writeFile(join(vaultRoot, "first.txt"), "first\n");
+      await writeFile(join(vaultRoot, "copies", "first.txt"), "first\n");
+      const childResult = {
+        operationId: childOperationIds[0] ?? "",
+        kind: "duplicate",
+        path: items[0]?.destinationPath ?? "",
+        revision: revision("first\n"),
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: childOperationIds[0] ?? "",
+        kind: "duplicate",
+        sourcePath: items[0]?.sourcePath,
+        destinationPath: items[0]?.destinationPath,
+        intendedRevision: revision("first\n"),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: childResult,
+          batchParentOperationId: parentOperationId,
+        },
+      });
+      ledger.complete(childOperationIds[0] ?? "", childResult);
+      ledger.recordPending({
+        operationId: parentOperationId,
+        kind: "batch_duplicate",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: parentOperationId,
+            kind: "batch_duplicate",
+            path: items[0]?.destinationPath ?? "",
+            replayed: false,
+            warnings: [],
+            duplicatedEntries: items,
+          },
+          batchDuplicate: {
+            version: 1,
+            phase: "duplicates_pending",
+            items,
+            childOperationIds,
+            rollbackOperationIds,
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [parentOperationId],
+        conflicts: [],
+      });
+      expect(
+        await Bun.file(join(vaultRoot, "copies", "first.txt")).exists(),
+      ).toBe(false);
+      expect(ledger.getOperation(parentOperationId)?.state).toBe("rolled_back");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes a child upload rollback before settling its batch parent", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-batch-upload-child-undo-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const parentOperationId = "interrupted-batch-upload-parent";
+    const childOperationId = `${parentOperationId}:upload:0`;
+    const rollbackOperationId = `${parentOperationId}:rollback:0`;
+    const content = "uploaded before rollback\n";
+    const contentRevision = revision(content);
+    try {
+      await writeFile(join(vaultRoot, "uploaded.txt"), content);
+      const childResult = {
+        operationId: childOperationId,
+        kind: "upload",
+        path: "uploaded.txt",
+        revision: contentRevision,
+        replayed: false,
+        warnings: [],
+      };
+      ledger.recordPending({
+        operationId: childOperationId,
+        kind: "upload",
+        sourcePath: "uploaded.txt",
+        destinationPath: "uploaded.txt",
+        intendedRevision: contentRevision,
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: childResult,
+          batchParentOperationId: parentOperationId,
+        },
+      });
+      ledger.complete(childOperationId, childResult);
+      ledger.recordPending({
+        operationId: parentOperationId,
+        kind: "batch_upload",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: parentOperationId,
+            kind: "batch_upload",
+            path: "uploaded.txt",
+            replayed: false,
+            warnings: [],
+            uploadedEntries: [
+              { path: "uploaded.txt", revision: contentRevision },
+            ],
+          },
+          batchUpload: {
+            version: 1,
+            phase: "rollback_pending",
+            items: [{ path: "uploaded.txt", revision: contentRevision }],
+            childOperationIds: [childOperationId],
+            rollbackOperationIds: [rollbackOperationId],
+          },
+        },
+      });
+
+      const complete = ledger.complete.bind(ledger);
+      ledger.complete = (operationId, result, revisionEntry) => {
+        if (operationId === rollbackOperationId) {
+          throw new Error("injected_before_child_undo_completion");
+        }
+        complete(operationId, result, revisionEntry);
+      };
+      await expect(
+        coordinator.undoBatchChild(
+          {
+            operationId: rollbackOperationId,
+            targetOperationId: childOperationId,
+            actor: "recovery-test",
+            client: "test",
+          },
+          parentOperationId,
+        ),
+      ).rejects.toThrow("injected_before_child_undo_completion");
+      ledger.complete = complete;
+
+      expect(ledger.getOperation(rollbackOperationId)?.state).toBe("pending");
+      expect(ledger.getOperation(`${rollbackOperationId}:inverse`)?.state).toBe(
+        "completed",
+      );
+      expect(await Bun.file(join(vaultRoot, "uploaded.txt")).exists()).toBe(
+        false,
+      );
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [rollbackOperationId],
+        retried: [],
+        rolledBack: [parentOperationId],
+        conflicts: [],
+      });
+      expect(ledger.getOperation(rollbackOperationId)?.state).toBe("completed");
+      expect(ledger.getOperation(parentOperationId)?.state).toBe("rolled_back");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

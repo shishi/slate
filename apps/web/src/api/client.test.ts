@@ -49,6 +49,51 @@ describe("browserApi", () => {
     );
   });
 
+  test("uploads Explorer files as one multipart operation", async () => {
+    const request = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          operationId: "upload-many",
+          kind: "batch_upload",
+          path: "folder/first.txt",
+          replayed: false,
+          warnings: [],
+          uploadedEntries: [
+            { path: "folder/first.txt", revision: "first-revision" },
+            { path: "folder/second.bin", revision: "second-revision" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", request);
+    const files = [
+      new File(["first\n"], "first.txt"),
+      new File([new Uint8Array([0, 255])], "second.bin"),
+    ];
+
+    const result = await browserApi.uploadFiles?.({
+      operationId: "upload-many",
+      actor: "user",
+      client: "slate-web",
+      parentPath: "folder",
+      files,
+    });
+
+    expect(result).toMatchObject({
+      operationId: "upload-many",
+      kind: "batch_upload",
+    });
+    expect(request).toHaveBeenCalledOnce();
+    const [url, init] = request.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain("/api/v1/operations/upload-batch?");
+    expect(url).toContain("parentPath=folder");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeInstanceOf(FormData);
+    expect((init.body as FormData).getAll("files")).toEqual(files);
+    expect(new Headers(init.headers).has("content-type")).toBe(false);
+  });
+
   test("marks a fetch connectivity failure with an explicit network error", async () => {
     vi.stubGlobal(
       "fetch",
@@ -127,6 +172,44 @@ describe("browserApi", () => {
       actor: "user",
       client: "slate-web",
       items: [{ path: "first.md" }, { path: "second.md" }],
+    });
+  });
+
+  test("sends batch Duplicate as one request with one stable operation ID", async () => {
+    const request = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          operationId: "stable-batch-duplicate",
+          kind: "batch_duplicate",
+          path: "copies/first.md",
+          replayed: false,
+          warnings: [],
+          duplicatedEntries: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", request);
+    const items = [
+      { sourcePath: "first.md", destinationPath: "copies/first.md" },
+      { sourcePath: "second.md", destinationPath: "copies/second.md" },
+    ];
+
+    await browserApi.duplicateEntries({
+      operationId: "stable-batch-duplicate",
+      actor: "user",
+      client: "slate-web",
+      items,
+    });
+
+    expect(request).toHaveBeenCalledOnce();
+    const [url, init] = request.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/v1/operations/duplicate-batch");
+    expect(JSON.parse(String(init.body))).toEqual({
+      operationId: "stable-batch-duplicate",
+      actor: "user",
+      client: "slate-web",
+      items,
     });
   });
 

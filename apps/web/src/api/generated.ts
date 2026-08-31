@@ -227,6 +227,8 @@ export const OperationResultKind = {
   save: "save",
   create_file: "create_file",
   upload: "upload",
+  batch_upload: "batch_upload",
+  batch_duplicate: "batch_duplicate",
   create_directory: "create_directory",
   move: "move",
   batch_move: "batch_move",
@@ -259,6 +261,18 @@ export type OperationResultTrashedEntriesItem = {
   revision: string;
 };
 
+export type OperationResultUploadedEntriesItem = {
+  path: string;
+  revision: string;
+};
+
+export type OperationResultDuplicatedEntriesItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+};
+
 export interface OperationResult {
   operationId: string;
   kind: OperationResultKind;
@@ -279,6 +293,8 @@ export interface OperationResult {
   undoneOperationId?: string;
   movedEntries?: OperationResultMovedEntriesItem[];
   trashedEntries?: OperationResultTrashedEntriesItem[];
+  uploadedEntries?: OperationResultUploadedEntriesItem[];
+  duplicatedEntries?: OperationResultDuplicatedEntriesItem[];
 }
 
 export interface OperationErrorResponse {
@@ -475,6 +491,24 @@ export interface DuplicateEntryRequest {
   destinationPath: string;
 }
 
+export type BatchDuplicateRequestItemsItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+};
+
+export interface BatchDuplicateRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minItems 1 */
+  items: BatchDuplicateRequestItemsItem[];
+}
+
 export interface TrashEntryRequest {
   /** @minLength 1 */
   operationId: string;
@@ -649,6 +683,27 @@ export const PostApiV1OperationsUploadDeduplicate = {
   true: "true",
   false: "false",
 } as const;
+
+export type PostApiV1OperationsUploadBatchParams = {
+  /**
+   * @minLength 1
+   */
+  operationId: string;
+  /**
+   * @minLength 1
+   */
+  actor: string;
+  /**
+   * @minLength 1
+   */
+  client: string;
+  parentPath?: string;
+};
+
+export type PostApiV1OperationsUploadBatchBody = {
+  /** @minItems 1 */
+  files: Blob[];
+};
 
 export type getApiV1StatusResponse200 = {
   data: StatusResponse;
@@ -1352,6 +1407,110 @@ export const postApiV1OperationsUpload = async (
   } as postApiV1OperationsUploadResponse;
 };
 
+export type postApiV1OperationsUploadBatchResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsUploadBatchResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsUploadBatchResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsUploadBatchResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsUploadBatchResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsUploadBatchResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsUploadBatchResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsUploadBatchResponseSuccess =
+  postApiV1OperationsUploadBatchResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsUploadBatchResponseError = (
+  | postApiV1OperationsUploadBatchResponse400
+  | postApiV1OperationsUploadBatchResponse403
+  | postApiV1OperationsUploadBatchResponse404
+  | postApiV1OperationsUploadBatchResponse409
+  | postApiV1OperationsUploadBatchResponse500
+  | postApiV1OperationsUploadBatchResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsUploadBatchResponse =
+  | postApiV1OperationsUploadBatchResponseSuccess
+  | postApiV1OperationsUploadBatchResponseError;
+
+export const getPostApiV1OperationsUploadBatchUrl = (
+  params: PostApiV1OperationsUploadBatchParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/operations/upload-batch?${stringifiedParams}`
+    : `/api/v1/operations/upload-batch`;
+};
+
+export const postApiV1OperationsUploadBatch = async (
+  postApiV1OperationsUploadBatchBody: PostApiV1OperationsUploadBatchBody,
+  params: PostApiV1OperationsUploadBatchParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsUploadBatchResponse> => {
+  const formData = new FormData();
+  postApiV1OperationsUploadBatchBody.files.forEach((value) =>
+    formData.append(`files`, value),
+  );
+
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsUploadBatchUrl(params),
+    {
+      ...options,
+      method: "POST",
+      body: formData,
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsUploadBatchResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsUploadBatchResponse;
+};
+
 export type postApiV1OperationsCreateDirectoryResponse200 = {
   data: OperationResult;
   status: 200;
@@ -1914,6 +2073,102 @@ export const postApiV1OperationsDuplicate = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsDuplicateResponse;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsDuplicateBatchResponseSuccess =
+  postApiV1OperationsDuplicateBatchResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsDuplicateBatchResponseError = (
+  | postApiV1OperationsDuplicateBatchResponse400
+  | postApiV1OperationsDuplicateBatchResponse403
+  | postApiV1OperationsDuplicateBatchResponse404
+  | postApiV1OperationsDuplicateBatchResponse409
+  | postApiV1OperationsDuplicateBatchResponse500
+  | postApiV1OperationsDuplicateBatchResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsDuplicateBatchResponse =
+  | postApiV1OperationsDuplicateBatchResponseSuccess
+  | postApiV1OperationsDuplicateBatchResponseError;
+
+export const getPostApiV1OperationsDuplicateBatchUrl = () => {
+  return `/api/v1/operations/duplicate-batch`;
+};
+
+export const postApiV1OperationsDuplicateBatch = async (
+  batchDuplicateRequest: BatchDuplicateRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsDuplicateBatchResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsDuplicateBatchUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(batchDuplicateRequest),
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsDuplicateBatchResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsDuplicateBatchResponse;
 };
 
 export type postApiV1OperationsTrashResponse200 = {

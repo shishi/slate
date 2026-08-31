@@ -42,6 +42,8 @@ function operationResult(
     | "save"
     | "create_file"
     | "upload"
+    | "batch_upload"
+    | "batch_duplicate"
     | "create_directory"
     | "move"
     | "batch_move"
@@ -130,6 +132,14 @@ function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
         "duplicate",
         request.destinationPath,
       ),
+    duplicateEntries: async (request) => ({
+      ...operationResult(
+        request.operationId,
+        "batch_duplicate",
+        request.items[0]?.destinationPath ?? "",
+      ),
+      duplicatedEntries: request.items,
+    }),
     trashEntry: async (request) =>
       operationResult(request.operationId, "trash", request.path),
     trashEntries: async (request) => ({
@@ -2378,7 +2388,7 @@ describe("App", () => {
   });
 
   test("uploads Explorer files into the chosen directory with portable names", async () => {
-    const uploads: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0][] = [];
+    const uploads: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0][] = [];
     const undoOperation = vi.fn(async (request) => ({
       ...operationResult(request.operationId, "undo", "notes/memo.txt"),
       undoneOperationId: request.targetOperationId,
@@ -2389,14 +2399,19 @@ describe("App", () => {
         treeReads += 1;
         return tree;
       },
-      uploadFile: async (request) => {
+      uploadFiles: async (request) => {
         uploads.push(request);
-        return operationResult(
-          request.operationId,
-          "upload",
-          request.path,
-          "uploaded",
-        );
+        return {
+          ...operationResult(
+            request.operationId,
+            "batch_upload",
+            "notes/draft.swp_",
+          ),
+          uploadedEntries: request.files.map((file) => ({
+            path: `notes/${file.name}`,
+            revision: `uploaded-${file.name}`,
+          })),
+        };
       },
       undoOperation,
     });
@@ -2422,22 +2437,18 @@ describe("App", () => {
       },
     );
 
-    await waitFor(() => expect(uploads).toHaveLength(2));
-    expect(uploads.map(({ path }) => path)).toEqual([
-      "notes/draft.swp_",
-      "notes/memo.txt",
+    await waitFor(() => expect(uploads).toHaveLength(1));
+    expect(uploads[0]?.parentPath).toBe("notes");
+    expect(uploads[0]?.files.map(({ name }) => name)).toEqual([
+      "draft.swp_",
+      "memo.txt",
     ]);
-    expect(uploads.map(({ deduplicate }) => deduplicate)).toEqual([
-      "false",
-      "false",
-    ]);
-    expect(new Set(uploads.map(({ operationId }) => operationId)).size).toBe(2);
     expect(treeReads).toBeGreaterThanOrEqual(2);
     expect(
       screen.getByText("notes に2件のファイルをアップロードしました。"),
     ).toBeVisible();
     expect(
-      screen.getByText("元に戻せる操作: アップロード — notes/memo.txt"),
+      screen.getByText("元に戻せる操作: アップロード — notes の2件"),
     ).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
@@ -2445,7 +2456,7 @@ describe("App", () => {
     await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
     expect(undoOperation).toHaveBeenCalledWith(
       expect.objectContaining({
-        targetOperationId: uploads.at(-1)?.operationId,
+        targetOperationId: uploads[0]?.operationId,
       }),
     );
   });
@@ -2453,14 +2464,19 @@ describe("App", () => {
   test("replaces stale Explorer upload feedback on each attempt", async () => {
     let failUpload = true;
     const api = createApi({
-      uploadFile: async (request) => {
+      uploadFiles: async (request) => {
         if (failUpload) throw new Error("upload_failed");
-        return operationResult(
-          request.operationId,
-          "upload",
-          request.path,
-          "uploaded",
-        );
+        return {
+          ...operationResult(
+            request.operationId,
+            "batch_upload",
+            `notes/${request.files[0]?.name ?? ""}`,
+          ),
+          uploadedEntries: request.files.map((file) => ({
+            path: `notes/${file.name}`,
+            revision: `uploaded-${file.name}`,
+          })),
+        };
       },
     });
     render(<App api={api} />);
@@ -2501,6 +2517,40 @@ describe("App", () => {
     expect(
       screen.queryByText("notes に1件のファイルをアップロードしました。"),
     ).toBeNull();
+  });
+
+  test("refreshes Explorer after a partial batch upload", async () => {
+    const getTree = vi.fn(async () => tree);
+    render(
+      <App
+        api={createApi({
+          getTree,
+          uploadFiles: async () => {
+            throw { code: "batch_upload_partial" };
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルをアップロード",
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText("Explorerへファイルをアップロード"),
+      {
+        target: { files: [new File(["partial"], "partial.txt")] },
+      },
+    );
+
+    expect(
+      await screen.findByText(
+        "アップロードの一部だけが完了しました。Explorerを更新したので対象を確認してください。",
+      ),
+    ).toBeVisible();
+    expect(getTree).toHaveBeenCalledTimes(2);
   });
 
   test("copies and cuts Explorer entries through a directory paste", async () => {
@@ -2580,6 +2630,299 @@ describe("App", () => {
     expect(
       openEntryActions("notes").queryByRole("menuitem", { name: "貼り付け" }),
     ).toBeNull();
+  });
+
+  test("copies multiple Explorer entries with one operation and one Undo", async () => {
+    const duplicateEntries = vi.fn(async (request) => ({
+      ...operationResult(
+        request.operationId,
+        "batch_duplicate",
+        request.items[0]?.destinationPath ?? "",
+      ),
+      duplicatedEntries: request.items,
+    }));
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "notes/day copy.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    render(<App api={createApi({ duplicateEntries, undoOperation })} />);
+    await settleEffects();
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    const note = screen.getByRole("treeitem", { name: "note.md" });
+    fireEvent.click(day, { ctrlKey: true });
+    fireEvent.click(note, { ctrlKey: true });
+    fireEvent.contextMenu(note);
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目をコピー" },
+      ),
+    );
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+
+    await waitFor(() => expect(duplicateEntries).toHaveBeenCalledOnce());
+    expect(duplicateEntries).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [
+          {
+            sourcePath: "note.md",
+            destinationPath: "notes/note.md",
+          },
+          {
+            sourcePath: "notes/day.md",
+            destinationPath: "notes/day copy.md",
+          },
+        ],
+      }),
+    );
+    expect(
+      screen.getByText("元に戻せる操作: 一括コピー — 2項目"),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: duplicateEntries.mock.calls[0]?.[0].operationId,
+      }),
+    );
+  });
+
+  test("cuts multiple Explorer entries with one batch Move and one Undo", async () => {
+    const archiveTree = {
+      entries: [
+        ...tree.entries,
+        { path: "archive", type: "directory" as const, hidden: false },
+      ],
+    };
+    const previewMoveEntries = vi.fn(async (request) => ({
+      confirmationId: "00000000-0000-4000-8000-000000000099",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      moves: request.moves,
+      files: [],
+      totalOccurrences: 0,
+    }));
+    const moveEntries = vi.fn(async (request) => ({
+      ...operationResult(
+        request.operationId,
+        "batch_move",
+        request.moves[0]?.destinationPath ?? "",
+      ),
+      movedEntries: request.moves,
+    }));
+    const undoOperation = vi.fn(async (request) => ({
+      ...operationResult(request.operationId, "undo", "note.md"),
+      undoneOperationId: request.targetOperationId,
+    }));
+    render(
+      <App
+        api={createApi({
+          getTree: async () => archiveTree,
+          previewMoveEntries,
+          moveEntries,
+          undoOperation,
+        })}
+      />,
+    );
+    await settleEffects();
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    const note = screen.getByRole("treeitem", { name: "note.md" });
+    fireEvent.click(day, { ctrlKey: true });
+    fireEvent.click(note, { ctrlKey: true });
+    fireEvent.contextMenu(note);
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を切り取り" },
+      ),
+    );
+
+    fireEvent.click(
+      openEntryActions("archive").getByRole("menuitem", { name: "貼り付け" }),
+    );
+
+    await waitFor(() => expect(moveEntries).toHaveBeenCalledOnce());
+    expect(previewMoveEntries).toHaveBeenCalledWith(
+      expect.objectContaining({
+        moves: [
+          { sourcePath: "note.md", destinationPath: "archive/note.md" },
+          {
+            sourcePath: "notes/day.md",
+            destinationPath: "archive/day.md",
+          },
+        ],
+      }),
+    );
+    expect(moveEntries).toHaveBeenCalledWith(
+      expect.objectContaining({
+        moves: previewMoveEntries.mock.results[0]?.value
+          ? expect.any(Array)
+          : [],
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "移動を元に戻す" }));
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOperationId: moveEntries.mock.calls[0]?.[0].operationId,
+      }),
+    );
+  });
+
+  test("reconciles the active document after a partial multi-cut paste", async () => {
+    const initialTree = {
+      entries: [
+        ...tree.entries,
+        { path: "archive", type: "directory" as const, hidden: false },
+      ],
+    };
+    const authoritativeTree = {
+      entries: initialTree.entries.filter((entry) => entry.path !== "note.md"),
+    };
+    const getTree = vi
+      .fn()
+      .mockResolvedValueOnce(initialTree)
+      .mockResolvedValue(authoritativeTree);
+    const previewMoveEntries = vi.fn(async (request) => ({
+      confirmationId: "00000000-0000-4000-8000-000000000097",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      moves: request.moves,
+      files: [],
+      totalOccurrences: 0,
+    }));
+    render(
+      <App
+        api={createApi({
+          getTree,
+          previewMoveEntries,
+          moveEntries: async () => {
+            throw { code: "batch_move_partial" };
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+
+    const note = screen.getByRole("treeitem", { name: "note.md" });
+    fireEvent.click(note);
+    expect(
+      await screen.findByRole("textbox", { name: "ソースエディター" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(note);
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を切り取り" },
+      ),
+    );
+    fireEvent.click(
+      openEntryActions("archive").getByRole("menuitem", { name: "貼り付け" }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "一括移動の一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。",
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "ソースエディター" }),
+      ).toBeNull(),
+    );
+    expect(getTree).toHaveBeenCalledTimes(2);
+  });
+
+  test("reports and refreshes a partial multi-copy paste", async () => {
+    const initialTree = {
+      entries: [
+        ...tree.entries,
+        { path: "archive", type: "directory" as const, hidden: false },
+      ],
+    };
+    const getTree = vi.fn(async () => initialTree);
+    render(
+      <App
+        api={createApi({
+          getTree,
+          duplicateEntries: async () => {
+            throw { code: "batch_duplicate_partial" };
+          },
+        })}
+      />,
+    );
+    await settleEffects();
+
+    const note = screen.getByRole("treeitem", { name: "note.md" });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(note, { ctrlKey: true });
+    fireEvent.contextMenu(note);
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目をコピー" },
+      ),
+    );
+    fireEvent.click(
+      openEntryActions("archive").getByRole("menuitem", { name: "貼り付け" }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "一括コピーの一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。",
+    );
+    expect(getTree).toHaveBeenCalledTimes(2);
+  });
+
+  test("leaves cut entries already in the paste destination in place", async () => {
+    const previewMoveEntries = vi.fn(async (request) => ({
+      confirmationId: "00000000-0000-4000-8000-000000000098",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      moves: request.moves,
+      files: [],
+      totalOccurrences: 0,
+    }));
+    const moveEntry = vi.fn(async (request) =>
+      operationResult(request.operationId, "move", request.destinationPath),
+    );
+    render(
+      <App
+        api={createApi({
+          previewMoveEntries,
+          moveEntry,
+        })}
+      />,
+    );
+    await settleEffects();
+    const day = screen.getByRole("treeitem", { name: "day.md" });
+    const note = screen.getByRole("treeitem", { name: "note.md" });
+    fireEvent.click(day, { ctrlKey: true });
+    fireEvent.click(note, { ctrlKey: true });
+    fireEvent.contextMenu(note);
+    fireEvent.click(
+      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
+        "menuitem",
+        { name: "選択項目を切り取り" },
+      ),
+    );
+
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
+    );
+
+    await waitFor(() => expect(moveEntry).toHaveBeenCalledOnce());
+    expect(moveEntry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourcePath: "note.md",
+        destinationPath: "notes/note.md",
+      }),
+    );
+    expect(previewMoveEntries).not.toHaveBeenCalled();
   });
 
   test("reserves a successful copy name when refreshing Explorer fails", async () => {

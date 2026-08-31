@@ -15,8 +15,8 @@ export type FileTreeOperation =
   | { kind: "upload"; parentPath: string }
   | { kind: "move"; sourcePath: string; destinationPath?: string }
   | { kind: "duplicate"; sourcePath: string }
-  | { kind: "cut"; sourcePath: string }
-  | { kind: "copy"; sourcePath: string }
+  | { kind: "cut"; sourcePaths: string[] }
+  | { kind: "copy"; sourcePaths: string[] }
   | { kind: "paste"; parentPath: string }
   | { kind: "trash"; path: string }
   | { kind: "copy_path"; path: string }
@@ -33,7 +33,7 @@ export type FileTreeOperation =
 export type FileTreeProps = {
   clipboard?: {
     kind: "copy" | "cut";
-    sourcePath: string;
+    sourcePaths: string[];
   } | null;
   entries: FileTreeEntry[];
   selectedPath: string | null;
@@ -710,7 +710,8 @@ export function FileTree({
         aria-label={accessibleLabel}
         aria-selected={selectedPaths.has(entry.path)}
         data-clipboard={
-          clipboard?.kind === "cut" && clipboard.sourcePath === entry.path
+          clipboard?.kind === "cut" &&
+          clipboard.sourcePaths.includes(entry.path)
             ? "cut"
             : undefined
         }
@@ -860,7 +861,14 @@ export function FileTree({
             key === "x"
           ) {
             event.preventDefault();
-            onOperation({ kind: "cut", sourcePath: entry.path });
+            onOperation({
+              kind: "cut",
+              sourcePaths: topLevelPaths(
+                selectedPaths.has(entry.path)
+                  ? [...selectedPaths]
+                  : [entry.path],
+              ),
+            });
           } else if (
             commandKey &&
             !event.altKey &&
@@ -868,7 +876,14 @@ export function FileTree({
             key === "c"
           ) {
             event.preventDefault();
-            onOperation({ kind: "copy", sourcePath: entry.path });
+            onOperation({
+              kind: "copy",
+              sourcePaths: topLevelPaths(
+                selectedPaths.has(entry.path)
+                  ? [...selectedPaths]
+                  : [entry.path],
+              ),
+            });
           } else if (
             commandKey &&
             !event.altKey &&

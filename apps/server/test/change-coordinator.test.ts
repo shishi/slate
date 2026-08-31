@@ -57,6 +57,8 @@ async function withCoordinator(
     | "writeFileTempSyncedBarrier"
     | "writeFileDestinationReplacedBarrier"
     | "uploadCommitBarrier"
+    | "batchUploadChildCompletedBarrier"
+    | "batchDuplicateChildCompletedBarrier"
     | "moveCommitBarrier"
     | "moveSourceCommitBarrier"
     | "moveAfterCommitBarrier"
@@ -1398,6 +1400,339 @@ describe("ChangeCoordinator", () => {
       expect(
         new Uint8Array(await readFile(join(vaultRoot, uploaded.path))),
       ).toEqual(bytes);
+    });
+  });
+
+  test("uploads multiple files as one replayable parent operation", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const firstBytes = new TextEncoder().encode("first upload\n");
+      const secondBytes = new Uint8Array([0, 1, 2, 255]);
+      const request = {
+        operationId: "batch-upload-files",
+        items: [
+          { path: "first.txt", content: firstBytes },
+          { path: "second.bin", content: secondBytes },
+        ],
+        ...audit,
+      };
+
+      const result = await coordinator.uploadFiles(request);
+      const replay = await coordinator.uploadFiles(request);
+
+      expect(result).toEqual({
+        operationId: "batch-upload-files",
+        kind: "batch_upload",
+        path: "first.txt",
+        replayed: false,
+        warnings: [],
+        uploadedEntries: [
+          { path: "first.txt", revision: revision(firstBytes) },
+          { path: "second.bin", revision: revision(secondBytes) },
+        ],
+      });
+      expect(replay).toEqual({ ...result, replayed: true });
+      expect(
+        new Uint8Array(await readFile(join(vaultRoot, "first.txt"))),
+      ).toEqual(firstBytes);
+      expect(
+        new Uint8Array(await readFile(join(vaultRoot, "second.bin"))),
+      ).toEqual(secondBytes);
+      expect(ledger.getOperation("batch-upload-files")?.state).toBe(
+        "completed",
+      );
+      expect(
+        [0, 1].map((index) =>
+          ledger.getOperation(`batch-upload-files:upload:${index}`),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          kind: "upload",
+          state: "completed",
+          payload: expect.objectContaining({
+            batchParentOperationId: "batch-upload-files",
+          }),
+        }),
+        expect.objectContaining({
+          kind: "upload",
+          state: "completed",
+          payload: expect.objectContaining({
+            batchParentOperationId: "batch-upload-files",
+          }),
+        }),
+      ]);
+    });
+  });
+
+  test("moves completed batch uploads to recoverable Trash when a later upload fails", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await expect(
+          coordinator.uploadFiles({
+            operationId: "batch-upload-rollback",
+            items: [
+              {
+                path: "first.txt",
+                content: new TextEncoder().encode("first upload\n"),
+              },
+              {
+                path: "second.txt",
+                content: new TextEncoder().encode("second upload\n"),
+              },
+            ],
+            ...audit,
+          }),
+        ).rejects.toThrow("injected_batch_upload_failure");
+
+        expect(await Bun.file(join(vaultRoot, "first.txt")).exists()).toBe(
+          false,
+        );
+        expect(await Bun.file(join(vaultRoot, "second.txt")).exists()).toBe(
+          false,
+        );
+        expect((await coordinator.listTrash()).items).toEqual([
+          expect.objectContaining({ originalPath: "first.txt" }),
+        ]);
+        expect(ledger.getOperation("batch-upload-rollback")?.state).toBe(
+          "rolled_back",
+        );
+        expect(
+          ledger.getOperation("batch-upload-rollback:rollback:0")?.state,
+        ).toBe("completed");
+      },
+      {
+        batchUploadChildCompletedBarrier: async (index) => {
+          if (index === 0) throw new Error("injected_batch_upload_failure");
+        },
+      },
+    );
+  });
+
+  test("compensates a batch upload when a completed child reports an error", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const complete = ledger.complete.bind(ledger);
+      ledger.complete = (operationId, result, revisionEntry) => {
+        complete(operationId, result, revisionEntry);
+        if (operationId === "batch-upload-partial:upload:1") {
+          throw new Error("injected_after_second_upload_commit");
+        }
+      };
+      await expect(
+        coordinator.uploadFiles({
+          operationId: "batch-upload-partial",
+          items: [
+            {
+              path: "first.txt",
+              content: new TextEncoder().encode("first upload\n"),
+            },
+            {
+              path: "second.txt",
+              content: new TextEncoder().encode("second upload\n"),
+            },
+          ],
+          ...audit,
+        }),
+      ).rejects.toThrow("injected_after_second_upload_commit");
+
+      expect(await Bun.file(join(vaultRoot, "first.txt")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "second.txt")).exists()).toBe(
+        false,
+      );
+      expect(ledger.getOperation("batch-upload-partial")?.state).toBe(
+        "rolled_back",
+      );
+      expect(ledger.getOperation("batch-upload-partial:upload:1")?.state).toBe(
+        "completed",
+      );
+      expect(
+        ledger.getOperation("batch-upload-partial:rollback:1")?.state,
+      ).toBe("completed");
+    });
+  });
+
+  test("undoes a completed batch upload as one parent operation", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await coordinator.uploadFiles({
+        operationId: "batch-upload-to-undo",
+        items: [
+          {
+            path: "first.txt",
+            content: new TextEncoder().encode("first upload\n"),
+          },
+          {
+            path: "second.txt",
+            content: new TextEncoder().encode("second upload\n"),
+          },
+        ],
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-batch-upload",
+        targetOperationId: "batch-upload-to-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        operationId: "undo-batch-upload",
+        kind: "undo",
+        path: "first.txt",
+        undoneOperationId: "batch-upload-to-undo",
+      });
+      expect(await Bun.file(join(vaultRoot, "first.txt")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "second.txt")).exists()).toBe(
+        false,
+      );
+      expect((await coordinator.listTrash()).items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ originalPath: "first.txt" }),
+          expect.objectContaining({ originalPath: "second.txt" }),
+        ]),
+      );
+      expect(ledger.getOperation("undo-batch-upload")?.state).toBe("completed");
+      expect(
+        [0, 1].map(
+          (index) =>
+            ledger.getOperation(`undo-batch-upload:undo:${index}`)?.state,
+        ),
+      ).toEqual(["completed", "completed"]);
+    });
+  });
+
+  test("accepts multiple Explorer files in one multipart operation", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await mkdir(join(vaultRoot, "folder"));
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+      const form = new FormData();
+      form.append("files", new File(["first\n"], "first.txt"));
+      form.append(
+        "files",
+        new File([new Uint8Array([0, 1, 255])], "second.bin"),
+      );
+
+      const response = await app.request(
+        "/api/v1/operations/upload-batch?operationId=http-batch-upload&actor=alice&client=browser&parentPath=folder",
+        { method: "POST", body: form },
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        operationId: "http-batch-upload",
+        kind: "batch_upload",
+        uploadedEntries: [
+          { path: "folder/first.txt", revision: revision("first\n") },
+          {
+            path: "folder/second.bin",
+            revision: revision(new Uint8Array([0, 1, 255])),
+          },
+        ],
+      });
+      expect(
+        await Bun.file(join(vaultRoot, "folder", "first.txt")).text(),
+      ).toBe("first\n");
+      expect(
+        new Uint8Array(
+          await Bun.file(join(vaultRoot, "folder", "second.bin")).arrayBuffer(),
+        ),
+      ).toEqual(new Uint8Array([0, 1, 255]));
+    });
+  });
+
+  test("duplicates multiple entries as one replayable and undoable parent operation", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "first.txt"), "first\n");
+      await mkdir(join(vaultRoot, "folder"));
+      await writeFile(join(vaultRoot, "folder", "second.bin"), "second\n");
+      const request = {
+        operationId: "batch-duplicate-entries",
+        items: [
+          { sourcePath: "first.txt", destinationPath: "copies/first.txt" },
+          { sourcePath: "folder", destinationPath: "copies/folder" },
+        ],
+        ...audit,
+      };
+      await mkdir(join(vaultRoot, "copies"));
+
+      const duplicated = await coordinator.duplicateEntries(request);
+      const replayed = await coordinator.duplicateEntries(request);
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-batch-duplicate",
+        targetOperationId: request.operationId,
+        ...audit,
+      });
+
+      expect(duplicated).toMatchObject({
+        operationId: request.operationId,
+        kind: "batch_duplicate",
+        duplicatedEntries: request.items,
+      });
+      expect(replayed).toEqual({ ...duplicated, replayed: true });
+      expect(undone).toMatchObject({
+        kind: "undo",
+        undoneOperationId: request.operationId,
+      });
+      expect(
+        await Bun.file(join(vaultRoot, "copies", "first.txt")).exists(),
+      ).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "copies", "folder")).exists()).toBe(
+        false,
+      );
+      expect(
+        [0, 1].map(
+          (index) =>
+            ledger.getOperation(`${request.operationId}:duplicate:${index}`)
+              ?.payload.batchParentOperationId,
+        ),
+      ).toEqual([request.operationId, request.operationId]);
+    });
+  });
+
+  test("accepts a batch Duplicate operation over HTTP", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await writeFile(join(vaultRoot, "first.txt"), "first\n");
+      await writeFile(join(vaultRoot, "second.txt"), "second\n");
+      await mkdir(join(vaultRoot, "copies"));
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+      const items = [
+        { sourcePath: "first.txt", destinationPath: "copies/first.txt" },
+        { sourcePath: "second.txt", destinationPath: "copies/second.txt" },
+      ];
+
+      const response = await app.request("/api/v1/operations/duplicate-batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operationId: "http-batch-duplicate",
+          items,
+          ...audit,
+        }),
+      });
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        operationId: "http-batch-duplicate",
+        kind: "batch_duplicate",
+        duplicatedEntries: items,
+      });
     });
   });
 

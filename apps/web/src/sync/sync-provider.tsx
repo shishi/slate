@@ -1304,6 +1304,7 @@ export function createOfflineApi(
     await engine.resumeAfterMoveRecovery();
   };
   const uploadFile = remote.uploadFile;
+  const uploadFiles = remote.uploadFiles;
   return {
     ...remote,
     createFile: async (request) => {
@@ -1316,6 +1317,12 @@ export function createOfflineApi(
           return uploadFile(request);
         }
       : undefined,
+    uploadFiles: uploadFiles
+      ? async (request) => {
+          await reconcileMutationIntents();
+          return uploadFiles(request);
+        }
+      : undefined,
     createDirectory: async (request) => {
       await reconcileMutationIntents();
       return remote.createDirectory(request);
@@ -1323,6 +1330,10 @@ export function createOfflineApi(
     duplicateEntry: async (request) => {
       await reconcileMutationIntents();
       return remote.duplicateEntry(request);
+    },
+    duplicateEntries: async (request) => {
+      await reconcileMutationIntents();
+      return remote.duplicateEntries(request);
     },
     trashEntry: async (request) => {
       await reconcileMutationIntents();

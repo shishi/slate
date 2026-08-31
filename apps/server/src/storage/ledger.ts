@@ -7,6 +7,8 @@ export type OperationKind =
   | "save"
   | "create_file"
   | "upload"
+  | "batch_upload"
+  | "batch_duplicate"
   | "create_directory"
   | "move"
   | "batch_move"
