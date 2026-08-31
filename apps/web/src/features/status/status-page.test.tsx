@@ -97,6 +97,7 @@ const availableWithLimitations = [
   "online attachments",
   "orphan asset detection",
   "references pane",
+  "move link maintenance",
 ] as const;
 
 const expectedByCategory = [

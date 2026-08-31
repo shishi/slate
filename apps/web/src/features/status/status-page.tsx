@@ -158,12 +158,17 @@ const availableWithLimitations: readonly Capability[] = [
     description:
       "TOC、未参照アセット、属性、バックリンク、外向きリンク、壊れたリンクを切り替える右ペイン。リンク関係はサーバースキャン後に更新し、最新の完了結果を全ファイル分オフライン保持する",
   },
+  {
+    label: "move link maintenance",
+    description:
+      "移動前の標準Markdown・wikiリンク影響確認、確認後の一括更新、クラッシュ復旧、対象が変わっていない場合の1段階Undo",
+  },
 ];
 
 const planned: readonly Capability[] = [
   {
     label: "link maintenance",
-    description: "移動時のリンク更新と壊れたリンクの修復",
+    description: "外部変更で壊れたリンクの修復候補と確認付き一括修復",
   },
   {
     label: "advanced Explorer operations",

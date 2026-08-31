@@ -9,8 +9,10 @@ import {
   postApiV1OperationsCreateFile,
   postApiV1OperationsDuplicate,
   postApiV1OperationsMove,
+  postApiV1OperationsMovePreview,
   postApiV1OperationsSave,
   postApiV1OperationsTrash,
+  postApiV1OperationsUndo,
   postApiV1OperationsUpload,
   postApiV1Scan,
 } from "./generated";
@@ -93,8 +95,18 @@ export const browserApi: BrowserApi = {
       await postApiV1OperationsMove(request, sameOrigin, networkFetch),
       200,
     ),
+  previewMove: async (request) =>
+    unwrap(
+      await postApiV1OperationsMovePreview(request, sameOrigin, networkFetch),
+      200,
+    ),
   duplicateEntry: async (request) =>
     unwrap(await postApiV1OperationsDuplicate(request, sameOrigin), 200),
   trashEntry: async (request) =>
     unwrap(await postApiV1OperationsTrash(request, sameOrigin), 200),
+  undoOperation: async (request) =>
+    unwrap(
+      await postApiV1OperationsUndo(request, sameOrigin, networkFetch),
+      200,
+    ),
 };

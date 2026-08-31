@@ -407,6 +407,7 @@
               "upload",
               "create_directory",
               "move",
+              "undo",
               "duplicate",
               "trash",
               "external"
@@ -441,6 +442,35 @@
             "type": "string"
           },
           "trashId": {
+            "type": "string"
+          },
+          "updatedLinkFiles": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updatedLinkOccurrences": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updatedLinks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "revision": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "revision"
+              ]
+            }
+          },
+          "undoneOperationId": {
             "type": "string"
           }
         },
@@ -582,10 +612,126 @@
           "baseRevision": {
             "type": "string",
             "minLength": 1
+          },
+          "confirmationId": {
+            "type": "string",
+            "format": "uuid"
           }
         },
         "required": [
           "operationId",
+          "actor",
+          "client",
+          "sourcePath",
+          "destinationPath"
+        ]
+      },
+      "MovePreviewResponse": {
+        "type": "object",
+        "properties": {
+          "confirmationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sourcePath": {
+            "type": "string"
+          },
+          "destinationPath": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "movedPath": {
+                  "type": "string"
+                },
+                "rewrites": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "markdown",
+                          "wiki"
+                        ]
+                      },
+                      "oldTarget": {
+                        "type": "string"
+                      },
+                      "newTarget": {
+                        "type": "string"
+                      },
+                      "occurrences": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "oldTarget",
+                      "newTarget",
+                      "occurrences"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "path",
+                "movedPath",
+                "rewrites"
+              ]
+            }
+          },
+          "totalOccurrences": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "confirmationId",
+          "expiresAt",
+          "sourcePath",
+          "destinationPath",
+          "files",
+          "totalOccurrences"
+        ]
+      },
+      "MovePreviewRequest": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "string",
+            "minLength": 1
+          },
+          "client": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sourcePath": {
+            "type": "string",
+            "minLength": 1
+          },
+          "destinationPath": {
+            "type": "string",
+            "minLength": 1
+          },
+          "baseRevision": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
           "actor",
           "client",
           "sourcePath",
@@ -653,6 +799,33 @@
           "actor",
           "client",
           "path"
+        ]
+      },
+      "UndoOperationRequest": {
+        "type": "object",
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "actor": {
+            "type": "string",
+            "minLength": 1
+          },
+          "client": {
+            "type": "string",
+            "minLength": 1
+          },
+          "targetOperationId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "operationId",
+          "actor",
+          "client",
+          "targetOperationId"
         ]
       },
       "LivenessResponse": {
@@ -1445,6 +1618,92 @@
         }
       }
     },
+    "/api/v1/operations/move-preview": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MovePreviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Move impact preview with a one-time confirmation ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovePreviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Mutation origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Vault entry not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Revision or destination conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected operation failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Mutation service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/operations/duplicate": {
       "post": {
         "requestBody": {
@@ -1539,6 +1798,92 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/TrashEntryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed Vault operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Mutation origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Vault entry not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Revision or destination conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected operation failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Mutation service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/undo": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UndoOperationRequest"
               }
             }
           }

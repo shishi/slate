@@ -17,6 +17,7 @@ import {
   referencesForDocument,
   referencesForDocuments,
 } from "./document-references";
+import { isMarkdownPath } from "./markdown-path";
 import type { VaultReader } from "./vault-reader";
 
 export type ScanIssueCode =
@@ -81,7 +82,7 @@ function isExcluded(name: string): boolean {
 function isReferenceSourcePath(path: string): boolean {
   const extension = extname(path).toLowerCase();
   return (
-    extension === ".md" ||
+    isMarkdownPath(path) ||
     extension === ".html" ||
     extension === ".htm" ||
     extension === ".css"
@@ -214,7 +215,7 @@ export class VaultScanner {
               }
             } else {
               const extension = extname(candidate.path).toLowerCase();
-              if (extension === ".md") {
+              if (isMarkdownPath(candidate.path)) {
                 referenceSources.push({
                   kind: "markdown",
                   path: candidate.path,

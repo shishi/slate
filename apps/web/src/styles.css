@@ -1354,6 +1354,40 @@ select:focus-visible,
   color: var(--text);
 }
 
+.move-impact {
+  max-block-size: min(42vh, 24rem);
+  margin-block-start: 1rem;
+  padding: 0.75rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface-raised);
+}
+
+.move-impact p {
+  margin-block: 0 0.5rem;
+}
+
+.move-impact ul {
+  margin-block: 0.35rem 0;
+  padding-inline-start: 1.25rem;
+}
+
+.operation-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0.5rem 1rem;
+}
+
+.operation-notice button {
+  flex: none;
+}
+
+.operation-notice p {
+  margin: 0;
+}
+
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

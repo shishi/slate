@@ -3,6 +3,7 @@ import { expect, test } from "@playwright/test";
 test("moves a file by dropping it on an Explorer directory", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 1440, height: 1400 });
   await page.goto("/");
 
   const source = page.getByRole("treeitem", { name: "note.md" });

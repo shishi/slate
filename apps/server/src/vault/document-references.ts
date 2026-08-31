@@ -4,13 +4,30 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import { parse as parseYaml } from "yaml";
+import {
+  isMap,
+  isPair,
+  isScalar,
+  isSeq,
+  parseDocument as parseYamlDocument,
+} from "yaml";
 import {
   extractWikiReferenceCandidates,
+  extractWikiReferenceOccurrences,
   type ReferenceSource,
   type VaultReferenceCandidate,
   type VaultReferenceSyntax,
 } from "./asset-references";
+import { hasMarkdownExtension, MARKDOWN_EXTENSIONS } from "./markdown-path";
+
+export type MarkdownReferenceOccurrence = {
+  kind: "markdown" | "wiki";
+  rawTarget: string;
+  start: number;
+  end: number;
+  occurrences: number;
+  replacementStyle?: "yaml_single_quoted" | "yaml_double_quoted";
+};
 
 export type DocumentLink = {
   kind: VaultReferenceSyntax;
@@ -74,7 +91,7 @@ function safeVaultSegments(path: string): string[] | undefined {
     : undefined;
 }
 
-function standardTarget(
+export function standardTarget(
   sourcePath: string,
   rawTarget: string,
   existingPaths: ReadonlySet<string>,
@@ -160,12 +177,10 @@ function normalizedWikiTarget(
     segments.push(segment);
   }
   if (segments.length === 0) return undefined;
-  const basename = segments.at(-1) ?? "";
-  if (!basename.includes(".")) segments[segments.length - 1] = `${basename}.md`;
   return segments.join("/");
 }
 
-function wikiTarget(
+export function wikiTarget(
   sourcePath: string,
   rawTarget: string,
   existingPaths: ReadonlySet<string>,
@@ -174,13 +189,32 @@ function wikiTarget(
   const normalized = normalizedWikiTarget(sourcePath, rawTarget);
   if (!normalized) return undefined;
   if (existingPaths.has(normalized)) return normalized;
+  const markdownCandidates = hasMarkdownExtension(normalized)
+    ? []
+    : MARKDOWN_EXTENSIONS.map(
+        (extension) => `${normalized}${extension}`,
+      ).filter((candidate) => existingPaths.has(candidate));
+  if (markdownCandidates.length === 1) return markdownCandidates[0];
+  if (markdownCandidates.length > 1) return "";
   if (rawTarget.includes("/") || rawTarget.startsWith("/")) return "";
   const basename = normalized.split("/").at(-1);
   if (!basename) return undefined;
-  return basenameIndex.get(basename) ?? "";
+  const indexedCandidates = [
+    basenameIndex.get(basename),
+    ...(hasMarkdownExtension(basename)
+      ? []
+      : MARKDOWN_EXTENSIONS.map((extension) =>
+          basenameIndex.get(`${basename}${extension}`),
+        )),
+  ];
+  if (indexedCandidates.includes(null)) return "";
+  const basenameCandidates = indexedCandidates.filter(
+    (candidate): candidate is string => typeof candidate === "string",
+  );
+  return basenameCandidates.length === 1 ? basenameCandidates[0] : "";
 }
 
-function wikiBasenameIndex(
+export function wikiBasenameIndex(
   existingPaths: ReadonlySet<string>,
 ): ReadonlyMap<string, string | null> {
   const index = new Map<string, string | null>();
@@ -463,34 +497,266 @@ function maskObsidianComments(root: MarkdownNode, source: string): string {
   return output.join("");
 }
 
+function withOffset(
+  occurrences: ReturnType<typeof extractWikiReferenceOccurrences>,
+  offset: number,
+  replacementStyle?: MarkdownReferenceOccurrence["replacementStyle"],
+): MarkdownReferenceOccurrence[] {
+  return occurrences.map((occurrence) => ({
+    ...occurrence,
+    start: occurrence.start + offset,
+    end: occurrence.end + offset,
+    occurrences: 1,
+    ...(replacementStyle ? { replacementStyle } : {}),
+  }));
+}
+
+function yamlWikiReferenceOccurrences(
+  source: string,
+  offset: number,
+): MarkdownReferenceOccurrence[] {
+  const document = parseYamlDocument(source);
+  if (document.errors.length > 0) return [];
+  const references: MarkdownReferenceOccurrence[] = [];
+  const visit = (value: unknown): void => {
+    if (isScalar(value)) {
+      if (typeof value.value !== "string" || !value.range) return;
+      const [start, valueEnd] = value.range;
+      const replacementStyle =
+        value.type === "QUOTE_SINGLE"
+          ? "yaml_single_quoted"
+          : value.type === "QUOTE_DOUBLE"
+            ? "yaml_double_quoted"
+            : undefined;
+      const rawValue = source.slice(start, valueEnd);
+      if (replacementStyle === "yaml_single_quoted") {
+        const boundaries: number[] = [1];
+        let rawCursor = 1;
+        let decodedCursor = 0;
+        const rawEnd = rawValue.endsWith("'")
+          ? rawValue.length - 1
+          : rawValue.length;
+        while (rawCursor < rawEnd && decodedCursor < value.value.length) {
+          if (rawValue[rawCursor] === "'" && rawValue[rawCursor + 1] === "'") {
+            rawCursor += 2;
+            decodedCursor += 1;
+            boundaries[decodedCursor] = rawCursor;
+            continue;
+          }
+          const character = String.fromCodePoint(
+            rawValue.codePointAt(rawCursor) ?? 0,
+          );
+          for (let unit = 1; unit <= character.length; unit += 1) {
+            boundaries[decodedCursor + unit] = rawCursor + unit;
+          }
+          rawCursor += character.length;
+          decodedCursor += character.length;
+        }
+        for (const occurrence of extractWikiReferenceOccurrences(value.value)) {
+          const rawStart = boundaries[occurrence.start];
+          const rawEnd = boundaries[occurrence.end];
+          if (rawStart === undefined || rawEnd === undefined) continue;
+          references.push({
+            ...occurrence,
+            start: offset + start + rawStart,
+            end: offset + start + rawEnd,
+            occurrences: 1,
+            replacementStyle,
+          });
+        }
+      } else {
+        references.push(
+          ...withOffset(
+            extractWikiReferenceOccurrences(rawValue),
+            offset + start,
+            replacementStyle,
+          ),
+        );
+      }
+      return;
+    }
+    if (isMap(value) || isSeq(value)) {
+      for (const item of value.items) {
+        if (isPair(item)) {
+          visit(item.value);
+        } else {
+          visit(item);
+        }
+      }
+    }
+  };
+  visit(document.contents);
+  return references;
+}
+
+function markdownDestinationRange(
+  node: MarkdownNode,
+  source: string,
+): { start: number; end: number } | undefined {
+  const nodeStart = node.position?.start.offset;
+  const nodeEnd = node.position?.end.offset;
+  if (nodeStart === undefined || nodeEnd === undefined) return undefined;
+  const raw = source.slice(nodeStart, nodeEnd);
+  if (raw.startsWith("<") && raw.endsWith(">") && !raw.includes("](")) {
+    return { start: nodeStart + 1, end: nodeEnd - 1 };
+  }
+  const openingBracket = raw.startsWith("![") ? 1 : 0;
+  if (raw[openingBracket] !== "[") return undefined;
+  let closingBracket = -1;
+  let bracketDepth = 0;
+  for (let index = openingBracket + 1; index < raw.length; index += 1) {
+    const character = raw[index];
+    if (character === "\\") {
+      index += 1;
+      continue;
+    }
+    if (character === "[") bracketDepth += 1;
+    else if (character === "]") {
+      if (bracketDepth === 0) {
+        closingBracket = index;
+        break;
+      }
+      bracketDepth -= 1;
+    }
+  }
+  if (closingBracket < 0) return undefined;
+  const delimiter = node.type === "definition" ? ":" : "(";
+  if (raw[closingBracket + 1] !== delimiter) return undefined;
+  let cursor = closingBracket + 2;
+  while (raw[cursor] === " " || raw[cursor] === "\t") cursor += 1;
+  if (raw[cursor] === "<") {
+    const start = cursor + 1;
+    cursor = start;
+    let escaped = false;
+    while (cursor < raw.length) {
+      const character = raw[cursor];
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === ">") {
+        return { start: nodeStart + start, end: nodeStart + cursor };
+      } else if (character === "\r" || character === "\n") return undefined;
+      cursor += 1;
+    }
+    return undefined;
+  }
+  const start = cursor;
+  let depth = 0;
+  while (cursor < raw.length) {
+    const character = raw[cursor];
+    if (character === "\\" && cursor + 1 < raw.length) {
+      cursor += 2;
+      continue;
+    }
+    if (character === "(") depth += 1;
+    else if (character === ")") {
+      if (depth === 0) break;
+      depth -= 1;
+    } else if (/\s/.test(character ?? "") && depth === 0) break;
+    cursor += 1;
+  }
+  return cursor > start
+    ? { start: nodeStart + start, end: nodeStart + cursor }
+    : undefined;
+}
+
+export function markdownReferenceOccurrences(
+  source: string,
+): MarkdownReferenceOccurrence[] {
+  const initialRoot = markdownParser.parse(source) as MarkdownNode;
+  const parsedSource = maskObsidianComments(initialRoot, source);
+  const root =
+    parsedSource === source
+      ? initialRoot
+      : (markdownParser.parse(parsedSource) as MarkdownNode);
+  const definitions = new Map<string, MarkdownNode>();
+  const definitionUses = new Map<string, number>();
+  const references: MarkdownReferenceOccurrence[] = [];
+
+  const collectDefinitions = (node: MarkdownNode): void => {
+    if (node.type === "definition" && node.identifier && node.url) {
+      if (!definitions.has(node.identifier))
+        definitions.set(node.identifier, node);
+    }
+    for (const child of node.children ?? []) collectDefinitions(child);
+  };
+  collectDefinitions(root);
+
+  const visit = (node: MarkdownNode): void => {
+    if ((node.type === "link" || node.type === "image") && node.url) {
+      const range = markdownDestinationRange(node, parsedSource);
+      if (range) {
+        references.push({
+          kind: "markdown",
+          rawTarget: node.url,
+          ...range,
+          occurrences: 1,
+        });
+      }
+      return;
+    }
+    if (
+      (node.type === "linkReference" || node.type === "imageReference") &&
+      node.identifier
+    ) {
+      definitionUses.set(
+        node.identifier,
+        (definitionUses.get(node.identifier) ?? 0) + 1,
+      );
+      return;
+    }
+    if (node.type === "text") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined) {
+        references.push(
+          ...withOffset(
+            extractWikiReferenceOccurrences(parsedSource.slice(start, end)),
+            start,
+          ),
+        );
+      }
+    } else if (node.type === "yaml" && node.value) {
+      const nodeStart = node.position?.start.offset;
+      const nodeEnd = node.position?.end.offset;
+      if (nodeStart !== undefined && nodeEnd !== undefined) {
+        const raw = parsedSource.slice(nodeStart, nodeEnd);
+        const valueOffset = raw.indexOf(node.value);
+        if (valueOffset >= 0) {
+          references.push(
+            ...yamlWikiReferenceOccurrences(
+              node.value,
+              nodeStart + valueOffset,
+            ),
+          );
+        }
+      }
+    }
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(root);
+  for (const [identifier, occurrences] of definitionUses) {
+    const definition = definitions.get(identifier);
+    if (!definition?.url) continue;
+    const range = markdownDestinationRange(definition, parsedSource);
+    if (range) {
+      references.push({
+        kind: "markdown",
+        rawTarget: definition.url,
+        ...range,
+        occurrences,
+      });
+    }
+  }
+  return references.sort((left, right) => left.start - right.start);
+}
+
 function yamlWikiReferenceCandidates(
   source: string,
 ): VaultReferenceCandidate[] {
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(source);
-  } catch {
-    return [];
-  }
-  const references: VaultReferenceCandidate[] = [];
-  const visited = new WeakSet<object>();
-  const visit = (value: unknown): void => {
-    if (typeof value === "string") {
-      references.push(...extractWikiReferenceCandidates(value));
-      return;
-    }
-    if (Array.isArray(value)) {
-      for (const child of value) visit(child);
-      return;
-    }
-    if (value && typeof value === "object") {
-      if (visited.has(value)) return;
-      visited.add(value);
-      for (const child of Object.values(value)) visit(child);
-    }
-  };
-  visit(parsed);
-  return references;
+  return yamlWikiReferenceOccurrences(source, 0).map(({ kind, rawTarget }) => ({
+    kind,
+    rawTarget,
+  }));
 }
 
 function markdownReferenceCandidates(

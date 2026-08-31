@@ -5,6 +5,7 @@ import {
   type IDBPTransaction,
   openDB,
 } from "idb";
+import type { OperationResult } from "../api/generated";
 import type { DraftSnapshot } from "./draft-queue";
 
 export type ReplicaRecord = {
@@ -115,9 +116,19 @@ export type MoveIntentRecord = {
   sourcePath: string;
   destinationPath: string;
   baseRevision?: string;
+  confirmationId?: string;
   createdAt: number;
   status: "moving" | "completed" | "conflict";
   mappings: MoveRedirectMapping[];
+  result?: OperationResult;
+};
+
+export type UndoIntentRecord = {
+  operationId: string;
+  actor: string;
+  client: string;
+  targetOperationId: string;
+  createdAt: number;
 };
 
 export interface SlateDatabaseSchema extends DBSchema {
@@ -145,6 +156,10 @@ export interface SlateDatabaseSchema extends DBSchema {
     key: string;
     value: MoveIntentRecord;
   };
+  undoIntents: {
+    key: string;
+    value: UndoIntentRecord;
+  };
 }
 
 export type SlateDatabase = IDBPDatabase<SlateDatabaseSchema>;
@@ -161,7 +176,7 @@ export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
   const blocked = new Promise<never>((_resolve, reject) => {
     rejectBlocked = reject;
   });
-  const opening = openDB<SlateDatabaseSchema>(name, 3, {
+  const opening = openDB<SlateDatabaseSchema>(name, 4, {
     upgrade(database, oldVersion) {
       if (oldVersion < 1) {
         database.createObjectStore("drafts", { keyPath: "path" });
@@ -176,6 +191,9 @@ export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
       }
       if (oldVersion < 3) {
         database.createObjectStore("moveIntents", { keyPath: "operationId" });
+      }
+      if (oldVersion < 4) {
+        database.createObjectStore("undoIntents", { keyPath: "operationId" });
       }
     },
     blocked() {

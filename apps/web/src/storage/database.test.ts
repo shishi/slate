@@ -47,6 +47,7 @@ describe("openSlateDatabase", () => {
 
     const retry = await openSlateDatabase(name);
     expect(retry.objectStoreNames).toContain("moveIntents");
+    expect(retry.objectStoreNames).toContain("undoIntents");
     retry.close();
   });
 
@@ -55,9 +56,9 @@ describe("openSlateDatabase", () => {
     databaseNames.add(name);
     const database = await openSlateDatabase(name);
 
-    const next = await openDB(name, 4);
+    const next = await openDB(name, 5);
 
-    expect(next.version).toBe(4);
+    expect(next.version).toBe(5);
     next.close();
     database.close();
   });

@@ -1,11 +1,14 @@
-import { constants } from "node:fs";
-import { open, rm } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { createHash } from "node:crypto";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, readdir, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { VaultError } from "../domain/errors";
 import { resolveWriteSafePath } from "../domain/path-policy";
 import type { StoredOperation } from "../storage/ledger";
+import { VaultReader } from "../vault/vault-reader";
 import {
   AtomicPathChangedError,
+  AtomicWriteCommittedError,
   CopyEntryError,
   commitAtomicTempNoReplace,
   directoryTreeRevision,
@@ -13,8 +16,16 @@ import {
   renameAndSync,
   renameNoReplaceAndSync,
   syncDirectory,
+  writeAtomicFile,
 } from "./atomic-file";
 import type { ChangeCoordinator, ChangeResult } from "./change-coordinator";
+import {
+  parseStagedLinkMove,
+  parseStagedUndoMove,
+  type StagedLinkMove,
+  type StagedLinkUpdate,
+  type StagedUndoMove,
+} from "./move-operation";
 
 export type RecoveryReport = {
   finalized: string[];
@@ -38,10 +49,16 @@ type EntryState =
 async function entryState(path: string): Promise<EntryState> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { kind: "missing" };
+    }
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+      return { kind: "unsupported" };
     }
     throw error;
   }
@@ -72,6 +89,59 @@ async function statePath(root: string, path: string): Promise<string> {
   return resolveWriteSafePath(root, path);
 }
 
+function operationToken(operationId: string): string {
+  return createHash("sha256").update(operationId).digest("hex").slice(0, 24);
+}
+
+async function removeOrphanedLinkData(
+  coordinator: ChangeCoordinator,
+): Promise<void> {
+  const dataRoot = await statePath(coordinator.stateRoot, "operation-data");
+  let dataStatus: Stats;
+  try {
+    dataStatus = await lstat(dataRoot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!dataStatus.isDirectory() || dataStatus.isSymbolicLink()) {
+    throw new AtomicPathChangedError();
+  }
+  const operations = coordinator.ledger.listOperations();
+  const trackedTokens = new Set(
+    operations.map(({ operationId }) => operationToken(operationId)),
+  );
+  for (const operation of operations) {
+    const files =
+      parseStagedLinkMove(operation.payload.linkMove)?.files ??
+      parseStagedUndoMove(operation.payload.undoMove)?.files ??
+      [];
+    for (const file of files) {
+      for (const path of [file.beforeStatePath, file.afterStatePath]) {
+        const token = /^operation-data\/([0-9a-f]{24})\//.exec(path)?.[1];
+        if (token) trackedTokens.add(token);
+      }
+    }
+  }
+  let removed = false;
+  for (const entry of await readdir(dataRoot, { withFileTypes: true })) {
+    if (
+      !entry.isDirectory() ||
+      !/^[0-9a-f]{24}$/.test(entry.name) ||
+      trackedTokens.has(entry.name)
+    ) {
+      continue;
+    }
+    const orphan = await statePath(
+      coordinator.stateRoot,
+      `operation-data/${entry.name}`,
+    );
+    await rm(orphan, { recursive: true, force: true });
+    removed = true;
+  }
+  if (removed) await syncDirectory(dataRoot);
+}
+
 async function atomicPaths(
   coordinator: ChangeCoordinator,
   operation: StoredOperation,
@@ -95,7 +165,9 @@ async function atomicPaths(
 }
 
 function resultFor(operation: StoredOperation): ChangeResult {
-  const stored = operation.payload?.result;
+  const stored =
+    operation.payload?.result ??
+    parseStagedUndoMove(operation.payload.undoMove)?.result;
   if (stored && typeof stored === "object" && !Array.isArray(stored)) {
     return stored as ChangeResult;
   }
@@ -175,7 +247,9 @@ function matchesSource(state: EntryState, operation: StoredOperation): boolean {
 function sourceIdentity(
   operation: StoredOperation,
 ): { dev: number; ino: number } | undefined {
-  const value = operation.payload.sourceIdentity;
+  const value =
+    operation.payload.sourceIdentity ??
+    parseStagedUndoMove(operation.payload.undoMove)?.sourceIdentity;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
   }
@@ -183,6 +257,1028 @@ function sourceIdentity(
   return typeof dev === "number" && typeof ino === "number"
     ? { dev, ino }
     : undefined;
+}
+
+function stagedLinkMove(
+  operation: StoredOperation,
+): StagedLinkMove | undefined {
+  return parseStagedLinkMove(operation.payload.linkMove);
+}
+
+function stagedUndoMove(
+  operation: StoredOperation,
+): StagedUndoMove | undefined {
+  return parseStagedUndoMove(operation.payload.undoMove);
+}
+
+async function stagedBytes(
+  path: string,
+  revision: string,
+): Promise<Uint8Array> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    if ((await hashOpenFile(handle)) !== revision) {
+      throw new AtomicPathChangedError();
+    }
+    return new Uint8Array(await handle.readFile());
+  } finally {
+    await handle.close();
+  }
+}
+
+async function removeExpectedAtomicTemp(
+  destination: string,
+  tempName: string,
+  expectedRevision: string,
+): Promise<void> {
+  const temp = join(dirname(destination), tempName);
+  const state = await entryState(temp);
+  if (state.kind === "missing") return;
+  if (state.kind !== "file" || state.revision !== expectedRevision) {
+    throw new AtomicPathChangedError();
+  }
+  await rm(temp);
+  await syncDirectory(dirname(temp));
+}
+
+async function removeAllowedAtomicTemp(
+  destination: string,
+  tempName: string,
+  allowedRevisions: readonly string[],
+): Promise<void> {
+  const temp = join(dirname(destination), tempName);
+  const state = await entryState(temp);
+  if (state.kind === "missing") return;
+  if (state.kind !== "file" || !allowedRevisions.includes(state.revision)) {
+    throw new AtomicPathChangedError();
+  }
+  await rm(temp);
+  await syncDirectory(dirname(temp));
+}
+
+function recoveryMovedPath(
+  path: string,
+  sourcePath: string,
+  destinationPath: string,
+): string {
+  return path === sourcePath || path.startsWith(`${sourcePath}/`)
+    ? `${destinationPath}${path.slice(sourcePath.length)}`
+    : path;
+}
+
+async function recoveryMoveSnapshotMatches(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  metadata: StagedLinkMove,
+  moved: boolean,
+): Promise<boolean> {
+  if (!metadata.entrySnapshot || !metadata.markdownSnapshot) return true;
+  if (!operation.sourcePath || !operation.destinationPath) return false;
+  const sourcePath = operation.sourcePath;
+  const destinationPath = operation.destinationPath;
+  const compare = (
+    left: readonly [string, string],
+    right: readonly [string, string],
+  ) => left[1].localeCompare(right[1]) || left[0].localeCompare(right[0]);
+  const currentEntries = (
+    await new VaultReader(coordinator.vaultRoot).listTree()
+  )
+    .map((entry) => [entry.type, entry.path] as const)
+    .sort(compare);
+  const expectedEntries = metadata.entrySnapshot
+    .map(
+      ([type, path]) =>
+        [
+          type,
+          moved ? recoveryMovedPath(path, sourcePath, destinationPath) : path,
+        ] as const,
+    )
+    .sort(compare);
+  if (JSON.stringify(currentEntries) !== JSON.stringify(expectedEntries)) {
+    return false;
+  }
+  for (const [path, revision] of metadata.markdownSnapshot) {
+    const currentPath = moved
+      ? recoveryMovedPath(path, sourcePath, destinationPath)
+      : path;
+    const current = await entryState(
+      await resolveVaultPath(coordinator.vaultRoot, currentPath),
+    );
+    if (current.kind !== "file") return false;
+    const staged = metadata.files.find((file) => file.path === path);
+    const allowed =
+      moved && staged
+        ? [staged.beforeRevision, staged.afterRevision]
+        : [revision];
+    if (!allowed.includes(current.revision)) return false;
+  }
+  return true;
+}
+
+async function recoverPendingMoveRollback(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  metadata: StagedLinkMove,
+  sourcePath: string,
+  destinationPath: string,
+  report: RecoveryReport,
+): Promise<void> {
+  const identity = sourceIdentity(operation);
+  if (!identity) throw new AtomicPathChangedError();
+  const [source, destination] = await Promise.all([
+    entryState(sourcePath),
+    entryState(destinationPath),
+  ]);
+  const movedSourceLink = metadata.files.find(
+    (file) => file.movedPath === operation.destinationPath,
+  );
+  const restoredSourceLink = metadata.files.find(
+    (file) => file.path === operation.sourcePath,
+  );
+  const moveStillCommitted =
+    source.kind === "missing" &&
+    (matchesIdentity(destination, identity) ||
+      (destination.kind === "file" &&
+        movedSourceLink !== undefined &&
+        [
+          movedSourceLink.beforeRevision,
+          movedSourceLink.afterRevision,
+        ].includes(destination.revision)));
+  const moveAlreadyReversed =
+    destination.kind === "missing" &&
+    (matchesIdentity(source, identity) ||
+      (source.kind === "file" &&
+        restoredSourceLink !== undefined &&
+        [
+          restoredSourceLink.beforeRevision,
+          restoredSourceLink.afterRevision,
+        ].includes(source.revision)));
+  if (!moveStillCommitted && !moveAlreadyReversed) {
+    throw new AtomicPathChangedError();
+  }
+
+  const token = createHash("sha256")
+    .update(operation.operationId)
+    .digest("hex")
+    .slice(0, 24);
+  for (const [index, file] of metadata.files.entries()) {
+    const path = moveStillCommitted ? file.movedPath : file.path;
+    const absolute = await resolveVaultPath(coordinator.vaultRoot, path);
+    const current = await entryState(absolute);
+    if (current.kind !== "file") throw new AtomicPathChangedError();
+    if (current.revision === file.afterRevision) {
+      const beforePath = await statePath(
+        coordinator.stateRoot,
+        file.beforeStatePath,
+      );
+      const beforeBytes = await stagedBytes(beforePath, file.beforeRevision);
+      try {
+        await writeAtomicFile(
+          absolute,
+          join(
+            dirname(absolute),
+            `.slate-tmp-recover-rollback-${token}-${index}`,
+          ),
+          beforeBytes,
+          {
+            expectedRevision: file.afterRevision,
+            onDestinationReplaced: () =>
+              coordinator.passLinkDestinationReplacedBarrier(
+                "move",
+                index,
+                true,
+              ),
+          },
+        );
+      } catch (error) {
+        if (!(error instanceof AtomicWriteCommittedError)) throw error;
+        await syncDirectory(dirname(absolute));
+      }
+    } else if (current.revision !== file.beforeRevision) {
+      throw new AtomicPathChangedError();
+    }
+  }
+
+  if (moveStillCommitted) {
+    const movedStatus = await lstat(destinationPath);
+    await renameNoReplaceAndSync(destinationPath, sourcePath, {
+      expectedSource: { dev: movedStatus.dev, ino: movedStatus.ino },
+    });
+  }
+
+  for (const [index, file] of metadata.files.entries()) {
+    const absolute = await resolveVaultPath(coordinator.vaultRoot, file.path);
+    const allowed = [file.beforeRevision, file.afterRevision];
+    for (const name of [
+      `.slate-tmp-${token}-link-${index}`,
+      `.slate-tmp-recover-${token}-${index}`,
+      `.slate-tmp-${token}-link-rollback-${index}`,
+      `.slate-tmp-recover-rollback-${token}-${index}`,
+    ]) {
+      await removeAllowedAtomicTemp(absolute, name, allowed);
+    }
+  }
+  coordinator.ledger.markRolledBack(operation.operationId);
+  report.rolledBack.push(operation.operationId);
+}
+
+async function continueRecoveredMoveAsRollback(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  metadata: StagedLinkMove,
+  sourcePath: string,
+  destinationPath: string,
+  report: RecoveryReport,
+): Promise<void> {
+  const rollbackMetadata: StagedLinkMove = {
+    ...metadata,
+    phase: "rollback_pending",
+  };
+  coordinator.ledger.updatePendingPayload(operation.operationId, {
+    ...operation.payload,
+    linkMove: {
+      ...(operation.payload.linkMove as Record<string, unknown>),
+      phase: "rollback_pending",
+    },
+  });
+  try {
+    await recoverPendingMoveRollback(
+      coordinator,
+      operation,
+      rollbackMetadata,
+      sourcePath,
+      destinationPath,
+      report,
+    );
+  } catch {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+  }
+}
+
+async function recoverPendingUndoRollback(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  metadata: StagedUndoMove,
+  sourcePath: string,
+  destinationPath: string,
+  report: RecoveryReport,
+): Promise<void> {
+  const [source, destination] = await Promise.all([
+    entryState(sourcePath),
+    entryState(destinationPath),
+  ]);
+  const undoneSourceLink = metadata.files.find(
+    (file) => file.path === operation.destinationPath,
+  );
+  const restoredMovedSourceLink = metadata.files.find(
+    (file) => file.movedPath === operation.sourcePath,
+  );
+  const undoStillCommitted =
+    source.kind === "missing" &&
+    (matchesIdentity(destination, metadata.sourceIdentity) ||
+      (destination.kind === "file" &&
+        undoneSourceLink !== undefined &&
+        [
+          undoneSourceLink.beforeRevision,
+          undoneSourceLink.afterRevision,
+        ].includes(destination.revision)));
+  const undoAlreadyReversed =
+    destination.kind === "missing" &&
+    (matchesIdentity(source, metadata.sourceIdentity) ||
+      (source.kind === "file" &&
+        restoredMovedSourceLink !== undefined &&
+        [
+          restoredMovedSourceLink.beforeRevision,
+          restoredMovedSourceLink.afterRevision,
+        ].includes(source.revision)));
+  if (!undoStillCommitted && !undoAlreadyReversed) {
+    throw new AtomicPathChangedError();
+  }
+
+  const token = createHash("sha256")
+    .update(operation.operationId)
+    .digest("hex")
+    .slice(0, 24);
+  for (const [index, file] of metadata.files.entries()) {
+    const path = undoStillCommitted ? file.path : file.movedPath;
+    const absolute = await resolveVaultPath(coordinator.vaultRoot, path);
+    const current = await entryState(absolute);
+    if (current.kind !== "file") throw new AtomicPathChangedError();
+    if (current.revision === file.beforeRevision) {
+      const afterPath = await statePath(
+        coordinator.stateRoot,
+        file.afterStatePath,
+      );
+      const afterBytes = await stagedBytes(afterPath, file.afterRevision);
+      try {
+        await writeAtomicFile(
+          absolute,
+          join(
+            dirname(absolute),
+            `.slate-tmp-recover-rollback-${token}-${index}`,
+          ),
+          afterBytes,
+          {
+            expectedRevision: file.beforeRevision,
+            onDestinationReplaced: () =>
+              coordinator.passLinkDestinationReplacedBarrier(
+                "undo",
+                index,
+                true,
+              ),
+          },
+        );
+      } catch (error) {
+        if (!(error instanceof AtomicWriteCommittedError)) throw error;
+        await syncDirectory(dirname(absolute));
+      }
+    } else if (current.revision !== file.afterRevision) {
+      throw new AtomicPathChangedError();
+    }
+  }
+
+  if (undoStillCommitted) {
+    const movedStatus = await lstat(destinationPath);
+    await renameNoReplaceAndSync(destinationPath, sourcePath, {
+      expectedSource: { dev: movedStatus.dev, ino: movedStatus.ino },
+    });
+  }
+
+  for (const [index, file] of metadata.files.entries()) {
+    const absolute = await resolveVaultPath(
+      coordinator.vaultRoot,
+      file.movedPath,
+    );
+    const allowed = [file.beforeRevision, file.afterRevision];
+    for (const name of [
+      `.slate-tmp-${token}-undo-${index}`,
+      `.slate-tmp-recover-${token}-${index}`,
+      `.slate-tmp-${token}-undo-rollback-${index}`,
+      `.slate-tmp-recover-rollback-${token}-${index}`,
+    ]) {
+      await removeAllowedAtomicTemp(absolute, name, allowed);
+    }
+  }
+  coordinator.ledger.markRolledBack(operation.operationId);
+  report.rolledBack.push(operation.operationId);
+}
+
+async function continueRecoveredUndoAsRollback(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  metadata: StagedUndoMove,
+  sourcePath: string,
+  destinationPath: string,
+  report: RecoveryReport,
+): Promise<void> {
+  const rollbackMetadata: StagedUndoMove = {
+    ...metadata,
+    phase: "rollback_pending",
+  };
+  coordinator.ledger.updatePendingPayload(operation.operationId, {
+    ...operation.payload,
+    undoMove: {
+      ...(operation.payload.undoMove as Record<string, unknown>),
+      phase: "rollback_pending",
+    },
+  });
+  try {
+    await recoverPendingUndoRollback(
+      coordinator,
+      operation,
+      rollbackMetadata,
+      sourcePath,
+      destinationPath,
+      report,
+    );
+  } catch {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+  }
+}
+
+async function recoverStagedLinkMove(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  metadata: StagedLinkMove,
+  report: RecoveryReport,
+): Promise<void> {
+  if (!operation.sourcePath || !operation.destinationPath) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const sourcePath = await resolveVaultPath(
+    coordinator.vaultRoot,
+    operation.sourcePath,
+  );
+  const destinationPath = await resolveVaultPath(
+    coordinator.vaultRoot,
+    operation.destinationPath,
+  );
+  let [source, destination] = await Promise.all([
+    entryState(sourcePath),
+    entryState(destinationPath),
+  ]);
+  if (metadata.phase === "rollback_pending") {
+    try {
+      await recoverPendingMoveRollback(
+        coordinator,
+        operation,
+        metadata,
+        sourcePath,
+        destinationPath,
+        report,
+      );
+    } catch {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+    }
+    return;
+  }
+  const destinationLink = metadata.files.find(
+    (file) => file.movedPath === operation.destinationPath,
+  );
+  const destinationIsMovedSource =
+    source.kind === "missing" &&
+    (matchesIntended(destination, operation) ||
+      Boolean(
+        destinationLink &&
+          destination.kind === "file" &&
+          destination.revision === destinationLink.afterRevision,
+      ));
+  let retried = false;
+  if (!destinationIsMovedSource) {
+    if (destination.kind !== "missing" || !matchesSource(source, operation)) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+  }
+  if (
+    !(await recoveryMoveSnapshotMatches(
+      coordinator,
+      operation,
+      metadata,
+      destinationIsMovedSource,
+    ))
+  ) {
+    await continueRecoveredMoveAsRollback(
+      coordinator,
+      operation,
+      metadata,
+      sourcePath,
+      destinationPath,
+      report,
+    );
+    return;
+  }
+  if (!destinationIsMovedSource) {
+    if (
+      source.kind === "directory" &&
+      (!metadata.sourceRevision ||
+        (await directoryTreeRevision(sourcePath)) !== metadata.sourceRevision)
+    ) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+  }
+
+  const validated: Array<{
+    index: number;
+    file: StagedLinkUpdate;
+    absolute: string;
+    beforeBytes: Uint8Array;
+    afterBytes: Uint8Array;
+    needsWrite: boolean;
+  }> = [];
+  try {
+    for (const [index, file] of metadata.files.entries()) {
+      const currentAbsolute = await resolveVaultPath(
+        coordinator.vaultRoot,
+        destinationIsMovedSource ? file.movedPath : file.path,
+      );
+      const absolute = await resolveVaultPath(
+        coordinator.vaultRoot,
+        file.movedPath,
+      );
+      const beforePath = await statePath(
+        coordinator.stateRoot,
+        file.beforeStatePath,
+      );
+      const afterPath = await statePath(
+        coordinator.stateRoot,
+        file.afterStatePath,
+      );
+      const [current, beforeBytes, afterBytes] = await Promise.all([
+        entryState(currentAbsolute),
+        stagedBytes(beforePath, file.beforeRevision),
+        stagedBytes(afterPath, file.afterRevision),
+      ]);
+      if (
+        current.kind !== "file" ||
+        (destinationIsMovedSource
+          ? current.revision !== file.beforeRevision &&
+            current.revision !== file.afterRevision
+          : current.revision !== file.beforeRevision)
+      ) {
+        throw new AtomicPathChangedError();
+      }
+      validated.push({
+        index,
+        file,
+        absolute,
+        beforeBytes,
+        afterBytes,
+        needsWrite: current.revision === file.beforeRevision,
+      });
+    }
+  } catch {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+
+  if (!destinationIsMovedSource) {
+    const identity = sourceIdentity(operation);
+    if (!identity) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+    try {
+      await renameNoReplaceAndSync(sourcePath, destinationPath, {
+        expectedRevision: operation.intendedRevision,
+        expectedTreeRevision:
+          source.kind === "directory" ? metadata.sourceRevision : undefined,
+        expectedSource: identity,
+      });
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code === "EEXIST" ||
+        error instanceof AtomicPathChangedError
+      ) {
+        coordinator.ledger.markConflict(operation.operationId);
+        report.conflicts.push(operation.operationId);
+        return;
+      }
+      throw error;
+    }
+    retried = true;
+    [source, destination] = await Promise.all([
+      entryState(sourcePath),
+      entryState(destinationPath),
+    ]);
+  }
+
+  const token = createHash("sha256")
+    .update(operation.operationId)
+    .digest("hex")
+    .slice(0, 24);
+  const written: typeof validated = [];
+  try {
+    for (const [index, item] of validated.entries()) {
+      if (!item.needsWrite) continue;
+      await coordinator.passRecoveryLinkWriteBarrier("move", index);
+      const current = await entryState(item.absolute);
+      if (
+        current.kind !== "file" ||
+        current.revision !== item.file.beforeRevision
+      ) {
+        throw new AtomicPathChangedError();
+      }
+      try {
+        await writeAtomicFile(
+          item.absolute,
+          join(dirname(item.absolute), `.slate-tmp-recover-${token}-${index}`),
+          item.afterBytes,
+          {
+            expectedRevision: item.file.beforeRevision,
+            onDestinationReplaced: () =>
+              coordinator.passLinkDestinationReplacedBarrier(
+                "move",
+                index,
+                true,
+              ),
+          },
+        );
+      } catch (error) {
+        if (error instanceof AtomicWriteCommittedError) written.push(item);
+        throw error;
+      }
+      written.push(item);
+      retried = true;
+    }
+  } catch {
+    await continueRecoveredMoveAsRollback(
+      coordinator,
+      operation,
+      metadata,
+      sourcePath,
+      destinationPath,
+      report,
+    );
+    return;
+  }
+
+  if (
+    !(await recoveryMoveSnapshotMatches(coordinator, operation, metadata, true))
+  ) {
+    await continueRecoveredMoveAsRollback(
+      coordinator,
+      operation,
+      metadata,
+      sourcePath,
+      destinationPath,
+      report,
+    );
+    return;
+  }
+
+  const result = resultFor(operation);
+  const warnings = new Set(result.warnings);
+  const revisions = new Map<
+    string,
+    {
+      path: string;
+      revision: string;
+      actor: string;
+      client: string;
+      observedAt: string;
+    }
+  >();
+  if (operation.intendedRevision) {
+    revisions.set(operation.destinationPath, {
+      path: operation.destinationPath,
+      revision: destinationLink?.afterRevision ?? operation.intendedRevision,
+      actor: operation.actor,
+      client: operation.client,
+      observedAt: operation.observedAt,
+    });
+  }
+  for (const file of metadata.files) {
+    if (file.warning) warnings.add(file.warning);
+    revisions.set(file.movedPath, {
+      path: file.movedPath,
+      revision: file.afterRevision,
+      actor: operation.actor,
+      client: operation.client,
+      observedAt: operation.observedAt,
+    });
+  }
+  result.warnings = [...warnings];
+  result.updatedLinks = metadata.files.map((file) => ({
+    path: file.movedPath,
+    revision: file.afterRevision,
+  }));
+  if (destinationLink) result.revision = destinationLink.afterRevision;
+  const completedDestination = await entryState(destinationPath);
+  const completedSourceRevision =
+    completedDestination.kind === "file"
+      ? completedDestination.revision
+      : completedDestination.kind === "directory"
+        ? await directoryTreeRevision(destinationPath)
+        : undefined;
+  if (!completedSourceRevision) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  for (const item of validated) {
+    const { index } = item;
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-${token}-link-${index}`,
+      item.file.beforeRevision,
+    );
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-recover-${token}-${index}`,
+      item.file.beforeRevision,
+    );
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-${token}-link-rollback-${index}`,
+      item.file.afterRevision,
+    );
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-recover-rollback-${token}-${index}`,
+      item.file.afterRevision,
+    );
+  }
+  const rawLinkMove = operation.payload.linkMove as Record<string, unknown>;
+  coordinator.ledger.updatePendingPayload(operation.operationId, {
+    ...operation.payload,
+    result,
+    linkMove: {
+      ...rawLinkMove,
+      phase: "links_complete",
+      completedSourceRevision,
+    },
+  });
+  coordinator.ledger.complete(operation.operationId, result, [
+    ...revisions.values(),
+  ]);
+  (retried ? report.retried : report.finalized).push(operation.operationId);
+}
+
+function matchesIdentity(
+  state: EntryState,
+  identity: { dev: number; ino: number },
+): boolean {
+  return (
+    (state.kind === "file" || state.kind === "directory") &&
+    state.dev === identity.dev &&
+    state.ino === identity.ino
+  );
+}
+
+async function recoverUndo(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const metadata = stagedUndoMove(operation);
+  if (!metadata || !operation.sourcePath || !operation.destinationPath) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const sourcePath = await resolveVaultPath(
+    coordinator.vaultRoot,
+    operation.sourcePath,
+  );
+  const destinationPath = await resolveVaultPath(
+    coordinator.vaultRoot,
+    operation.destinationPath,
+  );
+  if (metadata.phase === "rollback_pending") {
+    try {
+      await recoverPendingUndoRollback(
+        coordinator,
+        operation,
+        metadata,
+        sourcePath,
+        destinationPath,
+        report,
+      );
+    } catch {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+    }
+    return;
+  }
+  let [source, destination] = await Promise.all([
+    entryState(sourcePath),
+    entryState(destinationPath),
+  ]);
+  let retried = false;
+  const destinationRevision =
+    destination.kind === "file" ? destination.revision : undefined;
+  const reverseMoveCommitted =
+    source.kind === "missing" &&
+    (matchesIdentity(destination, metadata.sourceIdentity) ||
+      (destination.kind === "file" &&
+        metadata.files.some(
+          (file) =>
+            file.path === operation.destinationPath &&
+            destinationRevision === file.beforeRevision,
+        )));
+  if (!reverseMoveCommitted) {
+    const sourceRevisionMatches =
+      source.kind === "file"
+        ? source.revision === metadata.completedSourceRevision
+        : source.kind === "directory"
+          ? (await directoryTreeRevision(sourcePath)) ===
+            metadata.completedSourceRevision
+          : false;
+    if (
+      destination.kind !== "missing" ||
+      !matchesIdentity(source, metadata.sourceIdentity) ||
+      !sourceRevisionMatches
+    ) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+  }
+
+  const validated: Array<{
+    index: number;
+    file: StagedLinkUpdate;
+    absolute: string;
+    beforeBytes: Uint8Array;
+    afterBytes: Uint8Array;
+    needsWrite: boolean;
+  }> = [];
+  try {
+    for (const [index, file] of metadata.files.entries()) {
+      const currentAbsolute = await resolveVaultPath(
+        coordinator.vaultRoot,
+        reverseMoveCommitted ? file.path : file.movedPath,
+      );
+      const absolute = await resolveVaultPath(coordinator.vaultRoot, file.path);
+      const beforePath = await statePath(
+        coordinator.stateRoot,
+        file.beforeStatePath,
+      );
+      const afterPath = await statePath(
+        coordinator.stateRoot,
+        file.afterStatePath,
+      );
+      const [current, beforeBytes, afterBytes] = await Promise.all([
+        entryState(currentAbsolute),
+        stagedBytes(beforePath, file.beforeRevision),
+        stagedBytes(afterPath, file.afterRevision),
+      ]);
+      if (
+        current.kind !== "file" ||
+        (reverseMoveCommitted
+          ? current.revision !== file.afterRevision &&
+            current.revision !== file.beforeRevision
+          : current.revision !== file.afterRevision)
+      ) {
+        throw new AtomicPathChangedError();
+      }
+      validated.push({
+        index,
+        file,
+        absolute,
+        beforeBytes,
+        afterBytes,
+        needsWrite: current.revision === file.afterRevision,
+      });
+    }
+  } catch {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+
+  if (!reverseMoveCommitted) {
+    try {
+      await renameNoReplaceAndSync(sourcePath, destinationPath, {
+        expectedRevision:
+          source.kind === "file" ? metadata.completedSourceRevision : undefined,
+        expectedTreeRevision:
+          source.kind === "directory"
+            ? metadata.completedSourceRevision
+            : undefined,
+        expectedSource: metadata.sourceIdentity,
+      });
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code === "EEXIST" ||
+        error instanceof AtomicPathChangedError
+      ) {
+        coordinator.ledger.markConflict(operation.operationId);
+        report.conflicts.push(operation.operationId);
+        return;
+      }
+      throw error;
+    }
+    retried = true;
+    [source, destination] = await Promise.all([
+      entryState(sourcePath),
+      entryState(destinationPath),
+    ]);
+  }
+  const restoredSource = metadata.files.find(
+    (file) => file.path === operation.destinationPath,
+  );
+  if (
+    source.kind !== "missing" ||
+    (!matchesIdentity(destination, metadata.sourceIdentity) &&
+      !(
+        restoredSource &&
+        destination.kind === "file" &&
+        destination.revision === restoredSource.beforeRevision
+      ))
+  ) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+
+  const token = createHash("sha256")
+    .update(operation.operationId)
+    .digest("hex")
+    .slice(0, 24);
+  const written: typeof validated = [];
+  try {
+    for (const [index, item] of validated.entries()) {
+      if (!item.needsWrite) continue;
+      await coordinator.passRecoveryLinkWriteBarrier("undo", index);
+      const current = await entryState(item.absolute);
+      if (
+        current.kind !== "file" ||
+        current.revision !== item.file.afterRevision
+      ) {
+        throw new AtomicPathChangedError();
+      }
+      try {
+        await writeAtomicFile(
+          item.absolute,
+          join(dirname(item.absolute), `.slate-tmp-recover-${token}-${index}`),
+          item.beforeBytes,
+          {
+            expectedRevision: item.file.afterRevision,
+            onDestinationReplaced: () =>
+              coordinator.passLinkDestinationReplacedBarrier(
+                "undo",
+                index,
+                true,
+              ),
+          },
+        );
+      } catch (error) {
+        if (error instanceof AtomicWriteCommittedError) written.push(item);
+        throw error;
+      }
+      written.push(item);
+      retried = true;
+    }
+  } catch {
+    await continueRecoveredUndoAsRollback(
+      coordinator,
+      operation,
+      metadata,
+      sourcePath,
+      destinationPath,
+      report,
+    );
+    return;
+  }
+
+  for (const item of validated) {
+    const { index } = item;
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-${token}-undo-${index}`,
+      item.file.afterRevision,
+    );
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-recover-${token}-${index}`,
+      item.file.afterRevision,
+    );
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-${token}-undo-rollback-${index}`,
+      item.file.beforeRevision,
+    );
+    await removeExpectedAtomicTemp(
+      item.absolute,
+      `.slate-tmp-recover-rollback-${token}-${index}`,
+      item.file.beforeRevision,
+    );
+  }
+
+  const result = resultFor(operation);
+  result.updatedLinks = metadata.files.map((file) => ({
+    path: file.path,
+    revision: file.beforeRevision,
+  }));
+  const revisions = new Map<
+    string,
+    {
+      path: string;
+      revision: string;
+      actor: string;
+      client: string;
+      observedAt: string;
+    }
+  >();
+  if (operation.intendedRevision) {
+    revisions.set(operation.destinationPath, {
+      path: operation.destinationPath,
+      revision: operation.intendedRevision,
+      actor: operation.actor,
+      client: operation.client,
+      observedAt: operation.observedAt,
+    });
+  }
+  for (const file of metadata.files) {
+    revisions.set(file.path, {
+      path: file.path,
+      revision: file.beforeRevision,
+      actor: operation.actor,
+      client: operation.client,
+      observedAt: operation.observedAt,
+    });
+  }
+  const rawUndoMove = operation.payload.undoMove as Record<string, unknown>;
+  coordinator.ledger.updatePendingPayload(operation.operationId, {
+    ...operation.payload,
+    undoMove: { ...rawUndoMove, phase: "links_complete" },
+  });
+  coordinator.ledger.complete(operation.operationId, result, [
+    ...revisions.values(),
+  ]);
+  (retried ? report.retried : report.finalized).push(operation.operationId);
 }
 
 async function recoverDirectory(
@@ -217,6 +1313,11 @@ async function recoverMove(
   operation: StoredOperation,
   report: RecoveryReport,
 ): Promise<void> {
+  const linkMove = stagedLinkMove(operation);
+  if (linkMove) {
+    await recoverStagedLinkMove(coordinator, operation, linkMove, report);
+    return;
+  }
   if (!operation.sourcePath) {
     coordinator.ledger.markConflict(operation.operationId);
     report.conflicts.push(operation.operationId);
@@ -639,6 +1740,7 @@ export async function recoverPendingChanges(
     rolledBack: [],
     conflicts: [],
   };
+  await removeOrphanedLinkData(coordinator);
   for (const operation of coordinator.ledger.listPending()) {
     try {
       if (operation.kind === "create_directory") {
@@ -647,6 +1749,10 @@ export async function recoverPendingChanges(
       }
       if (operation.kind === "move") {
         await recoverMove(coordinator, operation, report);
+        continue;
+      }
+      if (operation.kind === "undo") {
+        await recoverUndo(coordinator, operation, report);
         continue;
       }
       if (
@@ -709,14 +1815,25 @@ export async function recoverPendingChanges(
             ? undefined
             : "non_regular_entry";
       if (destinationRevision === operation.intendedRevision) {
+        const expectedCommittedTemp =
+          tempRevision === undefined ||
+          tempRevision === operation.intendedRevision ||
+          (operation.kind === "save" &&
+            tempRevision === operation.baseRevision);
+        if (!expectedCommittedTemp) {
+          coordinator.ledger.markConflict(operation.operationId);
+          report.conflicts.push(operation.operationId);
+          continue;
+        }
+        if (tempRevision !== undefined) {
+          await rm(paths.temp);
+          await syncDirectory(dirname(paths.temp));
+        }
         finalize(
           coordinator,
           operation,
           destination.kind === "file" ? destination.updatedAt : undefined,
         );
-        if (tempRevision === operation.intendedRevision) {
-          await rm(paths.temp, { force: true });
-        }
         report.finalized.push(operation.operationId);
         continue;
       }

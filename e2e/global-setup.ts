@@ -22,7 +22,7 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([length, typeBuffer, data, checksum]);
 }
 
-export function previewPng(): Buffer {
+export function previewPng(variant = 0): Buffer {
   const width = 640;
   const height = 360;
   const stride = 1 + width * 3;
@@ -32,9 +32,9 @@ export function previewPng(): Buffer {
     for (let x = 0; x < width; x += 1) {
       const offset = y * stride + 1 + x * 3;
       const lightTile = (Math.floor(x / 80) + Math.floor(y / 60)) % 2 === 0;
-      pixels[offset] = lightTile ? 72 : 36;
-      pixels[offset + 1] = lightTile ? 112 : 58;
-      pixels[offset + 2] = lightTile ? 168 : 102;
+      pixels[offset] = (lightTile ? 72 : 36) + variant;
+      pixels[offset + 1] = (lightTile ? 112 : 58) + variant;
+      pixels[offset + 2] = (lightTile ? 168 : 102) + variant;
     }
   }
   const header = Buffer.alloc(13);
@@ -220,7 +220,7 @@ export default async function globalSetup(): Promise<void> {
   );
   await writeFile(resolve(vaultRoot, "image.png"), previewPng());
   await mkdir(resolve(vaultRoot, "_assets"), { recursive: true });
-  await writeFile(resolve(vaultRoot, "_assets/orphan.png"), previewPng());
+  await writeFile(resolve(vaultRoot, "_assets/orphan.png"), previewPng(1));
   await writeFile(
     resolve(vaultRoot, "scripted.svg"),
     [

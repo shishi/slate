@@ -289,6 +289,17 @@ describe("startAutomaticSync", () => {
           content: request.content,
         };
       },
+      moveEntry: vi.fn(
+        async (request: Parameters<BrowserApi["moveEntry"]>[0]) => ({
+          operationId: request.operationId,
+          kind: "move" as const,
+          path: request.destinationPath,
+          originalPath: request.sourcePath,
+          destinationPath: request.destinationPath,
+          replayed: true,
+          warnings: [],
+        }),
+      ),
     } as unknown as BrowserApi;
     const engine = new SyncEngine({
       database,
@@ -340,5 +351,6 @@ describe("startAutomaticSync", () => {
       expect(engine.state).toMatchObject({ status: "synced", pendingCount: 0 });
     });
     expect(saveAttempts).toBe(1);
+    expect(remote.moveEntry).toHaveBeenCalledOnce();
   });
 });

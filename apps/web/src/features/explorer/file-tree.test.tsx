@@ -547,6 +547,40 @@ describe("FileTree", () => {
     expect(destination).not.toHaveAttribute("data-drop-target");
   });
 
+  test("keeps the drag source when dragover and drop happen before a render", () => {
+    const operations: FileTreeOperation[] = [];
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={(operation) => operations.push(operation)}
+      />,
+    );
+
+    const source = screen.getByRole("treeitem", { name: "readme.md" });
+    const destination = screen.getByRole("treeitem", { name: "notes" });
+    act(() => {
+      fireEvent.dragStart(source, { dataTransfer });
+      fireEvent.dragOver(destination, { dataTransfer });
+      fireEvent.drop(destination, { dataTransfer });
+    });
+
+    expect(operations).toEqual([
+      {
+        kind: "move",
+        sourcePath: "readme.md",
+        destinationPath: "notes/readme.md",
+      },
+    ]);
+  });
+
   test("moves a nested entry to the Explorer root", () => {
     const operations: FileTreeOperation[] = [];
     const dataTransfer = {

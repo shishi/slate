@@ -49,6 +49,33 @@ async function directoryRevision(root: string): Promise<string> {
 }
 
 describe("recoverPendingChanges", () => {
+  test("removes untracked staged link data left before a ledger record", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-orphan-stage-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const dataRoot = join(stateRoot, "operation-data");
+    const orphan = join(dataRoot, operationToken("untracked-move"));
+    const unrelated = join(dataRoot, "keep-me");
+    await mkdir(vaultRoot);
+    await mkdir(orphan, { recursive: true });
+    await mkdir(unrelated);
+    await writeFile(join(orphan, "0.before"), "sensitive note\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await readdir(dataRoot)).toEqual(["keep-me"]);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("finalizes a pending upload that reused an unchanged asset", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-recovery-upload-reuse-"));
     const vaultRoot = join(root, "vault");
@@ -361,6 +388,102 @@ describe("recoverPendingChanges", () => {
     }
   });
 
+  test("removes the exchanged base file before finalizing an interrupted save", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-exchange-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const destinationPath = "note.md";
+    const tempPath = ".slate-tmp-exchanged-save";
+    const base = "private previous content\n";
+    const intended = "saved content\n";
+    await writeFile(join(vaultRoot, destinationPath), intended);
+    await writeFile(join(vaultRoot, tempPath), base);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId: "exchanged-save",
+        kind: "save",
+        sourcePath: destinationPath,
+        destinationPath,
+        tempPath,
+        baseRevision: revision(base),
+        intendedRevision: revision(intended),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: "exchanged-save",
+            kind: "save",
+            path: destinationPath,
+            revision: revision(intended),
+            replayed: false,
+            warnings: [],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: ["exchanged-save"],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, tempPath)).exists()).toBe(false);
+      expect(ledger.getOperation("exchanged-save")?.state).toBe("completed");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("conflicts an unexpected exchanged temp symlink without aborting recovery", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-temp-symlink-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const destinationPath = "note.md";
+    const tempPath = ".slate-tmp-symlink-save";
+    const base = "previous content\n";
+    const intended = "saved content\n";
+    await writeFile(join(vaultRoot, destinationPath), intended);
+    await writeFile(join(vaultRoot, "external.md"), "external\n");
+    await symlink(join(vaultRoot, "external.md"), join(vaultRoot, tempPath));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId: "symlink-temp-save",
+        kind: "save",
+        sourcePath: destinationPath,
+        destinationPath,
+        tempPath,
+        baseRevision: revision(base),
+        intendedRevision: revision(intended),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {},
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: ["symlink-temp-save"],
+      });
+      expect(ledger.getOperation("symlink-temp-save")?.state).toBe("conflict");
+      expect((await stat(join(vaultRoot, "external.md"))).isFile()).toBe(true);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("finalizes or retries interrupted directory, move, and trash operations", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-recovery-ops-"));
     const vaultRoot = join(root, "vault");
@@ -517,6 +640,1206 @@ describe("recoverPendingChanges", () => {
       ]) {
         expect(ledger.getOperation(operationId)?.state).toBe("completed");
       }
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finishes staged link updates after a move committed before process exit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-link-move-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const operationId = "recover-link-move";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const committedBefore = "[Committed](target.md)\n";
+    const committedAfter = "[Committed](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(operationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "renamed.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), before);
+    await writeFile(join(vaultRoot, "committed.md"), committedAfter);
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    await writeFile(join(operationStatePath, "1.before"), committedBefore);
+    await writeFile(join(operationStatePath, "1.after"), committedAfter);
+    const exchangedTemp = join(
+      vaultRoot,
+      `.slate-tmp-${operationToken(operationId)}-link-1`,
+    );
+    const rollbackTemp = join(
+      vaultRoot,
+      `.slate-tmp-${operationToken(operationId)}-link-rollback-0`,
+    );
+    await writeFile(exchangedTemp, committedBefore);
+    await writeFile(rollbackTemp, after);
+    const identity = await stat(join(vaultRoot, "renamed.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "move",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          result: {
+            operationId,
+            kind: "move",
+            path: "renamed.md",
+            destinationPath: "renamed.md",
+            originalPath: "target.md",
+            revision: revision(target),
+            replayed: false,
+            warnings: [],
+            updatedLinkFiles: 1,
+            updatedLinkOccurrences: 1,
+          },
+          linkMove: {
+            version: 1,
+            phase: "links_pending",
+            totalOccurrences: 1,
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(operationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(operationId)}/0.after`,
+              },
+              {
+                path: "committed.md",
+                movedPath: "committed.md",
+                beforeRevision: revision(committedBefore),
+                afterRevision: revision(committedAfter),
+                beforeStatePath: `operation-data/${operationToken(operationId)}/1.before`,
+                afterStatePath: `operation-data/${operationToken(operationId)}/1.after`,
+              },
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [operationId],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(after);
+      expect(await Bun.file(join(vaultRoot, "committed.md")).text()).toBe(
+        committedAfter,
+      );
+      expect(await Bun.file(exchangedTemp).exists()).toBe(false);
+      expect(await Bun.file(rollbackTemp).exists()).toBe(false);
+      expect(ledger.getOperation(operationId)?.state).toBe("completed");
+      expect(
+        (
+          ledger.getOperation(operationId)?.payload.linkMove as
+            | Record<string, unknown>
+            | undefined
+        )?.completedSourceRevision,
+      ).toBe(revision(target));
+      expect(ledger.latestRevision("index.md")?.revision).toBe(revision(after));
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back recovered links when a later file changes before replacement", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-link-write-race-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const operationId = "recover-link-write-race";
+    const target = "target\n";
+    const beforeA = "[A](target.md)\n";
+    const afterA = "[A](renamed.md)\n";
+    const beforeB = "[B](target.md)\n";
+    const afterB = "[B](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(operationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "renamed.md"), target);
+    await writeFile(join(vaultRoot, "a.md"), beforeA);
+    await writeFile(join(vaultRoot, "b.md"), beforeB);
+    for (const [index, before, after] of [
+      [0, beforeA, afterA],
+      [1, beforeB, afterB],
+    ] as const) {
+      await writeFile(join(operationStatePath, `${index}.before`), before);
+      await writeFile(join(operationStatePath, `${index}.after`), after);
+    }
+    const identity = await stat(join(vaultRoot, "renamed.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      recoveryLinkWriteBarrier: async (kind, index) => {
+        if (kind === "move" && index === 1) {
+          await writeFile(join(vaultRoot, "b.md"), "external change\n");
+        }
+      },
+    });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "move",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          result: {
+            operationId,
+            kind: "move",
+            path: "renamed.md",
+            destinationPath: "renamed.md",
+            originalPath: "target.md",
+            revision: revision(target),
+            replayed: false,
+            warnings: [],
+            updatedLinkFiles: 2,
+            updatedLinkOccurrences: 2,
+          },
+          linkMove: {
+            version: 1,
+            phase: "links_pending",
+            sourceRevision: revision(target),
+            totalOccurrences: 2,
+            files: [
+              ...[
+                ["a.md", beforeA, afterA, 0],
+                ["b.md", beforeB, afterB, 1],
+              ].map(([path, before, after, index]) => ({
+                path,
+                movedPath: path,
+                beforeRevision: revision(before as string),
+                afterRevision: revision(after as string),
+                beforeStatePath: `operation-data/${operationToken(operationId)}/${index}.before`,
+                afterStatePath: `operation-data/${operationToken(operationId)}/${index}.after`,
+              })),
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [operationId],
+      });
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe(beforeA);
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe(
+        "external change\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).text()).toBe(target);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back an already-moved operation when a recovered link write reports an I/O error", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-move-io-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const operationId = "recover-move-link-io-error";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(operationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "renamed.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), before);
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const identity = await stat(join(vaultRoot, "renamed.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    let failed = false;
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      linkDestinationReplacedBarrier: async (kind, index, recovery) => {
+        if (kind === "move" && index === 0 && recovery && !failed) {
+          failed = true;
+          throw new Error("directory sync failed");
+        }
+      },
+    });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "move",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          linkMove: {
+            version: 1,
+            phase: "links_pending",
+            sourceRevision: revision(target),
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(operationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(operationId)}/0.after`,
+              },
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [operationId],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(before);
+      expect(ledger.getOperation(operationId)?.state).toBe("rolled_back");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back a recovered move when an unlinked Markdown snapshot changed", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-full-snapshot-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const operationId = "recover-stale-full-snapshot";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const lateBefore = "no link\n";
+    const lateAfter = "externally changed\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(operationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "renamed.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), before);
+    await writeFile(join(vaultRoot, "late.md"), lateAfter);
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const identity = await stat(join(vaultRoot, "renamed.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "move",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          linkMove: {
+            version: 1,
+            phase: "links_pending",
+            sourceRevision: revision(target),
+            entrySnapshot: [
+              ["file", "target.md"],
+              ["file", "index.md"],
+              ["file", "late.md"],
+            ],
+            markdownSnapshot: [
+              ["target.md", revision(target)],
+              ["index.md", revision(before)],
+              ["late.md", revision(lateBefore)],
+            ],
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(operationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(operationId)}/0.after`,
+              },
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [operationId],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(before);
+      expect(await Bun.file(join(vaultRoot, "late.md")).text()).toBe(lateAfter);
+      expect(ledger.getOperation(operationId)?.state).toBe("rolled_back");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("continues a pending move rollback instead of completing the stale move", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-move-rollback-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const operationId = "recover-pending-move-rollback";
+    const target = "[Self](target.md)\n";
+    const movedTarget = "[Self](renamed.md)\n";
+    const beforeA = "[A](target.md)\n";
+    const afterA = "[A](renamed.md)\n";
+    const beforeB = "[B](target.md)\n";
+    const afterB = "[B](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(operationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "renamed.md"), movedTarget);
+    await writeFile(join(vaultRoot, "a.md"), afterA);
+    await writeFile(join(vaultRoot, "b.md"), beforeB);
+    for (const [index, before, after] of [
+      [0, beforeA, afterA],
+      [1, beforeB, afterB],
+      [2, target, movedTarget],
+    ] as const) {
+      await writeFile(join(operationStatePath, `${index}.before`), before);
+      await writeFile(join(operationStatePath, `${index}.after`), after);
+    }
+    const identity = await stat(join(vaultRoot, "renamed.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    let rollbackReplacementFailed = false;
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      linkDestinationReplacedBarrier: async (kind, index, recovery) => {
+        if (
+          kind === "move" &&
+          index === 0 &&
+          recovery &&
+          !rollbackReplacementFailed
+        ) {
+          rollbackReplacementFailed = true;
+          throw new Error("directory sync failed");
+        }
+      },
+    });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "move",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          sourceIdentity: { dev: identity.dev, ino: identity.ino + 1 },
+          linkMove: {
+            version: 1,
+            phase: "rollback_pending",
+            sourceRevision: revision(target),
+            totalOccurrences: 3,
+            files: [
+              ...[
+                ["a.md", beforeA, afterA, 0],
+                ["b.md", beforeB, afterB, 1],
+                ["target.md", target, movedTarget, 2],
+              ].map(([path, before, after, index]) => ({
+                path,
+                movedPath: path === "target.md" ? "renamed.md" : path,
+                beforeRevision: revision(before as string),
+                afterRevision: revision(after as string),
+                beforeStatePath: `operation-data/${operationToken(operationId)}/${index}.before`,
+                afterStatePath: `operation-data/${operationToken(operationId)}/${index}.after`,
+              })),
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [operationId],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe(beforeA);
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe(beforeB);
+      expect(ledger.getOperation(operationId)?.state).toBe("rolled_back");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finishes staged link restoration after an undo move committed before process exit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-link-undo-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const moveOperationId = "completed-link-move";
+    const undoOperationId = "recover-link-undo";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(moveOperationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "target.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), after);
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const identity = await stat(join(vaultRoot, "target.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      const result = {
+        operationId: undoOperationId,
+        kind: "undo" as const,
+        path: "target.md",
+        destinationPath: "target.md",
+        originalPath: "renamed.md",
+        undoneOperationId: moveOperationId,
+        revision: revision(target),
+        replayed: false,
+        warnings: [],
+        updatedLinkFiles: 1,
+        updatedLinkOccurrences: 1,
+      };
+      ledger.recordPending({
+        operationId: undoOperationId,
+        kind: "undo",
+        sourcePath: "renamed.md",
+        destinationPath: "target.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          undoMove: {
+            version: 1,
+            phase: "links_pending",
+            targetOperationId: moveOperationId,
+            completedSourceRevision: revision(target),
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(moveOperationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(moveOperationId)}/0.after`,
+              },
+            ],
+            result,
+            sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [undoOperationId],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(before);
+      expect(ledger.getOperation(undoOperationId)?.state).toBe("completed");
+      expect(ledger.latestRevision("index.md")?.revision).toBe(
+        revision(before),
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("continues a pending Undo rollback instead of completing the stale Undo", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-undo-rollback-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const moveOperationId = "move-before-pending-undo-rollback";
+    const undoOperationId = "recover-pending-undo-rollback";
+    const target = "[Self](target.md)\n";
+    const movedTarget = "[Self](renamed.md)\n";
+    const beforeA = "[A](target.md)\n";
+    const afterA = "[A](renamed.md)\n";
+    const beforeB = "[B](target.md)\n";
+    const afterB = "[B](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(moveOperationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "target.md"), target);
+    await writeFile(join(vaultRoot, "a.md"), beforeA);
+    await writeFile(join(vaultRoot, "b.md"), afterB);
+    for (const [index, before, after] of [
+      [0, beforeA, afterA],
+      [1, beforeB, afterB],
+      [2, target, movedTarget],
+    ] as const) {
+      await writeFile(join(operationStatePath, `${index}.before`), before);
+      await writeFile(join(operationStatePath, `${index}.after`), after);
+    }
+    const identity = await stat(join(vaultRoot, "target.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    let rollbackReplacementFailed = false;
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      linkDestinationReplacedBarrier: async (kind, index, recovery) => {
+        if (
+          kind === "undo" &&
+          index === 0 &&
+          recovery &&
+          !rollbackReplacementFailed
+        ) {
+          rollbackReplacementFailed = true;
+          throw new Error("directory sync failed");
+        }
+      },
+    });
+    try {
+      ledger.recordPending({
+        operationId: undoOperationId,
+        kind: "undo",
+        sourcePath: "renamed.md",
+        destinationPath: "target.md",
+        baseRevision: revision(movedTarget),
+        intendedRevision: revision(movedTarget),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          undoMove: {
+            version: 1,
+            phase: "rollback_pending",
+            targetOperationId: moveOperationId,
+            completedSourceRevision: revision(movedTarget),
+            files: [
+              ...[
+                ["a.md", beforeA, afterA, 0],
+                ["b.md", beforeB, afterB, 1],
+                ["target.md", target, movedTarget, 2],
+              ].map(([path, before, after, index]) => ({
+                path,
+                movedPath: path === "target.md" ? "renamed.md" : path,
+                beforeRevision: revision(before as string),
+                afterRevision: revision(after as string),
+                beforeStatePath: `operation-data/${operationToken(moveOperationId)}/${index}.before`,
+                afterStatePath: `operation-data/${operationToken(moveOperationId)}/${index}.after`,
+              })),
+            ],
+            result: {
+              operationId: undoOperationId,
+              kind: "undo",
+              path: "target.md",
+              destinationPath: "target.md",
+              originalPath: "renamed.md",
+              undoneOperationId: moveOperationId,
+              replayed: false,
+              warnings: [],
+            },
+            sourceIdentity: { dev: identity.dev, ino: identity.ino + 1 },
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [undoOperationId],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).text()).toBe(
+        movedTarget,
+      );
+      expect(await Bun.file(join(vaultRoot, "target.md")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe(afterA);
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe(afterB);
+      expect(ledger.getOperation(undoOperationId)?.state).toBe("rolled_back");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back an already-reversed Undo when a recovered link write reports an I/O error", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-undo-io-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const moveOperationId = "move-before-undo-io-error";
+    const undoOperationId = "recover-undo-link-io-error";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(moveOperationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "target.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), after);
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const identity = await stat(join(vaultRoot, "target.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    let failed = false;
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      linkDestinationReplacedBarrier: async (kind, index, recovery) => {
+        if (kind === "undo" && index === 0 && recovery && !failed) {
+          failed = true;
+          throw new Error("directory sync failed");
+        }
+      },
+    });
+    try {
+      ledger.recordPending({
+        operationId: undoOperationId,
+        kind: "undo",
+        sourcePath: "renamed.md",
+        destinationPath: "target.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          undoMove: {
+            version: 1,
+            phase: "links_pending",
+            targetOperationId: moveOperationId,
+            completedSourceRevision: revision(target),
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(moveOperationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(moveOperationId)}/0.after`,
+              },
+            ],
+            result: {
+              operationId: undoOperationId,
+              kind: "undo",
+              path: "target.md",
+              destinationPath: "target.md",
+              originalPath: "renamed.md",
+              undoneOperationId: moveOperationId,
+              replayed: false,
+              warnings: [],
+            },
+            sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [undoOperationId],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "target.md")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(after);
+      expect(ledger.getOperation(undoOperationId)?.state).toBe("rolled_back");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("does not overwrite a link changed during recovered Undo", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-undo-write-race-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const moveOperationId = "move-before-undo-write-race";
+    const undoOperationId = "recover-undo-write-race";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(moveOperationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "target.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), after);
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const identity = await stat(join(vaultRoot, "target.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      recoveryLinkWriteBarrier: async (kind) => {
+        if (kind === "undo") {
+          await writeFile(join(vaultRoot, "index.md"), "external change\n");
+        }
+      },
+    });
+    try {
+      const result = {
+        operationId: undoOperationId,
+        kind: "undo" as const,
+        path: "target.md",
+        destinationPath: "target.md",
+        originalPath: "renamed.md",
+        undoneOperationId: moveOperationId,
+        revision: revision(target),
+        replayed: false,
+        warnings: [],
+        updatedLinkFiles: 1,
+        updatedLinkOccurrences: 1,
+      };
+      ledger.recordPending({
+        operationId: undoOperationId,
+        kind: "undo",
+        sourcePath: "renamed.md",
+        destinationPath: "target.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          undoMove: {
+            version: 1,
+            phase: "links_pending",
+            targetOperationId: moveOperationId,
+            completedSourceRevision: revision(target),
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(moveOperationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(moveOperationId)}/0.after`,
+              },
+            ],
+            result,
+            sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [undoOperationId],
+      });
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(
+        "external change\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(target);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes a recovered undo after restoring the moved Markdown file itself", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-self-link-undo-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const moveOperationId = "completed-self-link-move";
+    const undoOperationId = "recover-self-link-undo";
+    const before = "[Self](target.md)\n";
+    const after = "[Self](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(moveOperationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "target.md"), before);
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const currentIdentity = await stat(join(vaultRoot, "target.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      const result = {
+        operationId: undoOperationId,
+        kind: "undo" as const,
+        path: "target.md",
+        destinationPath: "target.md",
+        originalPath: "renamed.md",
+        undoneOperationId: moveOperationId,
+        revision: revision(before),
+        replayed: false,
+        warnings: [],
+        updatedLinkFiles: 1,
+        updatedLinkOccurrences: 1,
+      };
+      ledger.recordPending({
+        operationId: undoOperationId,
+        kind: "undo",
+        sourcePath: "renamed.md",
+        destinationPath: "target.md",
+        baseRevision: revision(after),
+        intendedRevision: revision(before),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          undoMove: {
+            version: 1,
+            phase: "links_pending",
+            targetOperationId: moveOperationId,
+            completedSourceRevision: revision(after),
+            files: [
+              {
+                path: "target.md",
+                movedPath: "renamed.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(moveOperationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(moveOperationId)}/0.after`,
+              },
+            ],
+            result,
+            sourceIdentity: {
+              dev: currentIdentity.dev,
+              ino: currentIdentity.ino + 1,
+            },
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [undoOperationId],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(ledger.getOperation(undoOperationId)?.state).toBe("completed");
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(before);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("does not start a staged move when its before-state bytes are corrupt", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-link-stage-corrupt-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const operationId = "recover-corrupt-link-stage";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(operationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "target.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), before);
+    await writeFile(join(operationStatePath, "0.before"), "corrupt\n");
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const identity = await stat(join(vaultRoot, "target.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "move",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          result: {
+            operationId,
+            kind: "move",
+            path: "renamed.md",
+            destinationPath: "renamed.md",
+            originalPath: "target.md",
+            revision: revision(target),
+            replayed: false,
+            warnings: [],
+            updatedLinkFiles: 1,
+            updatedLinkOccurrences: 1,
+          },
+          linkMove: {
+            version: 1,
+            phase: "move_pending",
+            sourceRevision: revision(target),
+            totalOccurrences: 1,
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(operationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(operationId)}/0.after`,
+              },
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [operationId],
+      });
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(before);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("does not start a staged undo when a link changed externally", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-undo-link-changed-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const moveOperationId = "move-before-external-undo";
+    const undoOperationId = "recover-external-link-undo";
+    const target = "target\n";
+    const before = "[Target](target.md)\n";
+    const after = "[Target](renamed.md)\n";
+    const operationStatePath = join(
+      stateRoot,
+      "operation-data",
+      operationToken(moveOperationId),
+    );
+    await mkdir(vaultRoot);
+    await mkdir(operationStatePath, { recursive: true });
+    await writeFile(join(vaultRoot, "renamed.md"), target);
+    await writeFile(join(vaultRoot, "index.md"), "external change\n");
+    await writeFile(join(operationStatePath, "0.before"), before);
+    await writeFile(join(operationStatePath, "0.after"), after);
+    const identity = await stat(join(vaultRoot, "renamed.md"));
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      const result = {
+        operationId: undoOperationId,
+        kind: "undo" as const,
+        path: "target.md",
+        destinationPath: "target.md",
+        originalPath: "renamed.md",
+        undoneOperationId: moveOperationId,
+        revision: revision(target),
+        replayed: false,
+        warnings: [],
+        updatedLinkFiles: 1,
+        updatedLinkOccurrences: 1,
+      };
+      ledger.recordPending({
+        operationId: undoOperationId,
+        kind: "undo",
+        sourcePath: "renamed.md",
+        destinationPath: "target.md",
+        baseRevision: revision(target),
+        intendedRevision: revision(target),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          undoMove: {
+            version: 1,
+            phase: "move_pending",
+            targetOperationId: moveOperationId,
+            completedSourceRevision: revision(target),
+            files: [
+              {
+                path: "index.md",
+                movedPath: "index.md",
+                beforeRevision: revision(before),
+                afterRevision: revision(after),
+                beforeStatePath: `operation-data/${operationToken(moveOperationId)}/0.before`,
+                afterStatePath: `operation-data/${operationToken(moveOperationId)}/0.after`,
+              },
+            ],
+            result,
+            sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [undoOperationId],
+      });
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "target.md")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(
+        "external change\n",
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects a staged directory move changed after confirmation but before recovery", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-stale-directory-move-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    const operationId = "recover-stale-directory-move";
+    await mkdir(join(vaultRoot, "source"), { recursive: true });
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "source", "note.md"), "confirmed\n");
+    const sourceRevision = await directoryRevision(join(vaultRoot, "source"));
+    const identity = await stat(join(vaultRoot, "source"));
+    await writeFile(join(vaultRoot, "source", "note.md"), "external change\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      ledger.recordPending({
+        operationId,
+        kind: "move",
+        sourcePath: "source",
+        destinationPath: "moved",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          sourceIdentity: { dev: identity.dev, ino: identity.ino },
+          result: {
+            operationId,
+            kind: "move",
+            path: "moved",
+            destinationPath: "moved",
+            originalPath: "source",
+            replayed: false,
+            warnings: [],
+            updatedLinkFiles: 0,
+            updatedLinkOccurrences: 0,
+          },
+          linkMove: {
+            version: 1,
+            phase: "move_pending",
+            sourceRevision,
+            totalOccurrences: 0,
+            files: [],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [operationId],
+      });
+      expect(await Bun.file(join(vaultRoot, "source", "note.md")).text()).toBe(
+        "external change\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "moved")).exists()).toBe(false);
     } finally {
       ledger.close();
       await rm(root, { recursive: true, force: true });

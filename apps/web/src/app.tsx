@@ -15,11 +15,14 @@ import type {
   DocumentReferencesResponse,
   DuplicateEntryRequest,
   MoveEntryRequest,
+  MovePreviewRequest,
+  MovePreviewResponse,
   OperationResult,
   PostApiV1OperationsUploadParams,
   SaveTextRequest,
   ScanStatusResponse,
   TrashEntryRequest,
+  UndoOperationRequest,
   VaultFileResponse,
   VaultTreeResponse,
 } from "./api/generated";
@@ -105,8 +108,10 @@ export type BrowserApi = {
     request: CreateDirectoryRequest,
   ) => Promise<OperationResult>;
   moveEntry: (request: MoveEntryRequest) => Promise<OperationResult>;
+  previewMove: (request: MovePreviewRequest) => Promise<MovePreviewResponse>;
   duplicateEntry: (request: DuplicateEntryRequest) => Promise<OperationResult>;
   trashEntry: (request: TrashEntryRequest) => Promise<OperationResult>;
+  undoOperation: (request: UndoOperationRequest) => Promise<OperationResult>;
 };
 
 type OpenDocument = {
@@ -127,6 +132,13 @@ type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 type DocumentViewMode = "source" | "safe" | "split";
 type SwitcherMode = "commands" | "quick-open";
 type RightPaneView = "toc" | "orphan-assets" | "properties" | "links";
+
+type UndoableMove = {
+  operationId: string;
+  sourcePath: string;
+  destinationPath: string;
+  preview: MovePreviewResponse;
+};
 
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
   "toc",
@@ -461,6 +473,12 @@ export function App({
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
+  const [movePreview, setMovePreview] = useState<MovePreviewResponse | null>(
+    null,
+  );
+  const [undoableMove, setUndoableMove] = useState<UndoableMove | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [operationSubmitting, setOperationSubmitting] = useState(false);
   const [switcherMode, setSwitcherMode] = useState<SwitcherMode | null>(null);
   const [operationPath, setOperationPath] = useState("");
   const [explorerClipboard, setExplorerClipboard] = useState<{
@@ -517,6 +535,7 @@ export function App({
   const assetDirectoryPromiseRef = useRef<Promise<void> | null>(null);
   const attachmentBusyRef = useRef(0);
   const fileMutationBusyRef = useRef(0);
+  const operationSubmittingRef = useRef(false);
   const copyReservationsRef = useRef(new Set<string>());
   const draggedWorkspaceTabRef = useRef<string | null>(null);
   const panelResizeRef = useRef<{
@@ -1246,6 +1265,7 @@ export function App({
           : returnFocus;
       setOperation(nextOperation);
       setOperationPath(initialOperationPath(nextOperation));
+      setMovePreview(null);
       setError(null);
     },
     [],
@@ -1361,6 +1381,7 @@ export function App({
     orphanTrashPathRef.current = null;
     setOperation(null);
     setOperationPath("");
+    setMovePreview(null);
     queueMicrotask(() => {
       if (returnFocus?.isConnected) returnFocus.focus();
     });
@@ -1379,6 +1400,7 @@ export function App({
     sourcePath: string,
     destinationPath: string,
     requestAudit: Pick<MoveEntryRequest, "actor" | "client" | "operationId">,
+    preview: MovePreviewResponse,
   ): Promise<boolean> {
     if (attachmentBusyRef.current > 0) {
       setNotice("添付処理中のため、移動を中止しました。");
@@ -1397,7 +1419,7 @@ export function App({
           return false;
         }
         const flushed = await autosave.flush();
-        if (flushed.status === "error" || flushed.status === "conflict") {
+        if (flushed.status !== "synced") {
           setNotice("保存できなかったため、移動を中止しました。");
           return false;
         }
@@ -1407,11 +1429,18 @@ export function App({
         setNotice("添付処理中のため、移動を中止しました。");
         return false;
       }
-      await api.moveEntry({
+      const result = await api.moveEntry({
         ...requestAudit,
         sourcePath,
         destinationPath,
         baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
+        confirmationId: preview.confirmationId,
+      });
+      setUndoableMove({
+        operationId: result.operationId,
+        sourcePath,
+        destinationPath,
+        preview,
       });
       setWorkspace((current) =>
         moveWorkspacePaths(current, sourcePath, destinationPath),
@@ -1422,12 +1451,166 @@ export function App({
             ? {
                 ...current,
                 path: movePath(selectedPath, sourcePath, destinationPath),
-                revision: savedRevision,
+                revision: result.revision ?? savedRevision,
               }
             : current,
         );
       }
+      const rewrittenActive = preview.files.find(
+        (file) => file.path === selectedPath,
+      );
+      if (rewrittenActive && selectedPath) {
+        try {
+          const file = await api.readFile(rewrittenActive.movedPath);
+          const refreshed = toOpenDocument(rewrittenActive.movedPath, file);
+          setDocument((current) =>
+            current
+              ? {
+                  ...refreshed,
+                  sessionId: current.sessionId,
+                }
+              : current,
+          );
+        } catch {
+          setError(
+            "移動は完了しましたが、更新したファイルを再読込できませんでした。",
+          );
+        }
+      }
       return true;
+    } finally {
+      fileMutationBusyRef.current -= 1;
+    }
+  }
+
+  async function undoLastMove(): Promise<void> {
+    const undo = undoableMove;
+    if (!undo || undoBusy) return;
+    if (attachmentBusyRef.current > 0 || fileMutationBusyRef.current > 0) {
+      setNotice("ファイル操作中のため、移動を元に戻せませんでした。");
+      return;
+    }
+
+    setUndoBusy(true);
+    fileMutationBusyRef.current += 1;
+    setError(null);
+    try {
+      const selected = currentDocumentRef.current;
+      if (selected && !selected.readOnly) {
+        if (autosave.status === "error" || autosave.status === "conflict") {
+          setNotice("未解決の編集があるため、移動を元に戻せませんでした。");
+          return;
+        }
+        const flushed = await autosave.flush();
+        if (flushed.status !== "synced") {
+          setNotice("保存できなかったため、移動を元に戻せませんでした。");
+          return;
+        }
+      }
+      if (attachmentBusyRef.current > 0) {
+        setNotice("添付処理中のため、移動を元に戻せませんでした。");
+        return;
+      }
+
+      await api.undoOperation({
+        ...audit,
+        operationId: operationId(),
+        targetOperationId: undo.operationId,
+      });
+
+      setWorkspace((current) =>
+        moveWorkspacePaths(current, undo.destinationPath, undo.sourcePath),
+      );
+      if (selected) {
+        const rewrittenActive = undo.preview.files.find(
+          (file) => file.movedPath === selected.path,
+        );
+        if (rewrittenActive) {
+          setDocument((current) =>
+            current ? { ...current, path: rewrittenActive.path } : current,
+          );
+          try {
+            const file = await api.readFile(rewrittenActive.path);
+            const refreshed = toOpenDocument(rewrittenActive.path, file);
+            setDocument((current) =>
+              current
+                ? {
+                    ...refreshed,
+                    sessionId: current.sessionId,
+                  }
+                : current,
+            );
+          } catch {
+            setError(
+              "移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
+            );
+          }
+        } else if (isPathAtOrBelow(selected.path, undo.destinationPath)) {
+          setDocument((current) =>
+            current
+              ? {
+                  ...current,
+                  path: movePath(
+                    selected.path,
+                    undo.destinationPath,
+                    undo.sourcePath,
+                  ),
+                }
+              : current,
+          );
+        }
+      }
+      setUndoableMove(null);
+      setNotice("移動を元に戻しました。");
+      try {
+        await refreshTree();
+      } catch {
+        setError("Explorerを更新できませんでした。");
+      }
+    } catch {
+      setError(
+        "移動を元に戻せませんでした。移動後に対象が変更されていないか確認してください。",
+      );
+    } finally {
+      fileMutationBusyRef.current -= 1;
+      setUndoBusy(false);
+    }
+  }
+
+  async function prepareMovePreview(
+    sourcePath: string,
+    destinationPath: string,
+  ): Promise<MovePreviewResponse | null> {
+    if (attachmentBusyRef.current > 0) {
+      setNotice("添付処理中のため、移動を中止しました。");
+      return null;
+    }
+    fileMutationBusyRef.current += 1;
+    try {
+      const selected = currentDocumentRef.current;
+      let savedRevision = autosave.revision;
+      if (selected && !selected.readOnly) {
+        if (autosave.status === "error" || autosave.status === "conflict") {
+          setNotice("未解決の編集があるため、移動を中止しました。");
+          return null;
+        }
+        const flushed = await autosave.flush();
+        if (flushed.status !== "synced") {
+          setNotice("保存できなかったため、移動を中止しました。");
+          return null;
+        }
+        savedRevision = flushed.revision;
+      }
+      if (attachmentBusyRef.current > 0) {
+        setNotice("添付処理中のため、移動を中止しました。");
+        return null;
+      }
+      return await api.previewMove({
+        ...audit,
+        sourcePath,
+        destinationPath,
+        baseRevision: selected?.path === sourcePath ? savedRevision : undefined,
+      });
     } finally {
       fileMutationBusyRef.current -= 1;
     }
@@ -1524,18 +1707,35 @@ export function App({
       copyReservationsRef.current.add(destinationPath);
     }
     try {
-      const completed =
-        clipboard.kind === "copy"
-          ? await performDuplicate(
-              clipboard.sourcePath,
-              destinationPath,
-              requestAudit,
-            )
-          : await performMove(
-              clipboard.sourcePath,
-              destinationPath,
-              requestAudit,
-            );
+      let completed: boolean;
+      if (clipboard.kind === "copy") {
+        completed = await performDuplicate(
+          clipboard.sourcePath,
+          destinationPath,
+          requestAudit,
+        );
+      } else {
+        const preview = await prepareMovePreview(
+          clipboard.sourcePath,
+          destinationPath,
+        );
+        if (!preview) return;
+        if (preview.totalOccurrences > 0) {
+          showOperation({
+            kind: "move",
+            sourcePath: clipboard.sourcePath,
+            destinationPath,
+          });
+          setMovePreview(preview);
+          return;
+        }
+        completed = await performMove(
+          clipboard.sourcePath,
+          destinationPath,
+          requestAudit,
+          preview,
+        );
+      }
       if (!completed) {
         copyReservationsRef.current.delete(destinationPath);
         return;
@@ -1572,12 +1772,43 @@ export function App({
 
   async function submitDirectMove(sourcePath: string, destinationPath: string) {
     try {
-      const moved = await performMove(sourcePath, destinationPath, {
-        ...audit,
-        operationId: operationId(),
-      });
+      const preview = await prepareMovePreview(sourcePath, destinationPath);
+      if (!preview) return;
+      if (preview.totalOccurrences > 0) {
+        showOperation({ kind: "move", sourcePath, destinationPath });
+        setMovePreview(preview);
+        return;
+      }
+      const moved = await performMove(
+        sourcePath,
+        destinationPath,
+        {
+          ...audit,
+          operationId: operationId(),
+        },
+        preview,
+      );
       if (moved) await refreshTree();
     } catch (operationError) {
+      const operationCode =
+        operationError &&
+        typeof operationError === "object" &&
+        "code" in operationError
+          ? String(operationError.code)
+          : undefined;
+      if (
+        operationCode === "confirmation_expired" ||
+        operationCode === "confirmation_invalid" ||
+        operationCode === "confirmation_stale"
+      ) {
+        setMovePreview(null);
+        setError(
+          operationCode === "confirmation_expired"
+            ? "移動の確認期限が切れました。もう一度確認してください。"
+            : "移動内容が変わりました。もう一度確認してください。",
+        );
+        return;
+      }
       setError(
         operationError instanceof Error &&
           operationError.message === "move_blocked_by_unsynced_work"
@@ -1602,7 +1833,9 @@ export function App({
   }, [operation]);
 
   const submitOperation = async () => {
-    if (!operation) return;
+    if (!operation || operationSubmittingRef.current) return;
+    operationSubmittingRef.current = true;
+    setOperationSubmitting(true);
     const requestAudit = { ...audit, operationId: operationId() };
     try {
       switch (operation.kind) {
@@ -1618,12 +1851,32 @@ export function App({
           break;
         case "move":
           {
+            const preview =
+              movePreview?.sourcePath === operation.sourcePath &&
+              movePreview.destinationPath === operationPath
+                ? movePreview
+                : await prepareMovePreview(operation.sourcePath, operationPath);
+            if (!preview) return;
+            if (preview.totalOccurrences > 0 && movePreview !== preview) {
+              setMovePreview(preview);
+              return;
+            }
             const moved = await performMove(
               operation.sourcePath,
               operationPath,
               requestAudit,
+              preview,
             );
             if (!moved) return;
+            if (
+              explorerClipboard?.kind === "cut" &&
+              explorerClipboard.sourcePath === operation.sourcePath
+            ) {
+              setExplorerClipboard(null);
+            }
+            setNotice(
+              `${operation.sourcePath} を ${operationPath} へ移動しました。`,
+            );
           }
           break;
         case "duplicate":
@@ -1751,12 +2004,35 @@ export function App({
       closeOperation();
       await refreshTree();
     } catch (operationError) {
+      const operationCode =
+        operationError &&
+        typeof operationError === "object" &&
+        "code" in operationError
+          ? String(operationError.code)
+          : undefined;
+      if (
+        operation.kind === "move" &&
+        (operationCode === "confirmation_expired" ||
+          operationCode === "confirmation_invalid" ||
+          operationCode === "confirmation_stale")
+      ) {
+        setMovePreview(null);
+        setError(
+          operationCode === "confirmation_expired"
+            ? "移動の確認期限が切れました。もう一度確認してください。"
+            : "移動内容が変わりました。もう一度確認してください。",
+        );
+        return;
+      }
       setError(
         operationError instanceof Error &&
           operationError.message === "move_blocked_by_unsynced_work"
           ? "未解決のローカル編集があるため、移動を中止しました。"
           : "操作を完了できませんでした。",
       );
+    } finally {
+      operationSubmittingRef.current = false;
+      setOperationSubmitting(false);
     }
   };
 
@@ -2473,7 +2749,20 @@ export function App({
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
       {scanError ? <p role="alert">{scanError}</p> : null}
-      {notice ? <p role="status">{notice}</p> : null}
+      {notice || undoableMove ? (
+        <div className="operation-notice">
+          {notice ? <p role="status">{notice}</p> : null}
+          {undoableMove ? (
+            <button
+              disabled={undoBusy}
+              onClick={() => void undoLastMove()}
+              type="button"
+            >
+              {undoBusy ? "元に戻しています…" : "移動を元に戻す"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {sync?.staleRecoveries?.length ? (
         <section
           aria-labelledby="stale-recovery-heading"
@@ -3400,18 +3689,44 @@ export function App({
                     : "複製先のパス"}
               <input
                 data-initial-focus="true"
-                onChange={(event) =>
-                  setOperationPath(event.currentTarget.value)
-                }
+                onChange={(event) => {
+                  setOperationPath(event.currentTarget.value);
+                  setMovePreview(null);
+                }}
                 value={operationPath}
               />
             </label>
           )}
+          {operation.kind === "move" && movePreview ? (
+            <section aria-label="リンク更新の影響" className="move-impact">
+              <p>{movePreview.totalOccurrences}件のリンクを更新します</p>
+              <ul>
+                {movePreview.files.map((file) => (
+                  <li key={file.path}>
+                    <strong>{file.path}</strong>
+                    <ul>
+                      {file.rewrites.map((rewrite) => (
+                        <li
+                          key={`${rewrite.kind}:${rewrite.oldTarget}:${rewrite.newTarget}`}
+                        >
+                          {rewrite.oldTarget} → {rewrite.newTarget}
+                          {rewrite.occurrences > 1
+                            ? `（${rewrite.occurrences}件）`
+                            : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
           <div className="dialog-actions">
             <button onClick={closeOperation} type="button">
               キャンセル
             </button>
             <button
+              disabled={operationSubmitting}
               data-initial-focus={operation.kind === "trash" || undefined}
               onClick={() => void submitOperation()}
               type="button"
@@ -3419,7 +3734,9 @@ export function App({
               {operation.kind === "trash"
                 ? "Trashへ移動する"
                 : operation.kind === "move"
-                  ? "移動"
+                  ? movePreview
+                    ? "リンクを更新して移動"
+                    : "移動"
                   : operation.kind === "duplicate"
                     ? "複製"
                     : "作成"}

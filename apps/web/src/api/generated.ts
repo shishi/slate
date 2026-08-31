@@ -229,10 +229,16 @@ export const OperationResultKind = {
   upload: "upload",
   create_directory: "create_directory",
   move: "move",
+  undo: "undo",
   duplicate: "duplicate",
   trash: "trash",
   external: "external",
 } as const;
+
+export type OperationResultUpdatedLinksItem = {
+  path: string;
+  revision: string;
+};
 
 export interface OperationResult {
   operationId: string;
@@ -246,6 +252,12 @@ export interface OperationResult {
   destinationPath?: string;
   originalPath?: string;
   trashId?: string;
+  /** @minimum 0 */
+  updatedLinkFiles?: number;
+  /** @minimum 0 */
+  updatedLinkOccurrences?: number;
+  updatedLinks?: OperationResultUpdatedLinksItem[];
+  undoneOperationId?: string;
 }
 
 export interface OperationErrorResponse {
@@ -302,6 +314,52 @@ export interface MoveEntryRequest {
   destinationPath: string;
   /** @minLength 1 */
   baseRevision?: string;
+  confirmationId?: string;
+}
+
+export type MovePreviewResponseFilesItemRewritesItemKind =
+  (typeof MovePreviewResponseFilesItemRewritesItemKind)[keyof typeof MovePreviewResponseFilesItemRewritesItemKind];
+
+export const MovePreviewResponseFilesItemRewritesItemKind = {
+  markdown: "markdown",
+  wiki: "wiki",
+} as const;
+
+export type MovePreviewResponseFilesItemRewritesItem = {
+  kind: MovePreviewResponseFilesItemRewritesItemKind;
+  oldTarget: string;
+  newTarget: string;
+  /** @exclusiveMinimum 0 */
+  occurrences: number;
+};
+
+export type MovePreviewResponseFilesItem = {
+  path: string;
+  movedPath: string;
+  rewrites: MovePreviewResponseFilesItemRewritesItem[];
+};
+
+export interface MovePreviewResponse {
+  confirmationId: string;
+  expiresAt: string;
+  sourcePath: string;
+  destinationPath: string;
+  files: MovePreviewResponseFilesItem[];
+  /** @minimum 0 */
+  totalOccurrences: number;
+}
+
+export interface MovePreviewRequest {
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+  /** @minLength 1 */
+  baseRevision?: string;
 }
 
 export interface DuplicateEntryRequest {
@@ -328,6 +386,17 @@ export interface TrashEntryRequest {
   path: string;
   /** @minLength 1 */
   baseRevision?: string;
+}
+
+export interface UndoOperationRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minLength 1 */
+  targetOperationId: string;
 }
 
 export type LivenessResponseStatus =
@@ -1303,6 +1372,99 @@ export const postApiV1OperationsMove = async (
   } as postApiV1OperationsMoveResponse;
 };
 
+export type postApiV1OperationsMovePreviewResponse200 = {
+  data: MovePreviewResponse;
+  status: 200;
+};
+
+export type postApiV1OperationsMovePreviewResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsMovePreviewResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsMovePreviewResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsMovePreviewResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsMovePreviewResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsMovePreviewResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsMovePreviewResponseSuccess =
+  postApiV1OperationsMovePreviewResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsMovePreviewResponseError = (
+  | postApiV1OperationsMovePreviewResponse400
+  | postApiV1OperationsMovePreviewResponse403
+  | postApiV1OperationsMovePreviewResponse404
+  | postApiV1OperationsMovePreviewResponse409
+  | postApiV1OperationsMovePreviewResponse500
+  | postApiV1OperationsMovePreviewResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsMovePreviewResponse =
+  | postApiV1OperationsMovePreviewResponseSuccess
+  | postApiV1OperationsMovePreviewResponseError;
+
+export const getPostApiV1OperationsMovePreviewUrl = () => {
+  return `/api/v1/operations/move-preview`;
+};
+
+export const postApiV1OperationsMovePreview = async (
+  movePreviewRequest: MovePreviewRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsMovePreviewResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsMovePreviewUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(movePreviewRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsMovePreviewResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsMovePreviewResponse;
+};
+
 export type postApiV1OperationsDuplicateResponse200 = {
   data: OperationResult;
   status: 200;
@@ -1487,6 +1649,99 @@ export const postApiV1OperationsTrash = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsTrashResponse;
+};
+
+export type postApiV1OperationsUndoResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsUndoResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsUndoResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsUndoResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsUndoResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsUndoResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsUndoResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsUndoResponseSuccess =
+  postApiV1OperationsUndoResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsUndoResponseError = (
+  | postApiV1OperationsUndoResponse400
+  | postApiV1OperationsUndoResponse403
+  | postApiV1OperationsUndoResponse404
+  | postApiV1OperationsUndoResponse409
+  | postApiV1OperationsUndoResponse500
+  | postApiV1OperationsUndoResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsUndoResponse =
+  | postApiV1OperationsUndoResponseSuccess
+  | postApiV1OperationsUndoResponseError;
+
+export const getPostApiV1OperationsUndoUrl = () => {
+  return `/api/v1/operations/undo`;
+};
+
+export const postApiV1OperationsUndo = async (
+  undoOperationRequest: UndoOperationRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsUndoResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsUndoUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(undoOperationRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsUndoResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsUndoResponse;
 };
 
 export type getHealthzResponse200 = {

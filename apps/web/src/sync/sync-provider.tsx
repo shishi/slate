@@ -33,6 +33,7 @@ import {
   type PendingMutationClaim,
   type SettingRecord,
   type SlateDatabase,
+  type UndoIntentRecord,
 } from "../storage/database";
 import {
   DraftQueue,
@@ -467,6 +468,17 @@ function isConflict(error: unknown): boolean {
   );
 }
 
+function isDefinitiveMutationRejection(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      "status" in error &&
+      typeof error.status === "number" &&
+      error.status >= 400 &&
+      error.status < 500,
+  );
+}
+
 function kindFor(path: string, file: VaultFileResponse): RemoteEntry["kind"] {
   if (file.kind !== "text") return "binary";
   return /\.html?$/i.test(path) ? "html" : "text";
@@ -761,6 +773,7 @@ async function createMoveIntent(
     sourcePath: request.sourcePath,
     destinationPath: request.destinationPath,
     baseRevision: request.baseRevision,
+    confirmationId: request.confirmationId,
     createdAt: Date.now(),
     status: "moving",
     mappings,
@@ -776,6 +789,7 @@ async function createMoveIntent(
 async function completeMoveIntent(
   database: SlateDatabase,
   intent: MoveIntentRecord,
+  result?: OperationResult,
 ): Promise<void> {
   const completion = database.transaction(
     ["settings", "moveIntents"],
@@ -788,7 +802,7 @@ async function completeMoveIntent(
   });
   await completion
     .objectStore("moveIntents")
-    .put({ ...intent, status: "completed" });
+    .put({ ...intent, status: "completed", result });
   await completion.done;
   const transaction = database.transaction(
     ["settings", "moveIntents"],
@@ -830,8 +844,70 @@ async function rollBackMoveClaims(
   await transaction.done;
 }
 
-function treeContainsPath(tree: VaultTreeResponse, path: string): boolean {
-  return tree.entries.some((entry) => isPathAtOrBelow(entry.path, path));
+async function persistUndoIntent(
+  database: SlateDatabase,
+  request: Parameters<BrowserApi["undoOperation"]>[0],
+): Promise<UndoIntentRecord> {
+  const intent: UndoIntentRecord = { ...request, createdAt: Date.now() };
+  await database.put("undoIntents", intent);
+  return intent;
+}
+
+async function deleteUndoIntent(
+  database: SlateDatabase,
+  operationId: string,
+): Promise<void> {
+  await database.delete("undoIntents", operationId);
+}
+
+async function applyUndoResult(
+  remote: BrowserApi,
+  database: SlateDatabase,
+  vault: LocalVault,
+  result: OperationResult,
+): Promise<void> {
+  if (result.originalPath && result.destinationPath) {
+    await moveCachedEntries(
+      database,
+      vault,
+      result.originalPath,
+      result.destinationPath,
+    );
+  }
+  await refreshUpdatedLinkCaches(remote, database, vault, result);
+}
+
+async function reconcileUndoIntents(
+  remote: BrowserApi,
+  database: SlateDatabase,
+  vault: LocalVault,
+  mutationGate: BrowserMutationGate,
+): Promise<OperationResult[]> {
+  return mutationGate.runExclusive(async () => {
+    const completed: OperationResult[] = [];
+    const intents = await database.getAll("undoIntents");
+    for (const intent of intents) {
+      let result: OperationResult;
+      try {
+        result = await remote.undoOperation({
+          operationId: intent.operationId,
+          actor: intent.actor,
+          client: intent.client,
+          targetOperationId: intent.targetOperationId,
+        });
+      } catch (error) {
+        if (isDefinitiveMutationRejection(error)) {
+          await deleteUndoIntent(database, intent.operationId);
+          continue;
+        }
+        throw error;
+      }
+      await applyUndoResult(remote, database, vault, result);
+      await deleteUndoIntent(database, intent.operationId);
+      completed.push(result);
+    }
+    return completed;
+  });
 }
 
 async function reconcileMoveIntents(
@@ -839,33 +915,35 @@ async function reconcileMoveIntents(
   database: SlateDatabase,
   vault: LocalVault,
   mutationGate: BrowserMutationGate,
-): Promise<void> {
-  await mutationGate.runExclusive(async () => {
+): Promise<Array<{ intent: MoveIntentRecord; result: OperationResult }>> {
+  return mutationGate.runExclusive(async () => {
+    const completed: Array<{
+      intent: MoveIntentRecord;
+      result: OperationResult;
+    }> = [];
     const intents = await database.getAll("moveIntents");
-    if (intents.some((intent) => intent.status === "conflict")) {
-      throw new Error("move_reconciliation_conflict");
-    }
     for (const intent of intents) {
-      if (intent.status !== "moving") continue;
-      const tree = await remote.getTree();
-      const sourceExists = treeContainsPath(tree, intent.sourcePath);
-      const destinationExists = treeContainsPath(tree, intent.destinationPath);
-      if (sourceExists === destinationExists) {
-        await database.put("moveIntents", {
-          ...intent,
-          status: "conflict",
-        });
-        throw new Error("move_reconciliation_conflict");
+      if (intent.status === "completed") {
+        if (intent.result) completed.push({ intent, result: intent.result });
+        continue;
       }
-      if (sourceExists) {
-        await remote.moveEntry({
+      let result: OperationResult;
+      try {
+        result = await remote.moveEntry({
           operationId: intent.operationId,
           actor: intent.actor,
           client: intent.client,
           sourcePath: intent.sourcePath,
           destinationPath: intent.destinationPath,
           baseRevision: intent.baseRevision,
+          confirmationId: intent.confirmationId,
         });
+      } catch (error) {
+        if (isDefinitiveMutationRejection(error)) {
+          await rollBackMoveClaims(database, intent);
+          continue;
+        }
+        throw error;
       }
       await moveCachedEntries(
         database,
@@ -873,9 +951,49 @@ async function reconcileMoveIntents(
         intent.sourcePath,
         intent.destinationPath,
       );
-      await completeMoveIntent(database, intent);
+      await refreshUpdatedLinkCaches(remote, database, vault, result);
+      await completeMoveIntent(database, intent, result);
+      completed.push({ intent, result });
     }
+    return completed;
   });
+}
+
+async function refreshUpdatedLinkCaches(
+  remote: BrowserApi,
+  database: SlateDatabase,
+  vault: LocalVault,
+  result: OperationResult,
+): Promise<void> {
+  const updatedLinks = result.updatedLinks ?? [];
+  for (const updated of updatedLinks) {
+    await vault.remove(updated.path);
+    const current = await database.get("replica", updated.path);
+    await database.put("replica", {
+      path: updated.path,
+      kind: "metadata",
+      revision: updated.revision,
+      size: current?.size ?? 0,
+      synced: true,
+      lastAccessed: Date.now(),
+      onlineOnly: true,
+      entryType: "file",
+      hidden:
+        current?.hidden ??
+        updated.path.split("/").some((part) => part.startsWith(".")),
+      updatedAt: current?.updatedAt,
+    });
+  }
+  for (const updated of updatedLinks) {
+    try {
+      const file = await remote.readFile(updated.path);
+      if (file.revision === updated.revision) {
+        await cacheFile(database, vault, updated.path, file);
+      }
+    } catch {
+      // The canonical revision remains metadata-only instead of serving stale bytes.
+    }
+  }
 }
 
 async function cacheFile(
@@ -990,8 +1108,36 @@ export function createOfflineApi(
       if (referenceIndexCache === caching) referenceIndexCache = null;
     }
   };
+  const reconcileMutationIntents = async (): Promise<void> => {
+    await reconcileMoveIntents(remote, database, vault, mutationGate);
+    await reconcileUndoIntents(remote, database, vault, mutationGate);
+    await engine.resumeAfterMoveRecovery();
+  };
+  const uploadFile = remote.uploadFile;
   return {
     ...remote,
+    createFile: async (request) => {
+      await reconcileMutationIntents();
+      return remote.createFile(request);
+    },
+    uploadFile: uploadFile
+      ? async (request) => {
+          await reconcileMutationIntents();
+          return uploadFile(request);
+        }
+      : undefined,
+    createDirectory: async (request) => {
+      await reconcileMutationIntents();
+      return remote.createDirectory(request);
+    },
+    duplicateEntry: async (request) => {
+      await reconcileMutationIntents();
+      return remote.duplicateEntry(request);
+    },
+    trashEntry: async (request) => {
+      await reconcileMutationIntents();
+      return remote.trashEntry(request);
+    },
     getScanStatus: async () => {
       const status = await remote.getScanStatus();
       if (status.status === "complete") {
@@ -1020,8 +1166,7 @@ export function createOfflineApi(
       return status;
     },
     getTree: async () => {
-      await reconcileMoveIntents(remote, database, vault, mutationGate);
-      await engine.resumeAfterMoveRecovery();
+      await reconcileMutationIntents();
       try {
         return await fetchAndCacheCoherently(
           database,
@@ -1091,6 +1236,7 @@ export function createOfflineApi(
       return references;
     },
     saveText: async (request) => {
+      await reconcileMutationIntents();
       await queue.flush();
       let outcome = await engine.operationOutcome(request.operationId);
       let effectivePath = request.path;
@@ -1171,8 +1317,25 @@ export function createOfflineApi(
       );
     },
     moveEntry: async (request) => {
-      await reconcileMoveIntents(remote, database, vault, mutationGate);
+      const reconciledMoves = await reconcileMoveIntents(
+        remote,
+        database,
+        vault,
+        mutationGate,
+      );
+      await reconcileUndoIntents(remote, database, vault, mutationGate);
       await engine.resumeAfterMoveRecovery();
+      const matching = reconciledMoves.find(
+        ({ intent }) =>
+          intent.actor === request.actor &&
+          intent.client === request.client &&
+          intent.sourcePath === request.sourcePath &&
+          intent.destinationPath === request.destinationPath,
+      );
+      if (matching) {
+        await completeMoveIntent(database, matching.intent, matching.result);
+        return matching.result;
+      }
       await queue.flush();
       return mutationGate.runExclusive(async () => {
         const intent = await createMoveIntent(database, request);
@@ -1180,7 +1343,7 @@ export function createOfflineApi(
         try {
           result = await remote.moveEntry(request);
         } catch (error) {
-          if (!(error instanceof NetworkError)) {
+          if (isDefinitiveMutationRejection(error)) {
             await rollBackMoveClaims(database, intent);
           }
           throw error;
@@ -1191,7 +1354,38 @@ export function createOfflineApi(
           request.sourcePath,
           request.destinationPath,
         );
-        await completeMoveIntent(database, intent);
+        await refreshUpdatedLinkCaches(remote, database, vault, result);
+        await completeMoveIntent(database, intent, result);
+        return result;
+      });
+    },
+    undoOperation: async (request) => {
+      await reconcileMoveIntents(remote, database, vault, mutationGate);
+      const reconciled = await reconcileUndoIntents(
+        remote,
+        database,
+        vault,
+        mutationGate,
+      );
+      const matching = reconciled.find(
+        (result) => result.undoneOperationId === request.targetOperationId,
+      );
+      if (matching) return matching;
+      await engine.resumeAfterMoveRecovery();
+      await queue.flush();
+      return mutationGate.runExclusive(async () => {
+        await persistUndoIntent(database, request);
+        let result: OperationResult;
+        try {
+          result = await remote.undoOperation(request);
+        } catch (error) {
+          if (isDefinitiveMutationRejection(error)) {
+            await deleteUndoIntent(database, request.operationId);
+          }
+          throw error;
+        }
+        await applyUndoResult(remote, database, vault, result);
+        await deleteUndoIntent(database, request.operationId);
         return result;
       });
     },
@@ -1318,11 +1512,12 @@ export function SyncProvider({
         const recoveries = await staleMutationRecoveries(database);
         if (active) setStaleRecoveries(recoveries);
       };
-      let moveRecoveryFailed = false;
+      let mutationRecoveryFailed = false;
       try {
         await reconcileMoveIntents(api, database, vault, mutationGate);
+        await reconcileUndoIntents(api, database, vault, mutationGate);
       } catch {
-        moveRecoveryFailed = true;
+        mutationRecoveryFailed = true;
       }
       const engine = new SyncEngine({
         database,
@@ -1351,7 +1546,7 @@ export function SyncProvider({
         database.close();
         return;
       }
-      if (moveRecoveryFailed) {
+      if (mutationRecoveryFailed) {
         engine.markMoveRecoveryBlocked();
       }
       await refreshStaleRecoveries();

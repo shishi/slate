@@ -30,6 +30,18 @@ export class AtomicPathChangedError extends Error {
   }
 }
 
+export class AtomicWriteCommittedError extends Error {
+  readonly code = "EIO";
+
+  constructor(
+    readonly original: unknown,
+    readonly updatedAt: string,
+  ) {
+    super("atomic_write_committed", { cause: original });
+    this.name = "AtomicWriteCommittedError";
+  }
+}
+
 type DirectoryIdentity = { dev: number; ino: number };
 
 async function openStableDirectory(path: string): Promise<{
@@ -126,6 +138,39 @@ async function optionalEntryStatus(path: string) {
   }
 }
 
+async function fileRevision(path: string): Promise<string> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const status = await handle.stat();
+    if (!status.isFile()) throw new AtomicPathChangedError();
+    return await hashOpenFile(handle);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function exchangePaths(left: string, right: string): Promise<void> {
+  const childPath = (path: string) =>
+    path.replace("/proc/self/", `/proc/${process.pid}/`);
+  const child = Bun.spawn(
+    [
+      "mv",
+      "--exchange",
+      "-T",
+      "--no-copy",
+      "--",
+      childPath(left),
+      childPath(right),
+    ],
+    { stdout: "ignore", stderr: "pipe" },
+  );
+  const exitCode = await child.exited;
+  const stderr = await new Response(child.stderr).text();
+  if (exitCode !== 0) {
+    throw errno("EIO", stderr.trim() || "atomic_exchange_failed");
+  }
+}
+
 export async function hashOpenFile(
   handle: Awaited<ReturnType<typeof open>>,
 ): Promise<string> {
@@ -169,12 +214,21 @@ export async function renameNoReplaceAndSync(
     afterSourceCheck?: () => Promise<void>;
     beforeCommit?: () => Promise<void>;
     expectedRevision?: string;
+    expectedTreeRevision?: string;
     expectedSource?: DirectoryIdentity;
   } = {},
 ): Promise<void> {
   if (process.platform !== "linux") {
     if (await optionalEntryStatus(destination)) throw errno("EEXIST", "EEXIST");
     await renameAndSync(source, destination);
+    if (
+      options.expectedTreeRevision &&
+      (await directoryTreeRevision(destination)) !==
+        options.expectedTreeRevision
+    ) {
+      await renameAndSync(destination, source);
+      throw new AtomicPathChangedError();
+    }
     return;
   }
   const sourceParent = await openStableDirectory(dirname(source));
@@ -271,6 +325,15 @@ export async function renameNoReplaceAndSync(
         throw new AtomicPathChangedError();
       }
     }
+    if (
+      options.expectedTreeRevision &&
+      (!movedDestination.isDirectory() ||
+        (await directoryTreeRevision(stableDestination)) !==
+          options.expectedTreeRevision)
+    ) {
+      await rollbackMove();
+      throw new AtomicPathChangedError();
+    }
     await options.afterMove?.();
     const sourceParentMatches = await directoryStillMatches(
       dirname(source),
@@ -296,7 +359,9 @@ export async function writeAtomicFile(
   tempPath: string,
   bytes: Uint8Array,
   options: {
+    expectedRevision?: string;
     replaceExisting?: boolean;
+    onDestinationReplaced?: () => Promise<void>;
     onTempSynced?: () => Promise<void>;
   } = {},
 ): Promise<{ updatedAt: string }> {
@@ -309,6 +374,10 @@ export async function writeAtomicFile(
   let owned = false;
   let stableTempPath = tempPath;
   let stableDestination = destination;
+  let replacementMayBeCommitted = false;
+  let replacementValidated = false;
+  let stagedReplacementRevision: string | undefined;
+  let updatedAt: string | undefined;
   try {
     const stableDirectory = await openStableDirectory(dirname(destination));
     parentHandle = stableDirectory.handle;
@@ -326,7 +395,7 @@ export async function writeAtomicFile(
     owned = true;
     await handle.writeFile(bytes);
     await handle.sync();
-    const updatedAt = (await handle.stat()).mtime.toISOString();
+    updatedAt = (await handle.stat()).mtime.toISOString();
     await handle.close();
     handle = undefined;
     await options.onTempSynced?.();
@@ -349,7 +418,65 @@ export async function writeAtomicFile(
       if (parentHandle) await parentHandle.sync();
       else await syncDirectory(dirname(destination));
     } else {
-      await rename(stableTempPath, stableDestination);
+      if (options.expectedRevision && process.platform === "linux") {
+        const stagedStatus = await lstat(stableTempPath);
+        const stagedRevision = await fileRevision(stableTempPath);
+        stagedReplacementRevision = stagedRevision;
+        await exchangePaths(stableTempPath, stableDestination);
+        replacementMayBeCommitted = true;
+        owned = false;
+        await options.onDestinationReplaced?.();
+        if (parentHandle) await parentHandle.sync();
+        else await syncDirectory(dirname(destination));
+        let destinationStillOwned = false;
+        try {
+          const destinationStatus = await lstat(stableDestination);
+          destinationStillOwned =
+            destinationStatus.dev === stagedStatus.dev &&
+            destinationStatus.ino === stagedStatus.ino &&
+            (await fileRevision(stableDestination)) === stagedRevision;
+        } catch {
+          destinationStillOwned = false;
+        }
+        let previousRevision: string | undefined;
+        try {
+          previousRevision = await fileRevision(stableTempPath);
+        } catch {
+          previousRevision = undefined;
+        }
+        if (
+          previousRevision !== options.expectedRevision ||
+          !destinationStillOwned
+        ) {
+          if (destinationStillOwned) {
+            try {
+              await exchangePaths(stableTempPath, stableDestination);
+              replacementMayBeCommitted = false;
+              owned = true;
+              if (parentHandle) await parentHandle.sync();
+              else await syncDirectory(dirname(destination));
+            } catch {
+              owned = false;
+              throw new AtomicPathChangedError();
+            }
+          }
+          replacementMayBeCommitted = false;
+          throw new AtomicPathChangedError();
+        }
+        replacementValidated = true;
+        await rm(stableTempPath);
+        if (parentHandle) await parentHandle.sync();
+        else await syncDirectory(dirname(destination));
+      } else {
+        if (
+          options.expectedRevision &&
+          (await fileRevision(stableDestination)) !== options.expectedRevision
+        ) {
+          throw new AtomicPathChangedError();
+        }
+        await rename(stableTempPath, stableDestination);
+      }
+      owned = false;
       if (parentHandle) await parentHandle.sync();
       else await syncDirectory(dirname(destination));
       if (
@@ -361,6 +488,24 @@ export async function writeAtomicFile(
     return { updatedAt };
   } catch (error) {
     await handle?.close().catch(() => {});
+    if (replacementMayBeCommitted && stagedReplacementRevision && updatedAt) {
+      const destinationRevision = await fileRevision(stableDestination).catch(
+        () => undefined,
+      );
+      const previousRevision = replacementValidated
+        ? options.expectedRevision
+        : await fileRevision(stableTempPath).catch(() => undefined);
+      if (
+        destinationRevision === stagedReplacementRevision &&
+        previousRevision === options.expectedRevision
+      ) {
+        owned = false;
+        await rm(stableTempPath, { force: true }).catch(() => {});
+        if (parentHandle) await parentHandle.sync().catch(() => {});
+        else await syncDirectory(dirname(destination)).catch(() => {});
+        throw new AtomicWriteCommittedError(error, updatedAt);
+      }
+    }
     if (owned) await rm(stableTempPath, { force: true }).catch(() => {});
     throw error;
   } finally {

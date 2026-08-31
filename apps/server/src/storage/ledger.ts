@@ -9,6 +9,7 @@ export type OperationKind =
   | "upload"
   | "create_directory"
   | "move"
+  | "undo"
   | "duplicate"
   | "trash"
   | "external";
@@ -272,6 +273,28 @@ export class Ledger {
       .map(operationFromRow);
   }
 
+  listOperationIds(): string[] {
+    return this.database
+      .query<{ operation_id: string }, []>(
+        "SELECT operation_id FROM operations ORDER BY operation_id",
+      )
+      .all()
+      .map((row) => row.operation_id);
+  }
+
+  listOperations(): StoredOperation[] {
+    return this.database
+      .query<OperationRow, []>(
+        `SELECT operation_id, kind, state, source_path, destination_path,
+          temp_path, trash_path, base_revision, intended_revision, actor,
+          client, observed_at, request_fingerprint, payload_json,
+          warnings_json, result_json
+         FROM operations ORDER BY created_at, operation_id`,
+      )
+      .all()
+      .map(operationFromRow);
+  }
+
   completedResult<T extends Record<string, unknown>>(
     operationId: string,
   ): T | undefined {
@@ -287,7 +310,9 @@ export class Ledger {
   complete(
     operationId: string,
     result: Record<string, unknown>,
-    revision?: Omit<RevisionRecord, "operationId">,
+    revision?:
+      | Omit<RevisionRecord, "operationId">
+      | readonly Omit<RevisionRecord, "operationId">[],
   ): void {
     this.transaction(() => {
       const warnings = Array.isArray(result.warnings)
@@ -308,7 +333,14 @@ export class Ledger {
           operationId,
         );
       if (update.changes !== 1) throw new Error("operation_not_pending");
-      if (revision) this.insertRevision({ ...revision, operationId });
+      const revisions = revision
+        ? Array.isArray(revision)
+          ? revision
+          : [revision]
+        : [];
+      for (const item of revisions) {
+        this.insertRevision({ ...item, operationId });
+      }
     });
   }
 

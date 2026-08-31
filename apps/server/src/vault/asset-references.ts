@@ -14,6 +14,11 @@ export type VaultReferenceCandidate = {
   rawTarget: string;
 };
 
+export type VaultReferenceOccurrence = VaultReferenceCandidate & {
+  start: number;
+  end: number;
+};
+
 function decodeHtml(value: string): string {
   return value.replace(
     /&(?:#(\d+)|#x([\da-f]+)|amp|quot|apos|lt|gt);/gi,
@@ -141,7 +146,9 @@ function markdownReferences(source: string): string[] {
   return [...inline, ...definitions];
 }
 
-function wikiReferences(source: string): string[] {
+export function extractWikiReferenceOccurrences(
+  source: string,
+): Array<VaultReferenceOccurrence & { kind: "wiki" }> {
   return [...source.matchAll(/!?\[\[([^\]\n]+)\]\]/g)].flatMap((match) => {
     const matchIndex = match.index ?? 0;
     let precedingBackslashes = 0;
@@ -164,27 +171,44 @@ function wikiReferences(source: string): string[] {
       return [];
     }
     const aliasSeparator = body.indexOf("|");
-    const rawTarget = (
-      aliasSeparator >= 0 ? body.slice(0, aliasSeparator) : body
-    ).trim();
+    const targetAndHeading =
+      aliasSeparator >= 0 ? body.slice(0, aliasSeparator) : body;
+    const rawTarget = targetAndHeading.trim();
     if (aliasSeparator >= 0 && !body.slice(aliasSeparator + 1).trim())
       return [];
     const headingSeparator = rawTarget.indexOf("#");
-    const target = (
-      headingSeparator >= 0 ? rawTarget.slice(0, headingSeparator) : rawTarget
-    ).trim();
+    const targetPart =
+      headingSeparator >= 0 ? rawTarget.slice(0, headingSeparator) : rawTarget;
+    const target = targetPart.trim();
     const heading =
       headingSeparator >= 0 ? rawTarget.slice(headingSeparator + 1).trim() : "";
     if ((!target && !heading) || (headingSeparator >= 0 && !heading)) return [];
-    return [target];
+    const bodyOffset = match[0]?.startsWith("!") ? 3 : 2;
+    const targetAndHeadingOffset = body.indexOf(targetAndHeading);
+    const targetPartOffset = targetAndHeading.indexOf(targetPart);
+    const leadingWhitespace = targetPart.length - targetPart.trimStart().length;
+    const start =
+      matchIndex +
+      bodyOffset +
+      targetAndHeadingOffset +
+      targetPartOffset +
+      leadingWhitespace;
+    return [
+      {
+        kind: "wiki" as const,
+        rawTarget: target,
+        start,
+        end: start + target.length,
+      },
+    ];
   });
 }
 
 export function extractWikiReferenceCandidates(
   source: string,
 ): VaultReferenceCandidate[] {
-  return wikiReferences(source).map((rawTarget) => ({
-    kind: "wiki",
+  return extractWikiReferenceOccurrences(source).map(({ kind, rawTarget }) => ({
+    kind,
     rawTarget,
   }));
 }

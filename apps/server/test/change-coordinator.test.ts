@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createApp } from "../src/app";
 import {
+  AtomicWriteCommittedError,
   commitAtomicTempNoReplace,
   writeAtomicFile,
 } from "../src/change/atomic-file";
@@ -32,6 +33,7 @@ import {
   type SaveTextInput,
   type TrashEntryInput,
 } from "../src/change/change-coordinator";
+import { recoverPendingChanges } from "../src/change/recovery";
 import { Ledger } from "../src/storage/ledger";
 
 const now = new Date("2026-08-28T01:02:03.000Z");
@@ -51,16 +53,22 @@ async function withCoordinator(
   options: Pick<
     ChangeCoordinatorOptions,
     | "mutationBarrier"
+    | "writeFileTempSyncedBarrier"
+    | "writeFileDestinationReplacedBarrier"
     | "uploadCommitBarrier"
     | "moveCommitBarrier"
     | "moveSourceCommitBarrier"
     | "moveAfterCommitBarrier"
+    | "moveLinksStagedBarrier"
+    | "moveLinkWriteBarrier"
+    | "linkDestinationReplacedBarrier"
     | "trashCommitBarrier"
     | "trashCopyReadyBarrier"
     | "forceTrashCopyFallback"
     | "duplicateFileReadBarrier"
     | "duplicateCommitBarrier"
     | "duplicateDestinationOwnedBarrier"
+    | "now"
   > = {},
 ): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "slate-change-"));
@@ -196,6 +204,30 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("manages frontmatter timestamps for the .markdown extension", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      const created = await coordinator.createFile({
+        operationId: "create-long-markdown-extension",
+        path: "note.markdown",
+        content: "body\n",
+        ...audit,
+      });
+      expect(created.content).toContain(`created_at: ${now.toISOString()}`);
+
+      const saved = await coordinator.saveText({
+        operationId: "save-long-markdown-extension",
+        path: "note.markdown",
+        baseRevision: created.revision ?? "",
+        content: "changed\n",
+        ...audit,
+      });
+      expect(saved.content).toContain(`updated_at: ${now.toISOString()}`);
+      expect(await Bun.file(join(vaultRoot, "note.markdown")).text()).toBe(
+        saved.content ?? "",
+      );
+    });
+  });
+
   test("does not delete an unowned pre-existing atomic temp file", async () => {
     await withCoordinator(async ({ vaultRoot }) => {
       const destination = join(vaultRoot, "destination.md");
@@ -235,6 +267,86 @@ describe("ChangeCoordinator", () => {
       expect(written.updatedAt).not.toBe(
         (await stat(destination)).mtime.toISOString(),
       );
+    });
+  });
+
+  test("does not overwrite a destination changed after an atomic replacement is prepared", async () => {
+    await withCoordinator(async ({ vaultRoot }) => {
+      const destination = join(vaultRoot, "destination.md");
+      const tempPath = join(vaultRoot, ".slate-tmp-expected-revision");
+      const original = "original bytes\n";
+      await writeFile(destination, original);
+
+      await expect(
+        writeAtomicFile(
+          destination,
+          tempPath,
+          new TextEncoder().encode("slate bytes\n"),
+          {
+            expectedRevision: revision(original),
+            onTempSynced: async () => {
+              await writeFile(destination, "external bytes\n");
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: "ESTALE" });
+      expect(await Bun.file(destination).text()).toBe("external bytes\n");
+      expect(await Bun.file(tempPath).exists()).toBe(false);
+    });
+  });
+
+  test("distinguishes an error after an atomic replacement has committed", async () => {
+    await withCoordinator(async ({ vaultRoot }) => {
+      const destination = join(vaultRoot, "destination.md");
+      const tempPath = join(vaultRoot, ".slate-tmp-committed-error");
+      const original = "original bytes\n";
+      await writeFile(destination, original);
+
+      const failure = new Error("directory sync failed");
+      await expect(
+        writeAtomicFile(
+          destination,
+          tempPath,
+          new TextEncoder().encode("slate bytes\n"),
+          {
+            expectedRevision: revision(original),
+            onDestinationReplaced: async () => {
+              throw failure;
+            },
+          },
+        ),
+      ).rejects.toBeInstanceOf(AtomicWriteCommittedError);
+      expect(await Bun.file(destination).text()).toBe("slate bytes\n");
+      expect(await Bun.file(tempPath).exists()).toBe(false);
+    });
+  });
+
+  test("restores an external symlink exchanged into a prepared atomic replacement", async () => {
+    await withCoordinator(async ({ vaultRoot }) => {
+      const destination = join(vaultRoot, "destination.md");
+      const outside = join(vaultRoot, "outside.md");
+      const tempPath = join(vaultRoot, ".slate-tmp-expected-symlink");
+      const original = "original bytes\n";
+      await writeFile(destination, original);
+      await writeFile(outside, "external bytes\n");
+
+      await expect(
+        writeAtomicFile(
+          destination,
+          tempPath,
+          new TextEncoder().encode("slate bytes\n"),
+          {
+            expectedRevision: revision(original),
+            onTempSynced: async () => {
+              await rm(destination);
+              await symlink(outside, destination);
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: "ESTALE" });
+      expect((await lstat(destination)).isSymbolicLink()).toBe(true);
+      expect(await Bun.file(destination).text()).toBe("external bytes\n");
+      expect(await Bun.file(tempPath).exists()).toBe(false);
     });
   });
 
@@ -950,6 +1062,81 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("rejects a save changed after its atomic replacement is prepared", async () => {
+    let notePath = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        notePath = join(vaultRoot, "late-save.md");
+        const original = "original\n";
+        await writeFile(notePath, original);
+
+        await expect(
+          coordinator.saveText({
+            operationId: "late-save-conflict",
+            path: "late-save.md",
+            baseRevision: revision(original),
+            content: "slate update\n",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+        expect(await Bun.file(notePath).text()).toBe("external update\n");
+        expect(ledger.getOperation("late-save-conflict")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          await writeFile(notePath, "external update\n");
+        },
+      },
+    );
+  });
+
+  test("leaves a logically committed save pending until recovery confirms it", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        const original = "original\n";
+        const updated = "updated\n";
+        await writeFile(join(vaultRoot, "pending-save.txt"), original);
+        const request = {
+          operationId: "save-committed-before-io-error",
+          path: "pending-save.txt",
+          baseRevision: revision(original),
+          content: updated,
+          ...audit,
+        };
+
+        await expect(coordinator.saveText(request)).rejects.toBeInstanceOf(
+          AtomicWriteCommittedError,
+        );
+        expect(await Bun.file(join(vaultRoot, request.path)).text()).toBe(
+          updated,
+        );
+        expect(ledger.getOperation(request.operationId)?.state).toBe("pending");
+        await expect(coordinator.saveText(request)).rejects.toMatchObject({
+          code: "operation_pending",
+        });
+
+        expect(await recoverPendingChanges(coordinator)).toEqual({
+          finalized: [request.operationId],
+          retried: [],
+          rolledBack: [],
+          conflicts: [],
+        });
+        await expect(coordinator.saveText(request)).resolves.toMatchObject({
+          operationId: request.operationId,
+          replayed: true,
+          content: updated,
+        });
+      },
+      {
+        writeFileDestinationReplacedBarrier: async () => {
+          throw new Error("directory sync failed");
+        },
+      },
+    );
+  });
+
   test("serializes concurrent saves from the same base revision", async () => {
     await withCoordinator(
       async ({ coordinator, ledger, vaultRoot }) => {
@@ -1056,6 +1243,7 @@ describe("ChangeCoordinator", () => {
         "CON.md",
         "aux.HTML",
         "control\u0001.md",
+        "delete\u007f.md",
         "nested//empty.md",
       ];
       for (const [index, path] of invalidPaths.entries()) {
@@ -1414,6 +1602,428 @@ describe("ChangeCoordinator", () => {
     );
   });
 
+  test("previews and confirms a move with all affected Markdown links", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "notes"));
+      const target =
+        "---\ncreated_at: 2020-01-01T00:00:00Z\nupdated_at: 2020-01-01T00:00:00Z\n---\n# Target\n";
+      const index =
+        "---\ncreated_at: 2020-01-01T00:00:00Z\nupdated_at: 2020-01-01T00:00:00Z\n---\n[Target](notes/target.md) and [[notes/target|Target]]\n";
+      await writeFile(join(vaultRoot, "notes", "target.md"), target);
+      await writeFile(join(vaultRoot, "index.md"), index);
+
+      const preview = await coordinator.previewMove({
+        sourcePath: "notes/target.md",
+        destinationPath: "renamed.md",
+        ...audit,
+      });
+
+      expect(preview).toMatchObject({
+        sourcePath: "notes/target.md",
+        destinationPath: "renamed.md",
+        totalOccurrences: 2,
+        files: [
+          {
+            path: "index.md",
+            movedPath: "index.md",
+            rewrites: [
+              {
+                kind: "markdown",
+                oldTarget: "notes/target.md",
+                newTarget: "renamed.md",
+                occurrences: 1,
+              },
+              {
+                kind: "wiki",
+                oldTarget: "notes/target",
+                newTarget: "renamed",
+                occurrences: 1,
+              },
+            ],
+          },
+        ],
+      });
+      expect(preview.confirmationId).toBeString();
+      expect(preview.expiresAt).toBe("2026-08-28T01:07:03.000Z");
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(index);
+
+      const moved = await coordinator.moveEntry({
+        operationId: "move-with-links",
+        sourcePath: "notes/target.md",
+        destinationPath: "renamed.md",
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      expect(moved).toMatchObject({
+        path: "renamed.md",
+        updatedLinkFiles: 1,
+        updatedLinkOccurrences: 2,
+        updatedLinks: [
+          {
+            path: "index.md",
+            revision: expect.any(String),
+          },
+        ],
+      });
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toContain(
+        "[Target](renamed.md) and [[renamed|Target]]",
+      );
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toContain(
+        "updated_at: 2026-08-28T01:02:03.000Z",
+      );
+    });
+  });
+
+  test("consumes a move confirmation and rejects the whole move when a referenced file changed", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "target.md"), "target\n");
+      await writeFile(join(vaultRoot, "index.md"), "[Target](target.md)\n");
+      const preview = await coordinator.previewMove({
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        ...audit,
+      });
+      await writeFile(join(vaultRoot, "index.md"), "externally changed\n");
+
+      const request = {
+        operationId: "stale-link-move",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        confirmationId: preview.confirmationId,
+        ...audit,
+      };
+      await expect(coordinator.moveEntry(request)).rejects.toMatchObject({
+        code: "confirmation_stale",
+      });
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(
+        "target\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(
+        "externally changed\n",
+      );
+
+      await expect(
+        coordinator.moveEntry({
+          ...request,
+          operationId: "reused-confirmation",
+        }),
+      ).rejects.toMatchObject({ code: "confirmation_invalid" });
+    });
+  });
+
+  test("rejects a confirmed move when a previously unlinked Markdown file changes during the final scan", async () => {
+    let latePath = "";
+    await withCoordinator(
+      async ({ coordinator, vaultRoot, stateRoot }) => {
+        await writeFile(join(vaultRoot, "target.md"), "target\n");
+        await writeFile(join(vaultRoot, "index.md"), "[Target](target.md)\n");
+        latePath = join(vaultRoot, "late.md");
+        await writeFile(latePath, "no link yet\n");
+        const preview = await coordinator.previewMove({
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          ...audit,
+        });
+
+        await expect(
+          coordinator.moveEntry({
+            operationId: "move-with-late-link",
+            sourcePath: "target.md",
+            destinationPath: "renamed.md",
+            confirmationId: preview.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_stale" });
+        expect(await Bun.file(join(vaultRoot, "target.md")).exists()).toBe(
+          true,
+        );
+        expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+          false,
+        );
+        expect(await Bun.file(latePath).text()).toBe("[[target]]\n");
+        const operationDataPath = join(
+          stateRoot,
+          "operation-data",
+          createHash("sha256")
+            .update("move-with-late-link")
+            .digest("hex")
+            .slice(0, 24),
+        );
+        await expect(lstat(operationDataPath)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      },
+      {
+        moveLinksStagedBarrier: async () => {
+          await writeFile(latePath, "[[target]]\n");
+        },
+      },
+    );
+  });
+
+  test("rolls back when a previously unlinked Markdown file changes at commit", async () => {
+    let latePath = "";
+    await withCoordinator(
+      async ({ coordinator, vaultRoot, ledger }) => {
+        await writeFile(join(vaultRoot, "target.md"), "target\n");
+        await writeFile(join(vaultRoot, "index.md"), "[Target](target.md)\n");
+        latePath = join(vaultRoot, "late.md");
+        await writeFile(latePath, "no link yet\n");
+        const preview = await coordinator.previewMove({
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          ...audit,
+        });
+
+        await expect(
+          coordinator.moveEntry({
+            operationId: "move-with-commit-link",
+            sourcePath: "target.md",
+            destinationPath: "renamed.md",
+            confirmationId: preview.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_stale" });
+        expect(await Bun.file(join(vaultRoot, "target.md")).exists()).toBe(
+          true,
+        );
+        expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+          false,
+        );
+        expect(await Bun.file(latePath).text()).toBe("[[target]]\n");
+        expect(ledger.getOperation("move-with-commit-link")?.state).toBe(
+          "rolled_back",
+        );
+      },
+      {
+        moveSourceCommitBarrier: async () => {
+          await writeFile(latePath, "[[target]]\n");
+        },
+      },
+    );
+  });
+
+  test("rolls back links already written when a later confirmed link changed", async () => {
+    let changedPath = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        const first = "[Target](target.md)\n";
+        const second = "[Target](target.md)\n";
+        await writeFile(join(vaultRoot, "target.md"), "target\n");
+        await writeFile(join(vaultRoot, "a.md"), first);
+        await writeFile(join(vaultRoot, "b.md"), second);
+        changedPath = join(vaultRoot, "b.md");
+        const preview = await coordinator.previewMove({
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          ...audit,
+        });
+
+        await expect(
+          coordinator.moveEntry({
+            operationId: "partially-written-link-move",
+            sourcePath: "target.md",
+            destinationPath: "renamed.md",
+            confirmationId: preview.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_stale" });
+
+        expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(
+          "target\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+          false,
+        );
+        expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe(first);
+        expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe(
+          "external change\n",
+        );
+        expect(ledger.getOperation("partially-written-link-move")?.state).toBe(
+          "rolled_back",
+        );
+      },
+      {
+        moveLinkWriteBarrier: async (index) => {
+          if (index === 1) await writeFile(changedPath, "external change\n");
+        },
+      },
+    );
+  });
+
+  test("rolls back a link whose atomic replacement committed before reporting an I/O error", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        const originalLink = "[Target](target.md)\n";
+        await writeFile(join(vaultRoot, "target.md"), "target\n");
+        await writeFile(join(vaultRoot, "index.md"), originalLink);
+        const preview = await coordinator.previewMove({
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          ...audit,
+        });
+
+        await expect(
+          coordinator.moveEntry({
+            operationId: "committed-link-write-error",
+            sourcePath: "target.md",
+            destinationPath: "renamed.md",
+            confirmationId: preview.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toBeInstanceOf(AtomicWriteCommittedError);
+
+        expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(
+          "target\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+          false,
+        );
+        expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(
+          originalLink,
+        );
+        expect(ledger.getOperation("committed-link-write-error")?.state).toBe(
+          "rolled_back",
+        );
+      },
+      {
+        linkDestinationReplacedBarrier: async (kind, index, recovery) => {
+          if (kind === "move" && index === 0 && !recovery) {
+            throw new Error("directory sync failed");
+          }
+        },
+      },
+    );
+  });
+
+  test("expires a move confirmation at five minutes and consumes it", async () => {
+    let clock = new Date(now);
+    await withCoordinator(
+      async ({ coordinator, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "target.md"), "target\n");
+        await writeFile(join(vaultRoot, "index.md"), "[Target](target.md)\n");
+        const preview = await coordinator.previewMove({
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          ...audit,
+        });
+        clock = new Date(now.getTime() + 5 * 60 * 1_000);
+        const request = {
+          operationId: "expired-link-move",
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          confirmationId: preview.confirmationId,
+          ...audit,
+        };
+
+        await expect(coordinator.moveEntry(request)).rejects.toMatchObject({
+          code: "confirmation_expired",
+        });
+        await expect(
+          coordinator.moveEntry({
+            ...request,
+            operationId: "reused-expired-confirmation",
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_invalid" });
+        expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(
+          "target\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+          false,
+        );
+      },
+      { now: () => new Date(clock) },
+    );
+  });
+
+  test("prunes unused expired move confirmations before issuing the next preview", async () => {
+    let clock = new Date(now);
+    await withCoordinator(
+      async ({ coordinator, vaultRoot }) => {
+        await writeFile(join(vaultRoot, "target.md"), "target\n");
+        await writeFile(join(vaultRoot, "index.md"), "[Target](target.md)\n");
+        const expired = await coordinator.previewMove({
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          ...audit,
+        });
+        clock = new Date(now.getTime() + 5 * 60 * 1_000);
+
+        await coordinator.previewMove({
+          sourcePath: "target.md",
+          destinationPath: "renamed-again.md",
+          ...audit,
+        });
+
+        await expect(
+          coordinator.moveEntry({
+            operationId: "pruned-expired-confirmation",
+            sourcePath: "target.md",
+            destinationPath: "renamed.md",
+            confirmationId: expired.confirmationId,
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_invalid" });
+      },
+      { now: () => new Date(clock) },
+    );
+  });
+
+  test("undoes a confirmed move and restores the exact pre-update link bytes", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, ledger }) => {
+      const target = "target\n";
+      const index = "[Target](target.md) and [[target|Target]]\n";
+      await writeFile(join(vaultRoot, "target.md"), target);
+      await writeFile(join(vaultRoot, "index.md"), index);
+      const preview = await coordinator.previewMove({
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        ...audit,
+      });
+      await coordinator.moveEntry({
+        operationId: "move-before-undo",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      const undone = await coordinator.undoOperation({
+        operationId: "undo-confirmed-move",
+        targetOperationId: "move-before-undo",
+        ...audit,
+      });
+
+      expect(undone).toMatchObject({
+        kind: "undo",
+        path: "target.md",
+        destinationPath: "target.md",
+        originalPath: "renamed.md",
+        undoneOperationId: "move-before-undo",
+        updatedLinks: [{ path: "index.md", revision: revision(index) }],
+      });
+      expect(await Bun.file(join(vaultRoot, "target.md")).text()).toBe(target);
+      expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+        false,
+      );
+      expect(await Bun.file(join(vaultRoot, "index.md")).text()).toBe(index);
+      expect(ledger.latestRevision("index.md")?.revision).toBe(revision(index));
+
+      await expect(
+        coordinator.undoOperation({
+          operationId: "undo-confirmed-move",
+          targetOperationId: "move-before-undo",
+          ...audit,
+        }),
+      ).resolves.toMatchObject({ replayed: true });
+    });
+  });
+
   test("duplicates a directory tree and gives copied Markdown new timestamps", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
       const originalMarkdown =
@@ -1642,6 +2252,38 @@ describe("ChangeCoordinator", () => {
         moveSourceCommitBarrier: async () => {
           commitReached.resolve();
           await releaseCommit.promise;
+        },
+      },
+    );
+  });
+
+  test("rolls back a directory changed after its final tree revision check", async () => {
+    let childPath = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "source"));
+        childPath = join(vaultRoot, "source", "data.txt");
+        await writeFile(childPath, "confirmed\n");
+
+        await expect(
+          coordinator.moveEntry({
+            operationId: "move-directory-final-race",
+            sourcePath: "source",
+            destinationPath: "destination",
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+        expect(await Bun.file(childPath).text()).toBe("external change\n");
+        expect(await Bun.file(join(vaultRoot, "destination")).exists()).toBe(
+          false,
+        );
+        expect(ledger.getOperation("move-directory-final-race")?.state).toBe(
+          "conflict",
+        );
+      },
+      {
+        moveSourceCommitBarrier: async () => {
+          await writeFile(childPath, "external change\n");
         },
       },
     );
@@ -2216,6 +2858,113 @@ describe("mutation Origin guard", () => {
       const result = (await response.json()) as ChangeResult;
       expect(response.status).toBe(200);
       expect(result.operationId).toBe("openapi-client");
+    });
+  });
+
+  test("exposes one-time move preview confirmation through the OpenAPI routes", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await writeFile(join(vaultRoot, "target.md"), "target\n");
+      await writeFile(join(vaultRoot, "index.md"), "[Target](target.md)\n");
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+
+      const previewResponse = await app.request(
+        "/api/v1/operations/move-preview",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sourcePath: "target.md",
+            destinationPath: "renamed.md",
+            ...audit,
+          }),
+        },
+      );
+      expect(previewResponse.status).toBe(200);
+      const preview = (await previewResponse.json()) as {
+        confirmationId: string;
+        totalOccurrences: number;
+      };
+      expect(preview.totalOccurrences).toBe(1);
+
+      const moveResponse = await app.request("/api/v1/operations/move", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operationId: "http-confirmed-move",
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          confirmationId: preview.confirmationId,
+          ...audit,
+        }),
+      });
+
+      expect(moveResponse.status).toBe(200);
+      expect(await moveResponse.json()).toMatchObject({
+        path: "renamed.md",
+        updatedLinkFiles: 1,
+        updatedLinkOccurrences: 1,
+      });
+
+      const undoResponse = await app.request("/api/v1/operations/undo", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operationId: "http-undo-move",
+          targetOperationId: "http-confirmed-move",
+          ...audit,
+        }),
+      });
+      expect(undoResponse.status).toBe(200);
+      expect(await undoResponse.json()).toMatchObject({
+        kind: "undo",
+        path: "target.md",
+        undoneOperationId: "http-confirmed-move",
+      });
+    });
+  });
+
+  test("returns a stable client error when move preview finds a symlink inside a directory", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await mkdir(join(vaultRoot, "folder"));
+      await writeFile(join(vaultRoot, "outside.md"), "outside\n");
+      await symlink(
+        join(vaultRoot, "outside.md"),
+        join(vaultRoot, "folder", "link.md"),
+      );
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+
+      const response = await app.request("/api/v1/operations/move-preview", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sourcePath: "folder",
+          destinationPath: "renamed",
+          ...audit,
+        }),
+      });
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ code: "symlink_unsupported" });
     });
   });
 

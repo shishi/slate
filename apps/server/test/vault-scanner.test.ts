@@ -222,6 +222,32 @@ describe("VaultScanner", () => {
     }
   });
 
+  test("indexes .markdown sources and extensionless wiki targets", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-markdown-extension-links-"),
+    );
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "index.markdown"), "[[target]]\n");
+    await writeFile(join(root, "target.markdown"), "# Target\n");
+
+    try {
+      const scanner = new VaultScanner(new VaultReader(root));
+      await scanner.start();
+
+      expect(scanner.referencesFor("index.markdown").outgoing).toEqual([
+        {
+          kind: "wiki",
+          sourcePath: "index.markdown",
+          rawTarget: "target",
+          targetPath: "target.markdown",
+          occurrences: 1,
+        },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("matches preview URL safety when indexing standard document links", () => {
     const source = {
       kind: "markdown" as const,

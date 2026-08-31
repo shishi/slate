@@ -5,7 +5,6 @@ import { z } from "zod";
 import {
   type ChangeCoordinator,
   ChangeError,
-  type ChangeResult,
 } from "../change/change-coordinator";
 
 const audit = {
@@ -40,8 +39,40 @@ const moveRequest = z
     sourcePath: z.string().min(1),
     destinationPath: z.string().min(1),
     baseRevision: z.string().min(1).optional(),
+    confirmationId: z.string().uuid().optional(),
   })
   .openapi("MoveEntryRequest");
+const movePreviewRequest = z
+  .object({
+    actor: z.string().min(1),
+    client: z.string().min(1),
+    sourcePath: z.string().min(1),
+    destinationPath: z.string().min(1),
+    baseRevision: z.string().min(1).optional(),
+  })
+  .openapi("MovePreviewRequest");
+const linkRewrite = z.object({
+  kind: z.enum(["markdown", "wiki"]),
+  oldTarget: z.string(),
+  newTarget: z.string(),
+  occurrences: z.number().int().positive(),
+});
+const movePreviewResponse = z
+  .object({
+    confirmationId: z.string().uuid(),
+    expiresAt: z.string().datetime(),
+    sourcePath: z.string(),
+    destinationPath: z.string(),
+    files: z.array(
+      z.object({
+        path: z.string(),
+        movedPath: z.string(),
+        rewrites: z.array(linkRewrite),
+      }),
+    ),
+    totalOccurrences: z.number().int().nonnegative(),
+  })
+  .openapi("MovePreviewResponse");
 const duplicateRequest = z
   .object({
     ...audit,
@@ -56,6 +87,12 @@ const trashRequest = z
     baseRevision: z.string().min(1).optional(),
   })
   .openapi("TrashEntryRequest");
+const undoRequest = z
+  .object({
+    ...audit,
+    targetOperationId: z.string().min(1),
+  })
+  .openapi("UndoOperationRequest");
 const operationResponse = z
   .object({
     operationId: z.string(),
@@ -65,6 +102,7 @@ const operationResponse = z
       "upload",
       "create_directory",
       "move",
+      "undo",
       "duplicate",
       "trash",
       "external",
@@ -78,6 +116,12 @@ const operationResponse = z
     destinationPath: z.string().optional(),
     originalPath: z.string().optional(),
     trashId: z.string().optional(),
+    updatedLinkFiles: z.number().int().nonnegative().optional(),
+    updatedLinkOccurrences: z.number().int().nonnegative().optional(),
+    updatedLinks: z
+      .array(z.object({ path: z.string(), revision: z.string() }))
+      .optional(),
+    undoneOperationId: z.string().optional(),
   })
   .openapi("OperationResult");
 const operationError = z
@@ -175,6 +219,28 @@ const moveRoute = createRoute({
   },
   responses: responseDefinitions,
 });
+const movePreviewRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/move-preview",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: movePreviewRequest } },
+    },
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: movePreviewResponse } },
+      description: "Move impact preview with a one-time confirmation ID",
+    },
+    400: responseDefinitions[400],
+    403: responseDefinitions[403],
+    404: responseDefinitions[404],
+    409: responseDefinitions[409],
+    500: responseDefinitions[500],
+    503: responseDefinitions[503],
+  },
+});
 const duplicateRoute = createRoute({
   method: "post",
   path: "/api/v1/operations/duplicate",
@@ -197,23 +263,41 @@ const trashRoute = createRoute({
   },
   responses: responseDefinitions,
 });
+const undoRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/undo",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: undoRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
 
-function statusFor(error: ChangeError): 400 | 404 | 409 {
+function statusFor(error: ChangeError): 400 | 404 | 409 | 503 {
   if (error.code === "vault_path_not_found") return 404;
+  if (error.code === "operation_pending") return 503;
   if (
     error.code === "revision_conflict" ||
     error.code === "destination_exists" ||
-    error.code === "operation_id_conflict"
+    error.code === "operation_id_conflict" ||
+    error.code === "operation_not_undoable" ||
+    error.code === "confirmation_expired" ||
+    error.code === "confirmation_invalid" ||
+    error.code === "confirmation_required" ||
+    error.code === "confirmation_stale" ||
+    error.code === "reference_analysis_incomplete"
   ) {
     return 409;
   }
   return 400;
 }
 
-async function handle(
+async function handle<T extends Record<string, unknown>>(
   context: Context,
   coordinator: ChangeCoordinator | undefined,
-  operation: (coordinator: ChangeCoordinator) => Promise<ChangeResult>,
+  operation: (coordinator: ChangeCoordinator) => Promise<T>,
 ) {
   if (!coordinator) {
     return context.json({ code: "mutation_unavailable" }, 503);
@@ -291,6 +375,11 @@ export function registerOperationRoutes(
       service.moveEntry(context.req.valid("json")),
     ),
   );
+  app.openapi(movePreviewRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.previewMove(context.req.valid("json")),
+    ),
+  );
   app.openapi(duplicateRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.duplicateEntry(context.req.valid("json")),
@@ -299,6 +388,11 @@ export function registerOperationRoutes(
   app.openapi(trashRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.trashEntry(context.req.valid("json")),
+    ),
+  );
+  app.openapi(undoRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.undoOperation(context.req.valid("json")),
     ),
   );
 }

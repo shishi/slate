@@ -9,6 +9,10 @@ describe("E2E image fixture", () => {
     expect(png.readUInt32BE(16)).toBe(640);
     expect(png.readUInt32BE(20)).toBe(360);
   });
+
+  test("can create same-size images with distinct bytes", () => {
+    expect(previewPng(0).equals(previewPng(1))).toBe(false);
+  });
 });
 
 describe("E2E PDF fixture", () => {

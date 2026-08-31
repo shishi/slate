@@ -123,6 +123,14 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       replayed: false,
       warnings: [],
     }),
+    previewMove: async (request) => ({
+      confirmationId: "00000000-0000-4000-8000-000000000001",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      sourcePath: request.sourcePath,
+      destinationPath: request.destinationPath,
+      files: [],
+      totalOccurrences: 0,
+    }),
     duplicateEntry: async (request) => ({
       operationId: request.operationId,
       kind: "duplicate",
@@ -134,6 +142,13 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       operationId: request.operationId,
       kind: "trash",
       path: request.path,
+      replayed: false,
+      warnings: [],
+    }),
+    undoOperation: async (request) => ({
+      operationId: request.operationId,
+      kind: "undo",
+      path: "restored.md",
       replayed: false,
       warnings: [],
     }),
@@ -544,6 +559,61 @@ describe("StoragePersistenceStatus", () => {
 });
 
 describe("SyncProvider", () => {
+  test("blocks automatic saves when persisted Undo reconciliation fails at startup", async () => {
+    const databaseName = `slate-provider-undo-startup-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    await database.put("pendingOperations", {
+      operationId: "save-after-ambiguous-undo",
+      path: "renamed.md",
+      baseRevision: "renamed-1",
+      content: "must wait for Undo recovery",
+      createdAt: 1,
+    });
+    await database.put("undoIntents", {
+      operationId: "ambiguous-undo-at-startup",
+      actor: "user",
+      client: "slate-web",
+      targetOperationId: "completed-move",
+      createdAt: 1,
+    });
+    database.close();
+    const saveText = vi.fn(transportApi(async () => Promise.reject()).saveText);
+    const undoOperation = vi.fn(async () => {
+      throw new NetworkError(new TypeError("connection lost"));
+    });
+    const api: BrowserApi = {
+      ...transportApi(saveText),
+      undoOperation,
+    };
+    const view = render(
+      <SyncProvider
+        api={api}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <p>Undo復旧後に同期可能</p>
+      </SyncProvider>,
+    );
+    try {
+      expect(await screen.findByText("Undo復旧後に同期可能")).toBeVisible();
+      expect(undoOperation).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+
+      expect(saveText).not.toHaveBeenCalled();
+      const reopened = await openSlateDatabase(databaseName);
+      expect(
+        await reopened.get("undoIntents", "ambiguous-undo-at-startup"),
+      ).toBeDefined();
+      reopened.close();
+    } finally {
+      view.unmount();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
   test.each([
     [
       "pending",

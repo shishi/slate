@@ -6,6 +6,7 @@ import { Readable } from "node:stream";
 import { VaultError } from "../domain/errors";
 import { resolveExistingVaultPath } from "../domain/path-policy";
 import { type DecodedText, decodeEditableText } from "../domain/text-codec";
+import { isMarkdownPath } from "./markdown-path";
 
 export const LARGE_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_READ_BYTES = 50 * 1024 * 1024;
@@ -142,8 +143,8 @@ function browserMediaTypeFor(path: string): string | null {
 }
 
 function mediaTypeFor(path: string): string {
+  if (isMarkdownPath(path)) return "text/plain; charset=utf-8";
   switch (extname(path).toLowerCase()) {
-    case ".md":
     case ".txt":
       return "text/plain; charset=utf-8";
     case ".html":

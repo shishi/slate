@@ -290,6 +290,7 @@ export function FileTree({
   });
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [draggedPath, setDraggedPath] = useState<string | null>(null);
+  const draggedPathRef = useRef<string | null>(null);
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const explorerRef = useRef<HTMLElement>(null);
@@ -452,6 +453,7 @@ export function FileTree({
   };
 
   const clearDragState = () => {
+    draggedPathRef.current = null;
     setDraggedPath(null);
     setDropTargetPath(null);
   };
@@ -461,7 +463,8 @@ export function FileTree({
     directoryPath: string,
   ) => {
     event.stopPropagation();
-    if (!canDrop(draggedPath, directoryPath)) {
+    const sourcePath = draggedPathRef.current;
+    if (!canDrop(sourcePath, directoryPath)) {
       setDropTargetPath(null);
       return;
     }
@@ -475,15 +478,16 @@ export function FileTree({
     directoryPath: string,
   ) => {
     event.stopPropagation();
-    if (!canDrop(draggedPath, directoryPath) || !draggedPath) {
+    const sourcePath = draggedPathRef.current;
+    if (!canDrop(sourcePath, directoryPath) || !sourcePath) {
       clearDragState();
       return;
     }
     event.preventDefault();
     onOperation({
       kind: "move",
-      sourcePath: draggedPath,
-      destinationPath: destinationPath(draggedPath, directoryPath),
+      sourcePath,
+      destinationPath: destinationPath(sourcePath, directoryPath),
     });
     clearDragState();
   };
@@ -548,6 +552,7 @@ export function FileTree({
           event.stopPropagation();
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("text/plain", entry.path);
+          draggedPathRef.current = entry.path;
           setDraggedPath(entry.path);
           setDropTargetPath(null);
           dismissContextMenu();
