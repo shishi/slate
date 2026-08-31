@@ -64,6 +64,7 @@ async function withCoordinator(
     | "moveSnapshotValidationBarrier"
     | "batchMoveChildrenCompletedBarrier"
     | "batchUndoChildCompletedBarrier"
+    | "batchTrashChildCompletedBarrier"
     | "linkDestinationReplacedBarrier"
     | "trashCommitBarrier"
     | "trashCopyReadyBarrier"
@@ -3153,6 +3154,141 @@ describe("ChangeCoordinator", () => {
     );
   });
 
+  test("trashes multiple entries as one replayable operation", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "first.md"), "first\n");
+      await writeFile(join(vaultRoot, "second.md"), "second\n");
+      const request = {
+        operationId: "batch-trash-files",
+        items: [
+          { path: "first.md", baseRevision: revision("first\n") },
+          { path: "second.md", baseRevision: revision("second\n") },
+        ],
+        ...audit,
+      };
+
+      const result = await coordinator.trashEntries(request);
+      const replay = await coordinator.trashEntries(request);
+
+      expect(result).toMatchObject({
+        operationId: "batch-trash-files",
+        kind: "batch_trash",
+        path: "first.md",
+        replayed: false,
+        trashedEntries: [
+          {
+            originalPath: "first.md",
+            revision: revision("first\n"),
+            trashId: expect.any(String),
+          },
+          {
+            originalPath: "second.md",
+            revision: revision("second\n"),
+            trashId: expect.any(String),
+          },
+        ],
+      });
+      expect(replay).toEqual({ ...result, replayed: true });
+      expect(await Bun.file(join(vaultRoot, "first.md")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "second.md")).exists()).toBe(false);
+      expect(ledger.getOperation("batch-trash-files")?.state).toBe("completed");
+      expect(
+        ledger
+          .listOperations()
+          .filter((operation) =>
+            operation.operationId.startsWith("batch-trash-files:trash:"),
+          )
+          .map(({ state }) => state),
+      ).toEqual(["completed", "completed"]);
+    });
+  });
+
+  test("restores completed children when a later batch Trash child conflicts", async () => {
+    let currentVaultRoot = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        currentVaultRoot = vaultRoot;
+        await writeFile(join(vaultRoot, "first.md"), "first\n");
+        await writeFile(join(vaultRoot, "second.md"), "second\n");
+
+        await expect(
+          coordinator.trashEntries({
+            operationId: "batch-trash-conflict",
+            items: [{ path: "first.md" }, { path: "second.md" }],
+            ...audit,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+
+        expect(await Bun.file(join(vaultRoot, "first.md")).text()).toBe(
+          "first\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "second.md")).text()).toBe(
+          "external\n",
+        );
+        expect((await coordinator.listTrash()).items).toEqual([]);
+        expect(ledger.getOperation("batch-trash-conflict")?.state).toBe(
+          "rolled_back",
+        );
+      },
+      {
+        batchTrashChildCompletedBarrier: async (index) => {
+          if (index === 0) {
+            await writeFile(join(currentVaultRoot, "second.md"), "external\n");
+          }
+        },
+      },
+    );
+  });
+
+  test("restores a child moved before its completion record failed", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "first.md"), "first\n");
+      await writeFile(join(vaultRoot, "second.md"), "second\n");
+      const originalComplete = ledger.complete.bind(ledger);
+      let failed = false;
+      const complete = spyOn(ledger, "complete").mockImplementation(
+        (...args: Parameters<Ledger["complete"]>) => {
+          if (args[0] === "batch-trash-complete-failure:trash:1" && !failed) {
+            failed = true;
+            throw new Error("injected_complete_failure");
+          }
+          originalComplete(...args);
+        },
+      );
+      try {
+        await expect(
+          coordinator.trashEntries({
+            operationId: "batch-trash-complete-failure",
+            items: [{ path: "first.md" }, { path: "second.md" }],
+            ...audit,
+          }),
+        ).rejects.toThrow("injected_complete_failure");
+      } finally {
+        complete.mockRestore();
+      }
+
+      expect(await Bun.file(join(vaultRoot, "first.md")).text()).toBe(
+        "first\n",
+      );
+      expect(await Bun.file(join(vaultRoot, "second.md")).text()).toBe(
+        "second\n",
+      );
+      expect((await coordinator.listTrash()).items).toEqual([]);
+      expect(ledger.getOperation("batch-trash-complete-failure")?.state).toBe(
+        "rolled_back",
+      );
+      expect(
+        ledger.getOperation("batch-trash-complete-failure:trash:1")?.state,
+      ).toBe("completed");
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+    });
+  });
+
   test("lists Trash entries and restores them to the original or an alternate path without overwrite", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
       await writeFile(join(vaultRoot, "note.md"), "trashed note\n");
@@ -4024,6 +4160,46 @@ describe("mutation Origin guard", () => {
         path: "note.md",
       });
       expect(await coordinator.listTrash()).toEqual({ items: [] });
+    });
+  });
+
+  test("trashes multiple entries through one OpenAPI request", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      await writeFile(join(vaultRoot, "first.md"), "first\n");
+      await writeFile(join(vaultRoot, "second.md"), "second\n");
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+
+      const response = await app.request("/api/v1/operations/trash-batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          operationId: "http-batch-trash",
+          items: [{ path: "first.md" }, { path: "second.md" }],
+          ...audit,
+        }),
+      });
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        operationId: "http-batch-trash",
+        kind: "batch_trash",
+        trashedEntries: [
+          { originalPath: "first.md" },
+          { originalPath: "second.md" },
+        ],
+      });
+      expect(await Bun.file(join(vaultRoot, "first.md")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "second.md")).exists()).toBe(false);
     });
   });
 

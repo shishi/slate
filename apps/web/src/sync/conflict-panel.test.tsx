@@ -160,6 +160,14 @@ function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
       replayed: false,
       warnings: [],
     }),
+    trashEntries: async (request) => ({
+      operationId: request.operationId,
+      kind: "batch_trash",
+      path: request.items[0]?.path ?? "",
+      replayed: false,
+      warnings: [],
+      trashedEntries: [],
+    }),
     listTrash: async () => ({ items: [] }),
     restoreTrash: async (request) => ({
       operationId: request.operationId,

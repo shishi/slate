@@ -86,6 +86,7 @@ describe("health routes", () => {
       "/api/v1/operations/move",
       "/api/v1/operations/duplicate",
       "/api/v1/operations/trash",
+      "/api/v1/operations/trash-batch",
       "/api/v1/operations/restore-trash",
       "/api/v1/operations/purge-trash",
     ] as const) {

@@ -96,6 +96,40 @@ describe("browserApi", () => {
     ).rejects.toMatchObject({ name: "NetworkError" });
   });
 
+  test("sends batch Trash as one request with one stable operation ID", async () => {
+    const request = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          operationId: "stable-batch-trash",
+          kind: "batch_trash",
+          path: "first.md",
+          replayed: false,
+          warnings: [],
+          trashedEntries: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", request);
+
+    await browserApi.trashEntries({
+      operationId: "stable-batch-trash",
+      actor: "user",
+      client: "slate-web",
+      items: [{ path: "first.md" }, { path: "second.md" }],
+    });
+
+    expect(request).toHaveBeenCalledOnce();
+    const [url, init] = request.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/v1/operations/trash-batch");
+    expect(JSON.parse(String(init.body))).toEqual({
+      operationId: "stable-batch-trash",
+      actor: "user",
+      client: "slate-web",
+      items: [{ path: "first.md" }, { path: "second.md" }],
+    });
+  });
+
   test("does not mark response-processing TypeError as a network failure", async () => {
     vi.stubGlobal(
       "fetch",

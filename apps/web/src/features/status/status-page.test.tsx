@@ -98,7 +98,7 @@ const availableWithLimitations = [
   "references pane",
   "move link maintenance",
   "Trash restore and manual purge",
-  "online batch Trash",
+  "durable online batch Trash",
 ] as const;
 
 const expectedByCategory = [

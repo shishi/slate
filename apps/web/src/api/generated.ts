@@ -230,6 +230,7 @@ export const OperationResultKind = {
   create_directory: "create_directory",
   move: "move",
   batch_move: "batch_move",
+  batch_trash: "batch_trash",
   undo: "undo",
   duplicate: "duplicate",
   trash: "trash",
@@ -252,6 +253,12 @@ export type OperationResultMovedEntriesItem = {
   baseRevision?: string;
 };
 
+export type OperationResultTrashedEntriesItem = {
+  trashId: string;
+  originalPath: string;
+  revision: string;
+};
+
 export interface OperationResult {
   operationId: string;
   kind: OperationResultKind;
@@ -271,6 +278,7 @@ export interface OperationResult {
   updatedLinks?: OperationResultUpdatedLinksItem[];
   undoneOperationId?: string;
   movedEntries?: OperationResultMovedEntriesItem[];
+  trashedEntries?: OperationResultTrashedEntriesItem[];
 }
 
 export interface OperationErrorResponse {
@@ -478,6 +486,24 @@ export interface TrashEntryRequest {
   path: string;
   /** @minLength 1 */
   baseRevision?: string;
+}
+
+export type BatchTrashRequestItemsItem = {
+  /** @minLength 1 */
+  path: string;
+  /** @minLength 1 */
+  baseRevision?: string;
+};
+
+export interface BatchTrashRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minItems 1 */
+  items: BatchTrashRequestItemsItem[];
 }
 
 export interface RestoreTrashRequest {
@@ -1981,6 +2007,99 @@ export const postApiV1OperationsTrash = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsTrashResponse;
+};
+
+export type postApiV1OperationsTrashBatchResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsTrashBatchResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsTrashBatchResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsTrashBatchResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsTrashBatchResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsTrashBatchResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsTrashBatchResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsTrashBatchResponseSuccess =
+  postApiV1OperationsTrashBatchResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsTrashBatchResponseError = (
+  | postApiV1OperationsTrashBatchResponse400
+  | postApiV1OperationsTrashBatchResponse403
+  | postApiV1OperationsTrashBatchResponse404
+  | postApiV1OperationsTrashBatchResponse409
+  | postApiV1OperationsTrashBatchResponse500
+  | postApiV1OperationsTrashBatchResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsTrashBatchResponse =
+  | postApiV1OperationsTrashBatchResponseSuccess
+  | postApiV1OperationsTrashBatchResponseError;
+
+export const getPostApiV1OperationsTrashBatchUrl = () => {
+  return `/api/v1/operations/trash-batch`;
+};
+
+export const postApiV1OperationsTrashBatch = async (
+  batchTrashRequest: BatchTrashRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsTrashBatchResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsTrashBatchUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(batchTrashRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsTrashBatchResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsTrashBatchResponse;
 };
 
 export type postApiV1OperationsRestoreTrashResponse200 = {

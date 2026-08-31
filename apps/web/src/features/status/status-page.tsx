@@ -174,9 +174,9 @@ const availableWithLimitations: readonly Capability[] = [
       "元パス・別パスへの復元、競合時の復元先選択、確認付き完全削除。別ファイルシステムのコピー途中停止時は両方を保持して競合にする",
   },
   {
-    label: "online batch Trash",
+    label: "durable online batch Trash",
     description:
-      "1回の確認と確認できた途中失敗の補償復元に対応。応答喪失やタブ終了をまたぐサーバー側一括台帳は未実装",
+      "1 回の確認と HTTP リクエストで実行し、サーバーの親子操作台帳から途中失敗、応答喪失、タブ終了、プロセス停止後も完了または補償復元へ収束する。外部変更で補償できない場合は上書きせず競合にする",
   },
 ];
 
@@ -187,8 +187,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "advanced Explorer operations",
-    description:
-      "一括Trashのサーバー側クラッシュ復旧と、移動以外のファイル操作のUndo",
+    description: "移動以外のファイル操作の Undo",
   },
   {
     label: "symlink entries",

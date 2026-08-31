@@ -63,9 +63,11 @@ import {
   type StagedLinkUpdate,
   type StoredBatchUndo,
 } from "./move-operation";
+import { parseStoredBatchTrash } from "./trash-operation";
 
 export type ChangeErrorCode =
   | "batch_move_partial"
+  | "batch_trash_partial"
   | "batch_undo_partial"
   | "destination_exists"
   | "confirmation_expired"
@@ -181,6 +183,15 @@ export type TrashEntryInput = AuditInput & {
   baseRevision?: string;
 };
 
+export type BatchTrashItem = {
+  path: string;
+  baseRevision?: string;
+};
+
+export type BatchTrashInput = AuditInput & {
+  items: BatchTrashItem[];
+};
+
 export type RestoreTrashInput = AuditInput & {
   trashId: string;
   baseRevision: string;
@@ -213,6 +224,7 @@ type MutationRequest =
   | { kind: "undo"; input: UndoOperationInput }
   | { kind: "duplicate"; input: DuplicateEntryInput }
   | { kind: "trash"; input: TrashEntryInput }
+  | { kind: "batch_trash"; input: BatchTrashInput }
   | { kind: "restore"; input: RestoreTrashInput }
   | { kind: "purge"; input: PurgeTrashInput };
 
@@ -233,6 +245,11 @@ export type ChangeResult = Record<string, unknown> & {
   updatedLinks?: Array<{ path: string; revision: string }>;
   undoneOperationId?: string;
   movedEntries?: BatchMoveItem[];
+  trashedEntries?: Array<{
+    trashId: string;
+    originalPath: string;
+    revision: string;
+  }>;
 };
 
 type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
@@ -298,6 +315,7 @@ export type ChangeCoordinatorOptions = {
   moveSnapshotValidationBarrier?: () => Promise<void>;
   batchMoveChildrenCompletedBarrier?: () => Promise<void>;
   batchUndoChildCompletedBarrier?: (index: number) => Promise<void>;
+  batchTrashChildCompletedBarrier?: (index: number) => Promise<void>;
   linkDestinationReplacedBarrier?: (
     kind: "move" | "undo",
     index: number,
@@ -426,6 +444,9 @@ function requestFingerprint(request: MutationRequest): string {
         ["path", "string", input.path],
         ["baseRevision", "string|null", input.baseRevision ?? null],
       );
+      break;
+    case "batch_trash":
+      fields.push(["items", "string", JSON.stringify(input.items)]);
       break;
     case "restore":
       fields.push(
@@ -659,6 +680,9 @@ export class ChangeCoordinator {
   private readonly batchUndoChildCompletedBarrier?: (
     index: number,
   ) => Promise<void>;
+  private readonly batchTrashChildCompletedBarrier?: (
+    index: number,
+  ) => Promise<void>;
   private readonly linkDestinationReplacedBarrier?: (
     kind: "move" | "undo",
     index: number,
@@ -704,6 +728,8 @@ export class ChangeCoordinator {
       options.batchMoveChildrenCompletedBarrier;
     this.batchUndoChildCompletedBarrier =
       options.batchUndoChildCompletedBarrier;
+    this.batchTrashChildCompletedBarrier =
+      options.batchTrashChildCompletedBarrier;
     this.linkDestinationReplacedBarrier =
       options.linkDestinationReplacedBarrier;
     this.recoveryLinkWriteBarrier = options.recoveryLinkWriteBarrier;
@@ -822,6 +848,10 @@ export class ChangeCoordinator {
 
   async trashEntry(input: TrashEntryInput): Promise<ChangeResult> {
     return this.runMutation(() => this.trashEntryLocked(input));
+  }
+
+  async trashEntries(input: BatchTrashInput): Promise<ChangeResult> {
+    return this.runMutation(() => this.trashEntriesLocked(input));
   }
 
   async listTrash(): Promise<{ items: TrashItem[] }> {
@@ -2926,6 +2956,7 @@ export class ChangeCoordinator {
 
   private async trashEntryLocked(
     input: TrashEntryInput,
+    batchParentOperationId?: string,
   ): Promise<ChangeResult> {
     const fingerprint = requestFingerprint({ kind: "trash", input });
     const replay = this.replay(input.operationId, fingerprint);
@@ -2983,6 +3014,7 @@ export class ChangeCoordinator {
         result,
         trashPhase: "move_pending",
         sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
+        ...(batchParentOperationId ? { batchParentOperationId } : {}),
       },
     });
     try {
@@ -3015,6 +3047,194 @@ export class ChangeCoordinator {
     }
     this.ledger.complete(input.operationId, result);
     return result;
+  }
+
+  private async trashEntriesLocked(
+    input: BatchTrashInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "batch_trash", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    if (input.items.length === 0) {
+      throw new ChangeError("invalid_vault_path");
+    }
+    const items = input.items.map((item) => ({
+      ...item,
+      path: validateMutationPath(item.path),
+    }));
+    for (const [index, item] of items.entries()) {
+      if (
+        items.some(
+          (other, otherIndex) =>
+            otherIndex !== index &&
+            (item.path === other.path ||
+              isStrictDescendant(item.path, other.path) ||
+              isStrictDescendant(other.path, item.path)),
+        )
+      ) {
+        throw new ChangeError("invalid_vault_path");
+      }
+      const source = await this.resolveExisting(item.path);
+      const sourceStatus = await lstat(source);
+      const sourceRevision = sourceStatus.isFile()
+        ? (await this.reader.readRaw(item.path)).revision
+        : sourceStatus.isDirectory()
+          ? await directoryTreeRevision(source)
+          : undefined;
+      if (
+        !sourceRevision ||
+        (item.baseRevision && item.baseRevision !== sourceRevision)
+      ) {
+        throw new ChangeError("revision_conflict");
+      }
+      item.baseRevision = sourceRevision;
+    }
+    const childOperationIds = items.map(
+      (_, index) => `${input.operationId}:trash:${index}`,
+    );
+    for (const childOperationId of childOperationIds) {
+      this.assertNewOperation(childOperationId);
+    }
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: "batch_trash",
+      path: items[0]?.path ?? "",
+      replayed: false,
+      warnings: [],
+      trashedEntries: [],
+    };
+    const batchTrash = {
+      version: 1,
+      phase: "trash_pending",
+      items,
+      childOperationIds,
+      restoreOperationIds: childOperationIds.map(
+        (_, index) => `${input.operationId}:rollback:${index}`,
+      ),
+    };
+    this.ledger.recordPending({
+      ...input,
+      kind: "batch_trash",
+      observedAt: this.now().toISOString(),
+      requestFingerprint: fingerprint,
+      payload: { result, batchTrash },
+    });
+    const completed: ChangeResult[] = [];
+    try {
+      for (const [index, item] of items.entries()) {
+        const child = await this.trashEntryLocked(
+          {
+            ...input,
+            operationId: childOperationIds[index] ?? "",
+            path: item.path,
+            baseRevision: item.baseRevision,
+          },
+          input.operationId,
+        );
+        completed.push(child);
+        await this.batchTrashChildCompletedBarrier?.(index);
+      }
+    } catch (error) {
+      this.ledger.updatePendingPayload(input.operationId, {
+        result,
+        batchTrash: { ...batchTrash, phase: "rollback_pending" },
+      });
+      let rolledBack = true;
+      for (let index = childOperationIds.length - 1; index >= 0; index -= 1) {
+        const childOperationId = childOperationIds[index] ?? "";
+        const child = this.ledger.getOperation(childOperationId);
+        if (!child || child.state === "rolled_back") continue;
+        if (
+          child.state === "conflict" &&
+          (await this.batchTrashChildHasNoEffect(child))
+        ) {
+          continue;
+        }
+        if (child.state !== "completed" && child.state !== "pending") {
+          rolledBack = false;
+          continue;
+        }
+        if (
+          child.state === "pending" &&
+          (await this.batchTrashChildHasNoEffect(child))
+        ) {
+          this.ledger.markRolledBack(childOperationId);
+          continue;
+        }
+        const trashed = (child.result ?? child.payload.result) as
+          | ChangeResult
+          | undefined;
+        if (!trashed?.trashId || !trashed.revision || !trashed.originalPath) {
+          rolledBack = false;
+          continue;
+        }
+        if (child.state === "pending") {
+          this.ledger.complete(childOperationId, trashed);
+        }
+        const restoreOperationId = batchTrash.restoreOperationIds[index] ?? "";
+        const restore = this.ledger.getOperation(restoreOperationId);
+        if (restore?.state === "completed") continue;
+        if (restore) {
+          rolledBack = false;
+          continue;
+        }
+        try {
+          await this.restoreTrashLocked({
+            operationId: restoreOperationId,
+            actor: input.actor,
+            client: input.client,
+            trashId: trashed.trashId,
+            baseRevision: trashed.revision,
+            destinationPath: trashed.originalPath,
+          });
+        } catch {
+          rolledBack = false;
+        }
+      }
+      if (rolledBack) {
+        this.ledger.markRolledBack(input.operationId);
+        return toChangeError(error);
+      }
+      this.ledger.markConflict(input.operationId);
+      throw new ChangeError("batch_trash_partial");
+    }
+    result.trashedEntries = completed.map((entry) => ({
+      trashId: entry.trashId ?? "",
+      originalPath: entry.originalPath ?? entry.path,
+      revision: entry.revision ?? "",
+    }));
+    this.ledger.updatePendingPayload(input.operationId, {
+      result,
+      batchTrash: { ...batchTrash, phase: "trash_complete" },
+    });
+    this.ledger.complete(input.operationId, result);
+    return result;
+  }
+
+  private async batchTrashChildHasNoEffect(
+    child: StoredOperation,
+  ): Promise<boolean> {
+    if (!child.sourcePath || !child.trashPath) return false;
+    try {
+      const [source, destination] = await Promise.all([
+        resolveWriteSafePath(this.vaultRoot, child.sourcePath),
+        resolveWriteSafePath(this.stateRoot, child.trashPath),
+      ]);
+      const [sourceStatus, destinationStatus] = await Promise.all([
+        optionalStatus(source),
+        optionalStatus(destination),
+      ]);
+      if (!sourceStatus || destinationStatus) return false;
+      if (typeof child.payload.tombstonePath !== "string") return true;
+      const tombstone = await resolveWriteSafePath(
+        this.vaultRoot,
+        child.payload.tombstonePath,
+      );
+      return !(await optionalStatus(tombstone));
+    } catch {
+      return false;
+    }
   }
 
   private async trashByCopyLocked(options: {
@@ -3499,6 +3719,9 @@ export class ChangeCoordinator {
     if (operation.state === "conflict") {
       if (operation.kind === "batch_move") {
         throw new ChangeError("batch_move_partial");
+      }
+      if (parseStoredBatchTrash(operation.payload.batchTrash)) {
+        throw new ChangeError("batch_trash_partial");
       }
       if (parseStoredBatchUndo(operation.payload.batchUndo)) {
         throw new ChangeError("batch_undo_partial");

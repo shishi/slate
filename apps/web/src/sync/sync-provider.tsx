@@ -1314,6 +1314,10 @@ export function createOfflineApi(
       await reconcileMutationIntents();
       return remote.trashEntry(request);
     },
+    trashEntries: async (request) => {
+      await reconcileMutationIntents();
+      return remote.trashEntries(request);
+    },
     restoreTrash: async (request) => {
       await reconcileMutationIntents();
       return remote.restoreTrash(request);

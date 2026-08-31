@@ -50,6 +50,421 @@ async function directoryRevision(root: string): Promise<string> {
 }
 
 describe("recoverPendingChanges", () => {
+  test("restores completed children of an interrupted batch Trash", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-recovery-batch-trash-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "a.md"), "a\n");
+    await writeFile(join(vaultRoot, "b.md"), "b\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const items = [
+      { path: "a.md", baseRevision: revision("a\n") },
+      { path: "b.md", baseRevision: revision("b\n") },
+    ];
+    try {
+      const child = await coordinator.trashEntry({
+        operationId: "interrupted-batch-trash:trash:0",
+        path: "a.md",
+        baseRevision: revision("a\n"),
+        actor: "recovery-test",
+        client: "test",
+      });
+      ledger.recordPending({
+        operationId: "interrupted-batch-trash",
+        kind: "batch_trash",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: "interrupted-batch-trash",
+            kind: "batch_trash",
+            path: "a.md",
+            replayed: false,
+            warnings: [],
+            trashedEntries: [],
+          },
+          batchTrash: {
+            version: 1,
+            phase: "trash_pending",
+            items,
+            childOperationIds: [
+              "interrupted-batch-trash:trash:0",
+              "interrupted-batch-trash:trash:1",
+            ],
+            restoreOperationIds: [
+              "interrupted-batch-trash:rollback:0",
+              "interrupted-batch-trash:rollback:1",
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: ["interrupted-batch-trash"],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("a\n");
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe("b\n");
+      expect(
+        await Bun.file(join(stateRoot, "trash", child.trashId ?? "")).exists(),
+      ).toBe(false);
+      expect(ledger.getOperation("interrupted-batch-trash")?.state).toBe(
+        "rolled_back",
+      );
+      expect(
+        ledger.getOperation("interrupted-batch-trash:rollback:0")?.state,
+      ).toBe("completed");
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes an interrupted batch Trash after every child completed", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-completed-batch-trash-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "a.md"), "a\n");
+    await writeFile(join(vaultRoot, "b.md"), "b\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const items = [{ path: "a.md" }, { path: "b.md" }];
+    try {
+      for (const [index, item] of items.entries()) {
+        await coordinator.trashEntry({
+          operationId: `completed-batch-trash:trash:${index}`,
+          path: item.path,
+          actor: "recovery-test",
+          client: "test",
+        });
+      }
+      ledger.recordPending({
+        operationId: "completed-batch-trash",
+        kind: "batch_trash",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: "completed-batch-trash",
+            kind: "batch_trash",
+            path: "a.md",
+            replayed: false,
+            warnings: [],
+            trashedEntries: [],
+          },
+          batchTrash: {
+            version: 1,
+            phase: "trash_pending",
+            items,
+            childOperationIds: [
+              "completed-batch-trash:trash:0",
+              "completed-batch-trash:trash:1",
+            ],
+            restoreOperationIds: [
+              "completed-batch-trash:rollback:0",
+              "completed-batch-trash:rollback:1",
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: ["completed-batch-trash"],
+        retried: [],
+        rolledBack: [],
+        conflicts: [],
+      });
+      expect(
+        ledger.getOperation("completed-batch-trash")?.result,
+      ).toMatchObject({
+        trashedEntries: [{ originalPath: "a.md" }, { originalPath: "b.md" }],
+      });
+      expect(await Bun.file(join(vaultRoot, "a.md")).exists()).toBe(false);
+      expect(await Bun.file(join(vaultRoot, "b.md")).exists()).toBe(false);
+      expect((await coordinator.listTrash()).items).toHaveLength(2);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("marks interrupted batch Trash as conflicted when compensation cannot restore", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-conflict-batch-trash-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "a.md"), "a\n");
+    await writeFile(join(vaultRoot, "b.md"), "b\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    try {
+      const child = await coordinator.trashEntry({
+        operationId: "conflicted-batch-trash:trash:0",
+        path: "a.md",
+        actor: "recovery-test",
+        client: "test",
+      });
+      await writeFile(join(vaultRoot, "a.md"), "external\n");
+      ledger.recordPending({
+        operationId: "conflicted-batch-trash",
+        kind: "batch_trash",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: "conflicted-batch-trash",
+            kind: "batch_trash",
+            path: "a.md",
+            replayed: false,
+            warnings: [],
+            trashedEntries: [],
+          },
+          batchTrash: {
+            version: 1,
+            phase: "trash_pending",
+            items: [{ path: "a.md" }, { path: "b.md" }],
+            childOperationIds: [
+              "conflicted-batch-trash:trash:0",
+              "conflicted-batch-trash:trash:1",
+            ],
+            restoreOperationIds: [
+              "conflicted-batch-trash:rollback:0",
+              "conflicted-batch-trash:rollback:1",
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [],
+        conflicts: ["conflicted-batch-trash"],
+      });
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("external\n");
+      expect(
+        await Bun.file(join(stateRoot, "trash", child.trashId ?? "")).text(),
+      ).toBe("a\n");
+      expect(ledger.getOperation("conflicted-batch-trash")?.state).toBe(
+        "conflict",
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back the batch when a conflicted child made no Trash change", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-safe-child-conflict-batch-trash-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "a.md"), "a\n");
+    await writeFile(join(vaultRoot, "b.md"), "b\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const parentOperationId = "safe-child-conflict-batch-trash";
+    const secondChildOperationId = `${parentOperationId}:trash:1`;
+    try {
+      await coordinator.trashEntry({
+        operationId: `${parentOperationId}:trash:0`,
+        path: "a.md",
+        actor: "recovery-test",
+        client: "test",
+      });
+      const secondIdentity = await stat(join(vaultRoot, "b.md"));
+      const secondTrashId = `${operationToken(secondChildOperationId)}-b.md`;
+      ledger.recordPending({
+        operationId: secondChildOperationId,
+        kind: "trash",
+        sourcePath: "b.md",
+        trashPath: `trash/${secondTrashId}`,
+        baseRevision: revision("b\n"),
+        intendedRevision: revision("b\n"),
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: secondChildOperationId,
+            kind: "trash",
+            path: "b.md",
+            originalPath: "b.md",
+            trashId: secondTrashId,
+            revision: revision("b\n"),
+            replayed: false,
+            warnings: [],
+          },
+          trashPhase: "move_pending",
+          sourceIdentity: {
+            dev: secondIdentity.dev,
+            ino: secondIdentity.ino,
+          },
+          batchParentOperationId: parentOperationId,
+        },
+      });
+      await writeFile(join(vaultRoot, "b.md"), "external\n");
+      ledger.recordPending({
+        operationId: parentOperationId,
+        kind: "batch_trash",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: parentOperationId,
+            kind: "batch_trash",
+            path: "a.md",
+            replayed: false,
+            warnings: [],
+            trashedEntries: [],
+          },
+          batchTrash: {
+            version: 1,
+            phase: "trash_pending",
+            items: [
+              { path: "a.md", baseRevision: revision("a\n") },
+              { path: "b.md", baseRevision: revision("b\n") },
+            ],
+            childOperationIds: [
+              `${parentOperationId}:trash:0`,
+              secondChildOperationId,
+            ],
+            restoreOperationIds: [
+              `${parentOperationId}:rollback:0`,
+              `${parentOperationId}:rollback:1`,
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [parentOperationId],
+        conflicts: [secondChildOperationId],
+      });
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("a\n");
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe("external\n");
+      expect((await coordinator.listTrash()).items).toEqual([]);
+      expect(ledger.getOperation(parentOperationId)?.state).toBe("rolled_back");
+      expect(ledger.getOperation(secondChildOperationId)?.state).toBe(
+        "conflict",
+      );
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("resumes batch compensation after a child restore completed", async () => {
+    const root = await mkdtemp(
+      join(tmpdir(), "slate-recovery-restored-batch-trash-child-"),
+    );
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    await writeFile(join(vaultRoot, "a.md"), "a\n");
+    await writeFile(join(vaultRoot, "b.md"), "b\n");
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const parentOperationId = "restored-child-batch-trash";
+    try {
+      const first = await coordinator.trashEntry({
+        operationId: `${parentOperationId}:trash:0`,
+        path: "a.md",
+        actor: "recovery-test",
+        client: "test",
+      });
+      const second = await coordinator.trashEntry({
+        operationId: `${parentOperationId}:trash:1`,
+        path: "b.md",
+        actor: "recovery-test",
+        client: "test",
+      });
+      await coordinator.restoreTrash({
+        operationId: `${parentOperationId}:rollback:1`,
+        trashId: second.trashId ?? "",
+        baseRevision: second.revision ?? "",
+        destinationPath: "b.md",
+        actor: "recovery-test",
+        client: "test",
+      });
+      ledger.recordPending({
+        operationId: parentOperationId,
+        kind: "batch_trash",
+        actor: "recovery-test",
+        client: "test",
+        observedAt,
+        payload: {
+          result: {
+            operationId: parentOperationId,
+            kind: "batch_trash",
+            path: "a.md",
+            replayed: false,
+            warnings: [],
+            trashedEntries: [],
+          },
+          batchTrash: {
+            version: 1,
+            phase: "rollback_pending",
+            items: [
+              { path: "a.md", baseRevision: revision("a\n") },
+              { path: "b.md", baseRevision: revision("b\n") },
+            ],
+            childOperationIds: [
+              `${parentOperationId}:trash:0`,
+              `${parentOperationId}:trash:1`,
+            ],
+            restoreOperationIds: [
+              `${parentOperationId}:rollback:0`,
+              `${parentOperationId}:rollback:1`,
+            ],
+          },
+        },
+      });
+
+      expect(await recoverPendingChanges(coordinator)).toEqual({
+        finalized: [],
+        retried: [],
+        rolledBack: [parentOperationId],
+        conflicts: [],
+      });
+      expect(await Bun.file(join(vaultRoot, "a.md")).text()).toBe("a\n");
+      expect(await Bun.file(join(vaultRoot, "b.md")).text()).toBe("b\n");
+      expect((await coordinator.listTrash()).items).toEqual([]);
+      expect(ledger.getOperation(parentOperationId)?.state).toBe("rolled_back");
+      expect(
+        ledger.getOperation(`${parentOperationId}:rollback:0`)?.state,
+      ).toBe("completed");
+      expect(
+        await Bun.file(join(stateRoot, "trash", first.trashId ?? "")).exists(),
+      ).toBe(false);
+    } finally {
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("rolls back completed children of an interrupted batch move", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-recovery-batch-move-"));
     const vaultRoot = join(root, "vault");

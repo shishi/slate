@@ -45,6 +45,7 @@ function operationResult(
     | "create_directory"
     | "move"
     | "batch_move"
+    | "batch_trash"
     | "undo"
     | "duplicate"
     | "trash"
@@ -131,6 +132,18 @@ function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
       ),
     trashEntry: async (request) =>
       operationResult(request.operationId, "trash", request.path),
+    trashEntries: async (request) => ({
+      ...operationResult(
+        request.operationId,
+        "batch_trash",
+        request.items[0]?.path ?? "",
+      ),
+      trashedEntries: request.items.map((item, index) => ({
+        trashId: `trash-${index}`,
+        originalPath: item.path,
+        revision: `revision-${index}`,
+      })),
+    }),
     listTrash: async () => ({ items: [] }),
     restoreTrash: async (request) =>
       operationResult(
@@ -3377,12 +3390,9 @@ describe("App", () => {
   });
 
   test("moves a multi-selection to Trash after one confirmation", async () => {
-    const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];
+    const trashEntries = vi.fn(createApi().trashEntries);
     const api = createApi({
-      trashEntry: async (request) => {
-        trashes.push(request);
-        return operationResult(request.operationId, "trash", request.path);
-      },
+      trashEntries,
     });
     render(<App api={api} />);
     await settleEffects();
@@ -3404,35 +3414,21 @@ describe("App", () => {
       screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
     );
 
-    await waitFor(() => expect(trashes).toHaveLength(2));
-    expect(trashes.map(({ path }) => path)).toEqual([
-      "note.md",
-      "notes/day.md",
-    ]);
+    await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
+    expect(trashEntries).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [{ path: "note.md" }, { path: "notes/day.md" }],
+      }),
+    );
   });
 
-  test("restores completed Trash entries when a later batch Trash fails", async () => {
-    const trashEntry = vi.fn(async (request) => {
-      if (trashEntry.mock.calls.length === 2) throw new Error("trash failed");
-      return {
-        ...operationResult(
-          request.operationId,
-          "trash",
-          request.path,
-          "trash-revision",
-        ),
-        trashId: "trash-first",
-        originalPath: request.path,
-      };
+  test("leaves failed batch Trash compensation to the server", async () => {
+    const trashEntry = vi.fn(createApi().trashEntry);
+    const restoreTrash = vi.fn(createApi().restoreTrash);
+    const trashEntries = vi.fn(async () => {
+      throw new Error("trash failed");
     });
-    const restoreTrash = vi.fn(async (request) =>
-      operationResult(
-        request.operationId,
-        "restore",
-        request.destinationPath ?? "note.md",
-      ),
-    );
-    render(<App api={createApi({ trashEntry, restoreTrash })} />);
+    render(<App api={createApi({ trashEntry, trashEntries, restoreTrash })} />);
     await settleEffects();
 
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
@@ -3452,32 +3448,14 @@ describe("App", () => {
       screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
     );
 
-    await waitFor(() => expect(restoreTrash).toHaveBeenCalledOnce());
-    expect(restoreTrash).toHaveBeenCalledWith(
-      expect.objectContaining({
-        trashId: "trash-first",
-        baseRevision: "trash-revision",
-        destinationPath: "note.md",
-      }),
-    );
+    await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
+    expect(trashEntry).not.toHaveBeenCalled();
+    expect(restoreTrash).not.toHaveBeenCalled();
   });
 
-  test("reports a partial batch Trash when compensating restore fails", async () => {
-    const trashEntry = vi.fn(async (request) => {
-      if (trashEntry.mock.calls.length === 2) throw new Error("trash failed");
-      return {
-        ...operationResult(
-          request.operationId,
-          "trash",
-          request.path,
-          "trash-revision",
-        ),
-        trashId: "trash-first",
-        originalPath: request.path,
-      };
-    });
-    const restoreTrash = vi.fn(async () => {
-      throw new Error("restore failed");
+  test("refreshes authoritative state after a partial batch Trash", async () => {
+    const trashEntries = vi.fn(async () => {
+      throw { code: "batch_trash_partial" };
     });
     const getTree = vi
       .fn<BrowserApi["getTree"]>()
@@ -3485,7 +3463,7 @@ describe("App", () => {
       .mockResolvedValue({
         entries: tree.entries.filter((entry) => entry.path !== "note.md"),
       });
-    render(<App api={createApi({ getTree, trashEntry, restoreTrash })} />);
+    render(<App api={createApi({ getTree, trashEntries })} />);
     await settleEffects();
 
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
@@ -3504,7 +3482,8 @@ describe("App", () => {
       screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
     );
 
-    await waitFor(() => expect(restoreTrash).toHaveBeenCalledOnce());
+    await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
+    await waitFor(() => expect(getTree).toHaveBeenCalledTimes(2));
     expect(screen.getByRole("alert")).toHaveTextContent(
       "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。",
     );

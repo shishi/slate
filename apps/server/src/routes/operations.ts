@@ -121,6 +121,16 @@ const trashRequest = z
     baseRevision: z.string().min(1).optional(),
   })
   .openapi("TrashEntryRequest");
+const batchTrashItem = z.object({
+  path: z.string().min(1),
+  baseRevision: z.string().min(1).optional(),
+});
+const batchTrashRequest = z
+  .object({
+    ...audit,
+    items: z.array(batchTrashItem).min(1),
+  })
+  .openapi("BatchTrashRequest");
 const restoreTrashRequest = z
   .object({
     ...audit,
@@ -163,6 +173,7 @@ const operationResponse = z
       "create_directory",
       "move",
       "batch_move",
+      "batch_trash",
       "undo",
       "duplicate",
       "trash",
@@ -186,6 +197,15 @@ const operationResponse = z
       .optional(),
     undoneOperationId: z.string().optional(),
     movedEntries: z.array(batchMoveItem).optional(),
+    trashedEntries: z
+      .array(
+        z.object({
+          trashId: z.string(),
+          originalPath: z.string(),
+          revision: z.string(),
+        }),
+      )
+      .optional(),
   })
   .openapi("OperationResult");
 const operationError = z
@@ -360,6 +380,17 @@ const trashRoute = createRoute({
   },
   responses: responseDefinitions,
 });
+const batchTrashRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/trash-batch",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: batchTrashRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
 const restoreTrashRoute = createRoute({
   method: "post",
   path: "/api/v1/operations/restore-trash",
@@ -415,6 +446,7 @@ function statusFor(error: ChangeError): 400 | 404 | 409 | 503 {
   if (
     error.code === "revision_conflict" ||
     error.code === "batch_move_partial" ||
+    error.code === "batch_trash_partial" ||
     error.code === "batch_undo_partial" ||
     error.code === "destination_exists" ||
     error.code === "operation_id_conflict" ||
@@ -534,6 +566,11 @@ export function registerOperationRoutes(
   app.openapi(trashRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.trashEntry(context.req.valid("json")),
+    ),
+  );
+  app.openapi(batchTrashRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.trashEntries(context.req.valid("json")),
     ),
   );
   app.openapi(restoreTrashRoute, (context) =>

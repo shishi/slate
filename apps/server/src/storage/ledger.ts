@@ -10,6 +10,7 @@ export type OperationKind =
   | "create_directory"
   | "move"
   | "batch_move"
+  | "batch_trash"
   | "undo"
   | "duplicate"
   | "trash"

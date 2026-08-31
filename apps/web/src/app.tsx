@@ -12,6 +12,7 @@ import type {
   BatchMovePreviewRequest,
   BatchMovePreviewResponse,
   BatchMoveRequest,
+  BatchTrashRequest,
   CreateDirectoryRequest,
   CreateFileRequest,
   DocumentReferenceIndexResponse,
@@ -122,6 +123,7 @@ export type BrowserApi = {
   ) => Promise<BatchMovePreviewResponse>;
   duplicateEntry: (request: DuplicateEntryRequest) => Promise<OperationResult>;
   trashEntry: (request: TrashEntryRequest) => Promise<OperationResult>;
+  trashEntries: (request: BatchTrashRequest) => Promise<OperationResult>;
   listTrash: () => Promise<TrashListResponse>;
   restoreTrash: (request: RestoreTrashRequest) => Promise<OperationResult>;
   purgeTrash: (request: PurgeTrashRequest) => Promise<OperationResult>;
@@ -2330,67 +2332,14 @@ export function App({
                 );
                 return;
               }
-              const completed: OperationResult[] = [];
-              try {
-                for (const path of operation.paths) {
-                  completed.push(
-                    await api.trashEntry({
-                      ...audit,
-                      operationId: operationId(),
-                      path,
-                      baseRevision:
-                        selectedPath === path ? savedRevision : undefined,
-                    }),
-                  );
-                }
-              } catch (batchError) {
-                let rollbackFailed = false;
-                for (const trashed of completed.toReversed()) {
-                  if (
-                    !trashed.trashId ||
-                    !trashed.revision ||
-                    !trashed.originalPath
-                  ) {
-                    rollbackFailed = true;
-                    continue;
-                  }
-                  try {
-                    await api.restoreTrash({
-                      ...audit,
-                      operationId: operationId(),
-                      trashId: trashed.trashId,
-                      baseRevision: trashed.revision,
-                      destinationPath: trashed.originalPath,
-                    });
-                  } catch {
-                    rollbackFailed = true;
-                  }
-                }
-                if (rollbackFailed) {
-                  try {
-                    const nextTree = await refreshTree();
-                    const existingFiles = nextTree.entries
-                      .filter((entry) => entry.type === "file")
-                      .map((entry) => entry.path);
-                    const existingFileSet = new Set(existingFiles);
-                    setWorkspace((current) =>
-                      reconcileWorkspaceState(current, existingFiles),
-                    );
-                    const activeDocument = currentDocumentRef.current;
-                    if (
-                      activeDocument &&
-                      !existingFileSet.has(activeDocument.path)
-                    ) {
-                      currentDocumentRef.current = null;
-                      setDocument(null);
-                    }
-                  } catch {
-                    // The partial-operation error remains the actionable result.
-                  }
-                  throw new Error("batch_trash_partial");
-                }
-                throw batchError;
-              }
+              await api.trashEntries({
+                ...requestAudit,
+                items: operation.paths.map((path) => ({
+                  path,
+                  baseRevision:
+                    selectedPath === path ? savedRevision : undefined,
+                })),
+              });
               setScan((current) =>
                 current
                   ? {
@@ -2468,7 +2417,10 @@ export function App({
         );
         return;
       }
-      if (operationMessage === "batch_move_partial") {
+      if (
+        operationMessage === "batch_move_partial" ||
+        operationMessage === "batch_trash_partial"
+      ) {
         let refreshed = false;
         try {
           const nextTree = await refreshTree();
@@ -2504,17 +2456,14 @@ export function App({
           // The partial-operation error remains the primary failure.
         }
         closeOperation();
+        const partialDescription =
+          operationMessage === "batch_move_partial"
+            ? "一括移動の一部だけが完了し、元に戻せませんでした。"
+            : "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。";
         setError(
           refreshed
-            ? "一括移動の一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。"
-            : "一括移動の一部だけが完了し、元に戻せませんでした。Explorerの更新にも失敗しました。",
-        );
-        return;
-      }
-      if (operationMessage === "batch_trash_partial") {
-        closeOperation();
-        setError(
-          "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。ExplorerとTrashを確認してください。",
+            ? `${partialDescription}Explorerを更新したので対象を確認してください。`
+            : `${partialDescription}Explorerの更新にも失敗しました。`,
         );
         return;
       }

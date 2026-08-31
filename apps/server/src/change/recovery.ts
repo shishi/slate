@@ -30,6 +30,7 @@ import {
   type StagedLinkUpdate,
   type StagedUndoMove,
 } from "./move-operation";
+import { parseStoredBatchTrash } from "./trash-operation";
 
 export type RecoveryReport = {
   finalized: string[];
@@ -2231,6 +2232,142 @@ async function recoverBatchMove(
   }
 }
 
+async function recoverBatchTrash(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  const batch = parseStoredBatchTrash(operation.payload.batchTrash);
+  if (!batch) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+    return;
+  }
+  const children = batch.childOperationIds.map((id) =>
+    coordinator.ledger.getOperation(id),
+  );
+  if (
+    batch.phase !== "rollback_pending" &&
+    children.every((child) => child?.state === "completed")
+  ) {
+    const trashedEntries = children.map((child) => {
+      const result = child?.result;
+      if (
+        !result ||
+        typeof result.trashId !== "string" ||
+        typeof result.originalPath !== "string" ||
+        typeof result.revision !== "string"
+      ) {
+        return undefined;
+      }
+      return {
+        trashId: result.trashId,
+        originalPath: result.originalPath,
+        revision: result.revision,
+      };
+    });
+    if (trashedEntries.some((entry) => !entry)) {
+      coordinator.ledger.markConflict(operation.operationId);
+      report.conflicts.push(operation.operationId);
+      return;
+    }
+    const payload = {
+      ...operation.payload,
+      result: {
+        ...resultFor(operation),
+        trashedEntries,
+      },
+      batchTrash: { ...batch, version: 1, phase: "trash_complete" },
+    };
+    coordinator.ledger.updatePendingPayload(operation.operationId, payload);
+    finalize(coordinator, { ...operation, payload });
+    report.finalized.push(operation.operationId);
+    return;
+  }
+  if (batch.phase !== "rollback_pending") {
+    coordinator.ledger.updatePendingPayload(operation.operationId, {
+      ...operation.payload,
+      batchTrash: { ...batch, version: 1, phase: "rollback_pending" },
+    });
+  }
+  let rollbackFailed = false;
+  for (const child of children) {
+    if (child?.state !== "conflict") continue;
+    if (child.kind !== "trash" || !child.sourcePath || !child.trashPath) {
+      rollbackFailed = true;
+      continue;
+    }
+    const [source, destination] = await Promise.all([
+      entryState(
+        await resolveVaultPath(coordinator.vaultRoot, child.sourcePath),
+      ),
+      entryState(await statePath(coordinator.stateRoot, child.trashPath)),
+    ]);
+    let tombstone: EntryState = { kind: "missing" };
+    if (typeof child.payload.tombstonePath === "string") {
+      tombstone = await entryState(
+        await resolveVaultPath(
+          coordinator.vaultRoot,
+          child.payload.tombstonePath,
+        ),
+      );
+    }
+    if (
+      source.kind === "missing" ||
+      destination.kind !== "missing" ||
+      tombstone.kind !== "missing"
+    ) {
+      rollbackFailed = true;
+    }
+  }
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index];
+    if (!child || child.state === "rolled_back" || child.state === "conflict") {
+      continue;
+    }
+    if (child.state !== "completed") {
+      rollbackFailed = true;
+      continue;
+    }
+    const rollbackOperationId = batch.restoreOperationIds[index] ?? "";
+    const rollback = coordinator.ledger.getOperation(rollbackOperationId);
+    if (rollback?.state === "completed") continue;
+    if (rollback) {
+      rollbackFailed = true;
+      continue;
+    }
+    const result = child.result;
+    if (
+      !result ||
+      typeof result.trashId !== "string" ||
+      typeof result.originalPath !== "string" ||
+      typeof result.revision !== "string"
+    ) {
+      rollbackFailed = true;
+      continue;
+    }
+    try {
+      await coordinator.restoreTrash({
+        operationId: rollbackOperationId,
+        actor: operation.actor,
+        client: operation.client,
+        trashId: result.trashId,
+        baseRevision: result.revision,
+        destinationPath: result.originalPath,
+      });
+    } catch {
+      rollbackFailed = true;
+    }
+  }
+  if (rollbackFailed) {
+    coordinator.ledger.markConflict(operation.operationId);
+    report.conflicts.push(operation.operationId);
+  } else {
+    coordinator.ledger.markRolledBack(operation.operationId);
+    report.rolledBack.push(operation.operationId);
+  }
+}
+
 async function recoverBatchUndo(
   coordinator: ChangeCoordinator,
   operation: StoredOperation,
@@ -2365,9 +2502,11 @@ export async function recoverPendingChanges(
   const pending = coordinator.ledger.listPending().sort((left, right) => {
     const leftParent =
       left.kind === "batch_move" ||
+      left.kind === "batch_trash" ||
       Boolean(parseStoredBatchUndo(left.payload.batchUndo));
     const rightParent =
       right.kind === "batch_move" ||
+      right.kind === "batch_trash" ||
       Boolean(parseStoredBatchUndo(right.payload.batchUndo));
     return Number(leftParent) - Number(rightParent);
   });
@@ -2375,6 +2514,10 @@ export async function recoverPendingChanges(
     try {
       if (operation.kind === "batch_move") {
         await recoverBatchMove(coordinator, operation, report);
+        continue;
+      }
+      if (operation.kind === "batch_trash") {
+        await recoverBatchTrash(coordinator, operation, report);
         continue;
       }
       if (operation.kind === "create_directory") {
