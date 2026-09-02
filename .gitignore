@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+/.handoff.md
 .superpowers/
 .worktrees/
 coverage/
@@ -11,4 +12,3 @@ node_modules/
 playwright-report/
 test-results/
 *.tsbuildinfo
-
