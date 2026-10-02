@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { relative, resolve, sep } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
+import { VaultError } from "../domain/errors";
 import type { Ledger, RevisionRecord } from "../storage/ledger";
 import { VaultReader } from "../vault/vault-reader";
 
@@ -9,6 +10,7 @@ export type VaultWatcherOptions = {
   ledger: Ledger;
   now?: () => Date;
   onRevision?: (record: RevisionRecord) => void;
+  reconciliationIntervalMs?: number;
   watchFactory?: (
     path: string,
     options: Parameters<typeof watch>[1],
@@ -39,15 +41,20 @@ export class VaultWatcher {
   private work: Promise<void> = Promise.resolve();
   private failure: unknown;
   private closed = false;
+  private reconciliationTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly watcher: WatchBackend,
     private readonly options: Required<
-      Pick<VaultWatcherOptions, "vaultRoot" | "ledger" | "now">
+      Pick<
+        VaultWatcherOptions,
+        "vaultRoot" | "ledger" | "now" | "reconciliationIntervalMs"
+      >
     > &
       Pick<VaultWatcherOptions, "onRevision">,
   ) {
     const enqueue = (absolute: string): void => {
+      if (this.closed) return;
       this.work = this.work
         .then(() => this.recordExternalRevision(absolute))
         .catch((error) => {
@@ -59,23 +66,76 @@ export class VaultWatcher {
     watcher.on("error", (error) => {
       this.failure ??= error;
     });
+    this.scheduleReconciliation();
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    await this.watcher.close();
-    await this.work;
+    clearTimeout(this.reconciliationTimer);
+    try {
+      await this.watcher.close();
+    } finally {
+      await this.work;
+    }
     if (this.failure) throw this.failure;
+  }
+
+  private scheduleReconciliation(): void {
+    if (this.closed) return;
+    this.reconciliationTimer = setTimeout(() => {
+      this.work = this.work
+        .then(() => this.reconcile())
+        .catch((error) => {
+          this.failure ??= error;
+        })
+        .then(() => this.scheduleReconciliation());
+    }, this.options.reconciliationIntervalMs);
+  }
+
+  private async reconcile(): Promise<void> {
+    let entries: Awaited<ReturnType<VaultReader["listTree"]>>;
+    try {
+      entries = await new VaultReader(this.options.vaultRoot).listTree();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (entry.type !== "file") continue;
+      await this.recordExternalRevision(
+        resolve(this.options.vaultRoot, entry.path),
+      );
+    }
   }
 
   private async recordExternalRevision(absolute: string): Promise<void> {
     const path = relative(this.options.vaultRoot, resolve(absolute))
       .split(sep)
       .join("/");
-    if (!path || path.startsWith("../")) return;
-    const raw = await new VaultReader(this.options.vaultRoot).readRaw(path);
-    if (this.options.ledger.knowsRevision(path, raw.revision)) {
+    if (!path || ignored(this.options.vaultRoot, absolute)) return;
+    let revision: string;
+    try {
+      const content = await new VaultReader(this.options.vaultRoot).openContent(
+        path,
+      );
+      try {
+        revision = content.revision;
+      } finally {
+        await content.close();
+      }
+    } catch (error) {
+      if (error instanceof VaultError) return;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return;
+      if (code === "EACCES" || code === "EPERM") {
+        this.failure ??= error;
+        return;
+      }
+      throw error;
+    }
+    if (this.options.ledger.knowsRevision(path, revision)) {
       return;
     }
     const operationId = `external-${randomUUID()}`;
@@ -84,7 +144,7 @@ export class VaultWatcher {
       operationId,
       kind: "external" as const,
       path,
-      revision: raw.revision,
+      revision,
       replayed: false,
       warnings: [],
     };
@@ -94,7 +154,7 @@ export class VaultWatcher {
       sourcePath: path,
       destinationPath: path,
       baseRevision: this.options.ledger.latestRevision(path)?.revision,
-      intendedRevision: raw.revision,
+      intendedRevision: revision,
       actor: "external",
       client: "watcher",
       observedAt,
@@ -102,14 +162,14 @@ export class VaultWatcher {
     });
     this.options.ledger.complete(operationId, result, {
       path,
-      revision: raw.revision,
+      revision,
       actor: "external",
       client: "watcher",
       observedAt,
     });
     this.options.onRevision?.({
       path,
-      revision: raw.revision,
+      revision,
       operationId,
       actor: "external",
       client: "watcher",
@@ -144,5 +204,6 @@ export async function startVaultWatcher(
     ledger: options.ledger,
     now: options.now ?? (() => new Date()),
     onRevision: options.onRevision,
+    reconciliationIntervalMs: options.reconciliationIntervalMs ?? 60_000,
   });
 }

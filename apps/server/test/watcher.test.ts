@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
@@ -8,7 +8,8 @@ import {
   startVaultWatcher,
   type VaultWatcherOptions,
 } from "../src/change/watcher";
-import { Ledger } from "../src/storage/ledger";
+import { Ledger, type RevisionRecord } from "../src/storage/ledger";
+import { VaultReader } from "../src/vault/vault-reader";
 
 function withTimeout<T>(promise: Promise<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -30,6 +31,161 @@ function withTimeout<T>(promise: Promise<T>): Promise<T> {
 }
 
 describe("Vault watcher", () => {
+  test("reconciles missed changes without notifications, deduplicates known revisions, and stops on close", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-watcher-scan-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(join(vaultRoot, "nested"), { recursive: true });
+    await mkdir(join(vaultRoot, ".git"));
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    await coordinator.createFile({
+      operationId: "slate-created",
+      path: "slate.md",
+      content: "Slate content\n",
+      actor: "alice",
+      client: "browser",
+    });
+    const pendingContent = "pending Slate content\n";
+    const pendingRevision = createHash("sha256")
+      .update(pendingContent)
+      .digest("hex");
+    ledger.recordPending({
+      operationId: "pending-slate",
+      kind: "save",
+      sourcePath: "pending.md",
+      destinationPath: "pending.md",
+      intendedRevision: pendingRevision,
+      actor: "alice",
+      client: "browser",
+      observedAt: "2026-10-02T00:00:00.000Z",
+      payload: {},
+    });
+    await writeFile(join(vaultRoot, "pending.md"), pendingContent);
+    await writeFile(join(vaultRoot, ".git", "config"), "ignored");
+    await writeFile(join(vaultRoot, "ignored.swp"), "ignored");
+    const events: string[] = [];
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    let releaseBarrier!: () => void;
+    const first = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const second = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    let backendClosed = false;
+    const backend = {
+      on: () => backend,
+      once: (event: string, listener: () => void) => {
+        if (event === "ready") queueMicrotask(listener);
+        return backend;
+      },
+      close: async () => {
+        backendClosed = true;
+      },
+    };
+    const treeReads = spyOn(VaultReader.prototype, "listTree");
+    const watcher = await startVaultWatcher({
+      vaultRoot,
+      ledger,
+      reconciliationIntervalMs: 20,
+      watchFactory: () => backend,
+      onRevision: ({ path }: RevisionRecord) => {
+        events.push(path);
+        if (path === "nested/external.md") {
+          if (events.filter((event) => event === path).length === 1)
+            releaseFirst();
+          else releaseSecond();
+        }
+        if (path === "zz-barrier.md") releaseBarrier();
+      },
+    } as unknown as VaultWatcherOptions);
+    try {
+      await writeFile(
+        join(vaultRoot, "nested", "external.md"),
+        "first external\n",
+      );
+      await withTimeout(first);
+      expect(ledger.revisionCount("nested/external.md")).toBe(1);
+      await writeFile(
+        join(vaultRoot, "nested", "external.md"),
+        "second external\n",
+      );
+      await withTimeout(second);
+      await writeFile(join(vaultRoot, "zz-barrier.md"), "barrier\n");
+      await withTimeout(barrier);
+      expect(ledger.revisionCount("nested/external.md")).toBe(2);
+      expect(ledger.revisionCount("slate.md")).toBe(1);
+      expect(ledger.revisionCount("pending.md")).toBe(0);
+      expect(events).toEqual([
+        "nested/external.md",
+        "nested/external.md",
+        "zz-barrier.md",
+      ]);
+      await watcher.close();
+      expect(backendClosed).toBe(true);
+      const scansAtClose = treeReads.mock.calls.length;
+      ledger.close();
+      await writeFile(join(vaultRoot, "after-close.md"), "closed\n");
+      await Bun.sleep(80);
+      expect(treeReads.mock.calls.length).toBe(scansAtClose);
+      expect(events).toHaveLength(3);
+    } finally {
+      await watcher.close();
+      treeReads.mockRestore();
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("continues scanning readable siblings after a file permission failure and reports it on close", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-watcher-permission-"));
+    const vaultRoot = join(root, "vault");
+    await mkdir(vaultRoot);
+    const unreadable = join(vaultRoot, "a-unreadable.md");
+    await writeFile(unreadable, "unreadable\n");
+    await chmod(unreadable, 0);
+    await writeFile(join(vaultRoot, "z-external.md"), "readable\n");
+    const ledger = Ledger.open(join(root, "ledger.sqlite"));
+    let releaseReadable!: () => void;
+    const readable = new Promise<void>((resolve) => {
+      releaseReadable = resolve;
+    });
+    const backend = {
+      on: () => backend,
+      once: (event: string, listener: () => void) => {
+        if (event === "ready") queueMicrotask(listener);
+        return backend;
+      },
+      close: async () => {},
+    };
+    const watcher = await startVaultWatcher({
+      vaultRoot,
+      ledger,
+      reconciliationIntervalMs: 20,
+      watchFactory: () => backend,
+      onRevision: ({ path }: RevisionRecord) => {
+        if (path === "z-external.md") releaseReadable();
+      },
+    } as unknown as VaultWatcherOptions);
+    try {
+      await withTimeout(readable);
+      expect(ledger.revisionCount("z-external.md")).toBe(1);
+      expect(ledger.revisionCount("a-unreadable.md")).toBe(0);
+      await expect(watcher.close()).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      await watcher.close().catch(() => {});
+      await chmod(unreadable, 0o600);
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("closes an allocated watcher when readiness fails", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-watcher-ready-"));
     const vaultRoot = join(root, "vault");

@@ -31,6 +31,11 @@ const available: readonly Capability[] = [
     description: "隠しファイルを既定表示し、端末設定で非表示にする",
   },
   {
+    label: "periodic external-change scan",
+    description:
+      "監視が取りこぼした新規・変更ファイルを走査完了後60秒間隔で検出し、同じリビジョンは重複記録しない",
+  },
+  {
     label: "Source editing",
     description: "Markdown、HTML、テキストのソース編集",
   },
@@ -246,7 +251,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "external-change reconciliation",
-    description: "Watcher を補う走査と外部変更の管理日時反映",
+    description: "外部 Markdown 変更時の管理日時反映",
   },
   {
     label: "timestamp repair",
