@@ -1178,7 +1178,7 @@ describe("ChangeCoordinator", () => {
           status: "rejected",
           reason: { code: "revision_conflict" },
         });
-        expect(ledger.revisionCount("concurrent.md")).toBe(1);
+        expect(ledger.revisionCount("concurrent.md")).toBe(2);
       },
       { mutationBarrier: mutationBarrier(2) },
     );
@@ -1209,7 +1209,7 @@ describe("ChangeCoordinator", () => {
           ...results[1],
           replayed: false,
         });
-        expect(ledger.revisionCount("same-operation.md")).toBe(1);
+        expect(ledger.revisionCount("same-operation.md")).toBe(2);
       },
       { mutationBarrier: mutationBarrier(2) },
     );

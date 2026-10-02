@@ -8,6 +8,7 @@ import {
 } from "./routes/files";
 import { registerHealthRoutes } from "./routes/health";
 import { registerOperationRoutes } from "./routes/operations";
+import { registerRevisionRoutes } from "./routes/revisions";
 import { registerSettingsRoutes } from "./routes/settings";
 import type { Ledger } from "./storage/ledger";
 import { VaultReader } from "./vault/vault-reader";
@@ -64,6 +65,7 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
     new VaultScanner(reader, { ledger: services.ledger }),
   );
   registerOperationRoutes(app, config.allowedOrigin, services.coordinator);
+  registerRevisionRoutes(app, services.coordinator);
   registerSettingsRoutes(
     app,
     config.vaultRoot,

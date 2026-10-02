@@ -2890,7 +2890,10 @@ export async function recoverPendingChanges(
         await recoverOperationUndo(coordinator, operation, report);
         continue;
       }
-      if (operation.kind === "undo") {
+      if (
+        operation.kind === "undo" &&
+        operation.payload.revisionUndo !== true
+      ) {
         await recoverUndo(coordinator, operation, report);
         continue;
       }
@@ -2937,11 +2940,15 @@ export async function recoverPendingChanges(
         }
         continue;
       }
+      const replacesContent =
+        operation.kind === "save" ||
+        operation.kind === "restore_revision" ||
+        (operation.kind === "undo" && operation.payload.revisionUndo === true);
       const paths = await atomicPaths(coordinator, operation);
       if (
         !paths ||
         !operation.intendedRevision ||
-        (operation.kind === "save" && !operation.baseRevision)
+        (replacesContent && !operation.baseRevision)
       ) {
         coordinator.ledger.markConflict(operation.operationId);
         report.conflicts.push(operation.operationId);
@@ -2965,8 +2972,7 @@ export async function recoverPendingChanges(
         const expectedCommittedTemp =
           tempRevision === undefined ||
           tempRevision === operation.intendedRevision ||
-          (operation.kind === "save" &&
-            tempRevision === operation.baseRevision);
+          (replacesContent && tempRevision === operation.baseRevision);
         if (!expectedCommittedTemp) {
           coordinator.ledger.markConflict(operation.operationId);
           report.conflicts.push(operation.operationId);
@@ -2986,10 +2992,23 @@ export async function recoverPendingChanges(
       }
       const destinationIsBase =
         destinationRevision === operation.baseRevision ||
-        (destinationRevision === undefined && operation.kind !== "save");
+        (destinationRevision === undefined && !replacesContent);
       if (destinationIsBase && tempRevision === operation.intendedRevision) {
         try {
-          if (operation.kind === "upload") {
+          if (replacesContent) {
+            const bytes = await stagedBytes(
+              paths.temp,
+              operation.intendedRevision,
+            );
+            await removeExpectedAtomicTemp(
+              paths.destination,
+              basename(paths.temp),
+              operation.intendedRevision,
+            );
+            await writeAtomicFile(paths.destination, paths.temp, bytes, {
+              expectedRevision: operation.baseRevision,
+            });
+          } else if (operation.kind === "upload") {
             await commitAtomicTempNoReplace(paths.temp, paths.destination);
           } else {
             await renameAndSync(paths.temp, paths.destination);

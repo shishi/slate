@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { LEDGER_SCHEMA } from "./schema";
 
 export type OperationKind =
   | "save"
+  | "restore_revision"
   | "create_file"
   | "upload"
   | "batch_upload"
@@ -367,6 +369,65 @@ export class Ledger {
 
   recordRevision(revision: RevisionRecord): void {
     this.insertRevision(revision);
+  }
+
+  listRevisions(path: string): Array<RevisionRecord & { kind: OperationKind }> {
+    return this.database
+      .query<RevisionRow & { kind: OperationKind }, [string]>(
+        "SELECT r.path, r.revision, r.operation_id, r.actor, r.client, r.observed_at, o.kind FROM revisions r JOIN operations o ON o.operation_id = r.operation_id WHERE r.path = ? ORDER BY r.id DESC",
+      )
+      .all(path)
+      .map((row) => ({ ...revisionFromRow(row), kind: row.kind }));
+  }
+
+  hasRevision(path: string, revision: string): boolean {
+    return (
+      this.database
+        .query<{ known: number }, [string, string]>(
+          "SELECT 1 AS known FROM revisions WHERE path = ? AND revision = ? LIMIT 1",
+        )
+        .get(path, revision)?.known === 1
+    );
+  }
+
+  recordExternalRevision(
+    path: string,
+    revision: string,
+    observedAt: string,
+    client = "watcher",
+  ): RevisionRecord | undefined {
+    if (this.knowsRevision(path, revision)) return;
+    const operationId = `external-${randomUUID()}`;
+    const record = {
+      path,
+      revision,
+      operationId,
+      actor: "external",
+      client,
+      observedAt,
+    };
+    const result = {
+      operationId,
+      kind: "external" as const,
+      path,
+      revision,
+      replayed: false,
+      warnings: [],
+    };
+    this.recordPending({
+      operationId,
+      kind: "external",
+      sourcePath: path,
+      destinationPath: path,
+      baseRevision: this.latestRevision(path)?.revision,
+      intendedRevision: revision,
+      actor: record.actor,
+      client,
+      observedAt,
+      payload: { result },
+    });
+    this.complete(operationId, result, record);
+    return record;
   }
 
   latestRevision(path: string): RevisionRecord | undefined {

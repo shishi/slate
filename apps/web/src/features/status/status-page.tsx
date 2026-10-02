@@ -193,6 +193,11 @@ const availableWithLimitations: readonly Capability[] = [
     description:
       "1 回の確認と HTTP リクエストで実行し、サーバーの親子操作台帳から途中失敗、応答喪失、タブ終了、プロセス停止後も完了または補償復元へ収束する。外部変更で補償できない場合は上書きせず競合にする",
   },
+  {
+    label: "revision content store and UI",
+    description:
+      "保存と観測した外部更新の旧内容を保持し、履歴ペインで比較、確認付き復元、直前の保存・復元のUndo。初回取り込み前の旧内容は復元不可。履歴の参照と操作はオンライン",
+  },
 ];
 
 const planned: readonly Capability[] = [
@@ -212,10 +217,6 @@ const planned: readonly Capability[] = [
   {
     label: "regular-expression replace",
     description: "RE2 互換の検索、差分確認、原子的な一括置換",
-  },
-  {
-    label: "revision content store and UI",
-    description: "旧内容を保持する履歴、差分、復元 UI",
   },
   {
     label: "backup and safe migration",

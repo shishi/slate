@@ -6,7 +6,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { NetworkError } from "../api/client";
+import { ApiError, NetworkError } from "../api/client";
 import type {
   DocumentLink,
   DocumentReferenceIndexResponse,
@@ -1005,6 +1005,30 @@ async function applyUndoResult(
   vault: LocalVault,
   result: OperationResult,
 ): Promise<void> {
+  if (
+    result.revision &&
+    !result.originalPath &&
+    !result.movedEntries &&
+    !result.destinationPath
+  ) {
+    try {
+      await advanceMutationEpoch(database);
+      if ((await protectedReplicaPaths(database)).has(result.path)) return;
+      let file: VaultFileResponse;
+      try {
+        file = await remote.readFile(result.path);
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 404) throw error;
+        await cacheTree(database, vault, await remote.getTree());
+        return;
+      }
+      if ((await protectedReplicaPaths(database)).has(result.path)) return;
+      await cacheFile(database, vault, result.path, file);
+    } catch (error) {
+      throw new Error("history_refresh_failed", { cause: error });
+    }
+    return;
+  }
   await advanceMutationEpoch(database);
   if (result.movedEntries) {
     for (const move of result.movedEntries) {
@@ -1307,6 +1331,28 @@ export function createOfflineApi(
   const uploadFiles = remote.uploadFiles;
   return {
     ...remote,
+    restoreRevision: remote.restoreRevision
+      ? async (request) => {
+          await reconcileMutationIntents();
+          await queue.flush();
+          return mutationGate.runExclusive(async () => {
+            if ((await protectedReplicaPaths(database)).has(request.path))
+              throw new Error("history_pending_edits");
+            if (!remote.restoreRevision) throw new Error("history_unavailable");
+            const result = await remote.restoreRevision(request);
+            try {
+              await advanceMutationEpoch(database);
+              const file = await remote.readFile(result.path);
+              if (file.revision !== result.revision)
+                throw new Error("history_current_revision_changed");
+              await cacheFile(database, vault, result.path, file);
+            } catch (error) {
+              throw new Error("history_refresh_failed", { cause: error });
+            }
+            return result;
+          });
+        }
+      : undefined,
     createFile: async (request) => {
       await reconcileMutationIntents();
       return remote.createFile(request);
@@ -1641,7 +1687,7 @@ export function createOfflineApi(
         return result;
       });
     },
-    undoOperation: async (request) => {
+    undoOperation: async (request, contentPath) => {
       await reconcileMoveIntents(remote, database, vault, mutationGate);
       const reconciled = await reconcileUndoIntents(
         remote,
@@ -1656,6 +1702,11 @@ export function createOfflineApi(
       await engine.resumeAfterMoveRecovery();
       await queue.flush();
       return mutationGate.runExclusive(async () => {
+        if (
+          contentPath &&
+          (await protectedReplicaPaths(database)).has(contentPath)
+        )
+          throw new Error("history_pending_edits");
         await persistUndoIntent(database, request);
         let result: OperationResult;
         try {

@@ -25,7 +25,10 @@ import type {
   OperationResult,
   PostApiV1OperationsUploadParams,
   PurgeTrashRequest,
+  RestoreRevisionRequest,
   RestoreTrashRequest,
+  RevisionListResponse,
+  RevisionReadResponse,
   SaveTextRequest,
   ScanStatusResponse,
   ServerSettings,
@@ -45,6 +48,10 @@ import {
   type FileTreeOperation,
 } from "./features/explorer/file-tree";
 import { TrashPane } from "./features/explorer/trash-pane";
+import {
+  type HistoryDocument,
+  RevisionHistoryPane,
+} from "./features/history/revision-history-pane";
 import {
   htmlOutline,
   markdownOutline,
@@ -108,6 +115,14 @@ export type BrowserApi = {
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
   getTree: () => Promise<VaultTreeResponse>;
   readFile: (path: string) => Promise<VaultFileResponse>;
+  listRevisions?: (path: string) => Promise<RevisionListResponse>;
+  readRevision?: (
+    path: string,
+    revision: string,
+  ) => Promise<RevisionReadResponse>;
+  restoreRevision?: (
+    request: RestoreRevisionRequest,
+  ) => Promise<OperationResult>;
   getScanStatus: () => Promise<ScanStatusResponse>;
   startScan: () => Promise<ScanStatusResponse>;
   getReferences: (path: string) => Promise<DocumentReferencesResponse>;
@@ -142,7 +157,10 @@ export type BrowserApi = {
   listTrash: () => Promise<TrashListResponse>;
   restoreTrash: (request: RestoreTrashRequest) => Promise<OperationResult>;
   purgeTrash: (request: PurgeTrashRequest) => Promise<OperationResult>;
-  undoOperation: (request: UndoOperationRequest) => Promise<OperationResult>;
+  undoOperation: (
+    request: UndoOperationRequest,
+    contentPath?: string,
+  ) => Promise<OperationResult>;
 };
 
 type OpenDocument = {
@@ -162,7 +180,12 @@ type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
 
 type DocumentViewMode = "source" | "safe" | "split";
 type SwitcherMode = "commands" | "quick-open";
-type RightPaneView = "toc" | "orphan-assets" | "properties" | "links";
+type RightPaneView =
+  | "toc"
+  | "orphan-assets"
+  | "properties"
+  | "links"
+  | "history";
 
 type UndoableMove =
   | {
@@ -198,6 +221,7 @@ type UndoableOperation =
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
   "toc",
   "orphan-assets",
+  "history",
   "properties",
   "links",
 ];
@@ -567,6 +591,9 @@ export function App({
   const [explorerView, setExplorerView] = useState<"files" | "trash">("files");
   const [tocOpen, setTocOpen] = useState(false);
   const [rightPaneView, setRightPaneView] = useState<RightPaneView>("toc");
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
+  const historyBusyRef = useRef(false);
   const [orphanRefreshPath, setOrphanRefreshPath] = useState<string | null>(
     null,
   );
@@ -924,6 +951,8 @@ export function App({
 
   const saveDocument = useCallback(
     async ({ value, revision }: { value: string; revision: string }) => {
+      if (historyBusyRef.current)
+        throw new Error("history_mutation_in_progress");
       const generation = documentGenerationRef.current;
       const identity = documentIdentity(currentDocumentRef.current);
       const displayedPath = displayedDocumentPathRef.current;
@@ -958,6 +987,7 @@ export function App({
         return { revision: savedRevision, content: savedContent };
       }
       effectiveSavePathRef.current = result.path;
+      setHistoryRefresh((value) => value + 1);
       if (result.path !== current.path) {
         currentDocumentRef.current = { ...current, path: result.path };
         displayedDocumentPathRef.current = result.path;
@@ -983,6 +1013,7 @@ export function App({
       document &&
         !document.readOnly &&
         !fileLoading &&
+        !historyBusy &&
         Object.keys(recoveryBusy).length === 0,
     ),
     path: document?.sessionId,
@@ -1006,9 +1037,109 @@ export function App({
   });
 
   const flushDocument = useCallback(async () => {
+    if (historyBusyRef.current)
+      return { status: "disabled" as const, revision: autosave.revision };
     await sync?.flushDrafts();
     return autosave.flush();
   }, [autosave, sync]);
+
+  const historyBlockedReason =
+    fileLoading || historyBusy
+      ? "ファイルの操作が完了するまでお待ちください。"
+      : sync?.state?.status === "offline" || !navigator.onLine
+        ? "オフラインでは履歴を復元できません。"
+        : (!document?.readOnly && autosave.status !== "synced") ||
+            (sync?.state?.pendingCount ?? 0) > 0 ||
+            (sync?.state?.conflicts.length ?? 0) > 0 ||
+            sync?.draftStatus === "draft_saving" ||
+            sync?.draftStatus === "draft_error" ||
+            sync?.draftStatus === "stale_path_error" ||
+            sync?.draftStatus === "quota_error"
+          ? "編集を保存し、競合を解消してから履歴を操作してください。"
+          : null;
+  const historyStateRef = useRef({
+    blockedReason: historyBlockedReason,
+    revision: autosave.revision,
+  });
+  historyStateRef.current = {
+    blockedReason: historyBlockedReason,
+    revision: autosave.revision,
+  };
+  const mutateHistory = async (
+    kind: "restore" | "undo",
+    target: string,
+    expected: HistoryDocument,
+  ): Promise<string | undefined> => {
+    const current = currentDocumentRef.current;
+    const revision = current?.readOnly
+      ? current.revision
+      : historyStateRef.current.revision;
+    if (
+      !current ||
+      historyStateRef.current.blockedReason ||
+      historyBusyRef.current ||
+      current.path !== expected.path ||
+      revision !== expected.revision ||
+      (!current.readOnly && current.value !== expected.content)
+    )
+      throw new Error("history_document_changed");
+    const generation = documentGenerationRef.current;
+    const identity = documentIdentity(current);
+    historyBusyRef.current = true;
+    setHistoryBusy(true);
+    fileMutationBusyRef.current += 1;
+    try {
+      let result: OperationResult;
+      try {
+        if (kind === "restore") {
+          if (!api.restoreRevision) throw new Error("history_unavailable");
+          result = await api.restoreRevision({
+            ...audit,
+            operationId: operationId(),
+            path: expected.path,
+            revision: target,
+            baseRevision: expected.revision,
+          });
+        } else
+          result = await api.undoOperation(
+            { ...audit, operationId: operationId(), targetOperationId: target },
+            expected.path,
+          );
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message === "history_refresh_failed"
+        ) {
+          setHistoryRefresh((value) => value + 1);
+          return "サーバーの操作は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。";
+        }
+        throw error;
+      }
+      setHistoryRefresh((value) => value + 1);
+      let file: VaultFileResponse;
+      try {
+        file = await api.readFile(result.path);
+        if (file.revision !== result.revision)
+          throw new Error("history_current_revision_changed");
+      } catch {
+        return "サーバーの操作は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。";
+      }
+      if (
+        generation !== documentGenerationRef.current ||
+        !isSameDocumentIdentity(currentDocumentRef.current, identity)
+      ) {
+        return "サーバーの操作は完了しました。操作中の編集を保持しています。現在の内容を確認してください。";
+      }
+      const next = toOpenDocument(result.path, file);
+      currentDocumentRef.current = next;
+      effectiveSavePathRef.current = result.path;
+      setDocument(next);
+    } finally {
+      fileMutationBusyRef.current -= 1;
+      historyBusyRef.current = false;
+      setHistoryBusy(false);
+    }
+  };
 
   const refreshDocumentReferences = useCallback(async () => {
     const activeDocument = currentDocumentRef.current;
@@ -4393,6 +4524,20 @@ export function App({
                 未参照 {scan?.orphanAssets.length ?? 0}
               </button>
               <button
+                aria-controls="right-pane-history"
+                aria-selected={rightPaneView === "history"}
+                id="right-pane-tab-history"
+                onKeyDown={(event) =>
+                  handleRightPaneTabKeyDown(event, "history", setRightPaneView)
+                }
+                onClick={() => setRightPaneView("history")}
+                role="tab"
+                tabIndex={rightPaneView === "history" ? 0 : -1}
+                type="button"
+              >
+                履歴
+              </button>
+              <button
                 aria-controls="right-pane-properties"
                 aria-selected={rightPaneView === "properties"}
                 id="right-pane-tab-properties"
@@ -4516,6 +4661,43 @@ export function App({
                     : null
                 }
               />
+            </div>
+            <div
+              aria-labelledby="right-pane-tab-history"
+              hidden={rightPaneView !== "history"}
+              id="right-pane-history"
+              role="tabpanel"
+            >
+              {rightPaneView === "history" ? (
+                <RevisionHistoryPane
+                  api={api}
+                  current={
+                    document
+                      ? {
+                          path: document.path,
+                          revision: document.readOnly
+                            ? document.revision
+                            : autosave.revision,
+                          content: document.readOnly
+                            ? undefined
+                            : document.value,
+                        }
+                      : null
+                  }
+                  visible={
+                    rightPaneView === "history" &&
+                    (!layoutState.tocCollapsed || tocOpen)
+                  }
+                  blockedReason={historyBlockedReason}
+                  onRestore={(revision, expected) =>
+                    mutateHistory("restore", revision, expected)
+                  }
+                  onUndo={(operationId, expected) =>
+                    mutateHistory("undo", operationId, expected)
+                  }
+                  refreshToken={historyRefresh}
+                />
+              ) : null}
             </div>
             <details className="diagnostics-disclosure">
               <summary>診断情報</summary>

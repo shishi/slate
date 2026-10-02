@@ -3,6 +3,8 @@ import {
   getApiV1Files,
   getApiV1ReferenceIndex,
   getApiV1References,
+  getApiV1Revisions,
+  getApiV1RevisionsRead,
   getApiV1ScanStatus,
   getApiV1Settings,
   getApiV1Trash,
@@ -16,6 +18,7 @@ import {
   postApiV1OperationsMoveBatchPreview,
   postApiV1OperationsMovePreview,
   postApiV1OperationsPurgeTrash,
+  postApiV1OperationsRestoreRevision,
   postApiV1OperationsRestoreTrash,
   postApiV1OperationsSave,
   postApiV1OperationsTrash,
@@ -78,6 +81,22 @@ export const browserApi: BrowserApi = {
   getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),
   readFile: async (path) =>
     unwrap(await getApiV1Files({ path }, sameOrigin, networkFetch), 200),
+  listRevisions: async (path) =>
+    unwrap(await getApiV1Revisions({ path }, sameOrigin, networkFetch), 200),
+  readRevision: async (path, revision) =>
+    unwrap(
+      await getApiV1RevisionsRead({ path, revision }, sameOrigin, networkFetch),
+      200,
+    ),
+  restoreRevision: async (request) =>
+    unwrap(
+      await postApiV1OperationsRestoreRevision(
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
   getScanStatus: async () => unwrap(await getApiV1ScanStatus(sameOrigin), 200),
   startScan: async () => unwrap(await postApiV1Scan(sameOrigin), 202),
   getReferences: async (path) =>

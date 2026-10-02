@@ -1,13 +1,15 @@
-import { randomUUID } from "node:crypto";
 import { relative, resolve, sep } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
 import { VaultError } from "../domain/errors";
 import type { Ledger, RevisionRecord } from "../storage/ledger";
+import type { RevisionStore } from "../storage/revision-store";
 import { VaultReader } from "../vault/vault-reader";
 
 export type VaultWatcherOptions = {
   vaultRoot: string;
   ledger: Ledger;
+  revisionStore?: RevisionStore;
+  onError?: (error: unknown) => void;
   now?: () => Date;
   onRevision?: (record: RevisionRecord) => void;
   reconciliationIntervalMs?: number;
@@ -40,6 +42,7 @@ function ignored(root: string, candidate: string): boolean {
 export class VaultWatcher {
   private work: Promise<void> = Promise.resolve();
   private failure: unknown;
+  private lastErrorKey?: string;
   private closed = false;
   private reconciliationTimer?: ReturnType<typeof setTimeout>;
 
@@ -51,22 +54,41 @@ export class VaultWatcher {
         "vaultRoot" | "ledger" | "now" | "reconciliationIntervalMs"
       >
     > &
-      Pick<VaultWatcherOptions, "onRevision">,
+      Pick<VaultWatcherOptions, "onRevision" | "onError" | "revisionStore">,
   ) {
     const enqueue = (absolute: string): void => {
       if (this.closed) return;
       this.work = this.work
         .then(() => this.recordExternalRevision(absolute))
         .catch((error) => {
-          this.failure ??= error;
+          this.reportError(error);
         });
     };
     watcher.on("add", enqueue);
     watcher.on("change", enqueue);
     watcher.on("error", (error) => {
-      this.failure ??= error;
+      this.reportError(error);
     });
     this.scheduleReconciliation();
+  }
+
+  private reportError(error: unknown): void {
+    this.failure ??= error;
+    const systemError = error as NodeJS.ErrnoException;
+    const key = systemError?.code
+      ? `${systemError.code}:${systemError.syscall ?? ""}`
+      : error instanceof Error
+        ? `${error.name}:${error.message}`
+        : String(error);
+    if (key !== this.lastErrorKey) {
+      this.lastErrorKey = key;
+      this.options.onError?.(error);
+    }
+  }
+
+  async captureInitial(): Promise<void> {
+    this.work = this.work.then(() => this.reconcile(true));
+    await this.work;
   }
 
   async close(): Promise<void> {
@@ -87,13 +109,13 @@ export class VaultWatcher {
       this.work = this.work
         .then(() => this.reconcile())
         .catch((error) => {
-          this.failure ??= error;
+          this.reportError(error);
         })
         .then(() => this.scheduleReconciliation());
     }, this.options.reconciliationIntervalMs);
   }
 
-  private async reconcile(): Promise<void> {
+  private async reconcile(initial = false): Promise<void> {
     let entries: Awaited<ReturnType<VaultReader["listTree"]>>;
     try {
       entries = await new VaultReader(this.options.vaultRoot).listTree();
@@ -104,9 +126,14 @@ export class VaultWatcher {
     }
     for (const entry of entries) {
       if (entry.type !== "file") continue;
-      await this.recordExternalRevision(
-        resolve(this.options.vaultRoot, entry.path),
-      );
+      try {
+        await this.recordExternalRevision(
+          resolve(this.options.vaultRoot, entry.path),
+        );
+      } catch (error) {
+        if (initial) throw error;
+        this.reportError(error);
+      }
     }
   }
 
@@ -115,66 +142,40 @@ export class VaultWatcher {
       .split(sep)
       .join("/");
     if (!path || ignored(this.options.vaultRoot, absolute)) return;
-    let revision: string;
+    let content: Awaited<ReturnType<VaultReader["openContent"]>>;
     try {
-      const content = await new VaultReader(this.options.vaultRoot).openContent(
-        path,
-      );
-      try {
-        revision = content.revision;
-      } finally {
-        await content.close();
-      }
+      content = await new VaultReader(this.options.vaultRoot).openContent(path);
     } catch (error) {
       if (error instanceof VaultError) return;
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return;
       if (code === "EACCES" || code === "EPERM") {
-        this.failure ??= error;
+        this.reportError(error);
         return;
       }
       throw error;
     }
-    if (this.options.ledger.knowsRevision(path, revision)) {
-      return;
+    try {
+      const { revision } = content;
+      if (
+        this.options.ledger.knowsRevision(path, revision) &&
+        (!this.options.revisionStore ||
+          (await this.options.revisionStore.has(revision)))
+      )
+        return;
+      await this.options.revisionStore?.captureStream(
+        revision,
+        content.stream(),
+      );
+      const record = this.options.ledger.recordExternalRevision(
+        path,
+        revision,
+        this.options.now().toISOString(),
+      );
+      if (record) this.options.onRevision?.(record);
+    } finally {
+      await content.close();
     }
-    const operationId = `external-${randomUUID()}`;
-    const observedAt = this.options.now().toISOString();
-    const result = {
-      operationId,
-      kind: "external" as const,
-      path,
-      revision,
-      replayed: false,
-      warnings: [],
-    };
-    this.options.ledger.recordPending({
-      operationId,
-      kind: "external",
-      sourcePath: path,
-      destinationPath: path,
-      baseRevision: this.options.ledger.latestRevision(path)?.revision,
-      intendedRevision: revision,
-      actor: "external",
-      client: "watcher",
-      observedAt,
-      payload: { result },
-    });
-    this.options.ledger.complete(operationId, result, {
-      path,
-      revision,
-      actor: "external",
-      client: "watcher",
-      observedAt,
-    });
-    this.options.onRevision?.({
-      path,
-      revision,
-      operationId,
-      actor: "external",
-      client: "watcher",
-      observedAt,
-    });
   }
 }
 
@@ -199,11 +200,20 @@ export async function startVaultWatcher(
     await watcher.close().catch(() => {});
     throw error;
   }
-  return new VaultWatcher(watcher, {
+  const service = new VaultWatcher(watcher, {
     vaultRoot,
     ledger: options.ledger,
     now: options.now ?? (() => new Date()),
     onRevision: options.onRevision,
+    revisionStore: options.revisionStore,
+    onError: options.onError,
     reconciliationIntervalMs: options.reconciliationIntervalMs ?? 60_000,
   });
+  try {
+    if (options.revisionStore) await service.captureInitial();
+    return service;
+  } catch (error) {
+    await service.close().catch(() => {});
+    throw error;
+  }
 }

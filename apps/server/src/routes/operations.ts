@@ -191,6 +191,7 @@ const operationResponse = z
     operationId: z.string(),
     kind: z.enum([
       "save",
+      "restore_revision",
       "create_file",
       "upload",
       "batch_upload",
@@ -279,6 +280,28 @@ const saveRoute = createRoute({
     body: {
       required: true,
       content: { "application/json": { schema: saveRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const restoreRevisionRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/restore-revision",
+  request: {
+    body: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: z
+            .object({
+              ...audit,
+              path: z.string().min(1),
+              revision: z.string().regex(/^[0-9a-f]{64}$/),
+              baseRevision: z.string().min(1),
+            })
+            .openapi("RestoreRevisionRequest"),
+        },
+      },
     },
   },
   responses: responseDefinitions,
@@ -495,7 +518,14 @@ const undoRoute = createRoute({
 });
 
 function statusFor(error: ChangeError): 400 | 404 | 409 | 503 {
-  if (error.code === "vault_path_not_found") return 404;
+  if (
+    [
+      "vault_path_not_found",
+      "revision_not_found",
+      "revision_content_unavailable",
+    ].includes(error.code)
+  )
+    return 404;
   if (error.code === "operation_pending") return 503;
   if (
     error.code === "revision_conflict" ||
@@ -562,6 +592,11 @@ export function registerOperationRoutes(
   app.openapi(saveRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.saveText(context.req.valid("json")),
+    ),
+  );
+  app.openapi(restoreRevisionRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.restoreRevision(context.req.valid("json")),
     ),
   );
   app.openapi(createFileRoute, (context) =>

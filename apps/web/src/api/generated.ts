@@ -225,6 +225,7 @@ export type OperationResultKind =
 
 export const OperationResultKind = {
   save: "save",
+  restore_revision: "restore_revision",
   create_file: "create_file",
   upload: "upload",
   batch_upload: "batch_upload",
@@ -313,6 +314,21 @@ export interface SaveTextRequest {
   /** @minLength 1 */
   baseRevision: string;
   content: string;
+}
+
+export interface RestoreRevisionRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minLength 1 */
+  path: string;
+  /** @pattern ^[0-9a-f]{64}$ */
+  revision: string;
+  /** @minLength 1 */
+  baseRevision: string;
 }
 
 export interface CreateFileRequest {
@@ -602,6 +618,75 @@ export interface UndoOperationRequest {
   targetOperationId: string;
 }
 
+export type RevisionListResponseRevisionsItem = {
+  path: string;
+  revision: string;
+  operationId: string;
+  kind: string;
+  actor: string;
+  client: string;
+  observedAt: string;
+  available: boolean;
+};
+
+export interface RevisionListResponse {
+  revisions: RevisionListResponseRevisionsItem[];
+}
+
+export type RevisionReadResponseKind =
+  (typeof RevisionReadResponseKind)[keyof typeof RevisionReadResponseKind];
+
+export const RevisionReadResponseKind = {
+  text: "text",
+  binary: "binary",
+} as const;
+
+export type RevisionReadResponseReason =
+  (typeof RevisionReadResponseReason)[keyof typeof RevisionReadResponseReason];
+
+export const RevisionReadResponseReason = {
+  file_too_large: "file_too_large",
+  unsupported_encoding: "unsupported_encoding",
+} as const;
+
+export type RevisionReadResponseEncoding =
+  (typeof RevisionReadResponseEncoding)[keyof typeof RevisionReadResponseEncoding];
+
+export const RevisionReadResponseEncoding = {
+  "utf-8": "utf-8",
+  "utf-16le": "utf-16le",
+  "utf-16be": "utf-16be",
+} as const;
+
+export type RevisionReadResponseNewline =
+  (typeof RevisionReadResponseNewline)[keyof typeof RevisionReadResponseNewline];
+
+export const RevisionReadResponseNewline = {
+  lf: "lf",
+  crlf: "crlf",
+} as const;
+
+export type RevisionReadResponseWarning =
+  (typeof RevisionReadResponseWarning)[keyof typeof RevisionReadResponseWarning];
+
+export const RevisionReadResponseWarning = {
+  large_file: "large_file",
+} as const;
+
+export interface RevisionReadResponse {
+  kind: RevisionReadResponseKind;
+  content?: string;
+  revision: string;
+  updatedAt?: string;
+  size: number;
+  mediaType?: string;
+  reason?: RevisionReadResponseReason;
+  encoding?: RevisionReadResponseEncoding;
+  bom?: boolean;
+  newline?: RevisionReadResponseNewline;
+  warning?: RevisionReadResponseWarning;
+}
+
 export interface ServerSettings {
   /** @minLength 1 */
   assetDirectory: string;
@@ -712,6 +797,83 @@ export type PostApiV1OperationsUploadBatchParams = {
 export type PostApiV1OperationsUploadBatchBody = {
   /** @minItems 1 */
   files: Blob[];
+};
+
+export type GetApiV1RevisionsParams = {
+  /**
+   * @minLength 1
+   */
+  path: string;
+};
+
+export type GetApiV1Revisions400 = {
+  code: string;
+};
+
+export type GetApiV1Revisions404 = {
+  code: string;
+};
+
+export type GetApiV1Revisions500 = {
+  code: string;
+};
+
+export type GetApiV1Revisions503 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsReadParams = {
+  /**
+   * @minLength 1
+   */
+  path: string;
+  /**
+   * @pattern ^[0-9a-f]{64}$
+   */
+  revision: string;
+};
+
+export type GetApiV1RevisionsRead400 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsRead404 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsRead500 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsRead503 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsContentParams = {
+  /**
+   * @minLength 1
+   */
+  path: string;
+  /**
+   * @pattern ^[0-9a-f]{64}$
+   */
+  revision: string;
+};
+
+export type GetApiV1RevisionsContent400 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsContent404 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsContent500 = {
+  code: string;
+};
+
+export type GetApiV1RevisionsContent503 = {
+  code: string;
 };
 
 export type getApiV1StatusResponse200 = {
@@ -1210,6 +1372,102 @@ export const postApiV1OperationsSave = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsSaveResponse;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsRestoreRevisionResponseSuccess =
+  postApiV1OperationsRestoreRevisionResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsRestoreRevisionResponseError = (
+  | postApiV1OperationsRestoreRevisionResponse400
+  | postApiV1OperationsRestoreRevisionResponse403
+  | postApiV1OperationsRestoreRevisionResponse404
+  | postApiV1OperationsRestoreRevisionResponse409
+  | postApiV1OperationsRestoreRevisionResponse500
+  | postApiV1OperationsRestoreRevisionResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsRestoreRevisionResponse =
+  | postApiV1OperationsRestoreRevisionResponseSuccess
+  | postApiV1OperationsRestoreRevisionResponseError;
+
+export const getPostApiV1OperationsRestoreRevisionUrl = () => {
+  return `/api/v1/operations/restore-revision`;
+};
+
+export const postApiV1OperationsRestoreRevision = async (
+  restoreRevisionRequest: RestoreRevisionRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsRestoreRevisionResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsRestoreRevisionUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(restoreRevisionRequest),
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsRestoreRevisionResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsRestoreRevisionResponse;
 };
 
 export type postApiV1OperationsCreateFileResponse200 = {
@@ -2716,6 +2974,245 @@ export const postApiV1OperationsUndo = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsUndoResponse;
+};
+
+export type getApiV1RevisionsResponse200 = {
+  data: RevisionListResponse;
+  status: 200;
+};
+
+export type getApiV1RevisionsResponse400 = {
+  data: GetApiV1Revisions400;
+  status: 400;
+};
+
+export type getApiV1RevisionsResponse404 = {
+  data: GetApiV1Revisions404;
+  status: 404;
+};
+
+export type getApiV1RevisionsResponse500 = {
+  data: GetApiV1Revisions500;
+  status: 500;
+};
+
+export type getApiV1RevisionsResponse503 = {
+  data: GetApiV1Revisions503;
+  status: 503;
+};
+
+export type getApiV1RevisionsResponseSuccess = getApiV1RevisionsResponse200 & {
+  headers: Headers;
+};
+export type getApiV1RevisionsResponseError = (
+  | getApiV1RevisionsResponse400
+  | getApiV1RevisionsResponse404
+  | getApiV1RevisionsResponse500
+  | getApiV1RevisionsResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1RevisionsResponse =
+  | getApiV1RevisionsResponseSuccess
+  | getApiV1RevisionsResponseError;
+
+export const getGetApiV1RevisionsUrl = (params: GetApiV1RevisionsParams) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/revisions?${stringifiedParams}`
+    : `/api/v1/revisions`;
+};
+
+export const getApiV1Revisions = async (
+  params: GetApiV1RevisionsParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1RevisionsResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1RevisionsUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1RevisionsResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1RevisionsResponse;
+};
+
+export type getApiV1RevisionsReadResponse200 = {
+  data: RevisionReadResponse;
+  status: 200;
+};
+
+export type getApiV1RevisionsReadResponse400 = {
+  data: GetApiV1RevisionsRead400;
+  status: 400;
+};
+
+export type getApiV1RevisionsReadResponse404 = {
+  data: GetApiV1RevisionsRead404;
+  status: 404;
+};
+
+export type getApiV1RevisionsReadResponse500 = {
+  data: GetApiV1RevisionsRead500;
+  status: 500;
+};
+
+export type getApiV1RevisionsReadResponse503 = {
+  data: GetApiV1RevisionsRead503;
+  status: 503;
+};
+
+export type getApiV1RevisionsReadResponseSuccess =
+  getApiV1RevisionsReadResponse200 & {
+    headers: Headers;
+  };
+export type getApiV1RevisionsReadResponseError = (
+  | getApiV1RevisionsReadResponse400
+  | getApiV1RevisionsReadResponse404
+  | getApiV1RevisionsReadResponse500
+  | getApiV1RevisionsReadResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1RevisionsReadResponse =
+  | getApiV1RevisionsReadResponseSuccess
+  | getApiV1RevisionsReadResponseError;
+
+export const getGetApiV1RevisionsReadUrl = (
+  params: GetApiV1RevisionsReadParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/revisions/read?${stringifiedParams}`
+    : `/api/v1/revisions/read`;
+};
+
+export const getApiV1RevisionsRead = async (
+  params: GetApiV1RevisionsReadParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1RevisionsReadResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1RevisionsReadUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1RevisionsReadResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1RevisionsReadResponse;
+};
+
+export type getApiV1RevisionsContentResponse200 = {
+  data: Blob;
+  status: 200;
+};
+
+export type getApiV1RevisionsContentResponse400 = {
+  data: GetApiV1RevisionsContent400;
+  status: 400;
+};
+
+export type getApiV1RevisionsContentResponse404 = {
+  data: GetApiV1RevisionsContent404;
+  status: 404;
+};
+
+export type getApiV1RevisionsContentResponse500 = {
+  data: GetApiV1RevisionsContent500;
+  status: 500;
+};
+
+export type getApiV1RevisionsContentResponse503 = {
+  data: GetApiV1RevisionsContent503;
+  status: 503;
+};
+
+export type getApiV1RevisionsContentResponseSuccess =
+  getApiV1RevisionsContentResponse200 & {
+    headers: Headers;
+  };
+export type getApiV1RevisionsContentResponseError = (
+  | getApiV1RevisionsContentResponse400
+  | getApiV1RevisionsContentResponse404
+  | getApiV1RevisionsContentResponse500
+  | getApiV1RevisionsContentResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1RevisionsContentResponse =
+  | getApiV1RevisionsContentResponseSuccess
+  | getApiV1RevisionsContentResponseError;
+
+export const getGetApiV1RevisionsContentUrl = (
+  params: GetApiV1RevisionsContentParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/revisions/content?${stringifiedParams}`
+    : `/api/v1/revisions/content`;
+};
+
+export const getApiV1RevisionsContent = async (
+  params: GetApiV1RevisionsContentParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1RevisionsContentResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1RevisionsContentUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.blob();
+  const data: getApiV1RevisionsContentResponse["data"] =
+    body as getApiV1RevisionsContentResponse["data"];
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1RevisionsContentResponse;
 };
 
 export type getApiV1SettingsResponse200 = {

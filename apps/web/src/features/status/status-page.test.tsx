@@ -44,7 +44,6 @@ const planned = [
   "asset management and attachments",
   "full-text bigram search",
   "regular-expression replace",
-  "revision content store and UI",
   "backup and safe migration",
   "vault-wide property type registry",
   "bulk property conversion",
@@ -101,6 +100,7 @@ const availableWithLimitations = [
   "recoverable file Undo",
   "Trash restore and manual purge",
   "durable online batch Trash",
+  "revision content store and UI",
 ] as const;
 
 const expectedByCategory = [

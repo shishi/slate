@@ -26,6 +26,13 @@ try {
   watcher = await startVaultWatcher({
     vaultRoot: config.vaultRoot,
     ledger,
+    revisionStore: coordinator.revisionStore,
+    onError: (error) =>
+      console.error({
+        level: "error",
+        message: "Vault history capture failed; reconciliation will retry",
+        error,
+      }),
   });
   const app = createApp(config, { coordinator, ledger });
   await registerStaticWeb(app, process.env.SLATE_WEB_ROOT);

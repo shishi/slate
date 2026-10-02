@@ -305,7 +305,7 @@ select:focus-visible,
 
 .right-pane-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0.25rem;
   margin-block-start: 0.75rem;
 }
@@ -323,6 +323,42 @@ select:focus-visible,
 .right-pane-tabs [role="tab"][aria-selected="true"] {
   border-block-end-color: var(--accent);
   color: var(--text);
+}
+
+.revision-history-pane {
+  margin-block-start: 1rem;
+  font-size: 0.85rem;
+}
+
+.revision-list {
+  max-block-size: 18rem;
+  overflow: auto;
+  padding-inline-start: 1.25rem;
+}
+
+.revision-list button {
+  inline-size: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.revision-list button[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+.revision-comparison .cm-editor {
+  max-block-size: 28rem;
+  font-size: 0.75rem;
+}
+
+.revision-comparison .cm-scroller {
+  overflow: auto;
+}
+
+.revision-history-pane [role="dialog"] {
+  border: 1px solid var(--accent);
+  padding: 0.75rem;
+  margin-block: 0.75rem;
 }
 
 .orphan-assets-pane {

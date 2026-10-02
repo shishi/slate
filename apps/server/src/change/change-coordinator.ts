@@ -28,6 +28,7 @@ import {
   type TextFormat,
 } from "../domain/text-codec";
 import type { Ledger, OperationKind, StoredOperation } from "../storage/ledger";
+import { RevisionStore } from "../storage/revision-store";
 import type { ReferenceSource } from "../vault/asset-references";
 import {
   type DocumentLinkMovePlan,
@@ -38,7 +39,11 @@ import {
   UnsafeWikiTargetError,
 } from "../vault/link-maintenance";
 import { isMarkdownPath } from "../vault/markdown-path";
-import { VaultReader } from "../vault/vault-reader";
+import {
+  LARGE_FILE_BYTES,
+  MAX_READ_BYTES,
+  VaultReader,
+} from "../vault/vault-reader";
 import { VaultScanner } from "../vault/vault-scanner";
 import {
   AtomicPathChangedError,
@@ -84,6 +89,8 @@ export type ChangeErrorCode =
   | "operation_pending"
   | "operation_not_undoable"
   | "revision_conflict"
+  | "revision_not_found"
+  | "revision_content_unavailable"
   | "reference_analysis_incomplete"
   | "symlink_unsupported"
   | "unsupported_encoding"
@@ -109,6 +116,12 @@ export type SaveTextInput = AuditInput & {
   path: string;
   baseRevision: string;
   content: string;
+};
+
+export type RestoreRevisionInput = AuditInput & {
+  path: string;
+  revision: string;
+  baseRevision: string;
 };
 
 export type CreateFileInput = AuditInput & {
@@ -238,6 +251,7 @@ export type UndoOperationInput = AuditInput & { targetOperationId: string };
 
 type MutationRequest =
   | { kind: "save"; input: SaveTextInput }
+  | { kind: "restore_revision"; input: RestoreRevisionInput }
   | { kind: "create_file"; input: CreateFileInput }
   | { kind: "upload"; input: UploadFileInput }
   | { kind: "batch_upload"; input: BatchUploadInput }
@@ -426,6 +440,13 @@ function requestFingerprint(request: MutationRequest): string {
     ["client", "string", input.client],
   ];
   switch (kind) {
+    case "restore_revision":
+      fields.push(
+        ["path", "string", input.path],
+        ["revision", "string", input.revision],
+        ["baseRevision", "string", input.baseRevision],
+      );
+      break;
     case "save":
       fields.push(
         ["path", "string", input.path],
@@ -709,6 +730,7 @@ export class ChangeCoordinator {
   readonly vaultRoot: string;
   readonly stateRoot: string;
   readonly ledger: Ledger;
+  readonly revisionStore: RevisionStore;
   private readonly reader: VaultReader;
   private readonly now: () => Date;
   private readonly mutationBarrier?: () => Promise<void>;
@@ -763,6 +785,7 @@ export class ChangeCoordinator {
     this.vaultRoot = resolve(options.vaultRoot);
     this.stateRoot = resolve(options.stateRoot);
     this.ledger = options.ledger;
+    this.revisionStore = new RevisionStore(this.stateRoot);
     this.reader = new VaultReader(this.vaultRoot);
     this.now = options.now ?? (() => new Date());
     this.mutationBarrier = options.mutationBarrier;
@@ -803,6 +826,108 @@ export class ChangeCoordinator {
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
     await this.mutationBarrier?.();
     return this.runMutation(() => this.saveTextLocked(input));
+  }
+
+  async listRevisions(path: string) {
+    const records = this.ledger.listRevisions(validateMutationPath(path));
+    return {
+      revisions: await Promise.all(
+        records.map(async (record) => ({
+          ...record,
+          available: await this.revisionStore.has(record.revision),
+        })),
+      ),
+    };
+  }
+
+  async openRevisionContent(path: string, revision: string) {
+    validateMutationPath(path);
+    if (!this.ledger.hasRevision(path, revision))
+      throw new ChangeError("revision_not_found");
+    if (!(await this.revisionStore.has(revision)))
+      throw new ChangeError("revision_content_unavailable");
+    return this.revisionStore.openContent(revision);
+  }
+
+  async readRevision(path: string, revision: string) {
+    const content = await this.openRevisionContent(path, revision);
+    const record = this.ledger
+      .listRevisions(path)
+      .find((record) => record.revision === revision);
+    const metadata = {
+      revision,
+      size: content.size,
+      updatedAt: record?.observedAt,
+    };
+    const mediaType = Bun.file(path).type || "application/octet-stream";
+    try {
+      if (content.size > MAX_READ_BYTES)
+        return {
+          ...metadata,
+          kind: "binary" as const,
+          mediaType,
+          reason: "file_too_large" as const,
+        };
+      if (
+        /^(image|audio|video)\//.test(mediaType) ||
+        mediaType === "application/pdf"
+      )
+        return { ...metadata, kind: "binary" as const, mediaType };
+      const decoded = decodeEditableText(
+        new Uint8Array(await new Response(content.stream()).arrayBuffer()),
+      );
+      if (!decoded.editable)
+        return {
+          ...metadata,
+          kind: "binary" as const,
+          mediaType,
+          reason: decoded.reason,
+        };
+      return {
+        ...metadata,
+        ...decoded,
+        kind: "text" as const,
+        content: decoded.text,
+        warning:
+          content.size > LARGE_FILE_BYTES ? ("large_file" as const) : undefined,
+      };
+    } finally {
+      await content.close();
+    }
+  }
+
+  async restoreRevision(input: RestoreRevisionInput): Promise<ChangeResult> {
+    return this.runMutation(async () => {
+      const fingerprint = requestFingerprint({
+        kind: "restore_revision",
+        input,
+      });
+      const replay = this.replay(input.operationId, fingerprint);
+      if (replay) return replay;
+      this.assertNewOperation(input.operationId);
+      const content = await this.openRevisionContent(
+        input.path,
+        input.revision,
+      );
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(
+          await new Response(content.stream()).arrayBuffer(),
+        );
+      } finally {
+        await content.close();
+      }
+      return this.writeFileChange({
+        input,
+        kind: "restore_revision",
+        path: input.path,
+        bytes,
+        baseRevision: input.baseRevision,
+        warnings: [],
+        observedAt: this.now(),
+        requestFingerprint: fingerprint,
+      });
+    });
   }
 
   async createFile(input: CreateFileInput): Promise<ChangeResult> {
@@ -1817,6 +1942,30 @@ export class ChangeCoordinator {
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const target = this.ledger.getOperation(input.targetOperationId);
+    if (
+      target?.state === "completed" &&
+      (target.kind === "save" || target.kind === "restore_revision")
+    ) {
+      if (
+        !target.destinationPath ||
+        !target.baseRevision ||
+        !target.intendedRevision ||
+        !(await this.revisionStore.has(target.baseRevision))
+      )
+        throw new ChangeError("operation_not_undoable");
+      return this.writeFileChange({
+        input,
+        kind: "undo",
+        path: validateMutationPath(target.destinationPath),
+        bytes: await this.revisionStore.readBytes(target.baseRevision),
+        baseRevision: target.intendedRevision,
+        warnings: [],
+        observedAt: this.now(),
+        requestFingerprint: fingerprint,
+        undoneOperationId: target.operationId,
+        payload: { revisionUndo: true },
+      });
+    }
     const batchParentOperationId = target?.payload.batchParentOperationId;
     if (
       typeof batchParentOperationId === "string" &&
@@ -3368,6 +3517,14 @@ export class ChangeCoordinator {
         const beforeBytes = encodeEditableText(current.content, current.format);
         const afterBytes = encodeEditableText(managed.content, current.format);
         const afterRevision = hashBytes(afterBytes);
+        await this.revisionStore.captureBytes(beforeBytes);
+        await this.revisionStore.captureBytes(afterBytes);
+        this.ledger.recordExternalRevision(
+          file.path,
+          current.revision,
+          observedAt,
+          "baseline",
+        );
         const beforeStatePath = `${operationStatePath}/${index}.before`;
         const afterStatePath = `${operationStatePath}/${index}.after`;
         const beforePath = await resolveWriteSafePath(
@@ -4804,7 +4961,14 @@ export class ChangeCoordinator {
 
   private async writeFileChange(options: {
     input: AuditInput;
-    kind: "save" | "create_file" | "upload" | "duplicate";
+    kind:
+      | "save"
+      | "restore_revision"
+      | "undo"
+      | "create_file"
+      | "upload"
+      | "duplicate";
+    undoneOperationId?: string;
     path: string;
     sourcePath?: string;
     bytes: Uint8Array;
@@ -4824,11 +4988,34 @@ export class ChangeCoordinator {
       dirname(destination),
       `.slate-tmp-${operationToken(options.input.operationId)}`,
     );
+    if (options.baseRevision && options.replaceExisting !== false) {
+      const before = await this.reader
+        .openContent(options.path)
+        .catch(toChangeError);
+      try {
+        if (before.revision !== options.baseRevision)
+          throw new ChangeError("revision_conflict");
+        await this.revisionStore.captureStream(
+          before.revision,
+          before.stream(),
+        );
+        this.ledger.recordExternalRevision(
+          options.path,
+          before.revision,
+          options.observedAt.toISOString(),
+          "baseline",
+        );
+      } finally {
+        await before.close();
+      }
+    }
+    await this.revisionStore.captureBytes(options.bytes);
     const intendedRevision = hashBytes(options.bytes);
     const observedAt = options.observedAt.toISOString();
     const result: ChangeResult = {
       operationId: options.input.operationId,
       kind: options.kind,
+      undoneOperationId: options.undoneOperationId,
       path: options.path,
       revision: intendedRevision,
       content: options.content,
