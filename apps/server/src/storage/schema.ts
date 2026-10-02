@@ -45,4 +45,17 @@ CREATE TABLE IF NOT EXISTS asset_reference_history (
 
 CREATE INDEX IF NOT EXISTS asset_reference_history_asset_last_seen
 ON asset_reference_history(asset_path, last_seen_at DESC, source_path);
+
+CREATE TABLE IF NOT EXISTS asset_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  asset_directory TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO asset_settings (id, asset_directory) VALUES (1, '_assets');
+
+CREATE TABLE IF NOT EXISTS asset_directories (
+  path TEXT PRIMARY KEY
+);
+
+INSERT OR IGNORE INTO asset_directories (path) VALUES ('_assets');
 `;

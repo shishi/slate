@@ -602,6 +602,15 @@ export interface UndoOperationRequest {
   targetOperationId: string;
 }
 
+export interface ServerSettings {
+  /** @minLength 1 */
+  assetDirectory: string;
+}
+
+export interface SettingsError {
+  code: string;
+}
+
 export type LivenessResponseStatus =
   (typeof LivenessResponseStatus)[keyof typeof LivenessResponseStatus];
 
@@ -2707,6 +2716,136 @@ export const postApiV1OperationsUndo = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsUndoResponse;
+};
+
+export type getApiV1SettingsResponse200 = {
+  data: ServerSettings;
+  status: 200;
+};
+
+export type getApiV1SettingsResponse500 = {
+  data: SettingsError;
+  status: 500;
+};
+
+export type getApiV1SettingsResponse503 = {
+  data: SettingsError;
+  status: 503;
+};
+
+export type getApiV1SettingsResponseSuccess = getApiV1SettingsResponse200 & {
+  headers: Headers;
+};
+export type getApiV1SettingsResponseError = (
+  | getApiV1SettingsResponse500
+  | getApiV1SettingsResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1SettingsResponse =
+  | getApiV1SettingsResponseSuccess
+  | getApiV1SettingsResponseError;
+
+export const getGetApiV1SettingsUrl = () => {
+  return `/api/v1/settings`;
+};
+
+export const getApiV1Settings = async (
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1SettingsResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1SettingsUrl(), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1SettingsResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1SettingsResponse;
+};
+
+export type putApiV1SettingsResponse200 = {
+  data: ServerSettings;
+  status: 200;
+};
+
+export type putApiV1SettingsResponse400 = {
+  data: SettingsError;
+  status: 400;
+};
+
+export type putApiV1SettingsResponse403 = {
+  data: SettingsError;
+  status: 403;
+};
+
+export type putApiV1SettingsResponse500 = {
+  data: SettingsError;
+  status: 500;
+};
+
+export type putApiV1SettingsResponse503 = {
+  data: SettingsError;
+  status: 503;
+};
+
+export type putApiV1SettingsResponseSuccess = putApiV1SettingsResponse200 & {
+  headers: Headers;
+};
+export type putApiV1SettingsResponseError = (
+  | putApiV1SettingsResponse400
+  | putApiV1SettingsResponse403
+  | putApiV1SettingsResponse500
+  | putApiV1SettingsResponse503
+) & {
+  headers: Headers;
+};
+
+export type putApiV1SettingsResponse =
+  | putApiV1SettingsResponseSuccess
+  | putApiV1SettingsResponseError;
+
+export const getPutApiV1SettingsUrl = () => {
+  return `/api/v1/settings`;
+};
+
+export const putApiV1Settings = async (
+  serverSettings: ServerSettings,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<putApiV1SettingsResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPutApiV1SettingsUrl(), {
+    ...options,
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(serverSettings),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: putApiV1SettingsResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as putApiV1SettingsResponse;
 };
 
 export type getHealthzResponse200 = {

@@ -411,6 +411,36 @@ export class Ledger {
     return row?.count ?? 0;
   }
 
+  getAssetDirectory(): string {
+    const settings = this.database
+      .query<{ asset_directory: string }, []>(
+        "SELECT asset_directory FROM asset_settings WHERE id = 1",
+      )
+      .get();
+    if (!settings) throw new Error("asset_settings_unavailable");
+    return settings.asset_directory;
+  }
+
+  setAssetDirectory(path: string): void {
+    this.transaction(() => {
+      this.database
+        .query("INSERT OR IGNORE INTO asset_directories (path) VALUES (?)")
+        .run(path);
+      this.database
+        .query("UPDATE asset_settings SET asset_directory = ? WHERE id = 1")
+        .run(path);
+    });
+  }
+
+  listAssetDirectories(): string[] {
+    return this.database
+      .query<{ path: string }, []>(
+        "SELECT path FROM asset_directories ORDER BY path",
+      )
+      .all()
+      .map(({ path }) => path);
+  }
+
   recordAssetReferences(
     references: readonly AssetReference[],
     observedAt: string,

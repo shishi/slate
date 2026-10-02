@@ -520,6 +520,140 @@ describe("App", () => {
     );
   });
 
+  test("loads shared asset settings and only reports a successful save after the server accepts it", async () => {
+    const updateSettings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ assetDirectory: "media/images" });
+    render(
+      <App
+        api={createApi({
+          getSettings: async () => ({ assetDirectory: "_assets" }),
+          updateSettings,
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    const dialog = screen.getByRole("dialog", { name: "設定" });
+    await waitFor(() =>
+      expect(within(dialog).getByLabelText("添付先ディレクトリー")).toHaveValue(
+        "_assets",
+      ),
+    );
+    expect(within(dialog).getByText(/サーバー共通/)).toBeVisible();
+    fireEvent.change(within(dialog).getByLabelText("添付先ディレクトリー"), {
+      target: { value: "media/images" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(
+        "設定を保存できませんでした。接続と添付先を確認してください。",
+      ),
+    );
+    expect(within(dialog).queryByText("設定を保存しました。")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(within(dialog).getByText("設定を保存しました。")).toBeVisible(),
+    );
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      assetDirectory: "media/images",
+    });
+  });
+
+  test("does not allow saving asset settings when the current server settings cannot be loaded", async () => {
+    const updateSettings = vi.fn();
+    render(
+      <App
+        api={createApi({
+          getSettings: async () => {
+            throw new Error("offline");
+          },
+          updateSettings,
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    const dialog = screen.getByRole("dialog", { name: "設定" });
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(
+        "設定を読み込めませんでした。接続を確認して開き直してください。",
+      ),
+    );
+    expect(within(dialog).getByRole("button", { name: "保存" })).toBeDisabled();
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  test("fetches fresh attachment settings for each batch, creates ancestors, and stops on a settings failure", async () => {
+    const getSettings = vi
+      .fn()
+      .mockResolvedValueOnce({ assetDirectory: "media/images" })
+      .mockResolvedValueOnce({ assetDirectory: "archive/assets" })
+      .mockRejectedValueOnce(new Error("offline"));
+    const directories: string[] = [];
+    const uploadFile = vi.fn(async (request) =>
+      operationResult(request.operationId, "upload", request.path),
+    );
+    render(
+      <App
+        api={createApi({
+          getSettings,
+          createDirectory: async (request) => {
+            directories.push(request.path);
+            return operationResult(
+              request.operationId,
+              "create_directory",
+              request.path,
+            );
+          },
+          uploadFile,
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["first"], "first.txt")] },
+    });
+    await waitFor(() =>
+      expect(view.state.doc.toString()).toContain(
+        "[first.txt](../media/images/first.txt)",
+      ),
+    );
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["second"], "second.txt")] },
+    });
+    await waitFor(() =>
+      expect(view.state.doc.toString()).toContain(
+        "[second.txt](../archive/assets/second.txt)",
+      ),
+    );
+    expect(directories).toEqual([
+      "media",
+      "media/images",
+      "archive",
+      "archive/assets",
+    ]);
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["third"], "third.txt")] },
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText("ファイルを添付できませんでした。"),
+      ).toBeVisible(),
+    );
+    expect(getSettings).toHaveBeenCalledTimes(3);
+    expect(uploadFile).toHaveBeenCalledTimes(2);
+    expect(view.state.doc.toString()).not.toContain("third.txt");
+  });
+
   test("creates the default asset directory, uploads picker files, and inserts relative markup", async () => {
     const created: Parameters<BrowserApi["createDirectory"]>[0][] = [];
     const uploads: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0][] = [];

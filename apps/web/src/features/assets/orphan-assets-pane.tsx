@@ -50,7 +50,9 @@ export function OrphanAssetsPane({
         </button>
       </div>
       <p className="pane-description">
-        Markdown・HTML・CSSに最後のスキャン時点で参照がない_assets配下の候補です。Trashの直前にも再確認します。
+        既定の _assets と、設定した添付先（変更前のものも含む）の候補です。
+        最後のスキャン時点で Markdown・HTML・CSS
+        から参照がないファイルを表示します。Trash の直前にも再確認します。
       </p>
       {analysisComplete === null ? (
         <p>未参照アセットを判定中です。</p>

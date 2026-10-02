@@ -1311,6 +1311,29 @@
           "targetOperationId"
         ]
       },
+      "ServerSettings": {
+        "type": "object",
+        "properties": {
+          "assetDirectory": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "assetDirectory"
+        ]
+      },
+      "SettingsError": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ]
+      },
       "LivenessResponse": {
         "type": "object",
         "properties": {
@@ -3156,6 +3179,106 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Server settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerSettings"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected settings failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerSettings"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Server settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid asset directory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Mutation origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected settings failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
                 }
               }
             }

@@ -4,6 +4,7 @@ import {
   getApiV1ReferenceIndex,
   getApiV1References,
   getApiV1ScanStatus,
+  getApiV1Settings,
   getApiV1Trash,
   getApiV1Tree,
   postApiV1OperationsCreateDirectory,
@@ -22,6 +23,7 @@ import {
   postApiV1OperationsUndo,
   postApiV1OperationsUpload,
   postApiV1Scan,
+  putApiV1Settings,
 } from "./generated";
 
 export class ApiError extends Error {
@@ -69,6 +71,10 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 };
 
 export const browserApi: BrowserApi = {
+  getSettings: async () =>
+    unwrap(await getApiV1Settings(sameOrigin, networkFetch), 200),
+  updateSettings: async (settings) =>
+    unwrap(await putApiV1Settings(settings, sameOrigin, networkFetch), 200),
   getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),
   readFile: async (path) =>
     unwrap(await getApiV1Files({ path }, sameOrigin, networkFetch), 200),

@@ -76,6 +76,12 @@ select:focus-visible,
   gap: 0.5rem;
 }
 
+.app-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .workspace-layout {
   --explorer-column: var(--explorer-width, 280px);
   --toc-column: var(--toc-width, 256px);

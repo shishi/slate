@@ -2,6 +2,98 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("uses shared nested attachment settings for picker, drop, and paste while retaining reuse and numbering", async ({
+  page,
+}) => {
+  await page.goto("/");
+  try {
+    await page.getByRole("button", { name: "設定", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "設定" });
+    await expect(settings.getByLabel("添付先ディレクトリー")).toHaveValue(
+      "_assets",
+    );
+    await settings
+      .getByLabel("添付先ディレクトリー")
+      .fill("media/picker-assets");
+    await settings.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(settings.getByText("設定を保存しました。")).toBeVisible();
+    await settings.getByRole("button", { name: "閉じる", exact: true }).click();
+    await page.reload();
+    await page.getByRole("button", { name: "設定", exact: true }).click();
+    await expect(settings.getByLabel("添付先ディレクトリー")).toHaveValue(
+      "media/picker-assets",
+    );
+    await expect(settings.getByLabel("添付先ディレクトリー")).toBeFocused();
+    await settings.getByLabel("添付先ディレクトリー").press("Escape");
+    await expect(settings).not.toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "設定", exact: true }),
+    ).toBeFocused();
+    await page.getByRole("treeitem", { name: "attachment.md" }).press("Enter");
+    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    await page.getByLabel("添付ファイルを選択").setInputFiles({
+      name: "configured-picker.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("configured picker"),
+    });
+    await expect(editor).toContainText(
+      "[configured-picker.txt](media/picker-assets/configured-picker.txt)",
+    );
+
+    const changed = await page.request.put("/api/v1/settings", {
+      data: { assetDirectory: "media/next-assets" },
+    });
+    expect(changed.ok()).toBe(true);
+    await editor.evaluate((element) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(
+        new File(["configured drop"], "configured-drop.txt", {
+          type: "text/plain",
+        }),
+      );
+      element.dispatchEvent(
+        new DragEvent("drop", { bubbles: true, dataTransfer: transfer }),
+      );
+    });
+    await expect(editor).toContainText(
+      "[configured-drop.txt](media/next-assets/configured-drop.txt)",
+    );
+    await page.getByLabel("添付ファイルを選択").setInputFiles({
+      name: "configured-reused.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("configured drop"),
+    });
+    await expect(editor).toContainText(
+      "[configured-reused.txt](media/next-assets/configured-drop.txt)",
+    );
+    await editor.evaluate((element) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(
+        new File(["configured collision"], "configured-drop.txt", {
+          type: "text/plain",
+        }),
+      );
+      element.dispatchEvent(
+        new ClipboardEvent("paste", { bubbles: true, clipboardData: transfer }),
+      );
+    });
+    await expect(editor).toContainText(
+      "[configured-drop.txt](media/next-assets/configured-drop-2.txt)",
+    );
+    await expect(editor).toContainText(
+      "[configured-picker.txt](media/picker-assets/configured-picker.txt)",
+    );
+    await expect(
+      page.getByRole("treeitem", { name: "configured-drop-2.txt" }),
+    ).toBeVisible();
+  } finally {
+    const restored = await page.request.put("/api/v1/settings", {
+      data: { assetDirectory: "_assets" },
+    });
+    expect(restored.ok()).toBe(true);
+  }
+});
+
 test("uploads arbitrary attachments, previews an image, and opens an attached PDF", async ({
   page,
 }) => {

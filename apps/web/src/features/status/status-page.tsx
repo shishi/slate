@@ -31,6 +31,11 @@ const available: readonly Capability[] = [
     description: "隠しファイルを既定表示し、端末設定で非表示にする",
   },
   {
+    label: "shared attachment directory",
+    description:
+      "Vault相対の添付先を全端末で共有し、次の添付から適用。既存アセットは移動せず、使用済み添付先も未参照検出の対象に保持する",
+  },
+  {
     label: "periodic external-change scan",
     description:
       "監視が取りこぼした新規・変更ファイルを走査完了後60秒間隔で検出し、同じリビジョンは重複記録しない",
@@ -156,7 +161,7 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "online attachments",
     description:
-      "_assets 固定で、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
+      "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
   },
   {
     label: "orphan asset detection",
@@ -201,7 +206,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "asset management and attachments",
-    description: "設定可能なアセット配置、OS共有、オフライン添付",
+    description: "OS共有、オフライン添付",
   },
   { label: "full-text bigram search", description: "bigram による全文検索" },
   {

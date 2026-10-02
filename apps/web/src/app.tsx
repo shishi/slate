@@ -28,6 +28,7 @@ import type {
   RestoreTrashRequest,
   SaveTextRequest,
   ScanStatusResponse,
+  ServerSettings,
   TrashEntryRequest,
   TrashListResponse,
   UndoOperationRequest,
@@ -52,6 +53,7 @@ import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { MarkdownProperties } from "./features/properties/markdown-properties";
 import { DocumentReferencesPane } from "./features/references/document-references-pane";
+import { AssetSettings } from "./features/settings/asset-settings";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
 import { FileInfoViewer, MediaViewer } from "./features/viewers/media-viewer";
@@ -102,6 +104,8 @@ import type {
 } from "./sync/sync-provider";
 
 export type BrowserApi = {
+  getSettings?: () => Promise<ServerSettings>;
+  updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
   getTree: () => Promise<VaultTreeResponse>;
   readFile: (path: string) => Promise<VaultFileResponse>;
   getScanStatus: () => Promise<ScanStatusResponse>;
@@ -542,6 +546,7 @@ export function App({
   const [referencesLoading, setReferencesLoading] = useState(false);
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
   const [movePreview, setMovePreview] = useState<MovePreviewResponse | null>(
     null,
@@ -606,7 +611,6 @@ export function App({
   const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
   const switcherTriggerRef = useRef<HTMLElement | null>(null);
-  const assetDirectoryPromiseRef = useRef<Promise<void> | null>(null);
   const attachmentBusyRef = useRef(0);
   const fileMutationBusyRef = useRef(0);
   const operationSubmittingRef = useRef(false);
@@ -814,39 +818,40 @@ export function App({
     void loadDocumentReferences(path);
   }, [document?.path, loadDocumentReferences, rightPaneView, scan]);
 
-  const ensureAssetDirectory = useCallback(async () => {
-    if (
-      tree.entries.some(
-        (entry) => entry.type === "directory" && entry.path === "_assets",
-      )
-    ) {
-      return;
-    }
-    if (!assetDirectoryPromiseRef.current) {
-      assetDirectoryPromiseRef.current = (async () => {
-        try {
-          await api.createDirectory({
-            ...audit,
-            operationId: operationId(),
-            path: "_assets",
-          });
-        } catch (creationError) {
-          const refreshed = await api.getTree();
-          setTree(refreshed);
-          if (
-            !refreshed.entries.some(
-              (entry) => entry.type === "directory" && entry.path === "_assets",
-            )
-          ) {
-            throw creationError;
+  const ensureAssetDirectory = useCallback(
+    async (directory: string) => {
+      let entries = tree.entries;
+      const segments = directory.split("/");
+      for (let depth = 1; depth <= segments.length; depth += 1) {
+        const path = segments.slice(0, depth).join("/");
+        if (
+          !entries.some(
+            (entry) => entry.type === "directory" && entry.path === path,
+          )
+        ) {
+          try {
+            await api.createDirectory({
+              ...audit,
+              operationId: operationId(),
+              path,
+            });
+          } catch (creationError) {
+            const refreshed = await api.getTree();
+            setTree(refreshed);
+            entries = refreshed.entries;
+            if (
+              !entries.some(
+                (entry) => entry.type === "directory" && entry.path === path,
+              )
+            ) {
+              throw creationError;
+            }
           }
         }
-      })().finally(() => {
-        assetDirectoryPromiseRef.current = null;
-      });
-    }
-    await assetDirectoryPromiseRef.current;
-  }, [api, tree.entries]);
+      }
+    },
+    [api, tree.entries],
+  );
 
   useEffect(() => {
     let active = true;
@@ -3099,7 +3104,10 @@ export function App({
       }
       attachmentBusyRef.current += 1;
       try {
-        await ensureAssetDirectory();
+        const { assetDirectory } = api.getSettings
+          ? await api.getSettings()
+          : { assetDirectory: "_assets" };
+        await ensureAssetDirectory(assetDirectory);
         const uploaded = [];
         let failed = 0;
         for (const file of files) {
@@ -3107,7 +3115,7 @@ export function App({
             const result = await api.uploadFile({
               ...audit,
               operationId: operationId(),
-              path: `_assets/${safeAttachmentName(file.name)}`,
+              path: `${assetDirectory}/${safeAttachmentName(file.name)}`,
               content: file,
             });
             uploaded.push({
@@ -3367,7 +3375,13 @@ export function App({
         return;
       }
       event.preventDefault();
-      if (event.isComposing || event.repeat || switcherMode || operation)
+      if (
+        event.isComposing ||
+        event.repeat ||
+        switcherMode ||
+        operation ||
+        settingsOpen
+      )
         return;
       if (key === "p") {
         openSwitcher("commands");
@@ -3390,6 +3404,7 @@ export function App({
     openSwitcher,
     operation,
     safePreviewAvailable,
+    settingsOpen,
     switcherMode,
     toggleSourcePreview,
   ]);
@@ -3507,23 +3522,31 @@ export function App({
     <div className="app-shell">
       <header className="app-header">
         <h1>Slate</h1>
-        <nav aria-label="モバイルパネル">
-          <button
-            onClick={() => setExplorerOpen((open) => !open)}
-            type="button"
-          >
-            Explorerを開く
+        <div className="app-header-actions">
+          <nav aria-label="モバイルパネル">
+            <button
+              onClick={() => setExplorerOpen((open) => !open)}
+              type="button"
+            >
+              Explorerを開く
+            </button>
+            <button
+              aria-controls="right-pane-panel"
+              aria-expanded={tocOpen}
+              onClick={() => setTocOpen((open) => !open)}
+              type="button"
+            >
+              {tocOpen ? "右ペインを閉じる" : "右ペインを開く"}
+            </button>
+          </nav>
+          <button onClick={() => setSettingsOpen(true)} type="button">
+            設定
           </button>
-          <button
-            aria-controls="right-pane-panel"
-            aria-expanded={tocOpen}
-            onClick={() => setTocOpen((open) => !open)}
-            type="button"
-          >
-            {tocOpen ? "右ペインを閉じる" : "右ペインを開く"}
-          </button>
-        </nav>
+        </div>
       </header>
+      {settingsOpen ? (
+        <AssetSettings api={api} onClose={() => setSettingsOpen(false)} />
+      ) : null}
       {switcherMode === "commands" ? (
         <CommandSwitcher
           items={commandItems}

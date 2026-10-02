@@ -13,6 +13,7 @@ const available = [
   "Explorer clipboard and uploads",
   "Explorer batch operations",
   "hidden-file default setting",
+  "shared attachment directory",
   "periodic external-change scan",
   "Source editing",
   "extended syntax highlighting",

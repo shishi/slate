@@ -58,7 +58,12 @@ type Candidate = {
 };
 type Listener = (state: ScanState) => void;
 type ScannerOptions = {
-  ledger?: Pick<Ledger, "recordAssetReferences" | "listAssetReferenceHistory">;
+  ledger?: Pick<
+    Ledger,
+    | "recordAssetReferences"
+    | "listAssetReferenceHistory"
+    | "listAssetDirectories"
+  >;
   now?: () => string;
 };
 
@@ -184,6 +189,11 @@ export class VaultScanner {
     this.documentReferenceAnalysisComplete = false;
     this.publish();
     try {
+      const assetDirectories = this.options.ledger?.listAssetDirectories() ?? [
+        "_assets",
+      ];
+      const isAssetPath = (path: string) =>
+        assetDirectories.some((directory) => path.startsWith(`${directory}/`));
       this.referenceTraversalComplete = true;
       const candidates = await this.collectCandidates();
       let referenceAnalysisComplete = this.referenceTraversalComplete;
@@ -272,6 +282,7 @@ export class VaultScanner {
         referenceSources,
         existingPaths,
         observedAt,
+        isAssetPath,
       );
       try {
         this.options.ledger?.recordAssetReferences(references, observedAt);
@@ -286,7 +297,7 @@ export class VaultScanner {
             .filter(
               (candidate) =>
                 !candidate.symlink &&
-                candidate.path.startsWith("_assets/") &&
+                isAssetPath(candidate.path) &&
                 !referencedAssets.has(candidate.path),
             )
             .map((candidate) => ({
@@ -333,11 +344,12 @@ export class VaultScanner {
     }[],
     existingPaths: ReadonlySet<string>,
     observedAt: string,
+    isAssetPath: (path: string) => boolean,
   ): AssetReference[] {
     const references = new Map<string, AssetReference>();
     for (const source of sources) {
       for (const assetPath of resolveVaultReferences(source, existingPaths)) {
-        if (!assetPath.startsWith("_assets/")) continue;
+        if (!isAssetPath(assetPath)) continue;
         const reference = {
           assetPath,
           sourcePath: source.path,
