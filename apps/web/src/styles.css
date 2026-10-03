@@ -1503,6 +1503,21 @@ select:focus-visible,
   background: #0009;
 }
 
+.asset-settings-dialog {
+  max-block-size: calc(100dvh - 2rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.asset-settings-dialog > *,
+.asset-settings-dialog input {
+  min-inline-size: 0;
+}
+
+.storage-overview-files {
+  padding-inline-start: 1.25rem;
+}
+
 .operation-dialog label {
   display: grid;
   gap: 0.5rem;

@@ -1,12 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BrowserApi } from "../../app";
+import type { StorageOverview } from "../../sync/sync-engine";
 
 export function AssetSettings({
   api,
   onClose,
+  readStorageOverview,
 }: {
   api: BrowserApi;
   onClose: () => void;
+  readStorageOverview?: () => Promise<StorageOverview>;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
@@ -15,6 +18,35 @@ export function AssetSettings({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [storageOverview, setStorageOverview] =
+    useState<StorageOverview | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [storageRead, setStorageRead] = useState(0);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: storageRead requests a fresh snapshot on explicit refresh.
+  useEffect(() => {
+    if (!readStorageOverview) return;
+    let active = true;
+    setStorageLoading(true);
+    setStorageError(null);
+    void readStorageOverview()
+      .then((overview) => {
+        if (active) setStorageOverview(overview);
+      })
+      .catch(() => {
+        if (active)
+          setStorageError(
+            "端末のストレージ情報を読み込めませんでした。表示を更新して再試行してください。",
+          );
+      })
+      .finally(() => {
+        if (active) setStorageLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [readStorageOverview, storageRead]);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -73,7 +105,7 @@ export function AssetSettings({
   return (
     <dialog
       aria-labelledby="asset-settings-title"
-      className="operation-dialog"
+      className="operation-dialog asset-settings-dialog"
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -84,6 +116,84 @@ export function AssetSettings({
       <p>
         添付先はサーバー共通で、すべての端末に適用されます。画面レイアウトは端末ごとに保存されます。
       </p>
+      <section aria-labelledby="local-storage-title">
+        <h3 id="local-storage-title">この端末のストレージ</h3>
+        <p>
+          使用量と容量は、このサイト全体のブラウザ保存領域の概算です。サーバーの
+          Vault 使用量ではありません。
+        </p>
+        <p>
+          永続化が許可されても、ブラウザのデータ消去でオフライン用データが失われることがあります。
+        </p>
+        {storageOverview ? (
+          <>
+            <p>
+              使用量:{" "}
+              {storageOverview.estimate?.usage === undefined ? (
+                "取得不可"
+              ) : (
+                <span>
+                  {storageOverview.estimate.usage.toLocaleString("ja-JP")}{" "}
+                  バイト
+                </span>
+              )}
+            </p>
+            <p>
+              容量:{" "}
+              {storageOverview.estimate?.quota === undefined ? (
+                "取得不可"
+              ) : (
+                <span>
+                  {storageOverview.estimate.quota.toLocaleString("ja-JP")}{" "}
+                  バイト
+                </span>
+              )}
+            </p>
+            <p>
+              永続化:{" "}
+              {storageOverview.persistentStorage === null
+                ? "確認不可"
+                : storageOverview.persistentStorage
+                  ? "許可済み"
+                  : "未許可"}
+            </p>
+            <h4>オンライン限定ファイル</h4>
+            {storageOverview.onlineOnlyFiles.length === 0 ? (
+              <p>オンライン限定ファイルはありません。</p>
+            ) : (
+              <ul className="storage-overview-files">
+                {storageOverview.onlineOnlyFiles.map((file) => (
+                  <li key={file.path}>
+                    <span>{file.path}</span> —{" "}
+                    {file.size.toLocaleString("ja-JP")} バイト —{" "}
+                    <span>
+                      {file.cacheExclusion === "lru"
+                        ? "容量不足で古く使っていない複製を除外"
+                        : file.cacheExclusion === "quota"
+                          ? "初期複製時の容量不足"
+                          : "理由の記録なし"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        ) : null}
+        {storageLoading ? (
+          <p role="status">端末のストレージ情報を読み込んでいます。</p>
+        ) : null}
+        {storageError ? <p role="alert">{storageError}</p> : null}
+        {!readStorageOverview ? (
+          <p>端末のストレージ情報は取得できません。</p>
+        ) : null}
+        <button
+          disabled={!readStorageOverview || storageLoading}
+          onClick={() => setStorageRead((current) => current + 1)}
+          type="button"
+        >
+          表示を更新
+        </button>
+      </section>
       <form
         onSubmit={(event) => {
           event.preventDefault();

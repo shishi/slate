@@ -117,6 +117,14 @@ export type SyncEngineOptions = {
   mutationGate?: BrowserMutationGate;
 };
 
+export type StorageOverview = {
+  estimate?: StorageEstimate;
+  persistentStorage: boolean | null;
+  onlineOnlyFiles: Array<
+    Pick<ReplicaRecord, "path" | "size" | "cacheExclusion">
+  >;
+};
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const synchronizationLockName = "slate-browser-sync";
@@ -374,6 +382,36 @@ export class SyncEngine {
     return {
       ...this.#state,
       conflicts: this.#state.conflicts.map((conflict) => ({ ...conflict })),
+    };
+  }
+
+  async getStorageOverview(): Promise<StorageOverview> {
+    const onlineOnlyFiles = (await this.#database.getAll("replica"))
+      .filter(
+        (entry) =>
+          entry.onlineOnly &&
+          (entry.entryType === "file" ||
+            (entry.entryType === undefined && entry.kind !== "metadata")),
+      )
+      .sort((left, right) => left.path.localeCompare(right.path))
+      .map(({ path, size, cacheExclusion }) => ({
+        path,
+        size,
+        cacheExclusion,
+      }));
+    let estimate: StorageEstimate | undefined;
+    try {
+      estimate =
+        typeof navigator === "undefined"
+          ? undefined
+          : await navigator.storage?.estimate?.();
+    } catch {
+      // A native estimate is optional; the local replica remains readable.
+    }
+    return {
+      estimate,
+      persistentStorage: this.#state.persistentStorage,
+      onlineOnlyFiles,
     };
   }
 
@@ -971,7 +1009,11 @@ export class SyncEngine {
     for (const entry of candidates) {
       if (freed >= bytesToFree) break;
       await this.#vault.remove(entry.path);
-      await this.#database.put("replica", { ...entry, onlineOnly: true });
+      await this.#database.put("replica", {
+        ...entry,
+        onlineOnly: true,
+        cacheExclusion: "lru",
+      });
       evicted.push(entry.path);
       freed += entry.size;
     }
@@ -1022,6 +1064,7 @@ export class SyncEngine {
                 synced: true,
                 lastAccessed: Date.now(),
                 onlineOnly: true,
+                cacheExclusion: "quota",
               });
               return;
             }

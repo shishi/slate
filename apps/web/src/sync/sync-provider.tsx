@@ -46,6 +46,7 @@ import {
   type OperationSynchronizationOutcome,
   type RemoteEntry,
   type SaveResult,
+  type StorageOverview,
   SyncEngine,
   type SyncState,
   type SyncTransport,
@@ -57,6 +58,7 @@ export type SyncServices = {
   draftStatus: DraftStatus | null;
   enqueueDraft: (snapshot: DraftSnapshot) => Promise<void>;
   flushDrafts: () => Promise<void>;
+  readStorageOverview: () => Promise<StorageOverview>;
   staleRecoveries: StaleMutationRecovery[];
   recoverStaleMutation: (
     request: RecoverStaleMutationRequest,
@@ -697,6 +699,9 @@ async function cacheTree(
       synced: current?.synced ?? true,
       lastAccessed: current?.lastAccessed ?? Date.now(),
       onlineOnly: current?.onlineOnly ?? entry.type === "file",
+      ...(current?.cacheExclusion
+        ? { cacheExclusion: current.cacheExclusion }
+        : {}),
       entryType: entry.type,
       hidden: entry.hidden,
       updatedAt: entry.updatedAt,
@@ -1223,6 +1228,12 @@ async function cacheFile(
     synced: true,
     lastAccessed: Date.now(),
     onlineOnly: content === undefined,
+    ...(content === undefined &&
+    current?.onlineOnly &&
+    current.revision === file.revision &&
+    current.cacheExclusion
+      ? { cacheExclusion: current.cacheExclusion }
+      : {}),
     entryType: "file",
     hidden:
       current?.hidden ?? path.split("/").some((part) => part.startsWith(".")),
@@ -1961,6 +1972,7 @@ export function SyncProvider({
         staleRecoveries: [],
         enqueueDraft: (snapshot) => queue.enqueue(snapshot),
         flushDrafts: () => queue.flush(),
+        readStorageOverview: () => engine.getStorageOverview(),
         discardStaleMutation: retireStaleClaim,
         recoverStaleMutation: async ({
           claimId,

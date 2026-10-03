@@ -16,6 +16,7 @@ export type ReplicaRecord = {
   synced: boolean;
   lastAccessed: number;
   onlineOnly: boolean;
+  cacheExclusion?: "lru" | "quota";
   entryType?: "directory" | "file";
   hidden?: boolean;
   updatedAt?: string;

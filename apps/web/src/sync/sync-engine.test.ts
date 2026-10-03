@@ -2535,6 +2535,7 @@ describe("SyncEngine", () => {
     expect(await vault.list()).toEqual(["note.md", "pending.png"]);
     expect(await database?.get("replica", "old.png")).toMatchObject({
       onlineOnly: true,
+      cacheExclusion: "lru",
     });
   });
 
@@ -2625,6 +2626,7 @@ describe("SyncEngine", () => {
     ]);
     expect(await database.get("replica", "old.bin")).toMatchObject({
       onlineOnly: true,
+      cacheExclusion: "lru",
     });
     expect(await database.get("replica", "new.bin")).toMatchObject({
       onlineOnly: false,
@@ -2672,11 +2674,80 @@ describe("SyncEngine", () => {
     expect(await database?.get("replica", "image.bin")).toMatchObject({
       revision: "image-1",
       onlineOnly: true,
+      cacheExclusion: "quota",
     });
     expect(await database?.get("replica", "archive.dat")).toMatchObject({
       revision: "archive-1",
       onlineOnly: true,
+      cacheExclusion: "quota",
     });
+  });
+
+  test("reads a local storage snapshot while retaining file information without native estimates", async () => {
+    const { engine } = await createEngine({});
+    await engine.initialize();
+    const entries = [
+      {
+        path: "z.bin",
+        kind: "binary" as const,
+        cacheExclusion: "lru" as const,
+      },
+      { path: "a.dat", kind: "other" as const },
+      {
+        path: "metadata.png",
+        kind: "metadata" as const,
+        entryType: "file" as const,
+      },
+      {
+        path: "directory",
+        kind: "metadata" as const,
+        entryType: "directory" as const,
+      },
+      { path: "legacy-metadata", kind: "metadata" as const },
+    ];
+    for (const entry of entries) {
+      await database?.put("replica", {
+        revision: "one",
+        size: 42,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: true,
+        ...entry,
+      });
+    }
+    await database?.put("replica", {
+      path: "cached.png",
+      kind: "binary",
+      revision: "one",
+      size: 42,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      cacheExclusion: "lru",
+    });
+    const estimate = vi.fn().mockResolvedValue({ usage: 100, quota: 1000 });
+    vi.stubGlobal("navigator", { storage: { estimate } });
+    const snapshot = await engine.getStorageOverview();
+    expect(snapshot).toEqual({
+      estimate: { usage: 100, quota: 1000 },
+      persistentStorage: true,
+      onlineOnlyFiles: [
+        { path: "a.dat", size: 42, cacheExclusion: undefined },
+        { path: "metadata.png", size: 42, cacheExclusion: undefined },
+        { path: "z.bin", size: 42, cacheExclusion: "lru" },
+      ],
+    });
+    estimate.mockRejectedValueOnce(new Error("unavailable"));
+    expect(await engine.getStorageOverview()).toEqual({
+      ...snapshot,
+      estimate: undefined,
+    });
+    vi.stubGlobal("navigator", {});
+    expect(await engine.getStorageOverview()).toEqual({
+      ...snapshot,
+      estimate: undefined,
+    });
+    expect(await database?.getAll("replica")).toHaveLength(6);
   });
 
   test("surfaces quota failure without marking supported text synchronized", async () => {

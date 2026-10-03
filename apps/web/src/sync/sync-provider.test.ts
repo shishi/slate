@@ -3283,9 +3283,32 @@ describe("createOfflineApi", () => {
   test("prunes unneeded legacy replicas while retaining remote and protected ancestors", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
+    let file: Awaited<ReturnType<BrowserApi["readFile"]>> = {
+      kind: "binary",
+      revision: "excluded-1",
+      size: 6,
+    };
+    await database.put("replica", {
+      path: "excluded.png",
+      kind: "binary",
+      revision: "excluded-1",
+      size: 6,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: true,
+      entryType: "file",
+      cacheExclusion: "lru",
+    });
     const remote = {
+      readFile: async () => file,
       getTree: async () => ({
         entries: [
+          {
+            path: "excluded.png",
+            type: "file" as const,
+            hidden: false,
+            size: 6,
+          },
           {
             path: "remote-parent/day.md",
             type: "file" as const,
@@ -3350,6 +3373,38 @@ describe("createOfflineApi", () => {
     expect(await vault.read("remote-parent")).toBeDefined();
     expect(await database.get("replica", "protected-parent")).toBeDefined();
     expect(await vault.read("protected-parent")).toBeDefined();
+    expect(await database.get("replica", "excluded.png")).toMatchObject({
+      cacheExclusion: "lru",
+    });
+    await api.readFile("excluded.png");
+    expect(await database.get("replica", "excluded.png")).toMatchObject({
+      onlineOnly: true,
+      cacheExclusion: "lru",
+    });
+    file = { ...file, revision: "excluded-2" };
+    await api.readFile("excluded.png");
+    expect(await database.get("replica", "excluded.png")).not.toHaveProperty(
+      "cacheExclusion",
+    );
+    const excluded = await database.get("replica", "excluded.png");
+    if (!excluded) throw new Error("excluded replica missing");
+    await database.put("replica", {
+      ...excluded,
+      cacheExclusion: "quota",
+    });
+    file = {
+      kind: "text",
+      revision: "excluded-2",
+      size: 6,
+      content: "cached",
+    };
+    await api.readFile("excluded.png");
+    expect(await database.get("replica", "excluded.png")).toMatchObject({
+      onlineOnly: false,
+    });
+    expect(await database.get("replica", "excluded.png")).not.toHaveProperty(
+      "cacheExclusion",
+    );
   });
 
   test("keeps a renamed cached file available offline and removes the old path", async () => {

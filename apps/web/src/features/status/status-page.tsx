@@ -160,6 +160,11 @@ const availableWithLimitations: readonly Capability[] = [
       "OPFS 対応ブラウザーでは OPFS を使い、非対応ブラウザーでは IndexedDB へフォールバックする",
   },
   {
+    label: "replica priority and storage UI",
+    description:
+      "設定から端末の概算使用量・容量、永続化許可、オンライン限定ファイルと容量不足の除外理由を確認。初期複製はテキスト、画像・PDF、その他バイナリーの順。容量が取得できないブラウザーでも一覧を表示する",
+  },
+  {
     label: "online attachments",
     description:
       "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
@@ -243,11 +248,6 @@ const planned: readonly Capability[] = [
   {
     label: "full offline mutations",
     description: "オフラインでの構造変更と添付",
-  },
-  {
-    label: "replica priority and storage UI",
-    description:
-      "容量使用量、オンライン限定のファイル、容量不足で除外したファイルの確認画面",
   },
   {
     label: "multi-device merge",

@@ -556,6 +556,7 @@ export function App({
             | "discardStaleMutation"
             | "draftStatus"
             | "recoverStaleMutation"
+            | "readStorageOverview"
             | "resolveConflict"
             | "staleRecoveries"
             | "state"
@@ -3728,7 +3729,11 @@ export function App({
         </div>
       </header>
       {settingsOpen ? (
-        <AssetSettings api={api} onClose={() => setSettingsOpen(false)} />
+        <AssetSettings
+          api={api}
+          readStorageOverview={sync?.readStorageOverview}
+          onClose={() => setSettingsOpen(false)}
+        />
       ) : null}
       {switcherMode === "commands" ? (
         <CommandSwitcher

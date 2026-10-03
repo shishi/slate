@@ -585,6 +585,68 @@ describe("App", () => {
     expect(updateSettings).not.toHaveBeenCalled();
   });
 
+  test("shows and refreshes local storage independently of offline shared settings", async () => {
+    const readStorageOverview = vi
+      .fn()
+      .mockResolvedValueOnce({
+        estimate: { usage: 100, quota: 1000 },
+        persistentStorage: true,
+        onlineOnlyFiles: [
+          { path: "old.png", size: 4, cacheExclusion: "lru" },
+          { path: "large.dat", size: 9, cacheExclusion: "quota" },
+          { path: "legacy.png", size: 3 },
+        ],
+      })
+      .mockResolvedValueOnce({
+        persistentStorage: false,
+        onlineOnlyFiles: [
+          { path: "large.dat", size: 9, cacheExclusion: "quota" },
+        ],
+      });
+    render(
+      <App
+        api={createApi({
+          getSettings: async () => {
+            throw new Error("offline");
+          },
+        })}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          readStorageOverview,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    const dialog = screen.getByRole("dialog", { name: "設定" });
+    await waitFor(() =>
+      expect(within(dialog).getByText("100 バイト")).toBeVisible(),
+    );
+    expect(within(dialog).getByText("1,000 バイト")).toBeVisible();
+    expect(within(dialog).getByText("永続化: 許可済み")).toBeVisible();
+    expect(within(dialog).getByText("old.png")).toBeVisible();
+    expect(
+      within(dialog).getByText("容量不足で古く使っていない複製を除外"),
+    ).toBeVisible();
+    expect(within(dialog).getByText("初期複製時の容量不足")).toBeVisible();
+    expect(within(dialog).getByText("理由の記録なし")).toBeVisible();
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "設定を読み込めませんでした",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "表示を更新" }));
+    await waitFor(() =>
+      expect(within(dialog).queryByText("old.png")).toBeNull(),
+    );
+    expect(within(dialog).getByText("使用量: 取得不可")).toBeVisible();
+    expect(within(dialog).getByText("容量: 取得不可")).toBeVisible();
+    expect(within(dialog).getByText("large.dat")).toBeVisible();
+    expect(within(dialog).getByText("永続化: 未許可")).toBeVisible();
+    expect(readStorageOverview).toHaveBeenCalledTimes(2);
+    fireEvent.click(within(dialog).getByRole("button", { name: "閉じる" }));
+    expect(screen.queryByRole("dialog", { name: "設定" })).toBeNull();
+  });
+
   test("fetches fresh attachment settings for each batch, creates ancestors, and stops on a settings failure", async () => {
     const getSettings = vi
       .fn()
@@ -6532,7 +6594,9 @@ describe("App", () => {
       "_assets/confirmed-late.png を物理削除せず Trash へ移動します。",
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Trashへ移動する" }),
+    );
 
     await waitFor(() =>
       expect(
