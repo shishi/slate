@@ -1,7 +1,12 @@
 import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
-import { join } from "node:path";
-import { resolveWriteSafePath } from "../domain/path-policy";
+import { basename, dirname, join } from "node:path";
+import { loadConfig, type ServerConfig } from "../config";
+import {
+  resolveWriteSafePath,
+  resolveWriteSafeRoot,
+} from "../domain/path-policy";
 import { Ledger } from "../storage/ledger";
 import { assertStateRootOutsideVaultCanonical } from "./change-coordinator";
 
@@ -34,6 +39,7 @@ export async function acquireStateLease(
 export async function openRuntimeLedger(
   vaultRoot: string,
   stateRoot: string,
+  config?: ServerConfig,
 ): Promise<Ledger> {
   await assertStateRootOutsideVaultCanonical(vaultRoot, stateRoot);
   await mkdir(stateRoot, { recursive: true });
@@ -50,7 +56,40 @@ export async function openRuntimeLedger(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
-    return Ledger.open(join(stateRoot, "ledger.sqlite"), release);
+    const databasePath = await resolveWriteSafePath(stateRoot, "ledger.sqlite");
+    let backup: string | undefined;
+    if (Ledger.needsMigration(databasePath)) {
+      const parent = await resolveWriteSafeRoot(
+        join(stateRoot, ".slate-migration-backups"),
+      );
+      await mkdir(parent, { recursive: true, mode: 0o700 });
+      backup = join(parent, randomUUID());
+      const { createBackupWhileLocked } = await import("../backup");
+      await createBackupWhileLocked(
+        config ??
+          loadConfig({
+            ...process.env,
+            SLATE_VAULT_ROOT: vaultRoot,
+            SLATE_STATE_ROOT: stateRoot,
+          }),
+        backup,
+      );
+    }
+    try {
+      return Ledger.open(databasePath, release);
+    } catch (error) {
+      if (!backup) throw error;
+      const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+      const cli = process.argv[1]?.endsWith(".js")
+        ? join(dirname(process.argv[1]), "backup-cli.js")
+        : join(import.meta.dir, "../backup-cli.ts");
+      const restoreVault = join(dirname(backup), `${basename(backup)}-vault`);
+      const restoreState = join(dirname(backup), `${basename(backup)}-state`);
+      throw new Error(
+        `migration_failed: ${error instanceof Error ? error.message : "database_error"}\n移行前バックアップ: ${backup}\n既存データを上書きしない復元: ${quote(process.execPath)} ${quote(cli)} restore --input ${quote(backup)} --vault-root ${quote(restoreVault)} --state-root ${quote(restoreState)} --dry-run\n確認後は --dry-run を外して復元し、元のバージョンで復元先を指定して起動できます。`,
+        { cause: error },
+      );
+    }
   } catch (error) {
     release();
     throw error;

@@ -1,3 +1,5 @@
+export const LEDGER_SCHEMA_VERSION = 1;
+
 export const LEDGER_SCHEMA = `
 CREATE TABLE IF NOT EXISTS operations (
   operation_id TEXT PRIMARY KEY,

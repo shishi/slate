@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { LEDGER_SCHEMA } from "./schema";
+import { LEDGER_SCHEMA, LEDGER_SCHEMA_VERSION } from "./schema";
 
 export type OperationKind =
   | "save"
@@ -160,26 +160,64 @@ export class Ledger {
     private readonly onClose?: () => void,
   ) {}
 
+  static needsMigration(path: string): boolean {
+    if (!existsSync(path)) return false;
+    const database = new Database(path, { readonly: true });
+    try {
+      const version =
+        database
+          .query<{ user_version: number }, []>("PRAGMA user_version")
+          .get()?.user_version ?? 0;
+      if (version > LEDGER_SCHEMA_VERSION)
+        throw new Error("database_version_unsupported");
+      return (
+        version < LEDGER_SCHEMA_VERSION &&
+        !!database
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1",
+          )
+          .get()
+      );
+    } finally {
+      database.close(false);
+    }
+  }
+
   static open(path: string, onClose?: () => void): Ledger {
     mkdirSync(dirname(path), { recursive: true });
     const database = new Database(path, { create: true });
     try {
+      const version =
+        database
+          .query<{ user_version: number }, []>("PRAGMA user_version")
+          .get()?.user_version ?? 0;
+      if (version > LEDGER_SCHEMA_VERSION)
+        throw new Error("database_version_unsupported");
       database.exec("PRAGMA journal_mode = WAL");
       database.exec("PRAGMA synchronous = FULL");
       database.exec("PRAGMA foreign_keys = ON");
-      database.exec(LEDGER_SCHEMA);
-      const operationColumns = database
-        .query<{ name: string }, []>("PRAGMA table_info(operations)")
-        .all();
-      if (
-        !operationColumns.some(
-          (column) => column.name === "request_fingerprint",
-        )
-      ) {
-        database.exec(
-          "ALTER TABLE operations ADD COLUMN request_fingerprint TEXT",
-        );
-      }
+      if (version < LEDGER_SCHEMA_VERSION)
+        database
+          .transaction(() => {
+            // Separate statements surface intermediate SQLite errors before committing DDL.
+            for (const statement of LEDGER_SCHEMA.split(";")) {
+              if (statement.trim()) database.exec(statement);
+            }
+            const operationColumns = database
+              .query<{ name: string }, []>("PRAGMA table_info(operations)")
+              .all();
+            if (
+              !operationColumns.some(
+                (column) => column.name === "request_fingerprint",
+              )
+            ) {
+              database.exec(
+                "ALTER TABLE operations ADD COLUMN request_fingerprint TEXT",
+              );
+            }
+            database.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION}`);
+          })
+          .immediate();
       return new Ledger(database, onClose);
     } catch (error) {
       database.close(false);

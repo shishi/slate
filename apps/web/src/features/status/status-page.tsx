@@ -7,6 +7,11 @@ type Capability = {
 
 const available: readonly Capability[] = [
   {
+    label: "safe database migration",
+    description:
+      "既存 DB の形式更新前に自動バックアップし、DB 移行を単一トランザクションで実行。失敗時はロールバックして起動を中止し、別ディレクトリーへの復元手順を表示",
+  },
+  {
     label: "consistent backup and restore",
     description:
       "停止中の Vault・SQLite・履歴・Trash・設定を manifest と SHA-256 付きで保存。別の未作成ディレクトリーへ dry-run 付きで復元し、中断後は検証して再開",
@@ -257,10 +262,6 @@ const planned: readonly Capability[] = [
   {
     label: "asset management and attachments",
     description: "オフライン添付",
-  },
-  {
-    label: "safe database migration",
-    description: "更新前バックアップと単一トランザクションの DB migration",
   },
   {
     label: "vault-wide property type registry",

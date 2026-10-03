@@ -41,6 +41,7 @@ const excludedState = new Set([
   ".slate-runtime.sqlite-shm",
   restoreMarker,
   ".slate-tmp-restore-marker",
+  ".slate-migration-backups",
   "ledger.sqlite-wal",
   "ledger.sqlite-shm",
   "ledger.sqlite-journal",
@@ -245,12 +246,32 @@ export async function createBackup(
     config.vaultRoot,
     config.stateRoot,
   );
+  const release = await acquireStateLease(
+    await resolveWriteSafeRoot(config.stateRoot),
+  );
+  try {
+    await createBackupWhileLocked(config, output);
+  } finally {
+    release();
+  }
+}
+
+// Runtime migration holds the same lease throughout backup and schema commit.
+export async function createBackupWhileLocked(
+  config: ServerConfig,
+  output: string,
+): Promise<void> {
+  await assertStateRootOutsideVaultCanonical(
+    config.vaultRoot,
+    config.stateRoot,
+  );
   const vaultRoot = await resolveWriteSafeRoot(config.vaultRoot);
   const stateRoot = await resolveWriteSafeRoot(config.stateRoot);
   const destination = await resolveWriteSafeRoot(output);
   separate(vaultRoot, destination);
-  separate(stateRoot, destination);
-  const release = await acquireStateLease(stateRoot);
+  // Internal migration copies live on the persistent state volume and are excluded from snapshots.
+  if (dirname(destination) !== join(stateRoot, ".slate-migration-backups"))
+    separate(stateRoot, destination);
   let stage: string | undefined;
   let database: Database | undefined;
   try {
@@ -327,12 +348,8 @@ export async function createBackup(
     await renameNoReplaceAndSync(stage, destination);
     stage = undefined;
   } finally {
-    try {
-      database?.close(false);
-      if (stage) await rm(stage, { recursive: true, force: true });
-    } finally {
-      release();
-    }
+    database?.close(false);
+    if (stage) await rm(stage, { recursive: true, force: true });
   }
 }
 async function verifyArchive(input: string) {

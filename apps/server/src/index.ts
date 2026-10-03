@@ -16,7 +16,7 @@ let ledger: Ledger | undefined;
 let watcher: VaultWatcher | undefined;
 
 try {
-  ledger = await openRuntimeLedger(config.vaultRoot, config.stateRoot);
+  ledger = await openRuntimeLedger(config.vaultRoot, config.stateRoot, config);
   const coordinator = new ChangeCoordinator({
     vaultRoot: config.vaultRoot,
     stateRoot: config.stateRoot,
