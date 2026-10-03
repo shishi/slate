@@ -594,8 +594,7 @@ export async function copyEntryDurable(
     }) => Promise<Uint8Array | undefined>;
   } = {},
 ): Promise<{ treeRevision?: string }> {
-  const copiedEntries: Array<readonly [string, "directory" | "file", string?]> =
-    [];
+  const copiedEntries: DirectoryTreeSnapshotEntry[] = [];
   const rootIsDirectory = (await lstat(source)).isDirectory();
   const copy = async (
     currentSource: string,
@@ -608,6 +607,8 @@ export async function copyEntryDurable(
       const entry = await readSymlinkEntry(currentSource);
       await symlink(entry.targetBytes, currentDestination);
       if (root) await onRootOwned();
+      if (relativePath)
+        copiedEntries.push([relativePath, "symlink", entry.revision]);
       await syncDirectory(dirname(currentDestination));
       return;
     }
@@ -750,13 +751,14 @@ export async function copyEntryDurable(
 
 export type DirectoryTreeSnapshotEntry = readonly [
   string,
-  "directory" | "file",
+  "directory" | "file" | "symlink",
   string?,
 ];
 
 async function directorySnapshotRevision(
   root: string,
   allowUnsupported: boolean,
+  allowSymlinks = false,
 ): Promise<{
   revision: string;
   unsupported: boolean;
@@ -780,6 +782,13 @@ async function directorySnapshotRevision(
         const absolutePath = join(stableDirectory.path, child.name);
         const status = await lstat(absolutePath);
         if (status.isSymbolicLink()) {
+          if (allowSymlinks) {
+            const entry = await readSymlinkEntry(absolutePath);
+            if (entry.dev !== status.dev || entry.ino !== status.ino)
+              throw new AtomicPathChangedError();
+            entries.push([path, "symlink", entry.revision]);
+            continue;
+          }
           if (!allowUnsupported) throw new VaultError("symlink_unsupported");
           const target = await readlink(absolutePath);
           const current = await lstat(absolutePath);
@@ -848,14 +857,18 @@ async function directorySnapshotRevision(
   };
 }
 
-export async function directoryTreeRevision(root: string): Promise<string> {
-  return (await directorySnapshotRevision(root, false)).revision;
+export async function directoryTreeRevision(
+  root: string,
+  allowSymlinks = false,
+): Promise<string> {
+  return (await directorySnapshotRevision(root, false, allowSymlinks)).revision;
 }
 
 export async function directoryTreeSnapshot(
   root: string,
+  allowSymlinks = false,
 ): Promise<{ revision: string; entries: DirectoryTreeSnapshotEntry[] }> {
-  const snapshot = await directorySnapshotRevision(root, false);
+  const snapshot = await directorySnapshotRevision(root, false, allowSymlinks);
   return {
     revision: snapshot.revision,
     entries: snapshot.entries as DirectoryTreeSnapshotEntry[],
@@ -864,6 +877,11 @@ export async function directoryTreeSnapshot(
 
 export async function trashDirectoryRevision(
   root: string,
+  allowSymlinks = false,
 ): Promise<{ revision: string; unsupported: boolean }> {
-  return directorySnapshotRevision(root, true);
+  const snapshot = await directorySnapshotRevision(root, true, allowSymlinks);
+  // Unsupported special entries retain the journal's legacy trash-tree-v1 hash.
+  return allowSymlinks && snapshot.unsupported
+    ? directorySnapshotRevision(root, true)
+    : snapshot;
 }

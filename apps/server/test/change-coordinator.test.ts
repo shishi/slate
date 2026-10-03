@@ -5426,7 +5426,7 @@ describe("ChangeCoordinator", () => {
         expect.arrayContaining([
           expect.objectContaining({
             trashId: linked.trashId,
-            type: "unsupported",
+            type: "directory",
             revision: expect.any(String),
           }),
           expect.objectContaining({
@@ -5457,27 +5457,54 @@ describe("ChangeCoordinator", () => {
     });
   });
 
-  test("refuses to Trash a directory containing a symlink that could not be restored", async () => {
-    await withCoordinator(async ({ coordinator, vaultRoot }) => {
-      const outside = join(dirname(vaultRoot), "outside-live-target.md");
-      await writeFile(outside, "outside\n");
-      await mkdir(join(vaultRoot, "linked-folder"));
-      await writeFile(join(vaultRoot, "linked-folder", "note.md"), "inside\n");
-      await symlink(outside, join(vaultRoot, "linked-folder", "outside.md"));
+  test.each([false, true])(
+    "trashes and restores linked directories without following targets, copy=%s",
+    async (copy) => {
+      await withCoordinator(
+        async ({ coordinator, vaultRoot, stateRoot }) => {
+          const outside = join(dirname(vaultRoot), "outside-live-target.md");
+          await writeFile(outside, "outside\n");
+          await mkdir(join(vaultRoot, "linked-folder"));
+          await writeFile(
+            join(vaultRoot, "linked-folder", "note.md"),
+            "inside\n",
+          );
+          await symlink(
+            outside,
+            join(vaultRoot, "linked-folder", "outside.md"),
+          );
 
-      await expect(
-        coordinator.trashEntry({
-          operationId: "reject-linked-directory-trash",
-          path: "linked-folder",
-          ...audit,
-        }),
-      ).rejects.toMatchObject({ code: "symlink_unsupported" });
-      expect(
-        await Bun.file(join(vaultRoot, "linked-folder", "note.md")).text(),
-      ).toBe("inside\n");
-      expect(await Bun.file(outside).text()).toBe("outside\n");
-    });
-  });
+          const trashed = await coordinator.trashEntry({
+            operationId: "linked-directory-trash",
+            path: "linked-folder",
+            ...audit,
+          });
+          expect(
+            await readlink(
+              join(stateRoot, "trash", trashed.trashId ?? "", "outside.md"),
+            ),
+          ).toBe(outside);
+          expect((await coordinator.listTrash()).items[0]).toMatchObject({
+            type: "directory",
+            revision: trashed.revision,
+          });
+          await coordinator.undoOperation({
+            operationId: "undo-linked-directory-trash",
+            targetOperationId: trashed.operationId,
+            ...audit,
+          });
+          expect(
+            await Bun.file(join(vaultRoot, "linked-folder", "note.md")).text(),
+          ).toBe("inside\n");
+          expect(
+            await readlink(join(vaultRoot, "linked-folder", "outside.md")),
+          ).toBe(outside);
+          expect(await Bun.file(outside).text()).toBe("outside\n");
+        },
+        { forceTrashCopyFallback: copy, forceRestoreCopyFallback: copy },
+      );
+    },
+  );
 
   test("does not attach consumed Trash metadata to an external replacement using the same id", async () => {
     await withCoordinator(async ({ coordinator, stateRoot, vaultRoot }) => {

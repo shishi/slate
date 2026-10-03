@@ -1700,7 +1700,7 @@ async function entryMatchesRevision(
     return state.revision === revision;
   return (
     state.kind === "directory" &&
-    (await directoryTreeRevision(path)) === revision
+    (await directoryTreeRevision(path, true)) === revision
   );
 }
 
@@ -1875,6 +1875,7 @@ async function recoverTrash(
           expectedTreeRevision:
             source.kind === "directory" ? copiedRevision : undefined,
           expectedSource: identity,
+          treeRevision: (path) => directoryTreeRevision(path, true),
         });
         source = { kind: "missing" };
         tombstoneState = await entryState(tombstone);
@@ -1993,6 +1994,7 @@ async function recoverTrash(
       expectedTreeRevision:
         source.kind === "directory" ? operation.intendedRevision : undefined,
       expectedSource: identity,
+      treeRevision: (path) => directoryTreeRevision(path, true),
     });
   } catch (error) {
     if (
@@ -2074,6 +2076,7 @@ async function recoverRestore(
         expectedTreeRevision:
           source.kind === "directory" ? operation.intendedRevision : undefined,
         expectedSource: identity,
+        treeRevision: (path) => directoryTreeRevision(path, true),
       });
     } catch (error) {
       if (
@@ -2140,6 +2143,7 @@ async function recoverRestore(
         expectedTreeRevision:
           source.kind === "directory" ? operation.intendedRevision : undefined,
         expectedSource: identity,
+        treeRevision: (path) => directoryTreeRevision(path, true),
       });
       source = { kind: "missing" };
       tombstone = await entryState(tombstonePath);
@@ -2289,7 +2293,7 @@ async function recoverPurge(
           source.kind === "directory" &&
           operation.payload.purgeRevisionScheme === "trash-tree-v1"
             ? async (path) => (await trashDirectoryRevision(path)).revision
-            : undefined,
+            : (path) => directoryTreeRevision(path, true),
       });
       source = { kind: "missing" };
       tombstone = await entryState(tombstonePath);

@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
@@ -53,6 +53,17 @@ for (const changed of [false, true]) {
         )
       ).ok(),
     ).toBe(true);
+    const outside = resolve(
+      process.cwd(),
+      `data/e2e-outside-trash-${changed}.md`,
+    );
+    const link = resolve(
+      process.cwd(),
+      "data/e2e-vault",
+      `${paths[1]}/outside.md`,
+    );
+    await writeFile(outside, "outside survives\n");
+    await symlink(outside, link);
     await page.goto("/");
     await page.waitForFunction(
       () => navigator.serviceWorker.controller !== null,
@@ -122,6 +133,7 @@ for (const changed of [false, true]) {
         );
       }
       await context.setOffline(false);
+      expect(await readFile(outside, "utf8")).toBe("outside survives\n");
       if (changed) {
         await expect(page.getByText("競合", { exact: true })).toBeVisible();
         expect(
@@ -162,6 +174,7 @@ for (const changed of [false, true]) {
         expect(
           await (await request.get(`/api/v1/content?path=${image}`)).body(),
         ).toEqual(serverBytes);
+        expect(await readlink(link)).toBe(outside);
         return;
       } else {
         await expect(
@@ -188,8 +201,11 @@ for (const changed of [false, true]) {
       expect(
         await (await request.get(`/api/v1/content?path=${image}`)).body(),
       ).toEqual(localBytes);
+      expect(await readlink(link)).toBe(outside);
+      expect(await readFile(outside, "utf8")).toBe("outside survives\n");
     } finally {
       await context.setOffline(false);
+      await rm(outside, { force: true });
     }
   });
 }

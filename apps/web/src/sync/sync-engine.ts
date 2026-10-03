@@ -1168,7 +1168,9 @@ export class SyncEngine {
                       ? [entry.path.slice(root.path.length + 1), "directory"]
                       : [
                           entry.path.slice(root.path.length + 1),
-                          "file",
+                          entry.replica.entryType === "symlink"
+                            ? "symlink"
+                            : "file",
                           entry.confirmed?.revision ?? entry.baseRevision,
                         ],
                 );

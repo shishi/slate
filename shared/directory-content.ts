@@ -1,6 +1,6 @@
 export type DirectoryContentEntry = readonly [
   path: string,
-  kind: "directory" | "file",
+  kind: "directory" | "file" | "symlink",
   revision?: string,
 ];
 

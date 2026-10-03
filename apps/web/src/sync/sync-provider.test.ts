@@ -1087,6 +1087,17 @@ describe("createOfflineApi", () => {
           onlineOnly: false,
           entryType: "directory",
         });
+        await database.put("replica", {
+          path: "trash-offline.bin/outside.md",
+          kind: "metadata",
+          revision: "original-link",
+          linkTarget: "../../outside.md",
+          size: 16,
+          synced: true,
+          lastAccessed: 1,
+          onlineOnly: false,
+          entryType: "symlink",
+        });
       }
       let online = false;
       const trashEntry = vi.fn(
@@ -1098,6 +1109,7 @@ describe("createOfflineApi", () => {
                   .update(
                     JSON.stringify([
                       ["empty", "directory"],
+                      ["outside.md", "symlink", "original-link"],
                       ["é.bin", "file", "original-revision"],
                     ]),
                   )
@@ -1125,8 +1137,8 @@ describe("createOfflineApi", () => {
           return { entries: [] };
         },
         trashEntry,
-        readFile: async () =>
-          kind === "symlink"
+        readFile: async (path: string) =>
+          kind === "symlink" || path.endsWith("/outside.md")
             ? {
                 kind: "symlink",
                 linkTarget: "new.md",
@@ -1238,7 +1250,10 @@ describe("createOfflineApi", () => {
             new DraftQueue({ database }),
           );
         }
-        const conflict = engine.state.conflicts[0];
+        const conflict = engine.state.conflicts.find(
+          (entry) => entry.path === contentPath,
+        );
+        if (!conflict) throw new Error("Trash content conflict is missing");
         expect(conflict).toMatchObject({
           path: contentPath,
           ...(binary
@@ -1269,6 +1284,19 @@ describe("createOfflineApi", () => {
           });
         }
         await engine.resolveConflict(conflict.operationId, "server");
+        if (kind === "folder") {
+          const link = engine.state.conflicts.find((entry) =>
+            entry.path.endsWith("/outside.md"),
+          );
+          expect(link).toMatchObject({
+            localValue: "../../outside.md",
+            serverLinkTarget: "new.md",
+          });
+          await engine.resolveConflict(link?.operationId ?? "", "server");
+          expect(
+            await database.get("replica", "trash-offline.bin/outside.md"),
+          ).toMatchObject({ entryType: "symlink", linkTarget: "new.md" });
+        }
         expect(await vault.read(contentPath)).toEqual(
           binary ? server : undefined,
         );
@@ -1288,9 +1316,17 @@ describe("createOfflineApi", () => {
         ).toBeUndefined();
         if (kind === "folder")
           expect(await database.get("replica", contentPath)).toBeUndefined();
+        if (kind === "folder")
+          expect(
+            await database.get("replica", "trash-offline.bin/outside.md"),
+          ).toBeUndefined();
       }
       if (kind === "symlink")
         expect(remote.readFileBytes).not.toHaveBeenCalled();
+      if (kind === "folder")
+        expect(remote.readFileBytes).not.toHaveBeenCalledWith(
+          "trash-offline.bin/outside.md",
+        );
     },
   );
 

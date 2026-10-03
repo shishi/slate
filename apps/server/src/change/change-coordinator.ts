@@ -5034,7 +5034,7 @@ export class ChangeCoordinator {
     if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
       fileRevision = await hashFileOrSymlink(source);
     } else if (sourceStatus.isDirectory()) {
-      const snapshot = await directoryTreeSnapshot(source);
+      const snapshot = await directoryTreeSnapshot(source, true);
       treeRevision = snapshot.revision;
       if (input.baseRevision?.startsWith(DIRECTORY_CONTENT_REVISION_PREFIX))
         requestRevision = `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`;
@@ -5095,6 +5095,7 @@ export class ChangeCoordinator {
         beforeCommit: this.trashCommitBarrier,
         expectedRevision: fileRevision,
         expectedTreeRevision: treeRevision,
+        treeRevision: (path) => directoryTreeRevision(path, true),
         expectedSource: { dev: sourceStatus.dev, ino: sourceStatus.ino },
       });
     } catch (error) {
@@ -5153,7 +5154,7 @@ export class ChangeCoordinator {
       if (sourceStatus.isFile() || sourceStatus.isSymbolicLink())
         sourceRevision = await hashFileOrSymlink(source);
       else if (sourceStatus.isDirectory()) {
-        const snapshot = await directoryTreeSnapshot(source);
+        const snapshot = await directoryTreeSnapshot(source, true);
         sourceRevision = snapshot.revision;
         if (item.baseRevision?.startsWith(DIRECTORY_CONTENT_REVISION_PREFIX))
           requestRevision = `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`;
@@ -5362,7 +5363,7 @@ export class ChangeCoordinator {
       }
       const destinationRevision = options.fileRevision
         ? await hashFileOrSymlink(options.destination)
-        : await directoryTreeRevision(options.destination);
+        : await directoryTreeRevision(options.destination, true);
       if (destinationRevision !== copiedRevision) {
         throw new ChangeError("revision_conflict");
       }
@@ -5385,10 +5386,11 @@ export class ChangeCoordinator {
           ? options.sourceRevision
           : undefined,
         expectedSource: sourceIdentity,
+        treeRevision: (path) => directoryTreeRevision(path, true),
       });
       const tombstoneRevision = options.fileRevision
         ? await hashFileOrSymlink(tombstone)
-        : await directoryTreeRevision(tombstone);
+        : await directoryTreeRevision(tombstone, true);
       if (tombstoneRevision !== copiedRevision) {
         await renameNoReplaceAndSync(tombstone, options.source, {
           expectedSource: sourceIdentity,
@@ -5460,7 +5462,7 @@ export class ChangeCoordinator {
         type = "symlink";
         revision = await hashFileOrSymlink(path);
       } else if (status.isDirectory()) {
-        const snapshot = await trashDirectoryRevision(path);
+        const snapshot = await trashDirectoryRevision(path, true);
         type = snapshot.unsupported ? "unsupported" : "directory";
         revision = snapshot.revision;
       }
@@ -5540,6 +5542,7 @@ export class ChangeCoordinator {
           ? sourceRevision
           : undefined,
         expectedSource: sourceIdentity,
+        treeRevision: (path) => directoryTreeRevision(path, true),
       });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EXDEV") {
@@ -5599,7 +5602,7 @@ export class ChangeCoordinator {
     }
     const destination = await this.resolveNewDestination(destinationPath);
     const sourceSnapshot = sourceStatus.isDirectory()
-      ? await trashDirectoryRevision(source)
+      ? await trashDirectoryRevision(source, true)
       : undefined;
     if (sourceSnapshot?.unsupported) {
       throw new ChangeError("unsupported_entry_type");
@@ -5681,7 +5684,7 @@ export class ChangeCoordinator {
       const destinationRevision =
         options.sourceStatus.isFile() || options.sourceStatus.isSymbolicLink()
           ? await hashFileOrSymlink(options.destination)
-          : await directoryTreeRevision(options.destination);
+          : await directoryTreeRevision(options.destination, true);
       if (destinationRevision !== copiedRevision || !destinationIdentity) {
         throw new ChangeError("revision_conflict");
       }
@@ -5704,6 +5707,7 @@ export class ChangeCoordinator {
           ? options.sourceRevision
           : undefined,
         expectedSource: sourceIdentity,
+        treeRevision: (path) => directoryTreeRevision(path, true),
       });
       this.ledger.updatePendingPayload(options.input.operationId, {
         ...ownership,
@@ -5777,7 +5781,7 @@ export class ChangeCoordinator {
     );
     const originalPath = trashOperation?.sourcePath;
     const directorySnapshot = sourceStatus.isDirectory()
-      ? await trashDirectoryRevision(source)
+      ? await trashDirectoryRevision(source, true)
       : undefined;
     const sourceRevision =
       sourceStatus.isFile() || sourceStatus.isSymbolicLink()
@@ -5834,7 +5838,7 @@ export class ChangeCoordinator {
           : undefined,
         expectedSource: sourceIdentity,
         treeRevision: sourceStatus.isDirectory()
-          ? async (path) => (await trashDirectoryRevision(path)).revision
+          ? async (path) => (await trashDirectoryRevision(path, true)).revision
           : undefined,
       });
       this.ledger.updatePendingPayload(input.operationId, {

@@ -2092,18 +2092,15 @@ export function createOfflineApi(
       const descendants = directory
         ? replicas.filter((entry) => entry.path.startsWith(`${root.path}/`))
         : [];
-      if (
-        descendants.some(
-          (entry) =>
-            entry.entryType !== "directory" && entry.entryType !== "file",
-        )
-      )
-        throw new Error("offline_trash_unavailable");
       const snapshot = descendants.map(
         (entry): DirectoryContentEntry =>
           entry.entryType === "directory"
             ? [entry.path.slice(root.path.length + 1), "directory"]
-            : [entry.path.slice(root.path.length + 1), "file", entry.revision],
+            : [
+                entry.path.slice(root.path.length + 1),
+                entry.entryType === "symlink" ? "symlink" : "file",
+                entry.revision,
+              ],
       );
       const revision = directory
         ? `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`
