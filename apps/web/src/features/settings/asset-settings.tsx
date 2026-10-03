@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BrowserApi } from "../../app";
 import type { StorageOverview } from "../../sync/sync-engine";
+import { ja } from "../../ui/ja";
 import type {
   LayoutState,
   PersistedDocumentViewMode,
@@ -46,10 +47,7 @@ export function AssetSettings({
         if (active) setStorageOverview(overview);
       })
       .catch(() => {
-        if (active)
-          setStorageError(
-            "端末のストレージ情報を読み込めませんでした。表示を更新して再試行してください。",
-          );
+        if (active) setStorageError(ja.settings.storageFailed);
       })
       .finally(() => {
         if (active) setStorageLoading(false);
@@ -80,10 +78,7 @@ export function AssetSettings({
           setLoaded(true);
         }
       } catch {
-        if (active)
-          setError(
-            "設定を読み込めませんでした。接続を確認して開き直してください。",
-          );
+        if (active) setError(ja.settings.loadFailed);
       } finally {
         if (active) setLoading(false);
       }
@@ -108,9 +103,9 @@ export function AssetSettings({
     try {
       const settings = await api.updateSettings({ assetDirectory });
       setAssetDirectory(settings.assetDirectory);
-      setNotice("設定を保存しました。");
+      setNotice(ja.settings.saved);
     } catch {
-      setError("設定を保存できませんでした。接続と添付先を確認してください。");
+      setError(ja.settings.saveFailed);
     } finally {
       setSaving(false);
     }
@@ -128,49 +123,37 @@ export function AssetSettings({
       ref={dialogRef}
     >
       <h2 id="asset-settings-title">
-        {confirmErasure ? "端末内データの消去" : "設定"}
+        {confirmErasure ? ja.settings.eraseTitle : ja.settings.title}
       </h2>
       {confirmErasure ? (
         <>
-          <p>
-            このブラウザーのこのサイトにある Vault
-            の複製、下書き、保留操作、競合、復旧記録と Vault
-            に関する端末設定と未添付の共有ファイルを消去します。未同期の内容は失われ、Undo
-            できません。
-          </p>
-          <p>
-            サーバーの
-            Vault・履歴・Trash・設定、別のブラウザー・プロファイル・端末のデータは消去しません。オフライン端末の複製は遠隔消去できません。
-          </p>
-          <p>
-            消去のために新たなサーバー変更は送信しません。すでに送信済みの処理は取り消せません。オフライン起動用のアプリは残ります。
-          </p>
+          <p>{ja.settings.eraseLocal}</p>
+          <p>{ja.settings.eraseServer}</p>
+          <p>{ja.settings.eraseRequests}</p>
           <button type="button" onClick={() => setConfirmErasure(false)}>
-            キャンセル
+            {ja.common.cancel}
           </button>
           <button type="button" onClick={() => void eraseLocalData?.()}>
-            消去する
+            {ja.settings.erase}
           </button>
         </>
       ) : (
         <>
-          <p>
-            添付先はサーバー共通で、すべての端末に適用されます。表示とエディターの設定はこのブラウザーに保存され、オフラインでもすぐ反映されます。
-          </p>
+          <p>{ja.settings.scope}</p>
           <section
             className="device-settings"
             aria-labelledby="device-settings-title"
           >
-            <h3 id="device-settings-title">この端末の表示とエディター</h3>
+            <h3 id="device-settings-title">{ja.settings.deviceTitle}</h3>
             {(
               [
-                ["editorLineWrapping", "長い行を折り返す"],
-                ["editorLineNumbers", "行番号を表示"],
-                ["searchRegex", "検索に正規表現を使う"],
-                ["searchCurrentFileOnly", "検索を現在のファイルに絞る"],
-                ["scrollSyncEnabled", "ソースとプレビューのスクロールを連動"],
-                ["explorerCollapsed", "Explorerを折りたたむ"],
-                ["tocCollapsed", "右ペインを折りたたむ"],
+                ["editorLineWrapping", ja.settings.lineWrapping],
+                ["editorLineNumbers", ja.settings.lineNumbers],
+                ["searchRegex", ja.settings.searchRegex],
+                ["searchCurrentFileOnly", ja.settings.searchCurrentFileOnly],
+                ["scrollSyncEnabled", ja.settings.scrollSync],
+                ["explorerCollapsed", ja.settings.collapseExplorer],
+                ["tocCollapsed", ja.settings.collapseRightPane],
               ] as const
             ).map(([key, label]) => (
               <label key={key}>
@@ -189,8 +172,8 @@ export function AssetSettings({
             ))}
             {(
               [
-                ["markdownViewMode", "Markdownの表示モード"],
-                ["htmlViewMode", "HTMLの表示モード"],
+                ["markdownViewMode", ja.settings.markdownMode],
+                ["htmlViewMode", ja.settings.htmlMode],
               ] as const
             ).map(([key, label]) => (
               <label key={key}>
@@ -205,69 +188,64 @@ export function AssetSettings({
                     })
                   }
                 >
-                  <option value="source">ソース</option>
-                  <option value="safe">Safe Preview</option>
-                  <option value="split">ソースとSafe Preview</option>
+                  <option value="source">{ja.common.source}</option>
+                  <option value="safe">{ja.common.safePreview}</option>
+                  <option value="split">{ja.common.splitPreview}</option>
                 </select>
               </label>
             ))}
           </section>
           <section aria-labelledby="local-storage-title">
-            <h3 id="local-storage-title">この端末のストレージ</h3>
-            <p>
-              使用量と容量は、このサイト全体のブラウザ保存領域の概算です。サーバーの
-              Vault 使用量ではありません。
-            </p>
-            <p>
-              永続化が許可されても、ブラウザのデータ消去でオフライン用データが失われることがあります。
-            </p>
+            <h3 id="local-storage-title">{ja.settings.storageTitle}</h3>
+            <p>{ja.settings.storageScope}</p>
+            <p>{ja.settings.persistenceWarning}</p>
             {storageOverview ? (
               <>
                 <p>
-                  使用量:{" "}
+                  {ja.settings.usage}{" "}
                   {storageOverview.estimate?.usage === undefined ? (
-                    "取得不可"
+                    ja.common.unavailable
                   ) : (
                     <span>
                       {storageOverview.estimate.usage.toLocaleString("ja-JP")}{" "}
-                      バイト
+                      {ja.common.bytes}
                     </span>
                   )}
                 </p>
                 <p>
-                  容量:{" "}
+                  {ja.settings.capacity}{" "}
                   {storageOverview.estimate?.quota === undefined ? (
-                    "取得不可"
+                    ja.common.unavailable
                   ) : (
                     <span>
                       {storageOverview.estimate.quota.toLocaleString("ja-JP")}{" "}
-                      バイト
+                      {ja.common.bytes}
                     </span>
                   )}
                 </p>
                 <p>
-                  永続化:{" "}
+                  {ja.settings.persistence}{" "}
                   {storageOverview.persistentStorage === null
-                    ? "確認不可"
+                    ? ja.settings.persistenceUnknown
                     : storageOverview.persistentStorage
-                      ? "許可済み"
-                      : "未許可"}
+                      ? ja.settings.persistenceGranted
+                      : ja.settings.persistenceDenied}
                 </p>
-                <h4>オンライン限定ファイル</h4>
+                <h4>{ja.settings.onlineOnly}</h4>
                 {storageOverview.onlineOnlyFiles.length === 0 ? (
-                  <p>オンライン限定ファイルはありません。</p>
+                  <p>{ja.settings.noOnlineOnly}</p>
                 ) : (
                   <ul className="storage-overview-files">
                     {storageOverview.onlineOnlyFiles.map((file) => (
                       <li key={file.path}>
                         <span>{file.path}</span> —{" "}
-                        {file.size.toLocaleString("ja-JP")} バイト —{" "}
+                        {file.size.toLocaleString("ja-JP")} {ja.common.bytes} —{" "}
                         <span>
                           {file.cacheExclusion === "lru"
-                            ? "容量不足で古く使っていない複製を除外"
+                            ? ja.settings.excludedOld
                             : file.cacheExclusion === "quota"
-                              ? "初期複製時の容量不足"
-                              : "理由の記録なし"}
+                              ? ja.settings.excludedInitial
+                              : ja.settings.exclusionUnknown}
                         </span>
                       </li>
                     ))}
@@ -276,31 +254,27 @@ export function AssetSettings({
               </>
             ) : null}
             {storageLoading ? (
-              <p role="status">端末のストレージ情報を読み込んでいます。</p>
+              <p role="status">{ja.settings.storageLoading}</p>
             ) : null}
             {storageError ? <p role="alert">{storageError}</p> : null}
             {!readStorageOverview ? (
-              <p>端末のストレージ情報は取得できません。</p>
+              <p>{ja.settings.storageUnavailable}</p>
             ) : null}
             <button
               disabled={!readStorageOverview || storageLoading}
               onClick={() => setStorageRead((current) => current + 1)}
               type="button"
             >
-              表示を更新
+              {ja.settings.refresh}
             </button>
             <button
               type="button"
               disabled={!eraseLocalData}
               onClick={() => setConfirmErasure(true)}
             >
-              この端末の Vault データを消去
+              {ja.settings.eraseVault}
             </button>
-            {!eraseLocalData ? (
-              <p>
-                このブラウザーでは複数タブ間の安全な消去を保証できないため、アプリ内からの消去は利用できません。
-              </p>
-            ) : null}
+            {!eraseLocalData ? <p>{ja.settings.eraseUnavailable}</p> : null}
           </section>
           <form
             onSubmit={(event) => {
@@ -308,9 +282,9 @@ export function AssetSettings({
               void save();
             }}
           >
-            <h3>サーバー共通の添付先</h3>
+            <h3>{ja.settings.sharedTitle}</h3>
             <label>
-              添付先ディレクトリー
+              {ja.settings.assetDirectory}
               <input
                 aria-describedby="asset-settings-description"
                 autoComplete="off"
@@ -326,21 +300,20 @@ export function AssetSettings({
               />
             </label>
             <p id="asset-settings-description">
-              Vault 相対のパスを指定します（例:
-              media/images）。既存の添付ファイルは移動しません。
+              {ja.settings.assetDescription}
             </p>
-            {loading ? <p role="status">設定を読み込んでいます。</p> : null}
+            {loading ? <p role="status">{ja.settings.loading}</p> : null}
             {error ? <p role="alert">{error}</p> : null}
             {notice ? <p role="status">{notice}</p> : null}
             <div className="dialog-actions">
               <button onClick={onClose} type="button">
-                閉じる
+                {ja.common.close}
               </button>
               <button
                 disabled={!loaded || !api.updateSettings || saving}
                 type="submit"
               >
-                {saving ? "保存中…" : "保存"}
+                {saving ? ja.common.saving : ja.common.save}
               </button>
             </div>
           </form>

@@ -7,6 +7,7 @@ import {
   type SearchOptions,
   type SearchResponse,
 } from "../../../../../shared/vault-search";
+import { ja } from "../../ui/ja";
 import {
   type HistoryDocument,
   TextComparison,
@@ -132,8 +133,8 @@ export function VaultSearch({
       setPreview(null);
       setError(
         error instanceof Error && error.message === "replacement_match_limit"
-          ? "置換候補が100,000件を超えています。検索範囲か正規表現を絞ってください。"
-          : "置換をプレビューできませんでした。正規表現と接続状態を確認してください。",
+          ? ja.search.candidateLimit
+          : ja.search.previewFailed,
       );
     } finally {
       setReplacing(false);
@@ -151,10 +152,7 @@ export function VaultSearch({
           live.currentDocument.revision !== first.expected.revision ||
           live.currentDocument.content !== first.expected.content))
     ) {
-      setError(
-        live.replacementBlockedReason ??
-          "対象の内容が変わりました。もう一度プレビューしてください。",
-      );
+      setError(live.replacementBlockedReason ?? ja.search.stalePreview);
       return;
     }
     setReplacing(true);
@@ -191,9 +189,7 @@ export function VaultSearch({
         setPreview(null);
       } else onClose();
     } catch {
-      setError(
-        "置換できませんでした。接続状態を確認し、対象が変わった場合はファイルを開き直してください。",
-      );
+      setError(ja.search.replacementFailed);
     } finally {
       setReplacing(false);
     }
@@ -227,8 +223,8 @@ export function VaultSearch({
               error instanceof Error &&
                 (error.message === "search_pattern_invalid" ||
                   ("code" in error && error.code === "search_pattern_invalid"))
-                ? "RE2で使える正規表現を入力してください。先読み・後読み・後方参照は使えません。"
-                : "検索できませんでした。検索語と接続状態を確認してください。",
+                ? ja.search.invalidPattern
+                : ja.search.failed,
             );
         } finally {
           if (active) setLoading(false);
@@ -250,9 +246,9 @@ export function VaultSearch({
         else onClose();
       }}
     >
-      <h2 id="vault-search-title">全文検索</h2>
+      <h2 id="vault-search-title">{ja.search.title}</h2>
       <label>
-        検索語
+        {ja.search.query}
         <input
           ref={inputRef}
           value={query}
@@ -273,7 +269,7 @@ export function VaultSearch({
             setPreview(null);
           }}
         />
-        正規表現（RE2）
+        {ja.search.regex}
       </label>
       <label>
         <input
@@ -285,22 +281,14 @@ export function VaultSearch({
             setPreview(null);
           }}
         />
-        現在のファイルだけ
+        {ja.search.currentFileOnly}
       </label>
       {regex ? (
-        <p>
-          ソース本文をRE2互換の正規表現で検索します。最大4KiB、最大100件のファイルを表示します。大文字と小文字を区別し、(?i)や(?m)も使えます。
-        </p>
+        <p>{ja.search.regexHelp}</p>
       ) : (
         <>
-          <p>
-            ファイル名・title・パス・タグ・属性・見出し・本文を検索します。空白区切りは
-            AND、引用符で囲むとフレーズを検索します。最大100件を表示します。
-          </p>
-          <p>
-            絞り込み:
-            path:notes、ext:md、tag:work、property:status=done。空白を含む値は引用符で囲めます。
-          </p>
+          <p>{ja.search.textHelp}</p>
+          <p>{ja.search.filtersHelp}</p>
         </>
       )}
       {regex &&
@@ -308,10 +296,14 @@ export function VaultSearch({
         ? currentDocument?.content !== undefined && onReplace
         : readDocuments && onReplaceFiles) ? (
         <section
-          aria-label={currentOnly ? "現在ファイルの置換" : "Vault全体の置換"}
+          aria-label={
+            currentOnly
+              ? ja.search.currentReplacement
+              : ja.search.vaultReplacement
+          }
         >
           <label>
-            置換後
+            {ja.search.replacement}
             <input
               value={replacement}
               disabled={replacing}
@@ -321,15 +313,13 @@ export function VaultSearch({
               }}
             />
           </label>
-          <p>
-            $1などのキャプチャ、$&、$&lt;name&gt;、$$を使えます。候補は最大100,000件。適用はオンラインで、未同期編集と競合を解消してから行います。
-          </p>
+          <p>{ja.search.replacementHelp}</p>
           <button
             type="button"
             disabled={!query || replacing}
             onClick={() => void previewReplacements()}
           >
-            置換をプレビュー
+            {ja.search.preview}
           </button>
           {replacementBlockedReason ? (
             <p role="status">{replacementBlockedReason}</p>
@@ -337,7 +327,7 @@ export function VaultSearch({
           {preview ? (
             <>
               <p>
-                {candidates.length}件の候補、{selected.size}件を選択
+                {ja.search.candidateSummary(candidates.length, selected.size)}
               </p>
               <button
                 type="button"
@@ -348,14 +338,14 @@ export function VaultSearch({
                   )
                 }
               >
-                すべて選択
+                {ja.search.selectAll}
               </button>
               <button
                 type="button"
                 disabled={replacing}
                 onClick={() => setSelected(new Set())}
               >
-                選択を解除
+                {ja.search.clearSelection}
               </button>
               <ol start={candidatePage * MAX_SEARCH_RESULTS + 1}>
                 {candidates
@@ -370,7 +360,7 @@ export function VaultSearch({
                         <label>
                           <input
                             type="checkbox"
-                            aria-label={`置換候補${index + 1}`}
+                            aria-label={ja.search.candidate(index + 1)}
                             checked={selected.has(index)}
                             disabled={replacing}
                             onChange={(event) => {
@@ -393,8 +383,11 @@ export function VaultSearch({
                             </span>
                           ) : null}
                           <code>
-                            {candidate.before.slice(0, 120) || "空文字"} →{" "}
-                            {candidate.after.slice(0, 120) || "削除"}
+                            {candidate.before.slice(0, 120) ||
+                              ja.search.emptyText}{" "}
+                            →{" "}
+                            {candidate.after.slice(0, 120) ||
+                              ja.search.deletion}
                           </code>
                         </label>
                       </li>
@@ -408,7 +401,7 @@ export function VaultSearch({
                     disabled={replacing || candidatePage === 0}
                     onClick={() => setCandidatePage((current) => current - 1)}
                   >
-                    前の候補
+                    {ja.search.previousCandidates}
                   </button>
                   <button
                     type="button"
@@ -419,13 +412,13 @@ export function VaultSearch({
                     }
                     onClick={() => setCandidatePage((current) => current + 1)}
                   >
-                    次の候補
+                    {ja.search.nextCandidates}
                   </button>
                 </>
               ) : null}
               {preview.files.length > 1 ? (
                 <label>
-                  差分を表示するファイル
+                  {ja.search.comparisonFile}
                   <select
                     value={previewFile}
                     onChange={(event) =>
@@ -444,8 +437,8 @@ export function VaultSearch({
                 <TextComparison
                   before={preview.files[previewFile]?.expected.content ?? ""}
                   current={previewContents[previewFile] ?? ""}
-                  label="置換前と置換後の比較"
-                  caption="置換前 / 選択した候補の置換後"
+                  label={ja.search.comparison}
+                  caption={ja.search.comparisonCaption}
                 />
               ) : null}
               <button
@@ -455,23 +448,21 @@ export function VaultSearch({
                 }
                 onClick={() => void applyReplacements()}
               >
-                選択した候補を置換
+                {ja.search.apply}
               </button>
             </>
           ) : null}
         </section>
       ) : null}
-      {loading ? <p role="status">検索中です。</p> : null}
+      {loading ? <p role="status">{ja.search.loading}</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {result?.scope === "local" ? (
-        <p role="status">この端末に保持したファイルを検索しています。</p>
+        <p role="status">{ja.search.localScope}</p>
       ) : null}
       {result && result.unavailablePaths.length > 0 ? (
-        <p>本文を検索できないファイル: {result.unavailablePaths.length}件</p>
+        <p>{ja.search.unavailableFiles(result.unavailablePaths.length)}</p>
       ) : null}
-      {result?.results.length === 0 ? (
-        <p>一致するファイルがありません</p>
-      ) : null}
+      {result?.results.length === 0 ? <p>{ja.search.noMatches}</p> : null}
       <ol>
         {result?.results.map((match) => (
           <li key={match.path}>
@@ -484,8 +475,8 @@ export function VaultSearch({
               {match.local ? (
                 <span>
                   {match.local === "conflict"
-                    ? "競合中のローカル版"
-                    : "未同期の内容"}
+                    ? ja.search.localConflict
+                    : ja.search.unsyncedContent}
                 </span>
               ) : null}
               <p>
@@ -503,7 +494,7 @@ export function VaultSearch({
         ))}
       </ol>
       <button type="button" disabled={replacing} onClick={onClose}>
-        閉じる
+        {ja.common.close}
       </button>
     </dialog>
   );
