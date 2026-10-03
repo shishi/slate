@@ -71,6 +71,7 @@ export type SaveResult =
         serverUpdatedAt?: string;
       }>;
     }
+  | { status: "trash_rejected" }
   | { status: "failed"; kind: "network" | "server" | "protocol" }
   | { status: "deleted" }
   | {
@@ -119,6 +120,7 @@ export interface SyncTransport {
 export type SyncState = {
   pendingTrash?: { operationId: string; paths: string[]; batch: boolean };
   confirmedTrash?: { operationId: string; paths: string[]; batch: boolean };
+  rejectedTrash?: { operationId: string; path: string };
   confirmedUploadBatch?: { operationId: string; paths: string[] };
   confirmedSave?: {
     operationId: string;
@@ -308,7 +310,7 @@ function operationContentFiles(
 ) {
   if (operation.trash)
     return operation.trash.items.filter(
-      (item) => item.replica.entryType !== "symlink",
+      (item) => item.replica.entryType === "file",
     );
   return operation.createDirectory
     ? []
@@ -731,7 +733,16 @@ export class SyncEngine {
         }
         for (const item of operation.trash.items) {
           const current = await this.#database.get("replica", item.path);
-          if (!current?.synced || current.revision !== item.baseRevision) {
+          const emptyDirectory =
+            current?.entryType === "directory" &&
+            item.replica.entryType === "directory" &&
+            !(await this.#database.getAll("replica")).some((entry) =>
+              entry.path.startsWith(`${item.path}/`),
+            );
+          if (
+            !current?.synced ||
+            (!emptyDirectory && current.revision !== item.baseRevision)
+          ) {
             await consumeMutationClaim(this.#database, claim);
             throw new Error("trash_blocked_by_unsynced_work");
           }
@@ -1091,6 +1102,26 @@ export class SyncEngine {
         return;
       }
 
+      if (result.status === "trash_rejected") {
+        await this.#mutationGate.runExclusive(async () => {
+          const current = await this.#database.get(
+            "pendingOperations",
+            operation.operationId,
+          );
+          if (current?.trash && isSameOperationIdentity(operation, current)) {
+            delete current.trash.started;
+            await this.#database.put("pendingOperations", current);
+          }
+        });
+        this.#update({
+          status: "save_error",
+          rejectedTrash: {
+            operationId: operation.operationId,
+            path: operation.path,
+          },
+        });
+        return;
+      }
       if (result.status === "failed") {
         this.#operationOutcomes.set(operation.operationId, {
           operation,
@@ -1184,7 +1215,7 @@ export class SyncEngine {
             (item) => !protectedPaths.has(item.path),
           );
           for (const item of removed)
-            if (item.replica.entryType !== "symlink")
+            if (item.replica.entryType === "file")
               await this.#vault.remove(item.path);
           const transaction = this.#database.transaction(
             ["pendingOperations", "replica"],

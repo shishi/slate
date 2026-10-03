@@ -1214,6 +1214,13 @@ export function App({
   const confirmedSave = sync?.state?.confirmedSave;
   const pendingTrash = sync?.state?.pendingTrash;
   const confirmedTrash = sync?.state?.confirmedTrash;
+  const rejectedTrash = sync?.state?.rejectedTrash;
+  useEffect(() => {
+    if (rejectedTrash)
+      setNotice(
+        `${rejectedTrash.path} がサーバーで変わったため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
+      );
+  }, [rejectedTrash]);
   const trashConflictIds = sync?.state?.conflicts
     .filter((conflict) => conflict.trash)
     .map((conflict) => conflict.operationId)
@@ -3396,7 +3403,7 @@ export function App({
           : operationMessage === "trash_blocked_by_unsynced_work"
             ? "未同期の編集や競合があるため、Trashへの移動を中止しました。"
             : operationMessage === "offline_trash_unavailable"
-              ? "オフラインのTrashは、端末に保持した同期済みのファイルとリンクで使えます。"
+              ? "オフラインのTrashは、同期済みのファイルとリンク、空ディレクトリーの単独操作で使えます。"
               : "操作を完了できませんでした。",
       );
     } finally {

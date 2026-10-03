@@ -716,6 +716,14 @@ export class BrowserSyncTransport implements SyncTransport {
           )
         )
           return transportFailure(error);
+        if (
+          operation.trash.items.some(
+            (item) => item.replica.entryType === "directory",
+          )
+        )
+          return error.status === 404 || error.code === "revision_conflict"
+            ? { status: "trash_rejected" }
+            : { status: "failed", kind: "protocol" };
         const files: Extract<
           SaveResult,
           { status: "trash_conflicts" }
@@ -1887,28 +1895,40 @@ export function createOfflineApi(
       const replica = await database.get("replica", item.path);
       const symlink =
         replica?.entryType === "symlink" && replica.linkTarget !== undefined;
+      const emptyDirectory =
+        replica?.entryType === "directory" &&
+        requested.length === 1 &&
+        !(await database.getAll("replica")).some((entry) =>
+          entry.path.startsWith(`${item.path}/`),
+        );
       if (
         !replica ||
-        (replica.entryType !== "file" && !symlink) ||
+        (replica.entryType !== "file" && !symlink && !emptyDirectory) ||
         !replica.synced ||
         replica.onlineOnly ||
         (!symlink &&
+          !emptyDirectory &&
           replica.kind !== "text" &&
           replica.kind !== "html" &&
           replica.kind !== "binary")
       )
         throw new Error("offline_trash_unavailable");
-      if (item.baseRevision && item.baseRevision !== replica.revision)
+      const revision = emptyDirectory
+        ? await sha256Digest(encoder.encode("[]"))
+        : replica.revision;
+      if (item.baseRevision && item.baseRevision !== revision)
         throw new Error("trash_blocked_by_unsynced_work");
       size += replica.size;
       if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
       const content = symlink
         ? encoder.encode(replica.linkTarget)
-        : await vault.read(item.path);
+        : emptyDirectory
+          ? new Uint8Array()
+          : await vault.read(item.path);
       if (!content) throw new Error("offline_file_unavailable");
       items.push({
         path: item.path,
-        baseRevision: replica.revision,
+        baseRevision: revision,
         replica,
         content,
       });

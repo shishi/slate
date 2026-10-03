@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import "fake-indexeddb/auto";
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { mergeText } from "../../../../shared/text-merge";
 import { ApiError, browserApi, NetworkError } from "../api/client";
@@ -383,6 +384,8 @@ describe("createOfflineApi", () => {
     ["binary", true],
     ["symlink", false],
     ["symlink", true],
+    ["directory", false],
+    ["directory", true],
   ] as const)(
     "retains offline Trash %s through reload and server changes=%s",
     async (kind, changed) => {
@@ -394,13 +397,13 @@ describe("createOfflineApi", () => {
       if (kind === "binary") await vault.write("trash-offline.bin", local);
       await database.put("replica", {
         path: "trash-offline.bin",
-        kind: kind === "symlink" ? "metadata" : "binary",
-        revision: "original-revision",
+        kind: kind === "binary" ? "binary" : "metadata",
+        revision: kind === "directory" ? "directory" : "original-revision",
         size: local.length,
         synced: true,
         lastAccessed: 1,
         onlineOnly: false,
-        entryType: kind === "symlink" ? "symlink" : "file",
+        entryType: kind === "binary" ? "file" : kind,
         ...(kind === "symlink" ? { linkTarget: "note.md" } : {}),
         mediaType: "application/octet-stream",
       });
@@ -408,7 +411,11 @@ describe("createOfflineApi", () => {
       const trashEntry = vi.fn(
         async (request: Parameters<BrowserApi["trashEntry"]>[0]) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
-          expect(request.baseRevision).toBe("original-revision");
+          expect(request.baseRevision).toBe(
+            kind === "directory"
+              ? createHash("sha256").update("[]").digest("hex")
+              : "original-revision",
+          );
           if (changed) throw new ApiError(409, "revision_conflict");
           return {
             operationId: request.operationId,
@@ -514,6 +521,14 @@ describe("createOfflineApi", () => {
       online = true;
       await engine.synchronize();
       expect(trashEntry).toHaveBeenCalledOnce();
+      if (kind === "directory" && changed) {
+        expect(engine.state.status).toBe("save_error");
+        expect(await database.count("pendingOperations")).toBe(1);
+        expect(await engine.cancelTrash("offline-trash")).toBe(true);
+        expect(await database.count("pendingOperations")).toBe(0);
+        expect(await vault.list()).toEqual([]);
+        return;
+      }
       expect(await database.count("pendingOperations")).toBe(0);
       if (changed) {
         const conflict = engine.state.conflicts[0];
