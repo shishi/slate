@@ -60,6 +60,8 @@ export type SourceEditorProps = {
   value: string;
   language: SourceLanguage;
   readOnly: boolean;
+  showLineNumbers?: boolean;
+  lineWrapping?: boolean;
   documentPath?: string;
   documentKey?: string | null;
   addExternalChangesToHistory?: boolean;
@@ -190,6 +192,8 @@ export function SourceEditor({
   value,
   language,
   readOnly,
+  showLineNumbers = true,
+  lineWrapping = false,
   documentPath,
   documentKey = null,
   addExternalChangesToHistory = true,
@@ -239,6 +243,7 @@ export function SourceEditor({
   const documentKeyRef = useRef(documentKey);
   const languageCompartmentRef = useRef(new Compartment());
   const readOnlyCompartmentRef = useRef(new Compartment());
+  const displayCompartmentRef = useRef(new Compartment());
 
   onChangeRef.current = onChange;
   languageRef.current = language;
@@ -322,7 +327,7 @@ export function SourceEditor({
     const state = EditorState.create({
       doc: initialValueRef.current,
       extensions: [
-        lineNumbers(),
+        displayCompartmentRef.current.of([]),
         highlightActiveLine(),
         syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
@@ -583,6 +588,15 @@ export function SourceEditor({
       ],
     });
   }, [language, readOnly]);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: displayCompartmentRef.current.reconfigure([
+        showLineNumbers ? lineNumbers() : [],
+        lineWrapping ? EditorView.lineWrapping : [],
+      ]),
+    });
+  }, [showLineNumbers, lineWrapping]);
 
   useEffect(() => {
     const view = viewRef.current;

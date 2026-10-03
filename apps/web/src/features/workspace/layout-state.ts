@@ -19,6 +19,8 @@ export type LayoutState = {
   markdownViewMode: PersistedDocumentViewMode;
   htmlViewMode: PersistedDocumentViewMode;
   scrollSyncEnabled: boolean;
+  editorLineWrapping: boolean;
+  editorLineNumbers: boolean;
 };
 
 export const DEFAULT_LAYOUT_STATE: LayoutState = {
@@ -30,6 +32,8 @@ export const DEFAULT_LAYOUT_STATE: LayoutState = {
   markdownViewMode: "source",
   htmlViewMode: "safe",
   scrollSyncEnabled: true,
+  editorLineWrapping: false,
+  editorLineNumbers: true,
 };
 
 function widthKey(panel: WorkspacePanel): "explorerWidth" | "tocWidth" {
@@ -123,7 +127,11 @@ function parseLayoutState(value: unknown): LayoutState | null {
     !isViewMode(candidate.markdownViewMode) ||
     !isViewMode(candidate.htmlViewMode) ||
     (candidate.scrollSyncEnabled !== undefined &&
-      typeof candidate.scrollSyncEnabled !== "boolean")
+      typeof candidate.scrollSyncEnabled !== "boolean") ||
+    (candidate.editorLineWrapping !== undefined &&
+      typeof candidate.editorLineWrapping !== "boolean") ||
+    (candidate.editorLineNumbers !== undefined &&
+      typeof candidate.editorLineNumbers !== "boolean")
   ) {
     return null;
   }
@@ -136,6 +144,8 @@ function parseLayoutState(value: unknown): LayoutState | null {
     markdownViewMode: candidate.markdownViewMode,
     htmlViewMode: candidate.htmlViewMode,
     scrollSyncEnabled: candidate.scrollSyncEnabled ?? true,
+    editorLineWrapping: candidate.editorLineWrapping ?? false,
+    editorLineNumbers: candidate.editorLineNumbers ?? true,
   };
 }
 

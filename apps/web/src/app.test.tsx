@@ -864,7 +864,7 @@ describe("App", () => {
         "_assets",
       ),
     );
-    expect(within(dialog).getByText(/サーバー共通/)).toBeVisible();
+    expect(within(dialog).getByText(/^添付先はサーバー共通/)).toBeVisible();
     fireEvent.change(within(dialog).getByLabelText("添付先ディレクトリー"), {
       target: { value: "media/images" },
     });
@@ -966,6 +966,26 @@ describe("App", () => {
     expect(within(dialog).getByText("large.dat")).toBeVisible();
     expect(within(dialog).getByText("永続化: 未許可")).toBeVisible();
     expect(readStorageOverview).toHaveBeenCalledTimes(2);
+    const wrap = within(dialog).getByRole("checkbox", {
+      name: "長い行を折り返す",
+    });
+    expect(wrap).not.toBeChecked();
+    fireEvent.click(wrap);
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", { name: "行番号を表示" }),
+    );
+    fireEvent.change(within(dialog).getByLabelText("Markdownの表示モード"), {
+      target: { value: "split" },
+    });
+    await waitFor(() => {
+      expect(
+        JSON.parse(localStorage.getItem("slate.workspace-layout.v1") ?? "{}"),
+      ).toMatchObject({
+        editorLineWrapping: true,
+        editorLineNumbers: false,
+        markdownViewMode: "split",
+      });
+    });
     fireEvent.click(within(dialog).getByRole("button", { name: "閉じる" }));
     expect(screen.queryByRole("dialog", { name: "設定" })).toBeNull();
   });
@@ -3787,6 +3807,8 @@ describe("App", () => {
         markdownViewMode: "source",
         htmlViewMode: "safe",
         scrollSyncEnabled: true,
+        editorLineWrapping: false,
+        editorLineNumbers: true,
       }),
     );
 

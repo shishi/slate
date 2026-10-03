@@ -153,6 +153,8 @@ async function dragSeparator(
 
 test("persists tabs, pane widths, view mode, and mobile recency", async ({
   page,
+  context,
+  browser,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
@@ -212,7 +214,54 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
     tocCollapsed: true,
   });
 
+  const shared = await (await page.request.get("/api/v1/settings")).json();
+  const settingsWrites: string[] = [];
+  page.on("request", (request) => {
+    if (
+      request.method() === "PUT" &&
+      request.url().endsWith("/api/v1/settings")
+    )
+      settingsWrites.push(request.url());
+  });
+  await page.getByRole("button", { name: "設定", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "設定" });
+  await expect(settings.getByLabel("添付先ディレクトリー")).toBeEnabled();
+  await context.setOffline(true);
+  await settings.getByRole("checkbox", { name: "長い行を折り返す" }).check();
+  await settings.getByRole("checkbox", { name: "行番号を表示" }).uncheck();
+  await settings.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(page.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
+  await expect(page.locator(".cm-lineNumbers")).toHaveCount(0);
+  await context.setOffline(false);
+  expect(settingsWrites).toEqual([]);
+  expect(await (await page.request.get("/api/v1/settings")).json()).toEqual(
+    shared,
+  );
+
+  const separate = await browser.newContext({
+    baseURL: new URL(page.url()).origin,
+  });
+  try {
+    const other = await separate.newPage();
+    await other.goto("/");
+    await other.getByRole("button", { name: "設定", exact: true }).click();
+    const otherSettings = other.getByRole("dialog", { name: "設定" });
+    await expect(
+      otherSettings.getByRole("checkbox", { name: "長い行を折り返す" }),
+    ).not.toBeChecked();
+    await expect(
+      otherSettings.getByRole("checkbox", { name: "行番号を表示" }),
+    ).toBeChecked();
+    await expect(otherSettings.getByLabel("添付先ディレクトリー")).toHaveValue(
+      shared.assetDirectory,
+    );
+  } finally {
+    await separate.close();
+  }
+
   await page.reload();
+  await expect(page.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
+  await expect(page.locator(".cm-lineNumbers")).toHaveCount(0);
   await expect(page.getByRole("tab", { name: "preview.md" })).toHaveAttribute(
     "aria-selected",
     "true",

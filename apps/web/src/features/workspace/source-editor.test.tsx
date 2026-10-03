@@ -61,6 +61,34 @@ test.each([
   expect(syntaxTree(view.state).toString()).toContain(expectedNode);
 });
 
+test("reconfigures display settings without replacing the editor or losing Undo", () => {
+  const props = {
+    language: "markdown" as const,
+    value: "initial",
+    readOnly: false,
+    onChange: vi.fn(),
+    onBlur: vi.fn(),
+  };
+  const rendered = render(<SourceEditor {...props} />);
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({
+    changes: { from: 7, insert: " edited" },
+    selection: { anchor: 14 },
+  });
+  const settings = { showLineNumbers: false, lineWrapping: true };
+  rendered.rerender(
+    <SourceEditor {...props} {...settings} value="initial edited" />,
+  );
+  expect(EditorView.findFromDOM(editor)).toBe(view);
+  expect(document.querySelector(".cm-lineNumbers")).toBeNull();
+  expect(view.contentDOM).toHaveClass("cm-lineWrapping");
+  expect(view.state.selection.main.anchor).toBe(14);
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe("initial");
+});
+
 test("renders syntax highlight decorations for parsed source", () => {
   render(
     <SourceEditor

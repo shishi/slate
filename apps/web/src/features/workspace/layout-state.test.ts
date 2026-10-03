@@ -30,6 +30,8 @@ describe("workspace layout state", () => {
       markdownViewMode: "split",
       htmlViewMode: "source",
       scrollSyncEnabled: true,
+      editorLineWrapping: false,
+      editorLineNumbers: true,
     });
   });
 
@@ -48,16 +50,25 @@ describe("workspace layout state", () => {
       markdownViewMode: "safe" as const,
       htmlViewMode: "split" as const,
       scrollSyncEnabled: false,
+      editorLineWrapping: true,
+      editorLineNumbers: false,
     };
     saveLayoutState(state, adapter);
     expect(storage.has(LAYOUT_STATE_KEY)).toBe(true);
     expect(loadLayoutState(adapter)).toEqual(state);
 
-    const { scrollSyncEnabled: _scrollSyncEnabled, ...legacyState } = state;
+    const {
+      scrollSyncEnabled: _scrollSyncEnabled,
+      editorLineWrapping: _editorLineWrapping,
+      editorLineNumbers: _editorLineNumbers,
+      ...legacyState
+    } = state;
     storage.set(LAYOUT_STATE_KEY, JSON.stringify(legacyState));
     expect(loadLayoutState(adapter)).toEqual({
       ...legacyState,
       scrollSyncEnabled: true,
+      editorLineWrapping: false,
+      editorLineNumbers: true,
     });
 
     storage.set(

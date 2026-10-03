@@ -1,17 +1,25 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BrowserApi } from "../../app";
 import type { StorageOverview } from "../../sync/sync-engine";
+import type {
+  LayoutState,
+  PersistedDocumentViewMode,
+} from "../workspace/layout-state";
 
 export function AssetSettings({
   api,
   onClose,
   readStorageOverview,
   eraseLocalData,
+  layout,
+  onLayoutChange,
 }: {
   api: BrowserApi;
   onClose: () => void;
   readStorageOverview?: () => Promise<StorageOverview>;
   eraseLocalData?: () => Promise<void>;
+  layout: LayoutState;
+  onLayoutChange: (layout: LayoutState) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
@@ -86,7 +94,10 @@ export function AssetSettings({
   }, [api]);
 
   useEffect(() => {
-    if (loaded) dialogRef.current?.querySelector("input")?.focus();
+    if (loaded)
+      dialogRef.current
+        ?.querySelector<HTMLInputElement>('input[name="assetDirectory"]')
+        ?.focus();
   }, [loaded]);
 
   const save = async () => {
@@ -144,8 +155,61 @@ export function AssetSettings({
       ) : (
         <>
           <p>
-            添付先はサーバー共通で、すべての端末に適用されます。画面レイアウトは端末ごとに保存されます。
+            添付先はサーバー共通で、すべての端末に適用されます。表示とエディターの設定はこのブラウザーに保存され、オフラインでもすぐ反映されます。
           </p>
+          <section
+            className="device-settings"
+            aria-labelledby="device-settings-title"
+          >
+            <h3 id="device-settings-title">この端末の表示とエディター</h3>
+            {(
+              [
+                ["editorLineWrapping", "長い行を折り返す"],
+                ["editorLineNumbers", "行番号を表示"],
+                ["scrollSyncEnabled", "ソースとプレビューのスクロールを連動"],
+                ["explorerCollapsed", "Explorerを折りたたむ"],
+                ["tocCollapsed", "右ペインを折りたたむ"],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key}>
+                <input
+                  type="checkbox"
+                  checked={layout[key]}
+                  onChange={(event) =>
+                    onLayoutChange({
+                      ...layout,
+                      [key]: event.currentTarget.checked,
+                    })
+                  }
+                />
+                {label}
+              </label>
+            ))}
+            {(
+              [
+                ["markdownViewMode", "Markdownの表示モード"],
+                ["htmlViewMode", "HTMLの表示モード"],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key}>
+                {label}
+                <select
+                  value={layout[key]}
+                  onChange={(event) =>
+                    onLayoutChange({
+                      ...layout,
+                      [key]: event.currentTarget
+                        .value as PersistedDocumentViewMode,
+                    })
+                  }
+                >
+                  <option value="source">ソース</option>
+                  <option value="safe">Safe Preview</option>
+                  <option value="split">ソースとSafe Preview</option>
+                </select>
+              </label>
+            ))}
+          </section>
           <section aria-labelledby="local-storage-title">
             <h3 id="local-storage-title">この端末のストレージ</h3>
             <p>
@@ -242,11 +306,13 @@ export function AssetSettings({
               void save();
             }}
           >
+            <h3>サーバー共通の添付先</h3>
             <label>
               添付先ディレクトリー
               <input
                 aria-describedby="asset-settings-description"
                 autoComplete="off"
+                name="assetDirectory"
                 disabled={!loaded || saving}
                 onChange={(event) => {
                   setAssetDirectory(event.currentTarget.value);

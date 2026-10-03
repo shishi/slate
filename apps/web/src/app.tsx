@@ -4155,6 +4155,8 @@ export function App({
       initialScrollTop={activeWorkspaceTab?.sourceScrollTop ?? 0}
       key={document.sessionId}
       language={documentLanguage}
+      showLineNumbers={layoutState.editorLineNumbers}
+      lineWrapping={layoutState.editorLineWrapping}
       linkTargets={tree.entries
         .filter((entry) => entry.type === "file")
         .map((entry) => entry.path)}
@@ -4318,6 +4320,20 @@ export function App({
       {settingsOpen ? (
         <AssetSettings
           api={api}
+          layout={layoutState}
+          onLayoutChange={(next) => {
+            setLayoutState(next);
+            if (
+              documentLanguage === "markdown" &&
+              next.markdownViewMode !== layoutState.markdownViewMode
+            )
+              setDocumentViewMode(next.markdownViewMode);
+            if (
+              documentLanguage === "html" &&
+              next.htmlViewMode !== layoutState.htmlViewMode
+            )
+              setDocumentViewMode(next.htmlViewMode);
+          }}
           readStorageOverview={sync?.readStorageOverview}
           eraseLocalData={sync?.eraseLocalData}
           onClose={() => setSettingsOpen(false)}
