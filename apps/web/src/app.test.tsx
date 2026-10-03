@@ -6317,10 +6317,12 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "scan.png" }));
     await settleEffects();
     expect(screen.getByRole("region", { name: "PDFビューアー" })).toBeVisible();
-    expect(container.querySelector("object")).toHaveAttribute(
-      "data",
-      "/api/v1/content?path=media%2Fscan.png",
-    );
+    expect(
+      within(screen.getByRole("region", { name: "PDFビューアー" })).getByRole(
+        "link",
+        { name: "ダウンロード" },
+      ),
+    ).toHaveAttribute("href", "/api/v1/content?path=media%2Fscan.png");
     expect(container.querySelector(".document-preview-pane")).toBeNull();
   });
 
@@ -6415,7 +6417,13 @@ describe("App", () => {
       expect(
         screen.getByRole("region", { name: "PDFビューアー" }),
       ).toBeVisible();
-      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("tab", { name: "guide.pdf" })).toBeVisible();
+      expect(
+        within(screen.getByRole("region", { name: "PDFビューアー" })).getByRole(
+          "link",
+          { name: "ダウンロード" },
+        ),
+      ).toHaveAttribute("href", "/api/v1/content?path=guide.pdf");
     } finally {
       if (randomUuidDescriptor) {
         Object.defineProperty(

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { onePagePdf, previewPng } from "./global-setup";
+import { previewPng } from "./global-setup";
+import { pdfFixture } from "./pdf-fixture";
 
 describe("E2E image fixture", () => {
   test("is large enough to inspect image-viewer behavior", () => {
@@ -17,7 +18,7 @@ describe("E2E image fixture", () => {
 
 describe("E2E PDF fixture", () => {
   test("creates a one-page PDF with a resolvable cross-reference table", () => {
-    const pdf = onePagePdf().toString("ascii");
+    const pdf = pdfFixture().toString("ascii");
 
     expect(pdf).toMatch(/\/Type \/Page\b/);
     expect(pdf).toContain("/Count 1");

@@ -192,9 +192,14 @@ test("uploads arbitrary attachments, previews an image, and opens an attached PD
     page.getByRole("region", { name: "PDFビューアー" }),
   ).toBeVisible();
   await expect(
-    page.locator('object[title="_assets/uploaded manual.pdf PDF"]'),
+    page
+      .getByRole("region", { name: "PDFビューアー" })
+      .getByRole("link", { name: "ダウンロード" }),
   ).toHaveAttribute(
-    "data",
+    "href",
     "/api/v1/content?path=_assets%2Fuploaded%20manual.pdf",
+  );
+  await expect(page.locator(".pdf-page .textLayer")).toContainText(
+    "Slate PDF fixture",
   );
 });

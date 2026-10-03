@@ -1314,12 +1314,61 @@ select:focus-visible,
   overflow-wrap: anywhere;
 }
 
-.pdf-object {
-  display: block;
-  width: 100%;
-  min-height: calc(100vh - 9.25rem);
-  border: 0;
+.pdf-viewer .viewer-toolbar {
+  flex-wrap: wrap;
+}
+.pdf-viewer label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.pdf-viewer input[type="number"] {
+  width: 4.5rem;
+}
+.pdf-layout {
+  display: flex;
+  height: calc(100vh - 13rem);
+  min-height: 18rem;
+  gap: 0.75rem;
+}
+.pdf-thumbnails {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  flex: 0 0 120px;
+  overflow: auto;
+}
+.pdf-thumbnails button {
+  padding: 0.4rem;
+}
+.pdf-thumbnails button[aria-pressed="true"] {
+  outline: 2px solid var(--accent, #8eb5ff);
+}
+.pdf-thumbnail {
+  min-height: 100px;
+  position: relative;
   background: white;
+}
+.pdf-pages {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+.pdf-page {
+  position: relative;
+  margin: 0 auto;
+}
+.pdf-page canvas {
+  display: block;
+  background: white;
+}
+.pdf-find-highlight {
+  position: static;
+  color: transparent;
+  background: #ffd84d99;
+}
+.pdf-find-highlight.selected {
+  background: #ff984dcc;
 }
 
 .hidden-toggle {

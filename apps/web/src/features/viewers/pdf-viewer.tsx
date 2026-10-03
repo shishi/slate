@@ -1,3 +1,146 @@
+import type {
+  PDFDocumentLoadingTask,
+  PDFDocumentProxy,
+  RenderTask,
+  TextLayer,
+} from "pdfjs-dist";
+import workerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
+import { useEffect, useMemo, useRef, useState } from "react";
+import "pdfjs-dist/web/pdf_viewer.css";
+
+type Match = { page: number; start: number; end: number };
+
+function PdfPage({
+  pdf,
+  pageNumber,
+  scale,
+  thumbnail = false,
+  matches,
+  selected,
+}: {
+  pdf: PDFDocumentProxy;
+  pageNumber: number;
+  scale: number;
+  thumbnail?: boolean;
+  matches?: Match[];
+  selected?: Match;
+}) {
+  const container = useRef<HTMLDivElement>(null);
+  const textLayer = useRef<TextLayer | null>(null);
+  const [visible, setVisible] = useState(!thumbnail);
+  const [rendered, setRendered] = useState(0);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    if (!thumbnail || visible || !container.current) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        setVisible(true);
+        observer.disconnect();
+      }
+    });
+    observer.observe(container.current);
+    return () => observer.disconnect();
+  }, [thumbnail, visible]);
+  useEffect(() => {
+    const target = container.current;
+    if (!target || !visible) return;
+    let active = true;
+    let task: RenderTask | undefined;
+    let layer: TextLayer | undefined;
+    const canvas = document.createElement("canvas");
+    const text = document.createElement("div");
+    text.className = "textLayer";
+    canvas.setAttribute("aria-label", `${pageNumber}ページ`);
+    target.append(canvas);
+    setError(false);
+    void (async () => {
+      const [page, library] = await Promise.all([
+        pdf.getPage(pageNumber),
+        import("pdfjs-dist"),
+      ]);
+      if (!active) return;
+      const viewport = page.getViewport({
+        scale: thumbnail ? 100 / page.getViewport({ scale: 1 }).width : scale,
+      });
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = Math.ceil(viewport.width * ratio);
+      canvas.height = Math.ceil(viewport.height * ratio);
+      canvas.style.width = `${viewport.width}px`;
+      canvas.style.height = `${viewport.height}px`;
+      target.style.width = `${viewport.width}px`;
+      target.style.height = `${viewport.height}px`;
+      target.style.setProperty(
+        "--total-scale-factor",
+        String(viewport.scale * viewport.userUnit),
+      );
+      task = page.render({
+        canvas,
+        viewport,
+        transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
+      });
+      await task.promise;
+      if (!active || thumbnail) return;
+      target.append(text);
+      layer = new library.TextLayer({
+        textContentSource: await page.getTextContent(),
+        container: text,
+        viewport,
+      });
+      if (!active) return;
+      await layer.render();
+      if (!active) return;
+      textLayer.current = layer;
+      setRendered((value) => value + 1);
+    })().catch(() => {
+      if (active) setError(true);
+    });
+    return () => {
+      active = false;
+      task?.cancel();
+      layer?.cancel();
+      textLayer.current = null;
+      canvas.remove();
+      text.remove();
+    };
+  }, [pdf, pageNumber, scale, thumbnail, visible]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: apply highlights again after the asynchronous text layer is ready.
+  useEffect(() => {
+    const layer = textLayer.current;
+    if (!layer || thumbnail) return;
+    let cursor = 0;
+    let selectedMark: HTMLElement | undefined;
+    for (const [index, div] of layer.textDivs.entries()) {
+      const value = layer.textContentItemsStr[index] ?? "";
+      const end = cursor + value.length;
+      div.replaceChildren();
+      let localCursor = 0;
+      for (const match of matches ?? []) {
+        if (match.end <= cursor || match.start >= end) continue;
+        const start = Math.max(match.start - cursor, 0);
+        const finish = Math.min(match.end - cursor, value.length);
+        div.append(document.createTextNode(value.slice(localCursor, start)));
+        const mark = document.createElement("mark");
+        mark.className = "pdf-find-highlight";
+        mark.textContent = value.slice(start, finish);
+        if (match === selected) {
+          mark.classList.add("selected");
+          selectedMark ??= mark;
+        }
+        div.append(mark);
+        localCursor = finish;
+      }
+      div.append(document.createTextNode(value.slice(localCursor)));
+      cursor = end;
+    }
+    selectedMark?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [matches, selected, rendered, thumbnail]);
+  return (
+    <div ref={container} className={thumbnail ? "pdf-thumbnail" : "pdf-page"}>
+      {error ? <p role="alert">このページを描画できませんでした。</p> : null}
+    </div>
+  );
+}
+
 export function PdfViewer({
   contentUrl,
   path,
@@ -5,28 +148,237 @@ export function PdfViewer({
   contentUrl: string;
   path: string;
 }) {
+  const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [scale, setScale] = useState(1);
+  const [query, setQuery] = useState("");
+  const [matches, setMatches] = useState<Match[]>([]);
+  const [selected, setSelected] = useState(0);
+  const [searching, setSearching] = useState(false);
+  const texts = useRef(new Map<number, string>());
   const filename = path.split("/").at(-1) ?? "document.pdf";
-
+  useEffect(() => {
+    let active = true;
+    let task: PDFDocumentLoadingTask | undefined;
+    setPdf(null);
+    setPage(1);
+    setQuery("");
+    setMatches([]);
+    setError(null);
+    texts.current.clear();
+    void import("pdfjs-dist")
+      .then(async (library) => {
+        if (!active) return;
+        library.GlobalWorkerOptions.workerSrc = workerUrl;
+        const assets = `${import.meta.env.BASE_URL}pdf-assets/`;
+        task = library.getDocument({
+          url: contentUrl,
+          cMapUrl: `${assets}cmaps/`,
+          cMapPacked: true,
+          standardFontDataUrl: `${assets}standard_fonts/`,
+          wasmUrl: `${assets}wasm/`,
+          iccUrl: `${assets}iccs/`,
+          enableXfa: false,
+        });
+        const document = await task.promise;
+        if (active) setPdf(document);
+      })
+      .catch((error) => {
+        if (active)
+          setError(
+            error?.name === "PasswordException"
+              ? "パスワードで保護されたPDFは表示できません。ダウンロードして開いてください。"
+              : "PDFを読み込めませんでした。ダウンロードして確認できます。",
+          );
+      });
+    return () => {
+      active = false;
+      void task?.destroy().catch(() => {});
+    };
+  }, [contentUrl]);
+  useEffect(() => {
+    setMatches([]);
+    setSelected(0);
+    if (!pdf || !query) {
+      setSearching(false);
+      return;
+    }
+    let active = true;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const found: Match[] = [];
+        for (let number = 1; number <= pdf.numPages; number++) {
+          let text = texts.current.get(number);
+          if (text === undefined) {
+            const content = await (await pdf.getPage(number)).getTextContent();
+            if (!active) return;
+            text = content.items
+              .flatMap((item) => ("str" in item ? [item.str] : []))
+              .join("");
+            texts.current.set(number, text);
+          }
+          let offset = text.indexOf(query);
+          while (offset !== -1) {
+            found.push({
+              page: number,
+              start: offset,
+              end: offset + query.length,
+            });
+            offset = text.indexOf(query, offset + query.length);
+          }
+        }
+        if (!active) return;
+        setMatches(found);
+        setSearching(false);
+        if (found[0]) setPage(found[0].page);
+      })().catch(() => {
+        if (active) {
+          setSearching(false);
+          setError("PDFの本文を検索できませんでした。");
+        }
+      });
+    }, 200);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [pdf, query]);
+  const pageMatches = useMemo(
+    () => matches.filter((match) => match.page === page),
+    [matches, page],
+  );
+  const selectMatch = (index: number) => {
+    const next = (index + matches.length) % matches.length;
+    const match = matches[next];
+    if (match) {
+      setSelected(next);
+      setPage(match.page);
+    }
+  };
   return (
-    <section aria-label="PDFビューアー" className="media-viewer">
+    <section aria-label="PDFビューアー" className="media-viewer pdf-viewer">
       <div className="viewer-toolbar">
+        <button
+          type="button"
+          disabled={!pdf || page <= 1}
+          onClick={() => setPage((value) => value - 1)}
+        >
+          前のページ
+        </button>
+        <label>
+          ページ
+          <input
+            type="number"
+            min={1}
+            max={pdf?.numPages ?? 1}
+            value={page}
+            disabled={!pdf}
+            onChange={(event) => {
+              const value = Number(event.currentTarget.value);
+              if (
+                pdf &&
+                Number.isInteger(value) &&
+                value >= 1 &&
+                value <= pdf.numPages
+              )
+                setPage(value);
+            }}
+          />
+        </label>
+        <span>/ {pdf?.numPages ?? "—"}</span>
+        <button
+          type="button"
+          disabled={!pdf || page >= pdf.numPages}
+          onClick={() => setPage((value) => value + 1)}
+        >
+          次のページ
+        </button>
+        <label>
+          拡大率
+          <select
+            value={scale}
+            onChange={(event) => setScale(Number(event.currentTarget.value))}
+          >
+            {[0.5, 0.75, 1, 1.25, 1.5, 2, 3].map((value) => (
+              <option key={value} value={value}>
+                {value * 100}%
+              </option>
+            ))}
+          </select>
+        </label>
         <a download={filename} href={contentUrl}>
           ダウンロード
         </a>
       </div>
-      <object
-        className="pdf-object"
-        data={contentUrl}
-        title={`${path} PDF`}
-        type="application/pdf"
-      >
-        <p>
-          PDFを表示できません。
-          <a download={filename} href={contentUrl}>
-            PDFをダウンロード
-          </a>
-        </p>
-      </object>
+      <div className="viewer-toolbar">
+        <label>
+          PDF内検索
+          <input
+            value={query}
+            disabled={!pdf}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            placeholder="大文字と小文字を区別"
+          />
+        </label>
+        <button
+          type="button"
+          disabled={!matches.length}
+          onClick={() => selectMatch(selected - 1)}
+        >
+          前の一致
+        </button>
+        <button
+          type="button"
+          disabled={!matches.length}
+          onClick={() => selectMatch(selected + 1)}
+        >
+          次の一致
+        </button>
+        {query ? (
+          <span role="status">
+            {searching
+              ? "本文を検索中です。"
+              : `${matches.length ? selected + 1 : 0} / ${matches.length}件`}
+          </span>
+        ) : null}
+      </div>
+      {error ? (
+        <p role="alert">{error}</p>
+      ) : !pdf ? (
+        <p role="status">PDFを読み込んでいます。</p>
+      ) : null}
+      {pdf ? (
+        <div className="pdf-layout">
+          <aside aria-label="PDFサムネイル" className="pdf-thumbnails">
+            {Array.from(
+              { length: pdf.numPages },
+              (_value, index) => index + 1,
+            ).map((number) => (
+              <button
+                type="button"
+                key={number}
+                aria-label={`${number}ページのサムネイル`}
+                aria-pressed={page === number}
+                onClick={() => setPage(number)}
+              >
+                <PdfPage pdf={pdf} pageNumber={number} scale={1} thumbnail />
+                <span>{number}</span>
+              </button>
+            ))}
+          </aside>
+          <div className="pdf-pages">
+            <PdfPage
+              pdf={pdf}
+              pageNumber={page}
+              scale={scale}
+              matches={pageMatches}
+              selected={matches[selected]}
+            />
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

@@ -1,7 +1,23 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
 import { defineConfig } from "vitest/config";
+
+const pdfRoot = new URL("./node_modules/pdfjs-dist/", import.meta.url);
+const pdfAssets = new Map<string, URL>(
+  ["cmaps", "standard_fonts", "wasm", "iccs"].flatMap((directory) =>
+    readdirSync(new URL(`${directory}/`, pdfRoot))
+      .filter((name) => !name.startsWith("quickjs-eval"))
+      .map(
+        (name) =>
+          [
+            `/${directory}/${name}`,
+            new URL(`${directory}/${name}`, pdfRoot),
+          ] as const,
+      ),
+  ),
+);
 
 export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
@@ -34,6 +50,32 @@ export default defineConfig({
     },
   },
   plugins: [
+    {
+      name: "pdf-assets",
+      configureServer(server) {
+        server.middlewares.use("/pdf-assets", (request, response, next) => {
+          const source = pdfAssets.get((request.url ?? "").split("?")[0] ?? "");
+          if (!source) return next();
+          response.setHeader(
+            "Content-Type",
+            source.pathname.endsWith(".wasm")
+              ? "application/wasm"
+              : source.pathname.endsWith(".js")
+                ? "text/javascript"
+                : "application/octet-stream",
+          );
+          response.end(readFileSync(source));
+        });
+      },
+      generateBundle() {
+        for (const [path, source] of pdfAssets)
+          this.emitFile({
+            type: "asset",
+            fileName: `pdf-assets${path}`,
+            source: readFileSync(source),
+          });
+      },
+    },
     react(),
     VitePWA({
       registerType: "prompt",

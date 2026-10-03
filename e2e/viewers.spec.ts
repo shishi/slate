@@ -1,4 +1,92 @@
 import { expect, test } from "@playwright/test";
+import { pdfFixture } from "./pdf-fixture";
+
+test("renders selectable PDF text with page navigation, thumbnails, zoom and document search", async ({
+  page,
+  request,
+}) => {
+  await page.addInitScript(() =>
+    Object.defineProperty(crypto, "randomUUID", {
+      configurable: true,
+      value: undefined,
+    }),
+  );
+  expect(
+    (
+      await request.post("/api/v1/operations/upload", {
+        params: {
+          path: "two-pages.pdf",
+          operationId: crypto.randomUUID(),
+          actor: "e2e",
+          client: "pdf-viewer",
+        },
+        headers: { "Content-Type": "application/octet-stream" },
+        data: pdfFixture(["First page Slate", "Second page needle needle"]),
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "two-pages.pdf", exact: true })
+    .press("Enter");
+  const viewer = page.getByRole("region", {
+    name: "PDFビューアー",
+    exact: true,
+  });
+  const text = viewer.locator(".textLayer");
+  await expect(text).toContainText("First page Slate");
+  await expect(
+    viewer.getByRole("spinbutton", { name: "ページ", exact: true }),
+  ).toHaveValue("1");
+  await viewer.getByRole("button", { name: "次のページ", exact: true }).click();
+  await expect(text).toContainText("Second page needle needle");
+  await viewer
+    .getByRole("button", { name: "1ページのサムネイル", exact: true })
+    .click();
+  await expect(text).toContainText("First page Slate");
+  const canvas = viewer.locator(".pdf-page canvas");
+  const initialWidth = await canvas.evaluate(
+    (element) => element.getBoundingClientRect().width,
+  );
+  await viewer
+    .getByRole("combobox", { name: "拡大率", exact: true })
+    .selectOption("1.5");
+  await expect
+    .poll(() =>
+      canvas.evaluate((element) => element.getBoundingClientRect().width),
+    )
+    .toBe(initialWidth * 1.5);
+  await viewer
+    .getByRole("textbox", { name: "PDF内検索", exact: true })
+    .fill("needle");
+  await expect(
+    viewer.getByRole("status").filter({ hasText: "1 / 2件" }),
+  ).toBeVisible();
+  await expect(text).toContainText("Second page needle needle");
+  await expect(viewer.locator(".pdf-find-highlight")).toHaveCount(2);
+  await viewer.getByRole("button", { name: "次の一致", exact: true }).click();
+  await expect(
+    viewer.getByRole("status").filter({ hasText: "2 / 2件" }),
+  ).toBeVisible();
+  await text.getByText("needle", { exact: true }).first().dblclick();
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(
+    "needle",
+  );
+  expect(
+    await canvas.evaluate((element) => {
+      const context = (element as HTMLCanvasElement).getContext("2d");
+      if (!context) return false;
+      return context
+        .getImageData(
+          0,
+          0,
+          (element as HTMLCanvasElement).width,
+          (element as HTMLCanvasElement).height,
+        )
+        .data.some((value, index) => index % 4 !== 3 && value < 200);
+    }),
+  ).toBe(true);
+});
 
 test("browses relative HTML and CSS without running scripts or leaving Slate", async ({
   page,
@@ -378,8 +466,12 @@ test("uses Safe previews and semantic standalone media viewers", async ({
   await expect(
     page.getByRole("region", { name: "PDFビューアー" }),
   ).toBeVisible();
-  await expect(page.locator('object[title="guide.pdf PDF"]')).toHaveAttribute(
-    "data",
-    "/api/v1/content?path=guide.pdf",
+  await expect(
+    page
+      .getByRole("region", { name: "PDFビューアー" })
+      .getByRole("link", { name: "ダウンロード" }),
+  ).toHaveAttribute("href", "/api/v1/content?path=guide.pdf");
+  await expect(page.locator(".pdf-page .textLayer")).toContainText(
+    "Slate PDF fixture",
   );
 });
