@@ -2113,7 +2113,7 @@ export function createOfflineApi(
       roots.push({ path: root.path, baseRevision: revision });
       for (const entry of [replica, ...descendants]) {
         const dependency =
-          entry.entryType === "file" && entry.path === root.path
+          entry.entryType === "file" || entry.entryType === "directory"
             ? pending
                 .filter(
                   (operation) =>

@@ -1,4 +1,4 @@
-import { readFile, unlink } from "node:fs/promises";
+import { readFile, rm, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
@@ -11,7 +11,7 @@ const fixturePaths = [
   "image copy.png",
   "offline-image-copy copy.png",
   "offline-text-source.md",
-  "offline-text-copy.md",
+  "offline-text-folder/offline-text-copy.md",
 ].map((path) => resolve(process.cwd(), "data/e2e-vault", path));
 
 test.afterEach(async () => {
@@ -24,6 +24,10 @@ test.afterEach(async () => {
       }
     }),
   );
+  await rm(resolve(process.cwd(), "data/e2e-vault/offline-text-folder"), {
+    recursive: true,
+    force: true,
+  });
 });
 
 for (const collision of [false, true]) {
@@ -300,7 +304,7 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
   }
 });
 
-test("duplicates UTF-16 text offline and retains edits through queued Trash and Undo", async ({
+test("duplicates UTF-16 text offline and restores an unsynced directory through Trash Undo", async ({
   page,
   context,
   request,
@@ -334,11 +338,26 @@ test("duplicates UTF-16 text offline and retains edits through queued Trash and 
   await expect(editor).toContainText("元の本文");
   await context.setOffline(true);
   try {
+    const explorer = page.getByRole("region", { name: "Explorer" });
+    await explorer.focus();
+    await explorer.press("Shift+F10");
+    await page
+      .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+      .click();
+    await page
+      .getByRole("textbox", { name: "新しいディレクトリのパス" })
+      .fill("offline-text-folder");
+    await page.getByRole("button", { name: "作成", exact: true }).click();
+    const folder = page.getByRole("treeitem", {
+      name: "offline-text-folder",
+      exact: true,
+    });
+    await folder.press("ArrowRight");
     await source.click({ button: "right" });
     await page.getByRole("menuitem", { name: "複製", exact: true }).click();
     await page
       .getByRole("textbox", { name: "複製先のパス" })
-      .fill("offline-text-copy.md");
+      .fill("offline-text-folder/offline-text-copy.md");
     await page
       .getByRole("dialog", { name: "複製", exact: true })
       .getByRole("button", { name: "複製", exact: true })
@@ -359,7 +378,7 @@ test("duplicates UTF-16 text offline and retains edits through queued Trash and 
     await page.reload();
     await expect(editor).toContainText("再接続前の編集");
     await page
-      .getByRole("treeitem", { name: "offline-text-copy.md", exact: true })
+      .getByRole("treeitem", { name: "offline-text-folder", exact: true })
       .click({ button: "right" });
     await page
       .getByRole("menuitem", { name: "Trashへ移動", exact: true })
@@ -385,13 +404,15 @@ test("duplicates UTF-16 text offline and retains edits through queued Trash and 
     await expect
       .poll(async () => {
         const response = await request.get(
-          "/api/v1/files?path=offline-text-copy.md",
+          "/api/v1/files?path=offline-text-folder/offline-text-copy.md",
         );
         return response.ok() ? (await response.json()).content : null;
       })
       .toContain("再接続前の編集");
     const copied = await (
-      await request.get("/api/v1/files?path=offline-text-copy.md")
+      await request.get(
+        "/api/v1/files?path=offline-text-folder/offline-text-copy.md",
+      )
     ).json();
     expect(copied).toMatchObject({
       encoding: "utf-16be",
@@ -401,7 +422,9 @@ test("duplicates UTF-16 text offline and retains edits through queued Trash and 
     expect(copied.content).toContain("created_at:");
     expect(copied.content).not.toContain("created_at: old");
     const raw = await (
-      await request.get("/api/v1/content?path=offline-text-copy.md")
+      await request.get(
+        "/api/v1/content?path=offline-text-folder/offline-text-copy.md",
+      )
     ).body();
     expect([...raw.subarray(0, 2)]).toEqual([0xfe, 0xff]);
     expect(new TextDecoder("utf-16be").decode(raw)).toContain(

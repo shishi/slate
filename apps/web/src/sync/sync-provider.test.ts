@@ -122,12 +122,29 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
-  test.each([false, true])(
-    "queues unsynced files for Trash and freezes confirmed versions through restart on external change=%s",
-    async (changed) => {
+  test.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ] as const)(
+    "queues unsynced Trash with directory=%s and freezes versions through restart on external change=%s",
+    async (directory, changed) => {
       vi.stubGlobal("navigator", { onLine: false });
       database = await openSlateDatabase(databaseName);
       const vault = new MemoryVault();
+      const notePath = directory ? "new-folder/new.html" : "new.html";
+      const rootPath = directory ? "new-folder" : notePath;
+      const rootRevision = directory
+        ? `tree-v1:${createHash("sha256")
+            .update(
+              JSON.stringify([
+                ["empty", "directory"],
+                ["new.html", "file", "saved"],
+              ]),
+            )
+            .digest("hex")}`
+        : "saved";
       let online = false;
       let interruptTrash = true;
       const server = new Map<
@@ -139,6 +156,19 @@ describe("createOfflineApi", () => {
       const text = "<p>latest offline edit</p>";
       const canonical = `${text}\n<p>merged server content</p>`;
       const remote = {
+        createDirectory: async (
+          request: Parameters<BrowserApi["createDirectory"]>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          calls.push(`directory:${request.path}`);
+          return {
+            ...request,
+            kind: "create_directory",
+            revision: "directory",
+            replayed: false,
+            warnings: [],
+          };
+        },
         getTree: async () => {
           throw new NetworkError(new TypeError("offline"));
         },
@@ -206,7 +236,7 @@ describe("createOfflineApi", () => {
         ) => {
           calls.push("trash");
           expect(request.items).toEqual([
-            { path: "new.html", baseRevision: "saved" },
+            { path: rootPath, baseRevision: rootRevision },
             { path: "new.bin", baseRevision: "uploaded:new.bin" },
           ]);
           if (interruptTrash) {
@@ -216,11 +246,14 @@ describe("createOfflineApi", () => {
             );
           }
           if (changed) throw new ApiError(409, "revision_conflict");
-          for (const item of request.items) server.delete(item.path);
+          for (const item of request.items)
+            for (const path of server.keys())
+              if (path === item.path || path.startsWith(`${item.path}/`))
+                server.delete(path);
           return {
             operationId: request.operationId,
             kind: "batch_trash",
-            path: "new.html",
+            path: rootPath,
             trashedEntries: request.items.map((item) => ({
               originalPath: item.path,
               revision: item.baseRevision,
@@ -267,16 +300,28 @@ describe("createOfflineApi", () => {
         new DraftQueue({ database }),
       );
       const audit = { actor: "user", client: "slate-web" };
+      if (directory) {
+        await api.createDirectory({
+          ...audit,
+          operationId: "create-parent",
+          path: "new-folder",
+        });
+        await api.createDirectory({
+          ...audit,
+          operationId: "create-child",
+          path: "new-folder/empty",
+        });
+      }
       const created = await api.createFile({
         ...audit,
         operationId: "create-new",
-        path: "new.html",
+        path: notePath,
         content: "initial",
       });
       await api.saveText({
         ...audit,
         operationId: "edit-new",
-        path: "new.html",
+        path: notePath,
         baseRevision: created.revision as string,
         content: text,
       });
@@ -290,18 +335,18 @@ describe("createOfflineApi", () => {
         await api.trashEntry({
           ...audit,
           operationId: "cancelled-trash",
-          path: "new.html",
+          path: rootPath,
         }),
       ).toMatchObject({ queued: true });
       expect(await engine.cancelTrash("cancelled-trash")).toBe(true);
-      expect(await database.count("pendingOperations")).toBe(3);
+      expect(await database.count("pendingOperations")).toBe(directory ? 5 : 3);
       expect((await api.getTree()).entries).toContainEqual(
-        expect.objectContaining({ path: "new.html" }),
+        expect.objectContaining({ path: notePath }),
       );
       await api.trashEntries({
         ...audit,
         operationId: "trash-new",
-        items: [{ path: "new.html" }, { path: "new.bin" }],
+        items: [{ path: rootPath }, { path: "new.bin" }],
       });
       await engine.stop();
       database.close();
@@ -321,7 +366,16 @@ describe("createOfflineApi", () => {
       ]);
       online = true;
       await engine.synchronize();
-      expect(calls).toEqual(["upload", "create", "save", "trash"]);
+      const expectedCalls = [
+        ...(directory
+          ? ["directory:new-folder", "directory:new-folder/empty"]
+          : []),
+        "upload",
+        "create",
+        "save",
+        "trash",
+      ];
+      expect(calls).toEqual(expectedCalls);
       expect(await database.count("pendingOperations")).toBe(1);
       await engine.stop();
       database.close();
@@ -336,7 +390,7 @@ describe("createOfflineApi", () => {
         new DraftQueue({ database }),
       );
       await engine.initialize();
-      expect(new TextDecoder().decode(await vault.read("new.html"))).toBe(
+      expect(new TextDecoder().decode(await vault.read(notePath))).toBe(
         canonical,
       );
       if (changed)
@@ -345,13 +399,13 @@ describe("createOfflineApi", () => {
           revision: "external",
         });
       await engine.synchronize();
-      expect(calls).toEqual(["upload", "create", "save", "trash", "trash"]);
+      expect(calls).toEqual([...expectedCalls, "trash"]);
       expect(await database.count("pendingOperations")).toBe(0);
       expect(server.get("keep.bin")?.content).toEqual(binary);
       if (changed) {
         expect(
           (await database.getAll("conflicts")).find(
-            (entry) => entry.path === "new.html",
+            (entry) => entry.path === notePath,
           )?.localValue,
         ).toBe(canonical);
         expect(
@@ -363,10 +417,10 @@ describe("createOfflineApi", () => {
           serverBytes: new Uint8Array([9, 8, 7]),
         });
       } else {
-        expect(server.has("new.html")).toBe(false);
+        expect(server.has(notePath)).toBe(false);
         expect(server.has("new.bin")).toBe(false);
         expect(engine.state.confirmedTrash?.paths).toEqual([
-          "new.html",
+          rootPath,
           "new.bin",
         ]);
       }

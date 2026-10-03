@@ -1,4 +1,9 @@
 import {
+  DIRECTORY_CONTENT_REVISION_PREFIX,
+  type DirectoryContentEntry,
+  serializeDirectoryContent,
+} from "../../../../shared/directory-content";
+import {
   encodeEditableText,
   type TextFormat,
 } from "../../../../shared/text-codec";
@@ -1143,6 +1148,35 @@ export class SyncEngine {
             )
               return undefined;
             if (!current.trash.started) {
+              for (const root of current.trash.roots ?? current.trash.items) {
+                const item = current.trash.items.find(
+                  (item) => item.path === root.path,
+                );
+                if (item?.replica.entryType !== "directory") continue;
+                const descendants = current.trash.items.filter((entry) =>
+                  entry.path.startsWith(`${root.path}/`),
+                );
+                if (
+                  ![item, ...descendants].some(
+                    (entry) => entry.pendingOperationId,
+                  )
+                )
+                  continue;
+                const snapshot = descendants.map(
+                  (entry): DirectoryContentEntry =>
+                    entry.replica.entryType === "directory"
+                      ? [entry.path.slice(root.path.length + 1), "directory"]
+                      : [
+                          entry.path.slice(root.path.length + 1),
+                          "file",
+                          entry.confirmed?.revision ?? entry.baseRevision,
+                        ],
+                );
+                item.confirmed = {
+                  revision: `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`,
+                  content: new Uint8Array(),
+                };
+              }
               current.trash.started = true;
               await this.#database.put("pendingOperations", current);
             }
@@ -1605,10 +1639,11 @@ export class SyncEngine {
               continue;
             for (const item of queued.trash.items) {
               if (item.pendingOperationId !== operation.operationId) continue;
-              const content = operationContentFiles(
-                operation,
-                canonicalContent,
-              ).find((file) => file.path === item.path)?.content;
+              const content = operation.createDirectory
+                ? new Uint8Array()
+                : operationContentFiles(operation, canonicalContent).find(
+                    (file) => file.path === item.path,
+                  )?.content;
               const revision =
                 result.uploadedEntries?.find((file) => file.path === item.path)
                   ?.revision ?? result.revision;
