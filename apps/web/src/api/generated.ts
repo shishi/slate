@@ -318,6 +318,55 @@ export interface SaveTextRequest {
   autoMerge?: boolean;
 }
 
+export type TimestampRepairPreviewResponseEstimatesItemField =
+  (typeof TimestampRepairPreviewResponseEstimatesItemField)[keyof typeof TimestampRepairPreviewResponseEstimatesItemField];
+
+export const TimestampRepairPreviewResponseEstimatesItemField = {
+  created_at: "created_at",
+  updated_at: "updated_at",
+} as const;
+
+export type TimestampRepairPreviewResponseEstimatesItemSource =
+  (typeof TimestampRepairPreviewResponseEstimatesItemSource)[keyof typeof TimestampRepairPreviewResponseEstimatesItemSource];
+
+export const TimestampRepairPreviewResponseEstimatesItemSource = {
+  filesystem_birthtime: "filesystem_birthtime",
+  earliest_retained_observation: "earliest_retained_observation",
+  filesystem_mtime: "filesystem_mtime",
+} as const;
+
+export type TimestampRepairPreviewResponseEstimatesItem = {
+  field: TimestampRepairPreviewResponseEstimatesItemField;
+  value: string;
+  source: TimestampRepairPreviewResponseEstimatesItemSource;
+};
+
+export interface TimestampRepairPreviewResponse {
+  path: string;
+  baseRevision: string;
+  confirmationId: string;
+  expiresAt: string;
+  content: string;
+  estimates: TimestampRepairPreviewResponseEstimatesItem[];
+}
+
+export interface TimestampRepairPreviewRequest {
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minLength 1 */
+  path: string;
+  /** @minLength 1 */
+  baseRevision: string;
+}
+
+export type TimestampRepairRequest = TimestampRepairPreviewRequest & {
+  /** @minLength 1 */
+  operationId: string;
+  confirmationId: string;
+};
+
 export interface RestoreRevisionRequest {
   /** @minLength 1 */
   operationId: string;
@@ -1374,6 +1423,198 @@ export const postApiV1OperationsSave = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsSaveResponse;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse200 = {
+  data: TimestampRepairPreviewResponse;
+  status: 200;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponseSuccess =
+  postApiV1OperationsTimestampRepairPreviewResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsTimestampRepairPreviewResponseError = (
+  | postApiV1OperationsTimestampRepairPreviewResponse400
+  | postApiV1OperationsTimestampRepairPreviewResponse403
+  | postApiV1OperationsTimestampRepairPreviewResponse404
+  | postApiV1OperationsTimestampRepairPreviewResponse409
+  | postApiV1OperationsTimestampRepairPreviewResponse500
+  | postApiV1OperationsTimestampRepairPreviewResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsTimestampRepairPreviewResponse =
+  | postApiV1OperationsTimestampRepairPreviewResponseSuccess
+  | postApiV1OperationsTimestampRepairPreviewResponseError;
+
+export const getPostApiV1OperationsTimestampRepairPreviewUrl = () => {
+  return `/api/v1/operations/timestamp-repair-preview`;
+};
+
+export const postApiV1OperationsTimestampRepairPreview = async (
+  timestampRepairPreviewRequest: TimestampRepairPreviewRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsTimestampRepairPreviewResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsTimestampRepairPreviewUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(timestampRepairPreviewRequest),
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsTimestampRepairPreviewResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsTimestampRepairPreviewResponse;
+};
+
+export type postApiV1OperationsTimestampRepairResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsTimestampRepairResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsTimestampRepairResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsTimestampRepairResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsTimestampRepairResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsTimestampRepairResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsTimestampRepairResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsTimestampRepairResponseSuccess =
+  postApiV1OperationsTimestampRepairResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsTimestampRepairResponseError = (
+  | postApiV1OperationsTimestampRepairResponse400
+  | postApiV1OperationsTimestampRepairResponse403
+  | postApiV1OperationsTimestampRepairResponse404
+  | postApiV1OperationsTimestampRepairResponse409
+  | postApiV1OperationsTimestampRepairResponse500
+  | postApiV1OperationsTimestampRepairResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsTimestampRepairResponse =
+  | postApiV1OperationsTimestampRepairResponseSuccess
+  | postApiV1OperationsTimestampRepairResponseError;
+
+export const getPostApiV1OperationsTimestampRepairUrl = () => {
+  return `/api/v1/operations/timestamp-repair`;
+};
+
+export const postApiV1OperationsTimestampRepair = async (
+  timestampRepairRequest: TimestampRepairRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsTimestampRepairResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsTimestampRepairUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(timestampRepairRequest),
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsTimestampRepairResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsTimestampRepairResponse;
 };
 
 export type postApiV1OperationsRestoreRevisionResponse200 = {

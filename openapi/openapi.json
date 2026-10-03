@@ -626,6 +626,119 @@
           "content"
         ]
       },
+      "TimestampRepairPreviewResponse": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "baseRevision": {
+            "type": "string"
+          },
+          "confirmationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "content": {
+            "type": "string"
+          },
+          "estimates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "field": {
+                  "type": "string",
+                  "enum": [
+                    "created_at",
+                    "updated_at"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "filesystem_birthtime",
+                    "earliest_retained_observation",
+                    "filesystem_mtime"
+                  ]
+                }
+              },
+              "required": [
+                "field",
+                "value",
+                "source"
+              ]
+            }
+          }
+        },
+        "required": [
+          "path",
+          "baseRevision",
+          "confirmationId",
+          "expiresAt",
+          "content",
+          "estimates"
+        ]
+      },
+      "TimestampRepairPreviewRequest": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "string",
+            "minLength": 1
+          },
+          "client": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "baseRevision": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "actor",
+          "client",
+          "path",
+          "baseRevision"
+        ]
+      },
+      "TimestampRepairRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/TimestampRepairPreviewRequest"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "operationId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "confirmationId": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            "required": [
+              "operationId",
+              "confirmationId"
+            ]
+          }
+        ]
+      },
       "RestoreRevisionRequest": {
         "type": "object",
         "properties": {
@@ -1810,6 +1923,178 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SaveTextRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed Vault operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Mutation origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Vault entry not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Revision or destination conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected operation failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Mutation service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/timestamp-repair-preview": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TimestampRepairPreviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Missing managed timestamp estimates with one-time confirmation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimestampRepairPreviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Mutation origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Vault entry not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Revision or destination conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected operation failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Mutation service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/timestamp-repair": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TimestampRepairRequest"
               }
             }
           }

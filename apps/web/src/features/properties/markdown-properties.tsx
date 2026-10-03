@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import type { TimestampRepairPreviewResponse } from "../../api/generated";
 import {
   addFrontmatterListItem,
   addFrontmatterProperty,
@@ -349,16 +350,79 @@ export function MarkdownProperties({
   source,
   onChange,
   pane = false,
+  repairBlockedReason = null,
+  onPreviewTimestampRepair,
+  onRepairTimestamps,
 }: {
   source: string;
   onChange: (source: string) => void;
   pane?: boolean;
+  repairBlockedReason?: string | null;
+  onPreviewTimestampRepair?: () => Promise<
+    TimestampRepairPreviewResponse | undefined
+  >;
+  onRepairTimestamps?: (
+    preview: TimestampRepairPreviewResponse,
+  ) => Promise<string | undefined>;
 }) {
   const model = parseFrontmatterProperties(source);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [newKey, setNewKey] = useState("");
   const [newKind, setNewKind] = useState<KindSelection>("");
   const [newValue, setNewValue] = useState<EditableScalarValue | null>(null);
+  const [repairPreview, setRepairPreview] =
+    useState<TimestampRepairPreviewResponse | null>(null);
+  const [repairBusy, setRepairBusy] = useState(false);
+  const [repairMessage, setRepairMessage] = useState<string | null>(null);
+  const sourceRef = useRef(source);
+  useEffect(() => {
+    sourceRef.current = source;
+    setRepairPreview(null);
+    setRepairMessage(null);
+  }, [source]);
+
+  const previewRepair = async () => {
+    if (!onPreviewTimestampRepair || repairBlockedReason || repairBusy) return;
+    const expectedSource = source;
+    setRepairBusy(true);
+    setRepairMessage(null);
+    try {
+      const preview = await onPreviewTimestampRepair();
+      if (sourceRef.current === expectedSource && preview)
+        setRepairPreview(preview);
+    } catch (error) {
+      setRepairMessage(
+        `修復プレビューを取得できませんでした: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      setRepairBusy(false);
+    }
+  };
+  const confirmRepair = async () => {
+    if (
+      !onRepairTimestamps ||
+      !repairPreview ||
+      repairBlockedReason ||
+      repairBusy
+    )
+      return;
+    setRepairBusy(true);
+    setRepairMessage(null);
+    try {
+      const warning = await onRepairTimestamps(repairPreview);
+      setRepairPreview(null);
+      setRepairMessage(
+        warning ?? "管理日時を修復しました。履歴から元に戻せます。",
+      );
+    } catch (error) {
+      setRepairPreview(null);
+      setRepairMessage(
+        `管理日時を修復できませんでした。プレビューからやり直してください: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      setRepairBusy(false);
+    }
+  };
 
   const apply = (result: FrontmatterPatchResult): boolean => {
     if (!result.ok) {
@@ -396,10 +460,82 @@ export function MarkdownProperties({
   return (
     <PropertiesContainer pane={pane}>
       {missingManaged.length > 0 ? (
-        <p className="property-note">
-          {missingManaged.join(" と ")} は次の保存成功時に作成されます。
-        </p>
+        <div>
+          <p className="property-note">
+            {missingManaged.join(" と ")} は次の保存成功時に作成されます。
+          </p>
+          {onPreviewTimestampRepair ? (
+            <button
+              type="button"
+              disabled={Boolean(repairBlockedReason) || repairBusy}
+              onClick={() => void previewRepair()}
+            >
+              管理日時の修復プレビュー
+            </button>
+          ) : null}
+          {repairBlockedReason && onPreviewTimestampRepair ? (
+            <p className="property-note">{repairBlockedReason}</p>
+          ) : null}
+        </div>
       ) : null}
+      {repairPreview ? (
+        <section
+          aria-label="管理日時の修復"
+          className="timestamp-repair-preview"
+        >
+          <h3>管理日時の推定値</h3>
+          <p>
+            実際の作成日時を保証する値ではありません。推定元と修復後の内容を確認してください。
+          </p>
+          <dl>
+            {repairPreview.estimates.map((estimate) => (
+              <div key={estimate.field}>
+                <dt>{estimate.field}（推定値）</dt>
+                <dd>
+                  <time dateTime={estimate.value}>
+                    {new Date(estimate.value).toLocaleString("ja-JP", {
+                      timeZone: "Asia/Tokyo",
+                      hour12: false,
+                    })}{" "}
+                    JST
+                  </time>
+                </dd>
+                <dd>
+                  {
+                    {
+                      filesystem_birthtime: "ファイル作成日時",
+                      earliest_retained_observation: "保持された最古の観測日時",
+                      filesystem_mtime: "ファイル更新日時",
+                    }[estimate.source]
+                  }
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <details open>
+            <summary>修復後のドキュメント</summary>
+            <pre>{repairPreview.content}</pre>
+          </details>
+          <button
+            type="button"
+            disabled={Boolean(repairBlockedReason) || repairBusy}
+            onClick={() => void confirmRepair()}
+          >
+            確認した推定値で修復
+          </button>
+          <button
+            type="button"
+            disabled={repairBusy}
+            onClick={() => {
+              setRepairPreview(null);
+              setRepairMessage(null);
+            }}
+          >
+            修復をキャンセル
+          </button>
+        </section>
+      ) : null}
+      {repairMessage ? <p role="status">{repairMessage}</p> : null}
       {model.status === "absent" || model.properties.length === 0 ? (
         <p>編集できる属性はまだありません。</p>
       ) : (

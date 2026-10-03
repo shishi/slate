@@ -1349,6 +1349,42 @@ export function createOfflineApi(
   const uploadFiles = remote.uploadFiles;
   return {
     ...remote,
+    previewTimestampRepair: remote.previewTimestampRepair
+      ? async (request) => {
+          await reconcileMutationIntents();
+          await queue.flush();
+          return mutationGate.runExclusive(async () => {
+            if ((await protectedReplicaPaths(database)).has(request.path))
+              throw new Error("history_pending_edits");
+            if (!remote.previewTimestampRepair)
+              throw new Error("timestamp_repair_unavailable");
+            return remote.previewTimestampRepair(request);
+          });
+        }
+      : undefined,
+    repairTimestamps: remote.repairTimestamps
+      ? async (request) => {
+          await reconcileMutationIntents();
+          await queue.flush();
+          return mutationGate.runExclusive(async () => {
+            if ((await protectedReplicaPaths(database)).has(request.path))
+              throw new Error("history_pending_edits");
+            if (!remote.repairTimestamps)
+              throw new Error("timestamp_repair_unavailable");
+            const result = await remote.repairTimestamps(request);
+            try {
+              await advanceMutationEpoch(database);
+              const file = await remote.readFile(result.path);
+              if (file.revision !== result.revision)
+                throw new Error("history_current_revision_changed");
+              await cacheFile(database, vault, result.path, file);
+            } catch (error) {
+              throw new Error("history_refresh_failed", { cause: error });
+            }
+            return result;
+          });
+        }
+      : undefined,
     restoreRevision: remote.restoreRevision
       ? async (request) => {
           await reconcileMutationIntents();

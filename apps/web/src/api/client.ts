@@ -21,6 +21,8 @@ import {
   postApiV1OperationsRestoreRevision,
   postApiV1OperationsRestoreTrash,
   postApiV1OperationsSave,
+  postApiV1OperationsTimestampRepair,
+  postApiV1OperationsTimestampRepairPreview,
   postApiV1OperationsTrash,
   postApiV1OperationsTrashBatch,
   postApiV1OperationsUndo,
@@ -74,6 +76,24 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 };
 
 export const browserApi: BrowserApi = {
+  previewTimestampRepair: async (request) =>
+    unwrap(
+      await postApiV1OperationsTimestampRepairPreview(
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
+  repairTimestamps: async (request) =>
+    unwrap(
+      await postApiV1OperationsTimestampRepair(
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
   getSettings: async () =>
     unwrap(await getApiV1Settings(sameOrigin, networkFetch), 200),
   updateSettings: async (settings) =>

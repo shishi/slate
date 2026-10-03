@@ -1660,3 +1660,9 @@ select:focus-visible,
     align-items: stretch;
   }
 }
+.timestamp-repair-preview pre {
+  max-height: 20rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

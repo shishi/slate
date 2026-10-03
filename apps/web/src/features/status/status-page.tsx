@@ -134,6 +134,11 @@ const available: readonly Capability[] = [
 
 const availableWithLimitations: readonly Capability[] = [
   {
+    label: "timestamp repair",
+    description:
+      "選択したMarkdownの不足日時を、ファイル作成・更新日時または保持した履歴から推定し、プレビューで確認して明示修復。オンラインのみ。既存値と不正なYAMLは変更しない",
+  },
+  {
     label: "external-change reconciliation",
     description:
       "管理日時のある外部 Markdown 更新で updated_at を反映。不正な YAML と不足した日時は変更せず、スキャン結果で修復を要求する",
@@ -261,10 +266,6 @@ const planned: readonly Capability[] = [
   {
     label: "single-writer tab coordination",
     description: "同一端末の複数タブにおける編集権の調停",
-  },
-  {
-    label: "timestamp repair",
-    description: "不足した管理日時の推定と確認付き修復",
   },
   {
     label: "local replica erase",

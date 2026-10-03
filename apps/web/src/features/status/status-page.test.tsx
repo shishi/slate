@@ -53,7 +53,6 @@ const planned = [
   "full offline mutations",
   "multi-device merge",
   "single-writer tab coordination",
-  "timestamp repair",
   "local replica erase",
   "Remote MCP",
   "MCP audit activity",
@@ -85,6 +84,7 @@ const unsupported = [
 ] as const;
 
 const availableWithLimitations = [
+  "timestamp repair",
   "external-change reconciliation",
   "frontmatter properties",
   "large text editing",

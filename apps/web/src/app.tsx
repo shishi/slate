@@ -32,6 +32,9 @@ import type {
   SaveTextRequest,
   ScanStatusResponse,
   ServerSettings,
+  TimestampRepairPreviewRequest,
+  TimestampRepairPreviewResponse,
+  TimestampRepairRequest,
   TrashEntryRequest,
   TrashListResponse,
   UndoOperationRequest,
@@ -111,6 +114,12 @@ import type {
 } from "./sync/sync-provider";
 
 export type BrowserApi = {
+  previewTimestampRepair?: (
+    request: TimestampRepairPreviewRequest,
+  ) => Promise<TimestampRepairPreviewResponse>;
+  repairTimestamps?: (
+    request: TimestampRepairRequest,
+  ) => Promise<OperationResult>;
   getSettings?: () => Promise<ServerSettings>;
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
   getTree: () => Promise<VaultTreeResponse>;
@@ -1097,7 +1106,7 @@ export function App({
     fileLoading || historyBusy
       ? "ファイルの操作が完了するまでお待ちください。"
       : sync?.state?.status === "offline" || !navigator.onLine
-        ? "オフラインでは履歴を復元できません。"
+        ? "オフラインではファイルを変更する操作を実行できません。"
         : (!document?.readOnly && autosave.status !== "synced") ||
             (sync?.state?.pendingCount ?? 0) > 0 ||
             (sync?.state?.conflicts.length ?? 0) > 0 ||
@@ -1105,7 +1114,7 @@ export function App({
             sync?.draftStatus === "draft_error" ||
             sync?.draftStatus === "stale_path_error" ||
             sync?.draftStatus === "quota_error"
-          ? "編集を保存し、競合を解消してから履歴を操作してください。"
+          ? "編集を保存し、競合を解消してから操作してください。"
           : null;
   const historyStateRef = useRef({
     blockedReason: historyBlockedReason,
@@ -1116,7 +1125,7 @@ export function App({
     revision: autosave.revision,
   };
   const mutateHistory = async (
-    kind: "restore" | "undo",
+    kind: "restore" | "undo" | "timestamp_repair",
     target: string,
     expected: HistoryDocument,
   ): Promise<string | undefined> => {
@@ -1128,6 +1137,7 @@ export function App({
       !current ||
       historyStateRef.current.blockedReason ||
       historyBusyRef.current ||
+      (kind === "timestamp_repair" && fileMutationBusyRef.current > 0) ||
       current.path !== expected.path ||
       revision !== expected.revision ||
       (!current.readOnly && current.value !== expected.content)
@@ -1149,6 +1159,16 @@ export function App({
             path: expected.path,
             revision: target,
             baseRevision: expected.revision,
+          });
+        } else if (kind === "timestamp_repair") {
+          if (!api.repairTimestamps)
+            throw new Error("timestamp_repair_unavailable");
+          result = await api.repairTimestamps({
+            ...audit,
+            operationId: operationId(),
+            path: expected.path,
+            baseRevision: expected.revision,
+            confirmationId: target,
           });
         } else
           result = await api.undoOperation(
@@ -4682,6 +4702,49 @@ export function App({
                 <MarkdownProperties
                   key={`properties:${document.sessionId}`}
                   onChange={(value) => updateDocumentValue(value, true)}
+                  repairBlockedReason={
+                    historyBlockedReason ??
+                    (operationSubmitting ||
+                    undoBusy ||
+                    Object.keys(recoveryBusy).length > 0
+                      ? "ファイルの操作が完了するまでお待ちください。"
+                      : null)
+                  }
+                  onPreviewTimestampRepair={
+                    api.previewTimestampRepair && api.repairTimestamps
+                      ? async () => {
+                          const current = currentDocumentRef.current;
+                          if (
+                            !current ||
+                            current.readOnly ||
+                            historyStateRef.current.blockedReason ||
+                            fileMutationBusyRef.current > 0
+                          )
+                            throw new Error("timestamp_repair_pending_edits");
+                          return api.previewTimestampRepair?.({
+                            ...audit,
+                            path: current.path,
+                            baseRevision: historyStateRef.current.revision,
+                          });
+                        }
+                      : undefined
+                  }
+                  onRepairTimestamps={async (preview) => {
+                    const warning = await mutateHistory(
+                      "timestamp_repair",
+                      preview.confirmationId,
+                      {
+                        path: preview.path,
+                        revision: preview.baseRevision,
+                        content: document.value,
+                      },
+                    );
+                    setNotice(
+                      warning ??
+                        "管理日時を修復しました。履歴から元に戻せます。",
+                    );
+                    return warning;
+                  }}
                   pane
                   source={document.value}
                 />

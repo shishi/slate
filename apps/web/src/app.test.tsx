@@ -184,6 +184,96 @@ function openEntryActions(label: string) {
 describe("App", () => {
   afterEach(() => vi.useRealTimers());
 
+  test("previews, cancels and confirms managed timestamp repair without autosaving the estimates", async () => {
+    let content = "# original\n";
+    let revision = "revision-1";
+    const proposed =
+      "---\ncreated_at: 2020-01-01T00:00:00.000Z\nupdated_at: 2020-01-01T00:00:00.000Z\n---\n# original\n";
+    const preview = vi.fn(async () => ({
+      path: "note.md",
+      baseRevision: revision,
+      confirmationId: "00000000-0000-4000-8000-000000000001",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+      content: proposed,
+      estimates: [
+        {
+          field: "created_at" as const,
+          value: "2020-01-01T00:00:00.000Z",
+          source: "filesystem_mtime" as const,
+        },
+      ],
+    }));
+    const repair = vi.fn(async (request: { operationId: string }) => {
+      content = proposed;
+      revision = "repaired";
+      return operationResult(
+        request.operationId,
+        "save",
+        "note.md",
+        revision,
+        content,
+      );
+    });
+    const save = vi.fn(createApi().saveText);
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content,
+            revision,
+            size: content.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+          previewTimestampRepair: preview,
+          repairTimestamps: repair,
+          saveText: save,
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "管理日時の修復プレビュー" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByText("ファイル更新日時")).toBeVisible(),
+    );
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "修復をキャンセル" }));
+    expect(repair).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "管理日時の修復プレビュー" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "確認した推定値で修復" }),
+      ).toBeVisible(),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "確認した推定値で修復" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByText("管理日時を修復しました。履歴から元に戻せます。"),
+      ).toBeVisible(),
+    );
+    expect(repair).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "note.md",
+        baseRevision: "revision-1",
+        confirmationId: "00000000-0000-4000-8000-000000000001",
+      }),
+    );
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(proposed);
+    expect(save).not.toHaveBeenCalled();
+  });
+
   test("shows hidden Vault entries by default", async () => {
     const api = createApi({
       getTree: async () => ({

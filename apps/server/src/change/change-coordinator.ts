@@ -89,6 +89,8 @@ export type ChangeErrorCode =
   | "confirmation_invalid"
   | "confirmation_required"
   | "confirmation_stale"
+  | "invalid_frontmatter"
+  | "timestamp_repair_not_needed"
   | "invalid_operation_id"
   | "invalid_vault_path"
   | "operation_id_conflict"
@@ -123,6 +125,34 @@ export type SaveTextInput = AuditInput & {
   baseRevision: string;
   content: string;
   autoMerge?: boolean;
+};
+
+export type TimestampRepairPreviewInput = {
+  actor: string;
+  client: string;
+  path: string;
+  baseRevision: string;
+};
+
+export type TimestampRepairInput = TimestampRepairPreviewInput &
+  AuditInput & {
+    confirmationId: string;
+  };
+
+export type TimestampRepairPreview = {
+  path: string;
+  baseRevision: string;
+  confirmationId: string;
+  expiresAt: string;
+  content: string;
+  estimates: Array<{
+    field: "created_at" | "updated_at";
+    value: string;
+    source:
+      | "filesystem_birthtime"
+      | "earliest_retained_observation"
+      | "filesystem_mtime";
+  }>;
 };
 
 export type RestoreRevisionInput = AuditInput & {
@@ -258,6 +288,7 @@ export type UndoOperationInput = AuditInput & { targetOperationId: string };
 
 type MutationRequest =
   | { kind: "save"; input: SaveTextInput }
+  | { kind: "timestamp_repair"; input: TimestampRepairInput }
   | { kind: "restore_revision"; input: RestoreRevisionInput }
   | { kind: "create_file"; input: CreateFileInput }
   | { kind: "upload"; input: UploadFileInput }
@@ -448,6 +479,13 @@ function requestFingerprint(request: MutationRequest): string {
     ["client", "string", input.client],
   ];
   switch (kind) {
+    case "timestamp_repair":
+      fields.push(
+        ["path", "string", input.path],
+        ["baseRevision", "string", input.baseRevision],
+        ["confirmationId", "string", input.confirmationId],
+      );
+      break;
     case "restore_revision":
       fields.push(
         ["path", "string", input.path],
@@ -783,6 +821,16 @@ export class ChangeCoordinator {
   private readonly duplicateCommitBarrier?: () => Promise<void>;
   private readonly duplicateDestinationOwnedBarrier?: () => Promise<void>;
   private readonly moveConfirmations = new Map<string, MoveConfirmation>();
+  private readonly timestampRepairConfirmations = new Map<
+    string,
+    {
+      input: TimestampRepairPreviewInput;
+      preview: TimestampRepairPreview;
+      format: TextFormat;
+      metadata: string;
+      expiresAtMs: number;
+    }
+  >();
   private readonly batchMoveConfirmations = new Map<
     string,
     BatchMoveConfirmation
@@ -835,6 +883,200 @@ export class ChangeCoordinator {
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
     await this.mutationBarrier?.();
     return this.runMutation(() => this.saveTextLocked(input));
+  }
+
+  async previewTimestampRepair(
+    input: TimestampRepairPreviewInput,
+  ): Promise<TimestampRepairPreview> {
+    return this.runMutation(async () => {
+      const path = validateMutationPath(input.path);
+      if (!isMarkdownPath(path)) throw new ChangeError("unsupported_file_type");
+      const current = await this.readEditable(path);
+      if (current.revision !== input.baseRevision)
+        throw new ChangeError("revision_conflict");
+      const status = await this.timestampRepairStatus(path, current.revision);
+      const parts = splitFrontmatter(current.content);
+      const document = parts ? parseDocument(parts.yaml) : undefined;
+      if (
+        (document &&
+          (document.errors.length > 0 || !isMap(document.contents))) ||
+        (!parts &&
+          /^---[ \t]*(?:\r?\n|$)/.test(current.content.replace(/^\ufeff/, "")))
+      ) {
+        throw new ChangeError("invalid_frontmatter");
+      }
+      const estimates: TimestampRepairPreview["estimates"] = [];
+      if (!document?.has("created_at")) {
+        let value = status.mtime.toISOString();
+        let source: TimestampRepairPreview["estimates"][number]["source"] =
+          "filesystem_mtime";
+        if (status.birthtimeMs > 0 && status.birthtimeMs <= status.mtimeMs) {
+          value = status.birthtime.toISOString();
+          source = "filesystem_birthtime";
+        } else {
+          const observation = this.ledger
+            .listRevisions(path)
+            .map((record) => Date.parse(record.observedAt))
+            .filter((date) => Number.isFinite(date) && date <= status.mtimeMs)
+            .sort((a, b) => a - b)[0];
+          if (observation !== undefined) {
+            value = new Date(observation).toISOString();
+            source = "earliest_retained_observation";
+          }
+        }
+        estimates.push({ field: "created_at", value, source });
+      }
+      if (!document?.has("updated_at"))
+        estimates.push({
+          field: "updated_at",
+          value: status.mtime.toISOString(),
+          source: "filesystem_mtime",
+        });
+      if (estimates.length === 0)
+        throw new ChangeError("timestamp_repair_not_needed");
+      const line = current.format.newline === "crlf" ? "\r\n" : "\n";
+      // Append absent keys to the source mapping so existing YAML literals stay intact.
+      let content: string;
+      if (
+        parts &&
+        document &&
+        isMap(document.contents) &&
+        document.contents.flow
+      ) {
+        for (const estimate of estimates)
+          document.set(estimate.field, estimate.value);
+        content = `${parts.bom}---${line}${normalizeNewlines(document.toString(), current.format.newline)}---${line}${parts.body}`;
+      } else if (parts) {
+        const range = document?.contents?.range;
+        const start = range?.[0] ?? 0;
+        const indent =
+          parts.yaml
+            .slice(parts.yaml.lastIndexOf("\n", start - 1) + 1, start)
+            .match(/^[ ]*/)?.[0] ?? "";
+        const additions = estimates
+          .map(
+            (estimate) =>
+              `${indent}${estimate.field}: ${estimate.value}${line}`,
+          )
+          .join("");
+        const withoutBom = current.content.slice(parts.bom.length);
+        const opening = withoutBom.match(/^---[ \t]*(?:\r?\n|$)/)?.[0] ?? "";
+        const offset =
+          parts.bom.length + opening.length + (range?.[2] ?? parts.yaml.length);
+        content = `${current.content.slice(0, offset)}${additions}${current.content.slice(offset)}`;
+      } else {
+        const bom = current.content.startsWith("\ufeff") ? "\ufeff" : "";
+        content = `${bom}---${line}${estimates.map((estimate) => `${estimate.field}: ${estimate.value}${line}`).join("")}---${line}${current.content.slice(bom.length)}`;
+      }
+      const time = this.now().getTime();
+      for (const [id, confirmation] of this.timestampRepairConfirmations) {
+        if (time >= confirmation.expiresAtMs)
+          this.timestampRepairConfirmations.delete(id);
+      }
+      const expiresAtMs = time + 5 * 60_000;
+      const preview: TimestampRepairPreview = {
+        path,
+        baseRevision: current.revision,
+        confirmationId: randomUUID(),
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        content,
+        estimates,
+      };
+      this.timestampRepairConfirmations.set(preview.confirmationId, {
+        input: { ...input, path },
+        preview,
+        format: current.format,
+        metadata: this.timestampRepairMetadata(status),
+        expiresAtMs,
+      });
+      return preview;
+    });
+  }
+
+  async repairTimestamps(input: TimestampRepairInput): Promise<ChangeResult> {
+    await this.mutationBarrier?.();
+    return this.runMutation(async () => {
+      const fingerprint = requestFingerprint({
+        kind: "timestamp_repair",
+        input,
+      });
+      const replay = this.replay(input.operationId, fingerprint);
+      if (replay) return replay;
+      this.assertNewOperation(input.operationId);
+      const confirmation = this.timestampRepairConfirmations.get(
+        input.confirmationId,
+      );
+      this.timestampRepairConfirmations.delete(input.confirmationId);
+      if (!confirmation) throw new ChangeError("confirmation_invalid");
+      if (this.now().getTime() >= confirmation.expiresAtMs)
+        throw new ChangeError("confirmation_expired");
+      const expected = confirmation.input;
+      if (
+        expected.actor !== input.actor ||
+        expected.client !== input.client ||
+        expected.path !== input.path ||
+        expected.baseRevision !== input.baseRevision
+      )
+        throw new ChangeError("confirmation_invalid");
+      const status = await this.timestampRepairStatus(
+        input.path,
+        input.baseRevision,
+      ).catch((error) => {
+        if (
+          error instanceof ChangeError &&
+          (error.code === "revision_conflict" ||
+            error.code === "vault_path_not_found")
+        )
+          throw new ChangeError("confirmation_stale");
+        throw error;
+      });
+      if (this.timestampRepairMetadata(status) !== confirmation.metadata)
+        throw new ChangeError("confirmation_stale");
+      return this.writeFileChange({
+        input,
+        kind: "save",
+        path: input.path,
+        baseRevision: input.baseRevision,
+        bytes: encodeEditableText(
+          confirmation.preview.content,
+          confirmation.format,
+        ),
+        content: confirmation.preview.content,
+        warnings: [],
+        observedAt: this.now(),
+        requestFingerprint: fingerprint,
+      });
+    });
+  }
+
+  private timestampRepairMetadata(status: Stats): string {
+    return JSON.stringify([
+      status.dev,
+      status.ino,
+      status.size,
+      status.mtimeMs,
+      status.birthtimeMs,
+    ]);
+  }
+
+  private async timestampRepairStatus(
+    path: string,
+    revision: string,
+  ): Promise<Stats> {
+    const absolute = await this.resolveExisting(path);
+    const handle = await open(
+      absolute,
+      constants.O_RDONLY | constants.O_NOFOLLOW,
+    ).catch(toChangeError);
+    try {
+      const status = await handle.stat();
+      if (!status.isFile()) throw new ChangeError("unsupported_entry_type");
+      if ((await hashOpenFile(handle)) !== revision)
+        throw new ChangeError("revision_conflict");
+      return status;
+    } finally {
+      await handle.close();
+    }
   }
 
   async normalizeExternalRevision(record: RevisionRecord): Promise<void> {

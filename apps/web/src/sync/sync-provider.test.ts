@@ -114,6 +114,95 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("protects drafts during timestamp repair and caches the confirmed canonical values", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const queue = new DraftQueue({ database });
+    let content = "# original\n";
+    let revision = "before";
+    const repaired =
+      "---\ncreated_at: 2020-01-01T00:00:00.000Z\nupdated_at: 2020-01-01T00:00:00.000Z\n---\n# original\n";
+    const preview = vi.fn(async () => ({
+      path: "note.md",
+      baseRevision: "before",
+      confirmationId: "token",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+      content: repaired,
+      estimates: [],
+    }));
+    const repair = vi.fn(async () => {
+      content = repaired;
+      revision = "after";
+      return {
+        operationId: "repair",
+        kind: "save",
+        path: "note.md",
+        revision,
+        content,
+        warnings: [],
+        replayed: false,
+      };
+    });
+    const remote = {
+      previewTimestampRepair: preview,
+      repairTimestamps: repair,
+      readFile: async () => ({
+        kind: "text",
+        content,
+        revision,
+        size: content.length,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(remote, database, vault, engine, queue);
+    const request = {
+      path: "note.md",
+      baseRevision: "before",
+      actor: "user",
+      client: "slate-web",
+    };
+    await queue.enqueue({
+      path: "note.md",
+      content: "unsaved",
+      baseRevision: "before",
+      revision: 1,
+      updatedAt: 1,
+    });
+    await expect(api.previewTimestampRepair?.(request)).rejects.toThrow(
+      "history_pending_edits",
+    );
+    await expect(
+      api.repairTimestamps?.({
+        ...request,
+        operationId: "repair",
+        confirmationId: "token",
+      }),
+    ).rejects.toThrow("history_pending_edits");
+    expect(preview).not.toHaveBeenCalled();
+    expect(repair).not.toHaveBeenCalled();
+    await database.delete("drafts", "note.md");
+    await api.previewTimestampRepair?.(request);
+    await api.repairTimestamps?.({
+      ...request,
+      operationId: "repair",
+      confirmationId: "token",
+    });
+    expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
+      repaired,
+    );
+    expect(await database.get("replica", "note.md")).toMatchObject({
+      revision: "after",
+      synced: true,
+    });
+  });
   test.each([
     "after background confirmation",
     "behind an offline pending save",

@@ -15,6 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { parseDocument } from "yaml";
 import { createApp } from "../src/app";
 import {
   AtomicWriteCommittedError,
@@ -38,6 +39,185 @@ import { Ledger } from "../src/storage/ledger";
 
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
+
+describe("managed timestamp repair", () => {
+  test("previews without writing and saves confirmed missing values with Undo", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const source =
+        '---\r\ncreated_at: null # keep\r\ntitle: "Original"\r\n...\r\n---\r\n# body\r\n';
+      const bytes = Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(source, "utf16le"),
+      ]);
+      const destination = join(vaultRoot, "note.md");
+      await writeFile(destination, bytes);
+      const mtime = new Date("2020-01-02T03:04:05.000Z");
+      await utimes(destination, mtime, mtime);
+      const request = {
+        ...audit,
+        path: "note.md",
+        baseRevision: revision(bytes),
+      };
+      const preview = await coordinator.previewTimestampRepair(request);
+      expect(parseDocument(preview.content.split("---\r\n")[1]).errors).toEqual(
+        [],
+      );
+      expect(preview.estimates).toEqual([
+        {
+          field: "updated_at",
+          value: mtime.toISOString(),
+          source: "filesystem_mtime",
+        },
+      ]);
+      expect(await readFile(destination)).toEqual(bytes);
+      expect(ledger.listOperations()).toHaveLength(0);
+      expect(preview.content).toContain(
+        'created_at: null # keep\r\ntitle: "Original"',
+      );
+      expect(preview.content.endsWith("---\r\n# body\r\n")).toBe(true);
+      const apply = {
+        ...request,
+        operationId: "repair",
+        confirmationId: preview.confirmationId,
+      };
+      const result = await coordinator.repairTimestamps(apply);
+      expect(result).toMatchObject({ kind: "save", content: preview.content });
+      expect(await readFile(destination)).toEqual(
+        Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from(preview.content, "utf16le"),
+        ]),
+      );
+      expect(
+        ledger
+          .listRevisions("note.md")
+          .some((record) => record.operationId === "repair"),
+      ).toBe(true);
+      expect(await coordinator.repairTimestamps(apply)).toMatchObject({
+        replayed: true,
+        revision: result.revision,
+      });
+      await expect(
+        coordinator.repairTimestamps({ ...apply, operationId: "reused" }),
+      ).rejects.toMatchObject({ code: "confirmation_invalid" });
+      await coordinator.undoOperation({
+        ...audit,
+        operationId: "undo-repair",
+        targetOperationId: "repair",
+      });
+      expect(await readFile(destination)).toEqual(bytes);
+    });
+  });
+
+  test("uses eligible metadata/history and rejects stale, expired and ineligible requests", async () => {
+    let clock = new Date(now);
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        const path = join(vaultRoot, "note.md");
+        await writeFile(path, "# body\n");
+        const future = new Date("2030-01-01T00:00:00.000Z");
+        await utimes(path, future, future);
+        const request = {
+          ...audit,
+          path: "note.md",
+          baseRevision: revision("# body\n"),
+        };
+        const first = await coordinator.previewTimestampRepair(request);
+        expect(first.estimates[0]).toEqual({
+          field: "created_at",
+          value: (await stat(path)).birthtime.toISOString(),
+          source: "filesystem_birthtime",
+        });
+        const older = new Date("2020-01-01T00:00:00.000Z");
+        await utimes(path, older, older);
+        ledger.recordExternalRevision(
+          "note.md",
+          request.baseRevision,
+          "2019-01-01T00:00:00.000Z",
+        );
+        const second = await coordinator.previewTimestampRepair(request);
+        expect(second.estimates[0]).toEqual({
+          field: "created_at",
+          value: "2019-01-01T00:00:00.000Z",
+          source: "earliest_retained_observation",
+        });
+        await expect(
+          coordinator.repairTimestamps({
+            ...request,
+            operationId: "wrong-client",
+            confirmationId: second.confirmationId,
+            client: "other",
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_invalid" });
+        const stale = await coordinator.previewTimestampRepair(request);
+        await writeFile(path, "competing change");
+        await expect(
+          coordinator.repairTimestamps({
+            ...request,
+            operationId: "stale",
+            confirmationId: stale.confirmationId,
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_stale" });
+        expect(await readFile(path, "utf8")).toBe("competing change");
+        await writeFile(path, "# body\n");
+        const expired = await coordinator.previewTimestampRepair(request);
+        clock = new Date(now.getTime() + 5 * 60_000);
+        await expect(
+          coordinator.repairTimestamps({
+            ...request,
+            operationId: "expired",
+            confirmationId: expired.confirmationId,
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_expired" });
+        for (const [source, code] of [
+          [
+            "---\ncreated_at: null\nupdated_at: unsupported\n---\nbody",
+            "timestamp_repair_not_needed",
+          ],
+          ["---\ninvalid: [\n---\nbody", "invalid_frontmatter"],
+        ]) {
+          await writeFile(path, source);
+          await expect(
+            coordinator.previewTimestampRepair({
+              ...request,
+              baseRevision: revision(source),
+            }),
+          ).rejects.toMatchObject({ code });
+        }
+      },
+      { now: () => clock },
+    );
+  });
+
+  test("guards atomic replacement against a change after confirmation validation", async () => {
+    let destination = "";
+    await withCoordinator(
+      async ({ coordinator, vaultRoot }) => {
+        destination = join(vaultRoot, "note.md");
+        await writeFile(destination, "body");
+        const request = {
+          ...audit,
+          path: "note.md",
+          baseRevision: revision("body"),
+        };
+        const preview = await coordinator.previewTimestampRepair(request);
+        await expect(
+          coordinator.repairTimestamps({
+            ...request,
+            operationId: "race",
+            confirmationId: preview.confirmationId,
+          }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+        expect(await readFile(destination, "utf8")).toBe("external edit");
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          await writeFile(destination, "external edit");
+        },
+      },
+    );
+  });
+});
 
 function revision(bytes: string | Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");

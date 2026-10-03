@@ -21,6 +21,37 @@ const saveRequest = z
     autoMerge: z.boolean().optional(),
   })
   .openapi("SaveTextRequest");
+const timestampRepairPreviewRequest = z
+  .object({
+    actor: z.string().min(1),
+    client: z.string().min(1),
+    path: z.string().min(1),
+    baseRevision: z.string().min(1),
+  })
+  .openapi("TimestampRepairPreviewRequest");
+const timestampRepairRequest = timestampRepairPreviewRequest
+  .extend({ ...audit, confirmationId: z.string().uuid() })
+  .openapi("TimestampRepairRequest");
+const timestampRepairPreviewResponse = z
+  .object({
+    path: z.string(),
+    baseRevision: z.string(),
+    confirmationId: z.string().uuid(),
+    expiresAt: z.string().datetime(),
+    content: z.string(),
+    estimates: z.array(
+      z.object({
+        field: z.enum(["created_at", "updated_at"]),
+        value: z.string().datetime(),
+        source: z.enum([
+          "filesystem_birthtime",
+          "earliest_retained_observation",
+          "filesystem_mtime",
+        ]),
+      }),
+    ),
+  })
+  .openapi("TimestampRepairPreviewResponse");
 const createFileRequest = z
   .object({ ...audit, path: z.string().min(1), content: z.string().optional() })
   .openapi("CreateFileRequest");
@@ -282,6 +313,44 @@ const saveRoute = createRoute({
     body: {
       required: true,
       content: { "application/json": { schema: saveRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const timestampRepairPreviewRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/timestamp-repair-preview",
+  request: {
+    body: {
+      required: true,
+      content: {
+        "application/json": { schema: timestampRepairPreviewRequest },
+      },
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: timestampRepairPreviewResponse },
+      },
+      description:
+        "Missing managed timestamp estimates with one-time confirmation",
+    },
+    400: responseDefinitions[400],
+    403: responseDefinitions[403],
+    404: responseDefinitions[404],
+    409: responseDefinitions[409],
+    500: responseDefinitions[500],
+    503: responseDefinitions[503],
+  },
+});
+const timestampRepairRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/timestamp-repair",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: timestampRepairRequest } },
     },
   },
   responses: responseDefinitions,
@@ -594,6 +663,16 @@ export function registerOperationRoutes(
   app.openapi(saveRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.saveText(context.req.valid("json")),
+    ),
+  );
+  app.openapi(timestampRepairPreviewRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.previewTimestampRepair(context.req.valid("json")),
+    ),
+  );
+  app.openapi(timestampRepairRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.repairTimestamps(context.req.valid("json")),
     ),
   );
   app.openapi(restoreRevisionRoute, (context) =>
