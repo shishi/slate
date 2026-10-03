@@ -436,6 +436,7 @@ export function isSameUpload(
   return (
     left.actor === right.actor &&
     left.client === right.client &&
+    left.copy === right.copy &&
     left.mediaType === right.mediaType &&
     left.content.length === right.content.length &&
     left.content.every((byte, index) => byte === right.content[index]) &&

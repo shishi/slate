@@ -217,10 +217,12 @@ export type BrowserApi = {
   previewMoveEntries: (
     request: BatchMovePreviewRequest,
   ) => Promise<BatchMovePreviewResponse>;
-  duplicateEntry: (request: DuplicateEntryRequest) => Promise<OperationResult>;
+  duplicateEntry: (
+    request: DuplicateEntryRequest,
+  ) => Promise<OperationResult & { queued?: boolean }>;
   duplicateEntries: (
     request: BatchDuplicateRequest,
-  ) => Promise<OperationResult>;
+  ) => Promise<OperationResult & { queued?: boolean }>;
   trashEntry: (
     request: TrashEntryRequest,
   ) => Promise<OperationResult & { queued?: boolean }>;
@@ -1273,12 +1275,21 @@ export function App({
     setUndoableOperation({
       kind: "file",
       operationId: confirmedUploadBatch.operationId,
-      action: ja.app.upload,
-      path: ja.app.uploadTarget(parentPath, confirmedUploadBatch.paths.length),
+      action:
+        confirmedUploadBatch.copy === "single"
+          ? ja.explorer.duplicate
+          : confirmedUploadBatch.copy === "batch"
+            ? ja.app.copyBatch
+            : ja.app.upload,
+      path: confirmedUploadBatch.copy
+        ? confirmedUploadBatch.paths.join("、")
+        : ja.app.uploadTarget(parentPath, confirmedUploadBatch.paths.length),
       paths: confirmedUploadBatch.paths,
     });
     setNotice(
-      ja.app.uploadedFiles(parentPath, confirmedUploadBatch.paths.length),
+      confirmedUploadBatch.copy
+        ? ja.app.copiedFiles(confirmedUploadBatch.paths.length)
+        : ja.app.uploadedFiles(parentPath, confirmedUploadBatch.paths.length),
     );
   }, [confirmedUploadBatch]);
   useEffect(() => {
@@ -2548,12 +2559,16 @@ export function App({
         sourcePath,
         destinationPath,
       });
-      setUndoableOperation({
-        kind: "file",
-        operationId: result.operationId,
-        action: ja.explorer.duplicate,
-        path: result.path,
-      });
+      if (result.queued) {
+        setNotice(ja.app.copyQueued);
+        setUndoableOperation(null);
+      } else
+        setUndoableOperation({
+          kind: "file",
+          operationId: result.operationId,
+          action: ja.explorer.duplicate,
+          path: result.path,
+        });
       return true;
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -2596,12 +2611,16 @@ export function App({
         return false;
       }
       const result = await api.duplicateEntries({ ...requestAudit, items });
-      setUndoableOperation({
-        kind: "file",
-        operationId: result.operationId,
-        action: ja.app.copyBatch,
-        path: ja.explorer.selectedItems(items.length),
-      });
+      if (result.queued) {
+        setNotice(ja.app.copyQueued);
+        setUndoableOperation(null);
+      } else
+        setUndoableOperation({
+          kind: "file",
+          operationId: result.operationId,
+          action: ja.app.copyBatch,
+          path: ja.explorer.selectedItems(items.length),
+        });
       return true;
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -2741,11 +2760,13 @@ export function App({
         );
       }
       setNotice(
-        ja.app.pasted(
-          clipboard.sourcePaths,
-          parentPath,
-          clipboard.kind === "copy" ? ja.explorer.copy : ja.app.move,
-        ),
+        clipboard.kind === "copy" && !navigator.onLine
+          ? ja.app.copyQueued
+          : ja.app.pasted(
+              clipboard.sourcePaths,
+              parentPath,
+              clipboard.kind === "copy" ? ja.explorer.copy : ja.app.move,
+            ),
       );
       try {
         await refreshTree();
@@ -2794,7 +2815,15 @@ export function App({
       } catch {
         // Keep the paste error as the actionable feedback.
       }
-      setError(ja.app.pasteFailed);
+      setError(
+        clipboard.kind === "copy" &&
+          operationError instanceof Error &&
+          (operationError.message === "offline_copy_unavailable" ||
+            operationError.message === "offline_file_unavailable" ||
+            operationError.message === "offline_parent_unavailable")
+          ? ja.app.copyUnavailable
+          : ja.app.pasteFailed,
+      );
     }
   }
 
@@ -3327,7 +3356,12 @@ export function App({
             ? ja.app.trashUnsynced
             : operationMessage === "offline_trash_unavailable"
               ? ja.app.trashRequiresCache
-              : ja.app.operationFailed,
+              : operation.kind === "duplicate" &&
+                  (operationMessage === "offline_copy_unavailable" ||
+                    operationMessage === "offline_file_unavailable" ||
+                    operationMessage === "offline_parent_unavailable")
+                ? ja.app.copyUnavailable
+                : ja.app.operationFailed,
       );
     } finally {
       operationSubmittingRef.current = false;
@@ -4868,15 +4902,17 @@ export function App({
               <p>
                 {syncConflict?.trash
                   ? ja.app.trashConflictHelp
-                  : syncConflict?.upload && syncConflict.serverDeleted
-                    ? ja.app.uploadConflictHelp
-                    : syncConflict?.serverDeleted
-                      ? ja.app.deletedConflictHelp
-                      : syncConflict?.createFile
-                        ? ja.app.createConflictHelp
-                        : syncConflict?.upload
-                          ? ja.app.attachmentConflictHelp
-                          : ja.app.textConflictHelp}
+                  : syncConflict?.upload?.copy
+                    ? ja.app.copyConflictHelp
+                    : syncConflict?.upload && syncConflict.serverDeleted
+                      ? ja.app.uploadConflictHelp
+                      : syncConflict?.serverDeleted
+                        ? ja.app.deletedConflictHelp
+                        : syncConflict?.createFile
+                          ? ja.app.createConflictHelp
+                          : syncConflict?.upload
+                            ? ja.app.attachmentConflictHelp
+                            : ja.app.textConflictHelp}
               </p>
               {conflictLoading ? <p>{ja.app.loadingServer}</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}

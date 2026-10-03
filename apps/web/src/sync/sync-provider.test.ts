@@ -118,6 +118,150 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each(["single", "batch"] as const)(
+    "copies cached binary files offline and preserves the %s copy through reload",
+    async (copy) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const files = [
+        {
+          sourcePath: "first.bin",
+          destinationPath: "first copy.bin",
+          content: new Uint8Array([0, 255, 1]),
+        },
+        {
+          sourcePath: "second.bin",
+          destinationPath: "second copy.bin",
+          content: new Uint8Array([254, 2, 128]),
+        },
+      ].slice(0, copy === "single" ? 1 : 2);
+      for (const file of files) {
+        await vault.write(file.sourcePath, file.content);
+        await database.put("replica", {
+          path: file.sourcePath,
+          kind: "binary",
+          entryType: "file",
+          revision: "source-revision",
+          size: file.content.length,
+          mediaType: "application/octet-stream",
+          synced: true,
+          onlineOnly: false,
+          lastAccessed: 0,
+        });
+      }
+      const duplicateEntry = vi.fn(async () => {
+        throw new NetworkError(new TypeError("offline"));
+      });
+      const duplicateEntries = vi.fn(async () => {
+        throw new NetworkError(new TypeError("offline"));
+      });
+      const uploadFiles = vi.fn(
+        async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          expect(request).toMatchObject({
+            operationId: "offline-copy",
+            parentPath: "",
+            exactPath: true,
+          });
+          expect(
+            await Promise.all(
+              request.files.map(async (file) => [
+                file.name,
+                [...new Uint8Array(await file.arrayBuffer())],
+              ]),
+            ),
+          ).toEqual(
+            files.map((file) => [file.destinationPath, [...file.content]]),
+          );
+          return {
+            operationId: request.operationId,
+            kind: "batch_upload",
+            path: files[0].destinationPath,
+            replayed: false,
+            warnings: [],
+            uploadedEntries: files.map((file) => ({
+              path: file.destinationPath,
+              revision: "copied-revision",
+            })),
+          };
+        },
+      );
+      const remote = {
+        getTree: async () => {
+          throw new NetworkError(new TypeError("offline"));
+        },
+        duplicateEntry,
+        duplicateEntries,
+        uploadFiles,
+      } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const audit = {
+        operationId: "offline-copy",
+        actor: "user",
+        client: "slate-web",
+      };
+      const items = files.map(({ sourcePath, destinationPath }) => ({
+        sourcePath,
+        destinationPath,
+      }));
+      const result =
+        copy === "single"
+          ? await api.duplicateEntry({ ...audit, ...items[0] })
+          : await api.duplicateEntries({ ...audit, items });
+      expect(result).toMatchObject({
+        queued: true,
+        path: files[0].destinationPath,
+      });
+      expect(duplicateEntry).not.toHaveBeenCalled();
+      expect(duplicateEntries).not.toHaveBeenCalled();
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.clear();
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      await engine.initialize();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      for (const file of files) {
+        expect((await api.getTree()).entries).toContainEqual(
+          expect.objectContaining({ path: file.destinationPath }),
+        );
+        expect(await vault.read(file.destinationPath)).toEqual(file.content);
+      }
+      await engine.synchronize();
+      expect(uploadFiles).toHaveBeenCalledOnce();
+      expect(engine.state.confirmedUploadBatch).toMatchObject({
+        copy,
+        paths: files.map((file) => file.destinationPath),
+      });
+      expect(await database.count("pendingOperations")).toBe(0);
+    },
+  );
+
   test.each([false, true])(
     "keeps offline attachment bytes through reload and retains both versions on collision=%s",
     async (collision) => {

@@ -121,7 +121,11 @@ export type SyncState = {
   pendingTrash?: { operationId: string; paths: string[]; batch: boolean };
   confirmedTrash?: { operationId: string; paths: string[]; batch: boolean };
   rejectedTrash?: { operationId: string; paths: string[] };
-  confirmedUploadBatch?: { operationId: string; paths: string[] };
+  confirmedUploadBatch?: {
+    operationId: string;
+    paths: string[];
+    copy?: "single" | "batch";
+  };
   confirmedSave?: {
     operationId: string;
     path: string;
@@ -1564,6 +1568,7 @@ export class SyncEngine {
           confirmedUploadBatch: {
             operationId: operation.operationId,
             paths: operation.upload.files.map((file) => file.path),
+            ...(operation.upload.copy ? { copy: operation.upload.copy } : {}),
           },
         });
       if (!operation.upload && !operation.createDirectory)

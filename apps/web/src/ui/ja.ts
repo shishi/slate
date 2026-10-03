@@ -70,6 +70,12 @@ export const ja = {
     saveFailed: "設定を保存できませんでした。接続と添付先を確認してください。",
   },
   app: {
+    copyQueued: "複製を端末に保持しました。再接続後に同期します。",
+    copiedFiles: (count: number) => `${count}件のファイルを複製しました。`,
+    copyUnavailable:
+      "オフライン複製には、この端末に原データを保持したバイナリーファイルと複製先の親ディレクトリーが必要です。テキスト、ディレクトリー、リンクはオンラインで複製してください。",
+    copyConflictHelp:
+      "複製先との衝突で同期を停止しました。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。",
     moveItems: (count: number) => `${count}項目を移動`,
     confirmTrashItems: (count: number) => `${count}項目のTrashへの移動を確認`,
     downloadItems: (count: number) => `${count}項目をダウンロード`,
@@ -482,7 +488,7 @@ export const ja = {
       {
         label: "basic offline replica/sync",
         description:
-          "基本的なオフライン複製と同期。初期複製はメタデータ、テキストとHTML、画像とPDF、その他バイナリーの順。保持した共通旧版でテキストを自動統合。ディレクトリーとMarkdown・HTMLの作成、編集、再読込、再接続同期に対応。同名テキストとの競合は両版を保持する。添付とExplorerの一括アップロード、同期済み通常ファイル・リンク・ディレクトリーのTrashもオフラインで保留できる",
+          "基本的なオフライン複製と同期。初期複製はメタデータ、テキストとHTML、画像とPDF、その他バイナリーの順。保持した共通旧版でテキストを自動統合。ディレクトリーとMarkdown・HTMLの作成、編集、再読込、再接続同期に対応。同名テキストとの競合は両版を保持する。添付とExplorerの一括アップロード、保持したバイナリーの合計50 MiBまでの単一・一括コピー、同期済み通常ファイル・リンク・ディレクトリーのTrashもオフラインで保留できる",
       },
       {
         label: "conflict preservation",
@@ -673,12 +679,12 @@ export const ja = {
       {
         label: "full offline mutations",
         description:
-          "オフラインでの移動、改名、複製、未同期ファイルと配下にリンクを含むディレクトリーのTrash。作成、添付、一括アップロード、同期済み通常ファイル・リンク・ディレクトリーのTrashは対応済み",
+          "オフラインでの移動、改名、テキスト・ディレクトリー・リンクの複製、未同期ファイルと配下にリンクを含むディレクトリーのTrash。作成、添付、一括アップロード、バイナリー複製、同期済み通常ファイル・リンク・ディレクトリーのTrashは対応済み",
       },
       {
         label: "multi-device merge",
         description:
-          "添付の同名衝突とTrash対象の外部変更以外のバイナリー競合の両版保持",
+          "添付・アップロード・バイナリー複製の同名衝突とTrash対象の外部変更以外のバイナリー競合の両版保持",
       },
       { label: "Remote MCP", description: "リモート MCP 接続" },
       {

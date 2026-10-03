@@ -7,6 +7,9 @@ const fixturePaths = [
   "cut-me.txt",
   "web/copy-me.txt",
   "web/cut-me.txt",
+  "offline-image-copy.png",
+  "image copy.png",
+  "offline-image-copy copy.png",
 ].map((path) => resolve(process.cwd(), "data/e2e-vault", path));
 
 test.afterEach(async () => {
@@ -162,6 +165,138 @@ for (const collision of [false, true]) {
     }
   });
 }
+
+test("duplicates cached binary files offline and synchronizes an undoable clipboard copy after reload", async ({
+  page,
+  context,
+  request,
+}) => {
+  const copiedPaths = ["image copy.png", "offline-image-copy copy.png"];
+  const original = await (
+    await request.get("/api/v1/content?path=image.png")
+  ).body();
+  await page.goto("/");
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await page.waitForFunction(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const opening = indexedDB.open("slate");
+      opening.onsuccess = () => resolve(opening.result);
+      opening.onerror = () => reject(opening.error);
+    });
+    try {
+      return await new Promise<boolean>((resolve, reject) => {
+        const read = database
+          .transaction("replica")
+          .objectStore("replica")
+          .get("image.png");
+        read.onsuccess = () =>
+          resolve(
+            read.result?.synced === true && read.result?.onlineOnly === false,
+          );
+        read.onerror = () => reject(read.error);
+      });
+    } finally {
+      database.close();
+    }
+  });
+  await context.setOffline(true);
+  try {
+    const source = page.getByRole("treeitem", {
+      name: "image.png",
+      exact: true,
+    });
+    await source.click({ button: "right" });
+    await page
+      .getByRole("menu", { name: "image.png の操作" })
+      .getByRole("menuitem", { name: "複製", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "複製", exact: true });
+    await dialog.getByRole("textbox").fill("offline-image-copy.png");
+    await dialog.getByRole("button", { name: "複製", exact: true }).click();
+    await expect(
+      page.getByText("複製を端末に保持しました。再接続後に同期します。", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    const firstCopy = page.getByRole("treeitem", {
+      name: "offline-image-copy.png",
+      exact: true,
+    });
+    await expect(firstCopy).toBeVisible();
+    await source.click();
+    await firstCopy.click({ modifiers: ["Control"] });
+    await firstCopy.click({ button: "right" });
+    await page
+      .getByRole("menu", { name: "2項目 の操作" })
+      .getByRole("menuitem", { name: "選択項目をコピー", exact: true })
+      .click();
+    const explorer = page.getByRole("region", { name: "Explorer" });
+    await explorer.focus();
+    await explorer.press("Shift+F10");
+    await page
+      .getByRole("menu", { name: "Explorer の操作" })
+      .getByRole("menuitem", { name: "貼り付け", exact: true })
+      .click();
+    for (const path of copiedPaths)
+      await expect(
+        page.getByRole("treeitem", { name: path, exact: true }),
+      ).toBeVisible();
+    await page.reload();
+    for (const path of ["offline-image-copy.png", ...copiedPaths]) {
+      await expect(
+        page.getByRole("treeitem", { name: path, exact: true }),
+      ).toBeVisible();
+      expect(
+        await page.evaluate(
+          async (path) => [
+            ...new Uint8Array(
+              await (
+                await fetch(`/api/v1/content?path=${encodeURIComponent(path)}`)
+              ).arrayBuffer(),
+            ),
+          ],
+          path,
+        ),
+      ).toEqual([...original]);
+    }
+    await context.setOffline(false);
+    for (const path of ["offline-image-copy.png", ...copiedPaths])
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `/api/v1/content?path=${encodeURIComponent(path)}`,
+          );
+          return response.ok() ? [...(await response.body())] : null;
+        })
+        .toEqual([...original]);
+    await expect(
+      page.getByText("2件のファイルを複製しました。", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText(/元に戻せる操作: 一括コピー/)).toBeVisible();
+    await page
+      .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+      .click();
+    await expect(
+      page.getByText("ファイル操作を元に戻しました。", { exact: true }),
+    ).toBeVisible();
+    for (const path of copiedPaths)
+      expect(
+        (
+          await request.get(`/api/v1/files?path=${encodeURIComponent(path)}`)
+        ).status(),
+      ).toBe(404);
+    expect(
+      await (await request.get("/api/v1/content?path=image.png")).body(),
+    ).toEqual(original);
+    expect(
+      await (
+        await request.get("/api/v1/content?path=offline-image-copy.png")
+      ).body(),
+    ).toEqual(original);
+  } finally {
+    await context.setOffline(false);
+  }
+});
 
 test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
   await page.goto("/");

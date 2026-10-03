@@ -38,6 +38,7 @@ export type PendingOperationRecord = {
   upload?: {
     actor: string;
     client: string;
+    copy?: "single" | "batch";
     content: Uint8Array;
     mediaType: string;
     files?: Array<{ path: string; content: Uint8Array; mediaType: string }>;

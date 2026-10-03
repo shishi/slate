@@ -23,6 +23,7 @@ import {
 } from "../../../../shared/vault-search";
 import { ApiError, NetworkError } from "../api/client";
 import type {
+  BatchDuplicateRequest,
   CreateFileRequest,
   DocumentLink,
   DocumentReferenceIndexResponse,
@@ -1888,6 +1889,78 @@ export function createOfflineApi(
       queued: true,
     };
   };
+  const queueOfflineCopy = async (
+    request: { operationId: string; actor: string; client: string },
+    items: BatchDuplicateRequest["items"],
+    copy: "single" | "batch",
+  ) => {
+    if (!isActive()) throw new Error("sync_stopped");
+    await queue.flush();
+    const files = await mutationGate.runExclusive(async () => {
+      const replicas = await database.getAll("replica");
+      const occupied = new Set(
+        replicas.map((entry) => entry.path.toLocaleLowerCase("en-US")),
+      );
+      const files: Array<{
+        path: string;
+        content: Uint8Array;
+        mediaType: string;
+      }> = [];
+      const parent = items[0]?.destinationPath
+        .split("/")
+        .slice(0, -1)
+        .join("/");
+      let size = 0;
+      for (const item of items) {
+        const replica = replicas.find(
+          (entry) => entry.path === item.sourcePath,
+        );
+        if (
+          replica?.entryType !== "file" ||
+          replica.onlineOnly ||
+          !["binary", "other"].includes(replica.kind) ||
+          item.destinationPath.split("/").slice(0, -1).join("/") !== parent
+        )
+          throw new Error("offline_copy_unavailable");
+        const key = item.destinationPath.toLocaleLowerCase("en-US");
+        if (occupied.has(key)) throw new Error("vault_path_already_exists");
+        occupied.add(key);
+        if (size + replica.size > 50 * 1024 * 1024)
+          throw new Error("file_too_large");
+        const content = await vault.read(item.sourcePath);
+        if (!content) throw new Error("offline_file_unavailable");
+        size += content.byteLength;
+        if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
+        files.push({
+          path: item.destinationPath,
+          content,
+          mediaType: replica.mediaType ?? "application/octet-stream",
+        });
+      }
+      return files;
+    });
+    const first = files[0];
+    if (!first) throw new Error("copy_requires_files");
+    const result = await queueOfflineCreation(
+      { ...request, path: first.path },
+      false,
+      {
+        actor: request.actor,
+        client: request.client,
+        copy,
+        content: first.content,
+        mediaType: first.mediaType,
+        files,
+      },
+    );
+    return {
+      ...result,
+      kind:
+        copy === "single"
+          ? ("duplicate" as const)
+          : ("batch_duplicate" as const),
+    };
+  };
   const availableUploadPath = (requested: string, occupied: Set<string>) => {
     const extension = /\.[^./]+$/.exec(requested)?.[0] ?? "";
     const stem = extension ? requested.slice(0, -extension.length) : requested;
@@ -2442,10 +2515,14 @@ export function createOfflineApi(
     },
     duplicateEntry: async (request) => {
       await reconcileMutationIntents();
+      if (typeof navigator !== "undefined" && navigator.onLine === false)
+        return queueOfflineCopy(request, [request], "single");
       return remote.duplicateEntry(request);
     },
     duplicateEntries: async (request) => {
       await reconcileMutationIntents();
+      if (typeof navigator !== "undefined" && navigator.onLine === false)
+        return queueOfflineCopy(request, request.items, "batch");
       return remote.duplicateEntries(request);
     },
     trashEntry: async (request) => {
