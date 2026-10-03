@@ -68,6 +68,47 @@ export const ja = {
     saved: "設定を保存しました。",
     saveFailed: "設定を保存できませんでした。接続と添付先を確認してください。",
   },
+  preview: {
+    markdownTitle: "Markdown Safeプレビュー",
+    htmlTitle: "HTML Safeプレビュー",
+    resizeImage: "画像幅を変更",
+    cssFailure: (paths: string) => `CSSを読み込めませんでした: ${paths}`,
+    mermaidTitle: "Mermaidダイアグラム",
+    mermaidLoading: "Mermaidを描画中…",
+    mermaidSourceLimit: (count: string) =>
+      `${count} 文字を超えるMermaidは描画できません`,
+    mermaidSyntaxLimit: (count: string) =>
+      `${count} 構文要素を超えるMermaidは描画できません`,
+    mermaidExternalResource: "外部リソースを読み込むMermaidは描画できません",
+    renderError: "描画エラー",
+    mermaidFailed: (message: string) => `Mermaidを描画できません: ${message}`,
+  },
+  run: {
+    title: "HTML Run",
+    hostTitle: "HTML Run ホスト",
+    unconfigured: "実行サービスが設定されていません。",
+    browserUnsupported:
+      "このブラウザーはRunの通信隔離に対応していません。Chrome 152以降など、対応するブラウザーで開いてください。",
+    secureContextRequired: "RunにはHTTPSまたはlocalhostへの接続が必要です。",
+    dependencyUnavailable:
+      "同期済みの依存ファイルを取得できません。オンラインで同期してから再実行してください。",
+    dependencyLimit: "依存ファイルが上限の256件を超えています。",
+    sizeLimit: "実行データが上限の50 MiBを超えています。",
+    depthLimit: "依存の再帰が上限の8段を超えています。",
+    cssCycle: "CSSの循環した読み込みには対応していません。",
+    dynamicImport:
+      "実行時に計算するmoduleの読み込み先を固定できません。文字列で指定してください。",
+    hostUnavailable:
+      "実行サービスの準備が完了しませんでした。接続を確認して再実行してください。",
+    preparationFailed: "HTML Runを準備できませんでした。",
+    errorTarget: (path: string) => ` 対象: ${path}`,
+    snapshot:
+      "この実行の依存ファイルを固定します。再実行は閉じてからRunを押してください。",
+    iosUnverified: "iOS・iPadOSの実機動作は未確認です。",
+    preparing: "実行を準備しています。",
+    running: (dependencies: number | undefined) =>
+      `実行中 · 依存ファイル ${dependencies ?? ""} / 最大256件`,
+  },
   image: {
     title: "画像ビューアー",
     toolbar: "画像操作",

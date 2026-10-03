@@ -19,6 +19,7 @@ import rehypeSanitize from "rehype-sanitize";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { ja } from "../../ui/ja";
 import { markdownHeadingIdsByOffset } from "./document-outline";
 import {
   MAX_MARKDOWN_IMAGE_WIDTH,
@@ -200,7 +201,7 @@ function ResizableMarkdownImage({
     <span className="markdown-resizable-image">
       {image}
       <hr
-        aria-label="画像幅を変更"
+        aria-label={ja.preview.resizeImage}
         aria-orientation="vertical"
         aria-valuemax={MAX_MARKDOWN_IMAGE_WIDTH}
         aria-valuemin={MIN_MARKDOWN_IMAGE_WIDTH}
@@ -561,7 +562,7 @@ export function MarkdownPreview({
   };
   return (
     <section
-      aria-label="Markdown Safeプレビュー"
+      aria-label={ja.preview.markdownTitle}
       className="safe-preview"
       onDoubleClick={editSource}
     >

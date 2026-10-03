@@ -1,30 +1,26 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BrowserApi } from "../../app";
+import { ja } from "../../ui/ja";
 import { buildHtmlRunBundle } from "./html-run-bundle";
 
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   const [code, ...path] = message.split(":");
   const messages: Record<string, string> = {
-    run_unconfigured: "実行サービスが設定されていません。",
-    run_browser_unsupported:
-      "このブラウザーはRunの通信隔離に対応していません。Chrome 152以降など、対応するブラウザーで開いてください。",
-    run_secure_context_required:
-      "RunにはHTTPSまたはlocalhostへの接続が必要です。",
-    run_dependency_unavailable:
-      "同期済みの依存ファイルを取得できません。オンラインで同期してから再実行してください。",
-    run_dependency_limit: "依存ファイルが上限の256件を超えています。",
-    run_size_limit: "実行データが上限の50 MiBを超えています。",
-    run_depth_limit: "依存の再帰が上限の8段を超えています。",
-    run_css_cycle: "CSSの循環した読み込みには対応していません。",
-    run_dynamic_import:
-      "実行時に計算するmoduleの読み込み先を固定できません。文字列で指定してください。",
-    run_host_unavailable:
-      "実行サービスの準備が完了しませんでした。接続を確認して再実行してください。",
+    run_unconfigured: ja.run.unconfigured,
+    run_browser_unsupported: ja.run.browserUnsupported,
+    run_secure_context_required: ja.run.secureContextRequired,
+    run_dependency_unavailable: ja.run.dependencyUnavailable,
+    run_dependency_limit: ja.run.dependencyLimit,
+    run_size_limit: ja.run.sizeLimit,
+    run_depth_limit: ja.run.depthLimit,
+    run_css_cycle: ja.run.cssCycle,
+    run_dynamic_import: ja.run.dynamicImport,
+    run_host_unavailable: ja.run.hostUnavailable,
   };
   return (
-    (messages[code] ?? "HTML Runを準備できませんでした。") +
-    (path.length ? ` 対象: ${path.join(":")}` : "")
+    (messages[code] ?? ja.run.preparationFailed) +
+    (path.length ? ja.run.errorTarget(path.join(":")) : "")
   );
 }
 
@@ -106,29 +102,26 @@ export function HtmlRunDialog({
       onCancel={onClose}
     >
       <header>
-        <h2 id="html-run-title">HTML Run</h2>
+        <h2 id="html-run-title">{ja.run.title}</h2>
         <button type="button" onClick={onClose}>
-          閉じる
+          {ja.common.close}
         </button>
       </header>
       <p>
-        {path} —
-        この実行の依存ファイルを固定します。再実行は閉じてからRunを押してください。
+        {path} — {ja.run.snapshot}
       </p>
-      <p>iOS・iPadOSの実機動作は未確認です。</p>
+      <p>{ja.run.iosUnverified}</p>
       {error ? (
         <p role="alert">{error}</p>
       ) : !running ? (
-        <p role="status">実行を準備しています。</p>
+        <p role="status">{ja.run.preparing}</p>
       ) : (
-        <p role="status">
-          実行中 · 依存ファイル {bundle?.dependencies.length} / 最大256件
-        </p>
+        <p role="status">{ja.run.running(bundle?.dependencies.length)}</p>
       )}
       {bundle && !error ? (
         <iframe
           ref={frame}
-          title="HTML Run ホスト"
+          title={ja.run.hostTitle}
           src={`${bundle.origin}/`}
           referrerPolicy="no-referrer"
         />

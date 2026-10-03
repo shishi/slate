@@ -1,5 +1,6 @@
 import { generate, ident, parse, walk } from "css-tree";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ja } from "../../ui/ja";
 import {
   assignHtmlHeadingIds,
   prepareHtmlPreviewDocument,
@@ -297,7 +298,7 @@ export function HtmlSafePreview({
     <>
       {currentStyles?.failures.length ? (
         <p role="status">
-          CSSを読み込めませんでした: {currentStyles.failures.join("、")}
+          {ja.preview.cssFailure(currentStyles.failures.join("、"))}
         </p>
       ) : null}
       <iframe
@@ -307,7 +308,7 @@ export function HtmlSafePreview({
         ref={frameRef}
         sandbox="allow-same-origin"
         srcDoc={srcDoc}
-        title="HTML Safeプレビュー"
+        title={ja.preview.htmlTitle}
       />
     </>
   );

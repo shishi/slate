@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { ja } from "../../ui/ja";
 
 export const MAX_MERMAID_SOURCE_LENGTH = 50_000;
 export const MAX_MERMAID_SYNTAX_SEGMENTS = 500;
@@ -47,17 +48,21 @@ function countMermaidSyntaxSegments(source: string): number {
 
 function mermaidSourceError(source: string): string | null {
   if (source.length > MAX_MERMAID_SOURCE_LENGTH) {
-    return `${MAX_MERMAID_SOURCE_LENGTH.toLocaleString()} 文字を超えるMermaidは描画できません`;
+    return ja.preview.mermaidSourceLimit(
+      MAX_MERMAID_SOURCE_LENGTH.toLocaleString(),
+    );
   }
   if (countMermaidSyntaxSegments(source) > MAX_MERMAID_SYNTAX_SEGMENTS) {
-    return `${MAX_MERMAID_SYNTAX_SEGMENTS.toLocaleString()} 構文要素を超えるMermaidは描画できません`;
+    return ja.preview.mermaidSyntaxLimit(
+      MAX_MERMAID_SYNTAX_SEGMENTS.toLocaleString(),
+    );
   }
   const canonical = canonicalCss(source);
   if (
     /@\{[^}]*?["']?img["']?\s*:/iu.test(canonical) ||
     cssLoadsExternalResource(canonical)
   ) {
-    return "外部リソースを読み込むMermaidは描画できません";
+    return ja.preview.mermaidExternalResource;
   }
   return null;
 }
@@ -149,8 +154,9 @@ function queueRender(
 }
 
 function safeErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message.trim() : "描画エラー";
-  return (message || "描画エラー").slice(0, 300);
+  const message =
+    error instanceof Error ? error.message.trim() : ja.preview.renderError;
+  return (message || ja.preview.renderError).slice(0, 300);
 }
 
 function MermaidSvg({ svg }: { svg: string }) {
@@ -170,7 +176,7 @@ function MermaidSvg({ svg }: { svg: string }) {
   }, [svg]);
   return (
     <div
-      aria-label="Mermaidダイアグラム"
+      aria-label={ja.preview.mermaidTitle}
       className="mermaid-svg-host"
       ref={host}
       role="img"
@@ -214,10 +220,10 @@ export function MermaidDiagram({ source }: { source: string }) {
   return (
     <figure className="mermaid-diagram">
       {state.status === "loading" ? (
-        <div role="status">Mermaidを描画中…</div>
+        <div role="status">{ja.preview.mermaidLoading}</div>
       ) : state.status === "error" ? (
         <div className="mermaid-error" role="alert">
-          Mermaidを描画できません: {state.message}
+          {ja.preview.mermaidFailed(state.message)}
         </div>
       ) : (
         <MermaidSvg svg={state.svg} />
