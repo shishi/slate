@@ -46,7 +46,6 @@ const planned = [
   "backup and safe migration",
   "vault-wide property type registry",
   "bulk property conversion",
-  "HTML site Safe Preview",
   "HTML Run isolation",
   "advanced PDF viewer",
   "full offline mutations",
@@ -81,6 +80,7 @@ const unsupported = [
 ] as const;
 
 const availableWithLimitations = [
+  "HTML site Safe Preview",
   "single-writer tab coordination",
   "timestamp repair",
   "external-change reconciliation",

@@ -1,5 +1,75 @@
 import { expect, test } from "@playwright/test";
 
+test("browses relative HTML and CSS without running scripts or leaving Slate", async ({
+  page,
+  request,
+}) => {
+  const files = [
+    [
+      "web/site-main.css",
+      '@import "site-base.css"; .site-card { color: rgb(12, 34, 56); background-image: url(assets/pixel.png) } .blocked { background: url(https://example.com/unsafe.png) }',
+    ],
+    ["web/site-base.css", ".site-card { font-size: 31px }"],
+    [
+      "web/site-start.html",
+      '<link rel="stylesheet" href="site-main.css"><h1 class="site-card">Site start</h1><p class="blocked">Blocked external image</p><a href="site-next.html#destination" target="_top">Site next</a><script>parent.__siteScript = true</script>',
+    ],
+    [
+      "web/site-next.html",
+      '<style>h1 { color: rgb(56, 34, 12) }</style><h1 id="destination">Site destination</h1><a href="site-start.html">Site return</a><script>parent.__siteScript = true</script>',
+    ],
+  ];
+  for (const [path, content] of files) {
+    const response = await request.post("/api/v1/operations/upload", {
+      params: {
+        path,
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "html-site",
+      },
+      headers: { "Content-Type": "application/octet-stream" },
+      data: Buffer.from(content),
+    });
+    expect(response.ok()).toBe(true);
+  }
+  const external: string[] = [];
+  await page.route("https://example.com/**", (route) => {
+    external.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: "site-start.html" }).press("Enter");
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
+  const frame = page.frameLocator('iframe[title="HTML Safeプレビュー"]');
+  await expect(frame.getByRole("heading", { name: "Site start" })).toHaveCSS(
+    "color",
+    "rgb(12, 34, 56)",
+  );
+  await expect(frame.getByRole("heading", { name: "Site start" })).toHaveCSS(
+    "font-size",
+    "31px",
+  );
+  await expect(frame.getByRole("heading", { name: "Site start" })).toHaveCSS(
+    "background-image",
+    /path=web%2Fassets%2Fpixel.png/,
+  );
+  await frame.getByRole("link", { name: "Site next" }).click();
+  await expect(
+    frame.getByRole("heading", { name: "Site destination" }),
+  ).toHaveCSS("color", "rgb(56, 34, 12)");
+  await expect(
+    page.getByRole("region", { name: "Explorer", exact: true }),
+  ).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/");
+  expect(await page.evaluate(() => "__siteScript" in window)).toBe(false);
+  expect(external).toEqual([]);
+  await frame.getByRole("link", { name: "Site return" }).click();
+  await expect(frame.getByRole("heading", { name: "Site start" })).toHaveCSS(
+    "color",
+    "rgb(12, 34, 56)",
+  );
+});
+
 test("opens root actions from the visible blank Explorer area", async ({
   page,
 }) => {

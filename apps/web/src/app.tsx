@@ -3320,11 +3320,12 @@ export function App({
     if (!pendingTocNavigation) return;
     if (
       pendingTocNavigation.sessionId !== document?.sessionId ||
-      documentLanguage !== "markdown"
+      (documentLanguage !== "markdown" && documentLanguage !== "html")
     ) {
       setPendingTocNavigation(null);
       return;
     }
+    if (documentLanguage === "html") return;
     if (documentViewMode === "source") return;
     const target = [
       ...(markdownPreviewRef.current?.querySelectorAll("[id]") ?? []),
@@ -3365,6 +3366,34 @@ export function App({
     },
     [documentLanguage],
   );
+  const readPreviewText = useCallback(
+    async (path: string) => {
+      const file = await api.readFile(path);
+      if (file.kind !== "text" || file.content === undefined)
+        throw new Error("preview_dependency_unavailable");
+      return file.content;
+    },
+    [api],
+  );
+  const openPreviewLink = (path: string, headingId?: string) => {
+    void openFile(path).then((opened) => {
+      if (!opened) return;
+      const latest = currentDocumentRef.current;
+      if (!latest || latest.path !== path) return;
+      const language = sourceLanguageForPath(path);
+      if (language === "html" || (language === "markdown" && headingId)) {
+        setDocumentViewMode("safe");
+        setLayoutState((current) =>
+          setLayoutViewMode(current, language, "safe"),
+        );
+        if (headingId)
+          setPendingTocNavigation({
+            id: headingId,
+            sessionId: latest.sessionId,
+          });
+      }
+    });
+  };
   const navigateSource = (offset: number, focus: boolean) => {
     if (!document || documentLanguage !== "markdown") return;
     const boundedOffset = Math.min(document.value.length, Math.max(0, offset));
@@ -4705,26 +4734,19 @@ export function App({
                           : undefined
                       }
                       onEditSource={(offset) => navigateSource(offset, true)}
-                      onOpenVaultFile={(path, headingId) => {
-                        void openFile(path).then((opened) => {
-                          if (!opened || !headingId) return;
-                          const latest = currentDocumentRef.current;
-                          if (!latest || latest.path !== path) return;
-                          setDocumentViewMode("safe");
-                          setLayoutState((current) =>
-                            setLayoutViewMode(current, "markdown", "safe"),
-                          );
-                          setPendingTocNavigation({
-                            id: headingId,
-                            sessionId: latest.sessionId,
-                          });
-                        });
-                      }}
+                      onOpenVaultFile={openPreviewLink}
                       path={document.path}
                       source={document.value}
                     />
                   ) : (
                     <HtmlSafePreview
+                      initialHeadingId={
+                        pendingTocNavigation?.sessionId === document.sessionId
+                          ? pendingTocNavigation.id
+                          : undefined
+                      }
+                      onOpenVaultFile={openPreviewLink}
+                      readText={readPreviewText}
                       initialScrollTop={
                         activeWorkspaceTab?.previewScrollTop ?? 0
                       }

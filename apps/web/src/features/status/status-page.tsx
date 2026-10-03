@@ -135,6 +135,11 @@ const available: readonly Capability[] = [
 
 const availableWithLimitations: readonly Capability[] = [
   {
+    label: "HTML site Safe Preview",
+    description:
+      "相対CSS・import・画像とHTMLリンクを中央ビューアーで解決。スクリプト・外部リソース・フォームは拒否。style属性は除去し、画像とフォントはオンライン取得",
+  },
+  {
     label: "single-writer tab coordination",
     description:
       "同じブラウザーの同一サイト・同一ファイルを一つのタブで編集し、ほかのタブは読み取り追従。保存と下書き保全後に編集権を引き継ぐ。Web LocksとBroadcastChannel対応環境のみ",
@@ -260,10 +265,6 @@ const planned: readonly Capability[] = [
   {
     label: "bulk property conversion",
     description: "属性値の型を確認付きで一括変換",
-  },
-  {
-    label: "HTML site Safe Preview",
-    description: "相対依存とリンク移動を扱う HTML サイト表示",
   },
   { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
   {

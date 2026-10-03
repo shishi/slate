@@ -1,12 +1,57 @@
 // @vitest-environment jsdom
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import { htmlOutline } from "./document-outline";
 import { HtmlSafePreview } from "./html-safe-preview";
 
 describe("HtmlSafePreview", () => {
+  test("loads relative CSS and intercepts HTML navigation inside the viewer", async () => {
+    const readText = vi.fn(async (path: string) => {
+      if (path === "site/styles/main.css")
+        return '.safe-card { color: rgb(12, 34, 56); background: url(../images/pixel.png) } .safe-card::after { content: "</style><img src=https://example.com/escape>" }';
+      throw new Error("missing_dependency");
+    });
+    const onOpenVaultFile = vi.fn();
+    render(
+      <HtmlSafePreview
+        path="site/index.html"
+        source={
+          '<link rel="stylesheet" href="styles/main.css"><h1 class="safe-card">Site</h1><a href="next.html#destination" target="_top">Next</a><script>parent.executed = true</script>'
+        }
+        readText={readText}
+        onOpenVaultFile={onOpenVaultFile}
+      />,
+    );
+    const frame = screen.getByTitle("HTML Safeプレビュー") as HTMLIFrameElement;
+    await waitFor(() =>
+      expect(frame.getAttribute("srcdoc")).toContain("rgb(12,34,56)"),
+    );
+    expect(readText).toHaveBeenCalledWith("site/styles/main.css");
+    const parsed = new DOMParser().parseFromString(
+      frame.getAttribute("srcdoc") ?? "",
+      "text/html",
+    );
+    expect(parsed.head.textContent).toContain(
+      "/api/v1/content?path=site%2Fimages%2Fpixel.png",
+    );
+    expect(parsed.querySelector("script, [target]")).toBeNull();
+    expect(parsed.querySelector("img")).toBeNull();
+    expect(frame).toHaveAttribute("sandbox", "allow-same-origin");
+    const child = frame.contentDocument;
+    if (!child) throw new Error("frame missing");
+    child.body.innerHTML = parsed.body.innerHTML;
+    fireEvent.load(frame);
+    const link = child.querySelector("a");
+    if (!link) throw new Error("link missing");
+    expect(fireEvent.click(link)).toBe(false);
+    expect(onOpenVaultFile).toHaveBeenCalledWith(
+      "site/next.html",
+      "destination",
+    );
+  });
+
   test("derives outline IDs from the post-sanitizer document", () => {
     const source = [
       "<h1>body</h1>",
