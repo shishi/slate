@@ -8,7 +8,10 @@ import {
   useRef,
   useState,
 } from "react";
-import type { SearchResponse } from "../../../shared/vault-search";
+import type {
+  SearchOptions,
+  SearchResponse,
+} from "../../../shared/vault-search";
 import type {
   BatchDuplicateRequest,
   BatchMovePreviewRequest,
@@ -122,7 +125,7 @@ import type {
 } from "./sync/sync-provider";
 
 export type BrowserApi = {
-  search?: (query: string) => Promise<SearchResponse>;
+  search?: (query: string, options?: SearchOptions) => Promise<SearchResponse>;
   previewTimestampRepair?: (
     request: TimestampRepairPreviewRequest,
   ) => Promise<TimestampRepairPreviewResponse>;
@@ -3970,6 +3973,7 @@ export function App({
       </header>
       {searchOpen && api.search ? (
         <VaultSearch
+          currentPath={document?.path}
           search={api.search}
           flushDrafts={sync?.flushDrafts}
           onClose={() => setSearchOpen(false)}

@@ -1,4 +1,5 @@
 import { type DefaultTreeAdapterTypes, parse, parseFragment } from "parse5";
+import { RE2JS } from "re2js";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
@@ -7,6 +8,8 @@ import { remarkObsidian } from "../apps/web/src/features/preview/obsidian-markdo
 
 export const MAX_SEARCH_RESULTS = 100;
 export const MAX_SEARCH_QUERY_BYTES = 4_096;
+
+export type SearchOptions = { mode?: "text" | "regex"; path?: string };
 
 export type SearchDocument = {
   path: string;
@@ -276,9 +279,41 @@ export function compareSearchResults(
 export function searchVault(
   documents: readonly SearchDocument[],
   query: string,
+  options: SearchOptions = {},
 ): SearchResult[] {
   if (new TextEncoder().encode(query).length > MAX_SEARCH_QUERY_BYTES)
     throw new Error("search_query_too_long");
+  if (options.path !== undefined)
+    documents = documents.filter((document) => document.path === options.path);
+  if (options.mode === "regex") {
+    let pattern: RE2JS;
+    try {
+      pattern = RE2JS.compile(query);
+    } catch {
+      throw new Error("search_pattern_invalid");
+    }
+    const results: SearchResult[] = [];
+    for (const document of documents) {
+      if (document.content === undefined) continue;
+      const match = pattern.matcher(document.content);
+      if (!match.find()) continue;
+      const start = Math.max(0, match.start() - 40);
+      const end = Math.min(
+        document.content.length,
+        Math.max(match.end(), match.start() + 120),
+      );
+      results.push({
+        path: document.path,
+        score: 1,
+        snippet: document.content.slice(start, end),
+        highlightStart: match.start() - start,
+        highlightEnd: match.end() - start,
+        ...(document.updatedAt ? { updatedAt: document.updatedAt } : {}),
+        ...(document.local ? { local: document.local } : {}),
+      });
+    }
+    return results.sort(compareSearchResults).slice(0, MAX_SEARCH_RESULTS);
+  }
   const terms = searchTerms(query);
   if (terms.length === 0) return [];
   const indexed = documents.map((document) => ({

@@ -1458,7 +1458,7 @@ export function createOfflineApi(
   const uploadFiles = remote.uploadFiles;
   return {
     ...remote,
-    search: async (query): Promise<SearchResponse> => {
+    search: async (query, options): Promise<SearchResponse> => {
       // Read one durable snapshot so local drafts cannot be replaced by a remote match.
       const documents = await mutationGate.runExclusive(async () => {
         const drafts = new Map(
@@ -1517,18 +1517,22 @@ export function createOfflineApi(
         }
         return documents;
       });
-      const local = searchVault(documents, query);
+      const local = searchVault(documents, query, options);
       let result: SearchResponse;
       try {
         if (!remote.search) throw new Error("search_unavailable");
-        result = await remote.search(query);
+        result = await remote.search(query, options);
       } catch (error) {
         if (error instanceof ApiError && error.status < 500) throw error;
         return {
           results: local,
           scope: "local",
           unavailablePaths: documents
-            .filter((document) => document.content === undefined)
+            .filter(
+              (document) =>
+                document.content === undefined &&
+                (options?.path === undefined || options.path === document.path),
+            )
             .map((document) => document.path),
         };
       }

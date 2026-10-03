@@ -46,6 +46,52 @@ test("full-text search agrees with the server and prioritizes offline edits", as
     search.getByRole("button", { name: /search-beta.html/ }),
   ).toHaveCount(0);
   await expect(search.locator("mark")).toContainText("日本語");
+  const pattern = "日本語 (?:<strong>)?赤い";
+  const regexResponse = await request.get("/api/v1/search", {
+    params: { query: pattern, mode: "regex" },
+  });
+  expect(
+    (await regexResponse.json()).results
+      .map((result: { path: string }) => result.path)
+      .sort(),
+  ).toEqual(["search-alpha.html", "search-beta.html"]);
+  expect(
+    (
+      await (
+        await request.get("/api/v1/search", {
+          params: { query: pattern, mode: "regex", path: "search-alpha.html" },
+        })
+      ).json()
+    ).results.map((result: { path: string }) => result.path),
+  ).toEqual(["search-alpha.html"]);
+  expect(
+    (
+      await request.get("/api/v1/search", {
+        params: { query: "(?=日本語)", mode: "regex" },
+      })
+    ).status(),
+  ).toBe(400);
+  await search
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .check();
+  await search
+    .getByRole("textbox", { name: "検索語", exact: true })
+    .fill(pattern);
+  await expect(
+    search.getByRole("button", { name: /search-alpha.html/ }),
+  ).toHaveCount(1);
+  await expect(
+    search.getByRole("button", { name: /search-beta.html/ }),
+  ).toHaveCount(1);
+  await search
+    .getByRole("textbox", { name: "検索語", exact: true })
+    .fill("(?=日本語)");
+  await expect(search.getByRole("alert")).toContainText(
+    "RE2で使える正規表現を入力してください",
+  );
+  await search
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .uncheck();
   const filtered = "path:search ext:md tag:work property:status=done";
   expect(
     (
@@ -88,6 +134,24 @@ test("full-text search agrees with the server and prioritizes offline edits", as
       exact: true,
     }),
   ).toBeVisible();
+  await search
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .check();
+  await search
+    .getByRole("checkbox", { name: "現在のファイルだけ", exact: true })
+    .check();
+  await search.getByRole("textbox", { name: "検索語", exact: true }).fill(".*");
+  await expect(search.locator("ol > li")).toHaveCount(1);
+  await search
+    .getByRole("textbox", { name: "検索語", exact: true })
+    .fill("未同期.*👩‍💻");
+  await expect(
+    search.getByRole("button", { name: /search-tagged.md/ }),
+  ).toHaveCount(1);
+  await expect(search.locator("mark")).toContainText("未同期だけの検索 👩‍💻");
+  await search
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .uncheck();
   await search
     .getByRole("textbox", { name: "検索語", exact: true })
     .fill(filtered);

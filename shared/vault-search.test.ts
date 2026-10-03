@@ -1,6 +1,33 @@
 import { expect, test } from "bun:test";
 import { searchVault } from "./vault-search";
 
+test("searches source with RE2 and exact file scope while rejecting unsupported expressions", () => {
+  const documents = [
+    { path: "one.md", content: "prefix 👩‍💻\n日本語 1234\nend" },
+    { path: "two.html", content: "<p>日本語 5678</p>" },
+  ];
+  const results = searchVault(documents, "日本語 \\d{4}", { mode: "regex" });
+  expect(results.map((result) => result.path)).toEqual(["one.md", "two.html"]);
+  expect(
+    results[0]?.snippet.slice(
+      results[0].highlightStart,
+      results[0].highlightEnd,
+    ),
+  ).toBe("日本語 1234");
+  expect(
+    searchVault(documents, "日本語 \\d{4}", {
+      mode: "regex",
+      path: "two.html",
+    }).map((result) => result.path),
+  ).toEqual(["two.html"]);
+  expect(() => searchVault(documents, "(?=日本語)", { mode: "regex" })).toThrow(
+    "search_pattern_invalid",
+  );
+  expect(() => searchVault([], "あ".repeat(1366), { mode: "regex" })).toThrow(
+    "search_query_too_long",
+  );
+});
+
 test("filters parsed properties and tags and searches HTML display text across markup", () => {
   const documents = [
     {

@@ -77,8 +77,11 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 };
 
 export const browserApi: BrowserApi = {
-  search: async (query) =>
-    unwrap(await getApiV1Search({ query }, sameOrigin, networkFetch), 200),
+  search: async (query, options) =>
+    unwrap(
+      await getApiV1Search({ query, ...options }, sameOrigin, networkFetch),
+      200,
+    ),
   previewTimestampRepair: async (request) =>
     unwrap(
       await postApiV1OperationsTimestampRepairPreview(

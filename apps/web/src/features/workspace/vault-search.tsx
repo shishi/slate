@@ -1,20 +1,27 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { SearchResponse } from "../../../../../shared/vault-search";
+import type {
+  SearchOptions,
+  SearchResponse,
+} from "../../../../../shared/vault-search";
 
 export function VaultSearch({
   search,
   flushDrafts,
   onOpen,
   onClose,
+  currentPath,
 }: {
-  search: (query: string) => Promise<SearchResponse>;
+  search: (query: string, options?: SearchOptions) => Promise<SearchResponse>;
   flushDrafts?: () => Promise<void>;
   onOpen: (path: string) => void;
   onClose: () => void;
+  currentPath?: string;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
+  const [regex, setRegex] = useState(false);
+  const [currentOnly, setCurrentOnly] = useState(false);
   const [result, setResult] = useState<SearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -36,12 +43,19 @@ export function VaultSearch({
       void (async () => {
         try {
           await flushDrafts?.();
-          const response = await search(query);
+          const response = await search(query, {
+            mode: regex ? "regex" : "text",
+            ...(currentOnly && currentPath ? { path: currentPath } : {}),
+          });
           if (active) setResult(response);
-        } catch {
+        } catch (error) {
           if (active)
             setError(
-              "検索できませんでした。検索語と接続状態を確認してください。",
+              error instanceof Error &&
+                (error.message === "search_pattern_invalid" ||
+                  ("code" in error && error.code === "search_pattern_invalid"))
+                ? "RE2で使える正規表現を入力してください。先読み・後読み・後方参照は使えません。"
+                : "検索できませんでした。検索語と接続状態を確認してください。",
             );
         } finally {
           if (active) setLoading(false);
@@ -52,7 +66,7 @@ export function VaultSearch({
       active = false;
       window.clearTimeout(timeout);
     };
-  }, [query, search, flushDrafts]);
+  }, [query, search, flushDrafts, regex, currentOnly, currentPath]);
   return (
     <dialog
       aria-labelledby="vault-search-title"
@@ -69,14 +83,39 @@ export function VaultSearch({
           onChange={(event) => setQuery(event.currentTarget.value)}
         />
       </label>
-      <p>
-        ファイル名・title・パス・タグ・属性・見出し・本文を検索します。空白区切りは
-        AND、引用符で囲むとフレーズを検索します。最大100件を表示します。
-      </p>
-      <p>
-        絞り込み:
-        path:notes、ext:md、tag:work、property:status=done。空白を含む値は引用符で囲めます。
-      </p>
+      <label>
+        <input
+          type="checkbox"
+          checked={regex}
+          onChange={(event) => setRegex(event.currentTarget.checked)}
+        />
+        正規表現（RE2）
+      </label>
+      <label>
+        <input
+          type="checkbox"
+          checked={currentOnly}
+          disabled={!currentPath}
+          onChange={(event) => setCurrentOnly(event.currentTarget.checked)}
+        />
+        現在のファイルだけ
+      </label>
+      {regex ? (
+        <p>
+          ソース本文をRE2互換の正規表現で検索します。最大4KiB、最大100件のファイルを表示します。大文字と小文字を区別し、(?i)や(?m)も使えます。
+        </p>
+      ) : (
+        <>
+          <p>
+            ファイル名・title・パス・タグ・属性・見出し・本文を検索します。空白区切りは
+            AND、引用符で囲むとフレーズを検索します。最大100件を表示します。
+          </p>
+          <p>
+            絞り込み:
+            path:notes、ext:md、tag:work、property:status=done。空白を含む値は引用符で囲めます。
+          </p>
+        </>
+      )}
       {loading ? <p role="status">検索中です。</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {result?.scope === "local" ? (

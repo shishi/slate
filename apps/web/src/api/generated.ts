@@ -819,7 +819,20 @@ export type GetApiV1SearchParams = {
    * @maxLength 4096
    */
   query: string;
+  mode?: GetApiV1SearchMode;
+  /**
+   * @minLength 1
+   */
+  path?: string;
 };
+
+export type GetApiV1SearchMode =
+  (typeof GetApiV1SearchMode)[keyof typeof GetApiV1SearchMode];
+
+export const GetApiV1SearchMode = {
+  text: "text",
+  regex: "regex",
+} as const;
 
 export type GetApiV1FilesParams = {
   /**

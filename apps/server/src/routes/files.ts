@@ -37,7 +37,11 @@ const searchRoute = createRoute({
   method: "get",
   path: "/api/v1/search",
   request: {
-    query: z.object({ query: z.string().min(1).max(MAX_SEARCH_QUERY_BYTES) }),
+    query: z.object({
+      query: z.string().min(1).max(MAX_SEARCH_QUERY_BYTES),
+      mode: z.enum(["text", "regex"]).optional(),
+      path: z.string().min(1).optional(),
+    }),
   },
   responses: {
     200: {
@@ -297,17 +301,24 @@ export function registerVaultReadRoutes(
   reader: VaultReader,
 ): void {
   app.openapi(searchRoute, async (context) => {
-    const { query } = context.req.valid("query");
+    const { query, ...options } = context.req.valid("query");
     try {
-      searchVault([], query);
-    } catch {
-      return context.json({ code: "search_query_too_long" }, 400);
+      searchVault([], query, options);
+    } catch (error) {
+      return context.json(
+        {
+          code:
+            error instanceof Error ? error.message : "search_pattern_invalid",
+        },
+        400,
+      );
     }
     try {
       const documents: SearchDocument[] = [];
       const unavailablePaths: string[] = [];
       for (const entry of await reader.listTree()) {
         if (entry.type !== "file") continue;
+        if (options.path !== undefined && entry.path !== options.path) continue;
         try {
           const file = await reader.read(entry.path);
           documents.push({
@@ -329,7 +340,7 @@ export function registerVaultReadRoutes(
       }
       return context.json(
         {
-          results: searchVault(documents, query),
+          results: searchVault(documents, query, options),
           scope: "vault" as const,
           unavailablePaths,
         },
