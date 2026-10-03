@@ -3396,7 +3396,7 @@ export function App({
           : operationMessage === "trash_blocked_by_unsynced_work"
             ? "未同期の編集や競合があるため、Trashへの移動を中止しました。"
             : operationMessage === "offline_trash_unavailable"
-              ? "オフラインのTrashは、端末に保持した同期済みの通常ファイルで使えます。"
+              ? "オフラインのTrashは、端末に保持した同期済みのファイルとリンクで使えます。"
               : "操作を完了できませんでした。",
       );
     } finally {

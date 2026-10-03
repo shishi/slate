@@ -67,6 +67,7 @@ export type SaveResult =
         serverRevision?: string;
         serverBytes?: Uint8Array;
         serverMediaType?: string;
+        serverLinkTarget?: string;
         serverUpdatedAt?: string;
       }>;
     }
@@ -305,7 +306,10 @@ function operationContentFiles(
   operation: SyncOperation,
   content = operation.content,
 ) {
-  if (operation.trash) return operation.trash.items;
+  if (operation.trash)
+    return operation.trash.items.filter(
+      (item) => item.replica.entryType !== "symlink",
+    );
   return operation.createDirectory
     ? []
     : (operation.upload?.files ?? [
@@ -1136,6 +1140,7 @@ export class SyncEngine {
                   ? {
                       serverBytes: server.serverBytes,
                       serverMediaType: server.serverMediaType,
+                      serverLinkTarget: server.serverLinkTarget,
                       serverUpdatedAt: server.serverUpdatedAt,
                     }
                   : { serverDeleted: true }),
@@ -1178,7 +1183,9 @@ export class SyncEngine {
           const removed = trash.items.filter(
             (item) => !protectedPaths.has(item.path),
           );
-          for (const item of removed) await this.#vault.remove(item.path);
+          for (const item of removed)
+            if (item.replica.entryType !== "symlink")
+              await this.#vault.remove(item.path);
           const transaction = this.#database.transaction(
             ["pendingOperations", "replica"],
             "readwrite",
@@ -1583,7 +1590,8 @@ export class SyncEngine {
       if (choice === "server") {
         const content =
           conflict.serverBytes ?? encoder.encode(conflict.serverValue);
-        await this.#vault.write(conflict.path, content);
+        if (conflict.serverLinkTarget === undefined)
+          await this.#vault.write(conflict.path, content);
         const current = await this.#database.get("replica", conflict.path);
         const transaction = this.#database.transaction(
           ["conflicts", "replica", "drafts"],
@@ -1592,19 +1600,25 @@ export class SyncEngine {
         await transaction.objectStore("replica").put({
           path: conflict.path,
           kind:
-            conflict.trash && conflict.serverBytes
-              ? "binary"
-              : conflict.upload
+            conflict.serverLinkTarget !== undefined
+              ? "metadata"
+              : conflict.trash && conflict.serverBytes
                 ? "binary"
-                : current?.kind === "html"
-                  ? "html"
-                  : "text",
+                : conflict.upload
+                  ? "binary"
+                  : current?.kind === "html"
+                    ? "html"
+                    : "text",
           revision: conflict.serverRevision,
           size: content.byteLength,
           synced: true,
           lastAccessed: Date.now(),
           onlineOnly: false,
-          entryType: "file",
+          entryType:
+            conflict.serverLinkTarget !== undefined ? "symlink" : "file",
+          ...(conflict.serverLinkTarget !== undefined
+            ? { linkTarget: conflict.serverLinkTarget }
+            : {}),
           hidden: current?.hidden,
           updatedAt: conflict.serverUpdatedAt ?? current?.updatedAt,
           ...(conflict.upload || conflict.trash

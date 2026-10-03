@@ -741,7 +741,15 @@ export class BrowserSyncTransport implements SyncTransport {
                   serverMediaType: server.mediaType,
                   serverUpdatedAt: server.updatedAt,
                 });
-              } else return { status: "failed", kind: "protocol" };
+              } else if (server.kind === "symlink")
+                files.push({
+                  path: item.path,
+                  serverValue: server.linkTarget,
+                  serverRevision: server.revision,
+                  serverLinkTarget: server.linkTarget,
+                  serverUpdatedAt: server.updatedAt,
+                });
+              else return { status: "failed", kind: "protocol" };
             } catch (readError) {
               if (!(readError instanceof ApiError && readError.status === 404))
                 throw readError;
@@ -1706,7 +1714,23 @@ export function createOfflineApi(
           pending.upload
         ).mediaType,
       };
-    const binaryConflict = (await database.getAll("conflicts")).find(
+    const conflicts = await database.getAll("conflicts");
+    const linkConflict = conflicts.find(
+      (conflict) =>
+        conflict.path === path &&
+        conflict.trash?.items[0]?.replica.entryType === "symlink",
+    );
+    if (linkConflict) {
+      const replica = linkConflict.trash?.items[0]?.replica;
+      return {
+        kind: "symlink" as const,
+        linkTarget: replica?.linkTarget ?? linkConflict.localValue,
+        revision: linkConflict.baseRevision,
+        size: replica?.size ?? 0,
+        updatedAt: replica?.updatedAt,
+      };
+    }
+    const binaryConflict = conflicts.find(
       (conflict) =>
         conflict.path === path && (conflict.upload || conflict.localBytes),
     );
@@ -1722,7 +1746,7 @@ export function createOfflineApi(
           binaryConflict.trash?.items[0]?.replica.mediaType ??
           "application/octet-stream",
       };
-    const deletedConflict = (await database.getAll("conflicts"))
+    const deletedConflict = conflicts
       .filter(
         (conflict) =>
           conflict.path === path &&
@@ -1861,11 +1885,15 @@ export function createOfflineApi(
     let size = 0;
     for (const item of requested) {
       const replica = await database.get("replica", item.path);
+      const symlink =
+        replica?.entryType === "symlink" && replica.linkTarget !== undefined;
       if (
-        replica?.entryType !== "file" ||
+        !replica ||
+        (replica.entryType !== "file" && !symlink) ||
         !replica.synced ||
         replica.onlineOnly ||
-        (replica.kind !== "text" &&
+        (!symlink &&
+          replica.kind !== "text" &&
           replica.kind !== "html" &&
           replica.kind !== "binary")
       )
@@ -1874,7 +1902,9 @@ export function createOfflineApi(
         throw new Error("trash_blocked_by_unsynced_work");
       size += replica.size;
       if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
-      const content = await vault.read(item.path);
+      const content = symlink
+        ? encoder.encode(replica.linkTarget)
+        : await vault.read(item.path);
       if (!content) throw new Error("offline_file_unavailable");
       items.push({
         path: item.path,
@@ -2549,6 +2579,21 @@ export function createOfflineApi(
       }
     },
     readFile: async (path) => {
+      const linkConflict = (await database.getAll("conflicts")).find(
+        (conflict) =>
+          conflict.path === path &&
+          conflict.trash?.items[0]?.replica.entryType === "symlink",
+      );
+      if (linkConflict) {
+        const replica = linkConflict.trash?.items[0]?.replica;
+        return {
+          kind: "symlink",
+          linkTarget: replica?.linkTarget ?? linkConflict.localValue,
+          revision: linkConflict.baseRevision,
+          size: replica?.size ?? 0,
+          updatedAt: replica?.updatedAt,
+        };
+      }
       const upload = (await database.getAll("pendingOperations")).find(
         (operation) =>
           operation.upload &&

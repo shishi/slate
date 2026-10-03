@@ -378,24 +378,30 @@ describe("createOfflineApi", () => {
     },
   );
 
-  test.each([false, true])(
-    "retains offline Trash bytes through reload and server changes=%s",
-    async (changed) => {
+  test.each([
+    ["binary", false],
+    ["binary", true],
+    ["symlink", false],
+    ["symlink", true],
+  ] as const)(
+    "retains offline Trash %s through reload and server changes=%s",
+    async (kind, changed) => {
       vi.stubGlobal("navigator", { onLine: false });
       database = await openSlateDatabase(databaseName);
       const vault = new MemoryVault();
       const local = new Uint8Array([0, 255, 1]);
       const server = new Uint8Array([7, 8, 128]);
-      await vault.write("trash-offline.bin", local);
+      if (kind === "binary") await vault.write("trash-offline.bin", local);
       await database.put("replica", {
         path: "trash-offline.bin",
-        kind: "binary",
+        kind: kind === "symlink" ? "metadata" : "binary",
         revision: "original-revision",
         size: local.length,
         synced: true,
         lastAccessed: 1,
         onlineOnly: false,
-        entryType: "file",
+        entryType: kind === "symlink" ? "symlink" : "file",
+        ...(kind === "symlink" ? { linkTarget: "note.md" } : {}),
         mediaType: "application/octet-stream",
       });
       let online = false;
@@ -422,13 +428,21 @@ describe("createOfflineApi", () => {
           return { entries: [] };
         },
         trashEntry,
-        readFile: async () => ({
-          kind: "binary",
-          revision: "server-revision",
-          size: server.length,
-          mediaType: "application/octet-stream",
-        }),
-        readFileBytes: async () => server,
+        readFile: async () =>
+          kind === "symlink"
+            ? {
+                kind: "symlink",
+                linkTarget: "new.md",
+                revision: "server-revision",
+                size: 6,
+              }
+            : {
+                kind: "binary",
+                revision: "server-revision",
+                size: server.length,
+                mediaType: "application/octet-stream",
+              },
+        readFileBytes: vi.fn(async () => server),
       } as unknown as BrowserApi;
       let engine = new SyncEngine({
         database,
@@ -461,7 +475,9 @@ describe("createOfflineApi", () => {
         expect((await api.getTree()).entries).toContainEqual(
           expect.objectContaining({ path: "trash-offline.bin" }),
         );
-        expect(await vault.read("trash-offline.bin")).toEqual(local);
+        expect(await vault.read("trash-offline.bin")).toEqual(
+          kind === "binary" ? local : undefined,
+        );
       }
       expect(
         await api.trashEntry({
@@ -492,7 +508,9 @@ describe("createOfflineApi", () => {
         new DraftQueue({ database }),
       );
       expect((await api.getTree()).entries).toEqual([]);
-      expect(await vault.read("trash-offline.bin")).toEqual(local);
+      expect(await vault.read("trash-offline.bin")).toEqual(
+        kind === "binary" ? local : undefined,
+      );
       online = true;
       await engine.synchronize();
       expect(trashEntry).toHaveBeenCalledOnce();
@@ -501,20 +519,47 @@ describe("createOfflineApi", () => {
         const conflict = engine.state.conflicts[0];
         expect(conflict).toMatchObject({
           path: "trash-offline.bin",
-          localBytes: local,
-          serverBytes: server,
+          ...(kind === "binary"
+            ? { localBytes: local, serverBytes: server }
+            : {
+                localValue: "note.md",
+                serverValue: "new.md",
+                serverLinkTarget: "new.md",
+              }),
         });
         expect((await api.getTree()).entries).toContainEqual(
           expect.objectContaining({ path: "trash-offline.bin" }),
         );
+        if (kind === "symlink") {
+          expect(
+            await api.readEditingFile?.("trash-offline.bin"),
+          ).toMatchObject({ kind: "symlink", linkTarget: "note.md" });
+          expect(await api.readFile("trash-offline.bin")).toMatchObject({
+            kind: "symlink",
+            linkTarget: "note.md",
+          });
+        }
         await engine.resolveConflict(conflict.operationId, "server");
-        expect(await vault.read("trash-offline.bin")).toEqual(server);
+        expect(await vault.read("trash-offline.bin")).toEqual(
+          kind === "binary" ? server : undefined,
+        );
+        if (kind === "symlink")
+          expect(
+            await database.get("replica", "trash-offline.bin"),
+          ).toMatchObject({
+            kind: "metadata",
+            entryType: "symlink",
+            linkTarget: "new.md",
+            revision: "server-revision",
+          });
       } else {
         expect(await vault.read("trash-offline.bin")).toBeUndefined();
         expect(
           await database.get("replica", "trash-offline.bin"),
         ).toBeUndefined();
       }
+      if (kind === "symlink")
+        expect(remote.readFileBytes).not.toHaveBeenCalled();
     },
   );
 

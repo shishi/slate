@@ -76,6 +76,7 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
   serverBytes?: Uint8Array;
   localBytes?: Uint8Array;
   serverMediaType?: string;
+  serverLinkTarget?: string;
 };
 
 export type DraftMutationClaim = {

@@ -6,6 +6,7 @@ import { pdfFixture } from "./pdf-fixture";
 test("shows a symlink as entry information and restores it offline without opening the target", async ({
   page,
   context,
+  request,
 }) => {
   await symlink("note.md", join(process.cwd(), "data/e2e-vault/alias.md"));
   const requests: string[] = [];
@@ -75,6 +76,42 @@ test("shows a symlink as entry information and restores it offline without openi
   await expect(
     page.getByRole("tab", { name: "alias.md", exact: true }),
   ).toBeVisible();
+  try {
+    for (const cancel of [true, false]) {
+      await entry.click({ button: "right" });
+      await page
+        .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+        .click();
+      await page
+        .getByRole("button", { name: "Trashへ移動する", exact: true })
+        .click();
+      await expect(entry).toHaveCount(0);
+      await page.reload();
+      await expect(entry).toHaveCount(0);
+      if (!cancel) {
+        await context.setOffline(false);
+        await expect
+          .poll(async () =>
+            (await request.get("/api/v1/files?path=alias.md")).status(),
+          )
+          .toBe(404);
+        await expect(
+          page.getByText("Trashへ移動しました。", { exact: true }),
+        ).toBeVisible();
+      }
+      await page
+        .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+        .click();
+      await expect(entry).toBeVisible();
+      expect(
+        await readlink(join(process.cwd(), "data/e2e-vault/alias.md")),
+      ).toBe("note.md");
+      await entry.press("Enter");
+      await expect(viewer.getByText("note.md", { exact: true })).toBeVisible();
+    }
+  } finally {
+    await context.setOffline(false);
+  }
   expect(requests).toHaveLength(0);
 });
 
