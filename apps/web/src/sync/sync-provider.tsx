@@ -68,7 +68,7 @@ export type SyncServices = {
   resolveConflict: (
     operationId: string,
     choice: "local" | "server",
-  ) => Promise<{ value: string; revision: string }>;
+  ) => Promise<{ value: string; revision: string; queuedOperationId?: string }>;
 };
 
 export type StaleMutationRecovery = {
@@ -232,6 +232,7 @@ async function pendingClaimFingerprint(
         content: claim.payload.content,
         createdAt: claim.payload.createdAt,
         confirmationRequired: claim.payload.confirmationRequired ?? null,
+        ...(claim.payload.autoMerge === true ? { autoMerge: true } : {}),
       },
     }),
   );
@@ -575,6 +576,9 @@ export class BrowserSyncTransport implements SyncTransport {
         path: operation.path,
         baseRevision: operation.baseRevision,
         content: operation.content,
+        ...(operation.autoMerge !== undefined
+          ? { autoMerge: operation.autoMerge }
+          : {}),
       });
     } catch (error) {
       if (!isConflict(error)) return transportFailure(error);
@@ -613,6 +617,7 @@ export class BrowserSyncTransport implements SyncTransport {
       revision: result.revision,
       content: result.content,
       updatedAt: result.updatedAt,
+      ...(result.merged === true ? { merged: true } : {}),
     };
   }
 }
@@ -1276,6 +1281,7 @@ function operationResult(
   request: Parameters<BrowserApi["saveText"]>[0],
   revision: string,
   content = request.content,
+  merged?: boolean,
 ): OperationResult {
   return {
     operationId: request.operationId,
@@ -1285,6 +1291,7 @@ function operationResult(
     warnings: [],
     revision,
     content,
+    ...(merged === true ? { merged: true } : {}),
   };
 }
 
@@ -1477,10 +1484,18 @@ export function createOfflineApi(
         if (!replica || !content || replica.onlineOnly) {
           throw new Error("offline_file_unavailable");
         }
+        const value = decoder.decode(content);
+        const pending = (await database.getAll("pendingOperations"))
+          .filter(
+            (operation) =>
+              operation.path === path && operation.content === value,
+          )
+          .sort((left, right) => right.createdAt - left.createdAt)[0];
         return {
           kind: "text",
-          content: decoder.decode(content),
-          revision: replica.revision,
+          content: value,
+          revision: pending?.baseRevision ?? replica.revision,
+          ...(pending ? { queuedOperationId: pending.operationId } : {}),
           size: replica.size,
           encoding: "utf-8",
           bom: false,
@@ -1521,6 +1536,9 @@ export function createOfflineApi(
           path: request.path,
           baseRevision: request.baseRevision,
           content: request.content,
+          ...(request.autoMerge !== undefined
+            ? { autoMerge: request.autoMerge }
+            : {}),
           confirmationRequired: true,
         });
         effectivePath = operation.path;
@@ -1559,10 +1577,13 @@ export function createOfflineApi(
             }
             await transaction.done;
           });
-          return operationResult(
-            { ...request, path: effectivePath },
-            request.baseRevision,
-          );
+          return {
+            ...operationResult(
+              { ...request, path: effectivePath },
+              request.baseRevision,
+            ),
+            queued: true,
+          };
         }
         throw new Error("sync_save_failed");
       }
@@ -1589,6 +1610,7 @@ export function createOfflineApi(
         { ...request, path: saved.path },
         saved.revision,
         savedContent,
+        saved.merged,
       );
     },
     moveEntry: async (request) => {
@@ -2043,10 +2065,17 @@ export function SyncProvider({
             }
           }
           const replica = await database.get("replica", conflict.path);
+          const pending = replacement
+            ? await database.get("pendingOperations", replacement.operationId)
+            : undefined;
           return {
             value:
               choice === "local" ? conflict.localValue : conflict.serverValue,
-            revision: replica?.revision ?? conflict.serverRevision,
+            revision:
+              pending?.baseRevision ??
+              replica?.revision ??
+              conflict.serverRevision,
+            ...(pending ? { queuedOperationId: pending.operationId } : {}),
           };
         },
       });

@@ -8,7 +8,8 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "types": ["bun"],
-    "composite": true
+    "composite": true,
+    "rootDir": "../.."
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "test", "scripts", "../../shared/text-merge.ts"]
 }

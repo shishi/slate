@@ -2813,7 +2813,7 @@ describe("App", () => {
       }),
     );
     expect(
-      screen.getByText("元に戻せる操作: 一括コピー — 2項目"),
+      await screen.findByText("元に戻せる操作: 一括コピー — 2項目"),
     ).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: "ファイル操作を元に戻す" }),

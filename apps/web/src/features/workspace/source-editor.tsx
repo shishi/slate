@@ -5,6 +5,7 @@ import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { diff } from "@codemirror/merge";
 import {
   Compartment,
   EditorState,
@@ -602,29 +603,14 @@ export function SourceEditor({
         return;
       }
       const currentValue = view.state.doc.toString();
-      let prefix = 0;
-      while (
-        prefix < currentValue.length &&
-        prefix < value.length &&
-        currentValue[prefix] === value[prefix]
-      ) {
-        prefix += 1;
-      }
-      let suffix = 0;
-      while (
-        suffix < currentValue.length - prefix &&
-        suffix < value.length - prefix &&
-        currentValue[currentValue.length - 1 - suffix] ===
-          value[value.length - 1 - suffix]
-      ) {
-        suffix += 1;
-      }
       view.dispatch({
-        changes: {
-          from: prefix,
-          to: currentValue.length - suffix,
-          insert: value.slice(prefix, value.length - suffix),
-        },
+        changes: diff(currentValue, value, { scanLimit: 500 }).map(
+          (change) => ({
+            from: change.fromA,
+            to: change.toA,
+            insert: value.slice(change.fromB, change.toB),
+          }),
+        ),
         annotations: addExternalChangesToHistory
           ? undefined
           : Transaction.addToHistory.of(false),

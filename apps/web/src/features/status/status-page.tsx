@@ -71,7 +71,8 @@ const available: readonly Capability[] = [
   { label: "recovery drafts", description: "IndexedDB の復旧用下書き" },
   {
     label: "basic offline replica/sync",
-    description: "基本的なオフライン複製と同期",
+    description:
+      "基本的なオフライン複製と同期。保持した共通旧版でテキストを自動統合し、保存待ち中の追加入力も保持する",
   },
   {
     label: "conflict preservation",
@@ -249,7 +250,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "multi-device merge",
-    description: "3-way テキスト統合とバイナリー競合の両版保持",
+    description: "バイナリー競合の両版保持と、削除対編集での内容保護",
   },
   {
     label: "single-writer tab coordination",

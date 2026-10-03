@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { mergeText } from "../../../../../shared/text-merge";
 
 export type AutosaveStatus =
   | "disabled"
@@ -11,11 +12,14 @@ export type AutosaveStatus =
 export type AutosaveRequest = {
   value: string;
   revision: string;
+  autoMerge?: boolean;
 };
 
 export type AutosaveResult = {
   revision: string;
   content?: string;
+  merged?: boolean;
+  queuedOperationId?: string;
 };
 
 export type LogicalAutosaveOptions = {
@@ -23,6 +27,7 @@ export type LogicalAutosaveOptions = {
   revision: string;
   enabled: boolean;
   path?: string | null;
+  queuedOperationId?: string;
   save: (request: AutosaveRequest) => Promise<AutosaveResult>;
   onCanonicalContent?: (content: string, savedValue: string) => void;
 };
@@ -31,7 +36,18 @@ export type LogicalAutosave = {
   status: AutosaveStatus;
   revision: string;
   flush: () => Promise<{ status: AutosaveStatus; revision: string }>;
-  resolveConflict: (result: AutosaveRequest & { content?: string }) => void;
+  resolveConflict: (
+    result: AutosaveRequest & { content?: string; queuedOperationId?: string },
+  ) => void;
+  pendingConfirmation: boolean;
+  confirmSave: (confirmation: {
+    operationId: string;
+    baseRevision: string;
+    savedValue: string;
+    revision: string;
+    content: string;
+    merged?: boolean;
+  }) => void;
 };
 
 const IDLE_DELAY_MS = 500;
@@ -55,6 +71,7 @@ export function useLogicalAutosave({
   revision,
   enabled,
   path = null,
+  queuedOperationId,
   save,
   onCanonicalContent,
 }: LogicalAutosaveOptions): LogicalAutosave {
@@ -78,6 +95,7 @@ export function useLogicalAutosave({
   const generationRef = useRef(0);
   const conflictRef = useRef(false);
   const errorRef = useRef(false);
+  const queuedOperationRef = useRef<string | null>(queuedOperationId ?? null);
   const externalDocumentRef = useRef({ path, revision });
 
   enabledRef.current = enabled;
@@ -98,6 +116,46 @@ export function useLogicalAutosave({
     idleTimerRef.current = null;
     maximumTimerRef.current = null;
   }, []);
+
+  const adoptSave = useCallback(
+    (savingValue: string, result: AutosaveResult): boolean => {
+      revisionRef.current = result.revision;
+      queuedOperationRef.current = result.queuedOperationId ?? null;
+      if (mountedRef.current) setCurrentRevision(result.revision);
+      const canonicalValue = result.content ?? savingValue;
+      baselineValueRef.current = canonicalValue;
+      if (valueRef.current === savingValue) {
+        pendingValueRef.current = null;
+        if (result.content !== undefined) {
+          valueRef.current = result.content;
+          onCanonicalContentRef.current?.(result.content, savingValue);
+        }
+      } else {
+        const latestValue = valueRef.current;
+        if (result.merged === true) {
+          const rebasedValue = mergeText(
+            savingValue,
+            latestValue,
+            canonicalValue,
+          );
+          if (rebasedValue === null) {
+            conflictRef.current = true;
+            clearTimers();
+            updateStatus("conflict");
+            return false;
+          }
+          valueRef.current = rebasedValue;
+          onCanonicalContentRef.current?.(rebasedValue, latestValue);
+          pendingValueRef.current =
+            rebasedValue === canonicalValue ? null : rebasedValue;
+        } else {
+          pendingValueRef.current = latestValue;
+        }
+      }
+      return true;
+    },
+    [clearTimers, updateStatus],
+  );
 
   const drain = useCallback((): Promise<AutosaveStatus> => {
     if (!enabledRef.current) return Promise.resolve("disabled");
@@ -124,21 +182,10 @@ export function useLogicalAutosave({
           const result = await saveRef.current({
             value: savingValue,
             revision: revisionRef.current,
+            ...(queuedOperationRef.current ? { autoMerge: false } : {}),
           });
           if (generation !== generationRef.current) return statusRef.current;
-          revisionRef.current = result.revision;
-          if (mountedRef.current) setCurrentRevision(result.revision);
-          const canonicalValue = result.content ?? savingValue;
-          baselineValueRef.current = canonicalValue;
-          if (valueRef.current === savingValue) {
-            pendingValueRef.current = null;
-            if (result.content !== undefined) {
-              valueRef.current = result.content;
-              onCanonicalContentRef.current?.(result.content, savingValue);
-            }
-          } else {
-            pendingValueRef.current = valueRef.current;
-          }
+          if (!adoptSave(savingValue, result)) return "conflict";
         } catch (error) {
           if (generation !== generationRef.current) return statusRef.current;
           pendingValueRef.current =
@@ -179,7 +226,7 @@ export function useLogicalAutosave({
       }
     });
     return running;
-  }, [clearTimers, updateStatus]);
+  }, [adoptSave, clearTimers, updateStatus]);
 
   const schedule = useCallback(
     (nextValue: string) => {
@@ -207,11 +254,13 @@ export function useLogicalAutosave({
       value: savedValue,
       revision: nextRevision,
       content,
-    }: AutosaveRequest & { content?: string }) => {
+      queuedOperationId: pendingOperationId,
+    }: AutosaveRequest & { content?: string; queuedOperationId?: string }) => {
       if (!mountedRef.current || !enabledRef.current) return;
       clearTimers();
       conflictRef.current = false;
       errorRef.current = false;
+      queuedOperationRef.current = pendingOperationId ?? null;
       revisionRef.current = nextRevision;
       setCurrentRevision(nextRevision);
       const canonicalValue = content ?? savedValue;
@@ -229,6 +278,26 @@ export function useLogicalAutosave({
       }
     },
     [clearTimers, schedule, updateStatus],
+  );
+
+  const confirmSave = useCallback<LogicalAutosave["confirmSave"]>(
+    (confirmation) => {
+      if (
+        !mountedRef.current ||
+        !enabledRef.current ||
+        inFlightRef.current ||
+        conflictRef.current ||
+        errorRef.current ||
+        queuedOperationRef.current !== confirmation.operationId ||
+        revisionRef.current !== confirmation.baseRevision ||
+        baselineValueRef.current !== confirmation.savedValue
+      )
+        return;
+      if (!adoptSave(confirmation.savedValue, confirmation)) return;
+      if (pendingValueRef.current !== null) schedule(pendingValueRef.current);
+      else updateStatus("synced");
+    },
+    [adoptSave, schedule, updateStatus],
   );
 
   useEffect(() => {
@@ -249,8 +318,9 @@ export function useLogicalAutosave({
     baselineValueRef.current = valueRef.current;
     conflictRef.current = false;
     errorRef.current = false;
+    queuedOperationRef.current = queuedOperationId ?? null;
     updateStatus(enabledRef.current ? "synced" : "disabled");
-  }, [path, revision, clearTimers, updateStatus]);
+  }, [path, revision, queuedOperationId, clearTimers, updateStatus]);
 
   useEffect(() => {
     enabledRef.current = enabled;
@@ -297,5 +367,12 @@ export function useLogicalAutosave({
     return { status: nextStatus, revision: revisionRef.current };
   }, [clearTimers, drain, updateStatus]);
 
-  return { status, revision: currentRevision, flush, resolveConflict };
+  return {
+    status,
+    revision: currentRevision,
+    flush,
+    resolveConflict,
+    confirmSave,
+    pendingConfirmation: queuedOperationRef.current !== null,
+  };
 }

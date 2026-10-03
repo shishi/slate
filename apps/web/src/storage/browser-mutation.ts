@@ -314,18 +314,21 @@ export async function registerPendingMutationClaim(
 ): Promise<PendingMutationClaim> {
   const claimId = operation.operationId;
   const transaction = database.transaction(
-    ["settings", "moveIntents", "replica"],
+    ["settings", "moveIntents", "replica", "pendingOperations", "conflicts"],
     "readwrite",
   );
   const settings = transaction.objectStore("settings");
   const key = pendingClaimKey(claimId);
-  const [existing, legacy, intents, replicas, epochRecord] = await Promise.all([
-    settings.get(key),
-    settings.get(legacyClaimKey(claimId)),
-    transaction.objectStore("moveIntents").getAll(),
-    transaction.objectStore("replica").getAll(),
-    settings.get("mutationEpoch"),
-  ]);
+  const [existing, legacy, intents, replicas, epochRecord, pending, conflicts] =
+    await Promise.all([
+      settings.get(key),
+      settings.get(legacyClaimKey(claimId)),
+      transaction.objectStore("moveIntents").getAll(),
+      transaction.objectStore("replica").getAll(),
+      settings.get("mutationEpoch"),
+      transaction.objectStore("pendingOperations").getAll(),
+      transaction.objectStore("conflicts").getAll(),
+    ]);
   if (existing && typeof existing.value === "object") {
     await transaction.done;
     if (existing.value.kind !== "pending") {
@@ -361,6 +364,11 @@ export async function registerPendingMutationClaim(
     operation.path,
     operation.baseRevision,
   );
+  const hasPriorLocalSave = [...pending, ...conflicts].some(
+    (record) =>
+      record.operationId !== operation.operationId &&
+      record.path === resolution.path,
+  );
   const claim: PendingMutationClaim = {
     claimId,
     kind: "pending",
@@ -369,7 +377,10 @@ export async function registerPendingMutationClaim(
     baseRevision: operation.baseRevision,
     moveIntentId: resolution.moveIntentId,
     errorCode: error?.code,
-    payload: operation,
+    payload:
+      operation.autoMerge === true && hasPriorLocalSave
+        ? { ...operation, autoMerge: false }
+        : operation,
   };
   await settings.put({ key, value: claim });
   await transaction.done;
@@ -428,6 +439,7 @@ export function isSamePendingOperation(
       right.baseRevision === left.baseRevision &&
       right.content === left.content &&
       right.createdAt === left.createdAt &&
+      (right.autoMerge === true) === (left.autoMerge === true) &&
       right.confirmationRequired === left.confirmationRequired,
   );
 }

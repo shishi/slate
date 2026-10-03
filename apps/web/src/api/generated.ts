@@ -283,6 +283,7 @@ export interface OperationResult {
   revision?: string;
   updatedAt?: string;
   content?: string;
+  merged?: boolean;
   destinationPath?: string;
   originalPath?: string;
   trashId?: string;
@@ -314,6 +315,7 @@ export interface SaveTextRequest {
   /** @minLength 1 */
   baseRevision: string;
   content: string;
+  autoMerge?: boolean;
 }
 
 export interface RestoreRevisionRequest {

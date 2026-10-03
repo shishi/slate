@@ -114,7 +114,9 @@ export type BrowserApi = {
   getSettings?: () => Promise<ServerSettings>;
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
   getTree: () => Promise<VaultTreeResponse>;
-  readFile: (path: string) => Promise<VaultFileResponse>;
+  readFile: (
+    path: string,
+  ) => Promise<VaultFileResponse & { queuedOperationId?: string }>;
   listRevisions?: (path: string) => Promise<RevisionListResponse>;
   readRevision?: (
     path: string,
@@ -127,7 +129,9 @@ export type BrowserApi = {
   startScan: () => Promise<ScanStatusResponse>;
   getReferences: (path: string) => Promise<DocumentReferencesResponse>;
   getReferenceIndex: () => Promise<DocumentReferenceIndexResponse>;
-  saveText: (request: SaveTextRequest) => Promise<OperationResult>;
+  saveText: (
+    request: SaveTextRequest,
+  ) => Promise<OperationResult & { queued?: boolean }>;
   createFile: (request: CreateFileRequest) => Promise<OperationResult>;
   uploadFile?: (
     request: PostApiV1OperationsUploadParams & { content: Blob },
@@ -174,6 +178,7 @@ type OpenDocument = {
   updatedAt?: string;
   warning?: string;
   addExternalChangesToHistory?: boolean;
+  queuedOperationId?: string;
 };
 
 type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
@@ -478,7 +483,10 @@ function movePath(path: string, source: string, destination: string): string {
     : `${destination}${path.slice(source.length)}`;
 }
 
-function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
+function toOpenDocument(
+  path: string,
+  file: Awaited<ReturnType<BrowserApi["readFile"]>>,
+): OpenDocument {
   const sessionId = operationId();
   if (file.kind === "text" && file.content !== undefined) {
     return {
@@ -487,6 +495,7 @@ function toOpenDocument(path: string, file: VaultFileResponse): OpenDocument {
       value: file.content,
       revision: file.revision,
       readOnly: false,
+      queuedOperationId: file.queuedOperationId,
       warning:
         file.warning === "large_file"
           ? "大きなファイルです。編集時の負荷に注意してください。"
@@ -950,7 +959,15 @@ export function App({
   }, [api, refreshScan, scanStatus]);
 
   const saveDocument = useCallback(
-    async ({ value, revision }: { value: string; revision: string }) => {
+    async ({
+      value,
+      revision,
+      autoMerge,
+    }: {
+      value: string;
+      revision: string;
+      autoMerge?: boolean;
+    }) => {
       if (historyBusyRef.current)
         throw new Error("history_mutation_in_progress");
       const generation = documentGenerationRef.current;
@@ -964,6 +981,7 @@ export function App({
         path,
         baseRevision: revision,
         content: value,
+        autoMerge: autoMerge !== false,
       });
       const savedRevision = result.revision;
       if (typeof savedRevision !== "string" || savedRevision.length === 0) {
@@ -984,7 +1002,13 @@ export function App({
         current.path !== identity.path ||
         current.revision !== identity.revision
       ) {
-        return { revision: savedRevision, content: savedContent };
+        return {
+          revision: savedRevision,
+          content: savedContent,
+          merged: result.merged,
+          queuedOperationId:
+            result.queued === true ? result.operationId : undefined,
+        };
       }
       effectiveSavePathRef.current = result.path;
       setHistoryRefresh((value) => value + 1);
@@ -1001,7 +1025,13 @@ export function App({
             : current,
         );
       }
-      return { revision: savedRevision, content: savedContent };
+      return {
+        revision: savedRevision,
+        content: savedContent,
+        merged: result.merged,
+        queuedOperationId:
+          result.queued === true ? result.operationId : undefined,
+      };
     },
     [api],
   );
@@ -1017,6 +1047,7 @@ export function App({
         Object.keys(recoveryBusy).length === 0,
     ),
     path: document?.sessionId,
+    queuedOperationId: document?.queuedOperationId,
     save: saveDocument,
     onCanonicalContent: (content, savedValue) => {
       const current = currentDocumentRef.current;
@@ -1035,6 +1066,24 @@ export function App({
       );
     },
   });
+
+  const confirmedSave = sync?.state?.confirmedSave;
+  useEffect(() => {
+    if (
+      !autosave.pendingConfirmation ||
+      !confirmedSave ||
+      confirmedSave.path !== document?.path ||
+      currentDocumentRef.current?.sessionId !== document?.sessionId
+    )
+      return;
+    autosave.confirmSave(confirmedSave);
+  }, [
+    confirmedSave,
+    autosave.confirmSave,
+    autosave.pendingConfirmation,
+    document?.path,
+    document?.sessionId,
+  ]);
 
   const flushDocument = useCallback(async () => {
     if (historyBusyRef.current)
@@ -1452,6 +1501,8 @@ export function App({
         value: localValue,
         revision: savedRevision,
         content: savedContent,
+        queuedOperationId:
+          result.queued === true ? result.operationId : undefined,
       });
       setConflictServer(null);
     } catch (resolutionError) {
@@ -1486,6 +1537,7 @@ export function App({
         ...document,
         value: resolved.value,
         revision: resolved.revision,
+        queuedOperationId: resolved.queuedOperationId,
       };
       setDocument(nextDocument);
       autosave.resolveConflict(resolved);

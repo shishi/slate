@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import {
@@ -35,7 +35,13 @@ function Harness({ save, enabled = true }: { save: Save; enabled?: boolean }) {
   );
 }
 
-function CanonicalHarness({ save }: { save: Save }) {
+function CanonicalHarness({
+  save,
+  confirmed,
+}: {
+  save: Save;
+  confirmed?: AutosaveResult;
+}) {
   const [value, setValue] = useState("initial");
   const autosave = useLogicalAutosave({
     value,
@@ -45,6 +51,17 @@ function CanonicalHarness({ save }: { save: Save }) {
     save,
     onCanonicalContent: setValue,
   });
+  useEffect(() => {
+    if (confirmed?.content !== undefined) {
+      autosave.confirmSave({
+        operationId: "offline-first",
+        baseRevision: "revision-1",
+        savedValue: "initialY",
+        ...confirmed,
+        content: confirmed.content,
+      });
+    }
+  }, [confirmed, autosave.confirmSave]);
 
   return (
     <>
@@ -82,6 +99,45 @@ function ControlledHarness({
 describe("useLogicalAutosave", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  test.each([false, true])(
+    "protects offline Undo until its saved baseline is confirmed: %s",
+    async (confirmed) => {
+      const requests: AutosaveRequest[] = [];
+      const save: Save = async (request) => {
+        requests.push(request);
+        return requests.length === 1
+          ? {
+              revision: "revision-1",
+              content: request.value,
+              queuedOperationId: "offline-first",
+            }
+          : { revision: "revision-3", content: request.value };
+      };
+      const { rerender } = render(<CanonicalHarness save={save} />);
+      const input = screen.getByRole("textbox", { name: "content" });
+      fireEvent.change(input, { target: { value: "initialY" } });
+      await act(async () => vi.advanceTimersByTime(500));
+      fireEvent.change(input, { target: { value: "initial" } });
+      if (confirmed)
+        rerender(
+          <CanonicalHarness
+            save={save}
+            confirmed={{ revision: "revision-2", content: "initialY" }}
+          />,
+        );
+      await act(async () => vi.advanceTimersByTime(500));
+      expect(input).toHaveValue("initial");
+      expect(requests).toEqual([
+        { value: "initialY", revision: "revision-1" },
+        {
+          value: "initial",
+          revision: confirmed ? "revision-2" : "revision-1",
+          ...(confirmed ? {} : { autoMerge: false }),
+        },
+      ]);
+    },
+  );
 
   test("waits for 500 ms of idle time before saving", async () => {
     const requests: AutosaveRequest[] = [];
@@ -257,6 +313,80 @@ describe("useLogicalAutosave", () => {
       { value: "first edit", revision: "revision-1" },
       { value: "latest edit", revision: "revision-2" },
     ]);
+  });
+
+  test("rebases newer typing onto a merged response before saving its revision", async () => {
+    const requests: AutosaveRequest[] = [];
+    const first = Promise.withResolvers<AutosaveResult>();
+    render(
+      <CanonicalHarness
+        save={(request) => {
+          requests.push(request);
+          return requests.length === 1
+            ? first.promise
+            : Promise.resolve({
+                revision: "revision-3",
+                content: request.value,
+              });
+        }}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "content" });
+    fireEvent.change(input, { target: { value: "head\nmiddle\ntail" } });
+    await act(async () => vi.advanceTimersByTime(500));
+    fireEvent.change(input, { target: { value: "head\nmiddle typed\ntail" } });
+    await act(async () => {
+      first.resolve({
+        revision: "revision-2",
+        content: "remote head\nmiddle\nremote tail",
+        merged: true,
+      });
+      await first.promise;
+    });
+    expect(input).toHaveValue("remote head\nmiddle typed\nremote tail");
+    expect(requests).toEqual([
+      { value: "head\nmiddle\ntail", revision: "revision-1" },
+      {
+        value: "remote head\nmiddle typed\nremote tail",
+        revision: "revision-2",
+      },
+    ]);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("synced");
+  });
+
+  test("halts overlapping newer typing without replacing it after a merged response", async () => {
+    const requests: AutosaveRequest[] = [];
+    const first = Promise.withResolvers<AutosaveResult>();
+    render(
+      <CanonicalHarness
+        save={(request) => {
+          requests.push(request);
+          return requests.length === 1
+            ? first.promise
+            : Promise.resolve({ revision: "revision-3" });
+        }}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "content" });
+    fireEvent.change(input, { target: { value: "head\nmiddle\ntail" } });
+    await act(async () => vi.advanceTimersByTime(500));
+    fireEvent.change(input, { target: { value: "local head\nmiddle\ntail" } });
+    await act(async () => {
+      first.resolve({
+        revision: "revision-2",
+        content: "remote head\nmiddle\ntail",
+        merged: true,
+      });
+      await first.promise;
+    });
+    await act(async () => vi.advanceTimersByTime(2_000));
+    expect(input).toHaveValue("local head\nmiddle\ntail");
+    expect(requests).toHaveLength(1);
+    expect(
+      screen.getByRole("status", { name: "save status" }),
+    ).toHaveTextContent("conflict");
   });
 
   test("resaves the old baseline when editing back to it during an in-flight save", async () => {

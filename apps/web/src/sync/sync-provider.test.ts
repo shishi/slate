@@ -2,6 +2,7 @@
 
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { mergeText } from "../../../../shared/text-merge";
 import { ApiError, browserApi, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
 import { registerDraftMutationClaim } from "../storage/browser-mutation";
@@ -113,6 +114,326 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each([
+    "after background confirmation",
+    "behind an offline pending save",
+  ])(
+    "preserves an Undo snapshot %s instead of treating its old baseline as untouched text",
+    async (timing) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      let online = false;
+      let content = "abc";
+      let revision = "server-0";
+      const remote = {
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          let canonical = request.content;
+          const merged = request.baseRevision !== revision;
+          if (merged) {
+            if (request.autoMerge !== true)
+              throw new ApiError(409, "revision_conflict");
+            const result = mergeText("abc", request.content, content);
+            if (result === null) throw new ApiError(409, "revision_conflict");
+            canonical = result;
+          }
+          content = canonical;
+          revision = `${revision}-saved`;
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision,
+            content,
+            ...(merged ? { merged: true } : {}),
+          };
+        },
+        readFile: async () => ({
+          kind: "text",
+          content,
+          revision,
+          size: content.length,
+        }),
+      } as unknown as BrowserApi;
+      await database.put("replica", {
+        path: "note.txt",
+        kind: "text",
+        revision,
+        size: 3,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+      });
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const request = {
+        actor: "user",
+        client: "slate-web",
+        path: "note.txt",
+        baseRevision: "server-0",
+        autoMerge: true,
+      };
+      const accepted = await api.saveText({
+        ...request,
+        operationId: "offline-first",
+        content: "abcY",
+      });
+      expect(accepted).toMatchObject({ queued: true });
+      if (timing === "after background confirmation") {
+        online = true;
+        await engine.synchronize();
+        await expect(
+          api.saveText({
+            ...request,
+            autoMerge: false,
+            operationId: "offline-undo",
+            content: "abc",
+          }),
+        ).rejects.toMatchObject({ status: 409 });
+      } else {
+        await expect(
+          api.saveText({
+            ...request,
+            operationId: "offline-undo",
+            content: "abc",
+          }),
+        ).rejects.toThrow("sync_save_failed");
+        expect(
+          await database.get("pendingOperations", "offline-undo"),
+        ).toMatchObject({ content: "abc" });
+        online = true;
+        await engine.synchronize();
+      }
+      expect(content).toBe("abcY");
+      expect(await database.get("conflicts", "offline-undo")).toMatchObject({
+        localValue: "abc",
+        serverValue: "abcY",
+      });
+    },
+  );
+
+  test("persists normal merge intent and returns the live merged canonical result", async () => {
+    database = await openSlateDatabase(databaseName);
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "refreshed-server-2",
+      size: 6,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+    });
+    const vault = new MemoryVault();
+    const started = deferred<Parameters<BrowserApi["saveText"]>[0]>();
+    const release = deferred<void>();
+    const registered = deferred<void>();
+    const releaseClaim = deferred<void>();
+    let firstMutation = true;
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+        started.resolve(request);
+        await release.promise;
+        return {
+          operationId: request.operationId,
+          kind: "save",
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-2",
+          content: "remote and local",
+          merged: true,
+        };
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+      mutationGate: {
+        runExclusive: async <T>(operation: () => Promise<T>) => {
+          if (firstMutation) {
+            firstMutation = false;
+            registered.resolve();
+            await releaseClaim.promise;
+          }
+          return operation();
+        },
+      },
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const saving = api.saveText({
+      operationId: "merge-intent",
+      actor: "user",
+      client: "slate-web",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local",
+      autoMerge: true,
+    });
+    await registered.promise;
+    const claim = await database.get(
+      "settings",
+      "mutationClaim:pending:merge-intent",
+    );
+    releaseClaim.resolve();
+    const request = await started.promise;
+    const pending = await database.get("pendingOperations", "merge-intent");
+    release.resolve();
+    const result = await saving;
+    expect(request).toMatchObject({ autoMerge: true });
+    expect(pending).toMatchObject({ autoMerge: true });
+    expect(claim?.value).toMatchObject({ payload: { autoMerge: true } });
+    expect(result).toMatchObject({ content: "remote and local", merged: true });
+  });
+
+  test("keeps legacy lost-response replays and explicit conflict replacements strict", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const requests: Parameters<BrowserApi["saveText"]>[0][] = [];
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+        requests.push(request);
+        if (requests.length === 1)
+          throw new NetworkError(new TypeError("response lost"));
+        return {
+          operationId: request.operationId,
+          kind: "save",
+          path: request.path,
+          replayed: true,
+          warnings: [],
+          revision: "server-2",
+          content: request.content,
+        };
+      },
+    } as unknown as BrowserApi;
+    await database.put("pendingOperations", {
+      operationId: "legacy-merge",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "legacy",
+      createdAt: 1,
+    });
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    await engine.synchronize();
+    await engine.synchronize();
+    await database.put("conflicts", {
+      operationId: "conflicting-merge",
+      path: "note.md",
+      baseRevision: "server-1",
+      localValue: "local choice",
+      serverValue: "remote choice",
+      serverRevision: "server-2",
+      createdAt: 2,
+      autoMerge: true,
+    });
+    const replacement = await engine.resolveConflict(
+      "conflicting-merge",
+      "local",
+    );
+    await engine.synchronize();
+    expect(requests).toHaveLength(3);
+    for (const request of requests)
+      expect(request).not.toHaveProperty("autoMerge");
+    expect(replacement).not.toHaveProperty("autoMerge");
+  });
+
+  test("recovers merged metadata from the durable verified canonical receipt", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
+        operationId: request.operationId,
+        kind: "save",
+        path: request.path,
+        replayed: false,
+        warnings: [],
+        revision: "server-2",
+        content: "merged durable",
+        merged: true,
+      }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    await engine.enqueue({
+      operationId: "merged-receipt",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local",
+      confirmationRequired: true,
+      autoMerge: true,
+    });
+    await engine.synchronizeOperation("merged-receipt");
+    const persisted = await database.get(
+      "settings",
+      "syncOperationOutcome:merged-receipt",
+    );
+    const recreated = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport({
+        saveText: async () => {
+          throw new Error("must not resave");
+        },
+      } as unknown as BrowserApi),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      recreated,
+      new DraftQueue({ database }),
+    );
+    const result = await api.saveText({
+      operationId: "merged-receipt",
+      actor: "user",
+      client: "slate-web",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "local",
+      autoMerge: true,
+    });
+    expect(JSON.parse(persisted?.value as string)).toMatchObject({
+      merged: true,
+      operationFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+      contentDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(result).toMatchObject({
+      revision: "server-2",
+      content: "merged durable",
+      merged: true,
+    });
+  });
+
   test("persists completed document references for an offline reload", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

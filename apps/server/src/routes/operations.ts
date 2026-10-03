@@ -18,6 +18,7 @@ const saveRequest = z
     path: z.string().min(1),
     baseRevision: z.string().min(1),
     content: z.string(),
+    autoMerge: z.boolean().optional(),
   })
   .openapi("SaveTextRequest");
 const createFileRequest = z
@@ -213,6 +214,7 @@ const operationResponse = z
     revision: z.string().optional(),
     updatedAt: z.string().datetime().optional(),
     content: z.string().optional(),
+    merged: z.boolean().optional(),
     destinationPath: z.string().optional(),
     originalPath: z.string().optional(),
     trashId: z.string().optional(),

@@ -4,6 +4,9 @@
   "workspaces": {
     "": {
       "name": "slate",
+      "dependencies": {
+        "@codemirror/merge": "6.12.1",
+      },
       "devDependencies": {
         "@biomejs/biome": "2.5.10",
         "@playwright/test": "1.62.1",

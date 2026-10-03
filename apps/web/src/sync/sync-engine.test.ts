@@ -2144,6 +2144,7 @@ describe("SyncEngine", () => {
     expect(attempts).toHaveLength(1);
     expect(remoteReads).toBe(0);
     expect(attempts[0]?.baseRevision).toBe("server-R1");
+    expect(attempts[0]?.autoMerge).not.toBe(true);
     expect(attempts[0]?.operationId).toBeTruthy();
     expect(engine.state.conflicts).toEqual([
       expect.objectContaining({

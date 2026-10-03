@@ -13,6 +13,7 @@ import {
   sep,
 } from "node:path";
 import { isMap, parseDocument } from "yaml";
+import { mergeText } from "../../../../shared/text-merge";
 import { VaultError } from "../domain/errors";
 import { applyManagedTimestamps } from "../domain/frontmatter";
 import {
@@ -116,6 +117,7 @@ export type SaveTextInput = AuditInput & {
   path: string;
   baseRevision: string;
   content: string;
+  autoMerge?: boolean;
 };
 
 export type RestoreRevisionInput = AuditInput & {
@@ -276,6 +278,7 @@ export type ChangeResult = Record<string, unknown> & {
   updatedAt?: string;
   content?: string;
   destinationPath?: string;
+  merged?: boolean;
   originalPath?: string;
   trashId?: string;
   updatedLinkFiles?: number;
@@ -453,6 +456,7 @@ function requestFingerprint(request: MutationRequest): string {
         ["baseRevision", "string", input.baseRevision],
         ["content", "string", input.content],
       );
+      if (input.autoMerge === true) fields.push(["autoMerge", "boolean", true]);
       break;
     case "create_file":
       fields.push(
@@ -1118,19 +1122,54 @@ export class ChangeCoordinator {
     this.assertNewOperation(input.operationId);
     const path = validateMutationPath(input.path);
     const current = await this.readEditable(path);
-    if (current.revision !== input.baseRevision) {
+    const stale = current.revision !== input.baseRevision;
+    if (stale && input.autoMerge !== true) {
       throw new ChangeError("revision_conflict");
     }
     const observedAt = this.now();
-    const normalized = normalizeNewlines(input.content, current.format.newline);
-    const managed = isMarkdownPath(path)
-      ? saveMarkdown(
-          normalized,
-          current.content,
-          observedAt,
-          current.format.newline,
-        )
-      : { content: normalized };
+    const normalize = (content: string) => {
+      const normalized = normalizeNewlines(content, current.format.newline);
+      return isMarkdownPath(path)
+        ? saveMarkdown(
+            normalized,
+            current.content,
+            observedAt,
+            current.format.newline,
+          )
+        : { content: normalized };
+    };
+    const managed = normalize(input.content);
+    if (stale) {
+      const base = await this.readRevision(path, input.baseRevision).catch(
+        (error) => {
+          if (
+            error instanceof ChangeError &&
+            (error.code === "revision_not_found" ||
+              error.code === "revision_content_unavailable")
+          ) {
+            throw new ChangeError("revision_conflict");
+          }
+          throw error;
+        },
+      );
+      if (base.kind !== "text") throw new ChangeError("revision_conflict");
+      const normalizedBase = normalize(base.content);
+      const normalizedCurrent = normalize(current.content);
+      if (
+        managed.warning ||
+        normalizedBase.warning ||
+        normalizedCurrent.warning
+      ) {
+        throw new ChangeError("revision_conflict");
+      }
+      const merged = mergeText(
+        normalizedBase.content,
+        managed.content,
+        normalizedCurrent.content,
+      );
+      if (merged === null) throw new ChangeError("revision_conflict");
+      managed.content = merged;
+    }
     const bytes = encodeEditableText(managed.content, current.format);
     return this.writeFileChange({
       input,
@@ -1139,6 +1178,7 @@ export class ChangeCoordinator {
       bytes,
       baseRevision: current.revision,
       content: managed.content,
+      merged: stale,
       warnings: managed.warning ? [managed.warning] : [],
       observedAt,
       requestFingerprint: fingerprint,
@@ -4975,6 +5015,7 @@ export class ChangeCoordinator {
     baseRevision?: string;
     content?: string;
     warnings: string[];
+    merged?: boolean;
     observedAt: Date;
     destination?: string;
     replaceExisting?: boolean;
@@ -5019,6 +5060,7 @@ export class ChangeCoordinator {
       path: options.path,
       revision: intendedRevision,
       content: options.content,
+      ...(options.merged ? { merged: true } : {}),
       replayed: false,
       warnings: options.warnings,
     };

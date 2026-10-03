@@ -1,0 +1,217 @@
+import { expect, test } from "@playwright/test";
+
+test("independent device edits merge through newer typing and local Undo while overlaps keep both versions", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const mobile = process.env.SLATE_HISTORY_MOBILE === "1";
+  if (mobile) await page.setViewportSize({ width: 390, height: 844 });
+  const secondContext = await browser.newContext({
+    baseURL,
+    viewport: mobile
+      ? { width: 390, height: 844 }
+      : { width: 1280, height: 720 },
+  });
+  const second = await secondContext.newPage();
+  try {
+    const path = "text-merge-journey.html";
+    const initial =
+      "<header>head</header>\n<main>middle</main>\n<footer>tail</footer>";
+    const remote =
+      "<header>remote head</header>\n<main>middle</main>\n<footer>remote tail</footer>";
+    const local = initial.replace("middle", "middle local");
+    const combined = remote.replace("middle", "newer middle local");
+    const read = async () =>
+      (await page.request.get(`/api/v1/files?path=${path}`)).json();
+    expect(
+      (
+        await page.request.post("/api/v1/operations/create-file", {
+          data: {
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "playwright",
+            path,
+            content: initial,
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    for (const device of [page, second]) {
+      await device.goto("/");
+      await device
+        .getByRole("treeitem", { name: path, exact: true })
+        .press("Enter");
+      await device.getByRole("button", { name: "編集", exact: true }).click();
+    }
+    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    const secondEditor = second.getByRole("textbox", {
+      name: "ソースエディター",
+    });
+    await secondEditor.fill(remote);
+    await expect.poll(async () => (await read()).content).toBe(remote);
+    // Type in the unchanged middle so Undo must remain mapped between both remote changes.
+    await editor.focus();
+    // Use the selection API on the real contenteditable only to position input.
+    await editor.evaluate((element) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node && !node.textContent?.includes("middle"))
+        node = walker.nextNode();
+      if (!node) throw new Error("middle editor text missing");
+      const offset =
+        (node.textContent ?? "").indexOf("middle") + "middle".length;
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.collapse(true);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    });
+    let release = () => {};
+    let notify = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const committed = new Promise<void>((resolve) => {
+      notify = resolve;
+    });
+    let mergedRevision = "";
+    const mergedContent = remote.replace("middle", "middle local");
+    let first = true;
+    await page.route("**/api/v1/operations/save", async (route) => {
+      const response = await route.fetch();
+      if (first) {
+        first = false;
+        const result = await response.json();
+        expect(result).toMatchObject({ merged: true, content: mergedContent });
+        mergedRevision = result.revision;
+        notify();
+        await held;
+      }
+      await route.fulfill({ response });
+    });
+    await page.keyboard.insertText(" local");
+    await expect(editor.locator(".cm-line")).toHaveText(local.split("\n"));
+    await committed;
+    // Move to a separate middle range: these two input events never join in history.
+    await editor.press("Home");
+    for (let index = 0; index < "<main>".length; index += 1) {
+      await editor.press("ArrowRight");
+    }
+    await page.keyboard.insertText("newer ");
+    release();
+    await expect(editor.locator(".cm-line")).toHaveText(combined.split("\n"));
+    await expect.poll(async () => (await read()).content).toBe(combined);
+    const file = await read();
+    const replica = await page.evaluate(async (entryPath) => {
+      const opening = indexedDB.open("slate");
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        opening.onsuccess = () => resolve(opening.result);
+        opening.onerror = () => reject(opening.error);
+      });
+      const request = database
+        .transaction("replica")
+        .objectStore("replica")
+        .get(entryPath);
+      const record = await new Promise<{ revision: string }>(
+        (resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        },
+      );
+      database.close();
+      return record;
+    }, path);
+    expect(replica.revision).toBe(file.revision);
+    await editor.press("ControlOrMeta+z");
+    await expect(editor.locator(".cm-line")).toHaveText(
+      mergedContent.split("\n"),
+    );
+    await editor.press("ControlOrMeta+z");
+    await expect(editor.locator(".cm-line")).toHaveText(remote.split("\n"));
+    await expect.poll(async () => (await read()).content).toBe(remote);
+    const history = await (
+      await page.request.get(`/api/v1/revisions?path=${path}`)
+    ).json();
+    expect(history.revisions).toContainEqual(
+      expect.objectContaining({
+        kind: "save",
+        revision: mergedRevision,
+        available: true,
+      }),
+    );
+    const retained = await page.request.get(
+      `/api/v1/revisions/read?path=${path}&revision=${mergedRevision}`,
+    );
+    expect(retained.ok()).toBe(true);
+    expect((await retained.json()).content).toBe(mergedContent);
+    await page.unroute("**/api/v1/operations/save");
+    // A queued local save is not a confirmed server baseline. Confirm it before Undo.
+    await page.context().setOffline(true);
+    await editor.press("ControlOrMeta+End");
+    await page.keyboard.insertText(" offlineY");
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await page.context().setOffline(false);
+    await expect
+      .poll(
+        async () =>
+          (
+            await (
+              await second.request.get(`/api/v1/files?path=${path}`)
+            ).json()
+          ).content,
+      )
+      .toBe(`${remote} offlineY`);
+    await editor.press("ControlOrMeta+z");
+    await expect(editor.locator(".cm-line")).toHaveText(remote.split("\n"));
+    await expect.poll(async () => (await read()).content).toBe(remote);
+    await expect(
+      page.getByRole("region", { name: `同期競合: ${path}` }),
+    ).toHaveCount(0);
+    await expect
+      .poll(() =>
+        page.evaluate(() => navigator.serviceWorker.controller !== null),
+      )
+      .toBe(true);
+    await page.context().setOffline(true);
+    await editor.press("ControlOrMeta+End");
+    await page.keyboard.insertText(" reloadY");
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(editor.locator(".cm-line")).toHaveText(
+      `${remote} reloadY`.split("\n"),
+    );
+    await page.context().setOffline(false);
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe(`${remote} reloadY`);
+    await editor.fill(remote);
+    await expect.poll(async () => (await read()).content).toBe(remote);
+    await expect(editor.locator(".cm-line")).toHaveText(remote.split("\n"));
+    await expect(
+      page.getByRole("region", { name: `同期競合: ${path}` }),
+    ).toHaveCount(0);
+    await second.reload();
+    await expect(secondEditor.locator(".cm-line")).toHaveText(
+      remote.split("\n"),
+    );
+    const remoteOverlap = remote.replace("middle", "remote overlap");
+    await secondEditor.fill(remoteOverlap);
+    await expect.poll(async () => (await read()).content).toBe(remoteOverlap);
+    const localOverlap = remote.replace("middle", "local overlap");
+    await editor.fill(localOverlap);
+    await expect(
+      page.getByRole("region", { name: `同期競合: ${path}` }),
+    ).toBeVisible();
+    await expect(editor.locator(".cm-line")).toHaveText(
+      localOverlap.split("\n"),
+    );
+    const panel = page.getByRole("region", { name: `同期競合: ${path}` });
+    await expect(panel).toContainText("local overlap");
+    await expect(panel).toContainText("remote overlap");
+    expect((await read()).content).toBe(remoteOverlap);
+  } finally {
+    await secondContext.close();
+  }
+});

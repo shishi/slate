@@ -41,6 +41,7 @@ export type SaveResult =
       revision: string;
       content?: string;
       updatedAt?: string;
+      merged?: boolean;
     }
   | { status: "failed"; kind: "network" | "server" | "protocol" }
   | {
@@ -58,6 +59,7 @@ export type OperationSynchronizationOutcome =
       revision: string;
       content?: string;
       contentDigest?: string;
+      merged?: boolean;
     }
   | { status: "conflict"; operationId: string }
   | {
@@ -84,6 +86,15 @@ export interface SyncTransport {
 }
 
 export type SyncState = {
+  confirmedSave?: {
+    operationId: string;
+    path: string;
+    baseRevision: string;
+    savedValue: string;
+    revision: string;
+    content: string;
+    merged?: boolean;
+  };
   status:
     | "idle"
     | "syncing"
@@ -223,6 +234,9 @@ function parseOperationReceipt(
       revision: receipt.revision,
       ...(operationFingerprint ? { operationFingerprint } : {}),
       ...(contentDigest ? { contentDigest } : {}),
+      ...("merged" in receipt && receipt.merged === true
+        ? { merged: true }
+        : {}),
     };
   } catch {
     return undefined;
@@ -262,6 +276,7 @@ function isSameOperationIdentity(
       left.path === right.path &&
       left.baseRevision === right.baseRevision &&
       left.content === right.content &&
+      (left.autoMerge === true) === (right.autoMerge === true) &&
       left.createdAt === right.createdAt,
   );
 }
@@ -275,6 +290,7 @@ function isConflictForOperation(
     operation.path === conflict.path &&
     operation.baseRevision === conflict.baseRevision &&
     operation.content === conflict.localValue &&
+    (operation.autoMerge === true) === (conflict.autoMerge === true) &&
     operation.createdAt === conflict.createdAt
   );
 }
@@ -289,6 +305,7 @@ async function operationIdentityFingerprint(
     ["baseRevision", "string", operation.baseRevision],
     ["content", "string", operation.content],
     ["createdAt", "number", operation.createdAt],
+    ...(operation.autoMerge === true ? [["autoMerge", "boolean", true]] : []),
   ]);
   return sha256Digest(encoder.encode(serialized));
 }
@@ -429,6 +446,7 @@ export class SyncEngine {
       baseRevision: input.baseRevision,
       content: input.content,
       createdAt: input.createdAt ?? Date.now(),
+      ...(input.autoMerge !== undefined ? { autoMerge: input.autoMerge } : {}),
       confirmationRequired: input.confirmationRequired,
     });
     return this.#mutationGate.runExclusive(async () => {
@@ -522,6 +540,7 @@ export class SyncEngine {
           operationId: saved.operationId,
           path: saved.path,
           revision: saved.revision,
+          ...(saved.merged === true ? { merged: true } : {}),
           ...(saved.contentDigest
             ? { contentDigest: saved.contentDigest }
             : {}),
@@ -763,6 +782,7 @@ export class SyncEngine {
                   revision: result.revision,
                   operationFingerprint,
                   contentDigest,
+                  ...(result.merged === true ? { merged: true } : {}),
                 }),
               }),
             );
@@ -802,6 +822,18 @@ export class SyncEngine {
           path: operation.path,
           revision: result.revision,
           content: canonicalContent,
+          ...(result.merged === true ? { merged: true } : {}),
+        },
+      });
+      this.#update({
+        confirmedSave: {
+          operationId: operation.operationId,
+          path: operation.path,
+          baseRevision: operation.baseRevision,
+          savedValue: operation.content,
+          revision: result.revision,
+          content: canonicalContent,
+          ...(result.merged === true ? { merged: true } : {}),
         },
       });
     }

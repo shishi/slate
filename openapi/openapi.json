@@ -442,6 +442,9 @@
           "content": {
             "type": "string"
           },
+          "merged": {
+            "type": "boolean"
+          },
           "destinationPath": {
             "type": "string"
           },
@@ -609,6 +612,9 @@
           },
           "content": {
             "type": "string"
+          },
+          "autoMerge": {
+            "type": "boolean"
           }
         },
         "required": [

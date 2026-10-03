@@ -27,6 +27,7 @@ export type PendingOperationRecord = {
   baseRevision: string;
   content: string;
   createdAt: number;
+  autoMerge?: boolean;
   confirmationRequired?: boolean;
 };
 
@@ -36,6 +37,7 @@ export type SyncOperationReceipt = {
   revision: string;
   operationFingerprint?: string;
   contentDigest?: string;
+  merged?: boolean;
 };
 
 export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
