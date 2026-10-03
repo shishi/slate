@@ -20,6 +20,7 @@ import {
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { ja } from "../../ui/ja";
 import {
   applyMarkdownEdit,
   type MarkdownEditCommand,
@@ -146,46 +147,46 @@ const markdownInsertCommands: readonly {
   command: MarkdownEditCommand;
   label: string;
 }[] = [
-  { command: "heading-1", label: "見出し1" },
-  { command: "heading-2", label: "見出し2" },
-  { command: "heading-3", label: "見出し3" },
-  { command: "heading-4", label: "見出し4" },
-  { command: "heading-5", label: "見出し5" },
-  { command: "heading-6", label: "見出し6" },
-  { command: "blockquote", label: "引用" },
-  { command: "bullet-list", label: "箇条書き" },
-  { command: "ordered-list", label: "番号付きリスト" },
-  { command: "task-list", label: "タスクリスト" },
-  { command: "strikethrough", label: "取り消し線" },
-  { command: "highlight", label: "ハイライト" },
-  { command: "inline-code", label: "インラインコード" },
-  { command: "inline-math", label: "インライン数式" },
-  { command: "callout", label: "Callout" },
-  { command: "footnote", label: "脚注" },
-  { command: "code-block", label: "コードブロック" },
-  { command: "math-block", label: "数式ブロック" },
-  { command: "mermaid", label: "Mermaid" },
+  { command: "heading-1", label: ja.editor.heading1 },
+  { command: "heading-2", label: ja.editor.heading2 },
+  { command: "heading-3", label: ja.editor.heading3 },
+  { command: "heading-4", label: ja.editor.heading4 },
+  { command: "heading-5", label: ja.editor.heading5 },
+  { command: "heading-6", label: ja.editor.heading6 },
+  { command: "blockquote", label: ja.editor.blockquote },
+  { command: "bullet-list", label: ja.editor.bulletList },
+  { command: "ordered-list", label: ja.editor.orderedList },
+  { command: "task-list", label: ja.editor.taskList },
+  { command: "strikethrough", label: ja.editor.strikethrough },
+  { command: "highlight", label: ja.editor.highlight },
+  { command: "inline-code", label: ja.editor.inlineCode },
+  { command: "inline-math", label: ja.editor.inlineMath },
+  { command: "callout", label: ja.editor.callout },
+  { command: "footnote", label: ja.editor.footnote },
+  { command: "code-block", label: ja.editor.codeBlock },
+  { command: "math-block", label: ja.editor.mathBlock },
+  { command: "mermaid", label: ja.editor.mermaid },
 ];
 
 const markdownTableCommands: readonly {
   command: MarkdownTableCommand;
   label: string;
 }[] = [
-  { command: "insert-table", label: "表を挿入" },
-  { command: "format-table", label: "表を整形" },
-  { command: "table-row-before", label: "上に行を追加" },
-  { command: "table-row-after", label: "下に行を追加" },
-  { command: "table-row-delete", label: "行を削除" },
-  { command: "table-row-up", label: "行を上へ移動" },
-  { command: "table-row-down", label: "行を下へ移動" },
-  { command: "table-column-before", label: "左に列を追加" },
-  { command: "table-column-after", label: "右に列を追加" },
-  { command: "table-column-delete", label: "列を削除" },
-  { command: "table-column-left", label: "列を左へ移動" },
-  { command: "table-column-right", label: "列を右へ移動" },
-  { command: "table-align-left", label: "左揃え" },
-  { command: "table-align-center", label: "中央揃え" },
-  { command: "table-align-right", label: "右揃え" },
+  { command: "insert-table", label: ja.editor.insertTable },
+  { command: "format-table", label: ja.editor.formatTable },
+  { command: "table-row-before", label: ja.editor.rowBefore },
+  { command: "table-row-after", label: ja.editor.rowAfter },
+  { command: "table-row-delete", label: ja.editor.deleteRow },
+  { command: "table-row-up", label: ja.editor.rowUp },
+  { command: "table-row-down", label: ja.editor.rowDown },
+  { command: "table-column-before", label: ja.editor.columnBefore },
+  { command: "table-column-after", label: ja.editor.columnAfter },
+  { command: "table-column-delete", label: ja.editor.deleteColumn },
+  { command: "table-column-left", label: ja.editor.columnLeft },
+  { command: "table-column-right", label: ja.editor.columnRight },
+  { command: "table-align-left", label: ja.editor.alignLeft },
+  { command: "table-align-center", label: ja.editor.alignCenter },
+  { command: "table-align-right", label: ja.editor.alignRight },
 ];
 
 export function SourceEditor({
@@ -377,7 +378,7 @@ export function SourceEditor({
           EditorView.editable.of(!initialReadOnlyRef.current),
         ]),
         EditorView.contentAttributes.of({
-          "aria-label": "ソースエディター",
+          "aria-label": ja.editor.title,
           spellcheck: "true",
         }),
         EditorView.updateListener.of((update) => {
@@ -657,29 +658,29 @@ export function SourceEditor({
           {language === "markdown" ? (
             <>
               <button
-                aria-label="太字"
+                aria-label={ja.editor.bold}
                 onClick={() => {
                   const view = viewRef.current;
                   if (view) applyMarkdownCommand(view, "bold");
                 }}
-                title="太字 (Mod+B)"
+                title={ja.editor.boldShortcut}
                 type="button"
               >
                 <strong>B</strong>
               </button>
               <button
-                aria-label="斜体"
+                aria-label={ja.editor.italic}
                 onClick={() => {
                   const view = viewRef.current;
                   if (view) applyMarkdownCommand(view, "italic");
                 }}
-                title="斜体 (Mod+I)"
+                title={ja.editor.italicShortcut}
                 type="button"
               >
                 <em>I</em>
               </button>
               <select
-                aria-label="Markdown挿入"
+                aria-label={ja.editor.markdownInsert}
                 defaultValue=""
                 onChange={(event) => {
                   const view = viewRef.current;
@@ -693,7 +694,7 @@ export function SourceEditor({
                 }}
               >
                 <option disabled value="">
-                  挿入…
+                  {ja.editor.insertMenu}
                 </option>
                 {markdownInsertCommands.map(({ command, label }) => (
                   <option key={command} value={command}>
@@ -702,7 +703,7 @@ export function SourceEditor({
                 ))}
               </select>
               <select
-                aria-label="表編集"
+                aria-label={ja.editor.tableEdit}
                 defaultValue=""
                 onChange={(event) => {
                   const view = viewRef.current;
@@ -716,7 +717,7 @@ export function SourceEditor({
                 }}
               >
                 <option disabled value="">
-                  表…
+                  {ja.editor.tableMenu}
                 </option>
                 {markdownTableCommands.map(({ command, label }) => (
                   <option key={command} value={command}>
@@ -725,12 +726,12 @@ export function SourceEditor({
                 ))}
               </select>
               <button
-                aria-label="リンクを挿入"
+                aria-label={ja.editor.insertLink}
                 onClick={() => openLinkDialogRef.current()}
-                title="リンクを挿入 (Mod+K)"
+                title={ja.editor.linkShortcut}
                 type="button"
               >
-                リンク
+                {ja.editor.link}
               </button>
             </>
           ) : null}
@@ -741,10 +742,10 @@ export function SourceEditor({
                 onClick={() => attachmentInputRef.current?.click()}
                 type="button"
               >
-                添付
+                {ja.editor.attachment}
               </button>
               <input
-                aria-label="添付ファイルを選択"
+                aria-label={ja.editor.selectAttachment}
                 hidden
                 multiple
                 onChange={(event) => {
@@ -770,7 +771,7 @@ export function SourceEditor({
       ) : null}
       {linkDraft && !readOnly && language === "markdown" ? (
         <form
-          aria-label="リンクを挿入"
+          aria-label={ja.editor.insertLink}
           className="source-editor-link-dialog"
           onKeyDown={(event) => {
             if (event.key !== "Escape") return;
@@ -805,7 +806,7 @@ export function SourceEditor({
           role="dialog"
         >
           <select
-            aria-label="リンク形式"
+            aria-label={ja.editor.linkStyle}
             onChange={(event) => {
               const style = event.currentTarget.value as MarkdownLinkStyle;
               setLinkDraft((current) =>
@@ -819,11 +820,11 @@ export function SourceEditor({
             }}
             value={linkDraft.style}
           >
-            <option value="wiki">Wiki</option>
-            <option value="markdown">Markdown</option>
+            <option value="wiki">{ja.editor.wikiStyle}</option>
+            <option value="markdown">{ja.editor.markdownStyle}</option>
           </select>
           <input
-            aria-label="リンク先"
+            aria-label={ja.editor.linkTarget}
             list={linkTargetListId}
             onChange={(event) => {
               const target = event.currentTarget.value;
@@ -831,7 +832,7 @@ export function SourceEditor({
                 current ? { ...current, target } : null,
               );
             }}
-            placeholder="VaultパスまたはURL"
+            placeholder={ja.editor.targetPlaceholder}
             ref={focusLinkTarget}
             required
             value={linkDraft.target}
@@ -842,17 +843,17 @@ export function SourceEditor({
             ))}
           </datalist>
           <input
-            aria-label="リンク表示名"
+            aria-label={ja.editor.linkLabel}
             onChange={(event) => {
               const label = event.currentTarget.value;
               setLinkDraft((current) =>
                 current ? { ...current, label } : null,
               );
             }}
-            placeholder="表示名（省略可）"
+            placeholder={ja.editor.labelPlaceholder}
             value={linkDraft.label}
           />
-          <button type="submit">挿入</button>
+          <button type="submit">{ja.editor.insert}</button>
           <button
             onClick={() => {
               closeLinkDialog();
@@ -860,7 +861,7 @@ export function SourceEditor({
             }}
             type="button"
           >
-            キャンセル
+            {ja.common.cancel}
           </button>
         </form>
       ) : null}

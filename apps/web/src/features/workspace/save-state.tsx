@@ -1,12 +1,13 @@
+import { ja } from "../../ui/ja";
 import type { AutosaveStatus } from "./use-logical-autosave";
 
 const labels: Record<AutosaveStatus, string> = {
-  disabled: "読み取り専用",
-  pending: "保存待ち",
-  saving: "保存中",
-  synced: "同期済み",
-  conflict: "競合",
-  error: "保存エラー",
+  disabled: ja.workspace.readOnly,
+  pending: ja.workspace.savePending,
+  saving: ja.workspace.saving,
+  synced: ja.workspace.synced,
+  conflict: ja.workspace.conflict,
+  error: ja.workspace.saveError,
 };
 
 export function SaveState({ status }: { status: AutosaveStatus }) {

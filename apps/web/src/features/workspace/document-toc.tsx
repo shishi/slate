@@ -1,3 +1,4 @@
+import { ja } from "../../ui/ja";
 import type { DocumentHeading } from "../preview/document-outline";
 
 type DocumentTocKind = "markdown" | "html";
@@ -91,8 +92,8 @@ export function DocumentToc({
   const tree = tocTree(headings);
 
   return (
-    <nav aria-label="文書の目次" className="document-toc">
-      <h2>目次</h2>
+    <nav aria-label={ja.workspace.tocTitle} className="document-toc">
+      <h2>{ja.workspace.toc}</h2>
       {tree.length > 0 ? (
         <TocEntries
           activeId={activeId}
@@ -101,7 +102,7 @@ export function DocumentToc({
           onNavigate={onNavigate}
         />
       ) : (
-        <p>見出しはありません</p>
+        <p>{ja.workspace.noHeadings}</p>
       )}
     </nav>
   );

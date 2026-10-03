@@ -1,4 +1,5 @@
 import { markdownLanguage } from "@codemirror/lang-markdown";
+import { ja } from "../../ui/ja";
 import type { MarkdownEdit, MarkdownSelection } from "./markdown-editing";
 
 export type MarkdownTableCommand =
@@ -392,12 +393,14 @@ function insertedTable(
     ? selected.split("\n").map((line) => [escapeTablePipes(line), ""])
     : null;
   const model: TableModel = {
-    header: ["列 1", "列 2"],
+    header: [ja.editor.firstColumn, ja.editor.secondColumn],
     alignments: ["none", "none"],
-    rows: selectedRows ?? [["内容", "内容"]],
+    rows: selectedRows ?? [[ja.editor.content, ja.editor.content]],
     headerPrefix: "",
     separatorPrefix: "",
-    rowPrefixes: (selectedRows ?? [["内容", "内容"]]).map(() => ""),
+    rowPrefixes: (selectedRows ?? [[ja.editor.content, ja.editor.content]]).map(
+      () => "",
+    ),
   };
   const rendered = renderTable(model, selectedRows ? 1 : 0, 0);
   const before =
@@ -485,7 +488,7 @@ export function applyMarkdownTableEdit(
   ) {
     const insertionIndex =
       activeColumn + (command === "table-column-after" ? 1 : 0);
-    model.header.splice(insertionIndex, 0, "列");
+    model.header.splice(insertionIndex, 0, ja.editor.column);
     model.alignments.splice(insertionIndex, 0, "none");
     for (const row of model.rows) row.splice(insertionIndex, 0, "");
     activeColumn = insertionIndex;

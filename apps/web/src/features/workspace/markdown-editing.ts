@@ -1,3 +1,4 @@
+import { ja } from "../../ui/ja";
 export type MarkdownEditCommand =
   | "bold"
   | "italic"
@@ -130,7 +131,7 @@ function codeSpanEdit(
     selection,
     `${delimiter}${padding}`,
     `${padding}${delimiter}`,
-    "コード",
+    ja.editor.code,
   );
 }
 
@@ -245,7 +246,7 @@ function footnoteEdit(
       ? "\n"
       : "\n\n";
   const definitionPrefix = `[^${id}]: `;
-  const definition = `${definitionPrefix}脚注`;
+  const definition = `${definitionPrefix}${ja.editor.footnote}`;
 
   if (selection.to === source.length) {
     const insertion = `${reference}${separator}${definition}`;
@@ -256,7 +257,10 @@ function footnoteEdit(
       definitionPrefix.length;
     return {
       changes: [{ ...selection, insert: insertion }],
-      selection: { anchor: bodyStart, head: bodyStart + "脚注".length },
+      selection: {
+        anchor: bodyStart,
+        head: bodyStart + ja.editor.footnote.length,
+      },
     };
   }
 
@@ -272,7 +276,10 @@ function footnoteEdit(
         insert: `${separator}${definition}`,
       },
     ],
-    selection: { anchor: bodyStart, head: bodyStart + "脚注".length },
+    selection: {
+      anchor: bodyStart,
+      head: bodyStart + ja.editor.footnote.length,
+    },
   };
 }
 
@@ -283,22 +290,22 @@ export function applyMarkdownEdit(
 ): MarkdownEdit {
   const selection = normalizeSelection(source, rawSelection);
   if (command === "bold") {
-    return inlineEdit(source, selection, "**", "**", "太字");
+    return inlineEdit(source, selection, "**", "**", ja.editor.bold);
   }
   if (command === "italic") {
-    return inlineEdit(source, selection, "*", "*", "斜体");
+    return inlineEdit(source, selection, "*", "*", ja.editor.italic);
   }
   if (command === "strikethrough") {
-    return inlineEdit(source, selection, "~~", "~~", "取り消し線");
+    return inlineEdit(source, selection, "~~", "~~", ja.editor.strikethrough);
   }
   if (command === "highlight") {
-    return inlineEdit(source, selection, "==", "==", "ハイライト");
+    return inlineEdit(source, selection, "==", "==", ja.editor.highlight);
   }
   if (command === "inline-code") {
     return codeSpanEdit(source, selection);
   }
   if (command === "inline-math") {
-    return inlineEdit(source, selection, "$", "$", "数式");
+    return inlineEdit(source, selection, "$", "$", ja.editor.math);
   }
   if (isMarkdownLineCommand(command)) {
     return lineEdit(source, selection, command);
@@ -310,20 +317,26 @@ export function applyMarkdownEdit(
           .split("\n")
           .map((line) => `> ${line}`)
           .join("\n")
-      : "> 内容";
-    const edit = blockEdit(source, selection, "> [!NOTE] 見出し\n", "", body);
+      : ja.editor.calloutBody;
+    const edit = blockEdit(
+      source,
+      selection,
+      ja.editor.calloutHeading,
+      "",
+      body,
+    );
     if (!selected) {
       edit.selection.anchor += 2;
-      edit.selection.head = edit.selection.anchor + "内容".length;
+      edit.selection.head = edit.selection.anchor + ja.editor.content.length;
     }
     return edit;
   }
   if (command === "footnote") return footnoteEdit(source, selection);
   if (command === "code-block") {
-    return blockEdit(source, selection, "```\n", "\n```", "コード");
+    return blockEdit(source, selection, "```\n", "\n```", ja.editor.code);
   }
   if (command === "math-block") {
-    return blockEdit(source, selection, "$$\n", "\n$$", "数式");
+    return blockEdit(source, selection, "$$\n", "\n$$", ja.editor.math);
   }
   return blockEdit(
     source,

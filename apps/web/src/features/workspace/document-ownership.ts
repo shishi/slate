@@ -1,3 +1,4 @@
+import { ja } from "../../ui/ja";
 export const DOCUMENT_EDIT_LOCK_PREFIX = "slate-edit:";
 
 export type SharedDocument = {
@@ -111,10 +112,7 @@ export class DocumentOwnership {
             this.publish();
             await held;
           } catch {
-            this.#change(
-              "error",
-              "最新の編集内容を取得できませんでした。ファイルを開き直してください。",
-            );
+            this.#change("error", ja.workspace.ownershipContentFailed);
           } finally {
             this.#release = null;
           }
@@ -122,7 +120,7 @@ export class DocumentOwnership {
       )
       .catch(() => {
         if (!waiting.signal.aborted)
-          this.#change("error", "編集権を取得できませんでした。");
+          this.#change("error", ja.workspace.ownershipFailed);
       });
   }
 
@@ -148,7 +146,7 @@ export class DocumentOwnership {
     try {
       reason = await this.callbacks.flush();
     } catch {
-      reason = "保存できないため、編集権を引き渡せませんでした。";
+      reason = ja.workspace.handoffFailed;
     }
     if (this.#closed) return;
     if (reason) {

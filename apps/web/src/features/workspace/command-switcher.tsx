@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ja } from "../../ui/ja";
 
 export const MAX_SWITCHER_RESULTS = 100;
 
@@ -81,7 +82,7 @@ export function rankSwitcherItems(
 }
 
 export function CommandSwitcher({
-  emptyMessage = "一致する項目がありません",
+  emptyMessage = ja.workspace.noMatches,
   items,
   label,
   onClose,
@@ -168,7 +169,11 @@ export function CommandSwitcher({
     >
       <div className="command-switcher-heading">
         <h2 id={titleId}>{label}</h2>
-        <button aria-label={`${label}を閉じる`} onClick={onClose} type="button">
+        <button
+          aria-label={ja.common.closeLabel(label)}
+          onClick={onClose}
+          type="button"
+        >
           ×
         </button>
       </div>

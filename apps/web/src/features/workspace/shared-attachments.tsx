@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { ja } from "../../ui/ja";
 
 const cacheName = "slate-shared-attachments";
 type SharedFile = { url: string; name: string };
@@ -15,7 +16,7 @@ export function SharedAttachments({
   const [online, setOnline] = useState(navigator.onLine);
   const [error, setError] = useState<string | null>(() =>
     new URL(location.href).searchParams.get("share") === "receive-failed"
-      ? "共有ファイルをすべて保持できませんでした。元のアプリから再共有してください。"
+      ? ja.workspace.sharesRetentionFailed
       : null,
   );
   const refresh = useCallback(async () => {
@@ -33,9 +34,7 @@ export function SharedAttachments({
   useEffect(() => {
     const update = () => {
       setOnline(navigator.onLine);
-      void refresh().catch(() =>
-        setError("共有ファイルを読み込めませんでした。"),
-      );
+      void refresh().catch(() => setError(ja.workspace.sharesLoadFailed));
     };
     update();
     window.addEventListener("focus", update);
@@ -65,10 +64,7 @@ export function SharedAttachments({
           failed = true;
         }
       }
-      if (failed)
-        setError(
-          "添付できなかったファイルは保持しています。再試行してください。",
-        );
+      if (failed) setError(ja.workspace.sharesPartialFailure);
       await refresh();
     };
     try {
@@ -77,31 +73,32 @@ export function SharedAttachments({
         await navigator.locks.request("slate-shared-attachments", consume);
       else await consume();
     } catch {
-      setError(
-        "共有ファイルを添付できませんでした。ファイルは保持しています。",
-      );
+      setError(ja.workspace.sharesAttachFailed);
     } finally {
       setBusy(false);
     }
   };
   return (
-    <section aria-label="共有されたファイル" className="shared-attachments">
-      <strong>共有されたファイル</strong>
+    <section
+      aria-label={ja.workspace.sharesTitle}
+      className="shared-attachments"
+    >
+      <strong>{ja.workspace.sharesTitle}</strong>
       <ul>
         {files.map((file) => (
           <li key={file.url}>{file.name}</li>
         ))}
       </ul>
       <p>
-        添付先の文書を開いてください。
-        {!online ? "オフラインで添付し、再接続後に同期できます。" : ""}
+        {ja.workspace.sharesOpenDocument}
+        {!online ? ja.workspace.sharesOffline : ""}
       </p>
       <button
         type="button"
         disabled={!canAttach || busy || !files.length}
         onClick={() => void attach()}
       >
-        この文書の末尾に添付
+        {ja.workspace.sharesAppend}
       </button>
       {error ? <p role="alert">{error}</p> : null}
     </section>
