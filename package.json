@@ -7,6 +7,8 @@
     "apps/*"
   ],
   "scripts": {
+    "backup": "bun apps/server/src/backup-cli.ts backup",
+    "restore": "bun apps/server/src/backup-cli.ts restore",
     "dev": "bun --filter '*' dev",
     "test": "bun test shared apps/server/test e2e/outage-marker.test.ts e2e/global-setup.test.ts tests/runtime-contract.test.ts && bun --bun vitest run --config apps/web/vite.config.ts",
     "test:e2e": "playwright test --project=chromium",

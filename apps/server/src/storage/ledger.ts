@@ -155,9 +155,12 @@ function revisionFromRow(row: RevisionRow): RevisionRecord {
 export class Ledger {
   private isOpen = true;
 
-  private constructor(private readonly database: Database) {}
+  private constructor(
+    private readonly database: Database,
+    private readonly onClose?: () => void,
+  ) {}
 
-  static open(path: string): Ledger {
+  static open(path: string, onClose?: () => void): Ledger {
     mkdirSync(dirname(path), { recursive: true });
     const database = new Database(path, { create: true });
     try {
@@ -177,7 +180,7 @@ export class Ledger {
           "ALTER TABLE operations ADD COLUMN request_fingerprint TEXT",
         );
       }
-      return new Ledger(database);
+      return new Ledger(database, onClose);
     } catch (error) {
       database.close(false);
       throw error;
@@ -571,7 +574,11 @@ export class Ledger {
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
-    this.database.close(false);
+    try {
+      this.database.close(false);
+    } finally {
+      this.onClose?.();
+    }
   }
 
   private insertRevision(revision: RevisionRecord): void {

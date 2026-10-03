@@ -10,6 +10,28 @@ import {
 import { Ledger } from "../src/storage/ledger";
 
 describe("health routes", () => {
+  test("holds exclusive runtime ownership until the ledger closes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-runtime-exclusive-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    const first = await openRuntimeLedger(vaultRoot, stateRoot);
+    let second: Ledger | undefined;
+    try {
+      await expect(
+        openRuntimeLedger(vaultRoot, stateRoot).then((value) => {
+          second = value;
+        }),
+      ).rejects.toThrow("runtime_in_use");
+      first.close();
+      second = await openRuntimeLedger(vaultRoot, stateRoot);
+      expect(second.health().open).toBe(true);
+    } finally {
+      second?.close();
+      first.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   test("rejects canonical state overlap before creating state or SQLite", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-runtime-path-"));
     const vaultRoot = join(root, "vault");

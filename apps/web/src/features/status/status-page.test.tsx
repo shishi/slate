@@ -6,6 +6,7 @@ import "../../test/setup";
 import { StatusPage } from "./status-page";
 
 const available = [
+  "consistent backup and restore",
   "real-file Vault",
   "Explorer operations",
   "Explorer drag and drop",
@@ -40,7 +41,7 @@ const available = [
 
 const planned = [
   "asset management and attachments",
-  "backup and safe migration",
+  "safe database migration",
   "vault-wide property type registry",
   "bulk property conversion",
   "HTML Run isolation",

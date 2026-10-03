@@ -281,7 +281,36 @@ YAML が壊れているファイルと管理日時が不足しているファイ
 履歴は `SLATE_STATE_ROOT` の `history/` に保持します。
 初回取り込みより前の旧内容と、監視や走査が観測できなかった外部版は復元できません。
 履歴の自動削除はありません。保全時は Vault と状態ディレクトリーを両方保持してください。
-整合した時点を作るバックアップ・復元コマンドは、実装決定済みの未完了項目です。
+
+## バックアップと復元
+
+Slate を停止し、Vault と状態ディレクトリーを変更する外部ツールも停止してから、
+未作成のバックアップ先を指定します。保存先の親ディレクトリーは先に作成してください。
+
+```sh
+SLATE_VAULT_ROOT=/data/vault SLATE_STATE_ROOT=/data/state bun run backup --output /backups/slate-copy
+```
+
+Vault の全エントリー、SQLite の確定済み内容、履歴、Trash、添付設定を保存します。
+シンボリックリンクはリンク先を辿らずリンク自体を保存します。通常ファイルのバイト列、
+アクセス権の許可ビット、更新日時を保持し、所有者、拡張属性は保存しません。
+manifest に起動設定とエントリー一覧を記録し、SHA-256 で内容を検証します。
+コピー中の外部変更を検出すると確定しません。未完了の操作台帳がある場合は、
+Slate の起動時復旧を完了してから停止してください。
+
+復元は既存データを上書きせず、未作成の Vault と状態ディレクトリーへ行います。
+両方の親ディレクトリーを先に作成し、まず dry-run でチェックサム、SQLite、復元先を確認します。
+
+```sh
+bun run restore --input /backups/slate-copy --vault-root /data/restored-vault --state-root /data/restored-state --dry-run
+bun run restore --input /backups/slate-copy --vault-root /data/restored-vault --state-root /data/restored-state
+```
+
+dry-run は復元先を作成しません。復元成功後は `SLATE_VAULT_ROOT` と `SLATE_STATE_ROOT` を
+復元先へ変更して起動します。manifest の設定は自動適用しません。
+復元中断後は同じコマンドを再実行できます。途中の状態からのサーバー起動は拒否し、
+復元先が外部変更された場合は上書きせず中止します。
+コンテナー内では `bun /app/apps/server/dist/backup-cli.js backup` または `restore` に同じ引数を渡します。
 
 ## 実装状況
 

@@ -1,0 +1,240 @@
+import { expect, test } from "bun:test";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createBackup, restoreBackup } from "../src/backup";
+import { ChangeCoordinator } from "../src/change/change-coordinator";
+import { openRuntimeLedger } from "../src/change/runtime-lifecycle";
+import type { Ledger } from "../src/storage/ledger";
+
+test("resumes a restore after state publication and blocks runtime startup until Vault is ready", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-resume-"));
+  const vaultRoot = join(root, "vault");
+  const stateRoot = join(root, "state");
+  const backup = join(root, "backup");
+  const newVault = join(root, "restored-vault");
+  const newState = join(root, "restored-state");
+  let recovered: Ledger | undefined;
+  try {
+    await mkdir(vaultRoot);
+    await writeFile(join(vaultRoot, "file.txt"), "retained content");
+    (await openRuntimeLedger(vaultRoot, stateRoot)).close();
+    await createBackup(
+      {
+        vaultRoot,
+        stateRoot,
+        host: "127.0.0.1",
+        port: 8787,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      },
+      backup,
+    );
+    // A process can stop after publishing complete state but before publishing Vault.
+    await cp(join(backup, "state"), newState, {
+      recursive: true,
+      preserveTimestamps: true,
+    });
+    const digest = (
+      await readFile(join(backup, "manifest.sha256"), "utf8")
+    ).trim();
+    await writeFile(
+      join(newState, ".slate-restore-pending.json"),
+      JSON.stringify({ digest, vaultRoot: newVault }),
+    );
+    await expect(openRuntimeLedger(newVault, newState)).rejects.toThrow(
+      "restore_incomplete",
+    );
+    await restoreBackup(backup, newVault, newState, true);
+    expect(await Bun.file(join(newVault, "file.txt")).exists()).toBe(false);
+    await restoreBackup(backup, newVault, newState);
+    recovered = await openRuntimeLedger(newVault, newState);
+    expect(recovered.health().open).toBe(true);
+    expect(await readFile(join(newVault, "file.txt"), "utf8")).toBe(
+      "retained content",
+    );
+  } finally {
+    recovered?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("backs up and restores Vault bytes, SQLite settings, history, Trash and symlink entries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-roundtrip-"));
+  const vaultRoot = join(root, "vault");
+  const stateRoot = join(root, "state");
+  await mkdir(vaultRoot);
+  const ledger = await openRuntimeLedger(vaultRoot, stateRoot);
+  const config = {
+    vaultRoot,
+    stateRoot,
+    host: "127.0.0.1",
+    port: 8787,
+    allowedOrigin: "http://localhost:5173",
+    version: "0.1.0",
+  };
+  const backup = join(root, "backup");
+  let restored: Ledger | undefined;
+  try {
+    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
+    const audit = { actor: "backup-test", client: "test" };
+    const created = await coordinator.createFile({
+      ...audit,
+      operationId: "create",
+      path: "note.md",
+      content: "Original note",
+    });
+    await coordinator.saveText({
+      ...audit,
+      operationId: "save",
+      path: "note.md",
+      baseRevision: created.revision ?? "",
+      content: "Changed note",
+    });
+    const bytes = Buffer.from([255, 254, 65, 0, 13, 0, 10, 0]);
+    await writeFile(join(vaultRoot, "utf16.txt"), bytes);
+    const trashed = await coordinator.trashEntry({
+      ...audit,
+      operationId: "trash",
+      path: "note.md",
+    });
+    await symlink("../../outside.md", join(vaultRoot, "alias.md"));
+    ledger.setAssetDirectory("media/assets");
+    await expect(createBackup(config, backup)).rejects.toThrow(
+      "runtime_in_use",
+    );
+    ledger.close();
+    const backupCommand = Bun.spawn(
+      [
+        "bun",
+        join(import.meta.dir, "../src/backup-cli.ts"),
+        "backup",
+        "--output",
+        backup,
+      ],
+      {
+        env: {
+          ...process.env,
+          SLATE_VAULT_ROOT: vaultRoot,
+          SLATE_STATE_ROOT: stateRoot,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(await backupCommand.exited).toBe(0);
+    expect(
+      JSON.parse(await new Response(backupCommand.stdout).text()).status,
+    ).toBe("completed");
+    const newVault = join(root, "restored-vault");
+    const newState = join(root, "restored-state");
+    const dryRun = Bun.spawn(
+      [
+        "bun",
+        join(import.meta.dir, "../src/backup-cli.ts"),
+        "restore",
+        "--input",
+        backup,
+        "--vault-root",
+        newVault,
+        "--state-root",
+        newState,
+        "--dry-run",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(await dryRun.exited).toBe(0);
+    expect(JSON.parse(await new Response(dryRun.stdout).text())).toMatchObject({
+      status: "validated",
+    });
+    expect(await Bun.file(join(newState, "ledger.sqlite")).exists()).toBe(
+      false,
+    );
+    await restoreBackup(backup, newVault, newState);
+    expect(await readFile(join(newVault, "utf16.txt"))).toEqual(bytes);
+    expect(await readlink(join(newVault, "alias.md"))).toBe("../../outside.md");
+    restored = await openRuntimeLedger(newVault, newState);
+    expect(restored.getAssetDirectory()).toBe("media/assets");
+    expect(restored.listRevisions("note.md")).toHaveLength(2);
+    const restoredCoordinator = new ChangeCoordinator({
+      vaultRoot: newVault,
+      stateRoot: newState,
+      ledger: restored,
+    });
+    expect((await restoredCoordinator.listTrash()).items).toHaveLength(1);
+    await restoredCoordinator.restoreTrash({
+      ...audit,
+      operationId: "restore",
+      trashId: trashed.trashId ?? "",
+      baseRevision: trashed.revision ?? "",
+    });
+    expect(await Bun.file(join(newVault, "note.md")).text()).toContain(
+      "Changed note",
+    );
+    await restoredCoordinator.restoreRevision({
+      ...audit,
+      operationId: "history",
+      path: "note.md",
+      revision: created.revision ?? "",
+      baseRevision: trashed.revision ?? "",
+    });
+    expect(await Bun.file(join(newVault, "note.md")).text()).toContain(
+      "Original note",
+    );
+    await expect(restoreBackup(backup, newVault, newState)).rejects.toThrow(
+      "restore_destination_exists",
+    );
+  } finally {
+    restored?.close();
+    ledger.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("rejects damaged backup bytes before dry-run or restore can change destinations", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-corrupt-"));
+  const vaultRoot = join(root, "vault");
+  const stateRoot = join(root, "state");
+  const backup = join(root, "backup");
+  await mkdir(vaultRoot);
+  const ledger = await openRuntimeLedger(vaultRoot, stateRoot);
+  ledger.close();
+  try {
+    await writeFile(join(vaultRoot, "file.bin"), "original");
+    await createBackup(
+      {
+        vaultRoot,
+        stateRoot,
+        host: "127.0.0.1",
+        port: 8787,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      },
+      backup,
+    );
+    await writeFile(join(backup, "vault/file.bin"), "damaged");
+    for (const dryRun of [true, false])
+      await expect(
+        restoreBackup(
+          backup,
+          join(root, "new-vault"),
+          join(root, "new-state"),
+          dryRun,
+        ),
+      ).rejects.toThrow("backup_checksum_mismatch");
+    expect(await Bun.file(join(root, "new-state/ledger.sqlite")).exists()).toBe(
+      false,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

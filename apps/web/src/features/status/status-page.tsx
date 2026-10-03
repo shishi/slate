@@ -6,6 +6,11 @@ type Capability = {
 };
 
 const available: readonly Capability[] = [
+  {
+    label: "consistent backup and restore",
+    description:
+      "停止中の Vault・SQLite・履歴・Trash・設定を manifest と SHA-256 付きで保存。別の未作成ディレクトリーへ dry-run 付きで復元し、中断後は検証して再開",
+  },
   { label: "real-file Vault", description: "通常のファイルを直接扱う Vault" },
   { label: "Explorer operations", description: "Explorer の基本操作" },
   {
@@ -254,8 +259,8 @@ const planned: readonly Capability[] = [
     description: "オフライン添付",
   },
   {
-    label: "backup and safe migration",
-    description: "整合バックアップ、dry-run 復元、安全な DB migration",
+    label: "safe database migration",
+    description: "更新前バックアップと単一トランザクションの DB migration",
   },
   {
     label: "vault-wide property type registry",
