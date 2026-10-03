@@ -3,13 +3,16 @@ import { constants } from "node:fs";
 import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
 import { basename, extname, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
+import {
+  type DecodedText,
+  decodeEditableText,
+} from "../../../../shared/text-codec";
 import { VaultError } from "../domain/errors";
 import {
   resolveExistingVaultPath,
   resolveVaultEntryPath,
 } from "../domain/path-policy";
 import { readSymlinkEntry } from "../domain/symlink-entry";
-import { type DecodedText, decodeEditableText } from "../domain/text-codec";
 import { isMarkdownPath } from "./markdown-path";
 
 export const LARGE_FILE_BYTES = 10 * 1024 * 1024;

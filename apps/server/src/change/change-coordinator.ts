@@ -17,9 +17,19 @@ import {
   DIRECTORY_CONTENT_REVISION_PREFIX,
   serializeDirectoryContent,
 } from "../../../../shared/directory-content";
+import {
+  applyManagedTimestamps,
+  duplicateMarkdown,
+  normalizeNewlines,
+  splitFrontmatter,
+} from "../../../../shared/frontmatter";
+import {
+  decodeEditableText,
+  encodeEditableText,
+  type TextFormat,
+} from "../../../../shared/text-codec";
 import { mergeText } from "../../../../shared/text-merge";
 import { VaultError } from "../domain/errors";
-import { applyManagedTimestamps } from "../domain/frontmatter";
 import {
   assertWriteRootsSeparated,
   resolveExistingVaultPath,
@@ -29,11 +39,6 @@ import {
   validateVaultPath,
 } from "../domain/path-policy";
 import { readSymlinkEntry } from "../domain/symlink-entry";
-import {
-  decodeEditableText,
-  encodeEditableText,
-  type TextFormat,
-} from "../domain/text-codec";
 import type {
   Ledger,
   OperationKind,
@@ -691,11 +696,6 @@ function activeTrashOperation(
     );
 }
 
-function normalizeNewlines(content: string, newline: "lf" | "crlf"): string {
-  const lf = content.replace(/\r\n/g, "\n");
-  return newline === "crlf" ? lf.replace(/\n/g, "\r\n") : lf;
-}
-
 function toChangeError(error: unknown): never {
   if (error instanceof ChangeError) throw error;
   if (error instanceof VaultError) throw new ChangeError(error.code);
@@ -776,45 +776,6 @@ async function optionalStatus(path: string) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-}
-
-function splitFrontmatter(
-  source: string,
-): { bom: string; yaml: string; body: string } | undefined {
-  const bom = source.startsWith("\ufeff") ? "\ufeff" : "";
-  const withoutBom = source.slice(bom.length);
-  const opening = withoutBom.match(/^---[ \t]*(?:\r?\n|$)/);
-  if (!opening) return undefined;
-  const yamlStart = opening[0].length;
-  const remaining = withoutBom.slice(yamlStart);
-  const closing = remaining.match(/^---[ \t]*(?:\r?\n|$)/m);
-  if (!closing || closing.index === undefined) return undefined;
-  return {
-    bom,
-    yaml: remaining.slice(0, closing.index),
-    body: withoutBom.slice(yamlStart + closing.index + closing[0].length),
-  };
-}
-
-function duplicateMarkdown(
-  source: string,
-  observedAt: Date,
-  newline: "lf" | "crlf",
-): { content: string; warning?: "invalid_frontmatter" } {
-  const existing = splitFrontmatter(source);
-  if (!existing) return applyManagedTimestamps(source, observedAt, newline);
-  const document = parseDocument(existing.yaml);
-  if (document.errors.length > 0 || !isMap(document.contents)) {
-    return { content: source, warning: "invalid_frontmatter" };
-  }
-  const timestamp = observedAt.toISOString();
-  document.set("created_at", timestamp);
-  document.set("updated_at", timestamp);
-  const line = newline === "crlf" ? "\r\n" : "\n";
-  const yaml = normalizeNewlines(document.toString(), newline);
-  return {
-    content: `${existing.bom}---${line}${yaml}---${line}${existing.body}`,
-  };
 }
 
 function saveMarkdown(

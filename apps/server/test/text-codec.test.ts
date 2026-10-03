@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   decodeEditableText,
   encodeEditableText,
-} from "../src/domain/text-codec";
+} from "../../../shared/text-codec";
 
 const utf8 = new Uint8Array([0x68, 0x69, 0x0a]);
 const utf8Bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69, 0x0d, 0x0a]);

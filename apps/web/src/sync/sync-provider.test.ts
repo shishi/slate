@@ -3,6 +3,10 @@
 import "fake-indexeddb/auto";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  decodeEditableText,
+  encodeEditableText,
+} from "../../../../shared/text-codec";
 import { mergeText } from "../../../../shared/text-merge";
 import { ApiError, browserApi, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
@@ -118,6 +122,202 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each([false, true])(
+    "copies the latest text offline with its format and retains later edits on collision=%s",
+    async (collision) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      let online = true;
+      const files = [
+        {
+          path: "source.md",
+          destination: "source copy.md",
+          content:
+            "---\r\ncreated_at: old\r\nupdated_at: old\r\n---\r\n# original\r\n",
+          encoding: "utf-16le" as const,
+          bom: true,
+          newline: "crlf" as const,
+        },
+        {
+          path: "source.html",
+          destination: "source copy.html",
+          content: "<p>original</p>\r\n",
+          encoding: "utf-8" as const,
+          bom: true,
+          newline: "crlf" as const,
+        },
+      ];
+      const uploaded = new Map<string, Uint8Array>();
+      const saves = vi.fn<BrowserApi["saveText"]>(async (request) => {
+        if (!online) throw new NetworkError(new TypeError("offline"));
+        expect(request.baseRevision).toBe(
+          request.path === "source.md"
+            ? "original"
+            : `uploaded:${request.path}`,
+        );
+        return {
+          operationId: request.operationId,
+          path: request.path,
+          kind: "save",
+          revision: `edited:${request.path}`,
+          content: request.content,
+          replayed: false,
+          warnings: [],
+        };
+      });
+      const remote = {
+        getTree: async () => {
+          throw new NetworkError(new TypeError("offline"));
+        },
+        readFile: async (path: string) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          const file = files.find((file) => file.path === path);
+          if (file)
+            return { ...file, kind: "text", revision: "original", size: 100 };
+          return {
+            kind: "text",
+            content: "server version",
+            revision: "server-version",
+            size: 14,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          };
+        },
+        readFileBytes: async () => new TextEncoder().encode("server version"),
+        uploadFiles: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          if (collision) throw new ApiError(409, "vault_path_already_exists");
+          for (const file of request.files)
+            uploaded.set(file.name, new Uint8Array(await file.arrayBuffer()));
+          return {
+            operationId: request.operationId,
+            kind: "batch_upload",
+            path: request.files[0].name,
+            uploadedEntries: request.files.map((file) => ({
+              path: file.name,
+              revision: `uploaded:${file.name}`,
+            })),
+            replayed: false,
+            warnings: [],
+          };
+        },
+        saveText: saves,
+      } as unknown as BrowserApi;
+      const makeEngine = () =>
+        new SyncEngine({
+          database: database as SlateDatabase,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+          requestPersistence: async () => true,
+        });
+      let engine = makeEngine();
+      let queue = new DraftQueue({ database });
+      let api = createOfflineApi(remote, database, vault, engine, queue);
+      for (const file of files) await api.readFile(file.path);
+      online = false;
+      vi.stubGlobal("navigator", { onLine: false });
+      await queue.enqueue({
+        path: files[0].path,
+        baseRevision: "original",
+        content: files[0].content.replace("original", "latest draft"),
+        revision: 1,
+        updatedAt: Date.now(),
+      });
+      await api.duplicateEntries({
+        operationId: "text-copy",
+        actor: "user",
+        client: "slate-web",
+        items: files.map((file) => ({
+          sourcePath: file.path,
+          destinationPath: file.destination,
+        })),
+      });
+      const snapshots = new Map<string, string>();
+      const edits = new Map<string, string>();
+      for (const file of files) {
+        const copied = await api.readEditingFile?.(file.destination);
+        expect(copied).toMatchObject({
+          kind: "text",
+          encoding: file.encoding,
+          bom: true,
+        });
+        if (copied?.kind !== "text" || copied.content === undefined)
+          throw new Error("copy must be editable");
+        if (file.path.endsWith(".md")) {
+          expect(copied.content).toContain("# latest draft\r\n");
+          expect(copied.content).not.toContain("created_at: old");
+          expect(copied.content).not.toContain("updated_at: old");
+        } else expect(copied.content).toBe(file.content);
+        snapshots.set(file.destination, copied.content);
+        const content = `${copied.content}edited offline\r\n`;
+        edits.set(file.destination, content);
+        expect(
+          await api.saveText({
+            operationId: `edit:${file.destination}`,
+            actor: "user",
+            client: "slate-web",
+            path: file.destination,
+            baseRevision: copied.revision,
+            content,
+          }),
+        ).toMatchObject({ queued: true });
+      }
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.clear();
+      engine = makeEngine();
+      queue = new DraftQueue({ database });
+      api = createOfflineApi(remote, database, vault, engine, queue);
+      await engine.initialize();
+      for (const file of files)
+        expect(await api.readEditingFile?.(file.destination)).toMatchObject({
+          kind: "text",
+          content: edits.get(file.destination),
+          encoding: file.encoding,
+          bom: true,
+        });
+      online = true;
+      await engine.synchronize();
+      if (collision) {
+        expect(
+          saves.mock.calls.filter(([request]) => request.path !== "source.md"),
+        ).toHaveLength(0);
+        for (const file of files) {
+          const conflict = (await database.getAll("conflicts")).find(
+            (entry) => entry.path === file.destination,
+          );
+          expect(conflict?.upload?.content).toEqual(
+            encodeEditableText(edits.get(file.destination) as string, file),
+          );
+          expect(conflict?.serverBytes).toEqual(
+            new TextEncoder().encode("server version"),
+          );
+        }
+      } else {
+        expect(
+          saves.mock.calls.filter(([request]) => request.path !== "source.md"),
+        ).toHaveLength(2);
+        for (const file of files) {
+          expect(uploaded.get(file.destination)).toEqual(
+            encodeEditableText(snapshots.get(file.destination) as string, file),
+          );
+          expect(
+            decodeEditableText(uploaded.get(file.destination) as Uint8Array),
+          ).toMatchObject({
+            editable: true,
+            encoding: file.encoding,
+            bom: true,
+          });
+        }
+      }
+      expect(await database.count("pendingOperations")).toBe(0);
+    },
+  );
+
   test.each(["single", "batch"] as const)(
     "copies cached binary files offline and preserves the %s copy through reload",
     async (copy) => {

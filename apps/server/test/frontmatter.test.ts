@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { applyManagedTimestamps } from "../src/domain/frontmatter";
+import { applyManagedTimestamps } from "../../../shared/frontmatter";
 
 const now = new Date("2026-08-28T01:02:03.000Z");
 

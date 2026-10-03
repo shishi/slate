@@ -17,6 +17,8 @@
     "../../shared/property-types.ts",
     "test",
     "scripts",
+    "../../shared/frontmatter.ts",
+    "../../shared/text-codec.ts",
     "../../shared/text-merge.ts",
     "../../shared/vault-search.ts",
     "../web/src/features/preview/obsidian-markdown.ts",

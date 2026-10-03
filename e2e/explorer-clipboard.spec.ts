@@ -10,6 +10,8 @@ const fixturePaths = [
   "offline-image-copy.png",
   "image copy.png",
   "offline-image-copy copy.png",
+  "offline-text-source.md",
+  "offline-text-copy.md",
 ].map((path) => resolve(process.cwd(), "data/e2e-vault", path));
 
 test.afterEach(async () => {
@@ -293,6 +295,100 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
         await request.get("/api/v1/content?path=offline-image-copy.png")
       ).body(),
     ).toEqual(original);
+  } finally {
+    await context.setOffline(false);
+  }
+});
+
+test("duplicates UTF-16 text offline and edits the copy through reload and sync", async ({
+  page,
+  context,
+  request,
+}) => {
+  const original =
+    "---\r\ncreated_at: old\r\nupdated_at: old\r\n---\r\n# 元の本文\r\n";
+  const bytes = Buffer.concat([
+    Buffer.from([0xfe, 0xff]),
+    Buffer.from(original, "utf16le").swap16(),
+  ]);
+  expect(
+    (
+      await request.post(
+        `/api/v1/operations/upload?operationId=${crypto.randomUUID()}&actor=e2e&client=playwright&path=offline-text-source.md&exactPath=true`,
+        {
+          headers: { "Content-Type": "application/octet-stream" },
+          data: bytes,
+        },
+      )
+    ).ok(),
+  ).toBe(true);
+  await page.goto("/");
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  const source = page.getByRole("treeitem", {
+    name: "offline-text-source.md",
+    exact: true,
+  });
+  await source.press("Enter");
+  await page.getByRole("button", { name: "編集", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  await expect(editor).toContainText("元の本文");
+  await context.setOffline(true);
+  try {
+    await source.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "複製", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "複製先のパス" })
+      .fill("offline-text-copy.md");
+    await page
+      .getByRole("dialog", { name: "複製", exact: true })
+      .getByRole("button", { name: "複製", exact: true })
+      .click();
+    await expect(
+      page.getByText("複製を端末に保持しました。再接続後に同期します。", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page
+      .getByRole("treeitem", { name: "offline-text-copy.md", exact: true })
+      .press("Enter");
+    await expect(editor).toContainText("元の本文");
+    await expect(editor).not.toContainText("created_at: old");
+    await expect(editor).toHaveAttribute("contenteditable", "true");
+    await editor.fill("# 複製した本文\n再接続前の編集\n");
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(editor).toContainText("再接続前の編集");
+    await context.setOffline(false);
+    await expect
+      .poll(async () => {
+        const response = await request.get(
+          "/api/v1/files?path=offline-text-copy.md",
+        );
+        return response.ok() ? (await response.json()).content : null;
+      })
+      .toContain("再接続前の編集");
+    const copied = await (
+      await request.get("/api/v1/files?path=offline-text-copy.md")
+    ).json();
+    expect(copied).toMatchObject({
+      encoding: "utf-16be",
+      bom: true,
+      newline: "crlf",
+    });
+    expect(copied.content).toContain("created_at:");
+    expect(copied.content).not.toContain("created_at: old");
+    const raw = await (
+      await request.get("/api/v1/content?path=offline-text-copy.md")
+    ).body();
+    expect([...raw.subarray(0, 2)]).toEqual([0xfe, 0xff]);
+    expect(new TextDecoder("utf-16be").decode(raw)).toContain(
+      "再接続前の編集\r\n",
+    );
+    expect(
+      await (
+        await request.get("/api/v1/content?path=offline-text-source.md")
+      ).body(),
+    ).toEqual(bytes);
   } finally {
     await context.setOffline(false);
   }

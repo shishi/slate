@@ -5,6 +5,7 @@ import {
   type IDBPTransaction,
   openDB,
 } from "idb";
+import type { TextFormat } from "../../../../shared/text-codec";
 import type { OperationResult } from "../api/generated";
 import type { DraftSnapshot } from "./draft-queue";
 
@@ -22,6 +23,7 @@ export type ReplicaRecord = {
   hidden?: boolean;
   updatedAt?: string;
   mediaType?: string;
+  textFormat?: TextFormat;
   uploadOperationId?: string;
 };
 
@@ -41,7 +43,12 @@ export type PendingOperationRecord = {
     copy?: "single" | "batch";
     content: Uint8Array;
     mediaType: string;
-    files?: Array<{ path: string; content: Uint8Array; mediaType: string }>;
+    files?: Array<{
+      path: string;
+      content: Uint8Array;
+      mediaType: string;
+      textFormat?: TextFormat;
+    }>;
   };
   trash?: {
     actor: string;

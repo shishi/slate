@@ -11,7 +11,7 @@ type FrontmatterParts = {
   body: string;
 };
 
-function splitFrontmatter(source: string): FrontmatterParts | undefined {
+export function splitFrontmatter(source: string): FrontmatterParts | undefined {
   const bom = source.startsWith("\ufeff") ? "\ufeff" : "";
   const withoutBom = source.slice(bom.length);
   const opening = withoutBom.match(/^---[ \t]*(?:\r?\n|$)/);
@@ -29,7 +29,10 @@ function splitFrontmatter(source: string): FrontmatterParts | undefined {
   };
 }
 
-function normalizeNewlines(text: string, newline: "lf" | "crlf"): string {
+export function normalizeNewlines(
+  text: string,
+  newline: "lf" | "crlf",
+): string {
   const lf = text.replace(/\r\n/g, "\n");
   return newline === "crlf" ? lf.replace(/\n/g, "\r\n") : lf;
 }
@@ -61,6 +64,27 @@ export function applyManagedTimestamps(
   if (!document.has("created_at")) document.set("created_at", timestamp);
   document.set("updated_at", timestamp);
 
+  const line = newline === "crlf" ? "\r\n" : "\n";
+  const yaml = normalizeNewlines(document.toString(), newline);
+  return {
+    content: `${existing.bom}---${line}${yaml}---${line}${existing.body}`,
+  };
+}
+
+export function duplicateMarkdown(
+  source: string,
+  observedAt: Date,
+  newline: "lf" | "crlf",
+): TimestampResult {
+  const existing = splitFrontmatter(source);
+  if (!existing) return applyManagedTimestamps(source, observedAt, newline);
+  const document = parseDocument(existing.yaml);
+  if (document.errors.length > 0 || !isMap(document.contents)) {
+    return { content: source, warning: "invalid_frontmatter" };
+  }
+  const timestamp = observedAt.toISOString();
+  document.set("created_at", timestamp);
+  document.set("updated_at", timestamp);
   const line = newline === "crlf" ? "\r\n" : "\n";
   const yaml = normalizeNewlines(document.toString(), newline);
   return {

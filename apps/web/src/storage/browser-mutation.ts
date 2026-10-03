@@ -447,6 +447,9 @@ export function isSameUpload(
         other &&
         file.path === other.path &&
         file.mediaType === other.mediaType &&
+        file.textFormat?.encoding === other.textFormat?.encoding &&
+        file.textFormat?.bom === other.textFormat?.bom &&
+        file.textFormat?.newline === other.textFormat?.newline &&
         file.content.length === other.content.length &&
         file.content.every((byte, offset) => byte === other.content[offset])
       );

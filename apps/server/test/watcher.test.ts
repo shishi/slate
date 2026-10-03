@@ -10,16 +10,16 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  decodeEditableText,
+  encodeEditableText,
+} from "../../../shared/text-codec";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import {
   startVaultWatcher,
   type VaultWatcher,
   type VaultWatcherOptions,
 } from "../src/change/watcher";
-import {
-  decodeEditableText,
-  encodeEditableText,
-} from "../src/domain/text-codec";
 import { Ledger, type RevisionRecord } from "../src/storage/ledger";
 import { VaultReader } from "../src/vault/vault-reader";
 

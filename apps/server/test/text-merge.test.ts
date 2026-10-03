@@ -3,10 +3,13 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  encodeEditableText,
+  type TextFormat,
+} from "../../../shared/text-codec";
 import { createApp } from "../src/app";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { recoverPendingChanges } from "../src/change/recovery";
-import { encodeEditableText, type TextFormat } from "../src/domain/text-codec";
 import { Ledger } from "../src/storage/ledger";
 
 const audit = { actor: "alice", client: "browser" };

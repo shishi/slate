@@ -13,7 +13,15 @@ import {
   type DirectoryContentEntry,
   serializeDirectoryContent,
 } from "../../../../shared/directory-content";
+import {
+  duplicateMarkdown,
+  normalizeNewlines,
+} from "../../../../shared/frontmatter";
 import type { PropertyTypes } from "../../../../shared/property-types";
+import {
+  encodeEditableText,
+  type TextFormat,
+} from "../../../../shared/text-codec";
 import {
   compareSearchResults,
   MAX_SEARCH_RESULTS,
@@ -616,6 +624,18 @@ export class BrowserSyncTransport implements SyncTransport {
         path: entry.path,
         kind: kindFor(entry.path, file),
         ...(file.kind === "binary" ? { mediaType: file.mediaType } : {}),
+        ...(file.kind === "text" &&
+        file.encoding &&
+        file.bom !== undefined &&
+        file.newline
+          ? {
+              textFormat: {
+                encoding: file.encoding,
+                bom: file.bom,
+                newline: file.newline,
+              },
+            }
+          : {}),
         revision: file.revision,
         size: file.size,
         entryType: "file",
@@ -1044,6 +1064,7 @@ async function cacheTree(
       hidden: entry.hidden,
       updatedAt: entry.updatedAt,
       mediaType: current?.mediaType,
+      textFormat: current?.textFormat,
     });
   }
 }
@@ -1595,6 +1616,18 @@ async function cacheFile(
     entryType: file.kind === "symlink" ? "symlink" : "file",
     ...(file.kind === "symlink" ? { linkTarget: file.linkTarget } : {}),
     ...(file.kind === "binary" ? { mediaType: file.mediaType } : {}),
+    ...(file.kind === "text" &&
+    file.encoding &&
+    file.bom !== undefined &&
+    file.newline
+      ? {
+          textFormat: {
+            encoding: file.encoding,
+            bom: file.bom,
+            newline: file.newline,
+          },
+        }
+      : {}),
     hidden:
       current?.hidden ?? path.split("/").some((part) => part.startsWith(".")),
     updatedAt: current?.updatedAt,
@@ -1731,7 +1764,10 @@ export function createOfflineApi(
             operation.upload?.files?.some((file) => file.path === path)),
       )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
-    if (pending?.upload)
+    const uploadFile = pending?.upload?.files?.find(
+      (file) => file.path === path,
+    );
+    if (pending?.upload && !uploadFile?.textFormat)
       return {
         kind: "binary" as const,
         revision: pending.baseRevision,
@@ -1783,7 +1819,7 @@ export function createOfflineApi(
           (conflict.serverDeleted || conflict.createFile || conflict.trash),
       )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
-    if (pending) {
+    if (pending && !pending.upload) {
       await database.put("pendingOperations", {
         ...pending,
         confirmationRequired: true,
@@ -1797,7 +1833,11 @@ export function createOfflineApi(
       const content =
         draft && (!pending || draft.updatedAt >= pending.createdAt)
           ? draft.content
-          : (pending?.content ?? deletedConflict?.localValue ?? "");
+          : uploadFile?.textFormat
+            ? new TextDecoder(uploadFile.textFormat.encoding).decode(
+                uploadFile.content,
+              )
+            : (pending?.content ?? deletedConflict?.localValue ?? "");
       const replica = await database.get("replica", path);
       const cached = await vault.read(path);
       return {
@@ -1806,20 +1846,30 @@ export function createOfflineApi(
         revision:
           (draft && (!pending || draft.updatedAt >= pending.createdAt)
             ? draft.baseRevision
-            : pending?.baseRevision) ??
+            : pending?.upload
+              ? replica?.revision
+              : pending?.baseRevision) ??
           pending?.baseRevision ??
           deletedConflict?.baseRevision ??
           replica?.revision ??
           "legacy-draft-base-unknown",
         baselineValue:
-          pending?.content ??
+          (uploadFile?.textFormat
+            ? new TextDecoder(uploadFile.textFormat.encoding).decode(
+                uploadFile.content,
+              )
+            : pending?.content) ??
           deletedConflict?.localValue ??
           (cached ? decoder.decode(cached) : ""),
-        ...(pending ? { queuedOperationId: pending.operationId } : {}),
+        ...(pending && !pending.upload
+          ? { queuedOperationId: pending.operationId }
+          : {}),
         size: new TextEncoder().encode(content).length,
-        encoding: "utf-8" as const,
-        bom: false,
-        newline: "lf" as const,
+        ...(replica?.textFormat ?? {
+          encoding: "utf-8" as const,
+          bom: false,
+          newline: "lf" as const,
+        }),
       };
     }
     return undefined;
@@ -1896,7 +1946,7 @@ export function createOfflineApi(
   ) => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
-    const files = await mutationGate.runExclusive(async () => {
+    const snapshot = await mutationGate.runExclusive(async () => {
       const replicas = await database.getAll("replica");
       const occupied = new Set(
         replicas.map((entry) => entry.path.toLocaleLowerCase("en-US")),
@@ -1905,7 +1955,11 @@ export function createOfflineApi(
         path: string;
         content: Uint8Array;
         mediaType: string;
+        textFormat?: TextFormat;
       }> = [];
+      const pending = await database.getAll("pendingOperations");
+      const conflicts = await database.getAll("conflicts");
+      const warnings = new Set<"invalid_frontmatter">();
       const parent = items[0]?.destinationPath
         .split("/")
         .slice(0, -1)
@@ -1918,7 +1972,7 @@ export function createOfflineApi(
         if (
           replica?.entryType !== "file" ||
           replica.onlineOnly ||
-          !["binary", "other"].includes(replica.kind) ||
+          !["text", "html", "binary", "other"].includes(replica.kind) ||
           item.destinationPath.split("/").slice(0, -1).join("/") !== parent
         )
           throw new Error("offline_copy_unavailable");
@@ -1927,18 +1981,55 @@ export function createOfflineApi(
         occupied.add(key);
         if (size + replica.size > 50 * 1024 * 1024)
           throw new Error("file_too_large");
-        const content = await vault.read(item.sourcePath);
+        let content = await vault.read(item.sourcePath);
         if (!content) throw new Error("offline_file_unavailable");
+        if (replica.kind === "text" || replica.kind === "html") {
+          if (!replica.textFormat) throw new Error("offline_copy_unavailable");
+          const draft = await database.get("drafts", item.sourcePath);
+          const save = pending
+            .filter(
+              (operation) =>
+                !operation.upload &&
+                !operation.trash &&
+                operation.path === item.sourcePath,
+            )
+            .sort((left, right) => left.createdAt - right.createdAt)
+            .at(-1);
+          const conflict = conflicts.find(
+            (entry) => entry.path === item.sourcePath,
+          );
+          let value =
+            draft && (!save || draft.updatedAt >= save.createdAt)
+              ? draft.content
+              : (save?.content ??
+                (conflict?.upload
+                  ? new TextDecoder(replica.textFormat.encoding).decode(
+                      conflict.upload.content,
+                    )
+                  : (conflict?.localValue ?? decoder.decode(content))));
+          if (/\.(md|markdown)$/i.test(item.sourcePath)) {
+            const duplicated = duplicateMarkdown(
+              normalizeNewlines(value, replica.textFormat.newline),
+              new Date(),
+              replica.textFormat.newline,
+            );
+            value = duplicated.content;
+            if (duplicated.warning) warnings.add(duplicated.warning);
+          }
+          content = encodeEditableText(value, replica.textFormat);
+        }
         size += content.byteLength;
         if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
         files.push({
           path: item.destinationPath,
           content,
           mediaType: replica.mediaType ?? "application/octet-stream",
+          ...(replica.textFormat ? { textFormat: replica.textFormat } : {}),
         });
       }
-      return files;
+      return { files, warnings: [...warnings] };
     });
+    const files = snapshot.files;
     const first = files[0];
     if (!first) throw new Error("copy_requires_files");
     const result = await queueOfflineCreation(
@@ -1955,6 +2046,7 @@ export function createOfflineApi(
     );
     return {
       ...result,
+      warnings: snapshot.warnings,
       kind:
         copy === "single"
           ? ("duplicate" as const)
@@ -2721,9 +2813,11 @@ export function createOfflineApi(
             content: decoder.decode(content),
             revision: replica.revision,
             size: replica.size,
-            encoding: "utf-8" as const,
-            bom: false,
-            newline: "lf" as const,
+            ...(replica.textFormat ?? {
+              encoding: "utf-8" as const,
+              bom: false,
+              newline: "lf" as const,
+            }),
           };
         });
       }
@@ -2750,6 +2844,12 @@ export function createOfflineApi(
           (operation.path === path ||
             operation.upload.files?.some((file) => file.path === path)),
       );
+      if (upload?.upload?.files?.find((file) => file.path === path)?.textFormat)
+        return mutationGate.runExclusive(async () => {
+          const durable = await readDurableEditingFile(path);
+          if (!durable) throw new Error("offline_file_unavailable");
+          return durable;
+        });
       if (upload?.upload)
         return {
           kind: "binary",
@@ -2807,9 +2907,11 @@ export function createOfflineApi(
           revision: pending?.baseRevision ?? replica.revision,
           ...(pending ? { queuedOperationId: pending.operationId } : {}),
           size: replica.size,
-          encoding: "utf-8",
-          bom: false,
-          newline: "lf",
+          ...(replica.textFormat ?? {
+            encoding: "utf-8" as const,
+            bom: false,
+            newline: "lf" as const,
+          }),
         };
       }
     },
