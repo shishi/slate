@@ -28,16 +28,24 @@ export function ConflictPanel({
         </section>
         <section aria-labelledby="server-conflict-title">
           <h3 id="server-conflict-title">サーバー版</h3>
-          <pre>{conflict.serverValue}</pre>
+          {conflict.serverDeleted ? (
+            <p>サーバーでは削除されています</p>
+          ) : (
+            <pre>{conflict.serverValue}</pre>
+          )}
         </section>
       </div>
       <div className="conflict-actions">
         <button onClick={() => onKeepLocal(conflict)} type="button">
-          ローカル版を保持
+          {conflict.serverDeleted
+            ? "編集内容をダウンロード"
+            : "ローカル版を保持"}
         </button>
-        <button onClick={() => onUseServer(conflict)} type="button">
-          サーバー版を使用
-        </button>
+        {!conflict.serverDeleted && (
+          <button onClick={() => onUseServer(conflict)} type="button">
+            サーバー版を使用
+          </button>
+        )}
       </div>
     </section>
   );

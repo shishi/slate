@@ -535,6 +535,13 @@ function kindFor(path: string, file: VaultFileResponse): RemoteEntry["kind"] {
 }
 
 function transportFailure(error: unknown): SaveResult {
+  if (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    error.code === "vault_path_not_found"
+  ) {
+    return { status: "deleted" };
+  }
   if (error instanceof NetworkError) {
     return { status: "failed", kind: "network" };
   }
@@ -1396,6 +1403,9 @@ export function createOfflineApi(
     const pending = (await database.getAll("pendingOperations"))
       .filter((operation) => operation.path === path)
       .sort((left, right) => right.createdAt - left.createdAt)[0];
+    const deletedConflict = (await database.getAll("conflicts"))
+      .filter((conflict) => conflict.path === path && conflict.serverDeleted)
+      .sort((left, right) => right.createdAt - left.createdAt)[0];
     if (pending) {
       await database.put("pendingOperations", {
         ...pending,
@@ -1406,11 +1416,11 @@ export function createOfflineApi(
         await database.count("pendingOperations"),
       );
     }
-    if (draft || pending) {
+    if (draft || pending || deletedConflict) {
       const content =
         draft && (!pending || draft.updatedAt >= pending.createdAt)
           ? draft.content
-          : (pending?.content ?? "");
+          : (pending?.content ?? deletedConflict?.localValue ?? "");
       const replica = await database.get("replica", path);
       const cached = await vault.read(path);
       return {
@@ -1421,10 +1431,13 @@ export function createOfflineApi(
             ? draft.baseRevision
             : pending?.baseRevision) ??
           pending?.baseRevision ??
+          deletedConflict?.baseRevision ??
           replica?.revision ??
           "legacy-draft-base-unknown",
         baselineValue:
-          pending?.content ?? (cached ? decoder.decode(cached) : ""),
+          pending?.content ??
+          deletedConflict?.localValue ??
+          (cached ? decoder.decode(cached) : ""),
         ...(pending ? { queuedOperationId: pending.operationId } : {}),
         size: new TextEncoder().encode(content).length,
         encoding: "utf-8" as const,
@@ -1587,7 +1600,32 @@ export function createOfflineApi(
           },
         );
         await engine.resumeAfterMoveRecovery();
-        return nextTree;
+        return mutationGate.runExclusive(async () => {
+          const deletedPaths = (await database.getAll("conflicts"))
+            .filter((conflict) => conflict.serverDeleted)
+            .map((conflict) => conflict.path);
+          const remotePaths = new Set(
+            nextTree.entries.map((entry) => entry.path),
+          );
+          const recoveryEntries = (await database.getAll("replica"))
+            .filter(
+              (entry) =>
+                entry.entryType !== undefined &&
+                !remotePaths.has(entry.path) &&
+                deletedPaths.some((path) => isPathAtOrBelow(path, entry.path)),
+            )
+            .map((entry) => ({
+              path: entry.path,
+              type: entry.entryType as "directory" | "file",
+              hidden: entry.hidden ?? false,
+              updatedAt: entry.updatedAt,
+              size: entry.entryType === "file" ? entry.size : undefined,
+            }));
+          return {
+            ...nextTree,
+            entries: [...nextTree.entries, ...recoveryEntries],
+          };
+        });
       } catch (error) {
         const hasPartialMove = (await database.getAll("moveIntents")).some(
           (intent) => intent.status === "conflict",

@@ -46,6 +46,7 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
   serverValue: string;
   serverRevision: string;
   serverUpdatedAt?: string;
+  serverDeleted?: true;
 };
 
 export type DraftMutationClaim = {

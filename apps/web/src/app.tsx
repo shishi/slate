@@ -418,13 +418,20 @@ async function copyText(text: string): Promise<void> {
   }
 }
 
-function downloadFile(path: string): void {
+function downloadFile(path: string, content?: string): void {
+  const objectUrl =
+    content !== undefined
+      ? URL.createObjectURL(
+          new Blob([content], { type: "text/plain;charset=utf-8" }),
+        )
+      : undefined;
   const anchor = globalThis.document.createElement("a");
-  anchor.href = contentUrl(path);
+  anchor.href = objectUrl ?? contentUrl(path);
   anchor.download = path.split("/").at(-1) ?? path;
   globalThis.document.body.append(anchor);
   anchor.click();
   anchor.remove();
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
 }
 
 function operationTitle(operation: FileTreeOperation): string {
@@ -4496,7 +4503,9 @@ export function App({
             >
               <h2 id="conflict-resolution-title">保存競合の解決</h2>
               <p>
-                ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。
+                {syncConflict?.serverDeleted
+                  ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
+                  : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
               </p>
               {conflictLoading ? <p>サーバーの最新版を取得中</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}
@@ -4512,7 +4521,9 @@ export function App({
                 <fieldset disabled={conflictResolving || undefined}>
                   <ConflictPanel
                     conflict={
-                      syncConflict ?? {
+                      (syncConflict?.serverDeleted
+                        ? { ...syncConflict, localValue: document.value }
+                        : syncConflict) ?? {
                         operationId: `${document.path}:${document.revision}:${conflictServer?.revision}`,
                         path: document.path,
                         baseRevision: document.revision,
@@ -4524,7 +4535,9 @@ export function App({
                     }
                     onClose={() => setConflictPanelClosed(true)}
                     onKeepLocal={() => {
-                      if (syncConflict) void resolveSyncConflict("local");
+                      if (syncConflict?.serverDeleted)
+                        downloadFile(document.path, document.value);
+                      else if (syncConflict) void resolveSyncConflict("local");
                       else if (!conflictServer?.readOnly)
                         void overwriteConflict();
                     }}

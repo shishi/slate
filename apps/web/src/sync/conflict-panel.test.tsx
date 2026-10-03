@@ -10,7 +10,7 @@ import {
 import "fake-indexeddb/auto";
 import { describe, expect, test, vi } from "vitest";
 import "../test/setup";
-import { NetworkError } from "../api/client";
+import { ApiError, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
 import {
   DatabaseUpgradeBlockedError,
@@ -2550,6 +2550,31 @@ describe("SyncProvider", () => {
 });
 
 describe("BrowserSyncTransport", () => {
+  test.each([404, 409])(
+    "recognizes a deleted save target after HTTP %s",
+    async (status) => {
+      const api = transportApi(async () => {
+        throw new ApiError(
+          status,
+          status === 404 ? "vault_path_not_found" : "revision_conflict",
+        );
+      });
+      api.readFile = async () => {
+        throw new ApiError(404, "vault_path_not_found");
+      };
+      const transport = new BrowserSyncTransport(api);
+      await expect(
+        transport.save({
+          operationId: "deleted-edit",
+          path: "deleted.html",
+          baseRevision: "before-deletion",
+          content: "local edit",
+          createdAt: 1,
+        }),
+      ).resolves.toEqual({ status: "deleted" });
+    },
+  );
+
   test.each([
     ["operation ID", { operationId: "different-operation" }],
     ["kind", { kind: "move" as const }],

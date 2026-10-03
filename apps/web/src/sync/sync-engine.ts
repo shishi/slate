@@ -45,6 +45,7 @@ export type SaveResult =
       merged?: boolean;
     }
   | { status: "failed"; kind: "network" | "server" | "protocol" }
+  | { status: "deleted" }
   | {
       status: "conflict";
       serverValue: string;
@@ -774,7 +775,7 @@ export class SyncEngine {
         return;
       }
 
-      if (result.status === "conflict") {
+      if (result.status === "conflict" || result.status === "deleted") {
         this.#operationOutcomes.set(operation.operationId, {
           operation,
           outcome: {
@@ -786,9 +787,13 @@ export class SyncEngine {
         const conflict: ConflictRecord = {
           ...operationIdentity,
           localValue: content,
-          serverValue: result.serverValue,
-          serverRevision: result.serverRevision,
-          ...(result.serverUpdatedAt
+          serverValue: result.status === "deleted" ? "" : result.serverValue,
+          serverRevision:
+            result.status === "deleted" ? "" : result.serverRevision,
+          ...(result.status === "deleted"
+            ? { serverDeleted: true as const }
+            : {}),
+          ...(result.status === "conflict" && result.serverUpdatedAt
             ? { serverUpdatedAt: result.serverUpdatedAt }
             : {}),
         };
@@ -980,6 +985,8 @@ export class SyncEngine {
     return this.#mutationGate.runExclusive(async () => {
       const conflict = await this.#database.get("conflicts", operationId);
       if (!conflict) throw new Error("conflict_not_found");
+      if (conflict.serverDeleted)
+        throw new Error("deleted_file_recovery_required");
 
       let replacement: SyncOperation | undefined;
       if (choice === "server") {

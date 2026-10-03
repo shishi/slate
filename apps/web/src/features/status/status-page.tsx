@@ -76,7 +76,8 @@ const available: readonly Capability[] = [
   },
   {
     label: "conflict preservation",
-    description: "競合したローカル版とサーバー版の保持",
+    description:
+      "競合した両版の保持と、削除された保存先への編集内容の保持・ダウンロード",
   },
   {
     label: "Markdown Safe Preview",
@@ -271,7 +272,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "multi-device merge",
-    description: "バイナリー競合の両版保持と、削除対編集での内容保護",
+    description: "バイナリー競合の両版保持",
   },
   { label: "Remote MCP", description: "リモート MCP 接続" },
   {

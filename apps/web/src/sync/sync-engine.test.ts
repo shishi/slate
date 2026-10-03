@@ -108,6 +108,43 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("retains edits to a server-deleted file as a durable recovery candidate", async () => {
+    const save = vi.fn(async () => ({ status: "deleted" as const }));
+    const remote = transport({ save });
+    const { engine, vault } = await createEngine({ remote });
+    await engine.enqueue({
+      operationId: "deleted-edit",
+      path: "deleted.html",
+      baseRevision: "before-deletion",
+      content: "<p>unsynced local edit</p>",
+      createdAt: 1,
+    });
+    await engine.synchronize();
+    expect(engine.state.status).toBe("conflict");
+    expect(await database?.getAll("pendingOperations")).toEqual([]);
+    const candidate = await database?.get("conflicts", "deleted-edit");
+    expect(candidate).toMatchObject({
+      serverDeleted: true,
+      localValue: "<p>unsynced local edit</p>",
+      baseRevision: "before-deletion",
+    });
+    await engine.stop();
+    const restarted = new SyncEngine({
+      database: database as SlateDatabase,
+      vault,
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+    await restarted.initialize();
+    expect(restarted.state.conflicts).toEqual([candidate]);
+    await expect(
+      restarted.resolveConflict("deleted-edit", "server"),
+    ).rejects.toThrow("deleted_file_recovery_required");
+    expect(await database?.get("conflicts", "deleted-edit")).toEqual(candidate);
+    expect(save).toHaveBeenCalledTimes(1);
+    await restarted.stop();
+  });
+
   test("stops after the already submitted save without sending further pending work", async () => {
     let submitted!: () => void;
     let complete!: (result: SaveResult) => void;
