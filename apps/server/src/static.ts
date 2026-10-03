@@ -104,6 +104,7 @@ function decodePath(pathname: string): string | undefined {
 export async function registerStaticWeb(
   app: OpenAPIHono,
   configuredRoot: string | undefined,
+  runOrigin?: string,
 ): Promise<void> {
   if (!configuredRoot) return;
 
@@ -148,6 +149,9 @@ export async function registerStaticWeb(
       "Content-Length": String(body.byteLength),
       "Content-Type": contentType(file.path),
       "X-Content-Type-Options": "nosniff",
+      ...(runOrigin
+        ? { "Content-Security-Policy": `frame-src ${runOrigin}` }
+        : {}),
     };
     if (context.req.method === "HEAD") {
       return context.body(null, 200, headers);

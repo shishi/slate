@@ -1727,6 +1727,27 @@ select:focus-visible,
   overflow-wrap: anywhere;
 }
 
+.html-run-dialog {
+  width: min(1100px, 94vw);
+  height: min(800px, 90dvh);
+  padding: 1rem;
+  color: var(--text);
+  background: var(--surface);
+}
+
+.html-run-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.html-run-dialog iframe {
+  width: 100%;
+  height: calc(100% - 180px);
+  border: 1px solid var(--border);
+  background: white;
+}
+
 .vault-search-dialog {
   width: min(48rem, calc(100vw - 2rem));
   max-height: calc(100vh - 2rem);

@@ -16,6 +16,11 @@ const available: readonly Capability[] = [
     description:
       "停止中の Vault・SQLite・履歴・Trash・設定を manifest と SHA-256 付きで保存。別の未作成ディレクトリーへ dry-run 付きで復元し、中断後は検証して再開",
   },
+  {
+    label: "OCI and Tailscale deployment",
+    description:
+      "MainとRunを別コンテナーで起動し、固定した二つのHTTPSホストへ公開する構成例。RunにはVault・SQLite・認証情報をマウントしない",
+  },
   { label: "real-file Vault", description: "通常のファイルを直接扱う Vault" },
   { label: "Explorer operations", description: "Explorer の基本操作" },
   {
@@ -161,6 +166,11 @@ const availableWithLimitations: readonly Capability[] = [
       "相対CSS・import・画像とHTMLリンクを中央ビューアーで解決。スクリプト・外部リソース・フォームは拒否。style属性は除去し、画像とフォントはオンライン取得",
   },
   {
+    label: "HTML Run isolation",
+    description:
+      "明示開始する別オリジンの隔離実行。外部通信・WebRTC・ストレージ・API・親DOMなどを拒否。同期済み依存は最大256件・50 MiB・再帰8段で固定し、オフライン実行に対応。通信制限が効かないブラウザーは実行不可。iOS・iPadOS実機は未確認",
+  },
+  {
     label: "single-writer tab coordination",
     description:
       "同じブラウザーの同一サイト・同一ファイルを一つのタブで編集し、ほかのタブは読み取り追従。保存と下書き保全後に編集権を引き継ぐ。Web LocksとBroadcastChannel対応環境のみ",
@@ -263,7 +273,6 @@ const planned: readonly Capability[] = [
     label: "asset management and attachments",
     description: "オフライン添付",
   },
-  { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
   {
     label: "full offline mutations",
     description: "オフラインでの構造変更と添付",
@@ -276,10 +285,6 @@ const planned: readonly Capability[] = [
   {
     label: "MCP audit activity",
     description: "Remote MCP の保持上限付き監査記録と表示",
-  },
-  {
-    label: "OCI and Tailscale deployment",
-    description: "Main と Run の OCI 構成と Tailscale Serve 配備例",
   },
   {
     label: "settings and Japanese catalog",

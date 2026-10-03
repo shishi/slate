@@ -36,7 +36,7 @@ try {
       }),
   });
   const app = createApp(config, { coordinator, ledger });
-  await registerStaticWeb(app, process.env.SLATE_WEB_ROOT);
+  await registerStaticWeb(app, process.env.SLATE_WEB_ROOT, config.runOrigin);
   const server = serve({
     fetch: app.fetch,
     hostname: config.host,

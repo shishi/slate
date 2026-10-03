@@ -89,6 +89,7 @@ const manifestSchema = z.object({
     port: z.number().int(),
     allowedOrigin: z.string(),
     version: z.string(),
+    runOrigin: z.string().optional(),
   }),
   entries: z.array(entrySchema),
 });

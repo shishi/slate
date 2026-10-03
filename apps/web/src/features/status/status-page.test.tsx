@@ -8,6 +8,7 @@ import { StatusPage } from "./status-page";
 const available = [
   "safe database migration",
   "consistent backup and restore",
+  "OCI and Tailscale deployment",
   "real-file Vault",
   "Explorer operations",
   "Explorer drag and drop",
@@ -42,12 +43,10 @@ const available = [
 
 const planned = [
   "asset management and attachments",
-  "HTML Run isolation",
   "full offline mutations",
   "multi-device merge",
   "Remote MCP",
   "MCP audit activity",
-  "OCI and Tailscale deployment",
   "settings and Japanese catalog",
   "cross-browser release tests",
 ] as const;
@@ -78,6 +77,7 @@ const availableWithLimitations = [
   "symlink metadata",
   "external link repair",
   "HTML site Safe Preview",
+  "HTML Run isolation",
   "single-writer tab coordination",
   "timestamp repair",
   "external-change reconciliation",

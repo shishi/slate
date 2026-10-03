@@ -20,6 +20,7 @@ const statusResponse = z
     version: z.string(),
     apiVersion: z.literal("v1"),
     status: z.literal("ok"),
+    runOrigin: z.string().optional(),
   })
   .openapi("StatusResponse");
 
@@ -54,6 +55,7 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
         version: config.version,
         apiVersion: "v1",
         status: "ok",
+        ...(config.runOrigin ? { runOrigin: config.runOrigin } : {}),
       },
       200,
     ),

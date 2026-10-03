@@ -9,6 +9,7 @@ import {
   getApiV1ScanStatus,
   getApiV1Search,
   getApiV1Settings,
+  getApiV1Status,
   getApiV1Trash,
   getApiV1Tree,
   postApiV1OperationsCreateDirectory,
@@ -145,6 +146,12 @@ export const browserApi: BrowserApi = {
     ),
   getPropertyTypes: async () =>
     unwrap(await getApiV1PropertyTypes(sameOrigin, networkFetch), 200),
+  getRunOrigin: async () => {
+    const response = await getApiV1Status(sameOrigin, networkFetch);
+    if (response.status !== 200)
+      throw new ApiError(response.status, "run_host_unavailable");
+    return response.data.runOrigin ?? null;
+  },
   setPropertyType: async (key, kind) =>
     unwrap(
       await putApiV1PropertyTypes({ key, kind }, sameOrigin, networkFetch),

@@ -7,6 +7,7 @@ export type ServerConfig = {
   stateRoot: string;
   allowedOrigin: string;
   version: string;
+  runOrigin?: string;
 };
 
 export function loadConfig(
@@ -21,12 +22,24 @@ export function loadConfig(
   const port = Number(env.PORT ?? "8787");
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error("PORT must be a valid port");
+  const allowedOrigin = env.SLATE_ALLOWED_ORIGIN ?? "http://localhost:5173";
+  const runOrigin = env.SLATE_RUN_ORIGIN;
+  if (runOrigin) {
+    const url = new URL(runOrigin);
+    if (
+      url.origin !== runOrigin ||
+      !["https:", "http:"].includes(url.protocol) ||
+      url.origin === new URL(allowedOrigin).origin
+    )
+      throw new Error("SLATE_RUN_ORIGIN must be a separate HTTP origin");
+  }
   return {
     host: env.HOST ?? "127.0.0.1",
     port,
     vaultRoot,
     stateRoot,
-    allowedOrigin: env.SLATE_ALLOWED_ORIGIN ?? "http://localhost:5173",
+    allowedOrigin,
     version: env.SLATE_VERSION ?? "0.1.0",
+    ...(runOrigin ? { runOrigin } : {}),
   };
 }

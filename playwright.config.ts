@@ -74,11 +74,20 @@ export default defineConfig({
       },
     },
   ],
-  webServer: {
-    command: `bun e2e/global-setup.ts && bun run build && SLATE_VAULT_ROOT=${vaultRoot} SLATE_STATE_ROOT=${stateRoot} SLATE_ALLOWED_ORIGIN=http://127.0.0.1:8787 SLATE_WEB_ROOT=${webRoot} SLATE_E2E_OUTAGE_MARKER=${outageMarker} bun e2e/server-harness.ts`,
-    cwd: root,
-    url: "http://127.0.0.1:8787/healthz",
-    reuseExistingServer: false,
-    timeout: 120_000,
-  },
+  webServer: [
+    {
+      command: `bun e2e/global-setup.ts && bun run build && SLATE_VAULT_ROOT=${vaultRoot} SLATE_STATE_ROOT=${stateRoot} SLATE_ALLOWED_ORIGIN=http://127.0.0.1:8787 SLATE_RUN_ORIGIN=http://127.0.0.1:8789 SLATE_WEB_ROOT=${webRoot} SLATE_E2E_OUTAGE_MARKER=${outageMarker} bun e2e/server-harness.ts`,
+      cwd: root,
+      url: "http://127.0.0.1:8787/healthz",
+      reuseExistingServer: false,
+      timeout: 120_000,
+    },
+    {
+      command:
+        "SLATE_MAIN_ORIGIN=http://127.0.0.1:8787 PORT=8789 bun apps/server/src/html-run-server.ts",
+      cwd: root,
+      url: "http://127.0.0.1:8789/",
+      reuseExistingServer: false,
+    },
+  ],
 });

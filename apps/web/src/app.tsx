@@ -72,6 +72,7 @@ import {
   htmlOutline,
   markdownOutline,
 } from "./features/preview/document-outline";
+import { HtmlRunDialog } from "./features/preview/html-run-dialog";
 import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { MarkdownProperties } from "./features/properties/markdown-properties";
@@ -137,6 +138,8 @@ import type {
 } from "./sync/sync-provider";
 
 export type BrowserApi = {
+  getRunOrigin?: () => Promise<string | null>;
+  readRunDependency?: (path: string) => Promise<Uint8Array>;
   getPropertyTypes?: () => Promise<PropertyTypes>;
   setPropertyType?: (
     key: string,
@@ -658,6 +661,10 @@ export function App({
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [htmlRun, setHtmlRun] = useState<{
+    path: string;
+    source: string;
+  } | null>(null);
   const [propertyConversion, setPropertyConversion] = useState<{
     key: string;
     kind: PropertyType;
@@ -4183,6 +4190,15 @@ export function App({
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}
+      {htmlRun && api.getRunOrigin && api.readRunDependency ? (
+        <HtmlRunDialog
+          path={htmlRun.path}
+          source={htmlRun.source}
+          getOrigin={api.getRunOrigin}
+          read={api.readRunDependency}
+          onClose={() => setHtmlRun(null)}
+        />
+      ) : null}
       {propertyConversion &&
       api.readReplacementDocuments &&
       api.replaceTexts ? (
@@ -4603,6 +4619,20 @@ export function App({
           ) : null}
           <div className="editor-toolbar">
             <strong>{document?.path ?? "ファイルを選択してください"}</strong>
+            {document &&
+            safePreviewAvailable &&
+            documentLanguage === "html" &&
+            api.getRunOrigin &&
+            api.readRunDependency ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setHtmlRun({ path: document.path, source: document.value })
+                }
+              >
+                HTML Run
+              </button>
+            ) : null}
             {safePreviewAvailable ? (
               <fieldset aria-label="表示モード" className="view-mode-switch">
                 <button

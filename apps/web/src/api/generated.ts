@@ -30,6 +30,7 @@ export interface StatusResponse {
   version: string;
   apiVersion: StatusResponseApiVersion;
   status: StatusResponseStatus;
+  runOrigin?: string;
 }
 
 export type VaultSearchResponseResultsItemLocal =

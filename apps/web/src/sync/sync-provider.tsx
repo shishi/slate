@@ -1505,6 +1505,44 @@ export function createOfflineApi(
   const uploadFiles = remote.uploadFiles;
   return {
     ...remote,
+    getRunOrigin: remote.getRunOrigin
+      ? async () => {
+          try {
+            const origin = await remote.getRunOrigin?.();
+            return await mutationGate.runExclusive(async () => {
+              if (!isActive()) throw new Error("sync_stopped");
+              await database.put("settings", {
+                key: "runOrigin",
+                value: origin ?? "",
+              });
+              return origin ?? null;
+            });
+          } catch (error) {
+            if (!isActive()) throw error;
+            const cached = await database.get("settings", "runOrigin");
+            if (cached?.key === "runOrigin") return cached.value || null;
+            throw error;
+          }
+        }
+      : undefined,
+    readRunDependency: (path) =>
+      mutationGate.runExclusive(async () => {
+        if (!isActive()) throw new Error("sync_stopped");
+        const replica = await database.get("replica", path);
+        if (
+          !replica?.synced ||
+          replica.onlineOnly ||
+          replica.kind === "metadata" ||
+          replica.entryType === "symlink" ||
+          replica.entryType === "directory" ||
+          (await protectedReplicaPaths(database)).has(path)
+        )
+          throw new Error("run_dependency_unavailable");
+        const content = await vault.read(path);
+        if (!content) throw new Error("run_dependency_unavailable");
+        await database.put("replica", { ...replica, lastAccessed: Date.now() });
+        return content.slice();
+      }),
     getPropertyTypes: remote.getPropertyTypes
       ? async () => {
           try {

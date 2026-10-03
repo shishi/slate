@@ -44,6 +44,8 @@ Vite は `/api` を `http://127.0.0.1:8787` へ転送します。
 | `SLATE_STATE_ROOT` | 必須 | なし | SQLite、履歴、Trash、一時状態を置く絶対パス |
 | `SLATE_ALLOWED_ORIGIN` | 任意 | `http://localhost:5173` | 変更リクエストを許可するブラウザー Origin |
 | `SLATE_WEB_ROOT` | 本番のみ | なし | ビルド済み Web ファイルの絶対パス |
+| `SLATE_RUN_ORIGIN` | Run使用時 | なし | Mainと異なるRunの公開Origin。末尾の`/`を付けない |
+| `SLATE_MAIN_ORIGIN` | Runプロセスのみ | なし | 埋め込みと実行要求を許可するMainの公開Origin |
 | `HOST` | 任意 | `127.0.0.1` | HTTP 待ち受けアドレス |
 | `PORT` | 任意 | `8787` | HTTP 待ち受けポート |
 | `SLATE_VERSION` | 任意 | `0.1.0` | Status API が返すバージョン |
@@ -97,11 +99,35 @@ Compose の例も同じく localhost だけへ公開します。
 docker compose -f compose.example.yaml up --build
 ```
 
+Compose は Main と Run を別のコンテナーで起動します。
+Run は `Containerfile` の `html-run` ターゲットで、静的な実行ホストだけを含みます。
+Vault、SQLite、環境ファイル、認証情報をマウントせず、ファイルシステムも読み取り専用です。
+Main は localhost の8787番、Run は8789番へ公開します。
+
 ## 公開範囲とホスト管理
 
 このリポジトリーは TLS、Tailscale Service、Tailscale Grants を管理しません。
 それらはホスト管理の責務です。
 外部の `nix-config` などから生成できます。
+
+固定した二つのHTTPSホストで公開する場合は、Tailscaleの管理画面で
+`slate` と `slate-run` のServiceを定義し、それぞれTCP443番を登録します。
+タグ付きのホスト、MagicDNS、HTTPSを有効にしたtailnetと、Tailscale 1.94以降のクライアントを使います。
+既存のtailnetの信頼範囲で両Serviceへのアクセスを許可してください。
+設定とホストの承認要件は[Tailscale Servicesの公式手順](https://tailscale.com/docs/features/tailscale-services)に従います。
+次の `tailnet-name.ts.net` は、管理画面に表示される実際のDNSサフィックスへ置き換えます。
+
+```sh
+export SLATE_MAIN_ORIGIN=https://slate.tailnet-name.ts.net
+export SLATE_RUN_ORIGIN=https://slate-run.tailnet-name.ts.net
+docker compose -f compose.example.yaml -f compose.tailscale.example.yaml up --build -d
+tailscale serve --service=svc:slate --https=443 http://127.0.0.1:8787
+tailscale serve --service=svc:slate-run --https=443 http://127.0.0.1:8789
+tailscale serve status
+```
+
+管理画面で両Serviceのホストを承認し、表示されたHTTPS URLからMainを開きます。
+Origin設定はそのURLと完全一致させ、Runの通信制限ヘッダーをプロキシで除去しないでください。
 
 `localhost` 以外で PWA のインストールとオフライン動作を使うには HTTPS が必要です。
 平文 HTTP はオンライン閲覧と基本編集の動作確認にだけ使ってください。
@@ -264,6 +290,31 @@ YAML が壊れているファイルと管理日時が不足しているファイ
 修復はオンラインで行います。未保存・未同期内容や競合がある場合は操作できません。
 確認 ID は 1 回限りで最大 5 分です。確認中に対象が変わった場合は保存せず、
 新しい内容からプレビューし直します。不正な YAML はソースから修正してください。
+
+## HTML Run
+
+HTMLの通常プレビューはスクリプトを実行しません。
+`HTML Run` を押すと、その時点のエディター本文と同期済みの依存ファイルを固定して実行します。
+相対パスのCSS、CSSの`@import`・画像・フォント、script、JavaScript moduleの相対import、
+HTMLの画像・音声・動画に対応します。JavaScriptが実行時に計算するimport先、
+`srcset`、CSSの循環importには対応しません。`fetch`でファイルを取得するコードも使えません。
+再実行はダイアログを閉じてRunを押します。
+
+依存ファイルは最大256件、再帰は最大8段です。本文と依存の合計、およびbase64変換を含む
+実行データはそれぞれ最大50 MiBに制限します。変換途中にも同じ容量上限を適用するため、
+繰り返し埋め込むリソースは元ファイルの合計より早く上限へ達する場合があります。
+依存が未同期、容量不足によるオンライン限定、シンボリックリンク、未保存編集や競合のあるファイルの場合は、
+対象を示して実行を拒否します。
+
+Runホストの中で、ユーザーHTMLを別のopaque origin（親からも独立したオリジン）のiframeへ隔離します。
+Content Security Policy（ブラウザーの読み込み制限）とConnection-Allowlist（通信先の制限）を使い、
+外部通信とWebRTC、Slate API、親DOM、永続ストレージ、フォーム、ポップアップ、ダウンロードを拒否します。
+通信制限の実際の適用を起動前に確認し、適用されないブラウザーではユーザーコードを実行しません。
+Connection-Allowlistは[Chrome 152以降の機能](https://developer.chrome.com/blog/connection-allowlist-announcement)です。
+
+MainとRunをHTTPSまたはlocalhostで一度オンライン表示すると、同期済み依存だけでオフライン実行できます。
+Run側が端末へ保持するのは実行ホストだけで、Vaultのスナップショットは保存しません。
+iOS・iPadOSの実機動作は未確認です。
 
 ## Vault共通の属性型と一括変換
 

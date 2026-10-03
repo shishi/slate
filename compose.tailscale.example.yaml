@@ -1,0 +1,8 @@
+services:
+  slate:
+    environment:
+      SLATE_ALLOWED_ORIGIN: ${SLATE_MAIN_ORIGIN:?Set the Main HTTPS origin}
+      SLATE_RUN_ORIGIN: ${SLATE_RUN_ORIGIN:?Set the Run HTTPS origin}
+  slate-run:
+    environment:
+      SLATE_MAIN_ORIGIN: ${SLATE_MAIN_ORIGIN:?Set the Main HTTPS origin}
