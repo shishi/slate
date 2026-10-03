@@ -6,6 +6,7 @@ import type {
   RevisionListResponse,
   RevisionReadResponse,
 } from "../../api/generated";
+import { ja } from "../../ui/ja";
 
 export type HistoryDocument = {
   path: string;
@@ -16,8 +17,8 @@ export type HistoryDocument = {
 export function TextComparison({
   before,
   current,
-  label = "履歴と現在の比較",
-  caption = "選択した版 / 現在の内容",
+  label = ja.history.comparison,
+  caption = ja.history.comparisonCaption,
 }: {
   before: string;
   current: string;
@@ -126,10 +127,7 @@ export function RevisionHistoryPane({
           if (active) setRows(result.revisions);
         },
         () => {
-          if (active)
-            setError(
-              "履歴を取得できませんでした。接続を確認して更新してください。",
-            );
+          if (active) setError(ja.history.loadFailed);
         },
       )
       .finally(() => {
@@ -155,7 +153,7 @@ export function RevisionHistoryPane({
           if (active) setHistorical(result);
         },
         () => {
-          if (active) setError("この版の内容を取得できませんでした。");
+          if (active) setError(ja.history.versionFailed);
         },
       )
       .finally(() => {
@@ -191,16 +189,14 @@ export function RevisionHistoryPane({
         setNotice(
           warning ??
             (pending.kind === "restore"
-              ? "復元しました。"
-              : "取り消しました。"),
+              ? ja.history.restored
+              : ja.history.undone),
         );
         setRefresh((value) => value + 1);
       }
     } catch {
       if (latest.current.current?.path === pending.expected.path)
-        setError(
-          "履歴の操作に失敗しました。現在の内容を確認して再試行してください。",
-        );
+        setError(ja.history.operationFailed);
     } finally {
       setBusy(false);
     }
@@ -213,12 +209,12 @@ export function RevisionHistoryPane({
       ? latestRow
       : null;
   return (
-    <section aria-label="変更履歴" className="revision-history-pane">
-      <h2>履歴</h2>
+    <section aria-label={ja.history.title} className="revision-history-pane">
+      <h2>{ja.history.heading}</h2>
       {!current ? (
-        <p>履歴を確認するファイルを開いてください。</p>
+        <p>{ja.history.openFile}</p>
       ) : !api.listRevisions || !api.readRevision ? (
-        <p>履歴を利用できません。</p>
+        <p>{ja.history.unavailable}</p>
       ) : (
         <>
           <button
@@ -226,9 +222,11 @@ export function RevisionHistoryPane({
             disabled={loading || busy}
             onClick={() => setRefresh((value) => value + 1)}
           >
-            履歴を更新
+            {ja.history.refresh}
           </button>
-          {loading || reading ? <p role="status">履歴を読み込み中</p> : null}
+          {loading || reading ? (
+            <p role="status">{ja.history.loading}</p>
+          ) : null}
           {error ? <p role="alert">{error}</p> : null}
           {notice ? <p role="status">{notice}</p> : null}
           {blockedReason ? <p>{blockedReason}</p> : null}
@@ -244,11 +242,11 @@ export function RevisionHistoryPane({
                 })
               }
             >
-              直前の保存・復元を取り消す
+              {ja.history.undo}
             </button>
           ) : null}
           {!loading && rows.length === 0 && !error ? (
-            <p>保持された履歴はありません。</p>
+            <p>{ja.history.empty}</p>
           ) : null}
           <ol className="revision-list">
             {rows.map((row) => (
@@ -272,7 +270,9 @@ export function RevisionHistoryPane({
                   {" · "}
                   {row.revision.slice(0, 8)}
                 </button>
-                {!row.available ? <span>内容未保持（復元不可）</span> : null}
+                {!row.available ? (
+                  <span>{ja.history.contentUnavailable}</span>
+                ) : null}
               </li>
             ))}
           </ol>
@@ -287,15 +287,17 @@ export function RevisionHistoryPane({
                 />
               ) : (
                 <p>
-                  この版: {historical.mediaType ?? "バイナリ"} /{" "}
-                  {historical.size.toLocaleString()} bytes（テキスト比較不可）
+                  {ja.history.binaryInfo(
+                    historical.mediaType ?? ja.history.binary,
+                    historical.size.toLocaleString(),
+                  )}
                 </p>
               )}
               <a
                 download
                 href={`/api/v1/revisions/content?${new URLSearchParams({ path: current.path, revision: selected })}`}
               >
-                この版をダウンロード
+                {ja.history.download}
               </a>
               <button
                 type="button"
@@ -313,7 +315,7 @@ export function RevisionHistoryPane({
                   })
                 }
               >
-                この版を復元
+                {ja.history.restore}
               </button>
             </>
           ) : null}
@@ -322,15 +324,15 @@ export function RevisionHistoryPane({
               role="dialog"
               aria-label={
                 confirmation.kind === "restore"
-                  ? "履歴の復元を確認"
-                  : "履歴操作の取り消しを確認"
+                  ? ja.history.confirmRestore
+                  : ja.history.confirmUndo
               }
             >
               <p>
-                {confirmation.expected.path} の現在の内容を
+                {ja.history.confirmPath(confirmation.expected.path)}
                 {confirmation.kind === "restore"
-                  ? `選択した版 ${confirmation.target.slice(0, 12)} で置き換えます。`
-                  : "直前の保存・復元前の内容へ戻します。"}
+                  ? ja.history.replaceVersion(confirmation.target.slice(0, 12))
+                  : ja.history.returnBefore}
               </p>
               <button
                 type="button"
@@ -338,11 +340,11 @@ export function RevisionHistoryPane({
                 onClick={() => void execute()}
               >
                 {confirmation.kind === "restore"
-                  ? "復元を実行"
-                  : "取り消しを実行"}
+                  ? ja.history.executeRestore
+                  : ja.history.executeUndo}
               </button>
               <button type="button" onClick={() => setConfirmation(null)}>
-                キャンセル
+                {ja.common.cancel}
               </button>
             </div>
           ) : null}

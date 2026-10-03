@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { ja } from "../../ui/ja";
 import type { FileTreeEntry, FileTreeOperation } from "./file-tree";
 
 type EntryActionsProps = {
@@ -73,7 +74,7 @@ export function EntryActions({
 
   return createPortal(
     <div
-      aria-label={`${accessibleLabel} の操作`}
+      aria-label={ja.explorer.actions(accessibleLabel)}
       className="entry-actions-menu"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) onClose();
@@ -117,7 +118,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            選択項目を切り取り
+            {ja.explorer.cutSelection}
           </button>
           <button
             onClick={() =>
@@ -127,7 +128,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            選択項目をコピー
+            {ja.explorer.copySelection}
           </button>
           <button
             onClick={() =>
@@ -137,7 +138,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            選択項目を移動
+            {ja.explorer.moveSelection}
           </button>
           {selectedEntries.every(({ type }) => type === "file") ? (
             <button
@@ -148,7 +149,7 @@ export function EntryActions({
               tabIndex={-1}
               type="button"
             >
-              選択項目をダウンロード
+              {ja.explorer.downloadSelection}
             </button>
           ) : null}
           <button
@@ -159,7 +160,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            選択項目をTrashへ移動
+            {ja.explorer.trashSelection}
           </button>
         </>
       ) : canCreate ? (
@@ -172,7 +173,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            ファイルを作成
+            {ja.explorer.createFile}
           </button>
           <button
             onClick={() =>
@@ -185,7 +186,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            ディレクトリを作成
+            {ja.explorer.createDirectory}
           </button>
           <button
             onClick={() =>
@@ -195,7 +196,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            ファイルをアップロード
+            {ja.explorer.upload}
           </button>
           {canPaste ? (
             <button
@@ -206,7 +207,7 @@ export function EntryActions({
               tabIndex={-1}
               type="button"
             >
-              貼り付け
+              {ja.explorer.paste}
             </button>
           ) : null}
         </>
@@ -219,7 +220,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            名前変更・移動
+            {ja.explorer.renameMove}
           </button>
           <button
             onClick={() =>
@@ -229,7 +230,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            複製
+            {ja.explorer.duplicate}
           </button>
           <button
             onClick={() => choose({ kind: "cut", sourcePaths: [entry.path] })}
@@ -237,7 +238,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            切り取り
+            {ja.explorer.cut}
           </button>
           <button
             onClick={() => choose({ kind: "copy", sourcePaths: [entry.path] })}
@@ -245,7 +246,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            コピー
+            {ja.explorer.copy}
           </button>
           <button
             onClick={() => choose({ kind: "copy_path", path: entry.path })}
@@ -253,7 +254,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            パスをコピー
+            {ja.explorer.copyPath}
           </button>
           {entry.type === "file" ? (
             <>
@@ -265,7 +266,7 @@ export function EntryActions({
                 tabIndex={-1}
                 type="button"
               >
-                内部リンクをコピー
+                {ja.explorer.copyLink}
               </button>
               <button
                 onClick={() => choose({ kind: "download", path: entry.path })}
@@ -273,7 +274,7 @@ export function EntryActions({
                 tabIndex={-1}
                 type="button"
               >
-                ダウンロード
+                {ja.common.download}
               </button>
             </>
           ) : null}
@@ -283,7 +284,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            Trashへ移動
+            {ja.explorer.trash}
           </button>
         </>
       ) : null}

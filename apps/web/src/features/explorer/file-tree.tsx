@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ja } from "../../ui/ja";
 import { EntryActions } from "./entry-actions";
 
 export type FileTreeEntry = {
@@ -805,7 +806,7 @@ export function FileTree({
               openContextMenu(
                 entry,
                 menuEntries.length > 1
-                  ? `${menuEntries.length}項目`
+                  ? ja.explorer.selectedItems(menuEntries.length)
                   : accessibleLabel,
                 origin,
                 startX,
@@ -834,7 +835,7 @@ export function FileTree({
           openContextMenu(
             entry,
             menuEntries.length > 1
-              ? `${menuEntries.length}項目`
+              ? ja.explorer.selectedItems(menuEntries.length)
               : accessibleLabel,
             event.currentTarget,
             event.clientX,
@@ -915,7 +916,7 @@ export function FileTree({
             openContextMenu(
               entry,
               menuEntries.length > 1
-                ? `${menuEntries.length}項目`
+                ? ja.explorer.selectedItems(menuEntries.length)
                 : accessibleLabel,
               event.currentTarget,
               bounds.left + 16,
@@ -972,7 +973,9 @@ export function FileTree({
           <FileKindIcon entry={entry} />
           {label}
           {duplicateBasename ? (
-            <span className="tree-entry-context">（{parent ?? "ルート"}）</span>
+            <span className="tree-entry-context">
+              （{parent ?? ja.explorer.root}）
+            </span>
           ) : null}
         </span>
         {isExpanded && node.children.length > 0 ? (
@@ -1045,7 +1048,9 @@ export function FileTree({
           onClick={() => setMultiSelectMode((current) => !current)}
           type="button"
         >
-          {multiSelectMode ? "複数選択を終了" : "複数選択を開始"}
+          {multiSelectMode
+            ? ja.explorer.endSelection
+            : ja.explorer.startSelection}
         </button>
         <label className="hidden-toggle">
           <input
@@ -1057,12 +1062,12 @@ export function FileTree({
             }}
             type="checkbox"
           />
-          隠しファイルを表示
+          {ja.explorer.showHidden}
         </label>
         <label className="sort-control">
-          並べ替え
+          {ja.explorer.sort}
           <select
-            aria-label="並べ替え"
+            aria-label={ja.explorer.sort}
             onChange={(event) => {
               const next = event.currentTarget.value as SortOrder;
               setSortOrder(next);
@@ -1070,14 +1075,14 @@ export function FileTree({
             }}
             value={sortOrder}
           >
-            <option value="name">名前</option>
-            <option value="updated">更新日時</option>
-            <option value="type">種類</option>
+            <option value="name">{ja.explorer.name}</option>
+            <option value="updated">{ja.media.updatedAt}</option>
+            <option value="type">{ja.media.type}</option>
           </select>
         </label>
       </div>
       <div
-        aria-label="ファイル"
+        aria-label={ja.explorer.files}
         aria-multiselectable="true"
         data-drop-target={dropTargetPath === "" ? "true" : undefined}
         onDragOver={(event) => {

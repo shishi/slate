@@ -4,6 +4,7 @@ import type {
   TrashListResponse,
   TrashListResponseItemsItem,
 } from "../../api/generated";
+import { ja } from "../../ui/ja";
 
 type TrashPaneProps = {
   listTrash: () => Promise<TrashListResponse>;
@@ -35,13 +36,13 @@ function errorCode(error: unknown): string {
 function displayError(code: string): string {
   switch (code) {
     case "destination_exists":
-      return "元の場所は使用中です。別の復元先を指定してください。";
+      return ja.trash.occupied;
     case "vault_path_not_found":
-      return "Trashの対象が見つかりません。一覧を更新してください。";
+      return ja.trash.missing;
     case "revision_conflict":
-      return "Trashの内容が一覧表示後に変わりました。一覧を更新してください。";
+      return ja.trash.changed;
     default:
-      return `操作に失敗しました: ${code}`;
+      return ja.trash.failed(code);
   }
 }
 
@@ -133,19 +134,19 @@ export function TrashPane({
   return (
     <section aria-label="Trash" className="trash-pane">
       <div className="trash-toolbar">
-        <span>{items.length}件</span>
+        <span>{ja.trash.count(items.length)}</span>
         <button
           disabled={loading || busy}
           onClick={() => void refresh()}
           type="button"
         >
-          更新
+          {ja.trash.refresh}
         </button>
       </div>
-      {loading && items.length === 0 ? <p>Trashを読み込み中</p> : null}
-      {!loading && items.length === 0 ? <p>Trashは空です</p> : null}
+      {loading && items.length === 0 ? <p>{ja.trash.loading}</p> : null}
+      {!loading && items.length === 0 ? <p>{ja.trash.empty}</p> : null}
       {items.length > 0 ? (
-        <div aria-label="Trashの項目" className="trash-list" role="listbox">
+        <div aria-label={ja.trash.items} className="trash-list" role="listbox">
           {items.map((item) => (
             <button
               aria-selected={item.trashId === selectedId}
@@ -166,7 +167,7 @@ export function TrashPane({
               </span>
               <span>
                 <strong>{basename(item.originalPath ?? item.trashId)}</strong>
-                <small>{item.originalPath ?? "元のパスは不明"}</small>
+                <small>{item.originalPath ?? ja.trash.unknownPath}</small>
               </span>
             </button>
           ))}
@@ -188,7 +189,7 @@ export function TrashPane({
           onClick={() => void runRestore()}
           type="button"
         >
-          元の場所へ復元
+          {ja.trash.restoreOriginal}
         </button>
         <button
           disabled={
@@ -201,7 +202,7 @@ export function TrashPane({
           }}
           type="button"
         >
-          別の場所へ復元
+          {ja.trash.restoreElsewhere}
         </button>
         <button
           className="danger-button"
@@ -212,13 +213,17 @@ export function TrashPane({
           }}
           type="button"
         >
-          完全に削除
+          {ja.trash.purge}
         </button>
       </div>
       {pendingAction === "restore_as" && pendingTarget ? (
-        <div aria-label="別の場所へ復元" className="trash-dialog" role="dialog">
+        <div
+          aria-label={ja.trash.restoreElsewhere}
+          className="trash-dialog"
+          role="dialog"
+        >
           <label>
-            復元先
+            {ja.trash.destination}
             <input
               onChange={(event) =>
                 setDestinationPath(event.currentTarget.value)
@@ -234,7 +239,7 @@ export function TrashPane({
               }}
               type="button"
             >
-              キャンセル
+              {ja.common.cancel}
             </button>
             <button
               disabled={!destinationPath.trim() || busy}
@@ -243,16 +248,21 @@ export function TrashPane({
               }
               type="button"
             >
-              この場所へ復元
+              {ja.trash.restoreHere}
             </button>
           </div>
         </div>
       ) : null}
       {pendingAction === "purge" && pendingTarget ? (
-        <div aria-label="完全削除の確認" className="trash-dialog" role="dialog">
+        <div
+          aria-label={ja.trash.confirmPurge}
+          className="trash-dialog"
+          role="dialog"
+        >
           <p>
-            {pendingTarget.originalPath ?? pendingTarget.trashId}{" "}
-            を完全に削除します。元に戻せません。
+            {ja.trash.purgeWarning(
+              pendingTarget.originalPath ?? pendingTarget.trashId,
+            )}
           </p>
           <div className="dialog-actions">
             <button
@@ -262,7 +272,7 @@ export function TrashPane({
               }}
               type="button"
             >
-              キャンセル
+              {ja.common.cancel}
             </button>
             <button
               className="danger-button"
@@ -270,7 +280,7 @@ export function TrashPane({
               onClick={() => void runPurge()}
               type="button"
             >
-              完全削除を実行
+              {ja.trash.executePurge}
             </button>
           </div>
         </div>

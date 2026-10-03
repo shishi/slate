@@ -1,4 +1,5 @@
 import type { OrphanAsset } from "../../api/generated";
+import { ja } from "../../ui/ja";
 
 function formatSize(size: number): string {
   if (size < 1_024) return `${size} B`;
@@ -19,7 +20,7 @@ function formatLastSeen(value: string): string {
 }
 
 const kindLabel = {
-  markdown: "Markdown",
+  markdown: ja.editor.markdownStyle,
   html: "HTML",
   css: "CSS",
 } as const;
@@ -42,42 +43,38 @@ export function OrphanAssetsPane({
   onTrash: (path: string, trigger: HTMLButtonElement) => void;
 }) {
   return (
-    <section aria-label="未参照アセット" className="orphan-assets-pane">
+    <section aria-label={ja.orphans.title} className="orphan-assets-pane">
       <div className="orphan-assets-heading">
-        <h2>未参照アセット</h2>
+        <h2>{ja.orphans.title}</h2>
         <button disabled={refreshing} onClick={onRefresh} type="button">
-          {refreshing ? "スキャン中" : "再スキャン"}
+          {refreshing ? ja.orphans.scanning : ja.references.rescan}
         </button>
       </div>
-      <p className="pane-description">
-        既定の _assets と、設定した添付先（変更前のものも含む）の候補です。
-        最後のスキャン時点で Markdown・HTML・CSS
-        から参照がないファイルを表示します。Trash の直前にも再確認します。
-      </p>
+      <p className="pane-description">{ja.orphans.help}</p>
       {analysisComplete === null ? (
-        <p>未参照アセットを判定中です。</p>
+        <p>{ja.orphans.analyzing}</p>
       ) : !analysisComplete ? (
-        <p role="status">
-          読み取れない参照元があるため、未参照かどうかの判定を保留しています。
-        </p>
+        <p role="status">{ja.orphans.incomplete}</p>
       ) : assets.length === 0 ? (
-        <p>候補はありません</p>
+        <p>{ja.orphans.empty}</p>
       ) : (
         <ul className="orphan-asset-list">
           {assets.map((asset) => (
             <li key={asset.path}>
               <button
-                aria-label={`${asset.path} を開く`}
+                aria-label={ja.orphans.open(asset.path)}
                 className="orphan-asset-path"
                 onClick={() => onOpen(asset.path)}
                 type="button"
               >
                 {asset.path}
               </button>
-              <p>現在の参照なし・{formatSize(asset.size)}</p>
+              <p>{ja.orphans.currentInfo(formatSize(asset.size))}</p>
               {asset.knownReferences.length > 0 ? (
                 <details open>
-                  <summary>過去の参照 {asset.knownReferences.length}</summary>
+                  <summary>
+                    {ja.orphans.pastReferences(asset.knownReferences.length)}
+                  </summary>
                   <ul>
                     {asset.knownReferences.map((reference) => (
                       <li key={`${reference.sourcePath}:${reference.kind}`}>
@@ -91,15 +88,17 @@ export function OrphanAssetsPane({
                   </ul>
                 </details>
               ) : (
-                <p>既知の参照履歴なし</p>
+                <p>{ja.orphans.unknownHistory}</p>
               )}
               <button
-                aria-label={`${asset.path} をTrashへ移動`}
+                aria-label={ja.orphans.trash(asset.path)}
                 disabled={refreshingPath !== null}
                 onClick={(event) => onTrash(asset.path, event.currentTarget)}
                 type="button"
               >
-                {refreshingPath === asset.path ? "再確認中" : "Trashへ移動"}
+                {refreshingPath === asset.path
+                  ? ja.orphans.rechecking
+                  : ja.explorer.trash}
               </button>
             </li>
           ))}

@@ -3,6 +3,7 @@ import type {
   LinkRepairCandidatesResponse,
   LinkRepairPreviewResponse,
 } from "../../api/generated";
+import { ja } from "../../ui/ja";
 import { TextComparison } from "../history/revision-history-pane";
 
 export function LinkRepairDialog({
@@ -52,9 +53,7 @@ export function LinkRepairDialog({
       },
       () => {
         if (active) {
-          setError(
-            "修復候補を取得できませんでした。接続を確認して開き直してください。",
-          );
+          setError(ja.repair.loadFailed);
           setBusy(false);
         }
       },
@@ -79,9 +78,7 @@ export function LinkRepairDialog({
       setPreview(result);
       setPreviewPath(result.files[0]?.path ?? "");
     } catch {
-      setError(
-        "修復差分を作成できませんでした。候補の内容が変わった可能性があります。開き直して再確認してください。",
-      );
+      setError(ja.repair.previewFailed);
     } finally {
       setBusy(false);
     }
@@ -100,8 +97,8 @@ export function LinkRepairDialog({
       setPreview(null);
       setError(
         error instanceof Error && error.message === "history_refresh_failed"
-          ? "サーバーの修復は完了しましたが、端末の内容を更新できませんでした。再読込して内容を確認してください。"
-          : "修復を完了できませんでした。対象の変更、未同期の編集、確認期限、接続を確認し、候補から再確認してください。",
+          ? ja.repair.refreshFailed
+          : ja.repair.failed,
       );
     } finally {
       setBusy(false);
@@ -118,22 +115,18 @@ export function LinkRepairDialog({
         else onClose();
       }}
     >
-      <h2 id="link-repair-title">壊れたリンクを修復</h2>
-      <p>
-        Vault全体のMarkdown・Wiki・HTML・CSSの参照を修復します。候補は履歴に保持した内容との一致から推定した移動先です。同じ内容のコピーも含まれるため、移動先と差分を確認してください。
-      </p>
-      {busy ? <p role="status">処理中です。</p> : null}
+      <h2 id="link-repair-title">{ja.repair.title}</h2>
+      <p>{ja.repair.help}</p>
+      {busy ? <p role="status">{ja.repair.busy}</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
       {blockedReason ? <p role="status">{blockedReason}</p> : null}
-      {candidates?.targets.length === 0 ? (
-        <p>保持された履歴と一致する修復候補はありません。</p>
-      ) : null}
+      {candidates?.targets.length === 0 ? <p>{ja.repair.empty}</p> : null}
       {candidates?.targets.map((target) => (
         <label key={target.oldPath}>
-          {target.oldPath} の移動先
+          {ja.repair.destination(target.oldPath)}
           <select
-            aria-label={`${target.oldPath} の移動先`}
+            aria-label={ja.repair.destination(target.oldPath)}
             disabled={busy || !!notice}
             value={selected[target.oldPath] ?? ""}
             onChange={(event) => {
@@ -144,24 +137,26 @@ export function LinkRepairDialog({
               setPreview(null);
             }}
           >
-            <option value="">修復しない</option>
+            <option value="">{ja.repair.skip}</option>
             {target.candidates.map((candidate) => (
               <option key={candidate.path} value={candidate.path}>
                 {candidate.path}（
                 {candidate.evidence === "latest_retained_revision"
-                  ? "最後に保持した内容と一致"
+                  ? ja.repair.latestMatch
                   : candidate.evidence === "older_retained_revision"
-                    ? "過去に保持した内容と一致"
-                    : "両パスの履歴が一致・現在は変更あり"}
+                    ? ja.repair.historicalMatch
+                    : ja.repair.changedMatch}
                 ）
               </option>
             ))}
           </select>
           <small>
             {target.references
-              .map(
-                (reference) =>
-                  `${reference.sourcePath} (${reference.occurrences} 箇所)`,
+              .map((reference) =>
+                ja.repair.reference(
+                  reference.sourcePath,
+                  reference.occurrences,
+                ),
               )
               .join("、")}
           </small>
@@ -177,17 +172,19 @@ export function LinkRepairDialog({
         }
         onClick={() => void prepare()}
       >
-        修復をプレビュー
+        {ja.repair.preview}
       </button>
       {preview ? (
         <>
           <p>
-            {preview.files.length} ファイル・{preview.totalOccurrences}{" "}
-            箇所。確認の有効期限:{" "}
-            {new Date(preview.expiresAt).toLocaleString("ja-JP")}（最大5分）
+            {ja.repair.summary(
+              preview.files.length,
+              preview.totalOccurrences,
+              new Date(preview.expiresAt).toLocaleString("ja-JP"),
+            )}
           </p>
           <label>
-            差分を表示するファイル
+            {ja.search.comparisonFile}
             <select
               value={previewPath}
               disabled={busy}
@@ -204,8 +201,8 @@ export function LinkRepairDialog({
             <TextComparison
               before={file.before}
               current={file.after}
-              label="修復前と修復後の比較"
-              caption="修復前 / 確認後に保存する内容"
+              label={ja.repair.comparison}
+              caption={ja.repair.comparisonCaption}
             />
           ) : null}
           <button
@@ -213,12 +210,12 @@ export function LinkRepairDialog({
             disabled={busy || !!blockedReason}
             onClick={() => void apply()}
           >
-            確認したリンクを一括修復
+            {ja.repair.apply}
           </button>
         </>
       ) : null}
       <button type="button" disabled={busy} onClick={onClose}>
-        閉じる
+        {ja.common.close}
       </button>
     </dialog>
   );
