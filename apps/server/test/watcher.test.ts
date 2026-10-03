@@ -1,13 +1,25 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import {
   startVaultWatcher,
+  type VaultWatcher,
   type VaultWatcherOptions,
 } from "../src/change/watcher";
+import {
+  decodeEditableText,
+  encodeEditableText,
+} from "../src/domain/text-codec";
 import { Ledger, type RevisionRecord } from "../src/storage/ledger";
 import { VaultReader } from "../src/vault/vault-reader";
 
@@ -31,6 +43,180 @@ function withTimeout<T>(promise: Promise<T>): Promise<T> {
 }
 
 describe("Vault watcher", () => {
+  test("normalizes managed external Markdown after capturing raw history, preserving startup baselines and unsupported metadata", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-watcher-managed-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      now: () => new Date("2026-10-03T01:02:03.000Z"),
+    });
+    const source =
+      "---\r\ncreated_at: 2020-01-01\r\nupdated_at: 2020-01-02\r\n---\r\n# Original\r\nMixed newline\n";
+    const format = {
+      encoding: "utf-16le" as const,
+      bom: true,
+      newline: "crlf" as const,
+    };
+    const original = encodeEditableText(source, format);
+    await writeFile(join(vaultRoot, "note.md"), original);
+    let enqueueChange: ((absolute: string) => void) | undefined;
+    const backend = {
+      on: (event: string, listener: (absolute: string) => void) => {
+        if (event === "change") enqueueChange = listener;
+        return backend;
+      },
+      once: (event: string, listener: () => void) => {
+        if (event === "ready") queueMicrotask(listener);
+        return backend;
+      },
+      close: async () => {},
+    };
+    let watcher: VaultWatcher | undefined;
+    const start = () =>
+      startVaultWatcher({
+        vaultRoot,
+        ledger,
+        revisionStore: coordinator.revisionStore,
+        watchFactory: () => backend,
+        onRevision: (record: RevisionRecord) =>
+          coordinator.normalizeExternalRevision(record),
+      } as unknown as VaultWatcherOptions);
+    try {
+      watcher = await start();
+      expect(await readFile(join(vaultRoot, "note.md"))).toEqual(
+        Buffer.from(original),
+      );
+      await watcher.close();
+      const external = encodeEditableText(
+        source.replace("Original", "External"),
+        format,
+      );
+      await writeFile(join(vaultRoot, "note.md"), external);
+      const untouched = {
+        "invalid.md": "---\ncreated_at: [broken\nupdated_at: old\n---\nbody\n",
+        "unclosed.md": "---\ncreated_at: old\nupdated_at: old\nbody\n",
+        "missing.md": "---\ncreated_at: old\n---\nbody\n",
+        "plain.md": "body\n",
+        "plain.txt": "---\ncreated_at: old\nupdated_at: old\n---\nbody\n",
+      };
+      watcher = await start();
+      const normalized = decodeEditableText(
+        await readFile(join(vaultRoot, "note.md")),
+      );
+      expect(normalized).toMatchObject({ editable: true, ...format });
+      if (!normalized.editable) throw new Error("unsupported_result");
+      expect(normalized.text).toContain("created_at: 2020-01-01\r\n");
+      expect(normalized.text).toContain(
+        "updated_at: 2026-10-03T01:02:03.000Z\r\n",
+      );
+      expect(normalized.text).toEndWith("# External\r\nMixed newline\n");
+      const history = (await coordinator.listRevisions("note.md")).revisions;
+      expect(history).toHaveLength(3);
+      expect(history.every((entry) => entry.available)).toBe(true);
+      expect(history[0]).toMatchObject({
+        kind: "save",
+        actor: "external",
+        client: "watcher",
+      });
+      expect(history[1].revision).toBe(
+        createHash("sha256").update(external).digest("hex"),
+      );
+      const raw = await coordinator.openRevisionContent(
+        "note.md",
+        history[1].revision,
+      );
+      try {
+        expect(
+          Array.from(
+            new Uint8Array(await new Response(raw.stream()).arrayBuffer()),
+          ),
+        ).toEqual(Array.from(external));
+      } finally {
+        await raw.close();
+      }
+      for (const [path, text] of Object.entries(untouched)) {
+        await writeFile(join(vaultRoot, path), text);
+        enqueueChange?.(join(vaultRoot, path));
+      }
+      await watcher.close();
+      for (const [path, text] of Object.entries(untouched)) {
+        expect(await readFile(join(vaultRoot, path), "utf8")).toBe(text);
+      }
+      expect(ledger.revisionCount("note.md")).toBe(3);
+    } finally {
+      await watcher?.close();
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves a newer external edit when normalization reaches its guarded write", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-watcher-newer-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const old = "---\ncreated_at: old\nupdated_at: old\n---\nold body\n";
+    const newer = old.replace("old body", "newer body");
+    const coordinator = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+      writeFileTempSyncedBarrier: () =>
+        writeFile(join(vaultRoot, "note.md"), newer),
+    });
+    await writeFile(join(vaultRoot, "note.md"), old);
+    const initial = createHash("sha256").update(old).digest("hex");
+    ledger.recordExternalRevision(
+      "note.md",
+      initial,
+      new Date().toISOString(),
+      "baseline",
+    );
+    await coordinator.revisionStore.captureBytes(Buffer.from(old));
+    await writeFile(
+      join(vaultRoot, "note.md"),
+      old.replace("old body", "external body"),
+    );
+    const backend = {
+      on: () => backend,
+      once: (event: string, listener: () => void) => {
+        if (event === "ready") queueMicrotask(listener);
+        return backend;
+      },
+      close: async () => {},
+    };
+    let watcher: VaultWatcher | undefined;
+    try {
+      watcher = await startVaultWatcher({
+        vaultRoot,
+        ledger,
+        revisionStore: coordinator.revisionStore,
+        watchFactory: () => backend,
+        onRevision: (record: RevisionRecord) =>
+          coordinator.normalizeExternalRevision(record),
+      } as unknown as VaultWatcherOptions);
+      expect(await readFile(join(vaultRoot, "note.md"), "utf8")).toBe(newer);
+      await watcher.close();
+      expect(
+        ledger
+          .listOperations()
+          .some((operation) => operation.state === "conflict"),
+      ).toBe(true);
+    } finally {
+      await watcher?.close();
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("reconciles missed changes without notifications, deduplicates known revisions, and stops on close", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-watcher-scan-"));
     const vaultRoot = join(root, "vault");

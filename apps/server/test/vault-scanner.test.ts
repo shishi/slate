@@ -46,6 +46,22 @@ class PausingVaultReader extends VaultReader {
 }
 
 describe("VaultScanner", () => {
+  test("requests invalid-frontmatter repair for an unclosed opening delimiter", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-scanner-unclosed-"));
+    const source = "---\ncreated_at: old\nupdated_at: old\nbody\n";
+    await writeFile(join(root, "unclosed.md"), source);
+    try {
+      const scanner = new VaultScanner(new VaultReader(root));
+      await scanner.start();
+      expect(scanner.state.issues).toEqual([
+        { code: "invalid_frontmatter", path: "unclosed.md" },
+      ]);
+      expect(await readFile(join(root, "unclosed.md"), "utf8")).toBe(source);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("bounds work for a large malformed Markdown destination sequence", () => {
     const startedAt = performance.now();
 

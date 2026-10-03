@@ -53,7 +53,6 @@ const planned = [
   "full offline mutations",
   "multi-device merge",
   "single-writer tab coordination",
-  "external-change reconciliation",
   "timestamp repair",
   "local replica erase",
   "Remote MCP",
@@ -86,6 +85,7 @@ const unsupported = [
 ] as const;
 
 const availableWithLimitations = [
+  "external-change reconciliation",
   "frontmatter properties",
   "large text editing",
   "UTF-16 editing",
@@ -118,6 +118,33 @@ function capabilityLabels(region: HTMLElement): Array<string | null> {
 }
 
 describe("StatusPage", () => {
+  test("shows path-specific repair requests from existing scan issues", () => {
+    render(
+      <StatusPage
+        scan={{
+          status: "complete",
+          progress: { completed: 3, total: 3 },
+          issues: [
+            { code: "invalid_frontmatter", path: "broken.md" },
+            { code: "missing_timestamp", path: "missing.md" },
+            { code: "broken_wikilink", path: "links.md" },
+          ],
+          limitations: [],
+          orphanAssets: [],
+          orphanAnalysisComplete: true,
+        }}
+      />,
+    );
+    const requests = screen.getByRole("region", { name: "修復が必要" });
+    expect(within(requests).getByText(/broken.md/)).toHaveTextContent(
+      "YAML が不正です。内容を変更せず保持しています。修復してください。",
+    );
+    expect(within(requests).getByText(/missing.md/)).toHaveTextContent(
+      "管理日時が不足しています。推定値の確認付き修復が必要です。",
+    );
+    expect(within(requests).queryByText(/links.md/)).toBeNull();
+  });
+
   test("shows the exact ordered unique contract for all five status categories", () => {
     render(<StatusPage scan={null} />);
 

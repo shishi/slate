@@ -110,11 +110,12 @@ function comparePath(left: string, right: string): number {
 
 function frontmatterIssue(source: string): ScanIssueCode | undefined {
   const withoutBom = source.startsWith("\ufeff") ? source.slice(1) : source;
-  const match = withoutBom.match(
-    /^---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m,
-  );
-  if (!match) return "missing_timestamp";
-  const document = parseDocument(match[1]);
+  const opening = withoutBom.match(/^---[ \t]*(?:\r?\n|$)/);
+  if (!opening) return "missing_timestamp";
+  const remaining = withoutBom.slice(opening[0].length);
+  const closing = remaining.match(/^---[ \t]*(?:\r?\n|$)/m);
+  if (!closing || closing.index === undefined) return "invalid_frontmatter";
+  const document = parseDocument(remaining.slice(0, closing.index));
   if (document.errors.length > 0 || !isMap(document.contents)) {
     return "invalid_frontmatter";
   }

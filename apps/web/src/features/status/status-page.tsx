@@ -134,6 +134,11 @@ const available: readonly Capability[] = [
 
 const availableWithLimitations: readonly Capability[] = [
   {
+    label: "external-change reconciliation",
+    description:
+      "管理日時のある外部 Markdown 更新で updated_at を反映。不正な YAML と不足した日時は変更せず、スキャン結果で修復を要求する",
+  },
+  {
     label: "frontmatter properties",
     description:
       "ファイル単位のloss-aware編集。未対応のYAML値と自動管理日時は読み取り専用",
@@ -258,10 +263,6 @@ const planned: readonly Capability[] = [
     description: "同一端末の複数タブにおける編集権の調停",
   },
   {
-    label: "external-change reconciliation",
-    description: "外部 Markdown 変更時の管理日時反映",
-  },
-  {
     label: "timestamp repair",
     description: "不足した管理日時の推定と確認付き修復",
   },
@@ -366,6 +367,12 @@ function CapabilitySection({
 }
 
 export function StatusPage({ scan }: { scan: ScanStatusResponse | null }) {
+  const repairRequests =
+    scan?.issues.filter(
+      (issue) =>
+        issue.code === "invalid_frontmatter" ||
+        issue.code === "missing_timestamp",
+    ) ?? [];
   return (
     <section aria-labelledby="status-heading" className="status-page">
       <h2 id="status-heading">状態</h2>
@@ -378,6 +385,21 @@ export function StatusPage({ scan }: { scan: ScanStatusResponse | null }) {
         </>
       ) : (
         <p>スキャン状態を確認中</p>
+      )}
+      {repairRequests.length > 0 && (
+        <section aria-labelledby="status-repair-heading">
+          <h3 id="status-repair-heading">修復が必要</h3>
+          <ul>
+            {repairRequests.map((issue) => (
+              <li key={`${issue.path}:${issue.code}`}>
+                {issue.path} —{" "}
+                {issue.code === "invalid_frontmatter"
+                  ? "YAML が不正です。内容を変更せず保持しています。修復してください。"
+                  : "管理日時が不足しています。推定値の確認付き修復が必要です。"}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       <CapabilitySection
         capabilities={available}

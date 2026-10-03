@@ -28,7 +28,12 @@ import {
   encodeEditableText,
   type TextFormat,
 } from "../domain/text-codec";
-import type { Ledger, OperationKind, StoredOperation } from "../storage/ledger";
+import type {
+  Ledger,
+  OperationKind,
+  RevisionRecord,
+  StoredOperation,
+} from "../storage/ledger";
 import { RevisionStore } from "../storage/revision-store";
 import type { ReferenceSource } from "../vault/asset-references";
 import {
@@ -830,6 +835,61 @@ export class ChangeCoordinator {
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
     await this.mutationBarrier?.();
     return this.runMutation(() => this.saveTextLocked(input));
+  }
+
+  async normalizeExternalRevision(record: RevisionRecord): Promise<void> {
+    if (!isMarkdownPath(record.path)) return;
+    await this.runMutation(async () => {
+      try {
+        const current = await this.readEditable(record.path);
+        if (current.revision !== record.revision) return;
+        const frontmatter = splitFrontmatter(current.content);
+        if (!frontmatter) return;
+        const document = parseDocument(frontmatter.yaml);
+        if (
+          document.errors.length > 0 ||
+          !isMap(document.contents) ||
+          !document.has("created_at") ||
+          !document.has("updated_at")
+        )
+          return;
+        const input: SaveTextInput = {
+          operationId: `external-timestamp-${randomUUID()}`,
+          path: record.path,
+          baseRevision: record.revision,
+          content: current.content,
+          actor: "external",
+          client: "watcher",
+        };
+        const observedAt = this.now();
+        const managed = applyManagedTimestamps(
+          current.content,
+          observedAt,
+          current.format.newline,
+        );
+        await this.writeFileChange({
+          input,
+          kind: "save",
+          path: record.path,
+          baseRevision: record.revision,
+          bytes: encodeEditableText(managed.content, current.format),
+          content: managed.content,
+          warnings: [],
+          observedAt,
+          requestFingerprint: requestFingerprint({ kind: "save", input }),
+        });
+      } catch (error) {
+        if (
+          error instanceof ChangeError &&
+          (error.code === "revision_conflict" ||
+            error.code === "unsupported_encoding" ||
+            error.code === "invalid_vault_path" ||
+            error.code === "vault_path_not_found")
+        )
+          return;
+        throw error;
+      }
+    });
   }
 
   async listRevisions(path: string) {

@@ -11,7 +11,7 @@ export type VaultWatcherOptions = {
   revisionStore?: RevisionStore;
   onError?: (error: unknown) => void;
   now?: () => Date;
-  onRevision?: (record: RevisionRecord) => void;
+  onRevision?: (record: RevisionRecord) => void | Promise<void>;
   reconciliationIntervalMs?: number;
   watchFactory?: (
     path: string,
@@ -129,6 +129,7 @@ export class VaultWatcher {
       try {
         await this.recordExternalRevision(
           resolve(this.options.vaultRoot, entry.path),
+          initial,
         );
       } catch (error) {
         if (initial) throw error;
@@ -137,7 +138,10 @@ export class VaultWatcher {
     }
   }
 
-  private async recordExternalRevision(absolute: string): Promise<void> {
+  private async recordExternalRevision(
+    absolute: string,
+    initial = false,
+  ): Promise<void> {
     const path = relative(this.options.vaultRoot, resolve(absolute))
       .split(sep)
       .join("/");
@@ -157,12 +161,23 @@ export class VaultWatcher {
     }
     try {
       const { revision } = content;
+      const latest = this.options.ledger.latestRevision(path);
       if (
         this.options.ledger.knowsRevision(path, revision) &&
         (!this.options.revisionStore ||
           (await this.options.revisionStore.has(revision)))
-      )
+      ) {
+        if (
+          initial &&
+          latest?.revision === revision &&
+          latest.actor === "external" &&
+          latest.client === "watcher" &&
+          this.options.ledger.getOperation(latest.operationId)?.kind ===
+            "external"
+        )
+          await this.options.onRevision?.(latest);
         return;
+      }
       await this.options.revisionStore?.captureStream(
         revision,
         content.stream(),
@@ -171,8 +186,10 @@ export class VaultWatcher {
         path,
         revision,
         this.options.now().toISOString(),
+        initial && !latest ? "baseline" : "watcher",
       );
-      if (record) this.options.onRevision?.(record);
+      if (record && (!initial || latest))
+        await this.options.onRevision?.(record);
     } finally {
       await content.close();
     }
