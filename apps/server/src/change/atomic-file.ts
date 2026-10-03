@@ -12,6 +12,7 @@ import {
   symlink,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import type { CopySnapshotEntry } from "../../../../shared/directory-content";
 import { VaultError } from "../domain/errors";
 import { readSymlinkEntry } from "../domain/symlink-entry";
 
@@ -588,52 +589,90 @@ export async function copyEntryDurable(
   destination: string,
   onRootOwned: () => Promise<void> | void = () => {},
   options: {
+    snapshot?: readonly CopySnapshotEntry[];
     transformFile?: (input: {
       read: () => Promise<Uint8Array>;
       relativePath: string;
     }) => Promise<Uint8Array | undefined>;
   } = {},
-): Promise<{ treeRevision?: string }> {
+): Promise<{ treeRevision?: string; revision?: string }> {
   const copiedEntries: DirectoryTreeSnapshotEntry[] = [];
-  const rootIsDirectory = (await lstat(source)).isDirectory();
+  const snapshot = options.snapshot
+    ? new Map(options.snapshot.map((entry) => [entry.path, entry]))
+    : undefined;
+  const snapshotChildren = new Map<string, string[]>();
+  for (const entry of options.snapshot ?? []) {
+    if (!entry.path) continue;
+    const parent = dirname(entry.path) === "." ? "" : dirname(entry.path);
+    const children = snapshotChildren.get(parent) ?? [];
+    children.push(basename(entry.path));
+    snapshotChildren.set(parent, children);
+  }
+  const rootIsDirectory = snapshot
+    ? snapshot.get("")?.kind === "directory"
+    : (await lstat(source)).isDirectory();
+  let rootRevision: string | undefined;
   const copy = async (
     currentSource: string,
     currentDestination: string,
     root: boolean,
     relativePath: string,
   ): Promise<void> => {
-    const status = await lstat(currentSource);
-    if (status.isSymbolicLink()) {
-      const entry = await readSymlinkEntry(currentSource);
-      await symlink(entry.targetBytes, currentDestination);
+    const frozen = snapshot?.get(relativePath);
+    const status = snapshot ? undefined : await lstat(currentSource);
+    const kind =
+      frozen?.kind ??
+      (status?.isSymbolicLink()
+        ? "symlink"
+        : status?.isFile()
+          ? "file"
+          : status?.isDirectory()
+            ? "directory"
+            : undefined);
+    if (kind === "symlink") {
+      const targetBytes =
+        frozen?.kind === "symlink"
+          ? frozen.targetBase64 !== undefined
+            ? Buffer.from(frozen.targetBase64, "base64")
+            : Buffer.from(frozen.target)
+          : (await readSymlinkEntry(currentSource)).targetBytes;
+      const revision = createHash("sha256")
+        .update(Buffer.concat([Buffer.from("symlink\0"), targetBytes]))
+        .digest("hex");
+      await symlink(targetBytes, currentDestination);
       if (root) await onRootOwned();
-      if (relativePath)
-        copiedEntries.push([relativePath, "symlink", entry.revision]);
+      if (relativePath) copiedEntries.push([relativePath, "symlink", revision]);
+      else rootRevision = revision;
       await syncDirectory(dirname(currentDestination));
       return;
     }
-    if (status.isFile()) {
+    if (kind === "file") {
       const contentHash = createHash("sha256");
-      const sourceHandle = await open(
-        currentSource,
-        constants.O_RDONLY | constants.O_NOFOLLOW,
-      );
+      const sourceHandle = snapshot
+        ? undefined
+        : await open(currentSource, constants.O_RDONLY | constants.O_NOFOLLOW);
       let destinationHandle: Awaited<ReturnType<typeof open>> | undefined;
       try {
-        const transformed = await options.transformFile?.({
-          read: async () => new Uint8Array(await sourceHandle.readFile()),
-          relativePath,
-        });
+        const transformed =
+          frozen?.kind === "file"
+            ? Buffer.from(frozen.contentBase64, "base64")
+            : sourceHandle
+              ? await options.transformFile?.({
+                  read: async () =>
+                    new Uint8Array(await sourceHandle.readFile()),
+                  relativePath,
+                })
+              : undefined;
         destinationHandle = await open(
           currentDestination,
           constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
-          status.mode & 0o777,
+          (status?.mode ?? 0o600) & 0o777,
         );
         if (root) await onRootOwned();
         if (transformed) {
           await destinationHandle.writeFile(transformed);
           contentHash.update(transformed);
-        } else {
+        } else if (sourceHandle) {
           const buffer = new Uint8Array(64 * 1024);
           let position = 0;
           while (true) {
@@ -661,24 +700,28 @@ export async function copyEntryDurable(
         await destinationHandle.sync();
         if (relativePath) {
           copiedEntries.push([relativePath, "file", contentHash.digest("hex")]);
-        }
+        } else rootRevision = contentHash.digest("hex");
       } finally {
         await destinationHandle?.close().catch(() => {});
-        await sourceHandle.close().catch(() => {});
+        await sourceHandle?.close().catch(() => {});
       }
       await syncDirectory(dirname(currentDestination));
       return;
     }
-    if (!status.isDirectory()) {
+    if (kind !== "directory") {
       throw new CopyEntryError();
     }
     if (relativePath) copiedEntries.push([relativePath, "directory"]);
-    const stableSource = await openStableDirectory(currentSource);
+    const stableSource = snapshot
+      ? undefined
+      : await openStableDirectory(currentSource);
     let stableDestination:
       | Awaited<ReturnType<typeof openStableDirectory>>
       | undefined;
     try {
-      await mkdir(currentDestination, { mode: status.mode & 0o777 });
+      await mkdir(currentDestination, {
+        mode: (status?.mode ?? 0o700) & 0o777,
+      });
       await syncDirectory(dirname(currentDestination));
       stableDestination = await openStableDirectory(currentDestination);
       if (root) await onRootOwned();
@@ -692,11 +735,13 @@ export async function copyEntryDurable(
       }
       if (stableDestination.handle) await stableDestination.handle.sync();
       else await syncDirectory(dirname(currentDestination));
-      const entries = await readdir(stableSource.path);
+      const entries = snapshot
+        ? (snapshotChildren.get(relativePath) ?? [])
+        : await readdir(stableSource?.path ?? currentSource);
       entries.sort((left, right) => left.localeCompare(right));
       for (const entry of entries) {
         await copy(
-          join(stableSource.path, entry),
+          join(stableSource?.path ?? currentSource, entry),
           join(stableDestination.path, entry),
           false,
           relativePath ? `${relativePath}/${entry}` : entry,
@@ -705,7 +750,11 @@ export async function copyEntryDurable(
       if (stableDestination.handle) await stableDestination.handle.sync();
       else await syncDirectory(currentDestination);
       if (
-        !(await directoryStillMatches(currentSource, stableSource.identity)) ||
+        (stableSource &&
+          !(await directoryStillMatches(
+            currentSource,
+            stableSource.identity,
+          ))) ||
         !(await directoryStillMatches(
           currentDestination,
           stableDestination.identity,
@@ -715,7 +764,7 @@ export async function copyEntryDurable(
       }
     } finally {
       await stableDestination?.handle?.close().catch(() => {});
-      await stableSource.handle?.close().catch(() => {});
+      await stableSource?.handle?.close().catch(() => {});
     }
   };
 
@@ -746,7 +795,7 @@ export async function copyEntryDurable(
           .update(JSON.stringify(copiedEntries))
           .digest("hex"),
       }
-    : {};
+    : { revision: rootRevision };
 }
 
 export type DirectoryTreeSnapshotEntry = readonly [

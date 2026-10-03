@@ -840,6 +840,109 @@ async function snapshotVault(
 }
 
 describe("ChangeCoordinator", () => {
+  test("rejects snapshot children beneath a link before writing through the copy API", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      const outside = join(dirname(vaultRoot), "outside-snapshot");
+      await mkdir(outside);
+      await writeFile(join(vaultRoot, "source.txt"), "source survives\n");
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { coordinator },
+      );
+      const response = await app.request("/api/v1/operations/duplicate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...audit,
+          operationId: "forged-copy",
+          sourcePath: "source.txt",
+          destinationPath: "copy",
+          snapshot: [
+            { path: "", kind: "directory" },
+            { path: "alias", kind: "symlink", target: outside },
+            {
+              path: "alias/written.txt",
+              kind: "file",
+              contentBase64: Buffer.from("must not escape").toString("base64"),
+            },
+          ],
+        }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        code: "invalid_vault_path",
+      });
+      expect(await readdir(outside)).toEqual([]);
+      expect(await readdir(vaultRoot)).toEqual(["source.txt"]);
+    });
+  });
+  test.each([false, true])(
+    "copies offline snapshots with folders and links, batch=%s",
+    async (batch) => {
+      await withCoordinator(async ({ coordinator, vaultRoot }) => {
+        const outside = join(dirname(vaultRoot), "outside-copy.md");
+        await writeFile(outside, "outside survives\n");
+        const content = Buffer.from([0xfe, 0xff, 0, 65]);
+        const items = [
+          {
+            sourcePath: "offline-source",
+            destinationPath: "copied-folder",
+            snapshot: [
+              { path: "", kind: "directory" },
+              { path: "empty", kind: "directory" },
+              {
+                path: "raw.html",
+                kind: "file",
+                contentBase64: content.toString("base64"),
+              },
+              { path: "outside.md", kind: "symlink", target: outside },
+            ],
+          },
+          {
+            sourcePath: "offline-link",
+            destinationPath: "copied-link",
+            snapshot: [{ path: "", kind: "symlink", target: outside }],
+          },
+        ] as const;
+        const result = batch
+          ? await coordinator.duplicateEntries({
+              ...audit,
+              operationId: "offline-copy",
+              items: [...items],
+            })
+          : await coordinator.duplicateEntry({
+              ...audit,
+              operationId: "offline-copy",
+              ...items[0],
+            });
+        expect(
+          await readFile(join(vaultRoot, "copied-folder/raw.html")),
+        ).toEqual(content);
+        expect(await readdir(join(vaultRoot, "copied-folder/empty"))).toEqual(
+          [],
+        );
+        expect(
+          await readlink(join(vaultRoot, "copied-folder/outside.md")),
+        ).toBe(outside);
+        if (batch)
+          expect(await readlink(join(vaultRoot, "copied-link"))).toBe(outside);
+        await coordinator.undoOperation({
+          ...audit,
+          operationId: "undo-offline-copy",
+          targetOperationId: result.operationId,
+        });
+        expect(await readdir(vaultRoot)).toEqual([]);
+        expect(await Bun.file(outside).text()).toBe("outside survives\n");
+      });
+    },
+  );
   test("rejects a state root inside the Vault", async () => {
     await withCoordinator(async ({ vaultRoot }) => {
       expect(() =>

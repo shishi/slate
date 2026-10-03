@@ -122,6 +122,205 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each([false, true])(
+    "copies offline folders with files and links through reload, collision=%s",
+    async (collision) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const content = new Uint8Array([0, 255, 12]);
+      for (const [path, entryType] of [
+        ["folder", "directory"],
+        ["folder/empty", "directory"],
+        ["folder/data.bin", "file"],
+        ["folder/link.md", "symlink"],
+      ] as const)
+        await database.put("replica", {
+          path,
+          entryType,
+          kind: entryType === "file" ? "binary" : "metadata",
+          revision:
+            entryType === "symlink"
+              ? createHash("sha256")
+                  .update("symlink\0../../outside.md")
+                  .digest("hex")
+              : "source-revision",
+          synced: true,
+          size: entryType === "file" ? content.length : 0,
+          lastAccessed: 1,
+          onlineOnly: false,
+          ...(entryType === "symlink"
+            ? { linkTarget: "../../outside.md" }
+            : {}),
+        });
+      await vault.write("folder/data.bin", content);
+      const textFormat = {
+        encoding: "utf-16le",
+        bom: true,
+        newline: "crlf",
+      } as const;
+      const text = "<p>snapshot\r\ncontent</p>\r\n";
+      const raw = encodeEditableText(text, textFormat);
+      await database.put("replica", {
+        path: "folder/z.html",
+        kind: "html",
+        entryType: "file",
+        revision: "source-text",
+        size: raw.length,
+        textFormat,
+        lastAccessed: 1,
+        synced: true,
+        onlineOnly: false,
+      });
+      await vault.write("folder/z.html", new TextEncoder().encode(text));
+      let online = false;
+      const duplicateEntry = vi.fn(
+        async (request: Parameters<BrowserApi["duplicateEntry"]>[0]) => {
+          expect(request.snapshot).toEqual([
+            { path: "", kind: "directory" },
+            {
+              path: "data.bin",
+              kind: "file",
+              contentBase64: Buffer.from(content).toString("base64"),
+            },
+            { path: "empty", kind: "directory" },
+            { path: "link.md", kind: "symlink", target: "../../outside.md" },
+            {
+              path: "z.html",
+              kind: "file",
+              contentBase64: Buffer.from(raw).toString("base64"),
+            },
+          ]);
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          if (collision) throw new ApiError(409, "destination_exists");
+          return {
+            operationId: request.operationId,
+            kind: "duplicate" as const,
+            path: request.destinationPath,
+            revision: "copied-tree",
+            warnings: [],
+            replayed: false,
+          };
+        },
+      );
+      const saveText = vi.fn(
+        async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          expect(request.baseRevision).toBe(
+            createHash("sha256").update(raw).digest("hex"),
+          );
+          return {
+            operationId: request.operationId,
+            kind: "save" as const,
+            path: request.path,
+            revision: "edited-revision",
+            content: request.content,
+            warnings: [],
+            replayed: false,
+          };
+        },
+      );
+      const remote = { duplicateEntry, saveText } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect(
+        await api.duplicateEntry({
+          operationId: "folder-copy",
+          actor: "user",
+          client: "web",
+          sourcePath: "folder",
+          destinationPath: "folder copy",
+        }),
+      ).toMatchObject({ kind: "duplicate", queued: true });
+      expect(await vault.read("folder copy/data.bin")).toEqual(content);
+      expect(await api.readFile("folder copy/link.md")).toMatchObject({
+        kind: "symlink",
+        linkTarget: "../../outside.md",
+      });
+      if (!collision) {
+        const editing = await api.readEditingFile?.("folder copy/z.html");
+        if (editing?.kind !== "text")
+          throw new Error("copied text is not editable");
+        await api.saveText({
+          operationId: "edit-copy",
+          actor: "user",
+          client: "web",
+          path: "folder copy/z.html",
+          baseRevision: editing.revision,
+          content: "<p>edited before reconnect</p>\r\n",
+        });
+      }
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.delete("folder copy/data.bin");
+      vault.files.delete("folder copy/z.html");
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      await engine.initialize();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect(await vault.read("folder copy/data.bin")).toEqual(content);
+      expect(await database.get("replica", "folder copy/empty")).toMatchObject({
+        entryType: "directory",
+      });
+      duplicateEntry.mockClear();
+      online = true;
+      await engine.synchronize();
+      expect(duplicateEntry).toHaveBeenCalledOnce();
+      if (collision) {
+        expect(engine.state.status).toBe("save_error");
+        expect(await database.count("pendingOperations")).toBe(1);
+        expect(
+          await api.undoOperation({
+            operationId: "cancel-copy",
+            actor: "user",
+            client: "web",
+            targetOperationId: "folder-copy",
+          }),
+        ).toMatchObject({ kind: "undo" });
+        expect(await database.get("replica", "folder copy")).toBeUndefined();
+        expect(await vault.read("folder copy/data.bin")).toBeUndefined();
+        expect(await vault.read("folder/data.bin")).toEqual(content);
+      } else {
+        expect(await database.count("pendingOperations")).toBe(0);
+        expect(saveText).toHaveBeenCalledOnce();
+        expect(await vault.read("folder copy/z.html")).toEqual(
+          new TextEncoder().encode("<p>edited before reconnect</p>\r\n"),
+        );
+        expect(
+          await database.get("replica", "folder copy/z.html"),
+        ).toMatchObject({ textFormat, revision: "edited-revision" });
+        expect(engine.state.confirmedUploadBatch).toMatchObject({
+          operationId: "folder-copy",
+          paths: ["folder copy"],
+          copy: "single",
+        });
+        expect(
+          await database.get("replica", "folder copy/link.md"),
+        ).toMatchObject({ entryType: "symlink", synced: true });
+      }
+    },
+  );
   test.each([
     [false, false],
     [false, true],

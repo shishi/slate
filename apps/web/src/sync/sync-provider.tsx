@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import {
+  type CopySnapshotEntry,
   DIRECTORY_CONTENT_REVISION_PREFIX,
   type DirectoryContentEntry,
   serializeDirectoryContent,
@@ -18,10 +19,7 @@ import {
   normalizeNewlines,
 } from "../../../../shared/frontmatter";
 import type { PropertyTypes } from "../../../../shared/property-types";
-import {
-  encodeEditableText,
-  type TextFormat,
-} from "../../../../shared/text-codec";
+import { encodeEditableText } from "../../../../shared/text-codec";
 import {
   compareSearchResults,
   MAX_SEARCH_RESULTS,
@@ -602,6 +600,14 @@ export class BrowserSyncTransport implements SyncTransport {
           size: entry.size ?? 0,
           entryType: "symlink",
           linkTarget: entry.linkTarget,
+          ...(entry.linkTargetBase64
+            ? {
+                linkTargetBytes: Uint8Array.from(
+                  atob(entry.linkTargetBase64),
+                  (character) => character.charCodeAt(0),
+                ),
+              }
+            : {}),
           hidden: entry.hidden,
           updatedAt: entry.updatedAt,
         });
@@ -664,82 +670,142 @@ export class BrowserSyncTransport implements SyncTransport {
   ): Promise<SaveResult> {
     let result: OperationResult;
     try {
-      result = operation.trash
-        ? operation.trash.batch
-          ? await this.api.trashEntries({
-              operationId: operation.operationId,
-              actor: operation.trash.actor,
-              client: operation.trash.client,
-              items: (operation.trash.roots ?? operation.trash.items).map(
-                ({ path, baseRevision }) => ({
-                  path,
-                  baseRevision:
-                    operation.trash?.items.find((item) => item.path === path)
-                      ?.confirmed?.revision ?? baseRevision,
-                }),
-              ),
-            })
-          : await this.api.trashEntry({
-              operationId: operation.operationId,
-              actor: operation.trash.actor,
-              client: operation.trash.client,
-              path: operation.path,
-              baseRevision:
-                operation.trash.items[0]?.confirmed?.revision ??
-                operation.trash.items[0]?.baseRevision,
-            })
-        : operation.upload?.files
-          ? ((await this.api.uploadFiles?.({
-              operationId: operation.operationId,
-              actor: operation.upload.actor,
-              client: operation.upload.client,
-              parentPath: operation.path.split("/").slice(0, -1).join("/"),
-              exactPath: true,
-              files: operation.upload.files.map(
-                (file) =>
-                  new File(
-                    [Uint8Array.from(file.content).buffer],
-                    file.path.split("/").at(-1) ?? "",
-                    { type: file.mediaType },
-                  ),
-              ),
-            })) as OperationResult)
-          : operation.upload
-            ? ((await this.api.uploadFile?.({
+      if (operation.upload?.copyItems && operation.upload.files) {
+        const files = operation.upload.files;
+        const items = operation.upload.copyItems.map((item) => ({
+          ...item,
+          snapshot: files
+            .filter(
+              (file) =>
+                file.path === item.destinationPath ||
+                file.path.startsWith(`${item.destinationPath}/`),
+            )
+            .map((file): CopySnapshotEntry => {
+              const path =
+                file.path === item.destinationPath
+                  ? ""
+                  : file.path.slice(item.destinationPath.length + 1);
+              if (file.entryType === "directory")
+                return { path, kind: "directory" };
+              if (file.entryType === "symlink") {
+                const target = encoder.encode(file.linkTarget ?? "");
+                if (
+                  target.length === file.content.length &&
+                  target.every((byte, index) => byte === file.content[index])
+                )
+                  return {
+                    path,
+                    kind: "symlink",
+                    target: file.linkTarget ?? "",
+                  };
+              }
+
+              let binary = "";
+              for (let offset = 0; offset < file.content.length; offset += 8192)
+                binary += String.fromCharCode(
+                  ...file.content.subarray(offset, offset + 8192),
+                );
+              return file.entryType === "symlink"
+                ? {
+                    path,
+                    kind: "symlink",
+                    target: file.linkTarget ?? "",
+                    targetBase64: btoa(binary),
+                  }
+                : { path, kind: "file", contentBase64: btoa(binary) };
+            }),
+        }));
+        const audit = {
+          operationId: operation.operationId,
+          actor: operation.upload.actor,
+          client: operation.upload.client,
+        };
+        result =
+          operation.upload.copy === "batch"
+            ? await this.api.duplicateEntries({ ...audit, items })
+            : await this.api.duplicateEntry({ ...audit, ...items[0] });
+      } else
+        result = operation.trash
+          ? operation.trash.batch
+            ? await this.api.trashEntries({
+                operationId: operation.operationId,
+                actor: operation.trash.actor,
+                client: operation.trash.client,
+                items: (operation.trash.roots ?? operation.trash.items).map(
+                  ({ path, baseRevision }) => ({
+                    path,
+                    baseRevision:
+                      operation.trash?.items.find((item) => item.path === path)
+                        ?.confirmed?.revision ?? baseRevision,
+                  }),
+                ),
+              })
+            : await this.api.trashEntry({
+                operationId: operation.operationId,
+                actor: operation.trash.actor,
+                client: operation.trash.client,
+                path: operation.path,
+                baseRevision:
+                  operation.trash.items[0]?.confirmed?.revision ??
+                  operation.trash.items[0]?.baseRevision,
+              })
+          : operation.upload?.files
+            ? ((await this.api.uploadFiles?.({
                 operationId: operation.operationId,
                 actor: operation.upload.actor,
                 client: operation.upload.client,
-                path: operation.path,
-                exactPath: "true",
-                content: new Blob([
-                  Uint8Array.from(operation.upload.content).buffer,
-                ]),
+                parentPath: operation.path.split("/").slice(0, -1).join("/"),
+                exactPath: true,
+                files: operation.upload.files.map(
+                  (file) =>
+                    new File(
+                      [Uint8Array.from(file.content).buffer],
+                      file.path.split("/").at(-1) ?? "",
+                      { type: file.mediaType },
+                    ),
+                ),
               })) as OperationResult)
-            : operation.createDirectory
-              ? await this.api.createDirectory({
+            : operation.upload
+              ? ((await this.api.uploadFile?.({
                   operationId: operation.operationId,
-                  ...operation.createDirectory,
+                  actor: operation.upload.actor,
+                  client: operation.upload.client,
                   path: operation.path,
-                })
-              : operation.createFile
-                ? await this.api.createFile({
+                  exactPath: "true",
+                  content: new Blob([
+                    Uint8Array.from(operation.upload.content).buffer,
+                  ]),
+                })) as OperationResult)
+              : operation.createDirectory
+                ? await this.api.createDirectory({
                     operationId: operation.operationId,
-                    ...operation.createFile,
+                    ...operation.createDirectory,
                     path: operation.path,
-                    content: operation.content,
                   })
-                : await this.api.saveText({
-                    operationId: operation.operationId,
-                    actor: "user",
-                    client: "slate-web",
-                    path: operation.path,
-                    baseRevision: operation.baseRevision,
-                    content: operation.content,
-                    ...(operation.autoMerge !== undefined
-                      ? { autoMerge: operation.autoMerge }
-                      : {}),
-                  });
+                : operation.createFile
+                  ? await this.api.createFile({
+                      operationId: operation.operationId,
+                      ...operation.createFile,
+                      path: operation.path,
+                      content: operation.content,
+                    })
+                  : await this.api.saveText({
+                      operationId: operation.operationId,
+                      actor: "user",
+                      client: "slate-web",
+                      path: operation.path,
+                      baseRevision: operation.baseRevision,
+                      content: operation.content,
+                      ...(operation.autoMerge !== undefined
+                        ? { autoMerge: operation.autoMerge }
+                        : {}),
+                    });
     } catch (error) {
+      if (operation.upload?.copyItems) {
+        if (error instanceof ApiError && error.code === "destination_exists")
+          return { status: "copy_rejected" };
+        return transportFailure(error);
+      }
       if (operation.trash) {
         if (
           !(
@@ -907,6 +973,46 @@ export class BrowserSyncTransport implements SyncTransport {
         revision: result.revision ?? result.trashedEntries?.[0]?.revision ?? "",
       };
     }
+    if (operation.upload?.copyItems && operation.upload.files) {
+      const roots = operation.upload.copyItems;
+      if (
+        result.operationId !== operation.operationId ||
+        result.path !== roots[0]?.destinationPath ||
+        result.kind !==
+          (operation.upload.copy === "batch"
+            ? "batch_duplicate"
+            : "duplicate") ||
+        (operation.upload.copy === "batch" &&
+          (result.duplicatedEntries?.length !== roots.length ||
+            !roots.every(
+              (item, index) =>
+                result.duplicatedEntries?.[index]?.destinationPath ===
+                item.destinationPath,
+            )))
+      )
+        return { status: "failed", kind: "protocol" };
+      const uploadedEntries = await Promise.all(
+        operation.upload.files.map(async (file) => ({
+          path: file.path,
+          revision:
+            file.entryType === "directory"
+              ? "directory"
+              : await sha256Digest(
+                  file.entryType === "symlink"
+                    ? new Uint8Array([
+                        ...encoder.encode("symlink\0"),
+                        ...file.content,
+                      ])
+                    : file.content,
+                ),
+        })),
+      );
+      return {
+        status: "saved",
+        revision: result.revision ?? uploadedEntries[0]?.revision ?? "",
+        uploadedEntries,
+      };
+    }
     if (operation.upload?.files) {
       const first = result.uploadedEntries?.[0];
       if (
@@ -1049,6 +1155,14 @@ async function cacheTree(
         onlineOnly: false,
         entryType: "symlink",
         linkTarget: entry.linkTarget,
+        ...(entry.linkTargetBase64
+          ? {
+              linkTargetBytes: Uint8Array.from(
+                atob(entry.linkTargetBase64),
+                (character) => character.charCodeAt(0),
+              ),
+            }
+          : {}),
         hidden: entry.hidden,
         updatedAt: entry.updatedAt,
       });
@@ -1619,7 +1733,19 @@ async function cacheFile(
       ? { cacheExclusion: current.cacheExclusion }
       : {}),
     entryType: file.kind === "symlink" ? "symlink" : "file",
-    ...(file.kind === "symlink" ? { linkTarget: file.linkTarget } : {}),
+    ...(file.kind === "symlink"
+      ? {
+          linkTarget: file.linkTarget,
+          ...(file.linkTargetBase64
+            ? {
+                linkTargetBytes: Uint8Array.from(
+                  atob(file.linkTargetBase64),
+                  (character) => character.charCodeAt(0),
+                ),
+              }
+            : {}),
+        }
+      : {}),
     ...(file.kind === "binary" ? { mediaType: file.mediaType } : {}),
     ...(file.kind === "text" &&
     file.encoding &&
@@ -1772,6 +1898,13 @@ export function createOfflineApi(
     const uploadFile = pending?.upload?.files?.find(
       (file) => file.path === path,
     );
+    if (uploadFile?.entryType === "symlink")
+      return {
+        kind: "symlink" as const,
+        linkTarget: uploadFile.linkTarget ?? "",
+        revision: pending?.baseRevision ?? "",
+        size: uploadFile.content.byteLength,
+      };
     if (pending?.upload && !uploadFile?.textFormat)
       return {
         kind: "binary" as const,
@@ -1911,7 +2044,10 @@ export function createOfflineApi(
       const parent = segments.slice(0, -1).join("/");
       if (
         parent &&
-        (await database.get("replica", parent))?.entryType !== "directory"
+        (await database.get("replica", parent))?.entryType !== "directory" &&
+        !upload?.files?.some(
+          (file) => file.path === parent && file.entryType === "directory",
+        )
       )
         throw new Error("offline_parent_unavailable");
     }
@@ -1956,12 +2092,10 @@ export function createOfflineApi(
       const occupied = new Set(
         replicas.map((entry) => entry.path.toLocaleLowerCase("en-US")),
       );
-      const files: Array<{
-        path: string;
-        content: Uint8Array;
-        mediaType: string;
-        textFormat?: TextFormat;
-      }> = [];
+      const files: NonNullable<
+        NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>["files"]
+      > = [];
+      let structural = false;
       const pending = await database.getAll("pendingOperations");
       const conflicts = await database.getAll("conflicts");
       const warnings = new Set<"invalid_frontmatter">();
@@ -1971,68 +2105,110 @@ export function createOfflineApi(
         .join("/");
       let size = 0;
       for (const item of items) {
-        const replica = replicas.find(
-          (entry) => entry.path === item.sourcePath,
-        );
+        const root = replicas.find((entry) => entry.path === item.sourcePath);
         if (
-          replica?.entryType !== "file" ||
-          replica.onlineOnly ||
-          !["text", "html", "binary", "other"].includes(replica.kind) ||
-          item.destinationPath.split("/").slice(0, -1).join("/") !== parent
+          !root ||
+          item.destinationPath === item.sourcePath ||
+          (root.entryType === "directory" &&
+            item.destinationPath.startsWith(`${item.sourcePath}/`))
         )
+          throw new Error("invalid_vault_path");
+        if (item.destinationPath.split("/").slice(0, -1).join("/") !== parent)
           throw new Error("offline_copy_unavailable");
-        const key = item.destinationPath.toLocaleLowerCase("en-US");
-        if (occupied.has(key)) throw new Error("vault_path_already_exists");
-        occupied.add(key);
-        if (size + replica.size > 50 * 1024 * 1024)
-          throw new Error("file_too_large");
-        let content = await vault.read(item.sourcePath);
-        if (!content) throw new Error("offline_file_unavailable");
-        if (replica.kind === "text" || replica.kind === "html") {
-          if (!replica.textFormat) throw new Error("offline_copy_unavailable");
-          const draft = await database.get("drafts", item.sourcePath);
-          const save = pending
-            .filter(
-              (operation) =>
-                !operation.upload &&
-                !operation.trash &&
-                operation.path === item.sourcePath,
-            )
-            .sort(byCreatedAt)
-            .at(-1);
-          const conflict = conflicts.find(
-            (entry) => entry.path === item.sourcePath,
-          );
-          let value =
-            draft && (!save || draft.updatedAt >= save.createdAt)
-              ? draft.content
-              : (save?.content ??
-                (conflict?.upload
-                  ? new TextDecoder(replica.textFormat.encoding).decode(
-                      conflict.upload.content,
-                    )
-                  : (conflict?.localValue ?? decoder.decode(content))));
-          if (/\.(md|markdown)$/i.test(item.sourcePath)) {
-            const duplicated = duplicateMarkdown(
-              normalizeNewlines(value, replica.textFormat.newline),
-              new Date(),
-              replica.textFormat.newline,
+        const entries = [
+          root,
+          ...(root.entryType === "directory"
+            ? replicas
+                .filter((entry) => entry.path.startsWith(`${root.path}/`))
+                .sort((left, right) => left.path.localeCompare(right.path))
+            : []),
+        ];
+        structural ||= root.entryType !== "file";
+        for (const replica of entries) {
+          const destinationPath = `${item.destinationPath}${replica.path.slice(item.sourcePath.length)}`;
+          const metadata = replica.entryType === "directory";
+          const symlink =
+            replica.entryType === "symlink" && replica.linkTarget !== undefined;
+          if (
+            replica.onlineOnly ||
+            (!metadata &&
+              !symlink &&
+              (replica.entryType !== "file" ||
+                !["text", "html", "binary", "other"].includes(replica.kind)))
+          )
+            throw new Error("offline_copy_unavailable");
+          const key = destinationPath.toLocaleLowerCase("en-US");
+          if (occupied.has(key)) throw new Error("vault_path_already_exists");
+          occupied.add(key);
+          if (size + replica.size > 50 * 1024 * 1024)
+            throw new Error("file_too_large");
+          let content = metadata
+            ? new Uint8Array()
+            : symlink
+              ? (replica.linkTargetBytes ?? encoder.encode(replica.linkTarget))
+              : await vault.read(replica.path);
+          if (!content) throw new Error("offline_file_unavailable");
+          if (
+            symlink &&
+            !replica.revision.startsWith("local-upload:") &&
+            (await sha256Digest(
+              new Uint8Array([...encoder.encode("symlink\0"), ...content]),
+            )) !== replica.revision
+          )
+            throw new Error("offline_copy_unavailable");
+          if (replica.kind === "text" || replica.kind === "html") {
+            if (!replica.textFormat)
+              throw new Error("offline_copy_unavailable");
+            const draft = await database.get("drafts", replica.path);
+            const save = pending
+              .filter(
+                (operation) =>
+                  !operation.upload &&
+                  !operation.trash &&
+                  operation.path === replica.path,
+              )
+              .sort(byCreatedAt)
+              .at(-1);
+            const conflict = conflicts.find(
+              (entry) => entry.path === replica.path,
             );
-            value = duplicated.content;
-            if (duplicated.warning) warnings.add(duplicated.warning);
+            let value =
+              draft && (!save || draft.updatedAt >= save.createdAt)
+                ? draft.content
+                : (save?.content ??
+                  (conflict?.upload
+                    ? new TextDecoder(replica.textFormat.encoding).decode(
+                        conflict.upload.content,
+                      )
+                    : (conflict?.localValue ?? decoder.decode(content))));
+            if (/\.(md|markdown)$/i.test(replica.path)) {
+              const duplicated = duplicateMarkdown(
+                normalizeNewlines(value, replica.textFormat.newline),
+                new Date(),
+                replica.textFormat.newline,
+              );
+              value = duplicated.content;
+              if (duplicated.warning) warnings.add(duplicated.warning);
+            }
+            content = encodeEditableText(value, replica.textFormat);
           }
-          content = encodeEditableText(value, replica.textFormat);
+          size += content.byteLength;
+          if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
+          files.push({
+            path: destinationPath,
+            content,
+            mediaType: replica.mediaType ?? "application/octet-stream",
+            ...(replica.textFormat ? { textFormat: replica.textFormat } : {}),
+            ...(structural || replica.entryType !== "file"
+              ? {
+                  entryType: replica.entryType,
+                  ...(symlink ? { linkTarget: replica.linkTarget } : {}),
+                }
+              : {}),
+          });
         }
-        size += content.byteLength;
-        if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
-        files.push({
-          path: item.destinationPath,
-          content,
-          mediaType: replica.mediaType ?? "application/octet-stream",
-          ...(replica.textFormat ? { textFormat: replica.textFormat } : {}),
-        });
       }
-      return { files, warnings: [...warnings] };
+      return { files, structural, warnings: [...warnings] };
     });
     const files = snapshot.files;
     const first = files[0];
@@ -2044,6 +2220,14 @@ export function createOfflineApi(
         actor: request.actor,
         client: request.client,
         copy,
+        ...(snapshot.structural
+          ? {
+              copyItems: items.map(({ sourcePath, destinationPath }) => ({
+                sourcePath,
+                destinationPath,
+              })),
+            }
+          : {}),
         content: first.content,
         mediaType: first.mediaType,
         files,
@@ -2110,7 +2294,9 @@ export function createOfflineApi(
       roots.push({ path: root.path, baseRevision: revision });
       for (const entry of [replica, ...descendants]) {
         const dependency =
-          entry.entryType === "file" || entry.entryType === "directory"
+          entry.entryType === "file" ||
+          entry.entryType === "directory" ||
+          entry.entryType === "symlink"
             ? pending
                 .filter(
                   (operation) =>
@@ -2138,7 +2324,7 @@ export function createOfflineApi(
         if (size + entry.size > 50 * 1024 * 1024)
           throw new Error("file_too_large");
         const content = symlink
-          ? encoder.encode(entry.linkTarget)
+          ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
           : metadata
             ? new Uint8Array()
             : await vault.read(entry.path);
@@ -2862,7 +3048,11 @@ export function createOfflineApi(
           (operation.path === path ||
             operation.upload.files?.some((file) => file.path === path)),
       );
-      if (upload?.upload?.files?.find((file) => file.path === path)?.textFormat)
+      if (
+        upload?.upload?.files?.find((file) => file.path === path)?.textFormat ||
+        upload?.upload?.files?.find((file) => file.path === path)?.entryType ===
+          "symlink"
+      )
         return mutationGate.runExclusive(async () => {
           const durable = await readDurableEditingFile(path);
           if (!durable) throw new Error("offline_file_unavailable");
@@ -3167,8 +3357,10 @@ export function createOfflineApi(
         request.targetOperationId,
       );
       if (
-        localTrash?.trash &&
-        (await engine.cancelTrash(request.targetOperationId))
+        (localTrash?.trash &&
+          (await engine.cancelTrash(request.targetOperationId))) ||
+        (localTrash?.upload?.copy &&
+          (await engine.cancelCopy(request.targetOperationId)))
       )
         return {
           operationId: request.operationId,

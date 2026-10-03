@@ -437,6 +437,12 @@ export function isSameUpload(
     left.actor === right.actor &&
     left.client === right.client &&
     left.copy === right.copy &&
+    (left.copyItems?.length ?? 0) === (right.copyItems?.length ?? 0) &&
+    (left.copyItems ?? []).every(
+      (item, index) =>
+        item.sourcePath === right.copyItems?.[index]?.sourcePath &&
+        item.destinationPath === right.copyItems?.[index]?.destinationPath,
+    ) &&
     left.mediaType === right.mediaType &&
     left.content.length === right.content.length &&
     left.content.every((byte, index) => byte === right.content[index]) &&
@@ -447,6 +453,8 @@ export function isSameUpload(
         other &&
         file.path === other.path &&
         file.mediaType === other.mediaType &&
+        file.entryType === other.entryType &&
+        file.linkTarget === other.linkTarget &&
         file.textFormat?.encoding === other.textFormat?.encoding &&
         file.textFormat?.bom === other.textFormat?.bom &&
         file.textFormat?.newline === other.textFormat?.newline &&

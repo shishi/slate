@@ -3465,77 +3465,107 @@ describe("recoverPendingChanges", () => {
     }
   });
 
-  test("finalizes only complete directory duplicates and rolls back unclaimed paths", async () => {
-    const root = await mkdtemp(join(tmpdir(), "slate-recovery-duplicate-dir-"));
-    const vaultRoot = join(root, "vault");
-    const stateRoot = join(root, "state");
-    await mkdir(vaultRoot);
-    await mkdir(stateRoot);
-    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
-    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
-    try {
-      const finishedPath = join(vaultRoot, "finished copy");
-      await mkdir(finishedPath);
-      await writeFile(join(finishedPath, "note.md"), "finished\n");
-      ledger.recordPending({
-        operationId: "duplicate-directory-finished",
-        kind: "duplicate",
-        sourcePath: "source",
-        destinationPath: "finished copy",
-        actor: "recovery-test",
-        client: "test",
-        observedAt,
-        payload: {
-          duplicateDirectory: true,
-          duplicatePhase: "final_ready",
-          destinationOwned: true,
-          duplicateTreeRevision: await directoryRevision(finishedPath),
-          result: {
-            operationId: "duplicate-directory-finished",
-            kind: "duplicate",
-            path: "finished copy",
-            replayed: false,
-            warnings: [],
-          },
-        },
-      });
-
-      ledger.recordPending({
-        operationId: "duplicate-directory-unclaimed",
-        kind: "duplicate",
-        sourcePath: "source",
-        destinationPath: "unclaimed copy",
-        actor: "recovery-test",
-        client: "test",
-        observedAt,
-        payload: {
-          duplicateDirectory: true,
-          duplicatePhase: "copy_pending",
-          destinationOwned: false,
-          result: {
-            operationId: "duplicate-directory-unclaimed",
-            kind: "duplicate",
-            path: "unclaimed copy",
-            replayed: false,
-            warnings: [],
-          },
-        },
-      });
-
-      expect(await recoverPendingChanges(coordinator)).toEqual({
-        finalized: ["duplicate-directory-finished"],
-        retried: [],
-        rolledBack: ["duplicate-directory-unclaimed"],
-        conflicts: [],
-      });
-      expect(await Bun.file(join(finishedPath, "note.md")).text()).toBe(
-        "finished\n",
+  test.each(["legacy", "directory", "symlink"] as const)(
+    "finalizes complete copied entries and rolls back unclaimed paths, kind=%s",
+    async (kind) => {
+      const root = await mkdtemp(
+        join(tmpdir(), "slate-recovery-duplicate-dir-"),
       );
-    } finally {
-      ledger.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+      const vaultRoot = join(root, "vault");
+      const stateRoot = join(root, "state");
+      await mkdir(vaultRoot);
+      await mkdir(stateRoot);
+      const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+      const coordinator = new ChangeCoordinator({
+        vaultRoot,
+        stateRoot,
+        ledger,
+      });
+      try {
+        const finishedPath = join(vaultRoot, "finished copy");
+        const outside = join(root, "outside.md");
+        await writeFile(outside, "outside survives\n");
+        if (kind === "symlink") await symlink(outside, finishedPath);
+        else {
+          await mkdir(finishedPath);
+          await writeFile(join(finishedPath, "note.md"), "finished\n");
+          if (kind === "directory")
+            await symlink(outside, join(finishedPath, "outside.md"));
+        }
+        const copiedRevision =
+          kind === "symlink"
+            ? revision(`symlink\0${outside}`)
+            : kind === "directory"
+              ? (await trashDirectoryRevision(finishedPath, true)).revision
+              : await directoryRevision(finishedPath);
+        ledger.recordPending({
+          operationId: "duplicate-directory-finished",
+          kind: "duplicate",
+          sourcePath: "source",
+          destinationPath: "finished copy",
+          actor: "recovery-test",
+          client: "test",
+          observedAt,
+          payload: {
+            ...(kind === "legacy"
+              ? { duplicateDirectory: true }
+              : { duplicateByCopy: true }),
+            duplicatePhase: "final_ready",
+            destinationOwned: true,
+            duplicateTreeRevision: copiedRevision,
+            result: {
+              operationId: "duplicate-directory-finished",
+              kind: "duplicate",
+              path: "finished copy",
+              replayed: false,
+              warnings: [],
+            },
+          },
+        });
+
+        ledger.recordPending({
+          operationId: "duplicate-directory-unclaimed",
+          kind: "duplicate",
+          sourcePath: "source",
+          destinationPath: "unclaimed copy",
+          actor: "recovery-test",
+          client: "test",
+          observedAt,
+          payload: {
+            ...(kind === "legacy"
+              ? { duplicateDirectory: true }
+              : { duplicateByCopy: true }),
+            duplicatePhase: "copy_pending",
+            destinationOwned: false,
+            result: {
+              operationId: "duplicate-directory-unclaimed",
+              kind: "duplicate",
+              path: "unclaimed copy",
+              replayed: false,
+              warnings: [],
+            },
+          },
+        });
+
+        expect(await recoverPendingChanges(coordinator)).toEqual({
+          finalized: ["duplicate-directory-finished"],
+          retried: [],
+          rolledBack: ["duplicate-directory-unclaimed"],
+          conflicts: [],
+        });
+        if (kind === "symlink")
+          expect(await readlink(finishedPath)).toBe(outside);
+        else
+          expect(await Bun.file(join(finishedPath, "note.md")).text()).toBe(
+            "finished\n",
+          );
+        expect(await Bun.file(outside).text()).toBe("outside survives\n");
+      } finally {
+        ledger.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("does not delete external changes from a partial directory duplicate", async () => {
     const root = await mkdtemp(

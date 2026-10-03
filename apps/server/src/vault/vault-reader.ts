@@ -25,12 +25,14 @@ export type VaultEntry = {
   updatedAt?: string;
   size?: number;
   linkTarget?: string;
+  linkTargetBase64?: string;
   revision?: string;
 };
 
 export type SymlinkRead = {
   kind: "symlink";
   linkTarget: string;
+  linkTargetBase64?: string;
   revision: string;
   updatedAt: string;
   size: number;
@@ -265,6 +267,9 @@ export class VaultReader {
             type: "symlink",
             hidden,
             linkTarget: link.linkTarget,
+            ...(link.linkTargetBase64
+              ? { linkTargetBase64: link.linkTargetBase64 }
+              : {}),
             revision: link.revision,
             size: link.size,
             updatedAt: link.updatedAt,
@@ -297,6 +302,9 @@ export class VaultReader {
       return {
         kind: "symlink",
         linkTarget: link.linkTarget,
+        ...(link.linkTargetBase64
+          ? { linkTargetBase64: link.linkTargetBase64 }
+          : {}),
         revision: link.revision,
         size: link.size,
         updatedAt: link.updatedAt,

@@ -1624,7 +1624,11 @@ type DuplicateDirectoryMetadata = {
 function duplicateDirectoryMetadata(
   operation: StoredOperation,
 ): DuplicateDirectoryMetadata | undefined {
-  if (operation.payload.duplicateDirectory !== true) return undefined;
+  if (
+    operation.payload.duplicateDirectory !== true &&
+    operation.payload.duplicateByCopy !== true
+  )
+    return undefined;
   const phase = operation.payload.duplicatePhase;
   if (
     phase !== "copy_pending" &&
@@ -1655,7 +1659,7 @@ async function recoverDirectoryDuplicate(
     report.conflicts.push(operation.operationId);
     return;
   }
-  const destinationPath = await resolveVaultPath(
+  const destinationPath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.destinationPath,
   );
@@ -1679,9 +1683,11 @@ async function recoverDirectoryDuplicate(
     report.conflicts.push(operation.operationId);
     return;
   }
-  const destinationMatches =
-    destination.kind === "directory" &&
-    (await directoryTreeRevision(destinationPath)) === metadata.treeRevision;
+  const destinationMatches = await entryMatchesRevision(
+    destination,
+    destinationPath,
+    metadata.treeRevision,
+  );
   if (destinationMatches) {
     finalize(coordinator, operation);
     report.finalized.push(operation.operationId);
@@ -2957,7 +2963,8 @@ export async function recoverPendingChanges(
       }
       if (
         operation.kind === "duplicate" &&
-        operation.payload.duplicateDirectory === true
+        (operation.payload.duplicateDirectory === true ||
+          operation.payload.duplicateByCopy === true)
       ) {
         await recoverDirectoryDuplicate(coordinator, operation, report);
         continue;

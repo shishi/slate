@@ -35,6 +35,7 @@ export type RemoteEntry = {
   size: number;
   entryType?: "directory" | "file" | "symlink";
   linkTarget?: string;
+  linkTargetBytes?: Uint8Array;
   hidden?: boolean;
   updatedAt?: string;
   mediaType?: string;
@@ -82,6 +83,7 @@ export type SaveResult =
       }>;
     }
   | { status: "trash_rejected" }
+  | { status: "copy_rejected" }
   | { status: "failed"; kind: "network" | "server" | "protocol" }
   | { status: "deleted" }
   | {
@@ -128,6 +130,12 @@ export interface SyncTransport {
 }
 
 export type SyncState = {
+  pendingCopy?: {
+    operationId: string;
+    paths: string[];
+    copy: "single" | "batch";
+  };
+  rejectedCopy?: { operationId: string; paths: string[] };
   pendingTrash?: { operationId: string; paths: string[]; batch: boolean };
   confirmedTrash?: { operationId: string; paths: string[]; batch: boolean };
   rejectedTrash?: { operationId: string; paths: string[] };
@@ -287,13 +295,15 @@ function creationReplica(
   return {
     path: operation.path,
     kind:
-      operation.upload && !textFormat
-        ? "binary"
-        : operation.createDirectory
-          ? "metadata"
-          : /\.html?$/i.test(operation.path)
-            ? "html"
-            : "text",
+      file?.entryType === "directory" || file?.entryType === "symlink"
+        ? "metadata"
+        : operation.upload && !textFormat
+          ? "binary"
+          : operation.createDirectory
+            ? "metadata"
+            : /\.html?$/i.test(operation.path)
+              ? "html"
+              : "text",
     revision:
       operation.upload && textFormat
         ? `local-create:${operation.operationId}:${encodeURIComponent(operation.path)}`
@@ -312,7 +322,10 @@ function creationReplica(
     synced: false,
     lastAccessed: Date.now(),
     onlineOnly: false,
-    entryType: operation.createDirectory ? "directory" : "file",
+    entryType:
+      file?.entryType ?? (operation.createDirectory ? "directory" : "file"),
+    ...(file?.linkTarget !== undefined ? { linkTarget: file.linkTarget } : {}),
+    ...(file?.entryType === "symlink" ? { linkTargetBytes: file.content } : {}),
     hidden: operation.path
       .split("/")
       .some((segment) => segment.startsWith(".")),
@@ -347,14 +360,16 @@ function operationContentFiles(
       }));
   return operation.createDirectory
     ? []
-    : (operation.upload?.files?.map((file) => ({
-        ...file,
-        content: file.textFormat
-          ? encoder.encode(
-              new TextDecoder(file.textFormat.encoding).decode(file.content),
-            )
-          : file.content,
-      })) ?? [
+    : (operation.upload?.files
+        ?.filter((file) => !file.entryType || file.entryType === "file")
+        .map((file) => ({
+          ...file,
+          content: file.textFormat
+            ? encoder.encode(
+                new TextDecoder(file.textFormat.encoding).decode(file.content),
+              )
+            : file.content,
+        })) ?? [
         {
           path: operation.path,
           content: operation.upload?.content ?? encoder.encode(content),
@@ -681,7 +696,24 @@ export class SyncEngine {
     }
     const conflicts = await this.#database.getAll("conflicts");
     const lastTrash = pending.filter((operation) => operation.trash).at(-1);
+    const lastCopy = pending
+      .filter(
+        (operation) => operation.upload?.copy && !operation.upload.started,
+      )
+      .at(-1);
     this.#update({
+      pendingCopy: lastCopy?.upload?.copy
+        ? {
+            operationId: lastCopy.operationId,
+            paths: lastCopy.upload.copyItems?.map(
+              (item) => item.destinationPath,
+            ) ??
+              lastCopy.upload.files?.map((file) => file.path) ?? [
+                lastCopy.path,
+              ],
+            copy: lastCopy.upload.copy,
+          }
+        : undefined,
       persistentStorage,
       pendingCount: pending.length,
       conflicts,
@@ -892,6 +924,20 @@ export class SyncEngine {
       const pendingCount = await this.#database.count("pendingOperations");
       this.#update({
         pendingCount,
+        ...(operation.upload?.copy
+          ? {
+              pendingCopy: {
+                operationId: operation.operationId,
+                paths: operation.upload.copyItems?.map(
+                  (item) => item.destinationPath,
+                ) ??
+                  operation.upload.files?.map((file) => file.path) ?? [
+                    operation.path,
+                  ],
+                copy: operation.upload.copy ?? "single",
+              },
+            }
+          : {}),
         status: "offline",
         ...(operation.trash
           ? {
@@ -1133,7 +1179,7 @@ export class SyncEngine {
 
     for (const operation of pending) {
       if (this.#stopped) return;
-      const currentOperation = operation.trash
+      let currentOperation = operation.trash
         ? await this.#mutationGate.runExclusive(async () => {
             const current = await this.#database.get(
               "pendingOperations",
@@ -1210,6 +1256,20 @@ export class SyncEngine {
               return current;
             })
           : operation;
+      if (operation.upload?.copy) {
+        currentOperation = await this.#mutationGate.runExclusive(async () => {
+          const current = await this.#database.get(
+            "pendingOperations",
+            operation.operationId,
+          );
+          if (!current?.upload || !isSameOperationIdentity(operation, current))
+            return undefined;
+          current.upload.started = true;
+          await this.#database.put("pendingOperations", current);
+          return current;
+        });
+        this.#update({ pendingCopy: undefined });
+      }
       if (!currentOperation) continue;
       let result: SaveResult;
       try {
@@ -1232,6 +1292,31 @@ export class SyncEngine {
         return;
       }
 
+      if (result.status === "copy_rejected") {
+        await this.#mutationGate.runExclusive(async () => {
+          const current = await this.#database.get(
+            "pendingOperations",
+            operation.operationId,
+          );
+          if (current?.upload && isSameOperationIdentity(operation, current)) {
+            delete current.upload.started;
+            await this.#database.put("pendingOperations", current);
+          }
+        });
+        const paths = operation.upload?.copyItems?.map(
+          (item) => item.destinationPath,
+        ) ?? [operation.path];
+        this.#update({
+          status: "save_error",
+          pendingCopy: {
+            operationId: operation.operationId,
+            paths,
+            copy: operation.upload?.copy ?? "single",
+          },
+          rejectedCopy: { operationId: operation.operationId, paths },
+        });
+        return;
+      }
       if (result.status === "trash_rejected") {
         await this.#mutationGate.runExclusive(async () => {
           const current = await this.#database.get(
@@ -1641,11 +1726,17 @@ export class SyncEngine {
               continue;
             for (const item of queued.trash.items) {
               if (item.pendingOperationId !== operation.operationId) continue;
-              const content = operation.createDirectory
-                ? new Uint8Array()
-                : operationContentFiles(operation, canonicalContent).find(
-                    (file) => file.path === item.path,
-                  )?.content;
+              const uploaded = operation.upload?.files?.find(
+                (file) => file.path === item.path,
+              );
+              const content =
+                operation.createDirectory || uploaded?.entryType === "directory"
+                  ? new Uint8Array()
+                  : uploaded?.entryType === "symlink"
+                    ? uploaded.content
+                    : operationContentFiles(operation, canonicalContent).find(
+                        (file) => file.path === item.path,
+                      )?.content;
               const revision =
                 result.uploadedEntries?.find((file) => file.path === item.path)
                   ?.revision ?? result.revision;
@@ -1729,7 +1820,9 @@ export class SyncEngine {
         this.#update({
           confirmedUploadBatch: {
             operationId: operation.operationId,
-            paths: operation.upload.files.map((file) => file.path),
+            paths:
+              operation.upload.copyItems?.map((item) => item.destinationPath) ??
+              operation.upload.files.map((file) => file.path),
             ...(operation.upload.copy ? { copy: operation.upload.copy } : {}),
           },
         });
@@ -1758,6 +1851,55 @@ export class SyncEngine {
           : pendingCount > 0
             ? "offline"
             : "synced",
+    });
+  }
+
+  async cancelCopy(operationId: string): Promise<boolean> {
+    return this.#mutationGate.runExclusive(async () => {
+      const operation = await this.#database.get(
+        "pendingOperations",
+        operationId,
+      );
+      if (this.#stopped || !operation?.upload?.copy || operation.upload.started)
+        return false;
+      const paths = new Set(
+        operation.upload.files?.map((file) => file.path) ?? [],
+      );
+      const roots = operation.upload.copyItems?.map(
+        (item) => item.destinationPath,
+      ) ?? [...paths];
+      const inside = (path: string) =>
+        roots.some((root) => path === root || path.startsWith(`${root}/`));
+      const pending = await this.#database.getAll("pendingOperations");
+      if (
+        pending.some(
+          (entry) =>
+            entry.operationId !== operationId &&
+            (inside(entry.path) ||
+              entry.upload?.files?.some((file) => inside(file.path))),
+        ) ||
+        (await this.#database.getAll("drafts")).some((draft) =>
+          inside(draft.path),
+        )
+      )
+        throw new Error("copy_blocked_by_unsynced_work");
+      for (const file of operationContentFiles(operation))
+        await this.#vault.remove(file.path);
+      const transaction = this.#database.transaction(
+        ["replica", "pendingOperations"],
+        "readwrite",
+      );
+      await transaction.objectStore("pendingOperations").delete(operationId);
+      for (const path of paths)
+        await transaction.objectStore("replica").delete(path);
+      await transaction.done;
+      this.#update({
+        pendingCopy: undefined,
+        rejectedCopy: undefined,
+        pendingCount: pending.length - 1,
+        status: pending.length > 1 ? "offline" : "synced",
+      });
+      return true;
     });
   }
 

@@ -1,4 +1,11 @@
-import { readFile, rm, unlink } from "node:fs/promises";
+import {
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
@@ -276,7 +283,7 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
         })
         .toEqual([...original]);
     await expect(
-      page.getByText("2件のファイルを複製しました。", { exact: true }),
+      page.getByText("2項目を複製しました。", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText(/元に戻せる操作: 一括コピー/)).toBeVisible();
     await page
@@ -512,3 +519,207 @@ test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
     page.locator('[role="tree"] > [role="treeitem"][aria-label="cut-me.txt"]'),
   ).toHaveCount(0);
 });
+
+for (const collision of [false, true]) {
+  test(`copies directories and links offline and ${collision ? "cancels a rejected snapshot" : "synchronizes one undoable parent"}`, async ({
+    page,
+    context,
+    request,
+  }) => {
+    const source = `offline-folder-${collision}`;
+    const sourceLink = `${source}-link`;
+    const destination = `${source} copy`;
+    const destinationLink = `${sourceLink} copy`;
+    const outside = resolve(
+      process.cwd(),
+      `data/e2e-outside-copy-${collision}.md`,
+    );
+    const rootTarget = Buffer.from([0x80]);
+    const root = resolve(process.cwd(), "data/e2e-vault");
+    const raw = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from("<p>snapshot\r\ncontent</p>\r\n", "utf16le"),
+    ]);
+    const binary = Buffer.from([0, 255, 12]);
+    const makeDirectory = async (path: string) =>
+      expect(
+        (
+          await request.post("/api/v1/operations/create-directory", {
+            data: {
+              operationId: crypto.randomUUID(),
+              actor: "e2e",
+              client: "playwright",
+              path,
+            },
+          })
+        ).ok(),
+      ).toBe(true);
+    try {
+      await makeDirectory(source);
+      await makeDirectory(`${source}/empty`);
+      await writeFile(outside, "outside survives\n");
+      await symlink(rootTarget, resolve(root, sourceLink));
+      if (!collision) {
+        await writeFile(resolve(root, `${source}/raw.html`), raw);
+        await writeFile(resolve(root, `${source}/data.bin`), binary);
+        await symlink(outside, resolve(root, `${source}/inside-link`));
+      }
+      await page.goto("/");
+      await page.waitForFunction(
+        () => navigator.serviceWorker.controller !== null,
+      );
+      const sourceEntry = page.getByRole("treeitem", {
+        name: source,
+        exact: true,
+      });
+      await expect(sourceEntry).toBeVisible();
+      await expect(
+        page.getByRole("treeitem", { name: sourceLink, exact: true }),
+      ).toBeVisible();
+      if (!collision)
+        await page.waitForFunction(async (source) => {
+          const database = await new Promise<IDBDatabase>((resolve, reject) => {
+            const opening = indexedDB.open("slate");
+            opening.onsuccess = () => resolve(opening.result);
+            opening.onerror = () => reject(opening.error);
+          });
+          try {
+            const ready = await Promise.all(
+              [`${source}/raw.html`, `${source}/data.bin`].map(
+                (path) =>
+                  new Promise<boolean>((resolve, reject) => {
+                    const reading = database
+                      .transaction("replica")
+                      .objectStore("replica")
+                      .get(path);
+                    reading.onsuccess = () =>
+                      resolve(
+                        reading.result?.synced === true &&
+                          reading.result?.onlineOnly === false,
+                      );
+                    reading.onerror = () => reject(reading.error);
+                  }),
+              ),
+            );
+            return ready.every(Boolean);
+          } finally {
+            database.close();
+          }
+        }, source);
+      await context.setOffline(true);
+      await sourceEntry.locator(":scope > .tree-entry-label").click();
+      await page
+        .getByRole("treeitem", { name: sourceLink, exact: true })
+        .locator(":scope > .tree-entry-label")
+        .click({ modifiers: ["Control"] });
+      await sourceEntry
+        .locator(":scope > .tree-entry-label")
+        .click({ button: "right" });
+      await page
+        .getByRole("menuitem", { name: "選択項目をコピー", exact: true })
+        .click();
+      const paste = async () => {
+        const explorer = page.getByRole("region", { name: "Explorer" });
+        await explorer.focus();
+        await explorer.press("Shift+F10");
+        await page
+          .getByRole("menu", { name: "Explorer の操作" })
+          .getByRole("menuitem", { name: "貼り付け", exact: true })
+          .click();
+        await expect(
+          page.getByRole("treeitem", { name: destination, exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("treeitem", { name: destinationLink, exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("button", {
+            name: "ファイル操作を元に戻す",
+            exact: true,
+          }),
+        ).toBeVisible();
+      };
+      await paste();
+      await page
+        .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+        .click();
+      await expect(
+        page.getByRole("treeitem", { name: destination, exact: true }),
+      ).toHaveCount(0);
+      await paste();
+      await page.reload();
+      await expect(
+        page
+          .getByRole("treeitem", { name: destination, exact: true })
+          .getByRole("treeitem", { name: /^empty(?:（|$)/ }),
+      ).toBeVisible();
+      if (collision) {
+        await makeDirectory(destination);
+        await writeFile(
+          resolve(root, `${destination}/server-only.txt`),
+          "server survives\n",
+        );
+      }
+      await context.setOffline(false);
+      if (collision) {
+        await expect(
+          page.getByText(
+            "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しており、複製後に編集していなければ保留を取り消せます。",
+            { exact: true },
+          ),
+        ).toBeVisible();
+      } else {
+        await expect(
+          page.getByText("2項目を複製しました。", { exact: true }),
+        ).toBeVisible();
+        expect(
+          await readFile(resolve(root, `${destination}/raw.html`)),
+        ).toEqual(raw);
+        expect(
+          await readFile(resolve(root, `${destination}/data.bin`)),
+        ).toEqual(binary);
+        expect(
+          await readlink(resolve(root, `${destination}/inside-link`)),
+        ).toBe(outside);
+        expect(
+          await readlink(resolve(root, destinationLink), {
+            encoding: "buffer",
+          }),
+        ).toEqual(rootTarget);
+      }
+      await page
+        .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+        .click();
+      if (collision) {
+        expect(
+          await readFile(
+            resolve(root, `${destination}/server-only.txt`),
+            "utf8",
+          ),
+        ).toBe("server survives\n");
+        await expect(
+          page.getByRole("treeitem", { name: destinationLink, exact: true }),
+        ).toHaveCount(0);
+      } else {
+        await expect(
+          page.getByRole("treeitem", { name: destination, exact: true }),
+        ).toHaveCount(0);
+        await expect(
+          page.getByRole("treeitem", { name: destinationLink, exact: true }),
+        ).toHaveCount(0);
+        expect(await readFile(resolve(root, `${source}/raw.html`))).toEqual(
+          raw,
+        );
+      }
+      expect(await readFile(outside, "utf8")).toBe("outside survives\n");
+      expect(
+        await readlink(resolve(root, sourceLink), { encoding: "buffer" }),
+      ).toEqual(rootTarget);
+    } finally {
+      await context.setOffline(false);
+      for (const path of [source, sourceLink, destination, destinationLink])
+        await rm(resolve(root, path), { recursive: true, force: true });
+      await rm(outside, { force: true });
+    }
+  });
+}

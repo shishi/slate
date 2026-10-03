@@ -225,16 +225,37 @@ const batchMovePreviewResponse = z
     totalOccurrences: z.number().int().nonnegative(),
   })
   .openapi("BatchMovePreviewResponse");
+const copySnapshot = z
+  .array(
+    z.discriminatedUnion("kind", [
+      z.object({ path: z.string(), kind: z.literal("directory") }),
+      z.object({
+        path: z.string(),
+        kind: z.literal("file"),
+        contentBase64: z.string(),
+      }),
+      z.object({
+        path: z.string(),
+        kind: z.literal("symlink"),
+        target: z.string().min(1),
+        targetBase64: z.string().optional(),
+      }),
+    ]),
+  )
+  .min(1)
+  .max(100_000);
 const duplicateRequest = z
   .object({
     ...audit,
     sourcePath: z.string().min(1),
     destinationPath: z.string().min(1),
+    snapshot: copySnapshot.optional(),
   })
   .openapi("DuplicateEntryRequest");
 const batchDuplicateItem = z.object({
   sourcePath: z.string().min(1),
   destinationPath: z.string().min(1),
+  snapshot: copySnapshot.optional(),
 });
 const batchDuplicateRequest = z
   .object({
@@ -342,7 +363,9 @@ const operationResponse = z
     uploadedEntries: z
       .array(z.object({ path: z.string(), revision: z.string() }))
       .optional(),
-    duplicatedEntries: z.array(batchDuplicateItem).optional(),
+    duplicatedEntries: z
+      .array(batchDuplicateItem.omit({ snapshot: true }))
+      .optional(),
     savedEntries: z
       .array(z.object({ path: z.string(), revision: z.string() }))
       .optional(),

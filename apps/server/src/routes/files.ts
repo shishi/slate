@@ -66,6 +66,7 @@ const treeEntry = z
     updatedAt: z.string().datetime().optional(),
     size: z.number().optional(),
     linkTarget: z.string().optional(),
+    linkTargetBase64: z.string().optional(),
     revision: z.string().optional(),
   })
   .openapi("VaultEntry");
@@ -76,6 +77,7 @@ const fileResponse = z
   .object({
     kind: z.enum(["text", "binary", "symlink"]),
     linkTarget: z.string().optional(),
+    linkTargetBase64: z.string().optional(),
     content: z.string().optional(),
     revision: z.string(),
     updatedAt: z.string().datetime().optional(),

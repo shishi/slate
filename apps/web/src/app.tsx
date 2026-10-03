@@ -1213,6 +1213,11 @@ export function App({
 
   const confirmedSave = sync?.state?.confirmedSave;
   const pendingTrash = sync?.state?.pendingTrash;
+  const pendingCopy = sync?.state?.pendingCopy;
+  const rejectedCopy = sync?.state?.rejectedCopy;
+  useEffect(() => {
+    if (rejectedCopy) setNotice(ja.app.copyRejected);
+  }, [rejectedCopy]);
   const confirmedTrash = sync?.state?.confirmedTrash;
   const rejectedTrash = sync?.state?.rejectedTrash;
   useEffect(() => {
@@ -1262,11 +1267,23 @@ export function App({
         paths: pendingTrash.paths,
         queued: true,
       });
+    else if (pendingCopy)
+      setUndoableOperation({
+        kind: "file",
+        operationId: pendingCopy.operationId,
+        action:
+          pendingCopy.copy === "single"
+            ? ja.explorer.duplicate
+            : ja.app.copyBatch,
+        path: pendingCopy.paths.join("、"),
+        paths: pendingCopy.paths,
+        queued: true,
+      });
     else
       setUndoableOperation((current) =>
         current?.kind === "file" && current.queued ? null : current,
       );
-  }, [pendingTrash]);
+  }, [pendingTrash, pendingCopy]);
   const confirmedUploadBatch = sync?.state?.confirmedUploadBatch;
   useEffect(() => {
     if (!confirmedUploadBatch) return;
@@ -1288,7 +1305,7 @@ export function App({
     });
     setNotice(
       confirmedUploadBatch.copy
-        ? ja.app.copiedFiles(confirmedUploadBatch.paths.length)
+        ? ja.app.copiedItems(confirmedUploadBatch.paths.length)
         : ja.app.uploadedFiles(parentPath, confirmedUploadBatch.paths.length),
     );
   }, [confirmedUploadBatch]);
@@ -2561,7 +2578,6 @@ export function App({
       });
       if (result.queued) {
         setNotice(ja.app.copyQueued);
-        setUndoableOperation(null);
       } else
         setUndoableOperation({
           kind: "file",
@@ -2613,7 +2629,6 @@ export function App({
       const result = await api.duplicateEntries({ ...requestAudit, items });
       if (result.queued) {
         setNotice(ja.app.copyQueued);
-        setUndoableOperation(null);
       } else
         setUndoableOperation({
           kind: "file",

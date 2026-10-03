@@ -20,6 +20,7 @@ export type ReplicaRecord = {
   cacheExclusion?: "lru" | "quota";
   entryType?: "directory" | "file" | "symlink";
   linkTarget?: string;
+  linkTargetBytes?: Uint8Array;
   hidden?: boolean;
   updatedAt?: string;
   mediaType?: string;
@@ -41,6 +42,8 @@ export type PendingOperationRecord = {
     actor: string;
     client: string;
     copy?: "single" | "batch";
+    copyItems?: Array<{ sourcePath: string; destinationPath: string }>;
+    started?: true;
     content: Uint8Array;
     mediaType: string;
     files?: Array<{
@@ -48,6 +51,8 @@ export type PendingOperationRecord = {
       content: Uint8Array;
       mediaType: string;
       textFormat?: TextFormat;
+      entryType?: "directory" | "file" | "symlink";
+      linkTarget?: string;
     }>;
   };
   trash?: {

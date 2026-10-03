@@ -157,6 +157,9 @@
           "linkTarget": {
             "type": "string"
           },
+          "linkTargetBase64": {
+            "type": "string"
+          },
           "revision": {
             "type": "string"
           }
@@ -179,6 +182,9 @@
             ]
           },
           "linkTarget": {
+            "type": "string"
+          },
+          "linkTargetBase64": {
             "type": "string"
           },
           "content": {
@@ -1577,6 +1583,81 @@
           "destinationPath": {
             "type": "string",
             "minLength": 1
+          },
+          "snapshot": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "directory"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "kind"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "file"
+                      ]
+                    },
+                    "contentBase64": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "kind",
+                    "contentBase64"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "symlink"
+                      ]
+                    },
+                    "target": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "targetBase64": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "kind",
+                    "target"
+                  ]
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 100000
           }
         },
         "required": [
@@ -1614,6 +1695,81 @@
                 "destinationPath": {
                   "type": "string",
                   "minLength": 1
+                },
+                "snapshot": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "directory"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "kind"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "file"
+                            ]
+                          },
+                          "contentBase64": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "kind",
+                          "contentBase64"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "symlink"
+                            ]
+                          },
+                          "target": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "targetBase64": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "kind",
+                          "target"
+                        ]
+                      }
+                    ]
+                  },
+                  "minItems": 1,
+                  "maxItems": 100000
                 }
               },
               "required": [

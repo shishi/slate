@@ -15,11 +15,15 @@ export async function readSymlinkEntry(path: string) {
     throw new VaultError("symlink_unsupported");
   // Include the entry kind so a link cannot share a revision with ordinary text.
   const bytes = Buffer.concat([Buffer.from("symlink\0"), target]);
+  const linkTarget = target.toString("utf8");
   return {
     targetBytes: target,
     dev: after.dev,
     ino: after.ino,
-    linkTarget: target.toString("utf8"),
+    linkTarget,
+    ...(!Buffer.from(linkTarget).equals(target)
+      ? { linkTargetBase64: target.toString("base64") }
+      : {}),
     revision: createHash("sha256").update(bytes).digest("hex"),
     size: after.size,
     updatedAt: after.mtime.toISOString(),

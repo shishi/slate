@@ -14,6 +14,7 @@ import {
 } from "node:path";
 import { isMap, parseDocument } from "yaml";
 import {
+  type CopySnapshotEntry,
   DIRECTORY_CONTENT_REVISION_PREFIX,
   serializeDirectoryContent,
 } from "../../../../shared/directory-content";
@@ -109,6 +110,7 @@ export type ChangeErrorCode =
   | "batch_trash_partial"
   | "batch_undo_partial"
   | "destination_exists"
+  | "file_too_large"
   | "confirmation_expired"
   | "confirmation_invalid"
   | "confirmation_required"
@@ -303,11 +305,13 @@ export type BatchMovePreview = {
 export type DuplicateEntryInput = AuditInput & {
   sourcePath: string;
   destinationPath: string;
+  snapshot?: readonly CopySnapshotEntry[];
 };
 
 export type BatchDuplicateItem = {
   sourcePath: string;
   destinationPath: string;
+  snapshot?: readonly CopySnapshotEntry[];
 };
 
 export type BatchDuplicateInput = AuditInput & {
@@ -394,7 +398,7 @@ export type ChangeResult = Record<string, unknown> & {
     revision: string;
   }>;
   uploadedEntries?: Array<{ path: string; revision: string }>;
-  duplicatedEntries?: BatchDuplicateItem[];
+  duplicatedEntries?: Array<Omit<BatchDuplicateItem, "snapshot">>;
   savedEntries?: Array<{ path: string; revision: string }>;
 };
 
@@ -724,6 +728,47 @@ function validateMutationPath(path: string): string {
     }
   }
   return safePath;
+}
+
+function validateCopySnapshot(snapshot: readonly CopySnapshotEntry[]): number {
+  if (snapshot[0]?.path !== "") throw new ChangeError("invalid_vault_path");
+  const entries = new Map(snapshot.map((entry) => [entry.path, entry]));
+  const paths = new Set<string>();
+  let size = 0;
+  for (const entry of snapshot) {
+    if (entry.path && validateMutationPath(entry.path) !== entry.path)
+      throw new ChangeError("invalid_vault_path");
+    const key = entry.path.toLocaleLowerCase("en-US");
+    const parent = dirname(entry.path) === "." ? "" : dirname(entry.path);
+    if (
+      paths.has(key) ||
+      (entry.path && entries.get(parent)?.kind !== "directory")
+    )
+      throw new ChangeError("invalid_vault_path");
+    paths.add(key);
+    if (entry.kind === "file") {
+      const content = Buffer.from(entry.contentBase64, "base64");
+      if (content.toString("base64") !== entry.contentBase64)
+        throw new ChangeError("invalid_vault_path");
+      size += content.byteLength;
+    } else if (entry.kind === "symlink") {
+      const target =
+        entry.targetBase64 !== undefined
+          ? Buffer.from(entry.targetBase64, "base64")
+          : Buffer.from(entry.target);
+      if (
+        !target.byteLength ||
+        target.includes(0) ||
+        target.toString("utf8") !== entry.target ||
+        (entry.targetBase64 !== undefined &&
+          target.toString("base64") !== entry.targetBase64)
+      )
+        throw new ChangeError("invalid_vault_path");
+      size += target.byteLength;
+    }
+    if (size > MAX_READ_BYTES) throw new ChangeError("file_too_large");
+  }
+  return size;
 }
 
 function validateTrashId(trashId: string): string {
@@ -3586,13 +3631,14 @@ export class ChangeCoordinator {
       if (!path || !revision) {
         throw new ChangeError("operation_not_undoable");
       }
-      const absolute = await this.resolveExisting(path);
+      const absolute = await this.resolveExistingEntry(path);
       const status = await lstat(absolute);
-      const currentRevision = status.isFile()
-        ? await hashFile(absolute)
-        : status.isDirectory()
-          ? await directoryTreeRevision(absolute)
-          : undefined;
+      const currentRevision =
+        status.isFile() || status.isSymbolicLink()
+          ? await hashFileOrSymlink(absolute)
+          : status.isDirectory()
+            ? await directoryTreeRevision(absolute, true)
+            : undefined;
       if (!currentRevision || currentRevision !== revision) {
         throw new ChangeError("revision_conflict");
       }
@@ -4695,6 +4741,7 @@ export class ChangeCoordinator {
       sourcePath: validateMutationPath(item.sourcePath),
       destinationPath: validateMutationPath(item.destinationPath),
     }));
+    let snapshotSize = 0;
     for (const [index, item] of items.entries()) {
       for (const [otherIndex, other] of items.entries()) {
         if (index === otherIndex) continue;
@@ -4710,13 +4757,24 @@ export class ChangeCoordinator {
           throw new ChangeError("invalid_vault_path");
         }
       }
-      const source = await this.resolveExisting(item.sourcePath);
-      const status = await lstat(source);
-      if (!status.isFile() && !status.isDirectory()) {
+      const snapshot = input.items[index]?.snapshot;
+      if (snapshot) snapshotSize += validateCopySnapshot(snapshot);
+      if (snapshotSize > MAX_READ_BYTES)
+        throw new ChangeError("file_too_large");
+      const source = snapshot
+        ? undefined
+        : await this.resolveExistingEntry(item.sourcePath);
+      const status = source ? await lstat(source) : undefined;
+      if (
+        !snapshot &&
+        !status?.isFile() &&
+        !status?.isDirectory() &&
+        !status?.isSymbolicLink()
+      ) {
         throw new ChangeError("unsupported_entry_type");
       }
       if (
-        status.isDirectory() &&
+        (snapshot?.[0]?.kind === "directory" || status?.isDirectory()) &&
         isStrictDescendant(item.destinationPath, item.sourcePath)
       ) {
         throw new ChangeError("invalid_vault_path");
@@ -4764,6 +4822,7 @@ export class ChangeCoordinator {
             actor: input.actor,
             client: input.client,
             ...item,
+            snapshot: input.items[index]?.snapshot,
           },
           input.operationId,
         );
@@ -4829,13 +4888,24 @@ export class ChangeCoordinator {
     this.assertNewOperation(input.operationId);
     const sourcePath = validateMutationPath(input.sourcePath);
     const destinationPath = validateMutationPath(input.destinationPath);
-    const source = await this.resolveExisting(sourcePath);
-    const sourceStatus = await lstat(source);
-    if (sourceStatus.isDirectory()) {
-      if (isStrictDescendant(destinationPath, sourcePath)) {
+    if (input.snapshot) validateCopySnapshot(input.snapshot);
+    const source = input.snapshot
+      ? join(this.vaultRoot, sourcePath)
+      : await this.resolveExistingEntry(sourcePath);
+    const sourceStatus = input.snapshot ? undefined : await lstat(source);
+    if (
+      input.snapshot ||
+      sourceStatus?.isDirectory() ||
+      sourceStatus?.isSymbolicLink()
+    ) {
+      if (
+        (input.snapshot?.[0]?.kind === "directory" ||
+          sourceStatus?.isDirectory()) &&
+        isStrictDescendant(destinationPath, sourcePath)
+      ) {
         throw new ChangeError("invalid_vault_path");
       }
-      return this.duplicateDirectoryLocked({
+      return this.duplicateEntryByCopyLocked({
         input,
         source,
         sourcePath,
@@ -4844,7 +4914,7 @@ export class ChangeCoordinator {
         batchParentOperationId,
       });
     }
-    if (!sourceStatus.isFile()) {
+    if (!sourceStatus?.isFile()) {
       throw new ChangeError("unsupported_entry_type");
     }
     const destination = await this.resolveNewDestination(destinationPath);
@@ -4906,7 +4976,7 @@ export class ChangeCoordinator {
     });
   }
 
-  private async duplicateDirectoryLocked(options: {
+  private async duplicateEntryByCopyLocked(options: {
     input: DuplicateEntryInput;
     source: string;
     sourcePath: string;
@@ -4927,7 +4997,7 @@ export class ChangeCoordinator {
       warnings: [],
     };
     const pendingPayload = {
-      duplicateDirectory: true,
+      duplicateByCopy: true,
       duplicatePhase: "copy_pending",
       destinationOwned: false,
       result,
@@ -4947,6 +5017,11 @@ export class ChangeCoordinator {
 
     let destinationOwned = false;
     try {
+      for (const entry of options.input.snapshot ?? [])
+        if (entry.kind === "file")
+          await this.revisionStore.captureBytes(
+            Buffer.from(entry.contentBase64, "base64"),
+          );
       await this.duplicateCommitBarrier?.();
       const copied = await copyEntryDurable(
         options.source,
@@ -4954,7 +5029,7 @@ export class ChangeCoordinator {
         async () => {
           destinationOwned = true;
           this.ledger.updatePendingPayload(options.input.operationId, {
-            duplicateDirectory: true,
+            duplicateByCopy: true,
             duplicatePhase: "final_copy",
             destinationOwned: true,
             result,
@@ -4965,6 +5040,7 @@ export class ChangeCoordinator {
           await this.duplicateDestinationOwnedBarrier?.();
         },
         {
+          snapshot: options.input.snapshot,
           transformFile: async ({ read, relativePath: copiedPath }) => {
             if (!isMarkdownPath(copiedPath)) return undefined;
             const raw = await read();
@@ -4983,13 +5059,18 @@ export class ChangeCoordinator {
         },
       );
       result.warnings = [...warnings];
-      const treeRevision = copied.treeRevision;
+      const treeRevision = copied.treeRevision ?? copied.revision;
       if (!treeRevision) throw new ChangeError("revision_conflict");
-      if ((await directoryTreeRevision(destination)) !== treeRevision) {
+      const destinationStatus = await lstat(destination);
+      const actualRevision = destinationStatus.isDirectory()
+        ? await directoryTreeRevision(destination, true)
+        : await hashFileOrSymlink(destination);
+      if (actualRevision !== treeRevision) {
         throw new ChangeError("revision_conflict");
       }
+      result.revision = treeRevision;
       this.ledger.updatePendingPayload(options.input.operationId, {
-        duplicateDirectory: true,
+        duplicateByCopy: true,
         duplicatePhase: "final_ready",
         duplicateTreeRevision: treeRevision,
         destinationOwned: true,
@@ -5009,7 +5090,9 @@ export class ChangeCoordinator {
         )
       ) {
         this.ledger.markConflict(options.input.operationId);
-        throw new ChangeError("destination_exists");
+        throw new ChangeError(
+          destinationOwned ? "revision_conflict" : "destination_exists",
+        );
       }
       return toChangeError(error);
     }

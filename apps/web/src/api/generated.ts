@@ -86,6 +86,7 @@ export interface VaultEntry {
   updatedAt?: string;
   size?: number;
   linkTarget?: string;
+  linkTargetBase64?: string;
   revision?: string;
 }
 
@@ -137,6 +138,7 @@ export const VaultFileResponseWarning = {
 export interface VaultFileResponse {
   kind: VaultFileResponseKind;
   linkTarget?: string;
+  linkTargetBase64?: string;
   content?: string;
   revision: string;
   updatedAt?: string;
@@ -710,6 +712,24 @@ export interface BatchMovePreviewRequest {
   moves: BatchMovePreviewRequestMovesItem[];
 }
 
+export type DuplicateEntryRequestSnapshotItem =
+  | {
+      path: string;
+      kind: "directory";
+    }
+  | {
+      path: string;
+      kind: "file";
+      contentBase64: string;
+    }
+  | {
+      path: string;
+      kind: "symlink";
+      /** @minLength 1 */
+      target: string;
+      targetBase64?: string;
+    };
+
 export interface DuplicateEntryRequest {
   /** @minLength 1 */
   operationId: string;
@@ -721,13 +741,41 @@ export interface DuplicateEntryRequest {
   sourcePath: string;
   /** @minLength 1 */
   destinationPath: string;
+  /**
+   * @minItems 1
+   * @maxItems 100000
+   */
+  snapshot?: DuplicateEntryRequestSnapshotItem[];
 }
+
+export type BatchDuplicateRequestItemsItemSnapshotItem =
+  | {
+      path: string;
+      kind: "directory";
+    }
+  | {
+      path: string;
+      kind: "file";
+      contentBase64: string;
+    }
+  | {
+      path: string;
+      kind: "symlink";
+      /** @minLength 1 */
+      target: string;
+      targetBase64?: string;
+    };
 
 export type BatchDuplicateRequestItemsItem = {
   /** @minLength 1 */
   sourcePath: string;
   /** @minLength 1 */
   destinationPath: string;
+  /**
+   * @minItems 1
+   * @maxItems 100000
+   */
+  snapshot?: BatchDuplicateRequestItemsItemSnapshotItem[];
 };
 
 export interface BatchDuplicateRequest {
