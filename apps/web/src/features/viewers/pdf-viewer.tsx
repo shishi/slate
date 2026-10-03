@@ -6,6 +6,7 @@ import type {
 } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ja } from "../../ui/ja";
 import "pdfjs-dist/web/pdf_viewer.css";
 
 type Match = { page: number; start: number; end: number };
@@ -50,7 +51,7 @@ function PdfPage({
     const canvas = document.createElement("canvas");
     const text = document.createElement("div");
     text.className = "textLayer";
-    canvas.setAttribute("aria-label", `${pageNumber}ページ`);
+    canvas.setAttribute("aria-label", ja.pdf.pageCanvas(pageNumber));
     target.append(canvas);
     setError(false);
     void (async () => {
@@ -136,7 +137,7 @@ function PdfPage({
   }, [matches, selected, rendered, thumbnail]);
   return (
     <div ref={container} className={thumbnail ? "pdf-thumbnail" : "pdf-page"}>
-      {error ? <p role="alert">このページを描画できませんでした。</p> : null}
+      {error ? <p role="alert">{ja.pdf.pageFailed}</p> : null}
     </div>
   );
 }
@@ -188,8 +189,8 @@ export function PdfViewer({
         if (active)
           setError(
             error?.name === "PasswordException"
-              ? "パスワードで保護されたPDFは表示できません。ダウンロードして開いてください。"
-              : "PDFを読み込めませんでした。ダウンロードして確認できます。",
+              ? ja.pdf.passwordProtected
+              : ja.pdf.loadFailed,
           );
       });
     return () => {
@@ -236,7 +237,7 @@ export function PdfViewer({
       })().catch(() => {
         if (active) {
           setSearching(false);
-          setError("PDFの本文を検索できませんでした。");
+          setError(ja.pdf.searchFailed);
         }
       });
     }, 200);
@@ -258,17 +259,17 @@ export function PdfViewer({
     }
   };
   return (
-    <section aria-label="PDFビューアー" className="media-viewer pdf-viewer">
+    <section aria-label={ja.pdf.title} className="media-viewer pdf-viewer">
       <div className="viewer-toolbar">
         <button
           type="button"
           disabled={!pdf || page <= 1}
           onClick={() => setPage((value) => value - 1)}
         >
-          前のページ
+          {ja.pdf.previousPage}
         </button>
         <label>
-          ページ
+          {ja.pdf.page}
           <input
             type="number"
             min={1}
@@ -293,10 +294,10 @@ export function PdfViewer({
           disabled={!pdf || page >= pdf.numPages}
           onClick={() => setPage((value) => value + 1)}
         >
-          次のページ
+          {ja.pdf.nextPage}
         </button>
         <label>
-          拡大率
+          {ja.pdf.scale}
           <select
             value={scale}
             onChange={(event) => setScale(Number(event.currentTarget.value))}
@@ -309,17 +310,17 @@ export function PdfViewer({
           </select>
         </label>
         <a download={filename} href={contentUrl}>
-          ダウンロード
+          {ja.common.download}
         </a>
       </div>
       <div className="viewer-toolbar">
         <label>
-          PDF内検索
+          {ja.pdf.search}
           <input
             value={query}
             disabled={!pdf}
             onChange={(event) => setQuery(event.currentTarget.value)}
-            placeholder="大文字と小文字を区別"
+            placeholder={ja.pdf.caseSensitive}
           />
         </label>
         <button
@@ -327,31 +328,34 @@ export function PdfViewer({
           disabled={!matches.length}
           onClick={() => selectMatch(selected - 1)}
         >
-          前の一致
+          {ja.pdf.previousMatch}
         </button>
         <button
           type="button"
           disabled={!matches.length}
           onClick={() => selectMatch(selected + 1)}
         >
-          次の一致
+          {ja.pdf.nextMatch}
         </button>
         {query ? (
           <span role="status">
             {searching
-              ? "本文を検索中です。"
-              : `${matches.length ? selected + 1 : 0} / ${matches.length}件`}
+              ? ja.pdf.searching
+              : ja.pdf.matchCount(
+                  matches.length ? selected + 1 : 0,
+                  matches.length,
+                )}
           </span>
         ) : null}
       </div>
       {error ? (
         <p role="alert">{error}</p>
       ) : !pdf ? (
-        <p role="status">PDFを読み込んでいます。</p>
+        <p role="status">{ja.pdf.loading}</p>
       ) : null}
       {pdf ? (
         <div className="pdf-layout">
-          <aside aria-label="PDFサムネイル" className="pdf-thumbnails">
+          <aside aria-label={ja.pdf.thumbnails} className="pdf-thumbnails">
             {Array.from(
               { length: pdf.numPages },
               (_value, index) => index + 1,
@@ -359,7 +363,7 @@ export function PdfViewer({
               <button
                 type="button"
                 key={number}
-                aria-label={`${number}ページのサムネイル`}
+                aria-label={ja.pdf.thumbnail(number)}
                 aria-pressed={page === number}
                 onClick={() => setPage(number)}
               >

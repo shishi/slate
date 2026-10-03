@@ -1,3 +1,5 @@
+import { ja } from "../../ui/ja";
+
 function filename(path: string): string {
   return path.split("/").at(-1) ?? "download";
 }
@@ -11,7 +13,7 @@ function DownloadLink({
 }) {
   return (
     <a download={filename(path)} href={contentUrl}>
-      ダウンロード
+      {ja.common.download}
     </a>
   );
 }
@@ -25,7 +27,7 @@ export function MediaViewer({
   kind: "audio" | "video";
   path: string;
 }) {
-  const label = kind === "audio" ? "音声ビューアー" : "動画ビューアー";
+  const label = kind === "audio" ? ja.media.audioTitle : ja.media.videoTitle;
   return (
     <section aria-label={label} className="media-viewer">
       <div className="viewer-toolbar">
@@ -35,12 +37,12 @@ export function MediaViewer({
         {kind === "audio" ? (
           // biome-ignore lint/a11y/useMediaCaption: Arbitrary Vault media has no guaranteed caption resource.
           <audio controls preload="metadata" src={contentUrl}>
-            音声を再生できません。
+            {ja.media.audioFailed}
           </audio>
         ) : (
           // biome-ignore lint/a11y/useMediaCaption: Arbitrary Vault media has no guaranteed caption resource.
           <video controls preload="metadata" src={contentUrl}>
-            動画を再生できません。
+            {ja.media.videoFailed}
           </video>
         )}
       </div>
@@ -49,7 +51,7 @@ export function MediaViewer({
 }
 
 function formatSize(size: number): string {
-  const bytes = `${new Intl.NumberFormat("ja-JP").format(size)} バイト`;
+  const bytes = `${new Intl.NumberFormat("ja-JP").format(size)} ${ja.common.bytes}`;
   if (size < 1024) return bytes;
   const units = ["KiB", "MiB", "GiB"] as const;
   let scaled = size / 1024;
@@ -63,9 +65,9 @@ function formatSize(size: number): string {
 }
 
 function formatUpdatedAt(updatedAt: string | undefined): string {
-  if (!updatedAt) return "不明";
+  if (!updatedAt) return ja.common.unknown;
   const date = new Date(updatedAt);
-  if (Number.isNaN(date.valueOf())) return "不明";
+  if (Number.isNaN(date.valueOf())) return ja.common.unknown;
   return new Intl.DateTimeFormat("ja-JP", {
     year: "numeric",
     month: "2-digit",
@@ -95,7 +97,7 @@ export function FileInfoViewer({
 }) {
   return (
     <section
-      aria-label="ファイル情報"
+      aria-label={ja.media.infoTitle}
       className="file-info-viewer media-viewer"
     >
       {linkTarget === undefined ? (
@@ -103,24 +105,22 @@ export function FileInfoViewer({
           <DownloadLink contentUrl={contentUrl} path={path} />
         </div>
       ) : (
-        <p>
-          シンボリックリンクです。リンク先を開かず、リンク自体の情報だけを表示します。
-        </p>
+        <p>{ja.media.symlinkInfo}</p>
       )}
       <dl>
-        <dt>パス</dt>
+        <dt>{ja.media.path}</dt>
         <dd>{path}</dd>
-        <dt>種類</dt>
-        <dd>{linkTarget === undefined ? mediaType : "シンボリックリンク"}</dd>
+        <dt>{ja.media.type}</dt>
+        <dd>{linkTarget === undefined ? mediaType : ja.media.symlink}</dd>
         {linkTarget !== undefined ? (
           <>
-            <dt>リンク先</dt>
+            <dt>{ja.media.linkTarget}</dt>
             <dd>{linkTarget}</dd>
           </>
         ) : null}
-        <dt>サイズ</dt>
+        <dt>{ja.media.size}</dt>
         <dd>{formatSize(size)}</dd>
-        <dt>更新日時</dt>
+        <dt>{ja.media.updatedAt}</dt>
         <dd>{formatUpdatedAt(updatedAt)}</dd>
       </dl>
     </section>

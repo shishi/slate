@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { ja } from "../../ui/ja";
 
 type Sizing = "fit" | "actual";
 type NaturalSize = { height: number; width: number };
@@ -63,8 +64,12 @@ export function ImageViewer({
   };
 
   return (
-    <section aria-label="画像ビューアー" className="media-viewer">
-      <div aria-label="画像操作" className="viewer-toolbar" role="toolbar">
+    <section aria-label={ja.image.title} className="media-viewer">
+      <div
+        aria-label={ja.image.toolbar}
+        className="viewer-toolbar"
+        role="toolbar"
+      >
         <button
           onClick={() => {
             setSizing("actual");
@@ -72,7 +77,7 @@ export function ImageViewer({
           }}
           type="button"
         >
-          拡大
+          {ja.image.zoomIn}
         </button>
         <button
           onClick={() => {
@@ -81,7 +86,7 @@ export function ImageViewer({
           }}
           type="button"
         >
-          縮小
+          {ja.image.zoomOut}
         </button>
         <button
           onClick={() => {
@@ -90,7 +95,7 @@ export function ImageViewer({
           }}
           type="button"
         >
-          実寸
+          {ja.image.actualSize}
         </button>
         <button
           onClick={() => {
@@ -99,45 +104,43 @@ export function ImageViewer({
           }}
           type="button"
         >
-          画面に合わせる
+          {ja.image.fit}
         </button>
         <button
           onClick={() => setRotation((value) => value - 90)}
           type="button"
         >
-          左回転
+          {ja.image.rotateLeft}
         </button>
         <button
           onClick={() => setRotation((value) => value + 90)}
           type="button"
         >
-          右回転
+          {ja.image.rotateRight}
         </button>
         <button
           onClick={() => {
             setFullscreenError(null);
             const request = stageRef.current?.requestFullscreen;
             if (!request || !stageRef.current) {
-              setFullscreenError("全画面表示を開始できませんでした。");
+              setFullscreenError(ja.image.fullscreenFailed);
               return;
             }
             void request
               .call(stageRef.current)
-              .catch(() =>
-                setFullscreenError("全画面表示を開始できませんでした。"),
-              );
+              .catch(() => setFullscreenError(ja.image.fullscreenFailed));
           }}
           type="button"
         >
-          全画面
+          {ja.image.fullscreen}
         </button>
         <a download={filename} href={contentUrl}>
-          ダウンロード
+          {ja.common.download}
         </a>
         {fullscreenError ? <span role="alert">{fullscreenError}</span> : null}
       </div>
       <figure
-        aria-label="画像表示領域"
+        aria-label={ja.image.stage}
         className="image-stage"
         data-panning={panning}
         onPointerDown={(event) => {
