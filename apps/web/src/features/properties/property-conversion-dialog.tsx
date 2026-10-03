@@ -1,10 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import {
-  PROPERTY_TYPE_LABELS,
-  type PropertyType,
-} from "../../../../../shared/property-types";
+import type { PropertyType } from "../../../../../shared/property-types";
 import type { BatchSaveTextRequest } from "../../api/generated";
 import type { BrowserApi } from "../../app";
+import { ja } from "../../ui/ja";
 import { TextComparison } from "../history/revision-history-pane";
 import {
   convertFrontmatterProperty,
@@ -58,7 +56,7 @@ export function PropertyConversionDialog({
         if (!/\.(md|markdown)$/i.test(file.path)) continue;
         const model = parseFrontmatterProperties(file.content);
         if (model.status === "invalid") {
-          failures.push(`${file.path}: YAMLが不正なため変換しません`);
+          failures.push(ja.conversion.invalidYaml(file.path));
           continue;
         }
         const property = model.properties.find(
@@ -71,7 +69,7 @@ export function PropertyConversionDialog({
           kind,
         );
         if (!converted.ok) {
-          failures.push(`${file.path}: 変換できない値を保持します`);
+          failures.push(ja.conversion.unsupported(file.path));
           continue;
         }
         if (converted.source !== file.content)
@@ -90,10 +88,7 @@ export function PropertyConversionDialog({
       }
     })()
       .catch(() => {
-        if (active)
-          setError(
-            "変換候補を読み込めませんでした。接続を確認して開き直してください。",
-          );
+        if (active) setError(ja.conversion.loadFailed);
       })
       .finally(() => {
         if (active) setBusy(false);
@@ -121,9 +116,7 @@ export function PropertyConversionDialog({
         setSelected(new Set());
       } else onClose();
     } catch {
-      setError(
-        "変換を完了できませんでした。値の変更、未同期の編集、接続を確認し、プレビューからやり直してください。",
-      );
+      setError(ja.conversion.failed);
       setFiles([]);
       setSelected(new Set());
     } finally {
@@ -141,18 +134,15 @@ export function PropertyConversionDialog({
         else onClose();
       }}
     >
-      <h2 id="property-conversion-title">{propertyKey} の型変換</h2>
-      <p>
-        Vault全体で {PROPERTY_TYPE_LABELS[kind]}{" "}
-        に変換できる値の差分を確認します。変換できない値は保持します。共通型の設定と値の変換は別の操作です。
-      </p>
-      {busy ? <p role="status">候補を確認しています。</p> : null}
-      {applying ? <p role="status">値を変換しています。</p> : null}
+      <h2 id="property-conversion-title">{ja.conversion.title(propertyKey)}</h2>
+      <p>{ja.conversion.help(ja.properties.types[kind])}</p>
+      {busy ? <p role="status">{ja.conversion.checking}</p> : null}
+      {applying ? <p role="status">{ja.conversion.applying}</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
       {blockedReason ? <p role="status">{blockedReason}</p> : null}
       {!busy && files.length === 0 && !error && !notice ? (
-        <p>変換する値はありません。</p>
+        <p>{ja.conversion.empty}</p>
       ) : null}
       <ul>
         {skipped.map((message) => (
@@ -165,7 +155,7 @@ export function PropertyConversionDialog({
             <label>
               <input
                 type="checkbox"
-                aria-label={`${file.path} を変換`}
+                aria-label={ja.conversion.selectFile(file.path)}
                 checked={selected.has(file.path)}
                 disabled={applying}
                 onChange={(event) => {
@@ -181,19 +171,19 @@ export function PropertyConversionDialog({
               {file.path}
             </label>
             <button type="button" onClick={() => setPath(file.path)}>
-              差分を表示
+              {ja.conversion.showDiff}
             </button>
           </li>
         ))}
       </ul>
       {file ? (
-        <section aria-label={`${file.path} の変換差分`}>
+        <section aria-label={ja.conversion.fileDiff(file.path)}>
           <h3>{file.path}</h3>
           <TextComparison
             before={file.before}
             current={file.after}
-            label="属性変換前と変換後の比較"
-            caption="変換前 / 変換後"
+            label={ja.conversion.comparison}
+            caption={ja.conversion.comparisonCaption}
           />
         </section>
       ) : null}
@@ -202,10 +192,10 @@ export function PropertyConversionDialog({
         disabled={busy || applying || !!blockedReason || selected.size === 0}
         onClick={() => void convert()}
       >
-        選択した値を変換
+        {ja.conversion.apply}
       </button>
       <button type="button" disabled={applying} onClick={onClose}>
-        閉じる
+        {ja.common.close}
       </button>
     </dialog>
   );

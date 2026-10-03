@@ -1,12 +1,12 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
-  PROPERTY_TYPE_LABELS,
   PROPERTY_TYPES,
   type PropertyType,
   type PropertyTypes,
 } from "../../../../../shared/property-types";
 import type { TimestampRepairPreviewResponse } from "../../api/generated";
 import type { BrowserApi } from "../../app";
+import { ja } from "../../ui/ja";
 import {
   addFrontmatterListItem,
   addFrontmatterProperty,
@@ -34,27 +34,27 @@ function PropertiesContainer({
 }) {
   return pane ? (
     <section
-      aria-label="属性"
+      aria-label={ja.properties.title}
       className="markdown-properties markdown-properties-pane"
     >
-      <h2>属性</h2>
+      <h2>{ja.properties.title}</h2>
       {children}
     </section>
   ) : (
     <details className="markdown-properties" open>
-      <summary>属性</summary>
+      <summary>{ja.properties.title}</summary>
       {children}
     </details>
   );
 }
 
 const kindLabels: Record<EditableScalarKind, string> = {
-  text: "テキスト",
-  number: "数値",
-  boolean: "真偽値",
-  date: "日付",
-  datetime: "日時",
-  link: "内部リンク",
+  text: ja.properties.types.text,
+  number: ja.properties.types.number,
+  boolean: ja.properties.types.boolean,
+  date: ja.properties.types.date,
+  datetime: ja.properties.types.datetime,
+  link: ja.properties.types.link,
 };
 
 function patchErrorMessage(
@@ -62,23 +62,23 @@ function patchErrorMessage(
 ): string {
   switch (result.reason) {
     case "invalid_source":
-      return `${result.line}行${result.column}列のYAMLが不正です。ソースを修正してください。`;
+      return ja.properties.invalidYaml(result.line, result.column);
     case "managed_property":
-      return "created_at と updated_at は自動管理されるため変更できません。";
+      return ja.properties.managedError;
     case "duplicate_key":
-      return "同じ名前の属性がすでにあります。";
+      return ja.properties.duplicateError;
     case "unsupported_value":
-      return "入力値の種類を維持できないため変更しませんでした。";
+      return ja.properties.unsupportedError;
     case "stale_property":
     case "stale_list_item":
-      return "属性が更新されています。現在の値を確認してやり直してください。";
+      return ja.properties.staleError;
     case "missing_property":
     case "missing_list_item":
-      return "対象の属性が見つかりません。";
+      return ja.properties.missingError;
     case "serialization_failed":
-      return "YAMLを安全に書き戻せませんでした。ソースは変更していません。";
+      return ja.properties.serializationError;
     case "invalid_key":
-      return "空でなく、改行を含まない属性名を入力してください。";
+      return ja.properties.invalidName;
   }
 }
 
@@ -174,7 +174,7 @@ function KindSelect({
         }
         value={value}
       >
-        <option value="">種類を選択</option>
+        <option value="">{ja.properties.selectKind}</option>
         {Object.entries(kindLabels).map(([kind, name]) => (
           <option key={kind} value={kind}>
             {name}
@@ -210,7 +210,7 @@ function ListPropertyEditor({
         {property.items.map((item, index) => (
           <li key={item.identity}>
             <ScalarInput
-              label={`項目 ${index + 1}`}
+              label={ja.properties.item(index + 1)}
               onChange={(value) =>
                 apply(
                   setFrontmatterListItem(
@@ -237,7 +237,7 @@ function ListPropertyEditor({
                 }
                 type="button"
               >
-                項目 {index + 1}を削除
+                {ja.properties.deleteItem(index + 1)}
               </button>
             ) : null}
           </li>
@@ -246,13 +246,13 @@ function ListPropertyEditor({
       {!property.managed ? (
         <div className="property-list-addition">
           <KindSelect
-            label="追加する項目の種類"
+            label={ja.properties.addItemKind}
             onChange={selectKind}
             value={newKind}
           />
           {newValue ? (
             <ScalarInput
-              label="追加する項目の値"
+              label={ja.properties.addItemValue}
               onChange={setNewValue}
               onInvalidNumber={invalidNumber}
               value={newValue}
@@ -269,7 +269,7 @@ function ListPropertyEditor({
             }}
             type="button"
           >
-            項目を追加
+            {ja.properties.addItem}
           </button>
         </div>
       ) : null}
@@ -309,13 +309,13 @@ function PropertyEditor({
 
   return (
     <section
-      aria-label={`プロパティー ${property.key}`}
+      aria-label={ja.properties.property(property.key)}
       className="markdown-property"
     >
       {editable ? (
         <div className="property-name-actions">
           <label>
-            属性名
+            {ja.properties.name}
             <input
               onChange={(event) => setNextKey(event.currentTarget.value)}
               value={nextKey}
@@ -328,25 +328,25 @@ function PropertyEditor({
             }
             type="button"
           >
-            属性名を変更
+            {ja.properties.rename}
           </button>
           <button
             onClick={() => apply(deleteFrontmatterProperty(source, property))}
             type="button"
           >
-            属性を削除
+            {ja.properties.remove}
           </button>
         </div>
       ) : (
         <h3>{property.key}</h3>
       )}
       {property.managed ? (
-        <p className="property-note">自動管理・読み取り専用</p>
+        <p className="property-note">{ja.properties.managed}</p>
       ) : null}
       {!property.managed && onTypeChange ? (
         <div>
           <label>
-            Vault共通型
+            {ja.properties.sharedType}
             <select
               value={declared ?? ""}
               disabled={typeBusy || !navigator.onLine}
@@ -359,22 +359,22 @@ function PropertyEditor({
                 )
               }
             >
-              <option value="">ファイルの値から判断</option>
+              <option value="">{ja.properties.inferType}</option>
               {PROPERTY_TYPES.map((kind) => (
                 <option key={kind} value={kind}>
-                  {PROPERTY_TYPE_LABELS[kind]}
+                  {ja.properties.types[kind]}
                 </option>
               ))}
             </select>
           </label>
           {mismatch ? (
             <p role="status">
-              型が不一致です。値は{" "}
-              {property.kind === "unsupported"
-                ? "未対応のYAML"
-                : PROPERTY_TYPE_LABELS[property.kind]}
-              、共通型は {PROPERTY_TYPE_LABELS[declared]}{" "}
-              です。値を保持し、変換まで読み取り専用にします。
+              {ja.properties.mismatch(
+                property.kind === "unsupported"
+                  ? ja.properties.unsupportedYaml
+                  : ja.properties.types[property.kind],
+                ja.properties.types[declared],
+              )}
             </p>
           ) : null}
           {declared && onConvert ? (
@@ -383,13 +383,13 @@ function PropertyEditor({
               disabled={typeBusy || conversionBlocked}
               onClick={() => onConvert(property.key, declared)}
             >
-              値の変換をプレビュー
+              {ja.properties.previewConversion}
             </button>
           ) : null}
         </div>
       ) : null}
       {property.kind === "unsupported" ? (
-        <div aria-label="読み取り専用のYAML" role="note">
+        <div aria-label={ja.properties.readOnlyYaml} role="note">
           <pre>{property.raw}</pre>
         </div>
       ) : property.kind === "list" ? (
@@ -406,7 +406,7 @@ function PropertyEditor({
         </fieldset>
       ) : (
         <ScalarInput
-          label="値"
+          label={ja.properties.value}
           onChange={(value) =>
             apply(setFrontmatterProperty(source, property, value, types))
           }
@@ -468,9 +468,7 @@ export function MarkdownProperties({
         },
         () => {
           if (active && generation === typesGeneration.current)
-            setTypeMessage(
-              "Vault共通型を取得できませんでした。型の設定は接続後に行えます。",
-            );
+            setTypeMessage(ja.properties.loadTypesFailed);
         },
       );
     };
@@ -490,9 +488,9 @@ export function MarkdownProperties({
     try {
       const result = await api.setPropertyType(key, kind);
       if (generation === typesGeneration.current) setTypes(result);
-      setTypeMessage("共通型を保存しました。文書の値は自動変換しません。");
+      setTypeMessage(ja.properties.savedType);
     } catch {
-      setTypeMessage("共通型を保存できませんでした。接続を確認してください。");
+      setTypeMessage(ja.properties.saveTypeFailed);
     } finally {
       setTypeBusy(false);
     }
@@ -523,7 +521,9 @@ export function MarkdownProperties({
         setRepairPreview(preview);
     } catch (error) {
       setRepairMessage(
-        `修復プレビューを取得できませんでした: ${error instanceof Error ? error.message : String(error)}`,
+        ja.properties.repairPreviewFailed(
+          error instanceof Error ? error.message : String(error),
+        ),
       );
     } finally {
       setRepairBusy(false);
@@ -542,13 +542,13 @@ export function MarkdownProperties({
     try {
       const warning = await onRepairTimestamps(repairPreview);
       setRepairPreview(null);
-      setRepairMessage(
-        warning ?? "管理日時を修復しました。履歴から元に戻せます。",
-      );
+      setRepairMessage(warning ?? ja.properties.repaired);
     } catch (error) {
       setRepairPreview(null);
       setRepairMessage(
-        `管理日時を修復できませんでした。プレビューからやり直してください: ${error instanceof Error ? error.message : String(error)}`,
+        ja.properties.repairFailed(
+          error instanceof Error ? error.message : String(error),
+        ),
       );
     } finally {
       setRepairBusy(false);
@@ -564,8 +564,7 @@ export function MarkdownProperties({
     if (result.source !== source) onChange(result.source);
     return true;
   };
-  const invalidNumber = () =>
-    setMutationError("有限の数値を入力してください。");
+  const invalidNumber = () => setMutationError(ja.properties.finiteNumber);
   const selectNewKind = (kind: KindSelection) => {
     setNewKind(kind);
     setNewValue(kind ? valueForKind(kind) : null);
@@ -575,8 +574,7 @@ export function MarkdownProperties({
     return (
       <PropertiesContainer pane={pane}>
         <p role="alert">
-          {model.line}行{model.column}
-          列のYAMLが不正です。ソースを修正してください。
+          {ja.properties.invalidYaml(model.line, model.column)}
         </p>
       </PropertiesContainer>
     );
@@ -593,7 +591,7 @@ export function MarkdownProperties({
       {missingManaged.length > 0 ? (
         <div>
           <p className="property-note">
-            {missingManaged.join(" と ")} は次の保存成功時に作成されます。
+            {ja.properties.missingManaged(missingManaged)}
           </p>
           {onPreviewTimestampRepair ? (
             <button
@@ -601,7 +599,7 @@ export function MarkdownProperties({
               disabled={Boolean(repairBlockedReason) || repairBusy}
               onClick={() => void previewRepair()}
             >
-              管理日時の修復プレビュー
+              {ja.properties.previewRepair}
             </button>
           ) : null}
           {repairBlockedReason && onPreviewTimestampRepair ? (
@@ -611,17 +609,15 @@ export function MarkdownProperties({
       ) : null}
       {repairPreview ? (
         <section
-          aria-label="管理日時の修復"
+          aria-label={ja.properties.repairTitle}
           className="timestamp-repair-preview"
         >
-          <h3>管理日時の推定値</h3>
-          <p>
-            実際の作成日時を保証する値ではありません。推定元と修復後の内容を確認してください。
-          </p>
+          <h3>{ja.properties.estimates}</h3>
+          <p>{ja.properties.estimateHelp}</p>
           <dl>
             {repairPreview.estimates.map((estimate) => (
               <div key={estimate.field}>
-                <dt>{estimate.field}（推定値）</dt>
+                <dt>{ja.properties.estimate(estimate.field)}</dt>
                 <dd>
                   <time dateTime={estimate.value}>
                     {new Date(estimate.value).toLocaleString("ja-JP", {
@@ -634,9 +630,9 @@ export function MarkdownProperties({
                 <dd>
                   {
                     {
-                      filesystem_birthtime: "ファイル作成日時",
-                      earliest_retained_observation: "保持された最古の観測日時",
-                      filesystem_mtime: "ファイル更新日時",
+                      filesystem_birthtime: ja.properties.birthtime,
+                      earliest_retained_observation: ja.properties.observation,
+                      filesystem_mtime: ja.properties.mtime,
                     }[estimate.source]
                   }
                 </dd>
@@ -644,7 +640,7 @@ export function MarkdownProperties({
             ))}
           </dl>
           <details open>
-            <summary>修復後のドキュメント</summary>
+            <summary>{ja.properties.repairedDocument}</summary>
             <pre>{repairPreview.content}</pre>
           </details>
           <button
@@ -652,7 +648,7 @@ export function MarkdownProperties({
             disabled={Boolean(repairBlockedReason) || repairBusy}
             onClick={() => void confirmRepair()}
           >
-            確認した推定値で修復
+            {ja.properties.confirmRepair}
           </button>
           <button
             type="button"
@@ -662,14 +658,14 @@ export function MarkdownProperties({
               setRepairMessage(null);
             }}
           >
-            修復をキャンセル
+            {ja.properties.cancelRepair}
           </button>
         </section>
       ) : null}
       {repairMessage ? <p role="status">{repairMessage}</p> : null}
       {typeMessage ? <p role="status">{typeMessage}</p> : null}
       {model.status === "absent" || model.properties.length === 0 ? (
-        <p>編集できる属性はまだありません。</p>
+        <p>{ja.properties.empty}</p>
       ) : (
         <div className="markdown-property-list">
           {model.properties.map((property) => (
@@ -693,22 +689,22 @@ export function MarkdownProperties({
         </div>
       )}
       {mutationError ? <p role="alert">{mutationError}</p> : null}
-      <section aria-label="属性を追加" className="property-addition">
+      <section aria-label={ja.properties.add} className="property-addition">
         <label>
-          新しい属性名
+          {ja.properties.newName}
           <input
             onChange={(event) => setNewKey(event.currentTarget.value)}
             value={newKey}
           />
         </label>
         <KindSelect
-          label="新しい属性の種類"
+          label={ja.properties.newKind}
           onChange={selectNewKind}
           value={newKind}
         />
         {newValue ? (
           <ScalarInput
-            label="新しい属性の値"
+            label={ja.properties.newValue}
             onChange={setNewValue}
             onInvalidNumber={invalidNumber}
             value={newValue}
@@ -726,7 +722,7 @@ export function MarkdownProperties({
           }}
           type="button"
         >
-          属性を追加
+          {ja.properties.add}
         </button>
       </section>
     </PropertiesContainer>
