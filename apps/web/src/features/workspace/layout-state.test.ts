@@ -30,6 +30,7 @@ describe("workspace layout state", () => {
       markdownViewMode: "split",
       htmlViewMode: "source",
       scrollSyncEnabled: true,
+      theme: "dark",
     });
   });
 
@@ -48,10 +49,15 @@ describe("workspace layout state", () => {
       markdownViewMode: "safe" as const,
       htmlViewMode: "split" as const,
       scrollSyncEnabled: false,
+      theme: "light" as const,
     };
     saveLayoutState(state, adapter);
     expect(storage.has(LAYOUT_STATE_KEY)).toBe(true);
     expect(loadLayoutState(adapter)).toEqual(state);
+
+    const { theme: _theme, ...beforeTheme } = state;
+    storage.set(LAYOUT_STATE_KEY, JSON.stringify(beforeTheme));
+    expect(loadLayoutState(adapter)).toEqual({ ...beforeTheme, theme: "dark" });
 
     const { scrollSyncEnabled: _scrollSyncEnabled, ...legacyState } = state;
     storage.set(LAYOUT_STATE_KEY, JSON.stringify(legacyState));

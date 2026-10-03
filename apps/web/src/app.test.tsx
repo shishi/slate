@@ -3787,6 +3787,7 @@ describe("App", () => {
         markdownViewMode: "source",
         htmlViewMode: "safe",
         scrollSyncEnabled: true,
+        theme: "dark",
       }),
     );
 

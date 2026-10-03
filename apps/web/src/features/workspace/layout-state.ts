@@ -19,6 +19,7 @@ export type LayoutState = {
   markdownViewMode: PersistedDocumentViewMode;
   htmlViewMode: PersistedDocumentViewMode;
   scrollSyncEnabled: boolean;
+  theme: "dark" | "light" | "system";
 };
 
 export const DEFAULT_LAYOUT_STATE: LayoutState = {
@@ -30,6 +31,7 @@ export const DEFAULT_LAYOUT_STATE: LayoutState = {
   markdownViewMode: "source",
   htmlViewMode: "safe",
   scrollSyncEnabled: true,
+  theme: "dark",
 };
 
 function widthKey(panel: WorkspacePanel): "explorerWidth" | "tocWidth" {
@@ -136,6 +138,10 @@ function parseLayoutState(value: unknown): LayoutState | null {
     markdownViewMode: candidate.markdownViewMode,
     htmlViewMode: candidate.htmlViewMode,
     scrollSyncEnabled: candidate.scrollSyncEnabled ?? true,
+    theme:
+      candidate.theme === "light" || candidate.theme === "system"
+        ? candidate.theme
+        : "dark",
   };
 }
 

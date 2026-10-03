@@ -758,6 +758,28 @@ export function App({
   }, [layoutState]);
 
   useEffect(() => {
+    const root = globalThis.document.documentElement;
+    const preference = layoutState.theme;
+    const media =
+      preference === "system"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : undefined;
+    const apply = () => {
+      root.dataset.theme = media
+        ? media.matches
+          ? "dark"
+          : "light"
+        : preference;
+    };
+    apply();
+    media?.addEventListener("change", apply);
+    return () => {
+      media?.removeEventListener("change", apply);
+      delete root.dataset.theme;
+    };
+  }, [layoutState.theme]);
+
+  useEffect(() => {
     const resize = (event: PointerEvent) => {
       const active = panelResizeRef.current;
       if (active) {
@@ -3933,6 +3955,10 @@ export function App({
       {settingsOpen ? (
         <AssetSettings
           api={api}
+          theme={layoutState.theme}
+          onThemeChange={(theme) =>
+            setLayoutState((current) => ({ ...current, theme }))
+          }
           readStorageOverview={sync?.readStorageOverview}
           eraseLocalData={sync?.eraseLocalData}
           onClose={() => setSettingsOpen(false)}
