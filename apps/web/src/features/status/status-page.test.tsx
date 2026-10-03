@@ -42,8 +42,6 @@ const available = [
 
 const planned = [
   "asset management and attachments",
-  "vault-wide property type registry",
-  "bulk property conversion",
   "HTML Run isolation",
   "full offline mutations",
   "multi-device merge",

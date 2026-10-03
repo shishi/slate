@@ -903,13 +903,47 @@ export interface RevisionReadResponse {
   warning?: RevisionReadResponseWarning;
 }
 
-export interface ServerSettings {
-  /** @minLength 1 */
-  assetDirectory: string;
+export interface PropertyTypes {
+  [key: string]:
+    | "text"
+    | "number"
+    | "boolean"
+    | "date"
+    | "datetime"
+    | "link"
+    | "list";
 }
 
 export interface SettingsError {
   code: string;
+}
+
+/**
+ * @nullable
+ */
+export type PropertyTypeRequestKind =
+  | (typeof PropertyTypeRequestKind)[keyof typeof PropertyTypeRequestKind]
+  | null;
+
+export const PropertyTypeRequestKind = {
+  text: "text",
+  number: "number",
+  boolean: "boolean",
+  date: "date",
+  datetime: "datetime",
+  link: "link",
+  list: "list",
+} as const;
+
+export interface PropertyTypeRequest {
+  key: string;
+  /** @nullable */
+  kind: PropertyTypeRequestKind;
+}
+
+export interface ServerSettings {
+  /** @minLength 1 */
+  assetDirectory: string;
 }
 
 export type LivenessResponseStatus =
@@ -4071,6 +4105,129 @@ export const getApiV1RevisionsContent = async (
     status: res.status,
     headers: res.headers,
   } as getApiV1RevisionsContentResponse;
+};
+
+export type getApiV1PropertyTypesResponse200 = {
+  data: PropertyTypes;
+  status: 200;
+};
+
+export type getApiV1PropertyTypesResponse503 = {
+  data: SettingsError;
+  status: 503;
+};
+
+export type getApiV1PropertyTypesResponseSuccess =
+  getApiV1PropertyTypesResponse200 & {
+    headers: Headers;
+  };
+export type getApiV1PropertyTypesResponseError =
+  getApiV1PropertyTypesResponse503 & {
+    headers: Headers;
+  };
+
+export type getApiV1PropertyTypesResponse =
+  | getApiV1PropertyTypesResponseSuccess
+  | getApiV1PropertyTypesResponseError;
+
+export const getGetApiV1PropertyTypesUrl = () => {
+  return `/api/v1/property-types`;
+};
+
+export const getApiV1PropertyTypes = async (
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1PropertyTypesResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1PropertyTypesUrl(), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1PropertyTypesResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1PropertyTypesResponse;
+};
+
+export type putApiV1PropertyTypesResponse200 = {
+  data: PropertyTypes;
+  status: 200;
+};
+
+export type putApiV1PropertyTypesResponse400 = {
+  data: SettingsError;
+  status: 400;
+};
+
+export type putApiV1PropertyTypesResponse403 = {
+  data: SettingsError;
+  status: 403;
+};
+
+export type putApiV1PropertyTypesResponse503 = {
+  data: SettingsError;
+  status: 503;
+};
+
+export type putApiV1PropertyTypesResponseSuccess =
+  putApiV1PropertyTypesResponse200 & {
+    headers: Headers;
+  };
+export type putApiV1PropertyTypesResponseError = (
+  | putApiV1PropertyTypesResponse400
+  | putApiV1PropertyTypesResponse403
+  | putApiV1PropertyTypesResponse503
+) & {
+  headers: Headers;
+};
+
+export type putApiV1PropertyTypesResponse =
+  | putApiV1PropertyTypesResponseSuccess
+  | putApiV1PropertyTypesResponseError;
+
+export const getPutApiV1PropertyTypesUrl = () => {
+  return `/api/v1/property-types`;
+};
+
+export const putApiV1PropertyTypes = async (
+  propertyTypeRequest: PropertyTypeRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<putApiV1PropertyTypesResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPutApiV1PropertyTypesUrl(), {
+    ...options,
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(propertyTypeRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: putApiV1PropertyTypesResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as putApiV1PropertyTypesResponse;
 };
 
 export type getApiV1SettingsResponse200 = {

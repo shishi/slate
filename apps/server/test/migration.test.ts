@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { restoreBackup } from "../src/backup";
 import { openRuntimeLedger } from "../src/change/runtime-lifecycle";
 import type { Ledger } from "../src/storage/ledger";
-import { LEDGER_SCHEMA } from "../src/storage/schema";
+import { LEDGER_SCHEMA, LEDGER_SCHEMA_VERSION } from "../src/storage/schema";
 
 for (const failure of [false, true])
   test(`backs up legacy state before ${failure ? "rolling back a failed" : "committing a"} schema migration`, async () => {
@@ -82,7 +82,7 @@ for (const failure of [false, true])
           database
             .query<{ user_version: number }, []>("PRAGMA user_version")
             .get()?.user_version,
-        ).toBe(failure ? 0 : 1);
+        ).toBe(failure ? 0 : LEDGER_SCHEMA_VERSION);
         expect(
           database
             .query<{ name: string }, []>("PRAGMA table_info(operations)")

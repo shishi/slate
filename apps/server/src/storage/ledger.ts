@@ -2,6 +2,10 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type {
+  PropertyType,
+  PropertyTypes,
+} from "../../../../shared/property-types";
 import { LEDGER_SCHEMA, LEDGER_SCHEMA_VERSION } from "./schema";
 
 export type OperationKind =
@@ -153,6 +157,27 @@ function revisionFromRow(row: RevisionRow): RevisionRecord {
 }
 
 export class Ledger {
+  getPropertyTypes(): PropertyTypes {
+    return Object.fromEntries(
+      this.database
+        .query<{ key: string; kind: PropertyType }, []>(
+          "SELECT key, kind FROM property_types ORDER BY key",
+        )
+        .all()
+        .map((row) => [row.key, row.kind]),
+    );
+  }
+
+  setPropertyType(key: string, kind: PropertyType | null): void {
+    if (kind === null)
+      this.database.query("DELETE FROM property_types WHERE key = ?").run(key);
+    else
+      this.database
+        .query(
+          "INSERT INTO property_types (key, kind) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET kind = excluded.kind",
+        )
+        .run(key, kind);
+  }
   private isOpen = true;
 
   private constructor(

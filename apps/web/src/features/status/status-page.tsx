@@ -178,7 +178,7 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "frontmatter properties",
     description:
-      "ファイル単位のloss-aware編集。未対応のYAML値と自動管理日時は読み取り専用",
+      "ファイル単位のloss-aware編集。未対応のYAML値と自動管理日時は読み取り専用。Vault共通型と不一致表示、ファイル別差分確認付きの一括変換・Undo。共通型はオフライン保持し、設定・変換はオンライン",
   },
   {
     label: "large text editing",
@@ -262,14 +262,6 @@ const planned: readonly Capability[] = [
   {
     label: "asset management and attachments",
     description: "オフライン添付",
-  },
-  {
-    label: "vault-wide property type registry",
-    description: "Vault全体で共有する属性表示型の登録",
-  },
-  {
-    label: "bulk property conversion",
-    description: "属性値の型を確認付きで一括変換",
   },
   { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
   {

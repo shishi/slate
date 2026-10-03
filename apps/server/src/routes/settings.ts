@@ -1,6 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
+import { PROPERTY_TYPES } from "../../../../shared/property-types";
 import { VaultError } from "../domain/errors";
 import { resolveWriteSafePath } from "../domain/path-policy";
 import type { Ledger } from "../storage/ledger";
@@ -41,24 +42,80 @@ const putSettingsRoute = createRoute({
   } as const,
 });
 
+const propertyTypesResponse = z
+  .record(z.string(), z.enum(PROPERTY_TYPES))
+  .openapi("PropertyTypes");
+const propertyTypeRequest = z
+  .object({
+    key: z
+      .string()
+      .refine(
+        (key) =>
+          !!key.trim() &&
+          !/[\r\n]/.test(key) &&
+          key !== "created_at" &&
+          key !== "updated_at",
+      ),
+    kind: z.enum(PROPERTY_TYPES).nullable(),
+  })
+  .openapi("PropertyTypeRequest");
+const propertyTypesResponses = {
+  200: {
+    content: { "application/json": { schema: propertyTypesResponse } },
+    description: "Vault property display types",
+  },
+  503: { ...errorResponse, description: "Settings storage unavailable" },
+} as const;
+const getPropertyTypes = createRoute({
+  method: "get",
+  path: "/api/v1/property-types",
+  responses: propertyTypesResponses,
+});
+const putPropertyType = createRoute({
+  method: "put",
+  path: "/api/v1/property-types",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: propertyTypeRequest } },
+    },
+  },
+  responses: {
+    ...propertyTypesResponses,
+    400: { ...errorResponse, description: "Invalid property type" },
+    403: { ...errorResponse, description: "Mutation origin rejected" },
+  } as const,
+});
+
 export function registerSettingsRoutes(
   app: OpenAPIHono,
   vaultRoot: string,
   allowedOrigin: string,
   ledger?: Ledger,
 ): void {
-  app.use("/api/v1/settings", async (context, next) => {
-    if (context.req.method === "PUT") {
-      const origin = context.req.header("Origin");
-      const fetchSite = context.req.header("Sec-Fetch-Site");
-      if (
-        (origin !== undefined && origin !== allowedOrigin) ||
-        fetchSite?.toLowerCase() === "cross-site"
-      ) {
-        return context.json({ code: "origin_forbidden" }, 403);
+  for (const path of ["/api/v1/settings", "/api/v1/property-types"])
+    app.use(path, async (context, next) => {
+      if (context.req.method === "PUT") {
+        const origin = context.req.header("Origin");
+        const fetchSite = context.req.header("Sec-Fetch-Site");
+        if (
+          (origin !== undefined && origin !== allowedOrigin) ||
+          fetchSite?.toLowerCase() === "cross-site"
+        ) {
+          return context.json({ code: "origin_forbidden" }, 403);
+        }
       }
-    }
-    await next();
+      await next();
+    });
+  app.openapi(getPropertyTypes, (context) => {
+    if (!ledger) return context.json({ code: "settings_unavailable" }, 503);
+    return context.json(ledger.getPropertyTypes(), 200);
+  });
+  app.openapi(putPropertyType, (context) => {
+    if (!ledger) return context.json({ code: "settings_unavailable" }, 503);
+    const { key, kind } = context.req.valid("json");
+    ledger.setPropertyType(key, kind);
+    return context.json(ledger.getPropertyTypes(), 200);
   });
   app.openapi(getSettingsRoute, (context) => {
     if (!ledger) return context.json({ code: "settings_unavailable" }, 503);

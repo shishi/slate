@@ -2,6 +2,83 @@ import { readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("shares property display types offline and confirms a recoverable Vault-wide conversion", async ({
+  page,
+  context,
+}) => {
+  const first = resolve("data/e2e-vault/typed-property-a.md");
+  const second = resolve("data/e2e-vault/typed-property-b.md");
+  const source = (value: string) =>
+    `---\ntyped_score: "${value}" # retain\ntitle: Keep\n---\nBody\n`;
+  await writeFile(first, source("12"));
+  await writeFile(second, source("unknown"));
+  try {
+    await page.goto("/");
+    await page
+      .getByRole("treeitem", { name: "typed-property-a.md", exact: true })
+      .press("Enter");
+    await page.getByRole("tab", { name: "属性", exact: true }).click();
+    let property = page.getByRole("region", {
+      name: "プロパティー typed_score",
+      exact: true,
+    });
+    await expect(property.getByLabel("Vault共通型")).toBeVisible();
+    await property.getByLabel("Vault共通型").selectOption("number");
+    await expect(property.getByText(/型が不一致/)).toBeVisible();
+    expect(await readFile(first, "utf8")).toBe(source("12"));
+    await page.waitForFunction(() =>
+      Boolean(navigator.serviceWorker.controller),
+    );
+    await context.setOffline(true);
+    await page.reload();
+    await page.getByRole("tab", { name: "属性", exact: true }).click();
+    property = page.getByRole("region", {
+      name: "プロパティー typed_score",
+      exact: true,
+    });
+    await expect(property.getByLabel("Vault共通型")).toHaveValue("number");
+    await expect(property.getByText(/型が不一致/)).toBeVisible();
+    await context.setOffline(false);
+    await page.reload();
+    await page.getByRole("tab", { name: "属性", exact: true }).click();
+    await page
+      .getByRole("region", { name: "プロパティー typed_score", exact: true })
+      .getByRole("button", { name: "値の変換をプレビュー", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog", {
+      name: "typed_score の型変換",
+      exact: true,
+    });
+    await expect(
+      dialog.getByText(/typed-property-b.md.*変換できない/),
+    ).toBeVisible();
+    await expect(dialog.getByLabel("typed-property-a.md を変換")).toBeChecked();
+    await dialog
+      .getByRole("button", { name: "選択した値を変換", exact: true })
+      .click();
+    await expect(dialog).toHaveCount(0);
+    await expect
+      .poll(() => readFile(first, "utf8"))
+      .toContain("typed_score: 12 # retain");
+    expect(await readFile(second, "utf8")).toBe(source("unknown"));
+    await page
+      .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+      .click();
+    await expect.poll(() => readFile(first, "utf8")).toBe(source("12"));
+  } finally {
+    await context.setOffline(false);
+    try {
+      await page.request.put("/api/v1/property-types", {
+        data: { key: "typed_score", kind: null },
+        timeout: 5000,
+      });
+    } finally {
+      await rm(first, { force: true });
+      await rm(second, { force: true });
+    }
+  }
+});
+
 test("confirms estimated timestamp repair and keeps it after offline reload", async ({
   page,
   context,

@@ -68,6 +68,53 @@ describe("server asset directory settings", () => {
     });
   });
 
+  test("shares property display types across restart without changing Vault values", async () => {
+    const source = '---\nscore: "12"\n---\nbody\n';
+    await writeFile(join(root, "note.md"), source);
+    const request = {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Origin: allowedOrigin },
+      body: JSON.stringify({ key: "score", kind: "number" }),
+    };
+    expect((await app.request("/api/v1/property-types", request)).status).toBe(
+      200,
+    );
+    ledger.close();
+    ledger = Ledger.open(join(sandbox, "state", "ledger.sqlite"));
+    app = createApp(config(), { ledger });
+    expect(await (await app.request("/api/v1/property-types")).json()).toEqual({
+      score: "number",
+    });
+    expect(await readFile(join(root, "note.md"), "utf8")).toBe(source);
+    expect(
+      (
+        await app.request("/api/v1/property-types", {
+          ...request,
+          headers: { ...request.headers, Origin: "https://other.example" },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request("/api/v1/property-types", {
+          ...request,
+          body: JSON.stringify({ key: "created_at", kind: "text" }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await app.request("/api/v1/property-types", {
+          ...request,
+          body: JSON.stringify({ key: "score", kind: null }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(await (await app.request("/api/v1/property-types")).json()).toEqual(
+      {},
+    );
+  });
+
   test("keeps default and previous directories readable and scans their reference history", async () => {
     for (const directory of [
       "_assets",

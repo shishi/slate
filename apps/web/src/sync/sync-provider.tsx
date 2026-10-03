@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { PropertyTypes } from "../../../../shared/property-types";
 import {
   compareSearchResults,
   MAX_SEARCH_RESULTS,
@@ -1504,6 +1505,40 @@ export function createOfflineApi(
   const uploadFiles = remote.uploadFiles;
   return {
     ...remote,
+    getPropertyTypes: remote.getPropertyTypes
+      ? async () => {
+          try {
+            const types = await remote.getPropertyTypes?.();
+            return await mutationGate.runExclusive(async () => {
+              if (!types || !isActive()) throw new Error("sync_stopped");
+              await database.put("settings", {
+                key: "propertyTypes",
+                value: JSON.stringify(types),
+              });
+              return types;
+            });
+          } catch (error) {
+            if (!isActive()) throw error;
+            const record = await database.get("settings", "propertyTypes");
+            if (record?.key === "propertyTypes")
+              return JSON.parse(record.value) as PropertyTypes;
+            throw error;
+          }
+        }
+      : undefined,
+    setPropertyType: remote.setPropertyType
+      ? async (key, kind) => {
+          const types = await remote.setPropertyType?.(key, kind);
+          return mutationGate.runExclusive(async () => {
+            if (!types || !isActive()) throw new Error("sync_stopped");
+            await database.put("settings", {
+              key: "propertyTypes",
+              value: JSON.stringify(types),
+            });
+            return types;
+          });
+        }
+      : undefined,
     search: async (query, options): Promise<SearchResponse> => {
       // Read one durable snapshot so local drafts cannot be replaced by a remote match.
       const documents = await mutationGate.runExclusive(async () => {

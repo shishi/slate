@@ -1,6 +1,7 @@
 import type { BrowserApi } from "../app";
 import {
   getApiV1Files,
+  getApiV1PropertyTypes,
   getApiV1ReferenceIndex,
   getApiV1References,
   getApiV1Revisions,
@@ -33,6 +34,7 @@ import {
   postApiV1OperationsUndo,
   postApiV1OperationsUpload,
   postApiV1Scan,
+  putApiV1PropertyTypes,
   putApiV1Settings,
 } from "./generated";
 
@@ -139,6 +141,13 @@ export const browserApi: BrowserApi = {
         sameOrigin,
         networkFetch,
       ),
+      200,
+    ),
+  getPropertyTypes: async () =>
+    unwrap(await getApiV1PropertyTypes(sameOrigin, networkFetch), 200),
+  setPropertyType: async (key, kind) =>
+    unwrap(
+      await putApiV1PropertyTypes({ key, kind }, sameOrigin, networkFetch),
       200,
     ),
   getSettings: async () =>

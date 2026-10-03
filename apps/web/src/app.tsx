@@ -9,6 +9,10 @@ import {
   useState,
 } from "react";
 import type {
+  PropertyType,
+  PropertyTypes,
+} from "../../../shared/property-types";
+import type {
   SearchOptions,
   SearchResponse,
 } from "../../../shared/vault-search";
@@ -71,6 +75,7 @@ import {
 import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { MarkdownProperties } from "./features/properties/markdown-properties";
+import { PropertyConversionDialog } from "./features/properties/property-conversion-dialog";
 import { DocumentReferencesPane } from "./features/references/document-references-pane";
 import { LinkRepairDialog } from "./features/references/link-repair-dialog";
 import { AssetSettings } from "./features/settings/asset-settings";
@@ -132,6 +137,11 @@ import type {
 } from "./sync/sync-provider";
 
 export type BrowserApi = {
+  getPropertyTypes?: () => Promise<PropertyTypes>;
+  setPropertyType?: (
+    key: string,
+    kind: PropertyType | null,
+  ) => Promise<PropertyTypes>;
   findLinkRepairs?: () => Promise<LinkRepairCandidatesResponse>;
   previewLinkRepair?: (
     request: LinkRepairPreviewRequest,
@@ -269,6 +279,7 @@ type UndoableOperation =
         | "Trashへの移動"
         | "一括Trash"
         | "一括置換"
+        | "属性の一括変換"
         | "一括リンク修復"
         | "復元";
       path: string;
@@ -647,6 +658,10 @@ export function App({
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [propertyConversion, setPropertyConversion] = useState<{
+    key: string;
+    kind: PropertyType;
+  } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [linkRepairOpen, setLinkRepairOpen] = useState(false);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
@@ -1415,7 +1430,7 @@ export function App({
   };
 
   const applyTextBatch = async (
-    action: "一括置換" | "一括リンク修復",
+    action: "一括置換" | "一括リンク修復" | "属性の一括変換",
     mutate: () => Promise<OperationResult>,
   ): Promise<string | undefined> => {
     if (
@@ -4168,6 +4183,27 @@ export function App({
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}
+      {propertyConversion &&
+      api.readReplacementDocuments &&
+      api.replaceTexts ? (
+        <PropertyConversionDialog
+          propertyKey={propertyConversion.key}
+          kind={propertyConversion.kind}
+          readDocuments={api.readReplacementDocuments}
+          blockedReason={historyBlockedReason}
+          apply={(items) =>
+            applyTextBatch("属性の一括変換", () => {
+              if (!api.replaceTexts) throw new Error("replacement_unavailable");
+              return api.replaceTexts({
+                ...audit,
+                operationId: operationId(),
+                items,
+              });
+            })
+          }
+          onClose={() => setPropertyConversion(null)}
+        />
+      ) : null}
       {switcherMode === "commands" ? (
         <CommandSwitcher
           items={commandItems}
@@ -5147,6 +5183,12 @@ export function App({
                   style={{ border: 0, margin: 0, padding: 0 }}
                 >
                   <MarkdownProperties
+                    api={api}
+                    onConvertProperty={
+                      api.readReplacementDocuments && api.replaceTexts
+                        ? (key, kind) => setPropertyConversion({ key, kind })
+                        : undefined
+                    }
                     key={`properties:${document.sessionId}`}
                     onChange={(value) => updateDocumentValue(value, true)}
                     repairBlockedReason={

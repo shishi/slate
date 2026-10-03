@@ -1,4 +1,4 @@
-export const LEDGER_SCHEMA_VERSION = 1;
+export const LEDGER_SCHEMA_VERSION = 2;
 
 export const LEDGER_SCHEMA = `
 CREATE TABLE IF NOT EXISTS operations (
@@ -60,4 +60,9 @@ CREATE TABLE IF NOT EXISTS asset_directories (
 );
 
 INSERT OR IGNORE INTO asset_directories (path) VALUES ('_assets');
+
+CREATE TABLE IF NOT EXISTS property_types (
+  key TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('text', 'number', 'boolean', 'date', 'datetime', 'link', 'list'))
+);
 `;

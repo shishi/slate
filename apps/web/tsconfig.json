@@ -16,6 +16,7 @@
   },
   "include": [
     "src",
+    "../../shared/property-types.ts",
     "vite.config.ts",
     "../../shared/text-merge.ts",
     "../../shared/vault-search.ts"

@@ -4,6 +4,7 @@ import { Document } from "yaml";
 import {
   addFrontmatterListItem,
   addFrontmatterProperty,
+  convertFrontmatterProperty,
   deleteFrontmatterListItem,
   deleteFrontmatterProperty,
   type FrontmatterPatchResult,
@@ -27,6 +28,47 @@ function patched(result: FrontmatterPatchResult): string {
   if (!result.ok) throw new Error(`Expected patch, got ${result.reason}`);
   return result.source;
 }
+
+it("edits a registered text property containing a date without imposing a date control", () => {
+  const source = "---\ndue: 2026-10-04\n---\nbody";
+  expect(
+    patched(
+      setFrontmatterProperty(
+        source,
+        property(source, "due"),
+        { kind: "text", value: "any text" },
+        { due: "text" },
+      ),
+    ),
+  ).toContain("due: any text");
+});
+
+it("previews explicit scalar/list conversion while preserving other YAML, comments and body", () => {
+  const source =
+    '---\r\nscore: "12" # retain\r\ntitle: keep\r\n---\r\nBody\r\nMixed\n';
+  const number = patched(
+    convertFrontmatterProperty(source, property(source, "score"), "number"),
+  );
+  expect(property(number, "score")).toMatchObject({
+    kind: "number",
+    value: 12,
+  });
+  expect(number).toContain("# retain\r\ntitle: keep\r\n---\r\nBody\r\nMixed\n");
+  const list = patched(
+    convertFrontmatterProperty(number, property(number, "score"), "list"),
+  );
+  expect(property(list, "score")).toMatchObject({
+    kind: "list",
+    items: [{ kind: "number", value: 12 }],
+  });
+  expect(
+    convertFrontmatterProperty(
+      source.replace('"12"', '"unknown"'),
+      property(source.replace('"12"', '"unknown"'), "score"),
+      "number",
+    ),
+  ).toMatchObject({ ok: false, reason: "unsupported_value" });
+});
 
 describe("parseFrontmatterProperties", () => {
   it("parses an empty start-of-document frontmatter mapping", () => {

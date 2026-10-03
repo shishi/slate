@@ -13,6 +13,7 @@
   },
   "include": [
     "src",
+    "../../shared/property-types.ts",
     "test",
     "scripts",
     "../../shared/text-merge.ts",

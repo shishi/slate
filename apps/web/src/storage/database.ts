@@ -83,6 +83,7 @@ export type PendingMutationClaim = {
 export type MutationClaim = DraftMutationClaim | PendingMutationClaim;
 
 export type SettingRecord =
+  | { key: "propertyTypes"; value: string }
   | {
       key: "persistentStorage";
       value: boolean;

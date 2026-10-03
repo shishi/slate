@@ -1958,17 +1958,20 @@
           "size"
         ]
       },
-      "ServerSettings": {
+      "PropertyTypes": {
         "type": "object",
-        "properties": {
-          "assetDirectory": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "required": [
-          "assetDirectory"
-        ]
+        "additionalProperties": {
+          "type": "string",
+          "enum": [
+            "text",
+            "number",
+            "boolean",
+            "date",
+            "datetime",
+            "link",
+            "list"
+          ]
+        }
       },
       "SettingsError": {
         "type": "object",
@@ -1979,6 +1982,46 @@
         },
         "required": [
           "code"
+        ]
+      },
+      "PropertyTypeRequest": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "text",
+              "number",
+              "boolean",
+              "date",
+              "datetime",
+              "link",
+              "list",
+              null
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "kind"
+        ]
+      },
+      "ServerSettings": {
+        "type": "object",
+        "properties": {
+          "assetDirectory": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "assetDirectory"
         ]
       },
       "LivenessResponse": {
@@ -4803,6 +4846,86 @@
                   "required": [
                     "code"
                   ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/property-types": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Vault property display types",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PropertyTypes"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PropertyTypeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Vault property display types",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PropertyTypes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid property type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Mutation origin rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsError"
                 }
               }
             }

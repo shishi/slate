@@ -12,6 +12,10 @@ import {
   YAMLMap,
   type YAMLSeq,
 } from "yaml";
+import type {
+  PropertyType,
+  PropertyTypes,
+} from "../../../../../shared/property-types";
 
 export type PropertyKind =
   | "text"
@@ -497,11 +501,23 @@ export function setFrontmatterProperty(
   source: string,
   reference: PropertyReference,
   value: EditableScalarValue,
+  types?: PropertyTypes,
 ): FrontmatterPatchResult {
   const context = existingContext(source, reference);
   if ("ok" in context) return context;
   if (context.property.managed)
     return { ok: false, reason: "managed_property" };
+  if (
+    context.property.kind !== "unsupported" &&
+    Object.hasOwn(types ?? {}, reference.key) &&
+    types?.[reference.key] === "text" &&
+    value.kind === "text" &&
+    isScalar(context.pair.value) &&
+    typeof context.pair.value.value === "string"
+  ) {
+    context.pair.value.value = value.value;
+    return renderPatch(context);
+  }
   if (
     context.property.kind === "unsupported" ||
     context.property.kind === "list" ||
@@ -512,6 +528,74 @@ export function setFrontmatterProperty(
     return { ok: false, reason: "unsupported_value" };
   }
   context.pair.value.value = value.value;
+  return renderPatch(context);
+}
+
+export function propertyMatchesType(
+  property: FrontmatterProperty,
+  type: PropertyType,
+): boolean {
+  return (
+    property.kind === type ||
+    (type === "text" &&
+      "value" in property &&
+      typeof property.value === "string")
+  );
+}
+
+export function convertFrontmatterProperty(
+  source: string,
+  reference: PropertyReference,
+  type: PropertyType,
+): FrontmatterPatchResult {
+  const context = existingContext(source, reference);
+  if ("ok" in context) return context;
+  if (context.property.managed)
+    return { ok: false, reason: "managed_property" };
+  if (context.property.kind === "unsupported")
+    return { ok: false, reason: "unsupported_value" };
+  if (propertyMatchesType(context.property, type)) return { ok: true, source };
+  const values =
+    context.property.kind === "list"
+      ? context.property.items.map((item) => item.value)
+      : [context.property.value];
+  let value: string | number | boolean | (string | number | boolean)[];
+  if (type === "list") value = values;
+  else {
+    if (values.length !== 1) return { ok: false, reason: "unsupported_value" };
+    const scalar = values[0];
+    if (type === "text") value = String(scalar);
+    else if (type === "number") {
+      if (
+        typeof scalar === "boolean" ||
+        !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(
+          String(scalar).trim(),
+        ) ||
+        !Number.isFinite(Number(scalar))
+      )
+        return { ok: false, reason: "unsupported_value" };
+      value = Number(scalar);
+    } else if (type === "boolean") {
+      if (
+        scalar !== true &&
+        scalar !== false &&
+        scalar !== "true" &&
+        scalar !== "false"
+      )
+        return { ok: false, reason: "unsupported_value" };
+      value = scalar === true || scalar === "true";
+    } else {
+      if (typeof scalar !== "string" || classifyString(scalar).kind !== type)
+        return { ok: false, reason: "unsupported_value" };
+      value = scalar;
+    }
+  }
+  const previous = context.pair.value as Node;
+  const node = context.document.createNode(value);
+  node.comment = previous.comment;
+  node.commentBefore = previous.commentBefore;
+  node.spaceBefore = previous.spaceBefore;
+  context.pair.value = node;
   return renderPatch(context);
 }
 

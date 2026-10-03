@@ -1,5 +1,12 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  PROPERTY_TYPE_LABELS,
+  PROPERTY_TYPES,
+  type PropertyType,
+  type PropertyTypes,
+} from "../../../../../shared/property-types";
 import type { TimestampRepairPreviewResponse } from "../../api/generated";
+import type { BrowserApi } from "../../app";
 import {
   addFrontmatterListItem,
   addFrontmatterProperty,
@@ -9,6 +16,7 @@ import {
   type FrontmatterPatchResult,
   type FrontmatterProperty,
   parseFrontmatterProperties,
+  propertyMatchesType,
   renameFrontmatterProperty,
   setFrontmatterListItem,
   setFrontmatterProperty,
@@ -274,15 +282,30 @@ function PropertyEditor({
   source,
   apply,
   invalidNumber,
+  types,
+  onTypeChange,
+  onConvert,
+  typeBusy,
+  conversionBlocked,
 }: {
   property: FrontmatterProperty;
   source: string;
   apply: (result: FrontmatterPatchResult) => boolean;
   invalidNumber: () => void;
+  types: PropertyTypes;
+  onTypeChange?: (key: string, kind: PropertyType | null) => void;
+  onConvert?: (key: string, kind: PropertyType) => void;
+  typeBusy: boolean;
+  conversionBlocked: boolean;
 }) {
   const [nextKey, setNextKey] = useState(property.key);
   useEffect(() => setNextKey(property.key), [property.key]);
   const editable = !property.managed && property.kind !== "unsupported";
+  const declared = Object.hasOwn(types, property.key)
+    ? types[property.key]
+    : undefined;
+  const mismatch =
+    declared !== undefined && !propertyMatchesType(property, declared);
 
   return (
     <section
@@ -320,26 +343,80 @@ function PropertyEditor({
       {property.managed ? (
         <p className="property-note">自動管理・読み取り専用</p>
       ) : null}
+      {!property.managed && onTypeChange ? (
+        <div>
+          <label>
+            Vault共通型
+            <select
+              value={declared ?? ""}
+              disabled={typeBusy || !navigator.onLine}
+              onChange={(event) =>
+                onTypeChange(
+                  property.key,
+                  event.currentTarget.value
+                    ? (event.currentTarget.value as PropertyType)
+                    : null,
+                )
+              }
+            >
+              <option value="">ファイルの値から判断</option>
+              {PROPERTY_TYPES.map((kind) => (
+                <option key={kind} value={kind}>
+                  {PROPERTY_TYPE_LABELS[kind]}
+                </option>
+              ))}
+            </select>
+          </label>
+          {mismatch ? (
+            <p role="status">
+              型が不一致です。値は{" "}
+              {property.kind === "unsupported"
+                ? "未対応のYAML"
+                : PROPERTY_TYPE_LABELS[property.kind]}
+              、共通型は {PROPERTY_TYPE_LABELS[declared]}{" "}
+              です。値を保持し、変換まで読み取り専用にします。
+            </p>
+          ) : null}
+          {declared && onConvert ? (
+            <button
+              type="button"
+              disabled={typeBusy || conversionBlocked}
+              onClick={() => onConvert(property.key, declared)}
+            >
+              値の変換をプレビュー
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {property.kind === "unsupported" ? (
         <div aria-label="読み取り専用のYAML" role="note">
           <pre>{property.raw}</pre>
         </div>
       ) : property.kind === "list" ? (
-        <ListPropertyEditor
-          apply={apply}
-          invalidNumber={invalidNumber}
-          property={property}
-          source={source}
-        />
+        <fieldset
+          disabled={mismatch}
+          style={{ border: 0, margin: 0, padding: 0 }}
+        >
+          <ListPropertyEditor
+            apply={apply}
+            invalidNumber={invalidNumber}
+            property={property}
+            source={source}
+          />
+        </fieldset>
       ) : (
         <ScalarInput
           label="値"
           onChange={(value) =>
-            apply(setFrontmatterProperty(source, property, value))
+            apply(setFrontmatterProperty(source, property, value, types))
           }
           onInvalidNumber={invalidNumber}
-          readOnly={property.managed}
-          value={property}
+          readOnly={property.managed || mismatch}
+          value={
+            declared === "text" && typeof property.value === "string"
+              ? { kind: "text", value: property.value }
+              : property
+          }
         />
       )}
     </section>
@@ -353,10 +430,14 @@ export function MarkdownProperties({
   repairBlockedReason = null,
   onPreviewTimestampRepair,
   onRepairTimestamps,
+  api,
+  onConvertProperty,
 }: {
   source: string;
   onChange: (source: string) => void;
   pane?: boolean;
+  api?: Pick<BrowserApi, "getPropertyTypes" | "setPropertyType">;
+  onConvertProperty?: (key: string, kind: PropertyType) => void;
   repairBlockedReason?: string | null;
   onPreviewTimestampRepair?: () => Promise<
     TimestampRepairPreviewResponse | undefined
@@ -366,6 +447,56 @@ export function MarkdownProperties({
   ) => Promise<string | undefined>;
 }) {
   const model = parseFrontmatterProperties(source);
+  const [types, setTypes] = useState<PropertyTypes>({});
+  const [typesReady, setTypesReady] = useState(false);
+  const [typeBusy, setTypeBusy] = useState(false);
+  const [typeMessage, setTypeMessage] = useState<string | null>(null);
+  const typesGeneration = useRef(0);
+  const getTypes = api?.getPropertyTypes;
+  useEffect(() => {
+    if (!getTypes) return;
+    let active = true;
+    const load = () => {
+      const generation = ++typesGeneration.current;
+      void getTypes().then(
+        (result) => {
+          if (active && generation === typesGeneration.current) {
+            setTypes(result);
+            setTypesReady(true);
+            setTypeMessage(null);
+          }
+        },
+        () => {
+          if (active && generation === typesGeneration.current)
+            setTypeMessage(
+              "Vault共通型を取得できませんでした。型の設定は接続後に行えます。",
+            );
+        },
+      );
+    };
+    load();
+    window.addEventListener("focus", load);
+    window.addEventListener("online", load);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", load);
+      window.removeEventListener("online", load);
+    };
+  }, [getTypes]);
+  const changeType = async (key: string, kind: PropertyType | null) => {
+    if (!api?.setPropertyType || typeBusy) return;
+    const generation = ++typesGeneration.current;
+    setTypeBusy(true);
+    try {
+      const result = await api.setPropertyType(key, kind);
+      if (generation === typesGeneration.current) setTypes(result);
+      setTypeMessage("共通型を保存しました。文書の値は自動変換しません。");
+    } catch {
+      setTypeMessage("共通型を保存できませんでした。接続を確認してください。");
+    } finally {
+      setTypeBusy(false);
+    }
+  };
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [newKey, setNewKey] = useState("");
   const [newKind, setNewKind] = useState<KindSelection>("");
@@ -536,12 +667,22 @@ export function MarkdownProperties({
         </section>
       ) : null}
       {repairMessage ? <p role="status">{repairMessage}</p> : null}
+      {typeMessage ? <p role="status">{typeMessage}</p> : null}
       {model.status === "absent" || model.properties.length === 0 ? (
         <p>編集できる属性はまだありません。</p>
       ) : (
         <div className="markdown-property-list">
           {model.properties.map((property) => (
             <PropertyEditor
+              types={types}
+              typeBusy={typeBusy}
+              onTypeChange={
+                typesReady && api?.setPropertyType
+                  ? (key, kind) => void changeType(key, kind)
+                  : undefined
+              }
+              onConvert={onConvertProperty}
+              conversionBlocked={Boolean(repairBlockedReason)}
               apply={apply}
               invalidNumber={invalidNumber}
               key={property.key}
