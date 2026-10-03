@@ -198,6 +198,10 @@ function initialPriority(entry: RemoteEntry): number {
 }
 
 function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
+  if (left.path === right.path && left.baseRevision === right.baseRevision) {
+    if (left.createFile && !right.createFile) return -1;
+    if (right.createFile && !left.createFile) return 1;
+  }
   return (
     left.createdAt - right.createdAt ||
     left.operationId.localeCompare(right.operationId)
@@ -288,6 +292,8 @@ function isSameOperationIdentity(
       left.path === right.path &&
       left.baseRevision === right.baseRevision &&
       left.content === right.content &&
+      left.createFile?.actor === right.createFile?.actor &&
+      left.createFile?.client === right.createFile?.client &&
       (left.autoMerge === true) === (right.autoMerge === true) &&
       left.createdAt === right.createdAt,
   );
@@ -317,6 +323,15 @@ async function operationIdentityFingerprint(
     ["baseRevision", "string", operation.baseRevision],
     ["content", "string", operation.content],
     ["createdAt", "number", operation.createdAt],
+    ...(operation.createFile
+      ? [
+          [
+            "createFile",
+            operation.createFile.actor,
+            operation.createFile.client,
+          ],
+        ]
+      : []),
     ...(operation.autoMerge === true ? [["autoMerge", "boolean", true]] : []),
   ]);
   return sha256Digest(encoder.encode(serialized));
@@ -493,8 +508,10 @@ export class SyncEngine {
       createdAt: input.createdAt ?? Date.now(),
       ...(input.autoMerge !== undefined ? { autoMerge: input.autoMerge } : {}),
       confirmationRequired: input.confirmationRequired,
+      ...(input.createFile ? { createFile: input.createFile } : {}),
     });
     return this.#mutationGate.runExclusive(async () => {
+      if (input.createFile && this.#stopped) throw new Error("sync_stopped");
       const claim = await readMutationClaim(
         this.#database,
         registered.claimId,
@@ -510,7 +527,35 @@ export class SyncEngine {
         ...claim.payload,
         path: claim.effectivePath,
       };
-      await this.#database.put("pendingOperations", operation);
+      if (operation.createFile) {
+        const existing = await this.#database.get("replica", operation.path);
+        if (existing) {
+          await consumeMutationClaim(this.#database, claim);
+          throw new Error("vault_path_already_exists");
+        }
+        const bytes = encoder.encode(operation.content);
+        const transaction = this.#database.transaction(
+          ["replica", "pendingOperations"],
+          "readwrite",
+        );
+        await transaction.objectStore("replica").put({
+          path: operation.path,
+          kind: /\.html?$/i.test(operation.path) ? "html" : "text",
+          revision: operation.baseRevision,
+          size: bytes.byteLength,
+          synced: false,
+          lastAccessed: Date.now(),
+          onlineOnly: false,
+          entryType: "file",
+          hidden: operation.path
+            .split("/")
+            .some((segment) => segment.startsWith(".")),
+        });
+        await transaction.objectStore("pendingOperations").put(operation);
+        await transaction.done;
+      } else {
+        await this.#database.put("pendingOperations", operation);
+      }
       await this.#vault.write(
         operation.path,
         encoder.encode(operation.content),
@@ -745,9 +790,42 @@ export class SyncEngine {
 
     for (const operation of pending) {
       if (this.#stopped) return;
+      const currentOperation = operation.baseRevision.startsWith(
+        "local-create:",
+      )
+        ? await this.#mutationGate.runExclusive(async () => {
+            const current = await this.#database.get(
+              "pendingOperations",
+              operation.operationId,
+            );
+            if (!isSameOperationIdentity(operation, current)) return undefined;
+            if (!current) return undefined;
+            if (
+              !current.createFile &&
+              current.baseRevision.startsWith("local-create:")
+            ) {
+              if (!current.resolvedBaseRevision) {
+                const revision = await this.#database.get(
+                  "settings",
+                  `createdRevision:${current.baseRevision}`,
+                );
+                if (typeof revision?.value !== "string") return undefined;
+                current.resolvedBaseRevision = revision.value;
+                await this.#database.put("pendingOperations", current);
+              }
+            }
+            return current;
+          })
+        : operation;
+      if (!currentOperation) continue;
       let result: SaveResult;
       try {
-        result = await this.#transport.save(operation);
+        result = await this.#transport.save({
+          ...currentOperation,
+          baseRevision:
+            currentOperation.resolvedBaseRevision ??
+            currentOperation.baseRevision,
+        });
       } catch {
         this.#operationOutcomes.set(operation.operationId, {
           operation,
@@ -800,7 +878,7 @@ export class SyncEngine {
         };
         await this.#mutationGate.runExclusive(async () => {
           const transaction = this.#database.transaction(
-            ["pendingOperations", "conflicts"],
+            ["pendingOperations", "conflicts", "drafts"],
             "readwrite",
           );
           const pendingOperations =
@@ -809,6 +887,25 @@ export class SyncEngine {
             operation.operationId,
           );
           if (isSameOperationIdentity(operation, currentPending)) {
+            if (operation.createFile) {
+              const related = (await pendingOperations.getAll())
+                .filter(
+                  (candidate) =>
+                    candidate.path === operation.path &&
+                    candidate.baseRevision === operation.baseRevision,
+                )
+                .sort(byCreatedAt);
+              const latest = related.at(-1);
+              const draft = await transaction
+                .objectStore("drafts")
+                .get(operation.path);
+              conflict.localValue =
+                draft && (!latest || draft.updatedAt >= latest.createdAt)
+                  ? draft.content
+                  : (latest?.content ?? conflict.localValue);
+              for (const candidate of related)
+                await pendingOperations.delete(candidate.operationId);
+            }
             await Promise.all([
               transaction.objectStore("conflicts").put(conflict),
               pendingOperations.delete(operation.operationId),
@@ -873,6 +970,14 @@ export class SyncEngine {
             }),
           ];
           requests.push(pendingOperations.delete(operation.operationId));
+          if (operation.baseRevision.startsWith("local-create:")) {
+            requests.push(
+              transaction.objectStore("settings").put({
+                key: `createdRevision:${operation.baseRevision}`,
+                value: result.revision,
+              }),
+            );
+          }
           if (currentPending?.confirmationRequired === true) {
             requests.push(
               transaction.objectStore("settings").put({
@@ -988,6 +1093,8 @@ export class SyncEngine {
       if (!conflict) throw new Error("conflict_not_found");
       if (conflict.serverDeleted)
         throw new Error("deleted_file_recovery_required");
+      if (conflict.createFile && choice === "local")
+        throw new Error("creation_conflict_requires_copy");
 
       let replacement: SyncOperation | undefined;
       if (choice === "server") {
@@ -995,7 +1102,7 @@ export class SyncEngine {
         await this.#vault.write(conflict.path, content);
         const current = await this.#database.get("replica", conflict.path);
         const transaction = this.#database.transaction(
-          ["conflicts", "replica"],
+          ["conflicts", "replica", "drafts"],
           "readwrite",
         );
         await transaction.objectStore("replica").put({
@@ -1011,6 +1118,8 @@ export class SyncEngine {
           updatedAt: conflict.serverUpdatedAt ?? current?.updatedAt,
         });
         await transaction.objectStore("conflicts").delete(operationId);
+        if (conflict.createFile)
+          await transaction.objectStore("drafts").delete(conflict.path);
         await transaction.done;
       } else {
         replacement = {

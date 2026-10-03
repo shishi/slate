@@ -1,5 +1,140 @@
 import { expect, test } from "@playwright/test";
 
+for (const collision of [false, true]) {
+  test(`creates and edits a file offline, reloads, then ${collision ? "preserves a name collision" : "synchronizes the new file"}`, async ({
+    context,
+    page,
+    request,
+  }) => {
+    const path = collision
+      ? "offline-created-collision.html"
+      : "offline-created-new.html";
+    const localContent = "<p>created and edited without a network</p>";
+    await page.goto("/");
+    await expect(
+      page.getByRole("treeitem", { name: "note.md", exact: true }),
+    ).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => navigator.serviceWorker.controller !== null),
+      )
+      .toBe(true);
+    await context.setOffline(true);
+    try {
+      const explorer = page.getByRole("region", {
+        name: "Explorer",
+        exact: true,
+      });
+      await explorer.focus();
+      await explorer.press("Shift+F10");
+      await page
+        .getByRole("menuitem", { name: "ファイルを作成", exact: true })
+        .click();
+      await page
+        .getByRole("textbox", { name: "新しいファイルのパス" })
+        .fill(path);
+      await page.getByRole("button", { name: "作成", exact: true }).click();
+      await expect(
+        page.getByRole("dialog", { name: "ファイルを作成", exact: true }),
+      ).toBeHidden();
+      await page
+        .getByRole("treeitem", { name: path, exact: true })
+        .press("Enter");
+      await page.getByRole("button", { name: "編集", exact: true }).click();
+      const editor = page.getByRole("textbox", { name: "ソースエディター" });
+      await expect(editor).toHaveAttribute("contenteditable", "true");
+      await editor.fill("<p>first offline edit</p>");
+      await expect(
+        page.getByText("ローカル保留", { exact: true }),
+      ).toBeVisible();
+      await editor.fill(localContent);
+      await expect(
+        page.getByText("ローカル保留", { exact: true }),
+      ).toBeVisible();
+      await expect
+        .poll(() =>
+          page.evaluate(async () => {
+            const database = await new Promise<IDBDatabase>(
+              (resolve, reject) => {
+                const opening = indexedDB.open("slate");
+                opening.onsuccess = () => resolve(opening.result);
+                opening.onerror = () => reject(opening.error);
+              },
+            );
+            const pending = await new Promise<
+              Array<{ path: string; content: string }>
+            >((resolve, reject) => {
+              const reading = database
+                .transaction("pendingOperations")
+                .objectStore("pendingOperations")
+                .getAll();
+              reading.onsuccess = () => resolve(reading.result);
+              reading.onerror = () => reject(reading.error);
+            });
+            database.close();
+            return pending.some(
+              (operation) =>
+                operation.content ===
+                "<p>created and edited without a network</p>",
+            );
+          }),
+        )
+        .toBe(true);
+      await page.reload();
+      await expect(
+        page.getByRole("treeitem", { name: path, exact: true }),
+      ).toBeVisible();
+      await expect(editor).toContainText(localContent);
+      if (collision) {
+        const created = await request.post("/api/v1/operations/create-file", {
+          data: {
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "playwright",
+            path,
+            content: "<p>server original</p>",
+          },
+        });
+        expect(created.ok()).toBe(true);
+      }
+      await context.setOffline(false);
+      if (collision) {
+        await expect(
+          page.getByText(
+            "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。",
+            { exact: true },
+          ),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("region", { name: "ローカル版" }),
+        ).toContainText(localContent);
+        await expect(
+          page.getByRole("region", { name: "サーバー版" }),
+        ).toContainText("server original");
+        const download = page.waitForEvent("download");
+        await page
+          .getByRole("button", { name: "編集内容をダウンロード", exact: true })
+          .click();
+        expect((await download).suggestedFilename()).toBe(path);
+        expect(
+          (await (await request.get(`/api/v1/files?path=${path}`)).json())
+            .content,
+        ).toBe("<p>server original</p>");
+      } else {
+        await expect
+          .poll(async () => {
+            const response = await request.get(`/api/v1/files?path=${path}`);
+            return response.ok() ? (await response.json()).content : null;
+          })
+          .toBe(localContent);
+        await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+      }
+    } finally {
+      await context.setOffline(false);
+    }
+  });
+}
+
 test("erases device Vault data offline and only replicates after explicit resume", async ({
   context,
   page,

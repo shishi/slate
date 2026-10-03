@@ -192,7 +192,10 @@ export const browserApi: BrowserApi = {
       200,
     ),
   createFile: async (request) =>
-    unwrap(await postApiV1OperationsCreateFile(request, sameOrigin), 200),
+    unwrap(
+      await postApiV1OperationsCreateFile(request, sameOrigin, networkFetch),
+      200,
+    ),
   uploadFile: async ({ content, ...request }) =>
     unwrap(
       await postApiV1OperationsUpload(

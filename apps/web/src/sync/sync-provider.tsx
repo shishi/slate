@@ -634,17 +634,24 @@ export class BrowserSyncTransport implements SyncTransport {
   ): Promise<SaveResult> {
     let result: OperationResult;
     try {
-      result = await this.api.saveText({
-        operationId: operation.operationId,
-        actor: "user",
-        client: "slate-web",
-        path: operation.path,
-        baseRevision: operation.baseRevision,
-        content: operation.content,
-        ...(operation.autoMerge !== undefined
-          ? { autoMerge: operation.autoMerge }
-          : {}),
-      });
+      result = operation.createFile
+        ? await this.api.createFile({
+            operationId: operation.operationId,
+            ...operation.createFile,
+            path: operation.path,
+            content: operation.content,
+          })
+        : await this.api.saveText({
+            operationId: operation.operationId,
+            actor: "user",
+            client: "slate-web",
+            path: operation.path,
+            baseRevision: operation.baseRevision,
+            content: operation.content,
+            ...(operation.autoMerge !== undefined
+              ? { autoMerge: operation.autoMerge }
+              : {}),
+          });
     } catch (error) {
       if (!isConflict(error)) return transportFailure(error);
       try {
@@ -669,7 +676,7 @@ export class BrowserSyncTransport implements SyncTransport {
     }
     if (
       result.operationId !== operation.operationId ||
-      result.kind !== "save" ||
+      result.kind !== (operation.createFile ? "create_file" : "save") ||
       result.path !== operation.path ||
       typeof result.revision !== "string" ||
       result.revision.length === 0 ||
@@ -1458,7 +1465,11 @@ export function createOfflineApi(
       .filter((operation) => operation.path === path)
       .sort((left, right) => right.createdAt - left.createdAt)[0];
     const deletedConflict = (await database.getAll("conflicts"))
-      .filter((conflict) => conflict.path === path && conflict.serverDeleted)
+      .filter(
+        (conflict) =>
+          conflict.path === path &&
+          (conflict.serverDeleted || conflict.createFile),
+      )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
     if (pending) {
       await database.put("pendingOperations", {
@@ -1807,7 +1818,54 @@ export function createOfflineApi(
       : undefined,
     createFile: async (request) => {
       await reconcileMutationIntents();
-      return remote.createFile(request);
+      try {
+        return await remote.createFile(request);
+      } catch (error) {
+        if (!(error instanceof NetworkError)) throw error;
+        if (!isActive()) throw new Error("sync_stopped");
+        const segments = request.path.split("/");
+        if (
+          segments.some(
+            (segment) =>
+              !segment ||
+              segment === "." ||
+              segment === ".." ||
+              /[. ]$/.test(segment) ||
+              /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(segment),
+          ) ||
+          /[\\<>:"|?*]/.test(request.path) ||
+          [...request.path].some(
+            (character) =>
+              character.charCodeAt(0) <= 0x1f ||
+              character.charCodeAt(0) === 0x7f,
+          ) ||
+          !/\.(md|markdown|html|htm)$/i.test(request.path)
+        )
+          throw new Error("invalid_vault_path");
+        const parent = segments.slice(0, -1).join("/");
+        if (parent) {
+          const entry = await database.get("replica", parent);
+          if (entry?.entryType !== "directory")
+            throw new Error("offline_parent_unavailable");
+        }
+        const operation = await engine.enqueue({
+          operationId: request.operationId,
+          path: request.path,
+          baseRevision: `local-create:${request.operationId}`,
+          content: request.content ?? "",
+          createFile: { actor: request.actor, client: request.client },
+        });
+        return {
+          operationId: operation.operationId,
+          kind: "create_file",
+          path: operation.path,
+          revision: operation.baseRevision,
+          content: operation.content,
+          replayed: false,
+          warnings: [],
+          queued: true,
+        };
+      }
     },
     uploadFile: uploadFile
       ? async (request) => {
@@ -1898,8 +1956,13 @@ export function createOfflineApi(
         await engine.resumeAfterMoveRecovery();
         return mutationGate.runExclusive(async () => {
           const deletedPaths = (await database.getAll("conflicts"))
-            .filter((conflict) => conflict.serverDeleted)
+            .filter((conflict) => conflict.serverDeleted || conflict.createFile)
             .map((conflict) => conflict.path);
+          deletedPaths.push(
+            ...(await database.getAll("pendingOperations"))
+              .filter((operation) => operation.createFile)
+              .map((operation) => operation.path),
+          );
           const remotePaths = new Set(
             nextTree.entries.map((entry) => entry.path),
           );
@@ -2064,6 +2127,23 @@ export function createOfflineApi(
     saveText: async (request) => {
       await reconcileMutationIntents();
       await queue.flush();
+      const creationConflict =
+        request.baseRevision.startsWith("local-create:") &&
+        (await mutationGate.runExclusive(async () => {
+          const conflict = (await database.getAll("conflicts")).find(
+            (candidate) =>
+              candidate.path === request.path && candidate.createFile,
+          );
+          if (!conflict) return false;
+          if (!isActive()) throw new Error("sync_stopped");
+          await database.put("conflicts", {
+            ...conflict,
+            localValue: request.content,
+          });
+          await vault.write(request.path, encoder.encode(request.content));
+          return true;
+        }));
+      if (creationConflict) throw { status: 409 };
       let outcome = await engine.operationOutcome(request.operationId);
       let effectivePath = request.path;
       if (!outcome) {
@@ -2099,7 +2179,12 @@ export function createOfflineApi(
           : outcome;
       if (settled.status === "conflict") throw { status: 409 };
       if (settled.status === "retryable") {
-        if (settled.kind === "network") {
+        if (
+          settled.kind === "network" ||
+          (settled.kind === "deferred" &&
+            request.baseRevision.startsWith("local-create:") &&
+            engine.state.status === "offline")
+        ) {
           await mutationGate.runExclusive(async () => {
             const transaction = database.transaction(
               "pendingOperations",

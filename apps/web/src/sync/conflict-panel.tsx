@@ -37,7 +37,7 @@ export function ConflictPanel({
       </div>
       <div className="conflict-actions">
         <button onClick={() => onKeepLocal(conflict)} type="button">
-          {conflict.serverDeleted
+          {conflict.serverDeleted || conflict.createFile
             ? "編集内容をダウンロード"
             : "ローカル版を保持"}
         </button>

@@ -192,7 +192,9 @@ export type BrowserApi = {
   readReplacementDocuments?: () => AsyncIterable<
     HistoryDocument & { content: string }
   >;
-  createFile: (request: CreateFileRequest) => Promise<OperationResult>;
+  createFile: (
+    request: CreateFileRequest,
+  ) => Promise<OperationResult & { queued?: boolean }>;
   uploadFile?: (
     request: PostApiV1OperationsUploadParams & { content: Blob },
   ) => Promise<OperationResult>;
@@ -2828,12 +2830,18 @@ export function App({
               path: operationPath,
               content: "",
             });
-            setUndoableOperation({
-              kind: "file",
-              operationId: result.operationId,
-              action: "作成",
-              path: result.path,
-            });
+            if (result.queued) {
+              setNotice(
+                "ファイルをこの端末に作成しました。再接続後に同期します。",
+              );
+              setUndoableOperation(null);
+            } else
+              setUndoableOperation({
+                kind: "file",
+                operationId: result.operationId,
+                action: "作成",
+                path: result.path,
+              });
           }
           break;
         case "create_directory": {
@@ -4801,7 +4809,9 @@ export function App({
               <p>
                 {syncConflict?.serverDeleted
                   ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
-                  : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
+                  : syncConflict?.createFile
+                    ? "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。"
+                    : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
               </p>
               {conflictLoading ? <p>サーバーの最新版を取得中</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}
@@ -4817,7 +4827,7 @@ export function App({
                 <fieldset disabled={conflictResolving || undefined}>
                   <ConflictPanel
                     conflict={
-                      (syncConflict?.serverDeleted
+                      (syncConflict?.serverDeleted || syncConflict?.createFile
                         ? { ...syncConflict, localValue: document.value }
                         : syncConflict) ?? {
                         operationId: `${document.path}:${document.revision}:${conflictServer?.revision}`,
@@ -4831,7 +4841,10 @@ export function App({
                     }
                     onClose={() => setConflictPanelClosed(true)}
                     onKeepLocal={() => {
-                      if (syncConflict?.serverDeleted)
+                      if (
+                        syncConflict?.serverDeleted ||
+                        syncConflict?.createFile
+                      )
                         downloadFile(document.path, document.value);
                       else if (syncConflict) void resolveSyncConflict("local");
                       else if (!conflictServer?.readOnly)

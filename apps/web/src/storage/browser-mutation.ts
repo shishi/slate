@@ -438,6 +438,8 @@ export function isSamePendingOperation(
       right.path === left.path &&
       right.baseRevision === left.baseRevision &&
       right.content === left.content &&
+      right.createFile?.actor === left.createFile?.actor &&
+      right.createFile?.client === left.createFile?.client &&
       right.createdAt === left.createdAt &&
       (right.autoMerge === true) === (left.autoMerge === true) &&
       right.confirmationRequired === left.confirmationRequired,

@@ -31,6 +31,9 @@ export type PendingOperationRecord = {
   createdAt: number;
   autoMerge?: boolean;
   confirmationRequired?: boolean;
+  createFile?: { actor: string; client: string };
+  /** Frozen server revision for a save based on an offline-created file. */
+  resolvedBaseRevision?: string;
 };
 
 export type SyncOperationReceipt = {
@@ -83,6 +86,7 @@ export type PendingMutationClaim = {
 export type MutationClaim = DraftMutationClaim | PendingMutationClaim;
 
 export type SettingRecord =
+  | { key: `createdRevision:${string}`; value: string }
   | { key: "runOrigin"; value: string }
   | { key: "propertyTypes"; value: string }
   | {
