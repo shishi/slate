@@ -841,7 +841,8 @@ async function recoverStagedLinkMove(
     if (
       source.kind === "directory" &&
       (!metadata.sourceRevision ||
-        (await directoryTreeRevision(sourcePath)) !== metadata.sourceRevision)
+        (await directoryTreeRevision(sourcePath, true)) !==
+          metadata.sourceRevision)
     ) {
       coordinator.ledger.markConflict(operation.operationId);
       report.conflicts.push(operation.operationId);
@@ -914,6 +915,7 @@ async function recoverStagedLinkMove(
     try {
       await renameNoReplaceAndSync(sourcePath, destinationPath, {
         expectedRevision: operation.intendedRevision,
+        treeRevision: (path) => directoryTreeRevision(path, true),
         expectedTreeRevision:
           source.kind === "directory" ? metadata.sourceRevision : undefined,
         expectedSource: identity,
@@ -1043,7 +1045,7 @@ async function recoverStagedLinkMove(
     completedDestination.kind === "symlink"
       ? completedDestination.revision
       : completedDestination.kind === "directory"
-        ? await directoryTreeRevision(destinationPath)
+        ? await directoryTreeRevision(destinationPath, true)
         : undefined;
   if (!completedSourceRevision) {
     coordinator.ledger.markConflict(operation.operationId);
@@ -1158,7 +1160,7 @@ async function recoverUndo(
       source.kind === "file" || source.kind === "symlink"
         ? source.revision === metadata.completedSourceRevision
         : source.kind === "directory"
-          ? (await directoryTreeRevision(sourcePath)) ===
+          ? (await directoryTreeRevision(sourcePath, true)) ===
             metadata.completedSourceRevision
           : false;
     if (
@@ -1231,6 +1233,7 @@ async function recoverUndo(
           source.kind === "file" || source.kind === "symlink"
             ? metadata.completedSourceRevision
             : undefined,
+        treeRevision: (path) => directoryTreeRevision(path, true),
         expectedTreeRevision:
           source.kind === "directory"
             ? metadata.completedSourceRevision

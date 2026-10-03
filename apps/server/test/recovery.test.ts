@@ -3402,68 +3402,126 @@ describe("recoverPendingChanges", () => {
     }
   });
 
-  test("rejects a staged directory move changed after confirmation but before recovery", async () => {
-    const root = await mkdtemp(
-      join(tmpdir(), "slate-recovery-stale-directory-move-"),
-    );
-    const vaultRoot = join(root, "vault");
-    const stateRoot = join(root, "state");
-    const operationId = "recover-stale-directory-move";
-    await mkdir(join(vaultRoot, "source"), { recursive: true });
-    await mkdir(stateRoot);
-    await writeFile(join(vaultRoot, "source", "note.md"), "confirmed\n");
-    const sourceRevision = await directoryRevision(join(vaultRoot, "source"));
-    const identity = await stat(join(vaultRoot, "source"));
-    await writeFile(join(vaultRoot, "source", "note.md"), "external change\n");
-    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
-    const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
-    try {
-      ledger.recordPending({
-        operationId,
-        kind: "move",
-        sourcePath: "source",
-        destinationPath: "moved",
-        actor: "recovery-test",
-        client: "test",
-        observedAt,
-        payload: {
-          sourceIdentity: { dev: identity.dev, ino: identity.ino },
-          result: {
-            operationId,
-            kind: "move",
-            path: "moved",
-            destinationPath: "moved",
-            originalPath: "source",
+  test.each([false, true])(
+    "recovers linked directory moves and Undo unless changed=%s",
+    async (changed) => {
+      const root = await mkdtemp(
+        join(tmpdir(), "slate-recovery-stale-directory-move-"),
+      );
+      const vaultRoot = join(root, "vault");
+      const stateRoot = join(root, "state");
+      const operationId = "recover-stale-directory-move";
+      await mkdir(join(vaultRoot, "source"), { recursive: true });
+      await mkdir(stateRoot);
+      await writeFile(join(vaultRoot, "source", "note.md"), "confirmed\n");
+      await symlink("../../outside.md", join(vaultRoot, "source/link.md"));
+      await writeFile(join(root, "outside.md"), "outside survives\n");
+      const sourceRevision = revision(
+        JSON.stringify([
+          ["link.md", "symlink", revision("symlink\0../../outside.md")],
+          ["note.md", "file", revision("confirmed\n")],
+        ]),
+      );
+      const identity = await stat(join(vaultRoot, "source"));
+      if (changed)
+        await writeFile(
+          join(vaultRoot, "source", "note.md"),
+          "external change\n",
+        );
+      const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+      const coordinator = new ChangeCoordinator({
+        vaultRoot,
+        stateRoot,
+        ledger,
+      });
+      try {
+        ledger.recordPending({
+          operationId,
+          kind: "move",
+          sourcePath: "source",
+          destinationPath: "moved",
+          actor: "recovery-test",
+          client: "test",
+          observedAt,
+          payload: {
+            sourceIdentity: { dev: identity.dev, ino: identity.ino },
+            result: {
+              operationId,
+              kind: "move",
+              path: "moved",
+              destinationPath: "moved",
+              originalPath: "source",
+              replayed: false,
+              warnings: [],
+              updatedLinkFiles: 0,
+              updatedLinkOccurrences: 0,
+            },
+            linkMove: {
+              version: 1,
+              phase: "move_pending",
+              sourceRevision,
+              totalOccurrences: 0,
+              files: [],
+            },
+          },
+        });
+
+        const report = await recoverPendingChanges(coordinator);
+        expect(report.conflicts).toEqual(changed ? [operationId] : []);
+        expect(report.retried).toEqual(changed ? [] : [operationId]);
+        if (!changed) {
+          const undoId = "recover-linked-directory-undo";
+          const undoResult = {
+            operationId: undoId,
+            kind: "undo",
+            path: "source",
+            destinationPath: "source",
+            originalPath: "moved",
+            undoneOperationId: operationId,
             replayed: false,
             warnings: [],
-            updatedLinkFiles: 0,
-            updatedLinkOccurrences: 0,
-          },
-          linkMove: {
-            version: 1,
-            phase: "move_pending",
-            sourceRevision,
-            totalOccurrences: 0,
-            files: [],
-          },
-        },
-      });
-
-      expect(await recoverPendingChanges(coordinator)).toEqual({
-        finalized: [],
-        retried: [],
-        rolledBack: [],
-        conflicts: [operationId],
-      });
-      expect(await Bun.file(join(vaultRoot, "source", "note.md")).text()).toBe(
-        "external change\n",
-      );
-      expect(await Bun.file(join(vaultRoot, "moved")).exists()).toBe(false);
-    } finally {
-      ledger.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+          };
+          ledger.recordPending({
+            operationId: undoId,
+            kind: "undo",
+            sourcePath: "moved",
+            destinationPath: "source",
+            actor: "recovery-test",
+            client: "test",
+            observedAt,
+            payload: {
+              undoMove: {
+                version: 1,
+                phase: "move_pending",
+                targetOperationId: operationId,
+                completedSourceRevision: sourceRevision,
+                files: [],
+                result: undoResult,
+                sourceIdentity: { dev: identity.dev, ino: identity.ino },
+              },
+            },
+          });
+          expect((await recoverPendingChanges(coordinator)).retried).toEqual([
+            undoId,
+          ]);
+          expect(ledger.getOperation(undoId)?.state).toBe("completed");
+        }
+        expect(await Bun.file(join(vaultRoot, "source/note.md")).text()).toBe(
+          changed ? "external change\n" : "confirmed\n",
+        );
+        expect(await readlink(join(vaultRoot, "source/link.md"))).toBe(
+          "../../outside.md",
+        );
+        expect(await Bun.file(join(root, "outside.md")).text()).toBe(
+          "outside survives\n",
+        );
+        expect(await Bun.file(join(vaultRoot, "moved")).exists()).toBe(false);
+      } finally {
+        ledger.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   test.each(["legacy", "directory", "symlink"] as const)(
     "finalizes complete copied entries and rolls back unclaimed paths, kind=%s",

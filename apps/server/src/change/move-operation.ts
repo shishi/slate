@@ -3,7 +3,7 @@ import type { StoredOperation } from "../storage/ledger";
 
 type StoredDirectoryTreeEntry = readonly [
   string,
-  "directory" | "file",
+  "directory" | "file" | "symlink",
   string?,
 ];
 
@@ -369,15 +369,17 @@ export function parseStoredBatchMove(
           !Array.isArray(value) ||
           (value.length !== 2 && value.length !== 3) ||
           typeof value[0] !== "string" ||
-          (value[1] !== "directory" && value[1] !== "file") ||
+          (value[1] !== "directory" &&
+            value[1] !== "file" &&
+            value[1] !== "symlink") ||
           (value[2] !== undefined && typeof value[2] !== "string") ||
-          (value[1] === "file" && typeof value[2] !== "string")
+          (value[1] !== "directory" && typeof value[2] !== "string")
         ) {
           return undefined;
         }
         entries.push(
-          value[1] === "file"
-            ? [value[0], "file", value[2] as string]
+          value[1] !== "directory"
+            ? [value[0], value[1], value[2] as string]
             : [value[0], "directory"],
         );
       }

@@ -6301,40 +6301,87 @@ describe("mutation Origin guard", () => {
     });
   });
 
-  test("returns a stable client error when move preview finds a symlink inside a directory", async () => {
-    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
-      await mkdir(join(vaultRoot, "folder"));
-      await writeFile(join(vaultRoot, "outside.md"), "outside\n");
-      await symlink(
-        join(vaultRoot, "outside.md"),
-        join(vaultRoot, "folder", "link.md"),
-      );
-      const app = createApp(
-        {
-          host: "127.0.0.1",
-          port: 8787,
-          vaultRoot,
-          stateRoot,
-          allowedOrigin: "http://localhost:5173",
-          version: "0.1.0",
-        },
-        { coordinator },
-      );
-
-      const response = await app.request("/api/v1/operations/move-preview", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sourcePath: "folder",
-          destinationPath: "renamed",
+  test.each([false, true])(
+    "moves linked folders without following targets and restores one Undo, batch=%s",
+    async (batch) => {
+      await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+        await mkdir(join(vaultRoot, "folder"));
+        const outside = join(dirname(vaultRoot), "outside.md");
+        await writeFile(outside, "outside survives\n");
+        const target = Buffer.from([0x80]);
+        await symlink(target, join(vaultRoot, "folder", "raw-link"));
+        await symlink(outside, join(vaultRoot, "folder", "link.md"));
+        await writeFile(join(vaultRoot, "folder", "note.txt"), "note\n");
+        const reference = "[note](folder/note.txt)\n";
+        await writeFile(join(vaultRoot, "reference.md"), reference);
+        const app = createApp(
+          {
+            host: "127.0.0.1",
+            port: 8787,
+            vaultRoot,
+            stateRoot,
+            allowedOrigin: "http://localhost:5173",
+            version: "0.1.0",
+          },
+          { coordinator },
+        );
+        const move = { sourcePath: "folder", destinationPath: "renamed" };
+        const response = await app.request(
+          batch
+            ? "/api/v1/operations/move-batch-preview"
+            : "/api/v1/operations/move-preview",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ...audit,
+              ...(batch ? { moves: [move] } : move),
+            }),
+          },
+        );
+        expect(response.status).toBe(200);
+        const preview = await response.json();
+        const result = batch
+          ? await coordinator.moveEntries({
+              ...audit,
+              operationId: "linked-folder-move",
+              moves: [move],
+              confirmationId: preview.confirmationId,
+            })
+          : await coordinator.moveEntry({
+              ...audit,
+              operationId: "linked-folder-move",
+              ...move,
+              confirmationId: preview.confirmationId,
+            });
+        expect(
+          await readlink(join(vaultRoot, "renamed/raw-link"), {
+            encoding: "buffer",
+          }),
+        ).toEqual(target);
+        expect(await readlink(join(vaultRoot, "renamed/link.md"))).toBe(
+          outside,
+        );
+        expect(
+          await Bun.file(join(vaultRoot, "reference.md")).text(),
+        ).toContain("renamed/note.txt");
+        await coordinator.undoOperation({
           ...audit,
-        }),
+          operationId: "undo-linked-folder",
+          targetOperationId: result.operationId,
+        });
+        expect(
+          await readlink(join(vaultRoot, "folder/raw-link"), {
+            encoding: "buffer",
+          }),
+        ).toEqual(target);
+        expect(await Bun.file(join(vaultRoot, "reference.md")).text()).toBe(
+          reference,
+        );
+        expect(await Bun.file(outside).text()).toBe("outside survives\n");
       });
-
-      expect(response.status).toBe(400);
-      expect(await response.json()).toEqual({ code: "symlink_unsupported" });
-    });
-  });
+    },
+  );
 
   test("accepts an octet-stream upload through the versioned operation API", async () => {
     await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {

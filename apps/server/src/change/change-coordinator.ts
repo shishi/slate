@@ -2744,7 +2744,9 @@ export class ChangeCoordinator {
         throw new ChangeError("revision_conflict");
       }
     } else if (sourceStatus.isDirectory()) {
-      if ((await directoryTreeRevision(source)) !== prepared.sourceRevision) {
+      if (
+        (await directoryTreeRevision(source, true)) !== prepared.sourceRevision
+      ) {
         throw new ChangeError("confirmation_stale");
       }
     } else {
@@ -2813,6 +2815,7 @@ export class ChangeCoordinator {
         afterSourceCheck: this.moveSourceCommitBarrier,
         beforeCommit: this.moveCommitBarrier,
         expectedRevision: fileRevision,
+        treeRevision: (path) => directoryTreeRevision(path, true),
         expectedTreeRevision: sourceStatus.isDirectory()
           ? prepared.sourceRevision
           : undefined,
@@ -2893,7 +2896,7 @@ export class ChangeCoordinator {
     const completedSourceRevision =
       sourceStatus.isFile() || sourceStatus.isSymbolicLink()
         ? (result.revision ?? fileRevision)
-        : await directoryTreeRevision(destination);
+        : await directoryTreeRevision(destination, true);
     this.ledger.updatePendingPayload(input.operationId, {
       result,
       sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
@@ -3082,7 +3085,7 @@ export class ChangeCoordinator {
     if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
       currentSourceRevision = await hashFileOrSymlink(source);
     } else if (sourceStatus.isDirectory()) {
-      currentSourceRevision = await directoryTreeRevision(source);
+      currentSourceRevision = await directoryTreeRevision(source, true);
     } else {
       throw new ChangeError("unsupported_entry_type");
     }
@@ -3153,6 +3156,7 @@ export class ChangeCoordinator {
           sourceStatus.isFile() || sourceStatus.isSymbolicLink()
             ? currentSourceRevision
             : undefined,
+        treeRevision: (path) => directoryTreeRevision(path, true),
         expectedTreeRevision: sourceStatus.isDirectory()
           ? currentSourceRevision
           : undefined,
@@ -3447,7 +3451,7 @@ export class ChangeCoordinator {
       sourceStatus.isFile() || sourceStatus.isSymbolicLink()
         ? await hashFileOrSymlink(source)
         : sourceStatus.isDirectory()
-          ? await directoryTreeRevision(source)
+          ? await directoryTreeRevision(source, true)
           : undefined;
     if (!currentSourceRevision) {
       throw new ChangeError("unsupported_entry_type");
@@ -3975,7 +3979,7 @@ export class ChangeCoordinator {
       sourceStatus.isFile() || sourceStatus.isSymbolicLink()
         ? await hashFileOrSymlink(source)
         : sourceStatus.isDirectory()
-          ? await directoryTreeRevision(source)
+          ? await directoryTreeRevision(source, true)
           : undefined;
     if (!currentSourceRevision) {
       throw new ChangeError("unsupported_entry_type");
@@ -4054,6 +4058,7 @@ export class ChangeCoordinator {
           sourceStatus.isFile() || sourceStatus.isSymbolicLink()
             ? currentSourceRevision
             : undefined,
+        treeRevision: (path) => directoryTreeRevision(path, true),
         expectedTreeRevision: sourceStatus.isDirectory()
           ? currentSourceRevision
           : undefined,
@@ -4273,7 +4278,7 @@ export class ChangeCoordinator {
           throw new ChangeError("revision_conflict");
         }
       } else if (status.isDirectory()) {
-        const snapshot = await directoryTreeSnapshot(source);
+        const snapshot = await directoryTreeSnapshot(source, true);
         sourceRevision = snapshot.revision;
         sourceTreeEntries.push(snapshot.entries);
         if (move.baseRevision && move.baseRevision !== sourceRevision) {
@@ -4388,7 +4393,7 @@ export class ChangeCoordinator {
       }
     } else if (sourceStatus.isDirectory()) {
       try {
-        sourceRevision = await directoryTreeRevision(source);
+        sourceRevision = await directoryTreeRevision(source, true);
       } catch (error) {
         return toChangeError(error);
       }
