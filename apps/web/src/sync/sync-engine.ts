@@ -239,7 +239,7 @@ function initialPriority(entry: RemoteEntry): number {
   }
 }
 
-function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
+export function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
   const leftPhase = left.trash
     ? 4
     : left.createDirectory
@@ -334,9 +334,12 @@ function operationContentFiles(
   content = operation.content,
 ) {
   if (operation.trash)
-    return operation.trash.items.filter(
-      (item) => item.replica.entryType === "file",
-    );
+    return operation.trash.items
+      .filter((item) => item.replica.entryType === "file")
+      .map((item) => ({
+        ...item,
+        content: item.confirmed?.content ?? item.content,
+      }));
   return operation.createDirectory
     ? []
     : (operation.upload?.files?.map((file) => ({
@@ -775,6 +778,7 @@ export class SyncEngine {
         path: claim.effectivePath,
       };
       if (operation.trash) {
+        const pending = await this.#database.getAll("pendingOperations");
         if (operation.path !== claim.payload.path) {
           await consumeMutationClaim(this.#database, claim);
           throw new MutationPathError("stale_mutation_path");
@@ -798,18 +802,43 @@ export class SyncEngine {
             item.replica.entryType === "directory" &&
             current.revision === item.replica.revision;
           if (
-            !current?.synced ||
+            !current ||
+            (!current.synced && !item.pendingOperationId) ||
             (!directory && current.revision !== item.baseRevision)
           ) {
             await consumeMutationClaim(this.#database, claim);
             throw new Error("trash_blocked_by_unsynced_work");
           }
+          if (item.pendingOperationId) {
+            const latest = pending
+              .filter(
+                (candidate) =>
+                  !candidate.trash &&
+                  (candidate.path === item.path ||
+                    candidate.upload?.files?.some(
+                      (file) => file.path === item.path,
+                    )),
+              )
+              .sort(byCreatedAt)
+              .at(-1);
+            if (latest?.operationId !== item.pendingOperationId) {
+              await consumeMutationClaim(this.#database, claim);
+              throw new Error("trash_blocked_by_unsynced_work");
+            }
+          }
         }
         const work = [
-          ...(await this.#database.getAll("pendingOperations")).flatMap(
+          ...pending.flatMap(
             (entry) =>
               entry.trash?.items.map((item) => item.path) ??
-              entry.upload?.files?.map((file) => file.path) ?? [entry.path],
+              (
+                entry.upload?.files?.map((file) => file.path) ?? [entry.path]
+              ).filter(
+                (path) =>
+                  !operation.trash?.items.some(
+                    (item) => item.path === path && item.pendingOperationId,
+                  ),
+              ),
           ),
           ...(await this.#database.getAll("drafts")).map((entry) => entry.path),
           ...(await this.#database.getAll("conflicts")).map(
@@ -1107,6 +1136,12 @@ export class SyncEngine {
             );
             if (!current?.trash || !isSameOperationIdentity(operation, current))
               return undefined;
+            if (
+              current.trash.items.some(
+                (item) => item.pendingOperationId && !item.confirmed,
+              )
+            )
+              return undefined;
             if (!current.trash.started) {
               current.trash.started = true;
               await this.#database.put("pendingOperations", current);
@@ -1198,8 +1233,8 @@ export class SyncEngine {
         return;
       }
 
-      if (result.status === "trash_conflicts" && operation.trash) {
-        const trash = operation.trash;
+      if (result.status === "trash_conflicts" && currentOperation.trash) {
+        const trash = currentOperation.trash;
         await this.#mutationGate.runExclusive(async () => {
           const transaction = this.#database.transaction(
             ["pendingOperations", "conflicts"],
@@ -1217,7 +1252,7 @@ export class SyncEngine {
               await transaction.objectStore("conflicts").put({
                 operationId: `${operation.operationId}:trash:${index}`,
                 path: item.path,
-                baseRevision: item.baseRevision,
+                baseRevision: item.confirmed?.revision ?? item.baseRevision,
                 createdAt: operation.createdAt,
                 trash: {
                   ...trash,
@@ -1235,9 +1270,9 @@ export class SyncEngine {
                 localValue:
                   item.replica.kind === "binary"
                     ? ""
-                    : decoder.decode(item.content),
+                    : decoder.decode(item.confirmed?.content ?? item.content),
                 ...(item.replica.kind === "binary"
-                  ? { localBytes: item.content }
+                  ? { localBytes: item.confirmed?.content ?? item.content }
                   : {}),
                 serverValue: server?.serverValue ?? "",
                 serverRevision: server?.serverRevision ?? "",
@@ -1265,8 +1300,8 @@ export class SyncEngine {
         this.#update({ status: "save_error" });
         return;
       }
-      if (result.status === "saved" && operation.trash) {
-        const trash = operation.trash;
+      if (result.status === "saved" && currentOperation.trash) {
+        const trash = currentOperation.trash;
         await this.#mutationGate.runExclusive(async () => {
           const current = await this.#database.get(
             "pendingOperations",
@@ -1561,6 +1596,26 @@ export class SyncEngine {
                 }),
               ];
           requests.push(pendingOperations.delete(operation.operationId));
+          for (const queued of await pendingOperations.getAll()) {
+            if (
+              !queued.trash?.items.some(
+                (item) => item.pendingOperationId === operation.operationId,
+              )
+            )
+              continue;
+            for (const item of queued.trash.items) {
+              if (item.pendingOperationId !== operation.operationId) continue;
+              const content = operationContentFiles(
+                operation,
+                canonicalContent,
+              ).find((file) => file.path === item.path)?.content;
+              const revision =
+                result.uploadedEntries?.find((file) => file.path === item.path)
+                  ?.revision ?? result.revision;
+              if (content) item.confirmed = { revision, content };
+            }
+            requests.push(pendingOperations.put(queued));
+          }
           if (uploadedReplicas && createdUploads)
             for (const [index, replica] of uploadedReplicas.entries()) {
               if (!replica.textFormat) continue;

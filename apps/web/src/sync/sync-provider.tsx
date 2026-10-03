@@ -74,6 +74,7 @@ import {
 } from "../storage/local-vault";
 import { ja } from "../ui/ja";
 import {
+  byCreatedAt,
   type OperationSynchronizationOutcome,
   type RemoteEntry,
   type SaveResult,
@@ -672,7 +673,9 @@ export class BrowserSyncTransport implements SyncTransport {
               items: (operation.trash.roots ?? operation.trash.items).map(
                 ({ path, baseRevision }) => ({
                   path,
-                  baseRevision,
+                  baseRevision:
+                    operation.trash?.items.find((item) => item.path === path)
+                      ?.confirmed?.revision ?? baseRevision,
                 }),
               ),
             })
@@ -681,7 +684,9 @@ export class BrowserSyncTransport implements SyncTransport {
               actor: operation.trash.actor,
               client: operation.trash.client,
               path: operation.path,
-              baseRevision: operation.trash.items[0]?.baseRevision,
+              baseRevision:
+                operation.trash.items[0]?.confirmed?.revision ??
+                operation.trash.items[0]?.baseRevision,
             })
         : operation.upload?.files
           ? ((await this.api.uploadFiles?.({
@@ -1993,7 +1998,7 @@ export function createOfflineApi(
                 !operation.trash &&
                 operation.path === item.sourcePath,
             )
-            .sort((left, right) => left.createdAt - right.createdAt)
+            .sort(byCreatedAt)
             .at(-1);
           const conflict = conflicts.find(
             (entry) => entry.path === item.sourcePath,
@@ -2077,6 +2082,7 @@ export function createOfflineApi(
       Parameters<SyncEngine["enqueue"]>[0]["trash"]
     >["items"] = [];
     const replicas = await database.getAll("replica");
+    const pending = await database.getAll("pendingOperations");
     const roots: Array<{ path: string; baseRevision: string }> = [];
     let size = 0;
     for (const root of requested) {
@@ -2106,11 +2112,25 @@ export function createOfflineApi(
         throw new Error("trash_blocked_by_unsynced_work");
       roots.push({ path: root.path, baseRevision: revision });
       for (const entry of [replica, ...descendants]) {
+        const dependency =
+          entry.entryType === "file" && entry.path === root.path
+            ? pending
+                .filter(
+                  (operation) =>
+                    !operation.trash &&
+                    (operation.path === entry.path ||
+                      operation.upload?.files?.some(
+                        (file) => file.path === entry.path,
+                      )),
+                )
+                .sort(byCreatedAt)
+                .at(-1)
+            : undefined;
         const symlink =
           entry.entryType === "symlink" && entry.linkTarget !== undefined;
         const metadata = entry.entryType === "directory";
         if (
-          !entry.synced ||
+          (!entry.synced && !dependency) ||
           entry.onlineOnly ||
           (!metadata &&
             !symlink &&
@@ -2132,6 +2152,7 @@ export function createOfflineApi(
           path: entry.path,
           baseRevision: entry.path === root.path ? revision : entry.revision,
           replica: entry,
+          ...(dependency ? { pendingOperationId: dependency.operationId } : {}),
           content,
         });
       }

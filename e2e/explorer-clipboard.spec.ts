@@ -300,7 +300,7 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
   }
 });
 
-test("duplicates UTF-16 text offline and edits the copy through reload and sync", async ({
+test("duplicates UTF-16 text offline and retains edits through queued Trash and Undo", async ({
   page,
   context,
   request,
@@ -358,7 +358,30 @@ test("duplicates UTF-16 text offline and edits the copy through reload and sync"
     await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
     await page.reload();
     await expect(editor).toContainText("再接続前の編集");
+    await page
+      .getByRole("treeitem", { name: "offline-text-copy.md", exact: true })
+      .click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+      .click();
+    await page
+      .getByRole("button", { name: "Trashへ移動する", exact: true })
+      .click();
+    await expect(page.getByText(/元に戻せる操作: Trashへの移動/)).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByRole("treeitem", { name: "offline-text-copy.md", exact: true }),
+    ).toHaveCount(0);
     await context.setOffline(false);
+    await expect(
+      page.getByText("Trashへ移動しました。", { exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+      .click();
+    await expect(
+      page.getByText("ファイル操作を元に戻しました。", { exact: true }),
+    ).toBeVisible();
     await expect
       .poll(async () => {
         const response = await request.get(

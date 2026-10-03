@@ -474,6 +474,7 @@ export function isSameTrash(
         other &&
         item.path === other.path &&
         item.baseRevision === other.baseRevision &&
+        item.pendingOperationId === other.pendingOperationId &&
         JSON.stringify(item.replica) === JSON.stringify(other.replica) &&
         item.content.length === other.content.length &&
         item.content.every((byte, offset) => byte === other.content[offset])

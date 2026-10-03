@@ -123,6 +123,257 @@ afterEach(async () => {
 
 describe("createOfflineApi", () => {
   test.each([false, true])(
+    "queues unsynced files for Trash and freezes confirmed versions through restart on external change=%s",
+    async (changed) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      let online = false;
+      let interruptTrash = true;
+      const server = new Map<
+        string,
+        { content: Uint8Array; revision: string; text?: string }
+      >();
+      const calls: string[] = [];
+      const binary = new Uint8Array([0, 255, 128]);
+      const text = "<p>latest offline edit</p>";
+      const canonical = `${text}\n<p>merged server content</p>`;
+      const remote = {
+        getTree: async () => {
+          throw new NetworkError(new TypeError("offline"));
+        },
+        createFile: async (
+          request: Parameters<BrowserApi["createFile"]>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          calls.push("create");
+          server.set(request.path, {
+            revision: "created",
+            content: new TextEncoder().encode(request.content),
+            text: request.content,
+          });
+          return {
+            ...request,
+            kind: "create_file",
+            revision: "created",
+            replayed: false,
+            warnings: [],
+          };
+        },
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          calls.push("save");
+          expect(request.baseRevision).toBe("created");
+          server.set(request.path, {
+            revision: "saved",
+            content: new TextEncoder().encode(canonical),
+            text: canonical,
+          });
+          return {
+            ...request,
+            kind: "save",
+            revision: "saved",
+            content: canonical,
+            merged: true,
+            replayed: false,
+            warnings: [],
+          };
+        },
+        uploadFiles: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          calls.push("upload");
+          for (const file of request.files)
+            server.set(file.name, {
+              revision: `uploaded:${file.name}`,
+              content: new Uint8Array(await file.arrayBuffer()),
+            });
+          return {
+            operationId: request.operationId,
+            path: request.files[0].name,
+            kind: "batch_upload",
+            uploadedEntries: request.files.map((file) => ({
+              path: file.name,
+              revision: `uploaded:${file.name}`,
+            })),
+            replayed: false,
+            warnings: [],
+          };
+        },
+        trashEntries: async (
+          request: Parameters<BrowserApi["trashEntries"]>[0],
+        ) => {
+          calls.push("trash");
+          expect(request.items).toEqual([
+            { path: "new.html", baseRevision: "saved" },
+            { path: "new.bin", baseRevision: "uploaded:new.bin" },
+          ]);
+          if (interruptTrash) {
+            interruptTrash = false;
+            throw new NetworkError(
+              new TypeError("connection lost after saves"),
+            );
+          }
+          if (changed) throw new ApiError(409, "revision_conflict");
+          for (const item of request.items) server.delete(item.path);
+          return {
+            operationId: request.operationId,
+            kind: "batch_trash",
+            path: "new.html",
+            trashedEntries: request.items.map((item) => ({
+              originalPath: item.path,
+              revision: item.baseRevision,
+            })),
+            replayed: false,
+            warnings: [],
+          };
+        },
+        readFile: async (path: string) => {
+          const file = server.get(path);
+          if (!file) throw new ApiError(404, "vault_path_not_found");
+          return file.text !== undefined
+            ? {
+                kind: "text",
+                content: file.text,
+                revision: file.revision,
+                size: file.content.length,
+                encoding: "utf-8",
+                bom: false,
+                newline: "lf",
+              }
+            : {
+                kind: "binary",
+                revision: file.revision,
+                size: file.content.length,
+                mediaType: "application/octet-stream",
+              };
+        },
+        readFileBytes: async (path: string) => server.get(path)?.content,
+      } as unknown as BrowserApi;
+      const makeEngine = () =>
+        new SyncEngine({
+          database: database as SlateDatabase,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+          requestPersistence: async () => true,
+        });
+      let engine = makeEngine();
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const audit = { actor: "user", client: "slate-web" };
+      const created = await api.createFile({
+        ...audit,
+        operationId: "create-new",
+        path: "new.html",
+        content: "initial",
+      });
+      await api.saveText({
+        ...audit,
+        operationId: "edit-new",
+        path: "new.html",
+        baseRevision: created.revision as string,
+        content: text,
+      });
+      await api.uploadFiles?.({
+        ...audit,
+        operationId: "upload-new",
+        parentPath: "",
+        files: [new File([binary], "new.bin"), new File([binary], "keep.bin")],
+      });
+      expect(
+        await api.trashEntry({
+          ...audit,
+          operationId: "cancelled-trash",
+          path: "new.html",
+        }),
+      ).toMatchObject({ queued: true });
+      expect(await engine.cancelTrash("cancelled-trash")).toBe(true);
+      expect(await database.count("pendingOperations")).toBe(3);
+      expect((await api.getTree()).entries).toContainEqual(
+        expect.objectContaining({ path: "new.html" }),
+      );
+      await api.trashEntries({
+        ...audit,
+        operationId: "trash-new",
+        items: [{ path: "new.html" }, { path: "new.bin" }],
+      });
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.clear();
+      engine = makeEngine();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await engine.initialize();
+      expect((await api.getTree()).entries.map((entry) => entry.path)).toEqual([
+        "keep.bin",
+      ]);
+      online = true;
+      await engine.synchronize();
+      expect(calls).toEqual(["upload", "create", "save", "trash"]);
+      expect(await database.count("pendingOperations")).toBe(1);
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.clear();
+      engine = makeEngine();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await engine.initialize();
+      expect(new TextDecoder().decode(await vault.read("new.html"))).toBe(
+        canonical,
+      );
+      if (changed)
+        server.set("new.bin", {
+          content: new Uint8Array([9, 8, 7]),
+          revision: "external",
+        });
+      await engine.synchronize();
+      expect(calls).toEqual(["upload", "create", "save", "trash", "trash"]);
+      expect(await database.count("pendingOperations")).toBe(0);
+      expect(server.get("keep.bin")?.content).toEqual(binary);
+      if (changed) {
+        expect(
+          (await database.getAll("conflicts")).find(
+            (entry) => entry.path === "new.html",
+          )?.localValue,
+        ).toBe(canonical);
+        expect(
+          (await database.getAll("conflicts")).find(
+            (entry) => entry.path === "new.bin",
+          ),
+        ).toMatchObject({
+          localBytes: binary,
+          serverBytes: new Uint8Array([9, 8, 7]),
+        });
+      } else {
+        expect(server.has("new.html")).toBe(false);
+        expect(server.has("new.bin")).toBe(false);
+        expect(engine.state.confirmedTrash?.paths).toEqual([
+          "new.html",
+          "new.bin",
+        ]);
+      }
+    },
+  );
+
+  test.each([false, true])(
     "copies the latest text offline with its format and retains later edits on collision=%s",
     async (collision) => {
       database = await openSlateDatabase(databaseName);
