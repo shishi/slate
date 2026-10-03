@@ -32,6 +32,43 @@ export interface StatusResponse {
   status: StatusResponseStatus;
 }
 
+export type VaultSearchResponseResultsItemLocal =
+  (typeof VaultSearchResponseResultsItemLocal)[keyof typeof VaultSearchResponseResultsItemLocal];
+
+export const VaultSearchResponseResultsItemLocal = {
+  draft: "draft",
+  pending: "pending",
+  conflict: "conflict",
+} as const;
+
+export type VaultSearchResponseResultsItem = {
+  path: string;
+  score: number;
+  snippet: string;
+  highlightStart: number;
+  highlightEnd: number;
+  updatedAt?: string;
+  local?: VaultSearchResponseResultsItemLocal;
+};
+
+export type VaultSearchResponseScope =
+  (typeof VaultSearchResponseScope)[keyof typeof VaultSearchResponseScope];
+
+export const VaultSearchResponseScope = {
+  vault: "vault",
+  local: "local",
+} as const;
+
+export interface VaultSearchResponse {
+  results: VaultSearchResponseResultsItem[];
+  scope: VaultSearchResponseScope;
+  unavailablePaths: string[];
+}
+
+export interface VaultErrorResponse {
+  code: string;
+}
+
 export type VaultEntryType =
   (typeof VaultEntryType)[keyof typeof VaultEntryType];
 
@@ -50,10 +87,6 @@ export interface VaultEntry {
 
 export interface VaultTreeResponse {
   entries: VaultEntry[];
-}
-
-export interface VaultErrorResponse {
-  code: string;
 }
 
 export type VaultFileResponseKind =
@@ -780,6 +813,14 @@ export interface ReadinessErrorResponse {
   code: ReadinessErrorResponseCode;
 }
 
+export type GetApiV1SearchParams = {
+  /**
+   * @minLength 1
+   * @maxLength 4096
+   */
+  query: string;
+};
+
 export type GetApiV1FilesParams = {
   /**
    * @minLength 1
@@ -959,6 +1000,71 @@ export const getApiV1Status = async (
     status: res.status,
     headers: res.headers,
   } as getApiV1StatusResponse;
+};
+
+export type getApiV1SearchResponse200 = {
+  data: VaultSearchResponse;
+  status: 200;
+};
+
+export type getApiV1SearchResponse400 = {
+  data: VaultErrorResponse;
+  status: 400;
+};
+
+export type getApiV1SearchResponse503 = {
+  data: VaultErrorResponse;
+  status: 503;
+};
+
+export type getApiV1SearchResponseSuccess = getApiV1SearchResponse200 & {
+  headers: Headers;
+};
+export type getApiV1SearchResponseError = (
+  | getApiV1SearchResponse400
+  | getApiV1SearchResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1SearchResponse =
+  | getApiV1SearchResponseSuccess
+  | getApiV1SearchResponseError;
+
+export const getGetApiV1SearchUrl = (params: GetApiV1SearchParams) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/search?${stringifiedParams}`
+    : `/api/v1/search`;
+};
+
+export const getApiV1Search = async (
+  params: GetApiV1SearchParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1SearchResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1SearchUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1SearchResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1SearchResponse;
 };
 
 export type getApiV1TreeResponse200 = {

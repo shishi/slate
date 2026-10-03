@@ -93,6 +93,7 @@ const availableWithLimitations = [
   "local replica storage",
   "replica priority and storage UI",
   "local replica erase",
+  "basic full-text search",
   "online attachments",
   "orphan asset detection",
   "references pane",

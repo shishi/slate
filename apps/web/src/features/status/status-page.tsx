@@ -186,6 +186,11 @@ const availableWithLimitations: readonly Capability[] = [
       "確認後にこのブラウザーの複製・下書き・保留操作を消去し、明示再開まで同期を停止。Web Locks対応環境で、ほかのSlateタブを閉じて実行。サーバーと別端末は消去せず、オフライン複製の遠隔消去はできない",
   },
   {
+    label: "basic full-text search",
+    description:
+      "ファイル名・パス・テキスト本文の AND とフレーズ検索、最大100件。未同期内容を優先し、オフラインでは端末に保持した範囲を検索する",
+  },
+  {
     label: "online attachments",
     description:
       "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
@@ -240,7 +245,11 @@ const planned: readonly Capability[] = [
     label: "asset management and attachments",
     description: "OS共有、オフライン添付",
   },
-  { label: "full-text bigram search", description: "bigram による全文検索" },
+  {
+    label: "full-text bigram search",
+    description:
+      "title、タグ、属性、見出しと表示テキストの抽出・絞り込み・順位付け",
+  },
   {
     label: "regular-expression replace",
     description: "RE2 互換の検索、差分確認、原子的な一括置換",

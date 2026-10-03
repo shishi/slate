@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { SearchResponse } from "../../../shared/vault-search";
 import type {
   BatchDuplicateRequest,
   BatchMovePreviewRequest,
@@ -101,6 +102,7 @@ import {
 } from "./features/workspace/source-editor";
 import { sourceLanguageForPath } from "./features/workspace/source-language";
 import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
+import { VaultSearch } from "./features/workspace/vault-search";
 import {
   closeWorkspacePath,
   loadWorkspaceState,
@@ -120,6 +122,7 @@ import type {
 } from "./sync/sync-provider";
 
 export type BrowserApi = {
+  search?: (query: string) => Promise<SearchResponse>;
   previewTimestampRepair?: (
     request: TimestampRepairPreviewRequest,
   ) => Promise<TimestampRepairPreviewResponse>;
@@ -614,6 +617,7 @@ export function App({
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
   const [movePreview, setMovePreview] = useState<MovePreviewResponse | null>(
     null,
@@ -3928,8 +3932,24 @@ export function App({
           <button onClick={() => setSettingsOpen(true)} type="button">
             設定
           </button>
+          {api.search ? (
+            <button onClick={() => setSearchOpen(true)} type="button">
+              全文検索
+            </button>
+          ) : null}
         </div>
       </header>
+      {searchOpen && api.search ? (
+        <VaultSearch
+          search={api.search}
+          flushDrafts={sync?.flushDrafts}
+          onClose={() => setSearchOpen(false)}
+          onOpen={(path) => {
+            setSearchOpen(false);
+            void openFile(path);
+          }}
+        />
+      ) : null}
       {settingsOpen ? (
         <AssetSettings
           api={api}

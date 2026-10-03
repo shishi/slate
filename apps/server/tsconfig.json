@@ -11,5 +11,11 @@
     "composite": true,
     "rootDir": "../.."
   },
-  "include": ["src", "test", "scripts", "../../shared/text-merge.ts"]
+  "include": [
+    "src",
+    "test",
+    "scripts",
+    "../../shared/text-merge.ts",
+    "../../shared/vault-search.ts"
+  ]
 }

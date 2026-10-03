@@ -1666,3 +1666,29 @@ select:focus-visible,
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.vault-search-dialog {
+  width: min(48rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.vault-search-dialog input {
+  display: block;
+  width: 100%;
+}
+.vault-search-dialog li button {
+  width: 100%;
+  text-align: start;
+}
+.vault-search-dialog li {
+  margin-block: 0.5rem;
+}
+.vault-search-dialog li p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

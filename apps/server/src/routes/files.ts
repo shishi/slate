@@ -1,5 +1,10 @@
 import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
+import {
+  MAX_SEARCH_QUERY_BYTES,
+  type SearchDocument,
+  searchVault,
+} from "../../../../shared/vault-search";
 import { VaultError } from "../domain/errors";
 import { validateVaultPath } from "../domain/path-policy";
 import type { VaultReader } from "../vault/vault-reader";
@@ -11,6 +16,44 @@ const pathQuery = z
 const errorResponse = z
   .object({ code: z.string() })
   .openapi("VaultErrorResponse");
+const searchResponse = z
+  .object({
+    results: z.array(
+      z.object({
+        path: z.string(),
+        score: z.number(),
+        snippet: z.string(),
+        highlightStart: z.number(),
+        highlightEnd: z.number(),
+        updatedAt: z.string().optional(),
+        local: z.enum(["draft", "pending", "conflict"]).optional(),
+      }),
+    ),
+    scope: z.enum(["vault", "local"]),
+    unavailablePaths: z.array(z.string()),
+  })
+  .openapi("VaultSearchResponse");
+const searchRoute = createRoute({
+  method: "get",
+  path: "/api/v1/search",
+  request: {
+    query: z.object({ query: z.string().min(1).max(MAX_SEARCH_QUERY_BYTES) }),
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: searchResponse } },
+      description: "Search file names, paths and text contents",
+    },
+    400: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Invalid search query",
+    },
+    503: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault search unavailable",
+    },
+  },
+});
 const treeEntry = z
   .object({
     path: z.string(),
@@ -253,6 +296,49 @@ export function registerVaultReadRoutes(
   app: OpenAPIHono,
   reader: VaultReader,
 ): void {
+  app.openapi(searchRoute, async (context) => {
+    const { query } = context.req.valid("query");
+    try {
+      searchVault([], query);
+    } catch {
+      return context.json({ code: "search_query_too_long" }, 400);
+    }
+    try {
+      const documents: SearchDocument[] = [];
+      const unavailablePaths: string[] = [];
+      for (const entry of await reader.listTree()) {
+        if (entry.type !== "file") continue;
+        try {
+          const file = await reader.read(entry.path);
+          documents.push({
+            path: entry.path,
+            ...(file.kind === "text" ? { content: file.content } : {}),
+            updatedAt: file.updatedAt,
+          });
+          if (file.kind === "binary" && file.reason)
+            unavailablePaths.push(entry.path);
+        } catch (error) {
+          if (
+            error instanceof VaultError &&
+            error.code === "vault_path_not_found"
+          )
+            continue;
+          documents.push({ path: entry.path, updatedAt: entry.updatedAt });
+          unavailablePaths.push(entry.path);
+        }
+      }
+      return context.json(
+        {
+          results: searchVault(documents, query),
+          scope: "vault" as const,
+          unavailablePaths,
+        },
+        200,
+      );
+    } catch {
+      return context.json({ code: "vault_search_unavailable" }, 503);
+    }
+  });
   app.use("/api/v1/files", async (context, next) => {
     if (!context.req.query("path"))
       return context.json({ code: "invalid_vault_path" }, 400);

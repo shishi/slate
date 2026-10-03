@@ -14,5 +14,10 @@
     "composite": true,
     "rootDir": "../.."
   },
-  "include": ["src", "vite.config.ts", "../../shared/text-merge.ts"]
+  "include": [
+    "src",
+    "vite.config.ts",
+    "../../shared/text-merge.ts",
+    "../../shared/vault-search.ts"
+  ]
 }

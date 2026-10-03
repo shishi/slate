@@ -38,6 +38,81 @@
           "status"
         ]
       },
+      "VaultSearchResponse": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "score": {
+                  "type": "number"
+                },
+                "snippet": {
+                  "type": "string"
+                },
+                "highlightStart": {
+                  "type": "number"
+                },
+                "highlightEnd": {
+                  "type": "number"
+                },
+                "updatedAt": {
+                  "type": "string"
+                },
+                "local": {
+                  "type": "string",
+                  "enum": [
+                    "draft",
+                    "pending",
+                    "conflict"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "score",
+                "snippet",
+                "highlightStart",
+                "highlightEnd"
+              ]
+            }
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "vault",
+              "local"
+            ]
+          },
+          "unavailablePaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "results",
+          "scope",
+          "unavailablePaths"
+        ]
+      },
+      "VaultErrorResponse": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ]
+      },
       "VaultTreeResponse": {
         "type": "object",
         "properties": {
@@ -80,17 +155,6 @@
           "path",
           "type",
           "hidden"
-        ]
-      },
-      "VaultErrorResponse": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "code"
         ]
       },
       "VaultFileResponse": {
@@ -1661,6 +1725,54 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/search": {
+      "get": {
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "required": true,
+            "name": "query",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Search file names, paths and text contents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultSearchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid search query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Vault search unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultErrorResponse"
                 }
               }
             }

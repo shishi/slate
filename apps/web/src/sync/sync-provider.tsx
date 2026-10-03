@@ -8,6 +8,13 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  compareSearchResults,
+  MAX_SEARCH_RESULTS,
+  type SearchDocument,
+  type SearchResponse,
+  searchVault,
+} from "../../../../shared/vault-search";
 import { ApiError, NetworkError } from "../api/client";
 import type {
   DocumentLink,
@@ -1451,6 +1458,95 @@ export function createOfflineApi(
   const uploadFiles = remote.uploadFiles;
   return {
     ...remote,
+    search: async (query): Promise<SearchResponse> => {
+      // Read one durable snapshot so local drafts cannot be replaced by a remote match.
+      const documents = await mutationGate.runExclusive(async () => {
+        const drafts = new Map(
+          (await database.getAll("drafts")).map((draft) => [draft.path, draft]),
+        );
+        const pending = new Map(
+          (await database.getAll("pendingOperations"))
+            .sort((a, b) => a.createdAt - b.createdAt)
+            .map((operation) => [operation.path, operation]),
+        );
+        const conflicts = new Map(
+          (await database.getAll("conflicts"))
+            .sort((a, b) => a.createdAt - b.createdAt)
+            .map((conflict) => [conflict.path, conflict]),
+        );
+        const replica = new Map(
+          (await database.getAll("replica"))
+            .filter((entry) => entry.entryType === "file")
+            .map((entry) => [entry.path, entry]),
+        );
+        const documents: SearchDocument[] = [];
+        for (const path of new Set([
+          ...replica.keys(),
+          ...drafts.keys(),
+          ...pending.keys(),
+          ...conflicts.keys(),
+        ])) {
+          const entry = replica.get(path);
+          const draft = drafts.get(path);
+          const operation = pending.get(path);
+          const conflict = conflicts.get(path);
+          const cached =
+            entry &&
+            !entry.onlineOnly &&
+            (entry.kind === "text" || entry.kind === "html")
+              ? await vault.read(path)
+              : undefined;
+          const content =
+            draft && (!operation || draft.updatedAt >= operation.createdAt)
+              ? draft.content
+              : (operation?.content ??
+                conflict?.localValue ??
+                (cached ? decoder.decode(cached) : undefined));
+          documents.push({
+            path,
+            content,
+            updatedAt: entry?.updatedAt,
+            ...(conflict
+              ? { local: "conflict" as const }
+              : draft
+                ? { local: "draft" as const }
+                : operation
+                  ? { local: "pending" as const }
+                  : {}),
+          });
+        }
+        return documents;
+      });
+      const local = searchVault(documents, query);
+      let result: SearchResponse;
+      try {
+        if (!remote.search) throw new Error("search_unavailable");
+        result = await remote.search(query);
+      } catch (error) {
+        if (error instanceof ApiError && error.status < 500) throw error;
+        return {
+          results: local,
+          scope: "local",
+          unavailablePaths: documents
+            .filter((document) => document.content === undefined)
+            .map((document) => document.path),
+        };
+      }
+      const overrides = new Set(
+        documents
+          .filter((document) => document.local)
+          .map((document) => document.path),
+      );
+      return {
+        ...result,
+        results: [
+          ...result.results.filter((match) => !overrides.has(match.path)),
+          ...local.filter((match) => overrides.has(match.path)),
+        ]
+          .sort(compareSearchResults)
+          .slice(0, MAX_SEARCH_RESULTS),
+      };
+    },
     previewTimestampRepair: remote.previewTimestampRepair
       ? async (request) => {
           await reconcileMutationIntents();
