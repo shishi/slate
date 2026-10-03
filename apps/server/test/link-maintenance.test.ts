@@ -5,6 +5,47 @@ import {
 } from "../src/vault/link-maintenance";
 
 describe("planDocumentLinkMoves", () => {
+  test("repairs HTML, embedded HTML and CSS URLs without touching comments or examples", () => {
+    const html =
+      '<!-- <img src="old.png"> --><img srcset="old.png 1x, old.png?large=1 2x, other.png 3x" style=\'background:url("old.png")\'><a href="old.png?a=1&amp;b=2#part">link</a><style>/* url(old.png) */ .image{background:url(old.png)}</style><script>const example="old.png"</script>';
+    const css =
+      '/* url(old.png) */ @import "old.png"; .image{background:url(old.png)} .literal{content:"url(old.png)"}';
+    const markdown = '<img src="old.png">\n\n```html\n<img src="old.png">\n```';
+    const plan = planDocumentLinkMoves({
+      moves: [
+        { sourcePath: "old.png", destinationPath: "assets/new image.png" },
+      ],
+      existingPaths: new Set([
+        "old.png",
+        "other.png",
+        "index.html",
+        "style.css",
+        "note.md",
+      ]),
+      sources: [
+        { path: "index.html", kind: "html", source: html },
+        { path: "style.css", kind: "css", source: css },
+        { path: "note.md", kind: "markdown", source: markdown },
+      ],
+      webReferences: true,
+    });
+    expect(plan.totalOccurrences).toBe(8);
+    expect(
+      plan.files.find((file) => file.path === "index.html")?.rewrittenSource,
+    ).toBe(
+      '<!-- <img src="old.png"> --><img srcset="assets/new%20image.png 1x, assets/new%20image.png?large=1 2x, other.png 3x" style="background:url(&quot;assets/new%20image.png&quot;)"><a href="assets/new%20image.png?a=1&amp;b=2#part">link</a><style>/* url(old.png) */ .image{background:url("assets/new%20image.png")}</style><script>const example="old.png"</script>',
+    );
+    expect(
+      plan.files.find((file) => file.path === "style.css")?.rewrittenSource,
+    ).toBe(
+      '/* url(old.png) */ @import "assets/new%20image.png"; .image{background:url("assets/new%20image.png")} .literal{content:"url(old.png)"}',
+    );
+    expect(
+      plan.files.find((file) => file.path === "note.md")?.rewrittenSource,
+    ).toBe(
+      '<img src="assets/new%20image.png">\n\n```html\n<img src="old.png">\n```',
+    );
+  });
   test("plans multiple moves against one final Vault layout", () => {
     const index = "[A](a.md) [B](b.md)";
     const a = "[B](b.md)";

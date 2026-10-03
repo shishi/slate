@@ -876,7 +876,9 @@
                         "type": "string",
                         "enum": [
                           "markdown",
-                          "wiki"
+                          "wiki",
+                          "html",
+                          "css"
                         ]
                       },
                       "oldTarget": {
@@ -1267,7 +1269,9 @@
                         "type": "string",
                         "enum": [
                           "markdown",
-                          "wiki"
+                          "wiki",
+                          "html",
+                          "css"
                         ]
                       },
                       "oldTarget": {
@@ -1449,7 +1453,9 @@
                         "type": "string",
                         "enum": [
                           "markdown",
-                          "wiki"
+                          "wiki",
+                          "html",
+                          "css"
                         ]
                       },
                       "oldTarget": {

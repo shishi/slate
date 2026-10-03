@@ -979,11 +979,19 @@ export class ChangeCoordinator {
       { revision: string; format: TextFormat }
     >();
     for (const path of paths) {
-      if (!isMarkdownPath(path)) continue;
+      const extension = extname(path).toLowerCase();
+      const kind = isMarkdownPath(path)
+        ? "markdown"
+        : [".html", ".htm"].includes(extension)
+          ? "html"
+          : extension === ".css"
+            ? "css"
+            : undefined;
+      if (!kind) continue;
       const file = await this.reader.read(path);
       if (file.kind !== "text")
         throw new ChangeError("reference_analysis_incomplete");
-      sources.push({ path, kind: "markdown", source: file.content });
+      sources.push({ path, kind, source: file.content });
       metadata.set(path, {
         revision: file.revision,
         format: {
@@ -1009,11 +1017,7 @@ export class ChangeCoordinator {
       });
       const groups = new Map<string, LinkRepairCandidates["targets"][number]>();
       for (const link of links) {
-        if (
-          link.targetPath ||
-          (link.kind !== "markdown" && link.kind !== "wiki")
-        )
-          continue;
+        if (link.targetPath) continue;
         const oldPath =
           link.kind === "wiki"
             ? wikiTarget(link.sourcePath, link.rawTarget, knownPaths, basenames)
@@ -1134,6 +1138,7 @@ export class ChangeCoordinator {
           moves,
           existingPaths: new Set([...vault.paths, ...missingPaths]),
           sources: vault.sources,
+          webReferences: true,
         });
       } catch (error) {
         if (error instanceof UnsafeWikiTargetError)
@@ -1146,12 +1151,19 @@ export class ChangeCoordinator {
       const files: PreparedLinkRewrite[] = plan.files.map((file) => {
         const metadata = vault.metadata.get(file.path);
         if (!metadata) throw new ChangeError("reference_analysis_incomplete");
-        const managed = saveMarkdown(
-          file.rewrittenSource,
-          file.source,
-          observedAt,
-          metadata.format.newline,
-        );
+        const managed = isMarkdownPath(file.path)
+          ? saveMarkdown(
+              file.rewrittenSource,
+              file.source,
+              observedAt,
+              metadata.format.newline,
+            )
+          : {
+              content: normalizeNewlines(
+                file.rewrittenSource,
+                metadata.format.newline,
+              ),
+            };
         if (managed.warning) warnings.add(managed.warning);
         return { ...file, ...metadata, rewrittenSource: managed.content };
       });

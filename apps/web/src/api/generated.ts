@@ -418,6 +418,8 @@ export type LinkRepairPreviewResponseFilesItemRewritesItemKind =
 export const LinkRepairPreviewResponseFilesItemRewritesItemKind = {
   markdown: "markdown",
   wiki: "wiki",
+  html: "html",
+  css: "css",
 } as const;
 
 export type LinkRepairPreviewResponseFilesItemRewritesItem = {
@@ -580,6 +582,8 @@ export type MovePreviewResponseFilesItemRewritesItemKind =
 export const MovePreviewResponseFilesItemRewritesItemKind = {
   markdown: "markdown",
   wiki: "wiki",
+  html: "html",
+  css: "css",
 } as const;
 
 export type MovePreviewResponseFilesItemRewritesItem = {
@@ -655,6 +659,8 @@ export type BatchMovePreviewResponseFilesItemRewritesItemKind =
 export const BatchMovePreviewResponseFilesItemRewritesItemKind = {
   markdown: "markdown",
   wiki: "wiki",
+  html: "html",
+  css: "css",
 } as const;
 
 export type BatchMovePreviewResponseFilesItemRewritesItem = {

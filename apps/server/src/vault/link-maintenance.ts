@@ -4,6 +4,8 @@ import {
   type MarkdownReferenceOccurrence,
   markdownReferenceOccurrences,
   standardTarget,
+  type WebReferenceOccurrence,
+  webReferenceOccurrences,
   wikiBasenameIndex,
   wikiTarget,
 } from "./document-references";
@@ -17,7 +19,7 @@ export class UnsafeWikiTargetError extends Error {
 }
 
 export type LinkRewrite = {
-  kind: "markdown" | "wiki";
+  kind: "markdown" | "wiki" | "html" | "css";
   oldTarget: string;
   newTarget: string;
   occurrences: number;
@@ -60,6 +62,7 @@ type PlanDocumentLinkMovesInput = {
   moves: readonly LinkMove[];
   existingPaths: ReadonlySet<string>;
   sources: readonly ReferenceSource[];
+  webReferences?: boolean;
 };
 
 function pathAtOrBelow(path: string, root: string): boolean {
@@ -209,15 +212,22 @@ export function planDocumentLinkMoves(
   let totalOccurrences = 0;
 
   for (const source of input.sources) {
-    if (source.kind !== "markdown") continue;
+    if (source.kind !== "markdown" && !input.webReferences) continue;
     const newSourcePath = movedPath(source.path, input.moves);
     const replacements: Array<{
       start: number;
       end: number;
       value: string;
       rewrite: LinkRewrite;
+      attribute?: WebReferenceOccurrence["attribute"];
     }> = [];
-    for (const occurrence of markdownReferenceOccurrences(source.source)) {
+    const occurrences = [
+      ...(source.kind === "markdown"
+        ? markdownReferenceOccurrences(source.source)
+        : []),
+      ...(input.webReferences ? webReferenceOccurrences(source) : []),
+    ];
+    for (const occurrence of occurrences) {
       const oldTargetPath =
         occurrence.kind === "wiki"
           ? wikiTarget(
@@ -259,7 +269,12 @@ export function planDocumentLinkMoves(
         value:
           occurrence.kind === "wiki"
             ? wikiReplacement(newTarget, occurrence.replacementStyle)
-            : newTarget,
+            : occurrence.replacementStyle === "css_quoted"
+              ? JSON.stringify(newTarget)
+              : newTarget,
+        ...("attribute" in occurrence
+          ? { attribute: occurrence.attribute }
+          : {}),
         rewrite: {
           kind: occurrence.kind,
           oldTarget: occurrence.rawTarget,
@@ -271,7 +286,40 @@ export function planDocumentLinkMoves(
     }
     if (replacements.length === 0) continue;
     let rewrittenSource = source.source;
-    for (const replacement of [...replacements].sort(
+    const writes = new Map<
+      string,
+      { start: number; end: number; value: string }
+    >();
+    const attributes = new Map<string, typeof replacements>();
+    for (const replacement of replacements) {
+      const key = `${replacement.start}:${replacement.end}`;
+      if (replacement.attribute) {
+        const group = attributes.get(key) ?? [];
+        group.push(replacement);
+        attributes.set(key, group);
+      } else writes.set(key, replacement);
+    }
+    for (const [key, group] of attributes) {
+      const first = group[0];
+      if (!first?.attribute) continue;
+      let value = first.attribute.source;
+      for (const replacement of group.sort(
+        (left, right) =>
+          (right.attribute?.start ?? 0) - (left.attribute?.start ?? 0),
+      )) {
+        if (!replacement.attribute) continue;
+        value =
+          value.slice(0, replacement.attribute.start) +
+          replacement.value +
+          value.slice(replacement.attribute.end);
+      }
+      writes.set(key, {
+        start: first.start,
+        end: first.end,
+        value: `"${value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}"`,
+      });
+    }
+    for (const replacement of [...writes.values()].sort(
       (left, right) => right.start - left.start,
     )) {
       rewrittenSource = `${rewrittenSource.slice(0, replacement.start)}${replacement.value}${rewrittenSource.slice(replacement.end)}`;

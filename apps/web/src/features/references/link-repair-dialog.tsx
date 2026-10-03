@@ -120,7 +120,7 @@ export function LinkRepairDialog({
     >
       <h2 id="link-repair-title">壊れたリンクを修復</h2>
       <p>
-        Vault全体のMarkdown・Wikiリンクを修復します。候補は履歴に保持した内容との一致から推定した移動先です。同じ内容のコピーも含まれるため、移動先と差分を確認してください。
+        Vault全体のMarkdown・Wiki・HTML・CSSの参照を修復します。候補は履歴に保持した内容との一致から推定した移動先です。同じ内容のコピーも含まれるため、移動先と差分を確認してください。
       </p>
       {busy ? <p role="status">処理中です。</p> : null}
       {error ? <p role="alert">{error}</p> : null}

@@ -14,6 +14,10 @@ test("repairs externally renamed link targets from retained hashes after diff co
       "[[repair-old|Repair alias]]\n[Repair standard](repair-old.md#part)",
     ],
     ["repair-second.md", "[Repair second](repair-old.md)"],
+    [
+      "repair-page.html",
+      '<a href="repair-old.md?a=1&amp;b=2#part">Repair HTML</a><link rel="stylesheet" href="repair-old.css">',
+    ],
   ]) {
     expect(
       (
@@ -34,9 +38,33 @@ test("repairs externally renamed link targets from retained hashes after diff co
         .content,
     );
   }
+  for (const [path, content] of [
+    ["repair-old.css", ".target { color: green; }"],
+    ["repair-style.css", '@import "repair-old.css"; /* repair-old.css */'],
+  ]) {
+    expect(
+      (
+        await request.post("/api/v1/operations/upload", {
+          params: {
+            path,
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "link-repair",
+          },
+          headers: { "Content-Type": "application/octet-stream" },
+          data: Buffer.from(content),
+        })
+      ).ok(),
+    ).toBe(true);
+    original.set(path, content);
+  }
   await rename(
     join(process.cwd(), "data/e2e-vault/repair-old.md"),
     join(process.cwd(), "data/e2e-vault/repair-new.md"),
+  );
+  await rename(
+    join(process.cwd(), "data/e2e-vault/repair-old.css"),
+    join(process.cwd(), "data/e2e-vault/repair-new.css"),
   );
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
@@ -55,6 +83,9 @@ test("repairs externally renamed link targets from retained hashes after diff co
     .getByRole("combobox", { name: "repair-old.md の移動先", exact: true })
     .selectOption("repair-new.md");
   await dialog
+    .getByRole("combobox", { name: "repair-old.css の移動先", exact: true })
+    .selectOption("repair-new.css");
+  await dialog
     .getByRole("button", { name: "修復をプレビュー", exact: true })
     .click();
   const comparison = dialog.getByRole("region", {
@@ -71,10 +102,30 @@ test("repairs externally renamed link targets from retained hashes after diff co
     "repair-new.md#part",
   );
   await dialog
+    .getByRole("combobox", { name: "差分を表示するファイル", exact: true })
+    .selectOption("repair-page.html");
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    "repair-new.md?a=1&amp;b=2#part",
+  );
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    'href="repair-new.css"',
+  );
+  await dialog
+    .getByRole("combobox", { name: "差分を表示するファイル", exact: true })
+    .selectOption("repair-style.css");
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    '@import "repair-new.css"; /* repair-old.css */',
+  );
+  await dialog
     .getByRole("button", { name: "確認したリンクを一括修復", exact: true })
     .click();
   await expect(dialog).toHaveCount(0);
-  for (const path of ["repair-source.md", "repair-second.md"])
+  for (const path of [
+    "repair-source.md",
+    "repair-second.md",
+    "repair-page.html",
+    "repair-style.css",
+  ])
     expect(
       (await (await request.get("/api/v1/files", { params: { path } })).json())
         .content,
@@ -90,7 +141,12 @@ test("repairs externally renamed link targets from retained hashes after diff co
       .getByRole("status")
       .filter({ hasText: "ファイル操作を元に戻しました。" }),
   ).toBeVisible();
-  for (const path of ["repair-source.md", "repair-second.md"])
+  for (const path of [
+    "repair-source.md",
+    "repair-second.md",
+    "repair-page.html",
+    "repair-style.css",
+  ])
     expect(
       (await (await request.get("/api/v1/files", { params: { path } })).json())
         .content,

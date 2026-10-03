@@ -137,7 +137,7 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "external link repair",
     description:
-      "外部移動で切れたMarkdown・Wikiリンクを内容ハッシュと履歴から推定し、移動先選択・差分確認後に一括修復。オンラインで未同期編集がない場合だけ適用し、一括Undoに対応。HTML・CSSは未対応",
+      "外部移動で切れたMarkdown・Wiki・HTML・CSSの参照を内容ハッシュと履歴から推定し、移動先選択・差分確認後に一括修復。オンラインで未同期編集がない場合だけ適用し、一括Undoに対応",
   },
   {
     label: "HTML site Safe Preview",
@@ -243,10 +243,6 @@ const availableWithLimitations: readonly Capability[] = [
 ];
 
 const planned: readonly Capability[] = [
-  {
-    label: "link maintenance",
-    description: "外部変更で壊れたリンクの修復候補と確認付き一括修復",
-  },
   {
     label: "symlink entries",
     description: "リンク先を辿らないシンボリックリンク自体の表示と操作",

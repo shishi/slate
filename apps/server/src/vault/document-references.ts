@@ -29,6 +29,16 @@ export type MarkdownReferenceOccurrence = {
   replacementStyle?: "yaml_single_quoted" | "yaml_double_quoted";
 };
 
+export type WebReferenceOccurrence = {
+  kind: "html" | "css";
+  rawTarget: string;
+  start: number;
+  end: number;
+  occurrences: number;
+  replacementStyle?: "css_quoted";
+  attribute?: { source: string; start: number; end: number };
+};
+
 export type DocumentLink = {
   kind: VaultReferenceSyntax;
   sourcePath: string;
@@ -251,13 +261,14 @@ function skipCssComment(source: string, index: number): number {
 function readCssString(
   source: string,
   index: number,
-): { value: string; end: number } | undefined {
+): { value: string; start: number; valueEnd: number; end: number } | undefined {
   const quote = source[index];
   if (quote !== '"' && quote !== "'") return undefined;
   let value = "";
   for (let cursor = index + 1; cursor < source.length; cursor += 1) {
     const character = source[cursor];
-    if (character === quote) return { value, end: cursor + 1 };
+    if (character === quote)
+      return { value, start: index, valueEnd: cursor + 1, end: cursor + 1 };
     if (character === "\\" && cursor + 1 < source.length) {
       cursor += 1;
       value += source[cursor] ?? "";
@@ -272,7 +283,7 @@ function readCssString(
 function readCssUrl(
   source: string,
   index: number,
-): { value: string; end: number } | undefined {
+): { value: string; start: number; valueEnd: number; end: number } | undefined {
   let cursor = index + 3;
   while (/\s/.test(source[cursor] ?? "")) cursor += 1;
   if (source[cursor] !== "(") return undefined;
@@ -283,15 +294,28 @@ function readCssUrl(
     cursor = quoted.end;
     while (/\s/.test(source[cursor] ?? "")) cursor += 1;
     return source[cursor] === ")"
-      ? { value: quoted.value, end: cursor + 1 }
+      ? {
+          value: quoted.value,
+          start: quoted.start,
+          valueEnd: quoted.valueEnd,
+          end: cursor + 1,
+        }
       : undefined;
   }
+  const start = cursor;
   let value = "";
   for (; cursor < source.length; cursor += 1) {
     const character = source[cursor];
     if (character === ")") {
       const target = value.trimEnd();
-      return target ? { value: target, end: cursor + 1 } : undefined;
+      return target
+        ? {
+            value: target,
+            start,
+            valueEnd: cursor - (value.length - target.length),
+            end: cursor + 1,
+          }
+        : undefined;
     }
     if (
       character === '"' ||
@@ -307,9 +331,10 @@ function readCssUrl(
       continue;
     }
     if (/\s/.test(character)) {
+      const valueEnd = cursor;
       while (/\s/.test(source[cursor] ?? "")) cursor += 1;
       return source[cursor] === ")" && value
-        ? { value, end: cursor + 1 }
+        ? { value, start, valueEnd, end: cursor + 1 }
         : undefined;
     }
     value += character;
@@ -317,8 +342,8 @@ function readCssUrl(
   return undefined;
 }
 
-function cssReferenceCandidates(source: string): VaultReferenceCandidate[] {
-  const references: VaultReferenceCandidate[] = [];
+function cssReferenceOccurrences(source: string): WebReferenceOccurrence[] {
+  const references: WebReferenceOccurrence[] = [];
   let cursor = 0;
   while (cursor < source.length) {
     if (source.startsWith("/*", cursor)) {
@@ -335,7 +360,14 @@ function cssReferenceCandidates(source: string): VaultReferenceCandidate[] {
       while (/\s/.test(source[valueStart] ?? "")) valueStart += 1;
       const imported = readCssString(source, valueStart);
       if (imported?.value) {
-        references.push({ kind: "css", rawTarget: imported.value });
+        references.push({
+          kind: "css",
+          rawTarget: imported.value,
+          start: imported.start,
+          end: imported.valueEnd,
+          occurrences: 1,
+          replacementStyle: "css_quoted",
+        });
         cursor = imported.end;
         continue;
       }
@@ -343,7 +375,14 @@ function cssReferenceCandidates(source: string): VaultReferenceCandidate[] {
     if (cssKeywordAt(source, cursor, "url")) {
       const url = readCssUrl(source, cursor);
       if (url) {
-        references.push({ kind: "css", rawTarget: url.value });
+        references.push({
+          kind: "css",
+          rawTarget: url.value,
+          start: url.start,
+          end: url.valueEnd,
+          occurrences: 1,
+          replacementStyle: "css_quoted",
+        });
         cursor = url.end;
         continue;
       }
@@ -353,8 +392,18 @@ function cssReferenceCandidates(source: string): VaultReferenceCandidate[] {
   return references;
 }
 
-function srcsetReferences(source: string): string[] {
-  const references: string[] = [];
+function cssReferenceCandidates(source: string): VaultReferenceCandidate[] {
+  return cssReferenceOccurrences(source).map(({ kind, rawTarget }) => ({
+    kind,
+    rawTarget,
+  }));
+}
+
+function srcsetReferences(
+  source: string,
+): Array<{ rawTarget: string; start: number; end: number }> {
+  const references: Array<{ rawTarget: string; start: number; end: number }> =
+    [];
   let cursor = 0;
   while (cursor < source.length) {
     while (/[,\s]/.test(source[cursor] ?? "")) cursor += 1;
@@ -368,7 +417,8 @@ function srcsetReferences(source: string): string[] {
     const rawTarget = separatorIncluded
       ? rawCandidate.replace(/,+$/, "")
       : rawCandidate;
-    if (rawTarget) references.push(rawTarget);
+    if (rawTarget)
+      references.push({ rawTarget, start, end: start + rawTarget.length });
     if (separatorIncluded) continue;
     while (cursor < source.length && source[cursor] !== ",") cursor += 1;
     if (source[cursor] === ",") cursor += 1;
@@ -376,37 +426,67 @@ function srcsetReferences(source: string): string[] {
   return references;
 }
 
-function htmlReferenceCandidates(source: string): VaultReferenceCandidate[] {
-  const references: VaultReferenceCandidate[] = [];
-  const root = parseFragment(source);
+function htmlReferenceOccurrences(source: string): WebReferenceOccurrence[] {
+  const references: WebReferenceOccurrence[] = [];
+  const root = parseFragment(source, { sourceCodeLocationInfo: true });
   const visit = (node: DefaultTreeAdapterTypes.Node): void => {
     if ("attrs" in node) {
-      const attributes = new Map(
-        node.attrs.map((attribute) => [
-          attribute.name.toLowerCase(),
-          attribute.value,
-        ]),
-      );
-      for (const name of ["src", "href", "poster"] as const) {
-        const rawTarget = attributes.get(name);
-        if (rawTarget) references.push({ kind: "html", rawTarget });
+      for (const attribute of node.attrs) {
+        const name = attribute.name.toLowerCase();
+        const location = node.sourceCodeLocation?.attrs?.[name];
+        if (!location || !attribute.value) continue;
+        const raw = source.slice(location.startOffset, location.endOffset);
+        const prefix = /^[^\s=]+\s*=\s*/.exec(raw)?.[0];
+        if (!prefix) continue;
+        const start = location.startOffset + prefix.length;
+        const end = location.endOffset;
+        const targets =
+          name === "style"
+            ? cssReferenceOccurrences(attribute.value)
+            : name === "srcset"
+              ? srcsetReferences(attribute.value).map((range) => ({
+                  ...range,
+                  kind: "html" as const,
+                  occurrences: 1,
+                }))
+              : ["src", "href", "poster"].includes(name) ||
+                  (node.tagName === "object" && name === "data")
+                ? [
+                    {
+                      kind: "html" as const,
+                      rawTarget: attribute.value,
+                      start: 0,
+                      end: attribute.value.length,
+                      occurrences: 1,
+                    },
+                  ]
+                : [];
+        for (const target of targets)
+          references.push({
+            ...target,
+            start,
+            end,
+            attribute: {
+              source: attribute.value,
+              start: target.start,
+              end: target.end,
+            },
+          });
       }
-      if (node.tagName === "object") {
-        const rawTarget = attributes.get("data");
-        if (rawTarget) references.push({ kind: "html", rawTarget });
-      }
-      const sourceSet = attributes.get("srcset");
-      if (sourceSet) {
-        for (const rawTarget of srcsetReferences(sourceSet)) {
-          references.push({ kind: "html", rawTarget });
-        }
-      }
-      const inlineStyle = attributes.get("style");
-      if (inlineStyle) references.push(...cssReferenceCandidates(inlineStyle));
       if (node.tagName === "style") {
         for (const child of node.childNodes) {
           if (child.nodeName === "#text" && "value" in child) {
-            references.push(...cssReferenceCandidates(child.value));
+            const offset = child.sourceCodeLocation?.startOffset;
+            if (offset !== undefined)
+              references.push(
+                ...cssReferenceOccurrences(
+                  source.slice(offset, child.sourceCodeLocation?.endOffset),
+                ).map((reference) => ({
+                  ...reference,
+                  start: reference.start + offset,
+                  end: reference.end + offset,
+                })),
+              );
           }
         }
       }
@@ -414,6 +494,44 @@ function htmlReferenceCandidates(source: string): VaultReferenceCandidate[] {
     if ("childNodes" in node) {
       for (const child of node.childNodes) visit(child);
     }
+  };
+  visit(root);
+  return references;
+}
+
+function htmlReferenceCandidates(source: string): VaultReferenceCandidate[] {
+  return htmlReferenceOccurrences(source).map(({ kind, rawTarget }) => ({
+    kind,
+    rawTarget,
+  }));
+}
+
+export function webReferenceOccurrences(
+  source: ReferenceSource,
+): WebReferenceOccurrence[] {
+  if (source.kind === "html") return htmlReferenceOccurrences(source.source);
+  if (source.kind === "css") return cssReferenceOccurrences(source.source);
+  const initial = markdownParser.parse(source.source) as MarkdownNode;
+  const masked = maskObsidianComments(initial, source.source);
+  const root =
+    masked === source.source
+      ? initial
+      : (markdownParser.parse(masked) as MarkdownNode);
+  const references: WebReferenceOccurrence[] = [];
+  const visit = (node: MarkdownNode) => {
+    if (
+      node.type === "html" &&
+      node.value &&
+      node.position?.start.offset !== undefined
+    )
+      references.push(
+        ...htmlReferenceOccurrences(node.value).map((reference) => ({
+          ...reference,
+          start: reference.start + (node.position?.start.offset ?? 0),
+          end: reference.end + (node.position?.start.offset ?? 0),
+        })),
+      );
+    for (const child of node.children ?? []) visit(child);
   };
   visit(root);
   return references;

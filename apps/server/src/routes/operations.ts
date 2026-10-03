@@ -132,7 +132,7 @@ const batchMovePreviewRequest = z
   })
   .openapi("BatchMovePreviewRequest");
 const linkRewrite = z.object({
-  kind: z.enum(["markdown", "wiki"]),
+  kind: z.enum(["markdown", "wiki", "html", "css"]),
   oldTarget: z.string(),
   newTarget: z.string(),
   occurrences: z.number().int().positive(),
