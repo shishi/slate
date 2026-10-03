@@ -1,5 +1,130 @@
 import { expect, test } from "@playwright/test";
 
+test("selects Vault-wide replacement candidates, undoes all files and refuses a stale batch", async ({
+  page,
+  request,
+}) => {
+  const paths = ["batch-replace-one.html", "batch-replace-two.html"];
+  const sources = ["VaultBatch1 VaultBatch2", "VaultBatch3"];
+  for (const [index, path] of paths.entries()) {
+    expect(
+      (
+        await request.post("/api/v1/operations/create-file", {
+          data: {
+            path,
+            content: sources[index],
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "batch-replace",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+  }
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: paths[0], exact: true })
+    .press("Enter");
+  const dialog = page.getByRole("dialog", { name: "全文検索", exact: true });
+  const preview = async () => {
+    await page.getByRole("button", { name: "全文検索", exact: true }).click();
+    await dialog
+      .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+      .check();
+    await dialog
+      .getByRole("textbox", { name: "検索語", exact: true })
+      .fill("VaultBatch(\\d)");
+    await dialog
+      .getByRole("textbox", { name: "置換後", exact: true })
+      .fill("BatchDone$1");
+    await dialog
+      .getByRole("button", { name: "置換をプレビュー", exact: true })
+      .click();
+    await expect(
+      dialog.getByRole("checkbox", { name: "置換候補3", exact: true }),
+    ).toBeVisible();
+  };
+  await preview();
+  await dialog
+    .getByRole("checkbox", { name: "置換候補2", exact: true })
+    .uncheck();
+  const comparison = dialog.getByRole("region", {
+    name: "置換前と置換後の比較",
+    exact: true,
+  });
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    "BatchDone1 VaultBatch2",
+  );
+  await dialog
+    .getByRole("combobox", { name: "差分を表示するファイル", exact: true })
+    .selectOption("1");
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    "BatchDone3",
+  );
+  await dialog
+    .getByRole("button", { name: "選択した候補を置換", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  for (const [index, path] of paths.entries()) {
+    const file = await (
+      await request.get("/api/v1/files", { params: { path } })
+    ).json();
+    expect(file.content).toBe(
+      index === 0 ? "BatchDone1 VaultBatch2" : "BatchDone3",
+    );
+  }
+  await page
+    .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+    .click();
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "ファイル操作を元に戻しました。" }),
+  ).toBeVisible();
+  for (const [index, path] of paths.entries())
+    expect(
+      (await (await request.get("/api/v1/files", { params: { path } })).json())
+        .content,
+    ).toBe(sources[index]);
+  await preview();
+  const other = await (
+    await request.get("/api/v1/files", { params: { path: paths[1] } })
+  ).json();
+  expect(
+    (
+      await request.post("/api/v1/operations/save", {
+        data: {
+          path: paths[1],
+          baseRevision: other.revision,
+          content: "external",
+          operationId: crypto.randomUUID(),
+          actor: "other",
+          client: "other-device",
+          autoMerge: false,
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+  await dialog
+    .getByRole("button", { name: "選択した候補を置換", exact: true })
+    .click();
+  await expect(dialog.getByRole("alert")).toContainText("置換できませんでした");
+  expect(
+    (
+      await (
+        await request.get("/api/v1/files", { params: { path: paths[0] } })
+      ).json()
+    ).content,
+  ).toBe(sources[0]);
+  expect(
+    (
+      await (
+        await request.get("/api/v1/files", { params: { path: paths[1] } })
+      ).json()
+    ).content,
+  ).toBe("external");
+});
+
 test("previews selected current-file replacements and refuses a changed revision", async ({
   page,
   request,

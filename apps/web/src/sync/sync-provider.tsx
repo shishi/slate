@@ -1225,7 +1225,10 @@ async function refreshUpdatedLinkCaches(
   vault: LocalVault,
   result: OperationResult,
 ): Promise<void> {
-  const updatedLinks = result.updatedLinks ?? [];
+  const updatedLinks = [
+    ...(result.updatedLinks ?? []),
+    ...(result.savedEntries ?? []),
+  ];
   for (const updated of updatedLinks) {
     await vault.remove(updated.path);
     const current = await database.get("replica", updated.path);
@@ -1374,6 +1377,7 @@ export function createOfflineApi(
         : value;
     },
   });
+  const replaceTexts = remote.replaceTexts;
   let referenceScanGeneration = 0;
   let referenceIndexCachedForCurrentScan = false;
   let referenceIndexCache: Promise<void> | null = null;
@@ -1628,6 +1632,45 @@ export function createOfflineApi(
         return result;
       });
     },
+    readReplacementDocuments: remote.readReplacementDocuments
+      ? async function* () {
+          await reconcileMutationIntents();
+          await queue.flush();
+          if ((await protectedReplicaPaths(database)).size > 0)
+            throw new Error("history_pending_edits");
+          const tree = await remote.getTree();
+          for (const entry of tree.entries) {
+            if (entry.type !== "file") continue;
+            const file = await remote.readFile(entry.path);
+            if (!isActive()) throw new Error("sync_stopped");
+            if (file.kind === "text" && file.content !== undefined)
+              yield {
+                path: entry.path,
+                revision: file.revision,
+                content: file.content,
+              };
+          }
+        }
+      : undefined,
+    replaceTexts: replaceTexts
+      ? async (request) => {
+          await reconcileMutationIntents();
+          await queue.flush();
+          return mutationGate.runExclusive(async () => {
+            const protectedPaths = await protectedReplicaPaths(database);
+            if (request.items.some((item) => protectedPaths.has(item.path)))
+              throw new Error("history_pending_edits");
+            const result = await replaceTexts(request);
+            try {
+              await advanceMutationEpoch(database);
+              await refreshUpdatedLinkCaches(remote, database, vault, result);
+            } catch (error) {
+              throw new Error("history_refresh_failed", { cause: error });
+            }
+            return result;
+          });
+        }
+      : undefined,
     createFile: async (request) => {
       await reconcileMutationIntents();
       return remote.createFile(request);
@@ -2055,10 +2098,10 @@ export function createOfflineApi(
       await engine.resumeAfterMoveRecovery();
       await queue.flush();
       return mutationGate.runExclusive(async () => {
-        if (
-          contentPath &&
-          (await protectedReplicaPaths(database)).has(contentPath)
-        )
+        const protectedPaths = await protectedReplicaPaths(database);
+        const paths =
+          typeof contentPath === "string" ? [contentPath] : (contentPath ?? []);
+        if (paths.some((path) => protectedPaths.has(path)))
           throw new Error("history_pending_edits");
         await persistUndoIntent(database, request);
         let result: OperationResult;

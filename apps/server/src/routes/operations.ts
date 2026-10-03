@@ -21,6 +21,21 @@ const saveRequest = z
     autoMerge: z.boolean().optional(),
   })
   .openapi("SaveTextRequest");
+const batchSaveRequest = z
+  .object({
+    ...audit,
+    items: z
+      .array(
+        z.object({
+          path: z.string().min(1),
+          baseRevision: z.string().min(1),
+          content: z.string(),
+        }),
+      )
+      .min(1)
+      .max(100_000),
+  })
+  .openapi("BatchSaveTextRequest");
 const timestampRepairPreviewRequest = z
   .object({
     actor: z.string().min(1),
@@ -223,6 +238,7 @@ const operationResponse = z
     operationId: z.string(),
     kind: z.enum([
       "save",
+      "batch_save",
       "restore_revision",
       "create_file",
       "upload",
@@ -269,6 +285,9 @@ const operationResponse = z
       .array(z.object({ path: z.string(), revision: z.string() }))
       .optional(),
     duplicatedEntries: z.array(batchDuplicateItem).optional(),
+    savedEntries: z
+      .array(z.object({ path: z.string(), revision: z.string() }))
+      .optional(),
   })
   .openapi("OperationResult");
 const operationError = z
@@ -313,6 +332,17 @@ const saveRoute = createRoute({
     body: {
       required: true,
       content: { "application/json": { schema: saveRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const batchSaveRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/save-batch",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: batchSaveRequest } },
     },
   },
   responses: responseDefinitions,
@@ -663,6 +693,11 @@ export function registerOperationRoutes(
   app.openapi(saveRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.saveText(context.req.valid("json")),
+    ),
+  );
+  app.openapi(batchSaveRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.saveTexts(context.req.valid("json")),
     ),
   );
   app.openapi(timestampRepairPreviewRoute, (context) =>

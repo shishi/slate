@@ -40,6 +40,158 @@ import { Ledger } from "../src/storage/ledger";
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
 
+describe("atomic text replacement across files", () => {
+  test("saves selected files with retained bytes, idempotent replay and one Undo", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const before = ["<p>old one</p>", "old two\r\n"];
+      const paths = ["one.html", "two.txt"];
+      for (const [index, path] of paths.entries())
+        await writeFile(join(vaultRoot, path), before[index] ?? "");
+      const input = {
+        ...audit,
+        operationId: "replace-vault",
+        items: paths.map((path, index) => ({
+          path,
+          baseRevision: revision(before[index] ?? ""),
+          content: (before[index] ?? "").replace("old", "new"),
+        })),
+      };
+      const result = await coordinator.saveTexts(input);
+      expect(result.savedEntries).toHaveLength(2);
+      expect((await coordinator.saveTexts(input)).replayed).toBe(true);
+      for (const [index, path] of paths.entries()) {
+        expect(await Bun.file(join(vaultRoot, path)).text()).toBe(
+          input.items[index]?.content,
+        );
+        expect(
+          ledger
+            .listRevisions(path)
+            .some((item) => item.operationId === input.operationId),
+        ).toBe(true);
+      }
+      await coordinator.undoOperation({
+        ...audit,
+        operationId: "undo-replace-vault",
+        targetOperationId: input.operationId,
+      });
+      for (const [index, path] of paths.entries())
+        expect(await Bun.file(join(vaultRoot, path)).text()).toBe(
+          before[index] ?? "",
+        );
+    });
+  });
+
+  test("refuses all writes when any confirmed revision changed", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "one.html"), "old");
+      await writeFile(join(vaultRoot, "two.html"), "external");
+      await expect(
+        coordinator.saveTexts({
+          ...audit,
+          operationId: "stale-replace",
+          items: [
+            { path: "one.html", baseRevision: revision("old"), content: "new" },
+            { path: "two.html", baseRevision: revision("old"), content: "new" },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: "revision_conflict" });
+      expect(await Bun.file(join(vaultRoot, "one.html")).text()).toBe("old");
+      expect(await Bun.file(join(vaultRoot, "two.html")).text()).toBe(
+        "external",
+      );
+    });
+  });
+
+  test("rolls back its first write if the second file changes while writing", async () => {
+    let vault = "";
+    let writes = 0;
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        vault = vaultRoot;
+        for (const path of ["one.html", "two.html"])
+          await writeFile(join(vault, path), "old");
+        await expect(
+          coordinator.saveTexts({
+            ...audit,
+            operationId: "interrupted-replace",
+            items: [
+              {
+                path: "one.html",
+                baseRevision: revision("old"),
+                content: "new",
+              },
+              {
+                path: "two.html",
+                baseRevision: revision("old"),
+                content: "new",
+              },
+            ],
+          }),
+        ).rejects.toThrow();
+        expect(await Bun.file(join(vault, "one.html")).text()).toBe("old");
+        expect(await Bun.file(join(vault, "two.html")).text()).toBe("external");
+        expect(ledger.getOperation("interrupted-replace")?.state).toBe(
+          "rolled_back",
+        );
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          if (++writes === 2)
+            await writeFile(join(vault, "two.html"), "external");
+        },
+      },
+    );
+  });
+
+  test("recovers an interrupted batch from retained revisions without partial completion", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      await coordinator.revisionStore.captureBytes(Buffer.from("old"));
+      await coordinator.revisionStore.captureBytes(Buffer.from("new"));
+      await writeFile(join(vaultRoot, "one.html"), "new");
+      await writeFile(join(vaultRoot, "two.html"), "old");
+      const interruptedTemp = join(
+        vaultRoot,
+        `.slate-tmp-${createHash("sha256").update("crashed-replace").digest("hex").slice(0, 24)}-save-1`,
+      );
+      await writeFile(interruptedTemp, "new");
+      ledger.recordPending({
+        ...audit,
+        operationId: "crashed-replace",
+        kind: "batch_save",
+        observedAt: now.toISOString(),
+        payload: {
+          batchSave: {
+            version: 1,
+            phase: "applying",
+            files: ["one.html", "two.html"].map((path) => ({
+              path,
+              beforeRevision: revision("old"),
+              afterRevision: revision("new"),
+            })),
+          },
+          result: {
+            operationId: "crashed-replace",
+            kind: "batch_save",
+            path: "one.html",
+            replayed: false,
+            warnings: [],
+            savedEntries: ["one.html", "two.html"].map((path) => ({
+              path,
+              revision: revision("new"),
+            })),
+          },
+        },
+      });
+      const report = await recoverPendingChanges(coordinator);
+      expect(report.finalized).toContain("crashed-replace");
+      for (const path of ["one.html", "two.html"])
+        expect(await Bun.file(join(vaultRoot, path)).text()).toBe("new");
+      expect(ledger.getOperation("crashed-replace")?.state).toBe("completed");
+      expect(await Bun.file(interruptedTemp).exists()).toBe(false);
+    });
+  });
+});
+
 describe("managed timestamp repair", () => {
   test("previews without writing and saves confirmed missing values with Undo", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {

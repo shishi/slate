@@ -17,6 +17,7 @@ import type {
   BatchMovePreviewRequest,
   BatchMovePreviewResponse,
   BatchMoveRequest,
+  BatchSaveTextRequest,
   BatchTrashRequest,
   CreateDirectoryRequest,
   CreateFileRequest,
@@ -160,6 +161,10 @@ export type BrowserApi = {
     request: SaveTextRequest,
   ) => Promise<OperationResult & { queued?: boolean }>;
   replaceText?: (request: SaveTextRequest) => Promise<OperationResult>;
+  replaceTexts?: (request: BatchSaveTextRequest) => Promise<OperationResult>;
+  readReplacementDocuments?: () => AsyncIterable<
+    HistoryDocument & { content: string }
+  >;
   createFile: (request: CreateFileRequest) => Promise<OperationResult>;
   uploadFile?: (
     request: PostApiV1OperationsUploadParams & { content: Blob },
@@ -191,7 +196,7 @@ export type BrowserApi = {
   purgeTrash: (request: PurgeTrashRequest) => Promise<OperationResult>;
   undoOperation: (
     request: UndoOperationRequest,
-    contentPath?: string,
+    contentPath?: string | string[],
   ) => Promise<OperationResult>;
 };
 
@@ -248,8 +253,10 @@ type UndoableOperation =
         | "アップロード"
         | "Trashへの移動"
         | "一括Trash"
+        | "一括置換"
         | "復元";
       path: string;
+      paths?: string[];
     };
 
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
@@ -1266,13 +1273,13 @@ export function App({
   }, [document?.value, autosave.revision, autosave.status]);
 
   const historyBlockedReason =
-    !document?.readOnly && !documentEditable
+    document && !document.readOnly && !documentEditable
       ? "このタブには編集権がありません。"
       : fileLoading || historyBusy
         ? "ファイルの操作が完了するまでお待ちください。"
         : sync?.state?.status === "offline" || !navigator.onLine
           ? "オフラインではファイルを変更する操作を実行できません。"
-          : (!document?.readOnly && autosave.status !== "synced") ||
+          : (document && !document.readOnly && autosave.status !== "synced") ||
               (sync?.state?.pendingCount ?? 0) > 0 ||
               (sync?.state?.conflicts.length ?? 0) > 0 ||
               sync?.draftStatus === "draft_saving" ||
@@ -1380,6 +1387,68 @@ export function App({
       currentDocumentRef.current = next;
       effectiveSavePathRef.current = result.path;
       setDocument(next);
+    } finally {
+      fileMutationBusyRef.current -= 1;
+      historyBusyRef.current = false;
+      setHistoryBusy(false);
+    }
+  };
+
+  const replaceVaultTexts = async (
+    items: BatchSaveTextRequest["items"],
+  ): Promise<string | undefined> => {
+    if (
+      !api.replaceTexts ||
+      historyStateRef.current.blockedReason ||
+      historyBusyRef.current ||
+      fileMutationBusyRef.current > 0
+    )
+      throw new Error("history_pending_edits");
+    const current = currentDocumentRef.current;
+    const identity = current ? documentIdentity(current) : null;
+    historyBusyRef.current = true;
+    setHistoryBusy(true);
+    fileMutationBusyRef.current += 1;
+    try {
+      const result = await api.replaceTexts({
+        ...audit,
+        operationId: operationId(),
+        items,
+      });
+      setUndoableOperation({
+        kind: "file",
+        operationId: result.operationId,
+        action: "一括置換",
+        path: result.path,
+        paths: result.savedEntries?.map((entry) => entry.path),
+      });
+      setHistoryRefresh((value) => value + 1);
+      try {
+        await refreshTree();
+      } catch {
+        return "置換は完了しましたが、Explorerを更新できませんでした。接続を確認して再読込してください。";
+      }
+      if (result.warnings.includes("invalid_frontmatter"))
+        setNotice(
+          "置換は完了しました。YAMLが不正なファイルの管理日時は更新していません。",
+        );
+      const updated = result.savedEntries?.find(
+        (entry) => entry.path === current?.path,
+      );
+      if (current && identity && updated) {
+        try {
+          const file = await api.readFile(current.path);
+          if (file.revision !== updated.revision)
+            throw new Error("history_current_revision_changed");
+          if (!isSameDocumentIdentity(currentDocumentRef.current, identity))
+            return "置換は完了しました。操作中の編集を保持しています。現在の内容を確認してください。";
+          const next = toOpenDocument(current.path, file);
+          currentDocumentRef.current = next;
+          setDocument(next);
+        } catch {
+          return "置換は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。";
+        }
+      }
     } finally {
       fileMutationBusyRef.current -= 1;
       historyBusyRef.current = false;
@@ -2036,11 +2105,14 @@ export function App({
         return;
       }
 
-      await api.undoOperation({
+      const undoRequest = {
         ...audit,
         operationId: operationId(),
         targetOperationId: undo.operationId,
-      });
+      };
+      if (undo.kind === "file" && undo.paths)
+        await api.undoOperation(undoRequest, undo.paths);
+      else await api.undoOperation(undoRequest);
 
       if (undo.kind === "file") {
         setUndoableOperation(null);
@@ -3995,6 +4067,8 @@ export function App({
               : undefined
           }
           replacementBlockedReason={historyBlockedReason}
+          readDocuments={api.readReplacementDocuments}
+          onReplaceFiles={api.replaceTexts ? replaceVaultTexts : undefined}
           onReplace={
             api.replaceText
               ? (content, expected) =>

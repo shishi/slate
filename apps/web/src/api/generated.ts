@@ -258,6 +258,7 @@ export type OperationResultKind =
 
 export const OperationResultKind = {
   save: "save",
+  batch_save: "batch_save",
   restore_revision: "restore_revision",
   create_file: "create_file",
   upload: "upload",
@@ -307,6 +308,11 @@ export type OperationResultDuplicatedEntriesItem = {
   destinationPath: string;
 };
 
+export type OperationResultSavedEntriesItem = {
+  path: string;
+  revision: string;
+};
+
 export interface OperationResult {
   operationId: string;
   kind: OperationResultKind;
@@ -330,6 +336,7 @@ export interface OperationResult {
   trashedEntries?: OperationResultTrashedEntriesItem[];
   uploadedEntries?: OperationResultUploadedEntriesItem[];
   duplicatedEntries?: OperationResultDuplicatedEntriesItem[];
+  savedEntries?: OperationResultSavedEntriesItem[];
 }
 
 export interface OperationErrorResponse {
@@ -349,6 +356,28 @@ export interface SaveTextRequest {
   baseRevision: string;
   content: string;
   autoMerge?: boolean;
+}
+
+export type BatchSaveTextRequestItemsItem = {
+  /** @minLength 1 */
+  path: string;
+  /** @minLength 1 */
+  baseRevision: string;
+  content: string;
+};
+
+export interface BatchSaveTextRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /**
+   * @minItems 1
+   * @maxItems 100000
+   */
+  items: BatchSaveTextRequestItemsItem[];
 }
 
 export type TimestampRepairPreviewResponseEstimatesItemField =
@@ -1542,6 +1571,99 @@ export const postApiV1OperationsSave = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsSaveResponse;
+};
+
+export type postApiV1OperationsSaveBatchResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsSaveBatchResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsSaveBatchResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsSaveBatchResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsSaveBatchResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsSaveBatchResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsSaveBatchResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsSaveBatchResponseSuccess =
+  postApiV1OperationsSaveBatchResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsSaveBatchResponseError = (
+  | postApiV1OperationsSaveBatchResponse400
+  | postApiV1OperationsSaveBatchResponse403
+  | postApiV1OperationsSaveBatchResponse404
+  | postApiV1OperationsSaveBatchResponse409
+  | postApiV1OperationsSaveBatchResponse500
+  | postApiV1OperationsSaveBatchResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsSaveBatchResponse =
+  | postApiV1OperationsSaveBatchResponseSuccess
+  | postApiV1OperationsSaveBatchResponseError;
+
+export const getPostApiV1OperationsSaveBatchUrl = () => {
+  return `/api/v1/operations/save-batch`;
+};
+
+export const postApiV1OperationsSaveBatch = async (
+  batchSaveTextRequest: BatchSaveTextRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsSaveBatchResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsSaveBatchUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(batchSaveTextRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsSaveBatchResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsSaveBatchResponse;
 };
 
 export type postApiV1OperationsTimestampRepairPreviewResponse200 = {

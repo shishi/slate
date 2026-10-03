@@ -66,6 +66,10 @@ import {
   writeAtomicFile,
 } from "./atomic-file";
 import { parseStoredBatchDuplicate } from "./batch-duplicate-operation";
+import {
+  parseStoredBatchSave,
+  type StoredBatchSave,
+} from "./batch-save-operation";
 import { parseStoredBatchUpload } from "./batch-upload-operation";
 import {
   completedBatchMoveRevisions,
@@ -125,6 +129,10 @@ export type SaveTextInput = AuditInput & {
   baseRevision: string;
   content: string;
   autoMerge?: boolean;
+};
+
+export type BatchSaveTextInput = AuditInput & {
+  items: Array<{ path: string; baseRevision: string; content: string }>;
 };
 
 export type TimestampRepairPreviewInput = {
@@ -288,6 +296,7 @@ export type UndoOperationInput = AuditInput & { targetOperationId: string };
 
 type MutationRequest =
   | { kind: "save"; input: SaveTextInput }
+  | { kind: "batch_save"; input: BatchSaveTextInput }
   | { kind: "timestamp_repair"; input: TimestampRepairInput }
   | { kind: "restore_revision"; input: RestoreRevisionInput }
   | { kind: "create_file"; input: CreateFileInput }
@@ -329,6 +338,7 @@ export type ChangeResult = Record<string, unknown> & {
   }>;
   uploadedEntries?: Array<{ path: string; revision: string }>;
   duplicatedEntries?: BatchDuplicateItem[];
+  savedEntries?: Array<{ path: string; revision: string }>;
 };
 
 type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
@@ -500,6 +510,19 @@ function requestFingerprint(request: MutationRequest): string {
         ["content", "string", input.content],
       );
       if (input.autoMerge === true) fields.push(["autoMerge", "boolean", true]);
+      break;
+    case "batch_save":
+      fields.push([
+        "items",
+        "string",
+        JSON.stringify(
+          input.items.map((item) => [
+            item.path,
+            item.baseRevision,
+            hashBytes(new TextEncoder().encode(item.content)),
+          ]),
+        ),
+      ]);
       break;
     case "create_file":
       fields.push(
@@ -883,6 +906,237 @@ export class ChangeCoordinator {
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
     await this.mutationBarrier?.();
     return this.runMutation(() => this.saveTextLocked(input));
+  }
+
+  async saveTexts(input: BatchSaveTextInput): Promise<ChangeResult> {
+    await this.mutationBarrier?.();
+    return this.runMutation(async () => {
+      const fingerprint = requestFingerprint({ kind: "batch_save", input });
+      const replay = this.replay(input.operationId, fingerprint);
+      if (replay) return replay;
+      this.assertNewOperation(input.operationId);
+      const observedAt = this.now();
+      const files: StoredBatchSave["files"] = [];
+      const warnings = new Set<string>();
+      const paths = new Set<string>();
+      if (input.items.length === 0) throw new ChangeError("invalid_vault_path");
+      for (const item of input.items) {
+        const path = validateMutationPath(item.path);
+        if (paths.has(path)) throw new ChangeError("invalid_vault_path");
+        paths.add(path);
+        const current = await this.readEditable(path);
+        if (current.revision !== item.baseRevision)
+          throw new ChangeError("revision_conflict");
+        const normalized = normalizeNewlines(
+          item.content,
+          current.format.newline,
+        );
+        const managed = isMarkdownPath(path)
+          ? saveMarkdown(
+              normalized,
+              current.content,
+              observedAt,
+              current.format.newline,
+            )
+          : { content: normalized };
+        if (managed.warning) warnings.add(managed.warning);
+        const beforeBytes = encodeEditableText(current.content, current.format);
+        const afterBytes = encodeEditableText(managed.content, current.format);
+        await this.revisionStore.captureBytes(beforeBytes);
+        await this.revisionStore.captureBytes(afterBytes);
+        files.push({
+          path,
+          beforeRevision: current.revision,
+          afterRevision: hashBytes(afterBytes),
+        });
+      }
+      return this.startBatchSave(
+        input,
+        files,
+        observedAt.toISOString(),
+        fingerprint,
+        [...warnings],
+      );
+    });
+  }
+
+  private async startBatchSave(
+    input: AuditInput,
+    files: StoredBatchSave["files"],
+    observedAt: string,
+    fingerprint: string,
+    warnings: string[],
+    undoneOperationId?: string,
+  ): Promise<ChangeResult> {
+    for (const file of files) {
+      const absolute = await resolveWriteSafePath(
+        this.vaultRoot,
+        validateMutationPath(file.path),
+      );
+      if ((await hashFile(absolute)) !== file.beforeRevision)
+        throw new ChangeError("revision_conflict");
+    }
+    for (const file of files)
+      this.ledger.recordExternalRevision(
+        file.path,
+        file.beforeRevision,
+        observedAt,
+        "baseline",
+      );
+    const first = files[0];
+    if (!first) throw new ChangeError("invalid_vault_path");
+    const result: ChangeResult = {
+      operationId: input.operationId,
+      kind: undoneOperationId ? "undo" : "batch_save",
+      path: first.path,
+      replayed: false,
+      warnings,
+      savedEntries: files.map((file) => ({
+        path: file.path,
+        revision: file.afterRevision,
+      })),
+      ...(undoneOperationId ? { undoneOperationId } : {}),
+    };
+    const operation: StoredOperation = {
+      ...input,
+      kind: result.kind,
+      observedAt,
+      requestFingerprint: fingerprint,
+      payload: { batchSave: { version: 1, phase: "applying", files }, result },
+      state: "pending",
+      warnings,
+    };
+    this.ledger.recordPending(operation);
+    return this.finishBatchSave(operation);
+  }
+
+  private async finishBatchSave(
+    operation: StoredOperation,
+    recovering = false,
+  ): Promise<ChangeResult> {
+    const batch = parseStoredBatchSave(operation.payload.batchSave);
+    if (!batch) throw new ChangeError("operation_id_conflict");
+    const write = async (
+      file: StoredBatchSave["files"][number],
+      index: number,
+      rollback: boolean,
+    ) => {
+      const absolute = await resolveWriteSafePath(
+        this.vaultRoot,
+        validateMutationPath(file.path),
+      );
+      const expected = rollback ? file.afterRevision : file.beforeRevision;
+      const desired = rollback ? file.beforeRevision : file.afterRevision;
+      const tempPath = join(
+        dirname(absolute),
+        `.slate-tmp-${operationToken(operation.operationId)}-save-${index}${rollback ? "-rollback" : ""}`,
+      );
+      if (recovering && (await optionalStatus(tempPath))) {
+        if ((await hashFile(tempPath)) !== desired)
+          throw new ChangeError("operation_id_conflict");
+        await rm(tempPath);
+        await syncDirectory(dirname(tempPath));
+      }
+      const revision = await hashFile(absolute);
+      if (revision === desired) return;
+      if (revision !== expected) {
+        if (rollback) return; // Preserve edits that were not written by this operation.
+        throw new ChangeError("revision_conflict");
+      }
+      const bytes = await this.revisionStore.readBytes(desired);
+      try {
+        await writeAtomicFile(absolute, tempPath, bytes, {
+          expectedRevision: expected,
+          ...(rollback
+            ? {}
+            : {
+                onTempSynced: this.writeFileTempSyncedBarrier,
+                onDestinationReplaced: this.writeFileDestinationReplacedBarrier,
+              }),
+        });
+      } catch (error) {
+        if (rollback && error instanceof AtomicWriteCommittedError)
+          await syncDirectory(dirname(absolute));
+        else throw error;
+      }
+    };
+    const rollback = async () => {
+      this.ledger.updatePendingPayload(operation.operationId, {
+        ...operation.payload,
+        batchSave: { ...batch, phase: "rollback_pending" },
+      });
+      let failed = false;
+      for (const [reverseIndex, file] of [...batch.files].reverse().entries()) {
+        try {
+          await write(file, batch.files.length - 1 - reverseIndex, true);
+        } catch {
+          failed = true;
+        }
+      }
+      if (failed) this.ledger.markConflict(operation.operationId);
+      else this.ledger.markRolledBack(operation.operationId);
+    };
+    if (batch.phase === "rollback_pending") {
+      await rollback();
+      throw new ChangeError("revision_conflict");
+    }
+    try {
+      // Recovery may observe our before or after bytes, but must reject foreign changes.
+      for (const file of batch.files) {
+        const absolute = await resolveWriteSafePath(
+          this.vaultRoot,
+          validateMutationPath(file.path),
+        );
+        const revision = await hashFile(absolute);
+        if (revision !== file.beforeRevision && revision !== file.afterRevision)
+          throw new ChangeError("revision_conflict");
+        await this.revisionStore.readBytes(file.beforeRevision);
+        await this.revisionStore.readBytes(file.afterRevision);
+      }
+      for (const [index, file] of batch.files.entries())
+        await write(file, index, false);
+      for (const file of batch.files) {
+        const absolute = await resolveWriteSafePath(
+          this.vaultRoot,
+          validateMutationPath(file.path),
+        );
+        if ((await hashFile(absolute)) !== file.afterRevision)
+          throw new ChangeError("revision_conflict");
+      }
+      const result = operation.payload.result as ChangeResult;
+      this.ledger.complete(
+        operation.operationId,
+        result,
+        batch.files.map((file) => ({
+          path: file.path,
+          revision: file.afterRevision,
+          actor: operation.actor,
+          client: operation.client,
+          observedAt: operation.observedAt,
+        })),
+      );
+      return result;
+    } catch (error) {
+      await rollback();
+      return toChangeError(error);
+    }
+  }
+
+  async recoverBatchSave(
+    operation: StoredOperation,
+  ): Promise<"completed" | "rolled_back" | "conflict"> {
+    return this.runMutation(async () => {
+      try {
+        await this.finishBatchSave(operation, true);
+        return "completed";
+      } catch {
+        const state = this.ledger.getOperation(operation.operationId)?.state;
+        if (state === "rolled_back") return "rolled_back";
+        if (state === "conflict") return "conflict";
+        this.ledger.markConflict(operation.operationId);
+        return "conflict";
+      }
+    });
   }
 
   async previewTimestampRepair(
@@ -2284,6 +2538,24 @@ export class ChangeCoordinator {
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const target = this.ledger.getOperation(input.targetOperationId);
+    if (target?.state === "completed" && target.kind === "batch_save") {
+      const batch = parseStoredBatchSave(target.payload.batchSave);
+      if (!batch) throw new ChangeError("operation_not_undoable");
+      for (const file of batch.files)
+        await this.revisionStore.readBytes(file.beforeRevision);
+      return this.startBatchSave(
+        input,
+        batch.files.map((file) => ({
+          path: file.path,
+          beforeRevision: file.afterRevision,
+          afterRevision: file.beforeRevision,
+        })),
+        this.now().toISOString(),
+        fingerprint,
+        [],
+        target.operationId,
+      );
+    }
     if (
       target?.state === "completed" &&
       (target.kind === "save" || target.kind === "restore_revision")

@@ -2852,6 +2852,17 @@ export async function recoverPendingChanges(
     .sort((left, right) => recoveryDepth(left) - recoveryDepth(right));
   for (const operation of pending) {
     try {
+      if (
+        operation.kind === "batch_save" ||
+        (operation.kind === "undo" && operation.payload.batchSave)
+      ) {
+        const state = await coordinator.recoverBatchSave(operation);
+        if (state === "completed") report.finalized.push(operation.operationId);
+        else if (state === "rolled_back")
+          report.rolledBack.push(operation.operationId);
+        else report.conflicts.push(operation.operationId);
+        continue;
+      }
       if (operation.kind === "batch_move") {
         await recoverBatchMove(coordinator, operation, report);
         continue;

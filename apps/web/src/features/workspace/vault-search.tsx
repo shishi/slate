@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  MAX_REPLACEMENT_MATCHES,
   MAX_SEARCH_RESULTS,
   type RegexReplacementCandidate,
   regexReplacementCandidates,
@@ -20,7 +21,13 @@ export function VaultSearch({
   currentDocument,
   replacementBlockedReason,
   onReplace,
+  readDocuments,
+  onReplaceFiles,
 }: {
+  readDocuments?: () => AsyncIterable<HistoryDocument & { content: string }>;
+  onReplaceFiles?: (
+    items: Array<{ path: string; baseRevision: string; content: string }>,
+  ) => Promise<string | undefined>;
   search: (query: string, options?: SearchOptions) => Promise<SearchResponse>;
   flushDrafts?: () => Promise<void>;
   onOpen: (path: string) => void;
@@ -40,9 +47,13 @@ export function VaultSearch({
   const [currentOnly, setCurrentOnly] = useState(false);
   const [replacement, setReplacement] = useState("");
   const [preview, setPreview] = useState<{
-    expected: HistoryDocument & { content: string };
-    candidates: RegexReplacementCandidate[];
+    currentOnly: boolean;
+    files: Array<{
+      expected: HistoryDocument & { content: string };
+      candidates: RegexReplacementCandidate[];
+    }>;
   } | null>(null);
+  const [previewFile, setPreviewFile] = useState(0);
   const [selected, setSelected] = useState(new Set<number>());
   const [candidatePage, setCandidatePage] = useState(0);
   const [replacing, setReplacing] = useState(false);
@@ -51,54 +62,87 @@ export function VaultSearch({
   const [error, setError] = useState<string | null>(null);
   const latest = useRef({ currentDocument, replacementBlockedReason });
   latest.current = { currentDocument, replacementBlockedReason };
-  const previewContent = useMemo(() => {
-    if (!preview) return "";
-    const parts: string[] = [];
-    let cursor = 0;
-    for (const [index, candidate] of preview.candidates.entries()) {
-      if (!selected.has(index)) continue;
-      parts.push(
-        preview.expected.content.slice(cursor, candidate.start),
-        candidate.after,
-      );
-      cursor = candidate.end;
-    }
-    parts.push(preview.expected.content.slice(cursor));
-    return parts.join("");
+  const candidates = useMemo(
+    () =>
+      preview?.files.flatMap((file, fileIndex) =>
+        file.candidates.map((candidate) => ({ ...candidate, fileIndex })),
+      ) ?? [],
+    [preview],
+  );
+  const previewContents = useMemo(() => {
+    let index = 0;
+    return (
+      preview?.files.map((file) => {
+        const parts: string[] = [];
+        let cursor = 0;
+        for (const candidate of file.candidates) {
+          if (!selected.has(index++)) continue;
+          parts.push(
+            file.expected.content.slice(cursor, candidate.start),
+            candidate.after,
+          );
+          cursor = candidate.end;
+        }
+        parts.push(file.expected.content.slice(cursor));
+        return parts.join("");
+      }) ?? []
+    );
   }, [preview, selected]);
-  const previewReplacements = () => {
-    if (!currentDocument || currentDocument.content === undefined || replacing)
-      return;
+  const previewReplacements = async () => {
+    if (replacing) return;
+    setReplacing(true);
     setError(null);
     try {
-      const candidates = regexReplacementCandidates(
-        currentDocument.content,
-        query,
-        replacement,
+      regexReplacementCandidates("", query, replacement);
+      const files: NonNullable<typeof preview>["files"] = [];
+      let count = 0;
+      const addDocument = (expected: HistoryDocument & { content: string }) => {
+        const candidates = regexReplacementCandidates(
+          expected.content,
+          query,
+          replacement,
+        );
+        count += candidates.length;
+        if (count > MAX_REPLACEMENT_MATCHES)
+          throw new Error("replacement_match_limit");
+        if (candidates.length) files.push({ expected, candidates });
+      };
+      if (currentOnly) {
+        if (!currentDocument || currentDocument.content === undefined) return;
+        addDocument({ ...currentDocument, content: currentDocument.content });
+      } else {
+        if (!readDocuments || replacementBlockedReason)
+          throw new Error("replacement_unavailable");
+        for await (const document of readDocuments()) addDocument(document);
+      }
+      setPreview({ currentOnly, files });
+      setSelected(
+        new Set(Array.from({ length: count }, (_value, index) => index)),
       );
-      setPreview({
-        expected: { ...currentDocument, content: currentDocument.content },
-        candidates,
-      });
-      setSelected(new Set(candidates.map((_candidate, index) => index)));
       setCandidatePage(0);
+      setPreviewFile(0);
     } catch (error) {
       setPreview(null);
       setError(
         error instanceof Error && error.message === "replacement_match_limit"
           ? "置換候補が100,000件を超えています。検索範囲か正規表現を絞ってください。"
-          : "置換をプレビューできませんでした。正規表現を確認してください。",
+          : "置換をプレビューできませんでした。正規表現と接続状態を確認してください。",
       );
+    } finally {
+      setReplacing(false);
     }
   };
   const applyReplacements = async () => {
-    if (!preview || !onReplace || replacing || selected.size === 0) return;
+    if (!preview || replacing || selected.size === 0) return;
+    const first = preview.files[0];
+    if (!first) return;
     const live = latest.current;
     if (
       live.replacementBlockedReason ||
-      live.currentDocument?.path !== preview.expected.path ||
-      live.currentDocument.revision !== preview.expected.revision ||
-      live.currentDocument.content !== preview.expected.content
+      (preview.currentOnly &&
+        (live.currentDocument?.path !== first.expected.path ||
+          live.currentDocument.revision !== first.expected.revision ||
+          live.currentDocument.content !== first.expected.content))
     ) {
       setError(
         live.replacementBlockedReason ??
@@ -109,7 +153,32 @@ export function VaultSearch({
     setReplacing(true);
     setError(null);
     try {
-      const warning = await onReplace(previewContent, preview.expected);
+      let warning: string | undefined;
+      if (preview.currentOnly) {
+        if (!onReplace) throw new Error("replacement_unavailable");
+        warning = await onReplace(
+          previewContents[0] ?? first.expected.content,
+          first.expected,
+        );
+      } else {
+        if (!onReplaceFiles) throw new Error("replacement_unavailable");
+        const selectedFiles = new Set(
+          [...selected].map((index) => candidates[index]?.fileIndex),
+        );
+        warning = await onReplaceFiles(
+          preview.files.flatMap((file, index) =>
+            selectedFiles.has(index)
+              ? [
+                  {
+                    path: file.expected.path,
+                    baseRevision: file.expected.revision,
+                    content: previewContents[index] ?? file.expected.content,
+                  },
+                ]
+              : [],
+          ),
+        );
+      }
       if (warning) {
         setError(warning);
         setPreview(null);
@@ -192,7 +261,10 @@ export function VaultSearch({
           type="checkbox"
           checked={regex}
           disabled={replacing}
-          onChange={(event) => setRegex(event.currentTarget.checked)}
+          onChange={(event) => {
+            setRegex(event.currentTarget.checked);
+            setPreview(null);
+          }}
         />
         正規表現（RE2）
       </label>
@@ -201,7 +273,10 @@ export function VaultSearch({
           type="checkbox"
           checked={currentOnly}
           disabled={!currentPath || replacing}
-          onChange={(event) => setCurrentOnly(event.currentTarget.checked)}
+          onChange={(event) => {
+            setCurrentOnly(event.currentTarget.checked);
+            setPreview(null);
+          }}
         />
         現在のファイルだけ
       </label>
@@ -222,10 +297,12 @@ export function VaultSearch({
         </>
       )}
       {regex &&
-      currentOnly &&
-      currentDocument?.content !== undefined &&
-      onReplace ? (
-        <section aria-label="現在ファイルの置換">
+      (currentOnly
+        ? currentDocument?.content !== undefined && onReplace
+        : readDocuments && onReplaceFiles) ? (
+        <section
+          aria-label={currentOnly ? "現在ファイルの置換" : "Vault全体の置換"}
+        >
           <label>
             置換後
             <input
@@ -243,7 +320,7 @@ export function VaultSearch({
           <button
             type="button"
             disabled={!query || replacing}
-            onClick={previewReplacements}
+            onClick={() => void previewReplacements()}
           >
             置換をプレビュー
           </button>
@@ -253,16 +330,14 @@ export function VaultSearch({
           {preview ? (
             <>
               <p>
-                {preview.candidates.length}件の候補、{selected.size}件を選択
+                {candidates.length}件の候補、{selected.size}件を選択
               </p>
               <button
                 type="button"
                 disabled={replacing}
                 onClick={() =>
                   setSelected(
-                    new Set(
-                      preview.candidates.map((_candidate, index) => index),
-                    ),
+                    new Set(candidates.map((_candidate, index) => index)),
                   )
                 }
               >
@@ -276,7 +351,7 @@ export function VaultSearch({
                 選択を解除
               </button>
               <ol start={candidatePage * MAX_SEARCH_RESULTS + 1}>
-                {preview.candidates
+                {candidates
                   .slice(
                     candidatePage * MAX_SEARCH_RESULTS,
                     (candidatePage + 1) * MAX_SEARCH_RESULTS,
@@ -301,6 +376,15 @@ export function VaultSearch({
                               });
                             }}
                           />
+                          {!preview.currentOnly ? (
+                            <span>
+                              {
+                                preview.files[candidate.fileIndex]?.expected
+                                  .path
+                              }
+                              :{" "}
+                            </span>
+                          ) : null}
                           <code>
                             {candidate.before.slice(0, 120) || "空文字"} →{" "}
                             {candidate.after.slice(0, 120) || "削除"}
@@ -310,7 +394,7 @@ export function VaultSearch({
                     );
                   })}
               </ol>
-              {preview.candidates.length > MAX_SEARCH_RESULTS ? (
+              {candidates.length > MAX_SEARCH_RESULTS ? (
                 <>
                   <button
                     type="button"
@@ -324,7 +408,7 @@ export function VaultSearch({
                     disabled={
                       replacing ||
                       (candidatePage + 1) * MAX_SEARCH_RESULTS >=
-                        preview.candidates.length
+                        candidates.length
                     }
                     onClick={() => setCandidatePage((current) => current + 1)}
                   >
@@ -332,12 +416,31 @@ export function VaultSearch({
                   </button>
                 </>
               ) : null}
-              <TextComparison
-                before={preview.expected.content}
-                current={previewContent}
-                label="置換前と置換後の比較"
-                caption="置換前 / 選択した候補の置換後"
-              />
+              {preview.files.length > 1 ? (
+                <label>
+                  差分を表示するファイル
+                  <select
+                    value={previewFile}
+                    onChange={(event) =>
+                      setPreviewFile(Number(event.currentTarget.value))
+                    }
+                  >
+                    {preview.files.map((file, index) => (
+                      <option key={file.expected.path} value={index}>
+                        {file.expected.path}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+              {preview.files[previewFile] ? (
+                <TextComparison
+                  before={preview.files[previewFile]?.expected.content ?? ""}
+                  current={previewContents[previewFile] ?? ""}
+                  label="置換前と置換後の比較"
+                  caption="置換前 / 選択した候補の置換後"
+                />
+              ) : null}
               <button
                 type="button"
                 disabled={

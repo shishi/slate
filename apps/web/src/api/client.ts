@@ -22,6 +22,7 @@ import {
   postApiV1OperationsRestoreRevision,
   postApiV1OperationsRestoreTrash,
   postApiV1OperationsSave,
+  postApiV1OperationsSaveBatch,
   postApiV1OperationsTimestampRepair,
   postApiV1OperationsTimestampRepairPreview,
   postApiV1OperationsTrash,
@@ -77,6 +78,24 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 };
 
 export const browserApi: BrowserApi = {
+  replaceTexts: async (request) =>
+    unwrap(
+      await postApiV1OperationsSaveBatch(request, sameOrigin, networkFetch),
+      200,
+    ),
+  readReplacementDocuments: async function* () {
+    const tree = await browserApi.getTree();
+    for (const entry of tree.entries) {
+      if (entry.type !== "file") continue;
+      const file = await browserApi.readFile(entry.path);
+      if (file.kind === "text" && file.content !== undefined)
+        yield {
+          path: entry.path,
+          revision: file.revision,
+          content: file.content,
+        };
+    }
+  },
   search: async (query, options) =>
     unwrap(
       await getApiV1Search({ query, ...options }, sameOrigin, networkFetch),

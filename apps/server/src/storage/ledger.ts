@@ -6,6 +6,7 @@ import { LEDGER_SCHEMA } from "./schema";
 
 export type OperationKind =
   | "save"
+  | "batch_save"
   | "restore_revision"
   | "create_file"
   | "upload"
