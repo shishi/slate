@@ -1,4 +1,101 @@
+import { rename } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+
+test("repairs externally renamed link targets from retained hashes after diff confirmation and undoes together", async ({
+  page,
+  request,
+}) => {
+  const original = new Map<string, string>();
+  for (const [path, content] of [
+    ["repair-old.md", "Distinct retained repair target"],
+    [
+      "repair-source.md",
+      "[[repair-old|Repair alias]]\n[Repair standard](repair-old.md#part)",
+    ],
+    ["repair-second.md", "[Repair second](repair-old.md)"],
+  ]) {
+    expect(
+      (
+        await request.post("/api/v1/operations/create-file", {
+          data: {
+            path,
+            content,
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "link-repair",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    original.set(
+      path,
+      (await (await request.get("/api/v1/files", { params: { path } })).json())
+        .content,
+    );
+  }
+  await rename(
+    join(process.cwd(), "data/e2e-vault/repair-old.md"),
+    join(process.cwd(), "data/e2e-vault/repair-new.md"),
+  );
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "repair-source.md", exact: true })
+    .press("Enter");
+  await page.getByRole("tab", { name: "リンク", exact: true }).click();
+  await page
+    .getByRole("button", { name: "修復候補を探す", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "壊れたリンクを修復",
+    exact: true,
+  });
+  await dialog
+    .getByRole("combobox", { name: "repair-old.md の移動先", exact: true })
+    .selectOption("repair-new.md");
+  await dialog
+    .getByRole("button", { name: "修復をプレビュー", exact: true })
+    .click();
+  const comparison = dialog.getByRole("region", {
+    name: "修復前と修復後の比較",
+    exact: true,
+  });
+  await dialog
+    .getByRole("combobox", { name: "差分を表示するファイル", exact: true })
+    .selectOption("repair-source.md");
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    "[[repair-new|Repair alias]]",
+  );
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    "repair-new.md#part",
+  );
+  await dialog
+    .getByRole("button", { name: "確認したリンクを一括修復", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  for (const path of ["repair-source.md", "repair-second.md"])
+    expect(
+      (await (await request.get("/api/v1/files", { params: { path } })).json())
+        .content,
+    ).toContain("repair-new");
+  await expect(page.locator(".source-editor .cm-content")).toContainText(
+    "repair-new",
+  );
+  await page
+    .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+    .click();
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "ファイル操作を元に戻しました。" }),
+  ).toBeVisible();
+  for (const path of ["repair-source.md", "repair-second.md"])
+    expect(
+      (await (await request.get("/api/v1/files", { params: { path } })).json())
+        .content,
+    ).toBe(original.get(path));
+});
 
 test("switches document links and opens the related file", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });

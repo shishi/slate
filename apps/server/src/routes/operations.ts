@@ -6,6 +6,7 @@ import {
   type ChangeCoordinator,
   ChangeError,
 } from "../change/change-coordinator";
+import { documentLink } from "./files";
 
 const audit = {
   operationId: z.string().min(1),
@@ -136,6 +137,61 @@ const linkRewrite = z.object({
   newTarget: z.string(),
   occurrences: z.number().int().positive(),
 });
+const linkRepairMove = z.object({
+  sourcePath: z.string().min(1),
+  destinationPath: z.string().min(1),
+});
+const linkRepairCandidatesResponse = z
+  .object({
+    targets: z.array(
+      z.object({
+        oldPath: z.string(),
+        references: z.array(documentLink),
+        candidates: z.array(
+          z.object({
+            path: z.string(),
+            revision: z.string(),
+            evidence: z.enum([
+              "latest_retained_revision",
+              "older_retained_revision",
+              "shared_retained_revision",
+            ]),
+          }),
+        ),
+      }),
+    ),
+  })
+  .openapi("LinkRepairCandidatesResponse");
+const linkRepairPreviewRequest = z
+  .object({
+    actor: z.string().min(1),
+    client: z.string().min(1),
+    moves: z.array(linkRepairMove).min(1),
+  })
+  .openapi("LinkRepairPreviewRequest");
+const linkRepairPreviewResponse = z
+  .object({
+    confirmationId: z.string().uuid(),
+    expiresAt: z.string().datetime(),
+    moves: z.array(linkRepairMove),
+    totalOccurrences: z.number().int().nonnegative(),
+    files: z.array(
+      z.object({
+        path: z.string(),
+        revision: z.string(),
+        before: z.string(),
+        after: z.string(),
+        rewrites: z.array(linkRewrite),
+      }),
+    ),
+  })
+  .openapi("LinkRepairPreviewResponse");
+const linkRepairRequest = z
+  .object({
+    ...audit,
+    confirmationId: z.string().uuid(),
+  })
+  .openapi("LinkRepairRequest");
 const movePreviewResponse = z
   .object({
     confirmationId: z.string().uuid(),
@@ -343,6 +399,55 @@ const batchSaveRoute = createRoute({
     body: {
       required: true,
       content: { "application/json": { schema: batchSaveRequest } },
+    },
+  },
+  responses: responseDefinitions,
+});
+const linkRepairCandidatesRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/link-repair-candidates",
+  responses: {
+    400: responseDefinitions[400],
+    403: responseDefinitions[403],
+    404: responseDefinitions[404],
+    409: responseDefinitions[409],
+    500: responseDefinitions[500],
+    503: responseDefinitions[503],
+    200: {
+      content: { "application/json": { schema: linkRepairCandidatesResponse } },
+      description: "Retained content hash matches for missing link targets",
+    },
+  },
+});
+const linkRepairPreviewRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/link-repair-preview",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: linkRepairPreviewRequest } },
+    },
+  },
+  responses: {
+    400: responseDefinitions[400],
+    403: responseDefinitions[403],
+    404: responseDefinitions[404],
+    409: responseDefinitions[409],
+    500: responseDefinitions[500],
+    503: responseDefinitions[503],
+    200: {
+      content: { "application/json": { schema: linkRepairPreviewResponse } },
+      description: "Link repair diff with one-time confirmation",
+    },
+  },
+});
+const linkRepairRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/link-repair",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: linkRepairRequest } },
     },
   },
   responses: responseDefinitions,
@@ -698,6 +803,19 @@ export function registerOperationRoutes(
   app.openapi(batchSaveRoute, (context) =>
     handle(context, coordinator, (service) =>
       service.saveTexts(context.req.valid("json")),
+    ),
+  );
+  app.openapi(linkRepairCandidatesRoute, (context) =>
+    handle(context, coordinator, (service) => service.findLinkRepairs()),
+  );
+  app.openapi(linkRepairPreviewRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.previewLinkRepair(context.req.valid("json")),
+    ),
+  );
+  app.openapi(linkRepairRoute, (context) =>
+    handle(context, coordinator, (service) =>
+      service.repairLinks(context.req.valid("json")),
     ),
   );
   app.openapi(timestampRepairPreviewRoute, (context) =>

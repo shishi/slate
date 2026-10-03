@@ -24,6 +24,10 @@ import type {
   DocumentReferenceIndexResponse,
   DocumentReferencesResponse,
   DuplicateEntryRequest,
+  LinkRepairCandidatesResponse,
+  LinkRepairPreviewRequest,
+  LinkRepairPreviewResponse,
+  LinkRepairRequest,
   MoveEntryRequest,
   MovePreviewRequest,
   MovePreviewResponse,
@@ -68,6 +72,7 @@ import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
 import { MarkdownProperties } from "./features/properties/markdown-properties";
 import { DocumentReferencesPane } from "./features/references/document-references-pane";
+import { LinkRepairDialog } from "./features/references/link-repair-dialog";
 import { AssetSettings } from "./features/settings/asset-settings";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
@@ -126,6 +131,14 @@ import type {
 } from "./sync/sync-provider";
 
 export type BrowserApi = {
+  findLinkRepairs?: () => Promise<LinkRepairCandidatesResponse>;
+  previewLinkRepair?: (
+    request: LinkRepairPreviewRequest,
+  ) => Promise<LinkRepairPreviewResponse>;
+  repairLinks?: (
+    request: LinkRepairRequest,
+    paths: string[],
+  ) => Promise<OperationResult>;
   search?: (query: string, options?: SearchOptions) => Promise<SearchResponse>;
   previewTimestampRepair?: (
     request: TimestampRepairPreviewRequest,
@@ -254,6 +267,7 @@ type UndoableOperation =
         | "Trashへの移動"
         | "一括Trash"
         | "一括置換"
+        | "一括リンク修復"
         | "復元";
       path: string;
       paths?: string[];
@@ -629,6 +643,7 @@ export function App({
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [linkRepairOpen, setLinkRepairOpen] = useState(false);
   const [operation, setOperation] = useState<FileTreeOperation | null>(null);
   const [movePreview, setMovePreview] = useState<MovePreviewResponse | null>(
     null,
@@ -1394,11 +1409,11 @@ export function App({
     }
   };
 
-  const replaceVaultTexts = async (
-    items: BatchSaveTextRequest["items"],
+  const applyTextBatch = async (
+    action: "一括置換" | "一括リンク修復",
+    mutate: () => Promise<OperationResult>,
   ): Promise<string | undefined> => {
     if (
-      !api.replaceTexts ||
       historyStateRef.current.blockedReason ||
       historyBusyRef.current ||
       fileMutationBusyRef.current > 0
@@ -1410,15 +1425,11 @@ export function App({
     setHistoryBusy(true);
     fileMutationBusyRef.current += 1;
     try {
-      const result = await api.replaceTexts({
-        ...audit,
-        operationId: operationId(),
-        items,
-      });
+      const result = await mutate();
       setUndoableOperation({
         kind: "file",
         operationId: result.operationId,
-        action: "一括置換",
+        action,
         path: result.path,
         paths: result.savedEntries?.map((entry) => entry.path),
       });
@@ -1426,11 +1437,11 @@ export function App({
       try {
         await refreshTree();
       } catch {
-        return "置換は完了しましたが、Explorerを更新できませんでした。接続を確認して再読込してください。";
+        return `${action}は完了しましたが、Explorerを更新できませんでした。接続を確認して再読込してください。`;
       }
       if (result.warnings.includes("invalid_frontmatter"))
         setNotice(
-          "置換は完了しました。YAMLが不正なファイルの管理日時は更新していません。",
+          `${action}は完了しました。YAMLが不正なファイルの管理日時は更新していません。`,
         );
       const updated = result.savedEntries?.find(
         (entry) => entry.path === current?.path,
@@ -1441,12 +1452,12 @@ export function App({
           if (file.revision !== updated.revision)
             throw new Error("history_current_revision_changed");
           if (!isSameDocumentIdentity(currentDocumentRef.current, identity))
-            return "置換は完了しました。操作中の編集を保持しています。現在の内容を確認してください。";
+            return `${action}は完了しました。操作中の編集を保持しています。現在の内容を確認してください。`;
           const next = toOpenDocument(current.path, file);
           currentDocumentRef.current = next;
           setDocument(next);
         } catch {
-          return "置換は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。";
+          return `${action}は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。`;
         }
       }
     } finally {
@@ -1455,6 +1466,12 @@ export function App({
       setHistoryBusy(false);
     }
   };
+
+  const replaceVaultTexts = (items: BatchSaveTextRequest["items"]) =>
+    applyTextBatch("一括置換", () => {
+      if (!api.replaceTexts) throw new Error("replacement_unavailable");
+      return api.replaceTexts({ ...audit, operationId: operationId(), items });
+    });
 
   const refreshDocumentReferences = useCallback(async () => {
     const activeDocument = currentDocumentRef.current;
@@ -4054,6 +4071,35 @@ export function App({
           ) : null}
         </div>
       </header>
+      {linkRepairOpen &&
+      api.findLinkRepairs &&
+      api.previewLinkRepair &&
+      api.repairLinks ? (
+        <LinkRepairDialog
+          findCandidates={api.findLinkRepairs}
+          previewRepair={(moves) => {
+            if (!api.previewLinkRepair)
+              throw new Error("link_repair_unavailable");
+            return api.previewLinkRepair({ ...audit, moves });
+          }}
+          applyRepair={(preview) =>
+            applyTextBatch("一括リンク修復", async () => {
+              if (!api.repairLinks) throw new Error("link_repair_unavailable");
+              const result = await api.repairLinks(
+                {
+                  ...audit,
+                  operationId: operationId(),
+                  confirmationId: preview.confirmationId,
+                },
+                preview.files.map((file) => file.path),
+              );
+              return result;
+            })
+          }
+          blockedReason={historyStateRef.current.blockedReason}
+          onClose={() => setLinkRepairOpen(false)}
+        />
+      ) : null}
       {searchOpen && api.search ? (
         <VaultSearch
           currentPath={document?.path}
@@ -5136,6 +5182,13 @@ export function App({
               role="tabpanel"
             >
               <DocumentReferencesPane
+                onRepair={
+                  api.findLinkRepairs &&
+                  api.previewLinkRepair &&
+                  api.repairLinks
+                    ? () => setLinkRepairOpen(true)
+                    : undefined
+                }
                 error={referencesError}
                 key={`references:${document?.sessionId ?? "none"}`}
                 loading={referencesLoading || scanRefreshing}

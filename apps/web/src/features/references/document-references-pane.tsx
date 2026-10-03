@@ -67,12 +67,14 @@ export function DocumentReferencesPane({
   error,
   onOpen,
   onRefresh,
+  onRepair,
 }: {
   references: DocumentReferencesResponse | null;
   loading: boolean;
   error: string | null;
   onOpen: (path: string) => void;
   onRefresh: () => void;
+  onRepair?: () => void;
 }) {
   const [view, setView] = useState<ReferenceView>("outgoing");
   if (!references && !loading && !error) {
@@ -97,6 +99,11 @@ export function DocumentReferencesPane({
     <section aria-label="リンク関係" className="document-references-pane">
       <div className="document-references-heading">
         <h2>リンク</h2>
+        {onRepair ? (
+          <button type="button" disabled={loading} onClick={onRepair}>
+            修復候補を探す
+          </button>
+        ) : null}
         <button disabled={loading} onClick={onRefresh} type="button">
           再スキャン
         </button>

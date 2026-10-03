@@ -1378,6 +1378,7 @@ export function createOfflineApi(
     },
   });
   const replaceTexts = remote.replaceTexts;
+  const repairLinks = remote.repairLinks;
   let referenceScanGeneration = 0;
   let referenceIndexCachedForCurrentScan = false;
   let referenceIndexCache: Promise<void> | null = null;
@@ -1661,6 +1662,25 @@ export function createOfflineApi(
             if (request.items.some((item) => protectedPaths.has(item.path)))
               throw new Error("history_pending_edits");
             const result = await replaceTexts(request);
+            try {
+              await advanceMutationEpoch(database);
+              await refreshUpdatedLinkCaches(remote, database, vault, result);
+            } catch (error) {
+              throw new Error("history_refresh_failed", { cause: error });
+            }
+            return result;
+          });
+        }
+      : undefined,
+    repairLinks: repairLinks
+      ? async (request, paths) => {
+          await reconcileMutationIntents();
+          await queue.flush();
+          return mutationGate.runExclusive(async () => {
+            const protectedPaths = await protectedReplicaPaths(database);
+            if (paths.some((path) => protectedPaths.has(path)))
+              throw new Error("history_pending_edits");
+            const result = await repairLinks(request, paths);
             try {
               await advanceMutationEpoch(database);
               await refreshUpdatedLinkCaches(remote, database, vault, result);

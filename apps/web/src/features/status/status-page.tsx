@@ -135,6 +135,11 @@ const available: readonly Capability[] = [
 
 const availableWithLimitations: readonly Capability[] = [
   {
+    label: "external link repair",
+    description:
+      "外部移動で切れたMarkdown・Wikiリンクを内容ハッシュと履歴から推定し、移動先選択・差分確認後に一括修復。オンラインで未同期編集がない場合だけ適用し、一括Undoに対応。HTML・CSSは未対応",
+  },
+  {
     label: "HTML site Safe Preview",
     description:
       "相対CSS・import・画像とHTMLリンクを中央ビューアーで解決。スクリプト・外部リソース・フォームは拒否。style属性は除去し、画像とフォントはオンライン取得",

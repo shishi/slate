@@ -114,7 +114,7 @@ const scanState = z
     orphanAssets: z.array(orphanAsset),
   })
   .openapi("ScanStatusResponse");
-const documentLink = z
+export const documentLink = z
   .object({
     kind: z.enum(["wiki", "markdown", "html", "css"]),
     sourcePath: z.string(),

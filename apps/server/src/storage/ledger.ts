@@ -381,6 +381,15 @@ export class Ledger {
       .map((row) => ({ ...revisionFromRow(row), kind: row.kind }));
   }
 
+  listRevisionPaths(): string[] {
+    return this.database
+      .query<{ path: string }, []>(
+        "SELECT DISTINCT path FROM revisions ORDER BY path",
+      )
+      .all()
+      .map((row) => row.path);
+  }
+
   hasRevision(path: string, revision: string): boolean {
     return (
       this.database

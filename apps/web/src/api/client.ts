@@ -14,6 +14,9 @@ import {
   postApiV1OperationsCreateFile,
   postApiV1OperationsDuplicate,
   postApiV1OperationsDuplicateBatch,
+  postApiV1OperationsLinkRepair,
+  postApiV1OperationsLinkRepairCandidates,
+  postApiV1OperationsLinkRepairPreview,
   postApiV1OperationsMove,
   postApiV1OperationsMoveBatch,
   postApiV1OperationsMoveBatchPreview,
@@ -78,6 +81,25 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 };
 
 export const browserApi: BrowserApi = {
+  findLinkRepairs: async () =>
+    unwrap(
+      await postApiV1OperationsLinkRepairCandidates(sameOrigin, networkFetch),
+      200,
+    ),
+  previewLinkRepair: async (request) =>
+    unwrap(
+      await postApiV1OperationsLinkRepairPreview(
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
+  repairLinks: async (request) =>
+    unwrap(
+      await postApiV1OperationsLinkRepair(request, sameOrigin, networkFetch),
+      200,
+    ),
   replaceTexts: async (request) =>
     unwrap(
       await postApiV1OperationsSaveBatch(request, sameOrigin, networkFetch),

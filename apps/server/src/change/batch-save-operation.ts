@@ -1,7 +1,13 @@
+export type LinkRepairReferences = {
+  missingPaths: string[];
+  targets: Array<{ path: string; revision: string }>;
+};
+
 export type StoredBatchSave = {
   version: 1;
   phase: "applying" | "rollback_pending";
   files: Array<{ path: string; beforeRevision: string; afterRevision: string }>;
+  references?: LinkRepairReferences;
 };
 
 export function parseStoredBatchSave(value: unknown): StoredBatchSave | null {
@@ -36,5 +42,35 @@ export function parseStoredBatchSave(value: unknown): StoredBatchSave | null {
       afterRevision: file.afterRevision,
     });
   }
-  return { version: 1, phase: batch.phase, files };
+  let references: LinkRepairReferences | undefined;
+  if (batch.references !== undefined) {
+    if (!batch.references || typeof batch.references !== "object") return null;
+    const value = batch.references as Record<string, unknown>;
+    if (
+      !Array.isArray(value.missingPaths) ||
+      value.missingPaths.some((path) => typeof path !== "string" || !path) ||
+      !Array.isArray(value.targets)
+    )
+      return null;
+    const targets: LinkRepairReferences["targets"] = [];
+    for (const target of value.targets) {
+      if (
+        !target ||
+        typeof target !== "object" ||
+        typeof target.path !== "string" ||
+        !target.path ||
+        typeof target.revision !== "string" ||
+        !/^[a-f0-9]{64}$/.test(target.revision)
+      )
+        return null;
+      targets.push({ path: target.path, revision: target.revision });
+    }
+    references = { missingPaths: value.missingPaths as string[], targets };
+  }
+  return {
+    version: 1,
+    phase: batch.phase,
+    files,
+    ...(references ? { references } : {}),
+  };
 }

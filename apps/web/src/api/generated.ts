@@ -380,6 +380,97 @@ export interface BatchSaveTextRequest {
   items: BatchSaveTextRequestItemsItem[];
 }
 
+export type LinkRepairCandidatesResponseTargetsItemCandidatesItemEvidence =
+  (typeof LinkRepairCandidatesResponseTargetsItemCandidatesItemEvidence)[keyof typeof LinkRepairCandidatesResponseTargetsItemCandidatesItemEvidence];
+
+export const LinkRepairCandidatesResponseTargetsItemCandidatesItemEvidence = {
+  latest_retained_revision: "latest_retained_revision",
+  older_retained_revision: "older_retained_revision",
+  shared_retained_revision: "shared_retained_revision",
+} as const;
+
+export type LinkRepairCandidatesResponseTargetsItemCandidatesItem = {
+  path: string;
+  revision: string;
+  evidence: LinkRepairCandidatesResponseTargetsItemCandidatesItemEvidence;
+};
+
+export type LinkRepairCandidatesResponseTargetsItem = {
+  oldPath: string;
+  references: DocumentLink[];
+  candidates: LinkRepairCandidatesResponseTargetsItemCandidatesItem[];
+};
+
+export interface LinkRepairCandidatesResponse {
+  targets: LinkRepairCandidatesResponseTargetsItem[];
+}
+
+export type LinkRepairPreviewResponseMovesItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+};
+
+export type LinkRepairPreviewResponseFilesItemRewritesItemKind =
+  (typeof LinkRepairPreviewResponseFilesItemRewritesItemKind)[keyof typeof LinkRepairPreviewResponseFilesItemRewritesItemKind];
+
+export const LinkRepairPreviewResponseFilesItemRewritesItemKind = {
+  markdown: "markdown",
+  wiki: "wiki",
+} as const;
+
+export type LinkRepairPreviewResponseFilesItemRewritesItem = {
+  kind: LinkRepairPreviewResponseFilesItemRewritesItemKind;
+  oldTarget: string;
+  newTarget: string;
+  /** @exclusiveMinimum 0 */
+  occurrences: number;
+};
+
+export type LinkRepairPreviewResponseFilesItem = {
+  path: string;
+  revision: string;
+  before: string;
+  after: string;
+  rewrites: LinkRepairPreviewResponseFilesItemRewritesItem[];
+};
+
+export interface LinkRepairPreviewResponse {
+  confirmationId: string;
+  expiresAt: string;
+  moves: LinkRepairPreviewResponseMovesItem[];
+  /** @minimum 0 */
+  totalOccurrences: number;
+  files: LinkRepairPreviewResponseFilesItem[];
+}
+
+export type LinkRepairPreviewRequestMovesItem = {
+  /** @minLength 1 */
+  sourcePath: string;
+  /** @minLength 1 */
+  destinationPath: string;
+};
+
+export interface LinkRepairPreviewRequest {
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  /** @minItems 1 */
+  moves: LinkRepairPreviewRequestMovesItem[];
+}
+
+export interface LinkRepairRequest {
+  /** @minLength 1 */
+  operationId: string;
+  /** @minLength 1 */
+  actor: string;
+  /** @minLength 1 */
+  client: string;
+  confirmationId: string;
+}
+
 export type TimestampRepairPreviewResponseEstimatesItemField =
   (typeof TimestampRepairPreviewResponseEstimatesItemField)[keyof typeof TimestampRepairPreviewResponseEstimatesItemField];
 
@@ -1664,6 +1755,277 @@ export const postApiV1OperationsSaveBatch = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsSaveBatchResponse;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse200 = {
+  data: LinkRepairCandidatesResponse;
+  status: 200;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponseSuccess =
+  postApiV1OperationsLinkRepairCandidatesResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsLinkRepairCandidatesResponseError = (
+  | postApiV1OperationsLinkRepairCandidatesResponse400
+  | postApiV1OperationsLinkRepairCandidatesResponse403
+  | postApiV1OperationsLinkRepairCandidatesResponse404
+  | postApiV1OperationsLinkRepairCandidatesResponse409
+  | postApiV1OperationsLinkRepairCandidatesResponse500
+  | postApiV1OperationsLinkRepairCandidatesResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsLinkRepairCandidatesResponse =
+  | postApiV1OperationsLinkRepairCandidatesResponseSuccess
+  | postApiV1OperationsLinkRepairCandidatesResponseError;
+
+export const getPostApiV1OperationsLinkRepairCandidatesUrl = () => {
+  return `/api/v1/operations/link-repair-candidates`;
+};
+
+export const postApiV1OperationsLinkRepairCandidates = async (
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsLinkRepairCandidatesResponse> => {
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsLinkRepairCandidatesUrl(),
+    {
+      ...options,
+      method: "POST",
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsLinkRepairCandidatesResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsLinkRepairCandidatesResponse;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse200 = {
+  data: LinkRepairPreviewResponse;
+  status: 200;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponseSuccess =
+  postApiV1OperationsLinkRepairPreviewResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsLinkRepairPreviewResponseError = (
+  | postApiV1OperationsLinkRepairPreviewResponse400
+  | postApiV1OperationsLinkRepairPreviewResponse403
+  | postApiV1OperationsLinkRepairPreviewResponse404
+  | postApiV1OperationsLinkRepairPreviewResponse409
+  | postApiV1OperationsLinkRepairPreviewResponse500
+  | postApiV1OperationsLinkRepairPreviewResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsLinkRepairPreviewResponse =
+  | postApiV1OperationsLinkRepairPreviewResponseSuccess
+  | postApiV1OperationsLinkRepairPreviewResponseError;
+
+export const getPostApiV1OperationsLinkRepairPreviewUrl = () => {
+  return `/api/v1/operations/link-repair-preview`;
+};
+
+export const postApiV1OperationsLinkRepairPreview = async (
+  linkRepairPreviewRequest: LinkRepairPreviewRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsLinkRepairPreviewResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsLinkRepairPreviewUrl(),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(linkRepairPreviewRequest),
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsLinkRepairPreviewResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsLinkRepairPreviewResponse;
+};
+
+export type postApiV1OperationsLinkRepairResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsLinkRepairResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsLinkRepairResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsLinkRepairResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsLinkRepairResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsLinkRepairResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsLinkRepairResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsLinkRepairResponseSuccess =
+  postApiV1OperationsLinkRepairResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsLinkRepairResponseError = (
+  | postApiV1OperationsLinkRepairResponse400
+  | postApiV1OperationsLinkRepairResponse403
+  | postApiV1OperationsLinkRepairResponse404
+  | postApiV1OperationsLinkRepairResponse409
+  | postApiV1OperationsLinkRepairResponse500
+  | postApiV1OperationsLinkRepairResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsLinkRepairResponse =
+  | postApiV1OperationsLinkRepairResponseSuccess
+  | postApiV1OperationsLinkRepairResponseError;
+
+export const getPostApiV1OperationsLinkRepairUrl = () => {
+  return `/api/v1/operations/link-repair`;
+};
+
+export const postApiV1OperationsLinkRepair = async (
+  linkRepairRequest: LinkRepairRequest,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsLinkRepairResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1OperationsLinkRepairUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(linkRepairRequest),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsLinkRepairResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsLinkRepairResponse;
 };
 
 export type postApiV1OperationsTimestampRepairPreviewResponse200 = {

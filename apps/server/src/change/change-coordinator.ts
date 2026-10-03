@@ -37,8 +37,16 @@ import type {
 import { RevisionStore } from "../storage/revision-store";
 import type { ReferenceSource } from "../vault/asset-references";
 import {
+  type DocumentLink,
+  indexDocumentLinks,
+  standardTarget,
+  wikiBasenameIndex,
+  wikiTarget,
+} from "../vault/document-references";
+import {
   type DocumentLinkMovePlan,
   type DocumentLinkMovesPlan,
+  type LinkMove,
   type LinkRewrite,
   planDocumentLinkMove,
   planDocumentLinkMoves,
@@ -67,6 +75,7 @@ import {
 } from "./atomic-file";
 import { parseStoredBatchDuplicate } from "./batch-duplicate-operation";
 import {
+  type LinkRepairReferences,
   parseStoredBatchSave,
   type StoredBatchSave,
 } from "./batch-save-operation";
@@ -133,6 +142,40 @@ export type SaveTextInput = AuditInput & {
 
 export type BatchSaveTextInput = AuditInput & {
   items: Array<{ path: string; baseRevision: string; content: string }>;
+};
+
+export type LinkRepairCandidates = {
+  targets: Array<{
+    oldPath: string;
+    references: DocumentLink[];
+    candidates: Array<{
+      path: string;
+      revision: string;
+      evidence:
+        | "latest_retained_revision"
+        | "older_retained_revision"
+        | "shared_retained_revision";
+    }>;
+  }>;
+};
+export type LinkRepairPreviewInput = {
+  actor: string;
+  client: string;
+  moves: LinkMove[];
+};
+export type LinkRepairInput = AuditInput & { confirmationId: string };
+export type LinkRepairPreview = {
+  confirmationId: string;
+  expiresAt: string;
+  moves: LinkMove[];
+  totalOccurrences: number;
+  files: Array<{
+    path: string;
+    revision: string;
+    before: string;
+    after: string;
+    rewrites: LinkRewrite[];
+  }>;
 };
 
 export type TimestampRepairPreviewInput = {
@@ -297,6 +340,7 @@ export type UndoOperationInput = AuditInput & { targetOperationId: string };
 type MutationRequest =
   | { kind: "save"; input: SaveTextInput }
   | { kind: "batch_save"; input: BatchSaveTextInput }
+  | { kind: "link_repair"; input: LinkRepairInput }
   | { kind: "timestamp_repair"; input: TimestampRepairInput }
   | { kind: "restore_revision"; input: RestoreRevisionInput }
   | { kind: "create_file"; input: CreateFileInput }
@@ -523,6 +567,9 @@ function requestFingerprint(request: MutationRequest): string {
           ]),
         ),
       ]);
+      break;
+    case "link_repair":
+      fields.push(["confirmationId", "string", input.confirmationId]);
       break;
     case "create_file":
       fields.push(
@@ -844,6 +891,17 @@ export class ChangeCoordinator {
   private readonly duplicateCommitBarrier?: () => Promise<void>;
   private readonly duplicateDestinationOwnedBarrier?: () => Promise<void>;
   private readonly moveConfirmations = new Map<string, MoveConfirmation>();
+  private readonly linkRepairConfirmations = new Map<
+    string,
+    {
+      actor: string;
+      client: string;
+      expiresAtMs: number;
+      files: PreparedLinkRewrite[];
+      references: LinkRepairReferences;
+      warnings: string[];
+    }
+  >();
   private readonly timestampRepairConfirmations = new Map<
     string,
     {
@@ -908,6 +966,306 @@ export class ChangeCoordinator {
     return this.runMutation(() => this.saveTextLocked(input));
   }
 
+  private async linkRepairSources() {
+    const entries = await this.reader.listTree();
+    const paths = new Set(
+      entries
+        .filter((entry) => entry.type === "file")
+        .map((entry) => entry.path),
+    );
+    const sources: ReferenceSource[] = [];
+    const metadata = new Map<
+      string,
+      { revision: string; format: TextFormat }
+    >();
+    for (const path of paths) {
+      if (!isMarkdownPath(path)) continue;
+      const file = await this.reader.read(path);
+      if (file.kind !== "text")
+        throw new ChangeError("reference_analysis_incomplete");
+      sources.push({ path, kind: "markdown", source: file.content });
+      metadata.set(path, {
+        revision: file.revision,
+        format: {
+          encoding: file.encoding,
+          bom: file.bom,
+          newline: file.newline,
+        },
+      });
+    }
+    return { paths, sources, metadata };
+  }
+
+  async findLinkRepairs(): Promise<LinkRepairCandidates> {
+    return this.runMutation(async () => {
+      const vault = await this.linkRepairSources();
+      const knownPaths = new Set([
+        ...vault.paths,
+        ...this.ledger.listRevisionPaths(),
+      ]);
+      const basenames = wikiBasenameIndex(knownPaths);
+      const links = indexDocumentLinks(vault.sources, vault.paths, () => {
+        throw new ChangeError("reference_analysis_incomplete");
+      });
+      const groups = new Map<string, LinkRepairCandidates["targets"][number]>();
+      for (const link of links) {
+        if (
+          link.targetPath ||
+          (link.kind !== "markdown" && link.kind !== "wiki")
+        )
+          continue;
+        const oldPath =
+          link.kind === "wiki"
+            ? wikiTarget(link.sourcePath, link.rawTarget, knownPaths, basenames)
+            : standardTarget(link.sourcePath, link.rawTarget, knownPaths);
+        if (!oldPath || vault.paths.has(oldPath)) continue;
+        let group = groups.get(oldPath);
+        if (!group) {
+          group = { oldPath, references: [], candidates: [] };
+          groups.set(oldPath, group);
+        }
+        group.references.push(link);
+      }
+      const byHash = new Map<
+        string,
+        Array<{
+          group: LinkRepairCandidates["targets"][number];
+          evidence: LinkRepairCandidates["targets"][number]["candidates"][number]["evidence"];
+        }>
+      >();
+      for (const group of groups.values()) {
+        const revisions = this.ledger.listRevisions(group.oldPath);
+        const visited = new Set<string>();
+        for (const [index, record] of revisions.entries()) {
+          if (
+            visited.has(record.revision) ||
+            !(await this.revisionStore.has(record.revision))
+          )
+            continue;
+          visited.add(record.revision);
+          const matching = byHash.get(record.revision) ?? [];
+          matching.push({
+            group,
+            evidence:
+              index === 0
+                ? "latest_retained_revision"
+                : "older_retained_revision",
+          });
+          byHash.set(record.revision, matching);
+        }
+      }
+      if (byHash.size)
+        for (const path of vault.paths) {
+          let revision = vault.metadata.get(path)?.revision;
+          if (!revision) {
+            const file = await this.reader.openContent(path);
+            revision = file.revision;
+            await file.close();
+          }
+          const matchingGroups = new Set<string>();
+          for (const [index, retained] of [
+            revision,
+            ...this.ledger.listRevisions(path).map((record) => record.revision),
+          ].entries()) {
+            for (const match of byHash.get(retained) ?? []) {
+              if (matchingGroups.has(match.group.oldPath)) continue;
+              matchingGroups.add(match.group.oldPath);
+              match.group.candidates.push({
+                path,
+                revision,
+                evidence:
+                  index === 0 ? match.evidence : "shared_retained_revision",
+              });
+            }
+          }
+        }
+      return {
+        targets: [...groups.values()].filter(
+          (group) => group.candidates.length > 0,
+        ),
+      };
+    });
+  }
+
+  async previewLinkRepair(
+    input: LinkRepairPreviewInput,
+  ): Promise<LinkRepairPreview> {
+    return this.runMutation(async () => {
+      const vault = await this.linkRepairSources();
+      const missingPaths: string[] = [];
+      const targets = new Map<string, string>();
+      const moves: LinkMove[] = [];
+      for (const move of input.moves) {
+        const sourcePath = validateMutationPath(move.sourcePath);
+        const destinationPath = validateMutationPath(move.destinationPath);
+        if (
+          vault.paths.has(sourcePath) ||
+          missingPaths.includes(sourcePath) ||
+          !vault.paths.has(destinationPath)
+        )
+          throw new ChangeError("confirmation_stale");
+        const target = await this.reader.openContent(destinationPath);
+        const revision = target.revision;
+        await target.close();
+        let matchesRetainedContent = false;
+        for (const retained of [
+          revision,
+          ...this.ledger
+            .listRevisions(destinationPath)
+            .map((record) => record.revision),
+        ]) {
+          if (
+            this.ledger.hasRevision(sourcePath, retained) &&
+            (await this.revisionStore.has(retained))
+          ) {
+            matchesRetainedContent = true;
+            break;
+          }
+        }
+        if (!matchesRetainedContent)
+          throw new ChangeError("confirmation_stale");
+        missingPaths.push(sourcePath);
+        targets.set(destinationPath, revision);
+        moves.push({ sourcePath, destinationPath });
+      }
+      let plan: DocumentLinkMovesPlan;
+      try {
+        plan = planDocumentLinkMoves({
+          moves,
+          existingPaths: new Set([...vault.paths, ...missingPaths]),
+          sources: vault.sources,
+        });
+      } catch (error) {
+        if (error instanceof UnsafeWikiTargetError)
+          throw new ChangeError("reference_analysis_incomplete");
+        throw error;
+      }
+      if (plan.files.length === 0) throw new ChangeError("confirmation_stale");
+      const observedAt = this.now();
+      const warnings = new Set<string>();
+      const files: PreparedLinkRewrite[] = plan.files.map((file) => {
+        const metadata = vault.metadata.get(file.path);
+        if (!metadata) throw new ChangeError("reference_analysis_incomplete");
+        const managed = saveMarkdown(
+          file.rewrittenSource,
+          file.source,
+          observedAt,
+          metadata.format.newline,
+        );
+        if (managed.warning) warnings.add(managed.warning);
+        return { ...file, ...metadata, rewrittenSource: managed.content };
+      });
+      const references = {
+        missingPaths,
+        targets: [...targets].map(([path, revision]) => ({ path, revision })),
+      };
+      await this.assertLinkRepairReferences(references);
+      for (const [id, confirmation] of this.linkRepairConfirmations)
+        if (confirmation.expiresAtMs <= observedAt.getTime())
+          this.linkRepairConfirmations.delete(id);
+      const confirmationId = randomUUID();
+      const expiresAtMs = observedAt.getTime() + 5 * 60_000;
+      this.linkRepairConfirmations.set(confirmationId, {
+        actor: input.actor,
+        client: input.client,
+        expiresAtMs,
+        files,
+        references,
+        warnings: [...warnings],
+      });
+      return {
+        confirmationId,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        moves,
+        totalOccurrences: plan.totalOccurrences,
+        files: files.map((file) => ({
+          path: file.path,
+          revision: file.revision,
+          before: file.source,
+          after: file.rewrittenSource,
+          rewrites: file.rewrites,
+        })),
+      };
+    });
+  }
+
+  async repairLinks(input: LinkRepairInput): Promise<ChangeResult> {
+    return this.runMutation(async () => {
+      const fingerprint = requestFingerprint({ kind: "link_repair", input });
+      const replay = this.replay(input.operationId, fingerprint);
+      if (replay) return replay;
+      this.assertNewOperation(input.operationId);
+      const confirmation = this.linkRepairConfirmations.get(
+        input.confirmationId,
+      );
+      if (
+        !confirmation ||
+        confirmation.actor !== input.actor ||
+        confirmation.client !== input.client
+      )
+        throw new ChangeError("confirmation_invalid");
+      this.linkRepairConfirmations.delete(input.confirmationId);
+      if (confirmation.expiresAtMs <= this.now().getTime())
+        throw new ChangeError("confirmation_expired");
+      await this.assertLinkRepairReferences(confirmation.references);
+      const files: StoredBatchSave["files"] = [];
+      for (const file of confirmation.files) {
+        const current = await this.readEditable(file.path);
+        if (current.revision !== file.revision)
+          throw new ChangeError("confirmation_stale");
+        const after = encodeEditableText(file.rewrittenSource, file.format);
+        await this.revisionStore.captureBytes(
+          encodeEditableText(current.content, current.format),
+        );
+        await this.revisionStore.captureBytes(after);
+        files.push({
+          path: file.path,
+          beforeRevision: file.revision,
+          afterRevision: hashBytes(after),
+        });
+      }
+      return this.startBatchSave(
+        input,
+        files,
+        this.now().toISOString(),
+        fingerprint,
+        confirmation.warnings,
+        undefined,
+        confirmation.references,
+      );
+    });
+  }
+
+  private async assertLinkRepairReferences(
+    references: LinkRepairReferences,
+    files: StoredBatchSave["files"] = [],
+    after = false,
+  ): Promise<void> {
+    for (const path of references.missingPaths) {
+      const absolute = await resolveWriteSafePath(
+        this.vaultRoot,
+        validateMutationPath(path),
+      );
+      if (await optionalStatus(absolute))
+        throw new ChangeError("confirmation_stale");
+    }
+    for (const target of references.targets) {
+      const absolute = await resolveWriteSafePath(
+        this.vaultRoot,
+        validateMutationPath(target.path),
+      );
+      const current = await hashFile(absolute);
+      const rewritten = files.find((file) => file.path === target.path);
+      const expected =
+        after && rewritten ? rewritten.afterRevision : target.revision;
+      if (
+        current !== expected &&
+        (after || !rewritten || current !== rewritten.afterRevision)
+      )
+        throw new ChangeError("confirmation_stale");
+    }
+  }
+
   async saveTexts(input: BatchSaveTextInput): Promise<ChangeResult> {
     await this.mutationBarrier?.();
     return this.runMutation(async () => {
@@ -967,6 +1325,7 @@ export class ChangeCoordinator {
     fingerprint: string,
     warnings: string[],
     undoneOperationId?: string,
+    references?: LinkRepairReferences,
   ): Promise<ChangeResult> {
     for (const file of files) {
       const absolute = await resolveWriteSafePath(
@@ -1002,7 +1361,15 @@ export class ChangeCoordinator {
       kind: result.kind,
       observedAt,
       requestFingerprint: fingerprint,
-      payload: { batchSave: { version: 1, phase: "applying", files }, result },
+      payload: {
+        batchSave: {
+          version: 1,
+          phase: "applying",
+          files,
+          ...(references ? { references } : {}),
+        },
+        result,
+      },
       state: "pending",
       warnings,
     };
@@ -1081,6 +1448,8 @@ export class ChangeCoordinator {
       throw new ChangeError("revision_conflict");
     }
     try {
+      if (batch.references)
+        await this.assertLinkRepairReferences(batch.references, batch.files);
       // Recovery may observe our before or after bytes, but must reject foreign changes.
       for (const file of batch.files) {
         const absolute = await resolveWriteSafePath(
@@ -1104,6 +1473,12 @@ export class ChangeCoordinator {
           throw new ChangeError("revision_conflict");
       }
       const result = operation.payload.result as ChangeResult;
+      if (batch.references)
+        await this.assertLinkRepairReferences(
+          batch.references,
+          batch.files,
+          true,
+        );
       this.ledger.complete(
         operation.operationId,
         result,

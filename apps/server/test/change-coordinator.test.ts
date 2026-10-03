@@ -192,6 +192,174 @@ describe("atomic text replacement across files", () => {
   });
 });
 
+describe("confirmed repair of externally moved links", () => {
+  test("offers retained hash matches, previews and repairs Markdown/Wiki links with one Undo", async () => {
+    let clock = new Date(now);
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await coordinator.createFile({
+          ...audit,
+          operationId: "old-target",
+          path: "old.md",
+          content: "Original target [self](old.md)",
+        });
+        await coordinator.createFile({
+          ...audit,
+          operationId: "source-link",
+          path: "source.md",
+          content:
+            "[[old|label]]\n[standard](old.md#part)\n```\n[[old]]\n```\n",
+        });
+        await coordinator.createFile({
+          ...audit,
+          operationId: "second-link",
+          path: "second.md",
+          content: "[second](old.md)",
+        });
+        const original = await Bun.file(join(vaultRoot, "source.md")).text();
+        await rename(join(vaultRoot, "old.md"), join(vaultRoot, "renamed.md"));
+        clock = new Date(clock.getTime() + 60_000);
+        const observed = ledger.recordExternalRevision(
+          "renamed.md",
+          ledger.latestRevision("old.md")?.revision ?? "",
+          clock.toISOString(),
+        );
+        if (!observed) throw new Error("external move was not recorded");
+        await coordinator.normalizeExternalRevision(observed);
+        const candidates = await coordinator.findLinkRepairs();
+        expect(
+          candidates.targets.find((target) => target.oldPath === "old.md")
+            ?.candidates,
+        ).toEqual([
+          {
+            path: "renamed.md",
+            revision: ledger.latestRevision("renamed.md")?.revision ?? "",
+            evidence: "shared_retained_revision",
+          },
+        ]);
+        const input = {
+          ...audit,
+          moves: [{ sourcePath: "old.md", destinationPath: "renamed.md" }],
+        };
+        const preview = await coordinator.previewLinkRepair(input);
+        expect(preview.files).toHaveLength(3);
+        expect(preview.totalOccurrences).toBe(4);
+        expect(
+          preview.files.find((file) => file.path === "source.md")?.after,
+        ).toContain(
+          "[[renamed|label]]\n[standard](renamed.md#part)\n```\n[[old]]\n```",
+        );
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          original,
+        );
+        const apply = {
+          ...audit,
+          operationId: "repair-links",
+          confirmationId: preview.confirmationId,
+        };
+        const result = await coordinator.repairLinks(apply);
+        expect(result.savedEntries).toHaveLength(3);
+        expect(await Bun.file(join(vaultRoot, "renamed.md")).text()).toContain(
+          "[self](renamed.md)",
+        );
+        expect((await coordinator.repairLinks(apply)).replayed).toBe(true);
+        await expect(
+          coordinator.repairLinks({
+            ...apply,
+            operationId: "reuse-confirmation",
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_invalid" });
+        await coordinator.undoOperation({
+          ...audit,
+          operationId: "undo-repaired-links",
+          targetOperationId: result.operationId,
+        });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          original,
+        );
+        const expired = await coordinator.previewLinkRepair(input);
+        clock = new Date(clock.getTime() + 5 * 60_000);
+        await expect(
+          coordinator.repairLinks({
+            ...audit,
+            operationId: "expired-repair",
+            confirmationId: expired.confirmationId,
+          }),
+        ).rejects.toMatchObject({ code: "confirmation_expired" });
+        expect(await Bun.file(join(vaultRoot, "source.md")).text()).toBe(
+          original,
+        );
+      },
+      { now: () => clock },
+    );
+  });
+
+  test("compensates every repaired source if the confirmed destination changes while writing", async () => {
+    let vault = "";
+    let replacing = false;
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        vault = vaultRoot;
+        await coordinator.createFile({
+          ...audit,
+          operationId: "racy-old",
+          path: "old.md",
+          content: "Original target",
+        });
+        await coordinator.createFile({
+          ...audit,
+          operationId: "racy-source",
+          path: "source.md",
+          content: "[[old]]",
+        });
+        await coordinator.createFile({
+          ...audit,
+          operationId: "racy-second",
+          path: "second.md",
+          content: "[second](old.md)",
+        });
+        await rename(join(vault, "old.md"), join(vault, "renamed.md"));
+        const before = await Promise.all(
+          ["source.md", "second.md"].map((path) =>
+            Bun.file(join(vault, path)).text(),
+          ),
+        );
+        const preview = await coordinator.previewLinkRepair({
+          ...audit,
+          moves: [{ sourcePath: "old.md", destinationPath: "renamed.md" }],
+        });
+        replacing = true;
+        await expect(
+          coordinator.repairLinks({
+            ...audit,
+            operationId: "racy-repair",
+            confirmationId: preview.confirmationId,
+          }),
+        ).rejects.toThrow();
+        expect(
+          await Promise.all(
+            ["source.md", "second.md"].map((path) =>
+              Bun.file(join(vault, path)).text(),
+            ),
+          ),
+        ).toEqual(before);
+        expect(await Bun.file(join(vault, "renamed.md")).text()).toBe(
+          "external destination",
+        );
+        expect(ledger.getOperation("racy-repair")?.state).toBe("rolled_back");
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          if (replacing) {
+            replacing = false;
+            await writeFile(join(vault, "renamed.md"), "external destination");
+          }
+        },
+      },
+    );
+  });
+});
+
 describe("managed timestamp repair", () => {
   test("previews without writing and saves confirmed missing values with Undo", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
