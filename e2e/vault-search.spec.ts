@@ -370,6 +370,37 @@ test("full-text search agrees with the server and prioritizes offline edits", as
     search.getByRole("button", { name: /search-tagged.md/ }),
   ).toHaveCount(1);
   await expect(search.locator("mark")).toContainText("未同期だけの検索 👩‍💻");
+  await search.getByRole("button", { name: "閉じる", exact: true }).click();
+  await page.getByRole("button", { name: "全文検索", exact: true }).click();
+  await expect(
+    search.getByRole("checkbox", { name: "正規表現（RE2）", exact: true }),
+  ).toBeChecked();
+  await expect(
+    search.getByRole("checkbox", { name: "現在のファイルだけ", exact: true }),
+  ).toBeChecked();
+  await search.getByRole("button", { name: "閉じる", exact: true }).click();
+  await page.reload();
+  await page.getByRole("button", { name: "全文検索", exact: true }).click();
+  await expect(
+    search.getByRole("checkbox", { name: "正規表現（RE2）", exact: true }),
+  ).toBeChecked();
+  await expect(
+    search.getByRole("checkbox", { name: "現在のファイルだけ", exact: true }),
+  ).toBeChecked();
+  await search.getByRole("button", { name: "閉じる", exact: true }).click();
+  await page.getByRole("button", { name: "設定", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "設定", exact: true });
+  await settings
+    .getByRole("checkbox", { name: "検索に正規表現を使う" })
+    .uncheck();
+  await settings.getByRole("button", { name: "閉じる", exact: true }).click();
+  await page.getByRole("button", { name: "全文検索", exact: true }).click();
+  await expect(
+    search.getByRole("checkbox", { name: "正規表現（RE2）", exact: true }),
+  ).not.toBeChecked();
+  await expect(
+    search.getByRole("checkbox", { name: "現在のファイルだけ", exact: true }),
+  ).toBeChecked();
   await search
     .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
     .uncheck();

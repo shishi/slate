@@ -17,6 +17,10 @@ export function VaultSearch({
   flushDrafts,
   onOpen,
   onClose,
+  regex,
+  onRegexChange,
+  currentFileOnly,
+  onCurrentFileOnlyChange,
   currentPath,
   currentDocument,
   replacementBlockedReason,
@@ -32,6 +36,10 @@ export function VaultSearch({
   flushDrafts?: () => Promise<void>;
   onOpen: (path: string) => void;
   onClose: () => void;
+  regex: boolean;
+  onRegexChange: (value: boolean) => void;
+  currentFileOnly: boolean;
+  onCurrentFileOnlyChange: (value: boolean) => void;
   currentPath?: string;
   currentDocument?: HistoryDocument;
   replacementBlockedReason?: string | null;
@@ -43,8 +51,7 @@ export function VaultSearch({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
-  const [regex, setRegex] = useState(false);
-  const [currentOnly, setCurrentOnly] = useState(false);
+  const currentOnly = Boolean(currentPath) && currentFileOnly;
   const [replacement, setReplacement] = useState("");
   const [preview, setPreview] = useState<{
     currentOnly: boolean;
@@ -262,7 +269,7 @@ export function VaultSearch({
           checked={regex}
           disabled={replacing}
           onChange={(event) => {
-            setRegex(event.currentTarget.checked);
+            onRegexChange(event.currentTarget.checked);
             setPreview(null);
           }}
         />
@@ -274,7 +281,7 @@ export function VaultSearch({
           checked={currentOnly}
           disabled={!currentPath || replacing}
           onChange={(event) => {
-            setCurrentOnly(event.currentTarget.checked);
+            onCurrentFileOnlyChange(event.currentTarget.checked);
             setPreview(null);
           }}
         />

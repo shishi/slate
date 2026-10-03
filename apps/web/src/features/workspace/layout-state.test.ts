@@ -32,6 +32,8 @@ describe("workspace layout state", () => {
       scrollSyncEnabled: true,
       editorLineWrapping: false,
       editorLineNumbers: true,
+      searchRegex: false,
+      searchCurrentFileOnly: false,
     });
   });
 
@@ -52,6 +54,8 @@ describe("workspace layout state", () => {
       scrollSyncEnabled: false,
       editorLineWrapping: true,
       editorLineNumbers: false,
+      searchRegex: true,
+      searchCurrentFileOnly: false,
     };
     saveLayoutState(state, adapter);
     expect(storage.has(LAYOUT_STATE_KEY)).toBe(true);
@@ -61,6 +65,8 @@ describe("workspace layout state", () => {
       scrollSyncEnabled: _scrollSyncEnabled,
       editorLineWrapping: _editorLineWrapping,
       editorLineNumbers: _editorLineNumbers,
+      searchRegex: _searchRegex,
+      searchCurrentFileOnly: _searchCurrentFileOnly,
       ...legacyState
     } = state;
     storage.set(LAYOUT_STATE_KEY, JSON.stringify(legacyState));
@@ -69,6 +75,8 @@ describe("workspace layout state", () => {
       scrollSyncEnabled: true,
       editorLineWrapping: false,
       editorLineNumbers: true,
+      searchRegex: false,
+      searchCurrentFileOnly: false,
     });
 
     storage.set(

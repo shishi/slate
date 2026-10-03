@@ -972,6 +972,9 @@ describe("App", () => {
     expect(wrap).not.toBeChecked();
     fireEvent.click(wrap);
     fireEvent.click(
+      within(dialog).getByRole("checkbox", { name: "検索に正規表現を使う" }),
+    );
+    fireEvent.click(
       within(dialog).getByRole("checkbox", { name: "行番号を表示" }),
     );
     fireEvent.change(within(dialog).getByLabelText("Markdownの表示モード"), {
@@ -984,6 +987,7 @@ describe("App", () => {
         editorLineWrapping: true,
         editorLineNumbers: false,
         markdownViewMode: "split",
+        searchRegex: true,
       });
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "閉じる" }));
@@ -3809,6 +3813,8 @@ describe("App", () => {
         scrollSyncEnabled: true,
         editorLineWrapping: false,
         editorLineNumbers: true,
+        searchRegex: false,
+        searchCurrentFileOnly: false,
       }),
     );
 

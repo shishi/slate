@@ -4289,6 +4289,17 @@ export function App({
       ) : null}
       {searchOpen && api.search ? (
         <VaultSearch
+          regex={layoutState.searchRegex}
+          onRegexChange={(value) =>
+            setLayoutState((current) => ({ ...current, searchRegex: value }))
+          }
+          currentFileOnly={layoutState.searchCurrentFileOnly}
+          onCurrentFileOnlyChange={(value) =>
+            setLayoutState((current) => ({
+              ...current,
+              searchCurrentFileOnly: value,
+            }))
+          }
           currentPath={document?.path}
           currentDocument={
             document && !document.readOnly && documentEditable

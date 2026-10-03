@@ -166,6 +166,8 @@ export function AssetSettings({
               [
                 ["editorLineWrapping", "長い行を折り返す"],
                 ["editorLineNumbers", "行番号を表示"],
+                ["searchRegex", "検索に正規表現を使う"],
+                ["searchCurrentFileOnly", "検索を現在のファイルに絞る"],
                 ["scrollSyncEnabled", "ソースとプレビューのスクロールを連動"],
                 ["explorerCollapsed", "Explorerを折りたたむ"],
                 ["tocCollapsed", "右ペインを折りたたむ"],

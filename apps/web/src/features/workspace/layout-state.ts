@@ -21,6 +21,8 @@ export type LayoutState = {
   scrollSyncEnabled: boolean;
   editorLineWrapping: boolean;
   editorLineNumbers: boolean;
+  searchRegex: boolean;
+  searchCurrentFileOnly: boolean;
 };
 
 export const DEFAULT_LAYOUT_STATE: LayoutState = {
@@ -34,6 +36,8 @@ export const DEFAULT_LAYOUT_STATE: LayoutState = {
   scrollSyncEnabled: true,
   editorLineWrapping: false,
   editorLineNumbers: true,
+  searchRegex: false,
+  searchCurrentFileOnly: false,
 };
 
 function widthKey(panel: WorkspacePanel): "explorerWidth" | "tocWidth" {
@@ -131,7 +135,11 @@ function parseLayoutState(value: unknown): LayoutState | null {
     (candidate.editorLineWrapping !== undefined &&
       typeof candidate.editorLineWrapping !== "boolean") ||
     (candidate.editorLineNumbers !== undefined &&
-      typeof candidate.editorLineNumbers !== "boolean")
+      typeof candidate.editorLineNumbers !== "boolean") ||
+    (candidate.searchRegex !== undefined &&
+      typeof candidate.searchRegex !== "boolean") ||
+    (candidate.searchCurrentFileOnly !== undefined &&
+      typeof candidate.searchCurrentFileOnly !== "boolean")
   ) {
     return null;
   }
@@ -146,6 +154,8 @@ function parseLayoutState(value: unknown): LayoutState | null {
     scrollSyncEnabled: candidate.scrollSyncEnabled ?? true,
     editorLineWrapping: candidate.editorLineWrapping ?? false,
     editorLineNumbers: candidate.editorLineNumbers ?? true,
+    searchRegex: candidate.searchRegex ?? false,
+    searchCurrentFileOnly: candidate.searchCurrentFileOnly ?? false,
   };
 }
 
