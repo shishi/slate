@@ -120,7 +120,7 @@ export interface SyncTransport {
 export type SyncState = {
   pendingTrash?: { operationId: string; paths: string[]; batch: boolean };
   confirmedTrash?: { operationId: string; paths: string[]; batch: boolean };
-  rejectedTrash?: { operationId: string; path: string };
+  rejectedTrash?: { operationId: string; paths: string[] };
   confirmedUploadBatch?: { operationId: string; paths: string[] };
   confirmedSave?: {
     operationId: string;
@@ -1117,7 +1117,9 @@ export class SyncEngine {
           status: "save_error",
           rejectedTrash: {
             operationId: operation.operationId,
-            path: operation.path,
+            paths: operation.trash?.items.map((item) => item.path) ?? [
+              operation.path,
+            ],
           },
         });
         return;

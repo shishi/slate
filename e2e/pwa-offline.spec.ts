@@ -3,24 +3,26 @@ import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
 for (const changed of [false, true]) {
-  test(`queues an empty directory Trash offline and ${changed ? "rejects an added child" : "cancels and undoes synchronization"}`, async ({
+  test(`queues empty directories Trash offline and ${changed ? "rejects an added child before moving either directory" : "cancels and undoes synchronization"}`, async ({
     page,
     context,
     request,
   }) => {
     const path = `offline-empty-trash-${changed}`;
-    expect(
-      (
-        await request.post("/api/v1/operations/create-directory", {
-          data: {
-            operationId: crypto.randomUUID(),
-            actor: "e2e",
-            client: "playwright",
-            path,
-          },
-        })
-      ).ok(),
-    ).toBe(true);
+    const paths = [path, `${path}-second`];
+    for (const target of paths)
+      expect(
+        (
+          await request.post("/api/v1/operations/create-directory", {
+            data: {
+              operationId: crypto.randomUUID(),
+              actor: "e2e",
+              client: "playwright",
+              path: target,
+            },
+          })
+        ).ok(),
+      ).toBe(true);
     await page.goto("/");
     await page.waitForFunction(
       () => navigator.serviceWorker.controller !== null,
@@ -28,16 +30,32 @@ for (const changed of [false, true]) {
     const entry = page.getByRole("treeitem", { name: path, exact: true });
     await expect(entry).toBeVisible();
     const remove = async () => {
+      for (const target of paths)
+        await page
+          .getByRole("treeitem", { name: target, exact: true })
+          .click({ modifiers: ["Control"] });
       await entry.click({ button: "right" });
       await page
-        .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+        .getByRole("menuitem", {
+          name: "選択項目をTrashへ移動",
+          exact: true,
+        })
         .click();
       await page
-        .getByRole("button", { name: "Trashへ移動する", exact: true })
+        .getByRole("button", {
+          name: "2項目をTrashへ移動する",
+          exact: true,
+        })
         .click();
-      await expect(entry).toHaveCount(0);
+      for (const target of paths)
+        await expect(
+          page.getByRole("treeitem", { name: target, exact: true }),
+        ).toHaveCount(0);
       await page.reload();
-      await expect(entry).toHaveCount(0);
+      for (const target of paths)
+        await expect(
+          page.getByRole("treeitem", { name: target, exact: true }),
+        ).toHaveCount(0);
     };
     await context.setOffline(true);
     try {
@@ -46,7 +64,10 @@ for (const changed of [false, true]) {
         await page
           .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
           .click();
-        await expect(entry).toBeVisible();
+        for (const target of paths)
+          await expect(
+            page.getByRole("treeitem", { name: target, exact: true }),
+          ).toBeVisible();
         await remove();
       } else {
         expect(
@@ -56,7 +77,7 @@ for (const changed of [false, true]) {
                 operationId: crypto.randomUUID(),
                 actor: "e2e",
                 client: "playwright",
-                path: `${path}/new.html`,
+                path: `${paths[1]}/new.html`,
                 content: "<p>new child must survive</p>",
               },
             })
@@ -70,26 +91,30 @@ for (const changed of [false, true]) {
         ).toBeVisible();
         await expect(
           page.getByText(
-            `${path} がサーバーで変わったため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
+            `${paths.join("、")} の対象がサーバーで変わったため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
             { exact: true },
           ),
         ).toBeVisible();
         expect(
-          (await request.get(`/api/v1/files?path=${path}/new.html`)).ok(),
+          (await request.get(`/api/v1/files?path=${paths[1]}/new.html`)).ok(),
         ).toBe(true);
       } else {
         await expect(
-          page.getByText("Trashへ移動しました。", { exact: true }),
+          page.getByText("2項目をTrashへ移動しました。", { exact: true }),
         ).toBeVisible();
         const tree = await (await request.get("/api/v1/tree")).json();
-        expect(tree.entries).not.toContainEqual(
-          expect.objectContaining({ path }),
-        );
+        for (const target of paths)
+          expect(tree.entries).not.toContainEqual(
+            expect.objectContaining({ path: target }),
+          );
       }
       await page
         .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
         .click();
-      await expect(entry).toBeVisible();
+      for (const target of paths)
+        await expect(
+          page.getByRole("treeitem", { name: target, exact: true }),
+        ).toBeVisible();
       if (changed)
         await expect(
           page.getByRole("treeitem", { name: "new.html", exact: true }),

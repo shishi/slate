@@ -1890,17 +1890,21 @@ export function createOfflineApi(
     const items: NonNullable<
       Parameters<SyncEngine["enqueue"]>[0]["trash"]
     >["items"] = [];
+    const replicas = await database.getAll("replica");
+    const directoriesOnly = requested.every(
+      (item) =>
+        replicas.find((entry) => entry.path === item.path)?.entryType ===
+        "directory",
+    );
     let size = 0;
     for (const item of requested) {
-      const replica = await database.get("replica", item.path);
+      const replica = replicas.find((entry) => entry.path === item.path);
       const symlink =
         replica?.entryType === "symlink" && replica.linkTarget !== undefined;
       const emptyDirectory =
         replica?.entryType === "directory" &&
-        requested.length === 1 &&
-        !(await database.getAll("replica")).some((entry) =>
-          entry.path.startsWith(`${item.path}/`),
-        );
+        directoriesOnly &&
+        !replicas.some((entry) => entry.path.startsWith(`${item.path}/`));
       if (
         !replica ||
         (replica.entryType !== "file" && !symlink && !emptyDirectory) ||
