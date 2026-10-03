@@ -18,6 +18,7 @@ import {
 } from "../../../../shared/vault-search";
 import { ApiError, NetworkError } from "../api/client";
 import type {
+  CreateFileRequest,
   DocumentLink,
   DocumentReferenceIndexResponse,
   DocumentReferencesResponse,
@@ -634,26 +635,45 @@ export class BrowserSyncTransport implements SyncTransport {
   ): Promise<SaveResult> {
     let result: OperationResult;
     try {
-      result = operation.createFile
-        ? await this.api.createFile({
+      result = operation.createDirectory
+        ? await this.api.createDirectory({
             operationId: operation.operationId,
-            ...operation.createFile,
+            ...operation.createDirectory,
             path: operation.path,
-            content: operation.content,
           })
-        : await this.api.saveText({
-            operationId: operation.operationId,
-            actor: "user",
-            client: "slate-web",
-            path: operation.path,
-            baseRevision: operation.baseRevision,
-            content: operation.content,
-            ...(operation.autoMerge !== undefined
-              ? { autoMerge: operation.autoMerge }
-              : {}),
-          });
+        : operation.createFile
+          ? await this.api.createFile({
+              operationId: operation.operationId,
+              ...operation.createFile,
+              path: operation.path,
+              content: operation.content,
+            })
+          : await this.api.saveText({
+              operationId: operation.operationId,
+              actor: "user",
+              client: "slate-web",
+              path: operation.path,
+              baseRevision: operation.baseRevision,
+              content: operation.content,
+              ...(operation.autoMerge !== undefined
+                ? { autoMerge: operation.autoMerge }
+                : {}),
+            });
     } catch (error) {
       if (!isConflict(error)) return transportFailure(error);
+      if (operation.createDirectory) {
+        try {
+          const tree = await this.api.getTree();
+          const entry = tree.entries.find(
+            (candidate) => candidate.path === operation.path,
+          );
+          if (entry?.type === "directory")
+            return { status: "saved", revision: "directory" };
+          return { status: "failed", kind: "protocol" };
+        } catch (readError) {
+          return transportFailure(readError);
+        }
+      }
       try {
         const server = await this.api.readFile(operation.path);
         if (
@@ -676,11 +696,16 @@ export class BrowserSyncTransport implements SyncTransport {
     }
     if (
       result.operationId !== operation.operationId ||
-      result.kind !== (operation.createFile ? "create_file" : "save") ||
+      result.kind !==
+        (operation.createDirectory
+          ? "create_directory"
+          : operation.createFile
+            ? "create_file"
+            : "save") ||
       result.path !== operation.path ||
       typeof result.revision !== "string" ||
       result.revision.length === 0 ||
-      typeof result.content !== "string"
+      (!operation.createDirectory && typeof result.content !== "string")
     ) {
       return { status: "failed", kind: "protocol" };
     }
@@ -1514,6 +1539,54 @@ export function createOfflineApi(
   };
   const uploadFile = remote.uploadFile;
   const uploadFiles = remote.uploadFiles;
+  const queueOfflineCreation = async (
+    request: CreateFileRequest,
+    directory: boolean,
+  ): Promise<OperationResult & { queued: true }> => {
+    if (!isActive()) throw new Error("sync_stopped");
+    const segments = request.path.split("/");
+    if (
+      segments.some(
+        (segment) =>
+          !segment ||
+          segment === "." ||
+          segment === ".." ||
+          /[. ]$/.test(segment) ||
+          /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(segment),
+      ) ||
+      /[\\<>:"|?*]/.test(request.path) ||
+      [...request.path].some(
+        (character) =>
+          character.charCodeAt(0) <= 0x1f || character.charCodeAt(0) === 0x7f,
+      ) ||
+      (!directory && !/\.(md|markdown|html|htm)$/i.test(request.path))
+    )
+      throw new Error("invalid_vault_path");
+    const parent = segments.slice(0, -1).join("/");
+    if (
+      parent &&
+      (await database.get("replica", parent))?.entryType !== "directory"
+    )
+      throw new Error("offline_parent_unavailable");
+    const audit = { actor: request.actor, client: request.client };
+    const operation = await engine.enqueue({
+      operationId: request.operationId,
+      path: request.path,
+      baseRevision: `${directory ? "local-directory" : "local-create"}:${request.operationId}`,
+      content: directory ? "" : (request.content ?? ""),
+      ...(directory ? { createDirectory: audit } : { createFile: audit }),
+    });
+    return {
+      operationId: operation.operationId,
+      kind: directory ? "create_directory" : "create_file",
+      path: operation.path,
+      revision: operation.baseRevision,
+      ...(directory ? {} : { content: operation.content }),
+      replayed: false,
+      warnings: [],
+      queued: true,
+    };
+  };
   return {
     ...remote,
     getRunOrigin: remote.getRunOrigin
@@ -1822,49 +1895,7 @@ export function createOfflineApi(
         return await remote.createFile(request);
       } catch (error) {
         if (!(error instanceof NetworkError)) throw error;
-        if (!isActive()) throw new Error("sync_stopped");
-        const segments = request.path.split("/");
-        if (
-          segments.some(
-            (segment) =>
-              !segment ||
-              segment === "." ||
-              segment === ".." ||
-              /[. ]$/.test(segment) ||
-              /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(segment),
-          ) ||
-          /[\\<>:"|?*]/.test(request.path) ||
-          [...request.path].some(
-            (character) =>
-              character.charCodeAt(0) <= 0x1f ||
-              character.charCodeAt(0) === 0x7f,
-          ) ||
-          !/\.(md|markdown|html|htm)$/i.test(request.path)
-        )
-          throw new Error("invalid_vault_path");
-        const parent = segments.slice(0, -1).join("/");
-        if (parent) {
-          const entry = await database.get("replica", parent);
-          if (entry?.entryType !== "directory")
-            throw new Error("offline_parent_unavailable");
-        }
-        const operation = await engine.enqueue({
-          operationId: request.operationId,
-          path: request.path,
-          baseRevision: `local-create:${request.operationId}`,
-          content: request.content ?? "",
-          createFile: { actor: request.actor, client: request.client },
-        });
-        return {
-          operationId: operation.operationId,
-          kind: "create_file",
-          path: operation.path,
-          revision: operation.baseRevision,
-          content: operation.content,
-          replayed: false,
-          warnings: [],
-          queued: true,
-        };
+        return queueOfflineCreation(request, false);
       }
     },
     uploadFile: uploadFile
@@ -1881,7 +1912,12 @@ export function createOfflineApi(
       : undefined,
     createDirectory: async (request) => {
       await reconcileMutationIntents();
-      return remote.createDirectory(request);
+      try {
+        return await remote.createDirectory(request);
+      } catch (error) {
+        if (!(error instanceof NetworkError)) throw error;
+        return queueOfflineCreation(request, true);
+      }
     },
     duplicateEntry: async (request) => {
       await reconcileMutationIntents();
@@ -1960,7 +1996,10 @@ export function createOfflineApi(
             .map((conflict) => conflict.path);
           deletedPaths.push(
             ...(await database.getAll("pendingOperations"))
-              .filter((operation) => operation.createFile)
+              .filter(
+                (operation) =>
+                  operation.createFile || operation.createDirectory,
+              )
               .map((operation) => operation.path),
           );
           const remotePaths = new Set(

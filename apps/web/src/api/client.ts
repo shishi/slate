@@ -218,7 +218,14 @@ export const browserApi: BrowserApi = {
     return unwrap({ data, status: response.status }, 200);
   },
   createDirectory: async (request) =>
-    unwrap(await postApiV1OperationsCreateDirectory(request, sameOrigin), 200),
+    unwrap(
+      await postApiV1OperationsCreateDirectory(
+        request,
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
   moveEntry: async (request) =>
     unwrap(
       await postApiV1OperationsMove(request, sameOrigin, networkFetch),

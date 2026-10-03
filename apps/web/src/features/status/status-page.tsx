@@ -87,7 +87,7 @@ const available: readonly Capability[] = [
   {
     label: "basic offline replica/sync",
     description:
-      "基本的なオフライン複製と同期。初期複製はメタデータ、テキストとHTML、画像とPDF、その他バイナリーの順。保持した共通旧版でテキストを自動統合。Markdown・HTMLの新規作成、編集、再読込、再接続同期に対応。同名テキストとの競合は両版を保持する",
+      "基本的なオフライン複製と同期。初期複製はメタデータ、テキストとHTML、画像とPDF、その他バイナリーの順。保持した共通旧版でテキストを自動統合。ディレクトリーとMarkdown・HTMLの作成、編集、再読込、再接続同期に対応。同名テキストとの競合は両版を保持する",
   },
   {
     label: "conflict preservation",
@@ -275,8 +275,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "full offline mutations",
-    description:
-      "オフラインでのディレクトリー作成、移動、改名、複製、Trash、添付",
+    description: "オフラインでの移動、改名、複製、Trash、添付",
   },
   {
     label: "multi-device merge",

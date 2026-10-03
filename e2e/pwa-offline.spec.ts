@@ -6,9 +6,10 @@ for (const collision of [false, true]) {
     page,
     request,
   }) => {
-    const path = collision
-      ? "offline-created-collision.html"
-      : "offline-created-new.html";
+    const folder = collision
+      ? "offline-created-collision"
+      : "offline-created-new";
+    const path = `${folder}/new.html`;
     const localContent = "<p>created and edited without a network</p>";
     await page.goto("/");
     await expect(
@@ -28,6 +29,18 @@ for (const collision of [false, true]) {
       await explorer.focus();
       await explorer.press("Shift+F10");
       await page
+        .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+        .click();
+      await page
+        .getByRole("textbox", { name: "新しいディレクトリのパス" })
+        .fill(folder);
+      await page.getByRole("button", { name: "作成", exact: true }).click();
+      await expect(
+        page.getByRole("dialog", { name: "ディレクトリを作成", exact: true }),
+      ).toBeHidden();
+      await explorer.focus();
+      await explorer.press("Shift+F10");
+      await page
         .getByRole("menuitem", { name: "ファイルを作成", exact: true })
         .click();
       await page
@@ -38,7 +51,11 @@ for (const collision of [false, true]) {
         page.getByRole("dialog", { name: "ファイルを作成", exact: true }),
       ).toBeHidden();
       await page
-        .getByRole("treeitem", { name: path, exact: true })
+        .getByRole("treeitem", { name: folder, exact: true })
+        .press("ArrowRight");
+      await page
+        .getByRole("treeitem", { name: folder, exact: true })
+        .getByRole("treeitem", { name: /^new\.html(?:$|（)/ })
         .press("Enter");
       await page.getByRole("button", { name: "編集", exact: true }).click();
       const editor = page.getByRole("textbox", { name: "ソースエディター" });
@@ -82,10 +99,24 @@ for (const collision of [false, true]) {
         .toBe(true);
       await page.reload();
       await expect(
-        page.getByRole("treeitem", { name: path, exact: true }),
+        page
+          .getByRole("treeitem", { name: folder, exact: true })
+          .getByRole("treeitem", { name: /^new\.html(?:$|（)/ }),
       ).toBeVisible();
       await expect(editor).toContainText(localContent);
       if (collision) {
+        const directory = await request.post(
+          "/api/v1/operations/create-directory",
+          {
+            data: {
+              operationId: crypto.randomUUID(),
+              actor: "e2e",
+              client: "playwright",
+              path: folder,
+            },
+          },
+        );
+        expect(directory.ok()).toBe(true);
         const created = await request.post("/api/v1/operations/create-file", {
           data: {
             operationId: crypto.randomUUID(),
@@ -115,7 +146,7 @@ for (const collision of [false, true]) {
         await page
           .getByRole("button", { name: "編集内容をダウンロード", exact: true })
           .click();
-        expect((await download).suggestedFilename()).toBe(path);
+        expect((await download).suggestedFilename()).toBe("new.html");
         expect(
           (await (await request.get(`/api/v1/files?path=${path}`)).json())
             .content,

@@ -5,7 +5,10 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { mergeText } from "../../../../shared/text-merge";
 import { ApiError, browserApi, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
-import { registerDraftMutationClaim } from "../storage/browser-mutation";
+import {
+  registerDraftMutationClaim,
+  registerPendingMutationClaim,
+} from "../storage/browser-mutation";
 import {
   deleteSlateDatabase,
   openSlateDatabase,
@@ -114,6 +117,175 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("recovers interrupted offline creation claims into visible file and directory entries", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const audit = { actor: "user", client: "slate-web" };
+    await registerPendingMutationClaim(database, {
+      operationId: "interrupted-directory",
+      path: "recovered",
+      baseRevision: "local-directory:interrupted-directory",
+      content: "",
+      createdAt: 1,
+      createDirectory: audit,
+    });
+    await registerPendingMutationClaim(database, {
+      operationId: "interrupted-note",
+      path: "recovered/note.md",
+      baseRevision: "local-create:interrupted-note",
+      content: "recovered content",
+      createdAt: 2,
+      createFile: audit,
+    });
+    const remote = {
+      getTree: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    await engine.initialize();
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    expect((await api.getTree()).entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: "recovered", type: "directory" }),
+        expect.objectContaining({ path: "recovered/note.md", type: "file" }),
+      ]),
+    );
+    expect(vault.files.has("recovered")).toBe(false);
+    expect(
+      new TextDecoder().decode(await vault.read("recovered/note.md")),
+    ).toBe("recovered content");
+  });
+
+  test("creates offline directories before their children after reload and never stores directory bytes", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let online = false;
+    const createdPaths: string[] = [];
+    const remote = {
+      getTree: async () => {
+        if (!online) throw new NetworkError(new TypeError("offline"));
+        return { entries: [] };
+      },
+      createDirectory: async (
+        request: Parameters<BrowserApi["createDirectory"]>[0],
+      ) => {
+        if (!online) throw new NetworkError(new TypeError("offline"));
+        if (request.path.includes("/"))
+          expect(createdPaths).toContain("offline-folder");
+        createdPaths.push(request.path);
+        return {
+          operationId: request.operationId,
+          kind: "create_directory",
+          path: request.path,
+          revision: "directory-1",
+          replayed: false,
+          warnings: [],
+        };
+      },
+      createFile: async (request: Parameters<BrowserApi["createFile"]>[0]) => {
+        if (!online) throw new NetworkError(new TypeError("offline"));
+        expect(createdPaths).toEqual([
+          "offline-folder",
+          "offline-folder/nested",
+        ]);
+        createdPaths.push(request.path);
+        return {
+          operationId: request.operationId,
+          kind: "create_file",
+          path: request.path,
+          revision: "file-1",
+          content: request.content ?? "",
+          replayed: false,
+          warnings: [],
+        };
+      },
+    } as unknown as BrowserApi;
+    let engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    let api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await expect(
+      api.createDirectory({
+        operationId: "offline-dir",
+        actor: "user",
+        client: "slate-web",
+        path: "offline-folder",
+      }),
+    ).resolves.toMatchObject({ queued: true });
+    await api.createDirectory({
+      operationId: "offline-nested",
+      actor: "user",
+      client: "slate-web",
+      path: "offline-folder/nested",
+    });
+    await api.createFile({
+      operationId: "offline-child",
+      actor: "user",
+      client: "slate-web",
+      path: "offline-folder/nested/note.md",
+      content: "child note",
+    });
+    expect((await api.getTree()).entries).toContainEqual(
+      expect.objectContaining({ path: "offline-folder", type: "directory" }),
+    );
+    await engine.stop();
+    database.close();
+    database = await openSlateDatabase(databaseName);
+    engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await engine.initialize();
+    expect(vault.files.has("offline-folder")).toBe(false);
+    expect(vault.files.has("offline-folder/nested")).toBe(false);
+    expect((await api.getTree()).entries).toHaveLength(3);
+    online = true;
+    await engine.synchronize();
+    expect(createdPaths).toEqual([
+      "offline-folder",
+      "offline-folder/nested",
+      "offline-folder/nested/note.md",
+    ]);
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(await database.get("replica", "offline-folder")).toMatchObject({
+      kind: "metadata",
+      entryType: "directory",
+      synced: true,
+    });
+    expect(vault.files.has("offline-folder")).toBe(false);
+    expect(vault.files.has("offline-folder/nested")).toBe(false);
+  });
+
   test("keeps a new offline file and its edits through reload, then creates before saving on reconnect", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

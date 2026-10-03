@@ -207,7 +207,7 @@ export type BrowserApi = {
   }) => Promise<OperationResult>;
   createDirectory: (
     request: CreateDirectoryRequest,
-  ) => Promise<OperationResult>;
+  ) => Promise<OperationResult & { queued?: boolean }>;
   moveEntry: (request: MoveEntryRequest) => Promise<OperationResult>;
   previewMove: (request: MovePreviewRequest) => Promise<MovePreviewResponse>;
   moveEntries: (request: BatchMoveRequest) => Promise<OperationResult>;
@@ -2849,12 +2849,18 @@ export function App({
             ...requestAudit,
             path: operationPath,
           });
-          setUndoableOperation({
-            kind: "file",
-            operationId: result.operationId,
-            action: "作成",
-            path: result.path,
-          });
+          if (result.queued) {
+            setNotice(
+              "ディレクトリーをこの端末に作成しました。再接続後に同期します。",
+            );
+            setUndoableOperation(null);
+          } else
+            setUndoableOperation({
+              kind: "file",
+              operationId: result.operationId,
+              action: "作成",
+              path: result.path,
+            });
           break;
         }
         case "move":

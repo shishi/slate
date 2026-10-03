@@ -32,6 +32,7 @@ export type PendingOperationRecord = {
   autoMerge?: boolean;
   confirmationRequired?: boolean;
   createFile?: { actor: string; client: string };
+  createDirectory?: { actor: string; client: string };
   /** Frozen server revision for a save based on an offline-created file. */
   resolvedBaseRevision?: string;
 };

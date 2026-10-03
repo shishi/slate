@@ -198,14 +198,38 @@ function initialPriority(entry: RemoteEntry): number {
 }
 
 function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
-  if (left.path === right.path && left.baseRevision === right.baseRevision) {
-    if (left.createFile && !right.createFile) return -1;
-    if (right.createFile && !left.createFile) return 1;
+  const leftPhase = left.createDirectory ? 0 : left.createFile ? 1 : 2;
+  const rightPhase = right.createDirectory ? 0 : right.createFile ? 1 : 2;
+  if (leftPhase !== rightPhase) return leftPhase - rightPhase;
+  if (left.createDirectory && right.createDirectory) {
+    const depthDifference =
+      left.path.split("/").length - right.path.split("/").length;
+    if (depthDifference !== 0) return depthDifference;
   }
   return (
     left.createdAt - right.createdAt ||
     left.operationId.localeCompare(right.operationId)
   );
+}
+
+function creationReplica(operation: SyncOperation): ReplicaRecord {
+  return {
+    path: operation.path,
+    kind: operation.createDirectory
+      ? "metadata"
+      : /\.html?$/i.test(operation.path)
+        ? "html"
+        : "text",
+    revision: operation.baseRevision,
+    size: encoder.encode(operation.content).byteLength,
+    synced: false,
+    lastAccessed: Date.now(),
+    onlineOnly: false,
+    entryType: operation.createDirectory ? "directory" : "file",
+    hidden: operation.path
+      .split("/")
+      .some((segment) => segment.startsWith(".")),
+  };
 }
 
 function operationOutcomeKey(
@@ -294,6 +318,8 @@ function isSameOperationIdentity(
       left.content === right.content &&
       left.createFile?.actor === right.createFile?.actor &&
       left.createFile?.client === right.createFile?.client &&
+      left.createDirectory?.actor === right.createDirectory?.actor &&
+      left.createDirectory?.client === right.createDirectory?.client &&
       (left.autoMerge === true) === (right.autoMerge === true) &&
       left.createdAt === right.createdAt,
   );
@@ -329,6 +355,15 @@ async function operationIdentityFingerprint(
             "createFile",
             operation.createFile.actor,
             operation.createFile.client,
+          ],
+        ]
+      : []),
+    ...(operation.createDirectory
+      ? [
+          [
+            "createDirectory",
+            operation.createDirectory.actor,
+            operation.createDirectory.client,
           ],
         ]
       : []),
@@ -460,6 +495,13 @@ export class SyncEngine {
     );
     const drafts = await this.#database.getAll("drafts");
     for (const operation of pending) {
+      if (
+        (operation.createFile || operation.createDirectory) &&
+        !(await this.#database.get("replica", operation.path))
+      ) {
+        await this.#database.put("replica", creationReplica(operation));
+      }
+      if (operation.createDirectory) continue;
       await this.#vault.write(
         operation.path,
         encoder.encode(operation.content),
@@ -509,9 +551,13 @@ export class SyncEngine {
       ...(input.autoMerge !== undefined ? { autoMerge: input.autoMerge } : {}),
       confirmationRequired: input.confirmationRequired,
       ...(input.createFile ? { createFile: input.createFile } : {}),
+      ...(input.createDirectory
+        ? { createDirectory: input.createDirectory }
+        : {}),
     });
     return this.#mutationGate.runExclusive(async () => {
-      if (input.createFile && this.#stopped) throw new Error("sync_stopped");
+      if ((input.createFile || input.createDirectory) && this.#stopped)
+        throw new Error("sync_stopped");
       const claim = await readMutationClaim(
         this.#database,
         registered.claimId,
@@ -527,39 +573,29 @@ export class SyncEngine {
         ...claim.payload,
         path: claim.effectivePath,
       };
-      if (operation.createFile) {
+      if (operation.createFile || operation.createDirectory) {
         const existing = await this.#database.get("replica", operation.path);
         if (existing) {
           await consumeMutationClaim(this.#database, claim);
           throw new Error("vault_path_already_exists");
         }
-        const bytes = encoder.encode(operation.content);
         const transaction = this.#database.transaction(
           ["replica", "pendingOperations"],
           "readwrite",
         );
-        await transaction.objectStore("replica").put({
-          path: operation.path,
-          kind: /\.html?$/i.test(operation.path) ? "html" : "text",
-          revision: operation.baseRevision,
-          size: bytes.byteLength,
-          synced: false,
-          lastAccessed: Date.now(),
-          onlineOnly: false,
-          entryType: "file",
-          hidden: operation.path
-            .split("/")
-            .some((segment) => segment.startsWith(".")),
-        });
+        await transaction
+          .objectStore("replica")
+          .put(creationReplica(operation));
         await transaction.objectStore("pendingOperations").put(operation);
         await transaction.done;
       } else {
         await this.#database.put("pendingOperations", operation);
       }
-      await this.#vault.write(
-        operation.path,
-        encoder.encode(operation.content),
-      );
+      if (!operation.createDirectory)
+        await this.#vault.write(
+          operation.path,
+          encoder.encode(operation.content),
+        );
       const pendingCount = await this.#database.count("pendingOperations");
       this.#update({ pendingCount, status: "offline" });
       const intent = claim.moveIntentId
@@ -948,7 +984,8 @@ export class SyncEngine {
             currentPending,
           );
           if (!sameOperation) return false;
-          await this.#vault.write(operation.path, canonicalBytes);
+          if (!operation.createDirectory)
+            await this.#vault.write(operation.path, canonicalBytes);
           const transaction = this.#database.transaction(
             ["replica", "pendingOperations", "settings"],
             "readwrite",
@@ -958,7 +995,11 @@ export class SyncEngine {
           const requests: Array<PromiseLike<unknown>> = [
             transaction.objectStore("replica").put({
               path: operation.path,
-              kind: current?.kind === "html" ? "html" : "text",
+              kind: operation.createDirectory
+                ? "metadata"
+                : current?.kind === "html"
+                  ? "html"
+                  : "text",
               revision: result.revision,
               size: canonicalBytes.byteLength,
               synced: true,
