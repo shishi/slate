@@ -136,6 +136,7 @@ import type {
   RecoveredStaleDocument,
   SyncServices,
 } from "./sync/sync-provider";
+import { ja } from "./ui/ja";
 
 export type BrowserApi = {
   getRunOrigin?: () => Promise<string | null>;
@@ -283,16 +284,16 @@ type UndoableOperation =
       kind: "file";
       operationId: string;
       action:
-        | "作成"
-        | "複製"
-        | "一括コピー"
-        | "アップロード"
-        | "Trashへの移動"
-        | "一括Trash"
-        | "一括置換"
-        | "属性の一括変換"
-        | "一括リンク修復"
-        | "復元";
+        | typeof ja.app.create
+        | typeof ja.explorer.duplicate
+        | typeof ja.app.copyBatch
+        | typeof ja.app.upload
+        | typeof ja.app.trashAction
+        | typeof ja.app.trashBatch
+        | typeof ja.app.replaceBatch
+        | typeof ja.app.convertBatch
+        | typeof ja.app.repairBatch
+        | typeof ja.app.restore;
       path: string;
       paths?: string[];
       queued?: boolean;
@@ -502,35 +503,35 @@ function downloadFile(path: string, content?: string | Uint8Array): void {
 function operationTitle(operation: FileTreeOperation): string {
   switch (operation.kind) {
     case "create_file":
-      return "ファイルを作成";
+      return ja.explorer.createFile;
     case "create_directory":
-      return "ディレクトリを作成";
+      return ja.explorer.createDirectory;
     case "upload":
-      return "ファイルをアップロード";
+      return ja.explorer.upload;
     case "move":
-      return "名前変更・移動";
+      return ja.explorer.renameMove;
     case "duplicate":
-      return "複製";
+      return ja.explorer.duplicate;
     case "cut":
-      return "切り取り";
+      return ja.explorer.cut;
     case "copy":
-      return "コピー";
+      return ja.explorer.copy;
     case "paste":
-      return "貼り付け";
+      return ja.explorer.paste;
     case "trash":
-      return "Trashへの移動を確認";
+      return ja.app.confirmTrash;
     case "copy_path":
-      return "パスをコピー";
+      return ja.explorer.copyPath;
     case "copy_internal_link":
-      return "内部リンクをコピー";
+      return ja.explorer.copyLink;
     case "download":
-      return "ダウンロード";
+      return ja.common.download;
     case "batch_move":
-      return `${operation.sourcePaths.length}項目を移動`;
+      return ja.app.moveItems(operation.sourcePaths.length);
     case "batch_trash":
-      return `${operation.paths.length}項目のTrashへの移動を確認`;
+      return ja.app.confirmTrashItems(operation.paths.length);
     case "batch_download":
-      return `${operation.paths.length}項目をダウンロード`;
+      return ja.app.downloadItems(operation.paths.length);
   }
 }
 
@@ -593,10 +594,7 @@ function toOpenDocument(
       readOnly: false,
       queuedOperationId: file.queuedOperationId,
       baselineValue: file.baselineValue,
-      warning:
-        file.warning === "large_file"
-          ? "大きなファイルです。編集時の負荷に注意してください。"
-          : undefined,
+      warning: file.warning === "large_file" ? ja.app.largeFile : undefined,
     };
   }
   return {
@@ -613,10 +611,10 @@ function toOpenDocument(
       file.kind === "symlink"
         ? undefined
         : file.reason === "file_too_large"
-          ? "ファイルが大きすぎるため読み取り専用です。"
+          ? ja.app.readOnlyLarge
           : viewerFor(file.mediaType)
             ? undefined
-            : "このファイル形式はソース編集できません。",
+            : ja.app.unsupportedEditing,
   };
 }
 
@@ -970,7 +968,7 @@ export function App({
         setDocumentReferences(next);
       } catch {
         if (request !== referencesRequestRef.current) return;
-        setReferencesError("リンク関係を読み込めませんでした。");
+        setReferencesError(ja.app.loadReferencesFailed);
       } finally {
         if (request === referencesRequestRef.current) {
           setReferencesLoading(false);
@@ -1040,7 +1038,7 @@ export function App({
         }
       })
       .catch(() => {
-        if (active) setError("Vaultを読み込めませんでした。");
+        if (active) setError(ja.app.loadVaultFailed);
       })
       .finally(() => {
         if (active) setTreeLoading(false);
@@ -1054,7 +1052,7 @@ export function App({
         }
       })
       .catch(() => {
-        if (active) setScanError("スキャン状態を確認できませんでした。");
+        if (active) setScanError(ja.app.scanStatusFailed);
       });
     return () => {
       active = false;
@@ -1068,7 +1066,7 @@ export function App({
     initialScanRequestedRef.current = true;
     if (scanStatus !== "running") {
       void refreshScan().catch(() => {
-        setScanError("スキャン状態を更新できませんでした。");
+        setScanError(ja.app.refreshScanFailed);
       });
       return;
     }
@@ -1086,7 +1084,7 @@ export function App({
           })
           .catch(() => {
             if (!active) return;
-            setScanError("スキャン状態を更新できませんでした。");
+            setScanError(ja.app.refreshScanFailed);
             schedule();
           });
       }, 1_000);
@@ -1216,10 +1214,7 @@ export function App({
   const confirmedTrash = sync?.state?.confirmedTrash;
   const rejectedTrash = sync?.state?.rejectedTrash;
   useEffect(() => {
-    if (rejectedTrash)
-      setNotice(
-        `${rejectedTrash.paths.join("、")} の確認した版とサーバーの状態が一致しないため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
-      );
+    if (rejectedTrash) setNotice(ja.app.rejectedTrash(rejectedTrash.paths));
   }, [rejectedTrash]);
   const trashConflictIds = sync?.state?.conflicts
     .filter((conflict) => conflict.trash)
@@ -1233,7 +1228,7 @@ export function App({
         if (active) setTree(nextTree);
       },
       () => {
-        if (active) setError("Trashの競合後に一覧を更新できませんでした。");
+        if (active) setError(ja.app.trashConflictRefreshFailed);
       },
     );
     return () => {
@@ -1245,14 +1240,14 @@ export function App({
     setUndoableOperation({
       kind: "file",
       operationId: confirmedTrash.operationId,
-      action: confirmedTrash.batch ? "一括Trash" : "Trashへの移動",
+      action: confirmedTrash.batch ? ja.app.trashBatch : ja.app.trashAction,
       path: confirmedTrash.paths.join("、"),
       paths: confirmedTrash.paths,
     });
     setNotice(
       confirmedTrash.batch
-        ? `${confirmedTrash.paths.length}項目をTrashへ移動しました。`
-        : "Trashへ移動しました。",
+        ? ja.app.trashedItems(confirmedTrash.paths.length)
+        : ja.app.trashed,
     );
   }, [confirmedTrash]);
   useEffect(() => {
@@ -1260,7 +1255,7 @@ export function App({
       setUndoableOperation({
         kind: "file",
         operationId: pendingTrash.operationId,
-        action: pendingTrash.batch ? "一括Trash" : "Trashへの移動",
+        action: pendingTrash.batch ? ja.app.trashBatch : ja.app.trashAction,
         path: pendingTrash.paths.join("、"),
         paths: pendingTrash.paths,
         queued: true,
@@ -1278,12 +1273,12 @@ export function App({
     setUndoableOperation({
       kind: "file",
       operationId: confirmedUploadBatch.operationId,
-      action: "アップロード",
-      path: `${parentPath || "Vaultルート"} の${confirmedUploadBatch.paths.length}件`,
+      action: ja.app.upload,
+      path: ja.app.uploadTarget(parentPath, confirmedUploadBatch.paths.length),
       paths: confirmedUploadBatch.paths,
     });
     setNotice(
-      `${parentPath ? `${parentPath} に` : "Vaultルートへ"}${confirmedUploadBatch.paths.length}件のファイルをアップロードしました。`,
+      ja.app.uploadedFiles(parentPath, confirmedUploadBatch.paths.length),
     );
   }, [confirmedUploadBatch]);
   useEffect(() => {
@@ -1369,17 +1364,15 @@ export function App({
         Object.keys(recoveryBusy).length > 0 ||
         operationSubmittingRef.current
       )
-        return "ファイルの操作中のため、編集権を引き渡せませんでした。";
+        return ja.app.ownershipOperationBusy;
       if (
         sync?.state?.conflicts.some(
           (conflict) => conflict.path === currentDocumentRef.current?.path,
         )
       )
-        return "競合を解消してから編集権を引き渡してください。";
+        return ja.app.ownershipConflict;
       const result = await flushDocument();
-      return result.status === "synced"
-        ? null
-        : "保存できないため、編集権を引き渡せませんでした。";
+      return result.status === "synced" ? null : ja.workspace.handoffFailed;
     },
   };
   useLayoutEffect(() => {
@@ -1411,11 +1404,11 @@ export function App({
 
   const historyBlockedReason =
     document && !document.readOnly && !documentEditable
-      ? "このタブには編集権がありません。"
+      ? ja.app.noOwnership
       : fileLoading || historyBusy
-        ? "ファイルの操作が完了するまでお待ちください。"
+        ? ja.app.operationBusy
         : sync?.state?.status === "offline" || !navigator.onLine
-          ? "オフラインではファイルを変更する操作を実行できません。"
+          ? ja.app.operationOffline
           : (document && !document.readOnly && autosave.status !== "synced") ||
               (sync?.state?.pendingCount ?? 0) > 0 ||
               (sync?.state?.conflicts.length ?? 0) > 0 ||
@@ -1423,7 +1416,7 @@ export function App({
               sync?.draftStatus === "draft_error" ||
               sync?.draftStatus === "stale_path_error" ||
               sync?.draftStatus === "quota_error"
-            ? "編集を保存し、競合を解消してから操作してください。"
+            ? ja.app.operationPending
             : null;
   const historyStateRef = useRef({
     blockedReason: historyBlockedReason,
@@ -1501,7 +1494,7 @@ export function App({
           error.message === "history_refresh_failed"
         ) {
           setHistoryRefresh((value) => value + 1);
-          return "サーバーの操作は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。";
+          return ja.app.operationRefreshFailed;
         }
         throw error;
       }
@@ -1512,13 +1505,13 @@ export function App({
         if (file.revision !== result.revision)
           throw new Error("history_current_revision_changed");
       } catch {
-        return "サーバーの操作は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。";
+        return ja.app.operationRefreshFailed;
       }
       if (
         generation !== documentGenerationRef.current ||
         !isSameDocumentIdentity(currentDocumentRef.current, identity)
       ) {
-        return "サーバーの操作は完了しました。操作中の編集を保持しています。現在の内容を確認してください。";
+        return ja.app.operationEditsRetained;
       }
       const next = toOpenDocument(result.path, file);
       currentDocumentRef.current = next;
@@ -1532,7 +1525,10 @@ export function App({
   };
 
   const applyTextBatch = async (
-    action: "一括置換" | "一括リンク修復" | "属性の一括変換",
+    action:
+      | typeof ja.app.replaceBatch
+      | typeof ja.app.repairBatch
+      | typeof ja.app.convertBatch,
     mutate: () => Promise<OperationResult>,
   ): Promise<string | undefined> => {
     if (
@@ -1559,12 +1555,10 @@ export function App({
       try {
         await refreshTree();
       } catch {
-        return `${action}は完了しましたが、Explorerを更新できませんでした。接続を確認して再読込してください。`;
+        return ja.app.batchExplorerFailed(action);
       }
       if (result.warnings.includes("invalid_frontmatter"))
-        setNotice(
-          `${action}は完了しました。YAMLが不正なファイルの管理日時は更新していません。`,
-        );
+        setNotice(ja.app.batchInvalidYaml(action));
       const updated = result.savedEntries?.find(
         (entry) => entry.path === current?.path,
       );
@@ -1574,12 +1568,12 @@ export function App({
           if (file.revision !== updated.revision)
             throw new Error("history_current_revision_changed");
           if (!isSameDocumentIdentity(currentDocumentRef.current, identity))
-            return `${action}は完了しました。操作中の編集を保持しています。現在の内容を確認してください。`;
+            return ja.app.batchEditsRetained(action);
           const next = toOpenDocument(current.path, file);
           currentDocumentRef.current = next;
           setDocument(next);
         } catch {
-          return `${action}は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。`;
+          return ja.app.batchRefreshFailed(action);
         }
       }
     } finally {
@@ -1590,7 +1584,7 @@ export function App({
   };
 
   const replaceVaultTexts = (items: BatchSaveTextRequest["items"]) =>
-    applyTextBatch("一括置換", () => {
+    applyTextBatch(ja.app.replaceBatch, () => {
       if (!api.replaceTexts) throw new Error("replacement_unavailable");
       return api.replaceTexts({ ...audit, operationId: operationId(), items });
     });
@@ -1601,31 +1595,25 @@ export function App({
     setReferencesError(null);
     if (!activeDocument.readOnly) {
       if (autosave.status === "error" || autosave.status === "conflict") {
-        setReferencesError(
-          "未解決の編集があるため、リンク関係を更新できません。",
-        );
+        setReferencesError(ja.app.referencesPending);
         return;
       }
       let flushed: Awaited<ReturnType<typeof flushDocument>>;
       try {
         flushed = await flushDocument();
       } catch {
-        setReferencesError(
-          "編集中のファイルを保存できないため、リンク関係を更新できません。",
-        );
+        setReferencesError(ja.app.referencesSaveFailed);
         return;
       }
       if (flushed.status !== "synced") {
-        setReferencesError(
-          "編集中のファイルを保存できないため、リンク関係を更新できません。",
-        );
+        setReferencesError(ja.app.referencesSaveFailed);
         return;
       }
     }
     try {
       await refreshScan();
     } catch {
-      setReferencesError("リンク関係を更新できませんでした。");
+      setReferencesError(ja.app.refreshReferencesFailed);
     }
   }, [autosave.status, flushDocument, refreshScan]);
 
@@ -1704,7 +1692,7 @@ export function App({
         attachmentBusyRef.current > 0 &&
         path !== currentDocumentRef.current?.path
       ) {
-        setNotice("添付処理中のため、ファイルを切り替えませんでした。");
+        setNotice(ja.app.switchAttachmentsBusy);
         return false;
       }
       const request = selectionRequestRef.current + 1;
@@ -1721,9 +1709,7 @@ export function App({
       try {
         if (document) {
           if (autosave.status === "conflict" || autosave.status === "error") {
-            setNotice(
-              "未解決の編集があるため、ファイルを切り替えませんでした。",
-            );
+            setNotice(ja.app.switchPending);
             return false;
           }
           await sync?.flushDrafts();
@@ -1735,9 +1721,7 @@ export function App({
             return false;
           }
           if (flushed.status === "error" || flushed.status === "conflict") {
-            setNotice(
-              "未解決の編集があるため、ファイルを切り替えませんでした。",
-            );
+            setNotice(ja.app.switchPending);
             return false;
           }
         }
@@ -1759,7 +1743,7 @@ export function App({
           attachmentBusyRef.current > 0 &&
           path !== currentDocumentRef.current?.path
         ) {
-          setNotice("添付処理中のため、ファイルを切り替えませんでした。");
+          setNotice(ja.app.switchAttachmentsBusy);
           return false;
         }
         const nextDocument = toOpenDocument(path, file);
@@ -1779,7 +1763,7 @@ export function App({
           request === selectionRequestRef.current &&
           generation === documentGenerationRef.current
         ) {
-          setError("ファイルを読み込めませんでした。");
+          setError(ja.app.readFileFailed);
         }
         return false;
       } finally {
@@ -1859,7 +1843,7 @@ export function App({
       .catch(() => {
         if (active) {
           setConflictServer(null);
-          setConflictError("サーバーの最新版を取得できませんでした。");
+          setConflictError(ja.app.readServerFailed);
         }
       })
       .finally(() => {
@@ -1926,11 +1910,9 @@ export function App({
         resolutionError.status === 409
       ) {
         setConflictReload((reload) => reload + 1);
-        setConflictError(
-          "再び競合しました。サーバーの最新版を再取得しています。",
-        );
+        setConflictError(ja.app.conflictAgain);
       } else {
-        setConflictError("ローカル版を保存できませんでした。");
+        setConflictError(ja.app.saveLocalFailed);
       }
     } finally {
       setConflictResolving(false);
@@ -1962,9 +1944,7 @@ export function App({
       autosave.resolveConflict(resolved);
       setConflictPanelClosed(true);
     } catch {
-      setConflictError(
-        "競合を解決できませんでした。もう一度選択してください。",
-      );
+      setConflictError(ja.app.resolveFailed);
     } finally {
       setConflictResolving(false);
     }
@@ -1996,24 +1976,18 @@ export function App({
     const activeDocument = currentDocumentRef.current;
     if (activeDocument && !activeDocument.readOnly) {
       if (autosave.status === "error" || autosave.status === "conflict") {
-        setNotice(
-          "未解決の編集があるため、未参照アセットの再確認を中止しました。",
-        );
+        setNotice(ja.app.orphanPending);
         return null;
       }
       const flushed = await autosave.flush();
       if (flushed.status === "error" || flushed.status === "conflict") {
-        setNotice(
-          "編集中のファイルを保存できないため、未参照アセットの再確認を中止しました。",
-        );
+        setNotice(ja.app.orphanSaveFailed);
         return null;
       }
     }
     const refreshed = await refreshScan();
     if (!refreshed.orphanAnalysisComplete) {
-      setNotice(
-        "読み取れない参照元があるため、未参照かどうかを確認できませんでした。",
-      );
+      setNotice(ja.app.orphanUnreadable);
       return null;
     }
     return refreshed.orphanAssets.some((asset) => asset.path === path);
@@ -2026,17 +2000,13 @@ export function App({
       const stillOrphan = await revalidateOrphanCandidate(path);
       if (stillOrphan === null) return;
       if (!stillOrphan) {
-        setNotice(
-          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
-        );
+        setNotice(ja.app.orphanReferenced);
         return;
       }
       orphanTrashPathRef.current = path;
       showOperation({ kind: "trash", path }, trigger);
     } catch {
-      setScanError(
-        "最新の参照状態を確認できないため、Trashへの移動を中止しました。",
-      );
+      setScanError(ja.app.orphanScanFailed);
     } finally {
       setOrphanRefreshPath(null);
     }
@@ -2060,9 +2030,10 @@ export function App({
       setExplorerClipboard(nextOperation);
       setError(null);
       setNotice(
-        `${nextOperation.sourcePaths.join("、")} を${
-          nextOperation.kind === "cut" ? "切り取りました" : "コピーしました"
-        }。`,
+        ja.app.clipboardReady(
+          nextOperation.sourcePaths,
+          nextOperation.kind === "cut" ? ja.app.cutDone : ja.app.copyDone,
+        ),
       );
       return;
     }
@@ -2081,20 +2052,18 @@ export function App({
           : internalLink(nextOperation.path);
       setError(null);
       void copyText(text)
-        .then(() => setNotice(`${text} をコピーしました。`))
-        .catch(() => setError("クリップボードへコピーできませんでした。"));
+        .then(() => setNotice(ja.app.copiedText(text)))
+        .catch(() => setError(ja.app.clipboardFailed));
       return;
     }
     if (nextOperation.kind === "download") {
       downloadFile(nextOperation.path);
-      setNotice(`${nextOperation.path} のダウンロードを開始しました。`);
+      setNotice(ja.app.downloadStarted(nextOperation.path));
       return;
     }
     if (nextOperation.kind === "batch_download") {
       for (const path of nextOperation.paths) downloadFile(path);
-      setNotice(
-        `${nextOperation.paths.length}項目のダウンロードを開始しました。`,
-      );
+      setNotice(ja.app.downloadsStarted(nextOperation.paths.length));
       return;
     }
     orphanTrashPathRef.current = null;
@@ -2130,7 +2099,7 @@ export function App({
     preview: MovePreviewResponse,
   ): Promise<boolean> {
     if (attachmentBusyRef.current > 0) {
-      setNotice("添付処理中のため、移動を中止しました。");
+      setNotice(ja.app.moveAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -2144,18 +2113,18 @@ export function App({
         : autosave.revision;
       if (affectsDocument && !document?.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice("未解決の編集があるため、移動を中止しました。");
+          setNotice(ja.app.movePending);
           return false;
         }
         const flushed = await autosave.flush();
         if (flushed.status !== "synced") {
-          setNotice("保存できなかったため、移動を中止しました。");
+          setNotice(ja.app.moveSaveFailed);
           return false;
         }
         savedRevision = flushed.revision;
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice("添付処理中のため、移動を中止しました。");
+        setNotice(ja.app.moveAttachmentsBusy);
         return false;
       }
       const result = await api.moveEntry({
@@ -2202,9 +2171,7 @@ export function App({
               : current,
           );
         } catch {
-          setError(
-            "移動は完了しましたが、更新したファイルを再読込できませんでした。",
-          );
+          setError(ja.app.moveRefreshFailed);
         }
       }
       return true;
@@ -2216,11 +2183,10 @@ export function App({
   async function undoLastOperation(): Promise<void> {
     const undo = undoableOperation;
     if (!undo || undoBusy) return;
-    const operationLabel = undo.kind === "file" ? "ファイル操作" : "移動";
+    const operationLabel =
+      undo.kind === "file" ? ja.app.fileOperation : ja.app.move;
     if (attachmentBusyRef.current > 0 || fileMutationBusyRef.current > 0) {
-      setNotice(
-        `ファイル操作中のため、${operationLabel}を元に戻せませんでした。`,
-      );
+      setNotice(ja.app.undoBusy(operationLabel));
       return;
     }
 
@@ -2231,23 +2197,17 @@ export function App({
       const selected = currentDocumentRef.current;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(
-            `未解決の編集があるため、${operationLabel}を元に戻せませんでした。`,
-          );
+          setNotice(ja.app.undoPending(operationLabel));
           return;
         }
         const flushed = await autosave.flush();
         if (flushed.status !== "synced") {
-          setNotice(
-            `保存できなかったため、${operationLabel}を元に戻せませんでした。`,
-          );
+          setNotice(ja.app.undoSaveFailed(operationLabel));
           return;
         }
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice(
-          `添付処理中のため、${operationLabel}を元に戻せませんでした。`,
-        );
+        setNotice(ja.app.undoAttachmentsBusy(operationLabel));
         return;
       }
 
@@ -2262,7 +2222,7 @@ export function App({
 
       if (undo.kind === "file") {
         setUndoableOperation(null);
-        setNotice("ファイル操作を元に戻しました。");
+        setNotice(ja.app.undoneFile);
         try {
           const nextTree = await refreshTree();
           const existingFiles = nextTree.entries
@@ -2291,9 +2251,7 @@ export function App({
             setDocument(null);
           }
         } catch {
-          setError(
-            "ファイル操作は元に戻りましたが、Explorerを更新できませんでした。",
-          );
+          setError(ja.app.undoFileRefreshFailed);
         }
         return;
       }
@@ -2323,9 +2281,7 @@ export function App({
                 : current,
             );
           } catch {
-            setError(
-              "一括移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
-            );
+            setError(ja.app.undoBatchMoveRefreshFailed);
           }
         }
       } else {
@@ -2352,9 +2308,7 @@ export function App({
                   : current,
               );
             } catch {
-              setError(
-                "移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
-              );
+              setError(ja.app.undoMoveRefreshFailed);
             }
           } else if (isPathAtOrBelow(selected.path, undo.destinationPath)) {
             setDocument((current) =>
@@ -2373,11 +2327,11 @@ export function App({
         }
       }
       setUndoableOperation(null);
-      setNotice("移動を元に戻しました。");
+      setNotice(ja.app.undoneMove);
       try {
         await refreshTree();
       } catch {
-        setError("Explorerを更新できませんでした。");
+        setError(ja.app.refreshExplorerFailed);
       }
     } catch (operationError) {
       const operationCode =
@@ -2389,28 +2343,26 @@ export function App({
       if (operationCode === "batch_undo_partial") {
         const partialOperation =
           undo.kind === "batch"
-            ? "一括移動"
+            ? ja.app.moveBatch
             : undo.kind === "single"
-              ? "移動"
-              : undo.action === "一括Trash"
-                ? "一括Trash"
-                : undo.action === "一括コピー"
-                  ? "一括コピー"
-                  : undo.action === "アップロード"
-                    ? "アップロード"
-                    : "ファイル操作";
+              ? ja.app.move
+              : undo.action === ja.app.trashBatch
+                ? ja.app.trashBatch
+                : undo.action === ja.app.copyBatch
+                  ? ja.app.copyBatch
+                  : undo.action === ja.app.upload
+                    ? ja.app.upload
+                    : ja.app.fileOperation;
         const refreshed = await refreshAuthoritativeWorkspace();
         setUndoableOperation(null);
         setError(
           refreshed
-            ? `${partialOperation}のUndoが一部だけ完了しました。Explorerを更新したので対象を確認してください。`
-            : `${partialOperation}のUndoが一部だけ完了しました。Explorerを更新できなかったため、再読込して対象を確認してください。`,
+            ? ja.app.undoPartialRefreshed(partialOperation)
+            : ja.app.undoPartialRefreshFailed(partialOperation),
         );
         return;
       }
-      setError(
-        `${operationLabel}を元に戻せませんでした。操作後に対象が変更されていないか確認してください。`,
-      );
+      setError(ja.app.undoFailed(operationLabel));
     } finally {
       fileMutationBusyRef.current -= 1;
       setUndoBusy(false);
@@ -2422,7 +2374,7 @@ export function App({
     destinationPath: string,
   ): Promise<MovePreviewResponse | null> {
     if (attachmentBusyRef.current > 0) {
-      setNotice("添付処理中のため、移動を中止しました。");
+      setNotice(ja.app.moveAttachmentsBusy);
       return null;
     }
     fileMutationBusyRef.current += 1;
@@ -2433,18 +2385,18 @@ export function App({
         : autosave.revision;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice("未解決の編集があるため、移動を中止しました。");
+          setNotice(ja.app.movePending);
           return null;
         }
         const flushed = await autosave.flush();
         if (flushed.status !== "synced") {
-          setNotice("保存できなかったため、移動を中止しました。");
+          setNotice(ja.app.moveSaveFailed);
           return null;
         }
         savedRevision = flushed.revision;
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice("添付処理中のため、移動を中止しました。");
+        setNotice(ja.app.moveAttachmentsBusy);
         return null;
       }
       return await api.previewMove({
@@ -2462,7 +2414,7 @@ export function App({
     moves: BatchMovePreviewRequest["moves"],
   ): Promise<BatchMovePreviewResponse | null> {
     if (attachmentBusyRef.current > 0) {
-      setNotice("添付処理中のため、一括移動を中止しました。");
+      setNotice(ja.app.batchMoveAttachmentsBusy);
       return null;
     }
     fileMutationBusyRef.current += 1;
@@ -2473,18 +2425,18 @@ export function App({
         : autosave.revision;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice("未解決の編集があるため、一括移動を中止しました。");
+          setNotice(ja.app.batchMovePending);
           return null;
         }
         const flushed = await autosave.flush();
         if (flushed.status !== "synced") {
-          setNotice("保存できなかったため、一括移動を中止しました。");
+          setNotice(ja.app.batchMoveSaveFailed);
           return null;
         }
         savedRevision = flushed.revision;
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice("添付処理中のため、一括移動を中止しました。");
+        setNotice(ja.app.batchMoveAttachmentsBusy);
         return null;
       }
       return await api.previewMoveEntries({
@@ -2507,7 +2459,7 @@ export function App({
     preview: BatchMovePreviewResponse,
   ): Promise<boolean> {
     if (attachmentBusyRef.current > 0) {
-      setNotice("添付処理中のため、一括移動を中止しました。");
+      setNotice(ja.app.batchMoveAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -2549,9 +2501,7 @@ export function App({
           currentDocumentRef.current = nextDocument;
           setDocument(nextDocument);
         } catch {
-          setError(
-            "一括移動は完了しましたが、編集中のファイルを再読込できませんでした。",
-          );
+          setError(ja.app.batchMoveRefreshFailed);
         }
       }
       return true;
@@ -2569,7 +2519,7 @@ export function App({
     >,
   ): Promise<boolean> {
     if (attachmentBusyRef.current > 0) {
-      setNotice("添付処理中のため、コピーを中止しました。");
+      setNotice(ja.app.copyAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -2580,17 +2530,17 @@ export function App({
       );
       if (affectsDocument) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice("未解決の編集があるため、コピーを中止しました。");
+          setNotice(ja.app.copyPending);
           return false;
         }
         const flushed = await autosave.flush();
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice("保存できなかったため、コピーを中止しました。");
+          setNotice(ja.app.copySaveFailed);
           return false;
         }
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice("添付処理中のため、コピーを中止しました。");
+        setNotice(ja.app.copyAttachmentsBusy);
         return false;
       }
       const result = await api.duplicateEntry({
@@ -2601,7 +2551,7 @@ export function App({
       setUndoableOperation({
         kind: "file",
         operationId: result.operationId,
-        action: "複製",
+        action: ja.explorer.duplicate,
         path: result.path,
       });
       return true;
@@ -2618,7 +2568,7 @@ export function App({
     >,
   ): Promise<boolean> {
     if (attachmentBusyRef.current > 0) {
-      setNotice("添付処理中のため、一括コピーを中止しました。");
+      setNotice(ja.app.batchCopyAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -2632,25 +2582,25 @@ export function App({
       );
       if (affectsDocument) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice("未解決の編集があるため、一括コピーを中止しました。");
+          setNotice(ja.app.batchCopyPending);
           return false;
         }
         const flushed = await autosave.flush();
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice("保存できなかったため、一括コピーを中止しました。");
+          setNotice(ja.app.batchCopySaveFailed);
           return false;
         }
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice("添付処理中のため、一括コピーを中止しました。");
+        setNotice(ja.app.batchCopyAttachmentsBusy);
         return false;
       }
       const result = await api.duplicateEntries({ ...requestAudit, items });
       setUndoableOperation({
         kind: "file",
         operationId: result.operationId,
-        action: "一括コピー",
-        path: `${items.length}項目`,
+        action: ja.app.copyBatch,
+        path: ja.explorer.selectedItems(items.length),
       });
       return true;
     } finally {
@@ -2666,7 +2616,7 @@ export function App({
       entry: tree.entries.find((entry) => entry.path === sourcePath),
     }));
     if (sources.some(({ entry }) => !entry)) {
-      setError("コピー元が見つかりません。");
+      setError(ja.app.copySourceMissing);
       return;
     }
     if (
@@ -2677,7 +2627,7 @@ export function App({
             parentPath.startsWith(`${entry.path}/`)),
       )
     ) {
-      setError("ディレクトリを自分自身の配下へ貼り付けることはできません。");
+      setError(ja.app.pasteIntoSelf);
       return;
     }
 
@@ -2702,7 +2652,7 @@ export function App({
           )
         : candidateItems;
     if (items.length === 0) {
-      setNotice("切り取り元と貼り付け先が同じため、移動しませんでした。");
+      setNotice(ja.app.pasteSamePath);
       return;
     }
     if (
@@ -2715,7 +2665,7 @@ export function App({
         ),
       )
     ) {
-      setError("貼り付け先に同じ名前の項目が存在します。");
+      setError(ja.app.pasteOccupied);
       return;
     }
 
@@ -2791,14 +2741,16 @@ export function App({
         );
       }
       setNotice(
-        `${clipboard.sourcePaths.join("、")} を ${parentPath || "Vaultルート"} へ${
-          clipboard.kind === "copy" ? "コピー" : "移動"
-        }しました。`,
+        ja.app.pasted(
+          clipboard.sourcePaths,
+          parentPath,
+          clipboard.kind === "copy" ? ja.explorer.copy : ja.app.move,
+        ),
       );
       try {
         await refreshTree();
       } catch {
-        setError("Explorerを更新できませんでした。");
+        setError(ja.app.refreshExplorerFailed);
       }
     } catch (operationError) {
       if (clipboard.kind === "copy") {
@@ -2828,12 +2780,12 @@ export function App({
         }
         const partialDescription =
           operationCode === "batch_move_partial"
-            ? "一括移動の一部だけが完了し、元に戻せませんでした。"
-            : "一括コピーの一部だけが完了し、元に戻せませんでした。";
+            ? ja.app.batchMovePartial
+            : ja.app.batchCopyPartial;
         setError(
           refreshed
-            ? `${partialDescription}Explorerを更新したので対象を確認してください。`
-            : `${partialDescription}Explorerの更新にも失敗しました。`,
+            ? ja.app.partialRefreshed(partialDescription)
+            : ja.app.partialRefreshFailed(partialDescription),
         );
         return;
       }
@@ -2842,7 +2794,7 @@ export function App({
       } catch {
         // Keep the paste error as the actionable feedback.
       }
-      setError("貼り付けを完了できませんでした。");
+      setError(ja.app.pasteFailed);
     }
   }
 
@@ -2883,19 +2835,19 @@ export function App({
         setMovePreview(null);
         setError(
           operationCode === "confirmation_expired"
-            ? "移動の確認期限が切れました。もう一度確認してください。"
-            : "移動内容が変わりました。もう一度確認してください。",
+            ? ja.app.moveExpired
+            : ja.app.moveChanged,
         );
         return;
       }
       setError(
         operationMessage === "move_blocked_by_unsynced_work"
-          ? "未解決のローカル編集があるため、移動を中止しました。"
+          ? ja.app.moveLocalPending
           : operationMessage === "batch_move_partial"
-            ? "一括移動の一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。"
+            ? ja.app.batchMovePartialRefreshed
             : operationMessage === "batch_trash_partial"
-              ? "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。ExplorerとTrashを確認してください。"
-              : "操作を完了できませんでした。",
+              ? ja.app.batchTrashPartialRefreshed
+              : ja.app.operationFailed,
       );
     }
   }
@@ -2929,15 +2881,13 @@ export function App({
               content: "",
             });
             if (result.queued) {
-              setNotice(
-                "ファイルをこの端末に作成しました。再接続後に同期します。",
-              );
+              setNotice(ja.app.fileCreatedOffline);
               setUndoableOperation(null);
             } else
               setUndoableOperation({
                 kind: "file",
                 operationId: result.operationId,
-                action: "作成",
+                action: ja.app.create,
                 path: result.path,
               });
           }
@@ -2948,15 +2898,13 @@ export function App({
             path: operationPath,
           });
           if (result.queued) {
-            setNotice(
-              "ディレクトリーをこの端末に作成しました。再接続後に同期します。",
-            );
+            setNotice(ja.app.directoryCreatedOffline);
             setUndoableOperation(null);
           } else
             setUndoableOperation({
               kind: "file",
               operationId: result.operationId,
-              action: "作成",
+              action: ja.app.create,
               path: result.path,
             });
           break;
@@ -2987,9 +2935,7 @@ export function App({
             ) {
               setExplorerClipboard(null);
             }
-            setNotice(
-              `${operation.sourcePath} を ${operationPath} へ移動しました。`,
-            );
+            setNotice(ja.app.moved(operation.sourcePath, operationPath));
           }
           break;
         case "duplicate":
@@ -3023,9 +2969,7 @@ export function App({
               ),
             );
             if (normalizedDestinations.size !== destinations.length) {
-              setError(
-                "同じ名前の項目が含まれるため、この移動先へ一括移動できません。",
-              );
+              setError(ja.app.batchMoveNamesCollide);
               return;
             }
             const occupiedPaths = new Set(
@@ -3037,12 +2981,12 @@ export function App({
             );
             if (occupiedDestination) {
               setError(
-                `${occupiedDestination.destinationPath} は既に存在します。`,
+                ja.app.destinationOccupied(occupiedDestination.destinationPath),
               );
               return;
             }
             if (destinations.length === 0) {
-              setNotice("選択項目は既に移動先にあります。");
+              setNotice(ja.app.alreadyMoved);
               break;
             }
             const previewMatches =
@@ -3061,7 +3005,7 @@ export function App({
               return;
             }
             if (attachmentBusyRef.current > 0) {
-              setNotice("添付処理中のため、一括移動を中止しました。");
+              setNotice(ja.app.batchMoveAttachmentsBusy);
               return;
             }
             fileMutationBusyRef.current += 1;
@@ -3106,14 +3050,10 @@ export function App({
                 currentDocumentRef.current = nextDocument;
                 setDocument(nextDocument);
               } catch {
-                setError(
-                  "一括移動は完了しましたが、編集中のファイルを再読込できませんでした。",
-                );
+                setError(ja.app.batchMoveRefreshFailed);
               }
             }
-            setNotice(
-              `${destinations.length}項目を ${operationPath || "Vaultルート"} へ移動しました。`,
-            );
+            setNotice(ja.app.movedItems(destinations.length, operationPath));
             if (
               explorerClipboard?.kind === "cut" &&
               JSON.stringify(explorerClipboard.sourcePaths) ===
@@ -3133,23 +3073,19 @@ export function App({
                 );
                 if (stillOrphan === null) return;
                 if (!stillOrphan) {
-                  setNotice(
-                    "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
-                  );
+                  setNotice(ja.app.orphanReferenced);
                   closeOperation();
                   return;
                 }
               } catch {
-                setScanError(
-                  "最新の参照状態を確認できないため、Trashへの移動を中止しました。",
-                );
+                setScanError(ja.app.orphanScanFailed);
                 return;
               } finally {
                 setOrphanRefreshPath(null);
               }
             }
             if (attachmentBusyRef.current > 0) {
-              setNotice("添付処理中のため、Trashへの移動を中止しました。");
+              setNotice(ja.app.trashAttachmentsBusy);
               return;
             }
             fileMutationBusyRef.current += 1;
@@ -3166,9 +3102,7 @@ export function App({
                   autosave.status === "error" ||
                   autosave.status === "conflict"
                 ) {
-                  setNotice(
-                    "未解決の編集があるため、Trashへの移動を中止しました。",
-                  );
+                  setNotice(ja.app.trashPending);
                   return;
                 }
                 const flushed = await autosave.flush();
@@ -3176,15 +3110,13 @@ export function App({
                   flushed.status === "error" ||
                   flushed.status === "conflict"
                 ) {
-                  setNotice(
-                    "保存できなかったため、Trashへの移動を中止しました。",
-                  );
+                  setNotice(ja.app.trashSaveFailed);
                   return;
                 }
                 savedRevision = flushed.revision;
               }
               if (attachmentBusyRef.current > 0) {
-                setNotice("添付処理中のため、Trashへの移動を中止しました。");
+                setNotice(ja.app.trashAttachmentsBusy);
                 return;
               }
               const result = await api.trashEntry({
@@ -3196,14 +3128,11 @@ export function App({
               setUndoableOperation({
                 kind: "file",
                 operationId: result.operationId,
-                action: "Trashへの移動",
+                action: ja.app.trashAction,
                 path: result.path,
                 queued: result.queued,
               });
-              if (result.queued)
-                setNotice(
-                  "Trashへの移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。",
-                );
+              if (result.queued) setNotice(ja.app.trashQueued);
               setScan((current) =>
                 current
                   ? {
@@ -3241,7 +3170,7 @@ export function App({
         case "batch_trash":
           {
             if (attachmentBusyRef.current > 0) {
-              setNotice("添付処理中のため、Trashへの一括移動を中止しました。");
+              setNotice(ja.app.batchTrashAttachmentsBusy);
               return;
             }
             fileMutationBusyRef.current += 1;
@@ -3261,9 +3190,7 @@ export function App({
                   autosave.status === "error" ||
                   autosave.status === "conflict"
                 ) {
-                  setNotice(
-                    "未解決の編集があるため、Trashへの一括移動を中止しました。",
-                  );
+                  setNotice(ja.app.batchTrashPending);
                   return;
                 }
                 const flushed = await autosave.flush();
@@ -3271,17 +3198,13 @@ export function App({
                   flushed.status === "error" ||
                   flushed.status === "conflict"
                 ) {
-                  setNotice(
-                    "保存できなかったため、Trashへの一括移動を中止しました。",
-                  );
+                  setNotice(ja.app.batchTrashSaveFailed);
                   return;
                 }
                 savedRevision = flushed.revision;
               }
               if (attachmentBusyRef.current > 0) {
-                setNotice(
-                  "添付処理中のため、Trashへの一括移動を中止しました。",
-                );
+                setNotice(ja.app.batchTrashAttachmentsBusy);
                 return;
               }
               const result = await api.trashEntries({
@@ -3295,7 +3218,7 @@ export function App({
               setUndoableOperation({
                 kind: "file",
                 operationId: result.operationId,
-                action: "一括Trash",
+                action: ja.app.trashBatch,
                 path: operation.paths.join("、"),
                 queued: result.queued,
               });
@@ -3335,8 +3258,8 @@ export function App({
               }
               setNotice(
                 result.queued
-                  ? `${operation.paths.length}項目のTrashへの移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。`
-                  : `${operation.paths.length}項目をTrashへ移動しました。`,
+                  ? ja.app.trashItemsQueued(operation.paths.length)
+                  : ja.app.trashedItems(operation.paths.length),
               );
             } finally {
               fileMutationBusyRef.current -= 1;
@@ -3375,8 +3298,8 @@ export function App({
         setBatchMovePreview(null);
         setError(
           operationCode === "confirmation_expired"
-            ? "移動の確認期限が切れました。もう一度確認してください。"
-            : "移動内容が変わりました。もう一度確認してください。",
+            ? ja.app.moveExpired
+            : ja.app.moveChanged,
         );
         return;
       }
@@ -3388,23 +3311,23 @@ export function App({
         closeOperation();
         const partialDescription =
           operationMessage === "batch_move_partial"
-            ? "一括移動の一部だけが完了し、元に戻せませんでした。"
-            : "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。";
+            ? ja.app.batchMovePartial
+            : ja.app.batchTrashPartial;
         setError(
           refreshed
-            ? `${partialDescription}Explorerを更新したので対象を確認してください。`
-            : `${partialDescription}Explorerの更新にも失敗しました。`,
+            ? ja.app.partialRefreshed(partialDescription)
+            : ja.app.partialRefreshFailed(partialDescription),
         );
         return;
       }
       setError(
         operationMessage === "move_blocked_by_unsynced_work"
-          ? "未解決のローカル編集があるため、移動を中止しました。"
+          ? ja.app.moveLocalPending
           : operationMessage === "trash_blocked_by_unsynced_work"
-            ? "未同期の編集や競合があるため、Trashへの移動を中止しました。"
+            ? ja.app.trashUnsynced
             : operationMessage === "offline_trash_unavailable"
-              ? "オフラインのTrashには、対象と配下の全ファイルを同期済みの状態で端末に保持する必要があります。リンクを含むディレクトリーは移動できません。"
-              : "操作を完了できませんでした。",
+              ? ja.app.trashRequiresCache
+              : ja.app.operationFailed,
       );
     } finally {
       operationSubmittingRef.current = false;
@@ -3432,7 +3355,7 @@ export function App({
           ? layoutState.markdownViewMode
           : initialDocumentViewMode(nextDocument.path),
     );
-    setNotice(`${recovered.path} に復旧内容を適用しました。`);
+    setNotice(ja.app.recovered(recovered.path));
   };
 
   const recoverStaleMutation = async (
@@ -3447,13 +3370,11 @@ export function App({
       mode === "reapply" &&
       destinationPath.trim() !== currentDocumentRef.current?.path
     ) {
-      setRecoveryError(
-        "復旧先のファイルを開き、このタブで編集権を取得してください。",
-      );
+      setRecoveryError(ja.app.recoveryOpen);
       return;
     }
     if (currentDocumentRef.current && !canEditDocumentRef.current()) {
-      setRecoveryError("このタブで編集権を取得してから復旧してください。");
+      setRecoveryError(ja.app.recoveryOwnership);
       return;
     }
     const recoveryIdentity = staleRecoveryIdentity(claimId, kind);
@@ -3487,9 +3408,7 @@ export function App({
         generation === documentGenerationRef.current &&
         isSameDocumentIdentity(currentDocumentRef.current, identity)
       ) {
-        setRecoveryError(
-          "復旧内容を適用できませんでした。対象パスと接続状態を確認してください。",
-        );
+        setRecoveryError(ja.app.recoveryFailed);
       }
     } finally {
       setRecoveryBusy((current) => {
@@ -3506,11 +3425,7 @@ export function App({
     kind: "draft" | "pending",
   ) => {
     if (!sync?.discardStaleMutation) return;
-    if (
-      !globalThis.confirm(
-        "復旧用に保持した編集内容を完全に破棄します。この操作は取り消せません。",
-      )
-    ) {
+    if (!globalThis.confirm(ja.app.recoveryDiscardConfirm)) {
       return;
     }
     const recoveryIdentity = staleRecoveryIdentity(claimId, kind);
@@ -3521,9 +3436,9 @@ export function App({
     setRecoveryError(null);
     try {
       await sync.discardStaleMutation(claimId, kind);
-      setNotice("復旧用の編集内容を破棄しました。");
+      setNotice(ja.app.recoveryDiscarded);
     } catch {
-      setRecoveryError("復旧用の編集内容を破棄できませんでした。");
+      setRecoveryError(ja.app.recoveryDiscardFailed);
     } finally {
       setRecoveryBusy((current) => {
         if (!current[recoveryIdentity]) return current;
@@ -3687,11 +3602,11 @@ export function App({
       setNotice(null);
       const upload = api.uploadFiles;
       if (!upload) {
-        setError("ファイルをアップロードできません。");
+        setError(ja.app.uploadUnavailable);
         return;
       }
       if (fileMutationBusyRef.current > 0) {
-        setNotice("ファイル操作中のため、アップロードを中止しました。");
+        setNotice(ja.app.uploadBusy);
         return;
       }
       attachmentBusyRef.current += 1;
@@ -3723,40 +3638,32 @@ export function App({
           if (operationCode === "batch_upload_partial") {
             try {
               await refreshTree();
-              setError(
-                "アップロードの一部だけが完了しました。Explorerを更新したので対象を確認してください。",
-              );
+              setError(ja.app.uploadPartialRefreshed);
             } catch {
-              setError(
-                "アップロードの一部だけが完了し、Explorerの更新にも失敗しました。再読込して対象を確認してください。",
-              );
+              setError(ja.app.uploadPartialRefreshFailed);
             }
             return;
           }
-          setError("ファイルをアップロードできませんでした。");
+          setError(ja.app.uploadFailed);
           return;
         }
         try {
           await refreshTree();
         } catch {
-          setError("Explorerを更新できませんでした。");
+          setError(ja.app.refreshExplorerFailed);
         }
         if (result.queued) {
           setUndoableOperation(null);
-          setNotice(
-            `${portableFiles.length}件のファイルを端末に保持しました。再接続後にアップロードします。`,
-          );
+          setNotice(ja.app.uploadsQueued(portableFiles.length));
           return;
         }
         setUndoableOperation({
           kind: "file",
           operationId: result.operationId,
-          action: "アップロード",
-          path: `${parentPath || "Vaultルート"} の${portableFiles.length}件`,
+          action: ja.app.upload,
+          path: ja.app.uploadTarget(parentPath, portableFiles.length),
         });
-        setNotice(
-          `${parentPath ? `${parentPath} に` : "Vaultルートへ"}${portableFiles.length}件のファイルをアップロードしました。`,
-        );
+        setNotice(ja.app.uploadedFiles(parentPath, portableFiles.length));
       } finally {
         attachmentBusyRef.current -= 1;
       }
@@ -3825,14 +3732,14 @@ export function App({
           await refreshTree();
         } catch {
           refreshFailed = true;
-          setError("Explorerを更新できませんでした。");
+          setError(ja.app.refreshExplorerFailed);
         }
         if (failed > 0) {
-          setError(`${failed}件のファイルを添付できませんでした。`);
+          setError(ja.app.attachmentsFailed(failed));
         } else if (!refreshFailed) {
           setError(null);
         }
-        setNotice(`${uploaded.length}件のファイルを添付しました。`);
+        setNotice(ja.app.attached(uploaded.length));
         const latest = currentDocumentRef.current;
         if (!latest || latest.sessionId !== current.sessionId) {
           throw new Error("attachment_document_changed");
@@ -3866,7 +3773,7 @@ export function App({
       }
       if (document?.path === path) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice("未解決の編集があるため、タブを閉じませんでした。");
+          setNotice(ja.app.closePending);
           return;
         }
         let flushed: Awaited<ReturnType<typeof autosave.flush>>;
@@ -3874,11 +3781,11 @@ export function App({
           await sync?.flushDrafts();
           flushed = await autosave.flush();
         } catch {
-          setNotice("保存できなかったため、タブを閉じませんでした。");
+          setNotice(ja.app.closeSaveFailed);
           return;
         }
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice("保存できなかったため、タブを閉じませんでした。");
+          setNotice(ja.app.closeSaveFailed);
           return;
         }
         documentGenerationRef.current += 1;
@@ -3938,63 +3845,61 @@ export function App({
     () => [
       {
         id: "quick-open",
-        label: "クイックオープン",
+        label: ja.app.quickOpen,
         detail: "Ctrl/Cmd+O",
         searchText: "file switcher open",
       },
       {
         id: "new-note",
-        label: "新しいノートを作成",
+        label: ja.app.newNote,
         detail: "Ctrl/Cmd+N",
         searchText: "create file note",
       },
       {
         id: "save",
-        label: "現在のファイルを保存",
+        label: ja.app.saveFile,
         detail: "Ctrl/Cmd+S",
         searchText: "save write",
         disabled: !document || document.readOnly,
       },
       {
         id: "toggle-preview",
-        label: "編集とプレビューを切り替える",
+        label: ja.app.togglePreview,
         detail: "Ctrl/Cmd+E",
         searchText: "source safe preview",
         disabled: !safePreviewAvailable,
       },
       {
         id: "split-view",
-        label: "分割表示にする",
+        label: ja.app.splitView,
         searchText: "split source preview",
         disabled: !safePreviewAvailable,
       },
       {
         id: "close-tab",
-        label: "現在のタブを閉じる",
+        label: ja.app.closeTab,
         detail: "Ctrl/Cmd+W",
         searchText: "close file tab",
         disabled: !document,
       },
       {
         id: "toggle-pin",
-        label: activeWorkspaceTab?.pinned
-          ? "現在のタブの固定を解除"
-          : "現在のタブを固定",
+        label: activeWorkspaceTab?.pinned ? ja.app.unpinTab : ja.app.pinTab,
         searchText: "pin tab",
         disabled: !document,
       },
       {
         id: "toggle-explorer",
         label: layoutState.explorerCollapsed
-          ? "Explorerを展開"
-          : "Explorerを折りたたむ",
+          ? ja.app.expandExplorer
+          : ja.settings.collapseExplorer,
         searchText: "files panel sidebar",
       },
       {
         id: "toggle-toc",
         label: layoutState.tocCollapsed
-          ? "右ペインを展開"
-          : "右ペインを折りたたむ",
+          ? ja.app.expandRightPane
+          : ja.settings.collapseRightPane,
         searchText: "right panel toc outline properties assets sidebar",
       },
     ],
@@ -4128,13 +4033,13 @@ export function App({
       setUndoableOperation({
         kind: "file",
         operationId: result.operationId,
-        action: "復元",
+        action: ja.app.restore,
         path,
       });
       void refreshTree()
         .then((nextTree) => {
           setExplorerView("files");
-          setNotice(`${path} を復元しました。`);
+          setNotice(ja.app.restored(path));
           if (
             nextTree.entries.some(
               (entry) => entry.path === path && entry.type !== "directory",
@@ -4143,7 +4048,7 @@ export function App({
             void openFile(path);
           }
         })
-        .catch(() => setError("復元後のVaultを読み込めませんでした。"));
+        .catch(() => setError(ja.app.restoreRefreshFailed));
     },
     [openFile, refreshTree],
   );
@@ -4162,7 +4067,7 @@ export function App({
         .map((entry) => entry.path)}
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
-      onAttachmentError={() => setError("ファイルを添付できませんでした。")}
+      onAttachmentError={() => setError(ja.app.attachmentFailed)}
       onChange={(value) => updateDocumentValue(value)}
       onScroll={(scrollTop, sourceOffset, origin) => {
         setWorkspace((current) =>
@@ -4217,12 +4122,12 @@ export function App({
       <header className="app-header">
         <h1>Slate</h1>
         <div className="app-header-actions">
-          <nav aria-label="モバイルパネル">
+          <nav aria-label={ja.app.mobilePanels}>
             <button
               onClick={() => setExplorerOpen((open) => !open)}
               type="button"
             >
-              Explorerを開く
+              {ja.app.openExplorer}
             </button>
             <button
               aria-controls="right-pane-panel"
@@ -4230,15 +4135,15 @@ export function App({
               onClick={() => setTocOpen((open) => !open)}
               type="button"
             >
-              {tocOpen ? "右ペインを閉じる" : "右ペインを開く"}
+              {tocOpen ? ja.app.closeRightPane : ja.app.openRightPane}
             </button>
           </nav>
           <button onClick={() => setSettingsOpen(true)} type="button">
-            設定
+            {ja.settings.title}
           </button>
           {api.search ? (
             <button onClick={() => setSearchOpen(true)} type="button">
-              全文検索
+              {ja.search.title}
             </button>
           ) : null}
         </div>
@@ -4270,7 +4175,7 @@ export function App({
             return api.previewLinkRepair({ ...audit, moves });
           }}
           applyRepair={(preview) =>
-            applyTextBatch("一括リンク修復", async () => {
+            applyTextBatch(ja.app.repairBatch, async () => {
               if (!api.repairLinks) throw new Error("link_repair_unavailable");
               const result = await api.repairLinks(
                 {
@@ -4368,7 +4273,7 @@ export function App({
           readDocuments={api.readReplacementDocuments}
           blockedReason={historyBlockedReason}
           apply={(items) =>
-            applyTextBatch("属性の一括変換", () => {
+            applyTextBatch(ja.app.convertBatch, () => {
               if (!api.replaceTexts) throw new Error("replacement_unavailable");
               return api.replaceTexts({
                 ...audit,
@@ -4384,23 +4289,23 @@ export function App({
         <CommandSwitcher
           items={commandItems}
           key="commands"
-          label="コマンドパレット"
+          label={ja.app.commandPalette}
           onClose={closeSwitcher}
           onSelect={runCommand}
-          placeholder="コマンドを検索"
+          placeholder={ja.app.searchCommands}
         />
       ) : switcherMode === "quick-open" ? (
         <CommandSwitcher
-          emptyMessage="一致するファイルがありません"
+          emptyMessage={ja.search.noMatches}
           items={quickOpenItems}
           key="quick-open"
-          label="クイックオープン"
+          label={ja.app.quickOpen}
           onClose={closeSwitcher}
           onSelect={(item) => {
             closeSwitcher();
             void openFile(item.id.slice("open:".length));
           }}
-          placeholder="ファイル名またはパスを入力"
+          placeholder={ja.app.searchFiles}
         />
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
@@ -4410,7 +4315,7 @@ export function App({
           {notice ? <p role="status">{notice}</p> : null}
           {undoableOperation?.kind === "file" ? (
             <p>
-              元に戻せる操作: {undoableOperation.action} —{" "}
+              {ja.app.undoable(undoableOperation.action)}
               {undoableOperation.path}
             </p>
           ) : null}
@@ -4421,10 +4326,10 @@ export function App({
               type="button"
             >
               {undoBusy
-                ? "元に戻しています…"
+                ? ja.app.undoing
                 : undoableOperation.kind === "file"
-                  ? "ファイル操作を元に戻す"
-                  : "移動を元に戻す"}
+                  ? ja.app.undoFile
+                  : ja.app.undoMove}
             </button>
           ) : null}
         </div>
@@ -4434,10 +4339,8 @@ export function App({
           aria-labelledby="stale-recovery-heading"
           className="stale-recovery-list"
         >
-          <h2 id="stale-recovery-heading">移動前の編集を復旧</h2>
-          <p>
-            自動保存できなかった内容です。現在のファイルへ再適用するか、別のパスへコピーしてください。
-          </p>
+          <h2 id="stale-recovery-heading">{ja.app.recoveryTitle}</h2>
+          <p>{ja.app.recoveryHelp}</p>
           {recoveryError ? <p role="alert">{recoveryError}</p> : null}
           {sync.staleRecoveries.map((recovery) => {
             const recoveryIdentity = staleRecoveryIdentity(
@@ -4457,15 +4360,16 @@ export function App({
               : recovery.content;
             return (
               <section
-                aria-label={`移動前の編集 ${recovery.requestedPath}`}
+                aria-label={ja.app.recoveryLabel(recovery.requestedPath)}
                 className="stale-recovery-item"
                 key={recoveryIdentity}
               >
                 <p>
-                  元のパス: <code>{recovery.requestedPath}</code>
+                  {ja.app.originalPath}
+                  <code>{recovery.requestedPath}</code>
                 </p>
                 <p
-                  aria-label="復旧内容のプレビュー"
+                  aria-label={ja.app.recoveryPreview}
                   className="stale-recovery-preview"
                   role="note"
                 >
@@ -4481,11 +4385,11 @@ export function App({
                   }
                   type="button"
                 >
-                  {expanded ? "復旧内容を閉じる" : "復旧内容をすべて表示"}
+                  {expanded ? ja.app.closeRecovery : ja.app.showRecovery}
                 </button>
                 {expanded ? (
                   <label>
-                    復旧内容
+                    {ja.app.recoveryContent}
                     <textarea readOnly value={recovery.content} />
                   </label>
                 ) : null}
@@ -4504,10 +4408,10 @@ export function App({
                     }}
                     type="button"
                   >
-                    現在のファイルへ再適用
+                    {ja.app.recoveryApply}
                   </button>
                   <label>
-                    コピー先のパス
+                    {ja.app.recoveryCopyPath}
                     <input
                       onChange={(event) => {
                         const value = event.currentTarget.value;
@@ -4531,18 +4435,16 @@ export function App({
                     }
                     type="button"
                   >
-                    指定先へコピー
+                    {ja.app.recoveryCopy}
                   </button>
-                  <p>
-                    破棄すると、保持している編集内容をローカルから削除します。
-                  </p>
+                  <p>{ja.app.recoveryDiscardHelp}</p>
                   <button
                     onClick={() =>
                       void discardStaleMutation(recovery.claimId, recovery.kind)
                     }
                     type="button"
                   >
-                    破棄
+                    {ja.app.discard}
                   </button>
                 </fieldset>
               </section>
@@ -4570,7 +4472,9 @@ export function App({
               {!layoutState.explorerCollapsed ? (
                 <button
                   aria-label={
-                    explorerView === "files" ? "Trashを開く" : "ファイルを表示"
+                    explorerView === "files"
+                      ? ja.app.openTrash
+                      : ja.app.showFiles
                   }
                   onClick={() =>
                     setExplorerView((current) =>
@@ -4578,7 +4482,9 @@ export function App({
                     )
                   }
                   title={
-                    explorerView === "files" ? "Trashを開く" : "ファイルを表示"
+                    explorerView === "files"
+                      ? ja.app.openTrash
+                      : ja.app.showFiles
                   }
                   type="button"
                 >
@@ -4589,16 +4495,16 @@ export function App({
                 aria-expanded={!layoutState.explorerCollapsed}
                 aria-label={
                   layoutState.explorerCollapsed
-                    ? "Explorerを展開"
-                    : "Explorerを折りたたむ"
+                    ? ja.app.expandExplorer
+                    : ja.settings.collapseExplorer
                 }
                 onClick={() =>
                   setLayoutState((current) => togglePanel(current, "explorer"))
                 }
                 title={
                   layoutState.explorerCollapsed
-                    ? "Explorerを展開"
-                    : "Explorerを折りたたむ"
+                    ? ja.app.expandExplorer
+                    : ja.settings.collapseExplorer
                 }
                 type="button"
               >
@@ -4607,7 +4513,7 @@ export function App({
             </div>
           </div>
           <input
-            aria-label="Explorerへファイルをアップロード"
+            aria-label={ja.app.explorerUpload}
             hidden
             multiple
             onChange={(event) => {
@@ -4625,7 +4531,7 @@ export function App({
           />
           {!layoutState.explorerCollapsed && explorerView === "files" ? (
             treeLoading ? (
-              <p>ファイル一覧を読み込み中</p>
+              <p>{ja.app.loadingTree}</p>
             ) : (
               <FileTree
                 clipboard={explorerClipboard}
@@ -4650,7 +4556,7 @@ export function App({
           ) : null}
           {!layoutState.explorerCollapsed ? (
             <hr
-              aria-label="Explorer幅を変更"
+              aria-label={ja.app.resizeExplorer}
               aria-orientation="vertical"
               aria-valuemax={480}
               aria-valuemin={180}
@@ -4685,7 +4591,7 @@ export function App({
         <main className="editor-panel">
           {workspace.tabs.length > 0 ? (
             <section className="workspace-tabs">
-              <div aria-label="開いているファイル" role="tablist">
+              <div aria-label={ja.app.openFiles} role="tablist">
                 {workspace.tabs.map((tab) => {
                   const paths = workspace.tabs.map(({ path }) => path);
                   const label = workspacePathLabel(tab.path, paths);
@@ -4731,8 +4637,8 @@ export function App({
                       <button
                         aria-label={
                           tab.pinned
-                            ? `${label} の固定を解除`
-                            : `${label} を固定`
+                            ? ja.app.unpinFile(label)
+                            : ja.app.pinFile(label)
                         }
                         aria-pressed={tab.pinned}
                         onClick={() =>
@@ -4740,15 +4646,15 @@ export function App({
                             toggleWorkspacePin(current, tab.path),
                           )
                         }
-                        title={tab.pinned ? "固定を解除" : "固定"}
+                        title={tab.pinned ? ja.app.unpin : ja.app.pin}
                         type="button"
                       >
                         {tab.pinned ? "●" : "○"}
                       </button>
                       <button
-                        aria-label={`${label} を閉じる`}
+                        aria-label={ja.app.closeFile(label)}
                         onClick={() => void closeOpenTab(tab.path)}
-                        title="閉じる"
+                        title={ja.common.close}
                         type="button"
                       >
                         ×
@@ -4759,9 +4665,9 @@ export function App({
               </div>
               {workspace.recentPaths.length > 0 ? (
                 <label className="mobile-recent-files">
-                  最近開いたファイル
+                  {ja.app.recentFiles}
                   <select
-                    aria-label="最近開いたファイル"
+                    aria-label={ja.app.recentFiles}
                     onChange={(event) =>
                       void openFile(event.currentTarget.value)
                     }
@@ -4778,7 +4684,7 @@ export function App({
             </section>
           ) : null}
           <div className="editor-toolbar">
-            <strong>{document?.path ?? "ファイルを選択してください"}</strong>
+            <strong>{document?.path ?? ja.app.selectFile}</strong>
             {document &&
             safePreviewAvailable &&
             documentLanguage === "html" &&
@@ -4790,35 +4696,38 @@ export function App({
                   setHtmlRun({ path: document.path, source: document.value })
                 }
               >
-                HTML Run
+                {ja.run.title}
               </button>
             ) : null}
             {safePreviewAvailable ? (
-              <fieldset aria-label="表示モード" className="view-mode-switch">
+              <fieldset
+                aria-label={ja.app.displayMode}
+                className="view-mode-switch"
+              >
                 <button
                   aria-pressed={documentViewMode === "source"}
                   onClick={() => chooseDocumentViewMode("source")}
                   type="button"
                 >
-                  編集
+                  {ja.app.edit}
                 </button>
                 <button
                   aria-pressed={documentViewMode === "safe"}
                   onClick={() => chooseDocumentViewMode("safe")}
                   type="button"
                 >
-                  プレビュー
+                  {ja.app.preview}
                 </button>
                 <button
                   aria-pressed={documentViewMode === "split"}
                   onClick={() => chooseDocumentViewMode("split")}
                   type="button"
                 >
-                  分割
+                  {ja.app.split}
                 </button>
                 {documentLanguage === "markdown" ? (
                   <button
-                    aria-label="スクロール同期"
+                    aria-label={ja.app.scrollSync}
                     aria-pressed={layoutState.scrollSyncEnabled}
                     onClick={() =>
                       setLayoutState((current) => ({
@@ -4826,10 +4735,10 @@ export function App({
                         scrollSyncEnabled: !current.scrollSyncEnabled,
                       }))
                     }
-                    title="分割表示のソースとプレビューを同期"
+                    title={ja.app.scrollSyncHelp}
                     type="button"
                   >
-                    同期
+                    {ja.app.sync}
                   </button>
                 ) : null}
               </fieldset>
@@ -4840,28 +4749,28 @@ export function App({
                 aria-live="polite"
                 className="save-state save-state-error"
               >
-                容量エラー
+                {ja.app.capacityError}
               </output>
             ) : sync?.draftStatus === "stale_path_error" ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-error"
               >
-                移動前の編集を復旧用に保持しました。ファイルを開き直してください。
+                {ja.app.staleRecovery}
               </output>
             ) : sync?.draftStatus === "draft_error" ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-error"
               >
-                下書き保存エラー
+                {ja.app.draftError}
               </output>
             ) : sync?.draftStatus === "draft_saving" ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-pending"
               >
-                下書き保存中
+                {ja.app.draftSaving}
               </output>
             ) : sync?.draftStatus === "draft_saved" &&
               autosave.status === "pending" ? (
@@ -4869,70 +4778,70 @@ export function App({
                 aria-live="polite"
                 className="save-state save-state-pending"
               >
-                下書き保存済み
+                {ja.app.draftSaved}
               </output>
             ) : sync?.state?.status === "save_error" ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-error"
               >
-                保存エラー
+                {ja.workspace.saveError}
               </output>
             ) : sync?.state?.status === "conflict" ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-error"
               >
-                競合
+                {ja.workspace.conflict}
               </output>
             ) : sync?.state && sync.state.pendingCount > 0 ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-pending"
               >
-                ローカル保留
+                {ja.app.localPending}
               </output>
             ) : sync?.state?.status === "offline" ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-pending"
               >
-                オフライン
+                {ja.app.offline}
               </output>
             ) : (
               <SaveState status={autosave.status} />
             )}
           </div>
           <div
-            aria-label="モバイル編集"
+            aria-label={ja.app.mobileEditing}
             className="mobile-editor-toolbar"
             role="toolbar"
           >
             <button onClick={() => openSwitcher("quick-open")} type="button">
-              クイックオープン
+              {ja.app.quickOpen}
             </button>
             <button onClick={() => openSwitcher("commands")} type="button">
-              コマンド
+              {ja.app.command}
             </button>
             <button
               disabled={!document || document.readOnly || !documentEditable}
               onClick={() => void flushDocument()}
               type="button"
             >
-              保存
+              {ja.common.save}
             </button>
           </div>
-          {fileLoading ? <p>ファイルを読み込み中</p> : null}
+          {fileLoading ? <p>{ja.app.loadingFile}</p> : null}
           {document && !document.readOnly ? (
             protectionAvailable ? (
               <div role="status">
                 {!documentEditable ? (
                   <p>
                     {ownershipState.state === "transferring"
-                      ? "保存して編集権を引き渡しています。"
+                      ? ja.app.ownershipHandingOver
                       : ownershipState.state === "acquiring"
-                        ? "最新の編集内容を取得しています。"
-                        : "別のタブで編集中です。このタブは読み取り専用です。"}
+                        ? ja.app.ownershipRefreshing
+                        : ja.app.ownershipOtherTab}
                   </p>
                 ) : null}
                 {ownershipState.reason ? <p>{ownershipState.reason}</p> : null}
@@ -4941,14 +4850,12 @@ export function App({
                     type="button"
                     onClick={() => ownershipRef.current?.request()}
                   >
-                    このタブで編集
+                    {ja.app.editHere}
                   </button>
                 ) : null}
               </div>
             ) : (
-              <p role="status">
-                この環境では複数タブの編集保護を利用できません。同じファイルは一つのタブで編集してください。
-              </p>
+              <p role="status">{ja.app.ownershipUnsupported}</p>
             )
           ) : null}
           {document?.warning ? <p role="status">{document.warning}</p> : null}
@@ -4957,28 +4864,28 @@ export function App({
               aria-labelledby="conflict-resolution-title"
               className="conflict-resolution"
             >
-              <h2 id="conflict-resolution-title">保存競合の解決</h2>
+              <h2 id="conflict-resolution-title">{ja.app.resolveTitle}</h2>
               <p>
                 {syncConflict?.trash
-                  ? "Trashへの移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてTrashへ移動できます。"
+                  ? ja.app.trashConflictHelp
                   : syncConflict?.upload && syncConflict.serverDeleted
-                    ? "一括アップロードを停止しました。ローカル版を保持しています。ダウンロードして別の名前でアップロードできます。"
+                    ? ja.app.uploadConflictHelp
                     : syncConflict?.serverDeleted
-                      ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
+                      ? ja.app.deletedConflictHelp
                       : syncConflict?.createFile
-                        ? "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。"
+                        ? ja.app.createConflictHelp
                         : syncConflict?.upload
-                          ? "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。"
-                          : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
+                          ? ja.app.attachmentConflictHelp
+                          : ja.app.textConflictHelp}
               </p>
-              {conflictLoading ? <p>サーバーの最新版を取得中</p> : null}
+              {conflictLoading ? <p>{ja.app.loadingServer}</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}
               {conflictError && !conflictLoading && !conflictServer ? (
                 <button
                   onClick={() => setConflictReload((reload) => reload + 1)}
                   type="button"
                 >
-                  サーバー版を再取得
+                  {ja.app.refreshServer}
                 </button>
               ) : null}
               {(syncConflict || conflictServer) && !conflictPanelClosed ? (
@@ -5076,7 +4983,7 @@ export function App({
               <div className="document-source-pane">{sourceEditor}</div>
               {safePreviewAvailable && documentViewMode === "split" ? (
                 <hr
-                  aria-label="編集・プレビュー幅を変更"
+                  aria-label={ja.app.resizePreview}
                   aria-orientation="vertical"
                   aria-valuemax={75}
                   aria-valuemin={25}
@@ -5205,9 +5112,7 @@ export function App({
               ) : null}
             </section>
           ) : (
-            <p className="empty-workspace">
-              Explorerからファイルを選択してください。
-            </p>
+            <p className="empty-workspace">{ja.app.selectExplorerFile}</p>
           )}
         </main>
         <aside
@@ -5224,12 +5129,12 @@ export function App({
             type="button"
           >
             {layoutState.tocCollapsed
-              ? "右ペインを展開"
-              : "右ペインを折りたたむ"}
+              ? ja.app.expandRightPane
+              : ja.settings.collapseRightPane}
           </button>
           <div hidden={layoutState.tocCollapsed}>
             <hr
-              aria-label="右ペイン幅を変更"
+              aria-label={ja.app.resizeRightPane}
               aria-orientation="vertical"
               aria-valuemax={420}
               aria-valuemin={180}
@@ -5260,7 +5165,7 @@ export function App({
               tabIndex={0}
             />
             <div
-              aria-label="右ペイン"
+              aria-label={ja.app.rightPane}
               className="right-pane-tabs"
               role="tablist"
             >
@@ -5276,11 +5181,11 @@ export function App({
                 tabIndex={rightPaneView === "toc" ? 0 : -1}
                 type="button"
               >
-                目次
+                {ja.workspace.toc}
               </button>
               <button
                 aria-controls="right-pane-orphan-assets"
-                aria-label={`未参照アセット ${scan?.orphanAssets.length ?? 0}`}
+                aria-label={ja.app.orphanLabel(scan?.orphanAssets.length ?? 0)}
                 aria-selected={rightPaneView === "orphan-assets"}
                 id="right-pane-tab-orphan-assets"
                 onKeyDown={(event) =>
@@ -5293,10 +5198,10 @@ export function App({
                 onClick={() => setRightPaneView("orphan-assets")}
                 role="tab"
                 tabIndex={rightPaneView === "orphan-assets" ? 0 : -1}
-                title="未参照アセット"
+                title={ja.orphans.title}
                 type="button"
               >
-                未参照 {scan?.orphanAssets.length ?? 0}
+                {ja.app.orphanCount(scan?.orphanAssets.length ?? 0)}
               </button>
               <button
                 aria-controls="right-pane-history"
@@ -5310,7 +5215,7 @@ export function App({
                 tabIndex={rightPaneView === "history" ? 0 : -1}
                 type="button"
               >
-                履歴
+                {ja.history.heading}
               </button>
               <button
                 aria-controls="right-pane-properties"
@@ -5328,7 +5233,7 @@ export function App({
                 tabIndex={rightPaneView === "properties" ? 0 : -1}
                 type="button"
               >
-                属性
+                {ja.properties.title}
               </button>
               <button
                 aria-controls="right-pane-links"
@@ -5342,7 +5247,7 @@ export function App({
                 tabIndex={rightPaneView === "links" ? 0 : -1}
                 type="button"
               >
-                リンク
+                {ja.editor.link}
               </button>
             </div>
             <div
@@ -5376,7 +5281,7 @@ export function App({
                 onRefresh={() => {
                   setScanError(null);
                   void refreshScan().catch(() => {
-                    setScanError("スキャンを実行できませんでした。");
+                    setScanError(ja.app.scanFailed);
                   });
                 }}
                 onOpen={(path) => {
@@ -5415,7 +5320,7 @@ export function App({
                       (operationSubmitting ||
                       undoBusy ||
                       Object.keys(recoveryBusy).length > 0
-                        ? "ファイルの操作が完了するまでお待ちください。"
+                        ? ja.app.operationBusy
                         : null)
                     }
                     onPreviewTimestampRepair={
@@ -5447,10 +5352,7 @@ export function App({
                           content: document.value,
                         },
                       );
-                      setNotice(
-                        warning ??
-                          "管理日時を修復しました。履歴から元に戻せます。",
-                      );
+                      setNotice(warning ?? ja.properties.repaired);
                       return warning;
                     }}
                     pane
@@ -5459,11 +5361,11 @@ export function App({
                 </fieldset>
               ) : (
                 <section
-                  aria-label="属性"
+                  aria-label={ja.properties.title}
                   className="markdown-properties markdown-properties-pane"
                 >
-                  <h2>属性</h2>
-                  <p>編集可能なMarkdownファイルを開くと表示されます。</p>
+                  <h2>{ja.properties.title}</h2>
+                  <p>{ja.app.propertiesHelp}</p>
                 </section>
               )}
             </div>
@@ -5536,7 +5438,7 @@ export function App({
               ) : null}
             </div>
             <details className="diagnostics-disclosure">
-              <summary>診断情報</summary>
+              <summary>{ja.app.diagnostics}</summary>
               <StatusPage scan={scan} />
             </details>
           </div>
@@ -5559,22 +5461,23 @@ export function App({
           <h2 id="operation-title">{operationTitle(operation)}</h2>
           {operation.kind === "trash" || operation.kind === "batch_trash" ? (
             <p>
-              {operation.kind === "trash"
-                ? operation.path
-                : `${operation.paths.length}項目`}{" "}
-              を物理削除せず Trash へ移動します。
+              {ja.app.trashWarning(
+                operation.kind === "trash"
+                  ? operation.path
+                  : ja.explorer.selectedItems(operation.paths.length),
+              )}
             </p>
           ) : (
             <label>
               {operation.kind === "create_file"
-                ? "新しいファイルのパス"
+                ? ja.app.newFilePath
                 : operation.kind === "create_directory"
-                  ? "新しいディレクトリのパス"
+                  ? ja.app.newDirectoryPath
                   : operation.kind === "move"
-                    ? "移動先のパス"
+                    ? ja.app.movePath
                     : operation.kind === "batch_move"
-                      ? "移動先ディレクトリ"
-                      : "複製先のパス"}
+                      ? ja.app.moveDirectory
+                      : ja.app.duplicatePath}
               <input
                 data-initial-focus="true"
                 onChange={(event) => {
@@ -5587,8 +5490,8 @@ export function App({
             </label>
           )}
           {operation.kind === "move" && movePreview ? (
-            <section aria-label="リンク更新の影響" className="move-impact">
-              <p>{movePreview.totalOccurrences}件のリンクを更新します</p>
+            <section aria-label={ja.app.linkImpact} className="move-impact">
+              <p>{ja.app.updateLinks(movePreview.totalOccurrences)}</p>
               <ul>
                 {movePreview.files.map((file) => (
                   <li key={file.path}>
@@ -5600,7 +5503,7 @@ export function App({
                         >
                           {rewrite.oldTarget} → {rewrite.newTarget}
                           {rewrite.occurrences > 1
-                            ? `（${rewrite.occurrences}件）`
+                            ? ja.app.linkOccurrences(rewrite.occurrences)
                             : null}
                         </li>
                       ))}
@@ -5611,8 +5514,8 @@ export function App({
             </section>
           ) : null}
           {operation.kind === "batch_move" && batchMovePreview ? (
-            <section aria-label="リンク更新の影響" className="move-impact">
-              <p>{batchMovePreview.totalOccurrences}件のリンクを更新します</p>
+            <section aria-label={ja.app.linkImpact} className="move-impact">
+              <p>{ja.app.updateLinks(batchMovePreview.totalOccurrences)}</p>
               <ul>
                 {batchMovePreview.files.map((file) => (
                   <li key={file.path}>
@@ -5624,7 +5527,7 @@ export function App({
                         >
                           {rewrite.oldTarget} → {rewrite.newTarget}
                           {rewrite.occurrences > 1
-                            ? `（${rewrite.occurrences}件）`
+                            ? ja.app.linkOccurrences(rewrite.occurrences)
                             : null}
                         </li>
                       ))}
@@ -5636,7 +5539,7 @@ export function App({
           ) : null}
           <div className="dialog-actions">
             <button onClick={closeOperation} type="button">
-              キャンセル
+              {ja.common.cancel}
             </button>
             <button
               disabled={operationSubmitting}
@@ -5649,18 +5552,18 @@ export function App({
               type="button"
             >
               {operation.kind === "trash"
-                ? "Trashへ移動する"
+                ? ja.app.executeTrash
                 : operation.kind === "batch_trash"
-                  ? `${operation.paths.length}項目をTrashへ移動する`
+                  ? ja.app.executeTrashItems(operation.paths.length)
                   : operation.kind === "move"
                     ? movePreview
-                      ? "リンクを更新して移動"
-                      : "移動"
+                      ? ja.app.moveWithLinks
+                      : ja.app.move
                     : operation.kind === "batch_move"
-                      ? `${operation.sourcePaths.length}項目を移動`
+                      ? ja.app.moveItems(operation.sourcePaths.length)
                       : operation.kind === "duplicate"
-                        ? "複製"
-                        : "作成"}
+                        ? ja.explorer.duplicate
+                        : ja.app.create}
             </button>
           </div>
         </dialog>

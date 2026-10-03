@@ -39,6 +39,7 @@ const available = [
   "Markdown link helpers",
   "image/audio/video/file viewers",
   "Markdown image resizing",
+  "Japanese UI catalog",
 ] as const;
 
 const planned = [
@@ -46,7 +47,7 @@ const planned = [
   "multi-device merge",
   "Remote MCP",
   "MCP audit activity",
-  "settings and Japanese catalog",
+  "link repair setting",
   "cross-browser release tests",
 ] as const;
 

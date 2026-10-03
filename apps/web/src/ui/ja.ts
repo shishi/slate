@@ -69,6 +69,317 @@ export const ja = {
     saved: "設定を保存しました。",
     saveFailed: "設定を保存できませんでした。接続と添付先を確認してください。",
   },
+  app: {
+    moveItems: (count: number) => `${count}項目を移動`,
+    confirmTrashItems: (count: number) => `${count}項目のTrashへの移動を確認`,
+    downloadItems: (count: number) => `${count}項目をダウンロード`,
+    rejectedTrash: (paths: string[]) =>
+      `${paths.join("、")} の確認した版とサーバーの状態が一致しないため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
+    trashedItems: (count: number) => `${count}項目をTrashへ移動しました。`,
+    uploadTarget: (parent: string, count: number) =>
+      `${parent || "Vaultルート"} の${count}件`,
+    uploadedFiles: (parent: string, count: number) =>
+      `${parent ? `${parent} に` : "Vaultルートへ"}${count}件のファイルをアップロードしました。`,
+    batchExplorerFailed: (action: string) =>
+      `${action}は完了しましたが、Explorerを更新できませんでした。接続を確認して再読込してください。`,
+    batchInvalidYaml: (action: string) =>
+      `${action}は完了しました。YAMLが不正なファイルの管理日時は更新していません。`,
+    batchEditsRetained: (action: string) =>
+      `${action}は完了しました。操作中の編集を保持しています。現在の内容を確認してください。`,
+    batchRefreshFailed: (action: string) =>
+      `${action}は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。`,
+    clipboardReady: (paths: string[], action: string) =>
+      `${paths.join("、")} を${action}。`,
+    copiedText: (text: string) => `${text} をコピーしました。`,
+    downloadStarted: (path: string) => `${path} のダウンロードを開始しました。`,
+    downloadsStarted: (count: number) =>
+      `${count}項目のダウンロードを開始しました。`,
+    undoBusy: (action: string) =>
+      `ファイル操作中のため、${action}を元に戻せませんでした。`,
+    undoPending: (action: string) =>
+      `未解決の編集があるため、${action}を元に戻せませんでした。`,
+    undoSaveFailed: (action: string) =>
+      `保存できなかったため、${action}を元に戻せませんでした。`,
+    undoAttachmentsBusy: (action: string) =>
+      `添付処理中のため、${action}を元に戻せませんでした。`,
+    undoPartialRefreshed: (action: string) =>
+      `${action}のUndoが一部だけ完了しました。Explorerを更新したので対象を確認してください。`,
+    undoPartialRefreshFailed: (action: string) =>
+      `${action}のUndoが一部だけ完了しました。Explorerを更新できなかったため、再読込して対象を確認してください。`,
+    undoFailed: (action: string) =>
+      `${action}を元に戻せませんでした。操作後に対象が変更されていないか確認してください。`,
+    pasted: (paths: string[], parent: string, action: string) =>
+      `${paths.join("、")} を ${parent || "Vaultルート"} へ${action}しました。`,
+    partialRefreshed: (description: string) =>
+      `${description}Explorerを更新したので対象を確認してください。`,
+    partialRefreshFailed: (description: string) =>
+      `${description}Explorerの更新にも失敗しました。`,
+    moved: (source: string, destination: string) =>
+      `${source} を ${destination} へ移動しました。`,
+    destinationOccupied: (path: string) => `${path} は既に存在します。`,
+    movedItems: (count: number, parent: string) =>
+      `${count}項目を ${parent || "Vaultルート"} へ移動しました。`,
+    trashItemsQueued: (count: number) =>
+      `${count}項目のTrashへの移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。`,
+    recovered: (path: string) => `${path} に復旧内容を適用しました。`,
+    uploadsQueued: (count: number) =>
+      `${count}件のファイルを端末に保持しました。再接続後にアップロードします。`,
+    attachmentsFailed: (count: number) =>
+      `${count}件のファイルを添付できませんでした。`,
+    attached: (count: number) => `${count}件のファイルを添付しました。`,
+    restored: (path: string) => `${path} を復元しました。`,
+    undoable: (action: string) => `元に戻せる操作: ${action} — `,
+    recoveryLabel: (path: string) => `移動前の編集 ${path}`,
+    originalPath: "元のパス: ",
+    unpinFile: (label: string) => `${label} の固定を解除`,
+    pinFile: (label: string) => `${label} を固定`,
+    closeFile: (label: string) => `${label} を閉じる`,
+    edit: "編集",
+    preview: "プレビュー",
+    split: "分割",
+    orphanLabel: (count: number) => `未参照アセット ${count}`,
+    orphanCount: (count: number) => `未参照 ${count}`,
+    trashWarning: (target: string) =>
+      `${target} を物理削除せず Trash へ移動します。`,
+    updateLinks: (count: number) => `${count}件のリンクを更新します`,
+    linkOccurrences: (count: number) => `（${count}件）`,
+    executeTrashItems: (count: number) => `${count}項目をTrashへ移動する`,
+    create: "作成",
+    copyBatch: "一括コピー",
+    upload: "アップロード",
+    trashAction: "Trashへの移動",
+    trashBatch: "一括Trash",
+    replaceBatch: "一括置換",
+    convertBatch: "属性の一括変換",
+    repairBatch: "一括リンク修復",
+    restore: "復元",
+    confirmTrash: "Trashへの移動を確認",
+    largeFile: "大きなファイルです。編集時の負荷に注意してください。",
+    readOnlyLarge: "ファイルが大きすぎるため読み取り専用です。",
+    unsupportedEditing: "このファイル形式はソース編集できません。",
+    loadReferencesFailed: "リンク関係を読み込めませんでした。",
+    loadVaultFailed: "Vaultを読み込めませんでした。",
+    scanStatusFailed: "スキャン状態を確認できませんでした。",
+    refreshScanFailed: "スキャン状態を更新できませんでした。",
+    trashConflictRefreshFailed: "Trashの競合後に一覧を更新できませんでした。",
+    trashed: "Trashへ移動しました。",
+    ownershipOperationBusy:
+      "ファイルの操作中のため、編集権を引き渡せませんでした。",
+    ownershipConflict: "競合を解消してから編集権を引き渡してください。",
+    noOwnership: "このタブには編集権がありません。",
+    operationBusy: "ファイルの操作が完了するまでお待ちください。",
+    operationOffline: "オフラインではファイルを変更する操作を実行できません。",
+    operationPending: "編集を保存し、競合を解消してから操作してください。",
+    operationRefreshFailed:
+      "サーバーの操作は完了しましたが、現在の内容を再取得できませんでした。ファイルを開き直してください。",
+    operationEditsRetained:
+      "サーバーの操作は完了しました。操作中の編集を保持しています。現在の内容を確認してください。",
+    referencesPending: "未解決の編集があるため、リンク関係を更新できません。",
+    referencesSaveFailed:
+      "編集中のファイルを保存できないため、リンク関係を更新できません。",
+    refreshReferencesFailed: "リンク関係を更新できませんでした。",
+    switchAttachmentsBusy: "添付処理中のため、ファイルを切り替えませんでした。",
+    switchPending: "未解決の編集があるため、ファイルを切り替えませんでした。",
+    readFileFailed: "ファイルを読み込めませんでした。",
+    readServerFailed: "サーバーの最新版を取得できませんでした。",
+    conflictAgain: "再び競合しました。サーバーの最新版を再取得しています。",
+    saveLocalFailed: "ローカル版を保存できませんでした。",
+    resolveFailed: "競合を解決できませんでした。もう一度選択してください。",
+    orphanPending:
+      "未解決の編集があるため、未参照アセットの再確認を中止しました。",
+    orphanSaveFailed:
+      "編集中のファイルを保存できないため、未参照アセットの再確認を中止しました。",
+    orphanUnreadable:
+      "読み取れない参照元があるため、未参照かどうかを確認できませんでした。",
+    orphanReferenced:
+      "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+    orphanScanFailed:
+      "最新の参照状態を確認できないため、Trashへの移動を中止しました。",
+    cutDone: "切り取りました",
+    copyDone: "コピーしました",
+    clipboardFailed: "クリップボードへコピーできませんでした。",
+    moveAttachmentsBusy: "添付処理中のため、移動を中止しました。",
+    movePending: "未解決の編集があるため、移動を中止しました。",
+    moveSaveFailed: "保存できなかったため、移動を中止しました。",
+    moveRefreshFailed:
+      "移動は完了しましたが、更新したファイルを再読込できませんでした。",
+    fileOperation: "ファイル操作",
+    move: "移動",
+    undoneFile: "ファイル操作を元に戻しました。",
+    undoFileRefreshFailed:
+      "ファイル操作は元に戻りましたが、Explorerを更新できませんでした。",
+    undoBatchMoveRefreshFailed:
+      "一括移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
+    undoMoveRefreshFailed:
+      "移動は元に戻りましたが、復元したファイルを再読込できませんでした。",
+    undoneMove: "移動を元に戻しました。",
+    refreshExplorerFailed: "Explorerを更新できませんでした。",
+    moveBatch: "一括移動",
+    batchMoveAttachmentsBusy: "添付処理中のため、一括移動を中止しました。",
+    batchMovePending: "未解決の編集があるため、一括移動を中止しました。",
+    batchMoveSaveFailed: "保存できなかったため、一括移動を中止しました。",
+    batchMoveRefreshFailed:
+      "一括移動は完了しましたが、編集中のファイルを再読込できませんでした。",
+    copyAttachmentsBusy: "添付処理中のため、コピーを中止しました。",
+    copyPending: "未解決の編集があるため、コピーを中止しました。",
+    copySaveFailed: "保存できなかったため、コピーを中止しました。",
+    batchCopyAttachmentsBusy: "添付処理中のため、一括コピーを中止しました。",
+    batchCopyPending: "未解決の編集があるため、一括コピーを中止しました。",
+    batchCopySaveFailed: "保存できなかったため、一括コピーを中止しました。",
+    copySourceMissing: "コピー元が見つかりません。",
+    pasteIntoSelf: "ディレクトリを自分自身の配下へ貼り付けることはできません。",
+    pasteSamePath: "切り取り元と貼り付け先が同じため、移動しませんでした。",
+    pasteOccupied: "貼り付け先に同じ名前の項目が存在します。",
+    batchMovePartial: "一括移動の一部だけが完了し、元に戻せませんでした。",
+    batchCopyPartial: "一括コピーの一部だけが完了し、元に戻せませんでした。",
+    pasteFailed: "貼り付けを完了できませんでした。",
+    moveExpired: "移動の確認期限が切れました。もう一度確認してください。",
+    moveChanged: "移動内容が変わりました。もう一度確認してください。",
+    moveLocalPending: "未解決のローカル編集があるため、移動を中止しました。",
+    batchMovePartialRefreshed:
+      "一括移動の一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。",
+    batchTrashPartialRefreshed:
+      "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。ExplorerとTrashを確認してください。",
+    operationFailed: "操作を完了できませんでした。",
+    fileCreatedOffline:
+      "ファイルをこの端末に作成しました。再接続後に同期します。",
+    directoryCreatedOffline:
+      "ディレクトリーをこの端末に作成しました。再接続後に同期します。",
+    batchMoveNamesCollide:
+      "同じ名前の項目が含まれるため、この移動先へ一括移動できません。",
+    alreadyMoved: "選択項目は既に移動先にあります。",
+    trashAttachmentsBusy: "添付処理中のため、Trashへの移動を中止しました。",
+    trashPending: "未解決の編集があるため、Trashへの移動を中止しました。",
+    trashSaveFailed: "保存できなかったため、Trashへの移動を中止しました。",
+    trashQueued:
+      "Trashへの移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。",
+    batchTrashAttachmentsBusy:
+      "添付処理中のため、Trashへの一括移動を中止しました。",
+    batchTrashPending:
+      "未解決の編集があるため、Trashへの一括移動を中止しました。",
+    batchTrashSaveFailed:
+      "保存できなかったため、Trashへの一括移動を中止しました。",
+    batchTrashPartial:
+      "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。",
+    trashUnsynced:
+      "未同期の編集や競合があるため、Trashへの移動を中止しました。",
+    trashRequiresCache:
+      "オフラインのTrashには、対象と配下の全ファイルを同期済みの状態で端末に保持する必要があります。リンクを含むディレクトリーは移動できません。",
+    recoveryOpen:
+      "復旧先のファイルを開き、このタブで編集権を取得してください。",
+    recoveryOwnership: "このタブで編集権を取得してから復旧してください。",
+    recoveryFailed:
+      "復旧内容を適用できませんでした。対象パスと接続状態を確認してください。",
+    recoveryDiscardConfirm:
+      "復旧用に保持した編集内容を完全に破棄します。この操作は取り消せません。",
+    recoveryDiscarded: "復旧用の編集内容を破棄しました。",
+    recoveryDiscardFailed: "復旧用の編集内容を破棄できませんでした。",
+    uploadUnavailable: "ファイルをアップロードできません。",
+    uploadBusy: "ファイル操作中のため、アップロードを中止しました。",
+    uploadPartialRefreshed:
+      "アップロードの一部だけが完了しました。Explorerを更新したので対象を確認してください。",
+    uploadPartialRefreshFailed:
+      "アップロードの一部だけが完了し、Explorerの更新にも失敗しました。再読込して対象を確認してください。",
+    uploadFailed: "ファイルをアップロードできませんでした。",
+    closePending: "未解決の編集があるため、タブを閉じませんでした。",
+    closeSaveFailed: "保存できなかったため、タブを閉じませんでした。",
+    quickOpen: "クイックオープン",
+    newNote: "新しいノートを作成",
+    saveFile: "現在のファイルを保存",
+    togglePreview: "編集とプレビューを切り替える",
+    splitView: "分割表示にする",
+    closeTab: "現在のタブを閉じる",
+    unpinTab: "現在のタブの固定を解除",
+    pinTab: "現在のタブを固定",
+    expandExplorer: "Explorerを展開",
+    expandRightPane: "右ペインを展開",
+    restoreRefreshFailed: "復元後のVaultを読み込めませんでした。",
+    attachmentFailed: "ファイルを添付できませんでした。",
+    mobilePanels: "モバイルパネル",
+    closeRightPane: "右ペインを閉じる",
+    openRightPane: "右ペインを開く",
+    commandPalette: "コマンドパレット",
+    searchCommands: "コマンドを検索",
+    searchFiles: "ファイル名またはパスを入力",
+    undoing: "元に戻しています…",
+    undoFile: "ファイル操作を元に戻す",
+    undoMove: "移動を元に戻す",
+    recoveryPreview: "復旧内容のプレビュー",
+    closeRecovery: "復旧内容を閉じる",
+    showRecovery: "復旧内容をすべて表示",
+    openTrash: "Trashを開く",
+    showFiles: "ファイルを表示",
+    explorerUpload: "Explorerへファイルをアップロード",
+    resizeExplorer: "Explorer幅を変更",
+    openFiles: "開いているファイル",
+    unpin: "固定を解除",
+    pin: "固定",
+    recentFiles: "最近開いたファイル",
+    selectFile: "ファイルを選択してください",
+    displayMode: "表示モード",
+    scrollSync: "スクロール同期",
+    scrollSyncHelp: "分割表示のソースとプレビューを同期",
+    mobileEditing: "モバイル編集",
+    ownershipHandingOver: "保存して編集権を引き渡しています。",
+    ownershipRefreshing: "最新の編集内容を取得しています。",
+    ownershipOtherTab: "別のタブで編集中です。このタブは読み取り専用です。",
+    trashConflictHelp:
+      "Trashへの移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてTrashへ移動できます。",
+    uploadConflictHelp:
+      "一括アップロードを停止しました。ローカル版を保持しています。ダウンロードして別の名前でアップロードできます。",
+    deletedConflictHelp:
+      "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。",
+    createConflictHelp:
+      "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。",
+    attachmentConflictHelp:
+      "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。",
+    textConflictHelp:
+      "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。",
+    resizePreview: "編集・プレビュー幅を変更",
+    resizeRightPane: "右ペイン幅を変更",
+    rightPane: "右ペイン",
+    scanFailed: "スキャンを実行できませんでした。",
+    newFilePath: "新しいファイルのパス",
+    newDirectoryPath: "新しいディレクトリのパス",
+    movePath: "移動先のパス",
+    moveDirectory: "移動先ディレクトリ",
+    duplicatePath: "複製先のパス",
+    linkImpact: "リンク更新の影響",
+    executeTrash: "Trashへ移動する",
+    moveWithLinks: "リンクを更新して移動",
+    openExplorer: "Explorerを開く",
+    recoveryTitle: "移動前の編集を復旧",
+    recoveryHelp:
+      "自動保存できなかった内容です。現在のファイルへ再適用するか、別のパスへコピーしてください。",
+    recoveryContent: "復旧内容",
+    recoveryApply: "現在のファイルへ再適用",
+    recoveryCopyPath: "コピー先のパス",
+    recoveryCopy: "指定先へコピー",
+    recoveryDiscardHelp:
+      "破棄すると、保持している編集内容をローカルから削除します。",
+    discard: "破棄",
+    loadingTree: "ファイル一覧を読み込み中",
+    sync: "同期",
+    capacityError: "容量エラー",
+    staleRecovery:
+      "移動前の編集を復旧用に保持しました。ファイルを開き直してください。",
+    draftError: "下書き保存エラー",
+    draftSaving: "下書き保存中",
+    draftSaved: "下書き保存済み",
+    localPending: "ローカル保留",
+    offline: "オフライン",
+    command: "コマンド",
+    loadingFile: "ファイルを読み込み中",
+    editHere: "このタブで編集",
+    ownershipUnsupported:
+      "この環境では複数タブの編集保護を利用できません。同じファイルは一つのタブで編集してください。",
+    resolveTitle: "保存競合の解決",
+    loadingServer: "サーバーの最新版を取得中",
+    refreshServer: "サーバー版を再取得",
+    selectExplorerFile: "Explorerからファイルを選択してください。",
+    propertiesHelp: "編集可能なMarkdownファイルを開くと表示されます。",
+    diagnostics: "診断情報",
+  },
   status: {
     title: "状態",
     scan: (completed: number, total: number) =>
@@ -231,6 +542,11 @@ export const ja = {
         description:
           "プレビュー上のドラッグ・キーボード操作、32〜4096pxのMarkdown書き戻し、縦横比と画面幅の維持",
       },
+      {
+        label: "Japanese UI catalog",
+        description:
+          "ワークスペース、設定、Explorer、属性、履歴、参照、同期、状態、エディターとビューアーの文言を型付き日本語カタログへ集約。パス・件数・期限付きの通知と確認文も共通に保持する",
+      },
     ],
 
     availableWithLimitations: [
@@ -370,9 +686,9 @@ export const ja = {
         description: "Remote MCP の保持上限付き監査記録と表示",
       },
       {
-        label: "settings and Japanese catalog",
+        label: "link repair setting",
         description:
-          "リンク修復のUI設定と、ワークスペース統合の日本語文言カタログ。添付先、エディター、検索、表示モードとレイアウトは端末・サーバー設定を分離",
+          "リンク修復のUI設定。添付先、エディター、検索、表示モードとレイアウトは端末・サーバー設定を分離",
       },
       {
         label: "cross-browser release tests",
