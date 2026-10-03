@@ -108,7 +108,10 @@ test("backs up and restores Vault bytes, SQLite settings, history, Trash and sym
       path: "note.md",
     });
     await symlink("../../outside.md", join(vaultRoot, "alias.md"));
-    ledger.setAssetDirectory("media/assets");
+    ledger.setServerSettings({
+      assetDirectory: "media/assets",
+      autoUpdateLinks: false,
+    });
     await expect(createBackup(config, backup)).rejects.toThrow(
       "runtime_in_use",
     );
@@ -164,6 +167,7 @@ test("backs up and restores Vault bytes, SQLite settings, history, Trash and sym
     expect(await readlink(join(newVault, "alias.md"))).toBe("../../outside.md");
     restored = await openRuntimeLedger(newVault, newState);
     expect(restored.getAssetDirectory()).toBe("media/assets");
+    expect(restored.getAutoUpdateLinks()).toBe(false);
     expect(restored.listRevisions("note.md")).toHaveLength(2);
     const restoredCoordinator = new ChangeCoordinator({
       vaultRoot: newVault,

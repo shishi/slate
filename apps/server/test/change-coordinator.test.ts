@@ -840,6 +840,96 @@ async function snapshotVault(
 }
 
 describe("ChangeCoordinator", () => {
+  test.each([false, true])(
+    "applies the shared link update setting to confirmed moves, batch=%s",
+    async (batch) => {
+      await withCoordinator(
+        async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+          await writeFile(join(vaultRoot, "source.txt"), "source\n");
+          const reference = "[source](source.txt)\n";
+          await writeFile(join(vaultRoot, "reference.md"), reference);
+          const app = createApp(
+            {
+              host: "127.0.0.1",
+              port: 8787,
+              vaultRoot,
+              stateRoot,
+              allowedOrigin: "http://localhost:5173",
+              version: "0.1.0",
+            },
+            { coordinator, ledger },
+          );
+          const setLinks = async (autoUpdateLinks: boolean) => {
+            const response = await app.request("/api/v1/settings", {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                assetDirectory: "_assets",
+                autoUpdateLinks,
+              }),
+            });
+            expect(response.status).toBe(200);
+          };
+          const move = {
+            sourcePath: "source.txt",
+            destinationPath: "renamed.txt",
+          };
+          const prepare = () =>
+            batch
+              ? coordinator.previewMoveEntries({ ...audit, moves: [move] })
+              : coordinator.previewMove({ ...audit, ...move });
+          const execute = (confirmationId: string, operationId: string) =>
+            batch
+              ? coordinator.moveEntries({
+                  ...audit,
+                  operationId,
+                  moves: [move],
+                  confirmationId,
+                })
+              : coordinator.moveEntry({
+                  ...audit,
+                  operationId,
+                  ...move,
+                  confirmationId,
+                });
+          await setLinks(false);
+          const preview = await prepare();
+          expect(preview.files).toEqual([]);
+          expect(preview.totalOccurrences).toBe(0);
+          await setLinks(true);
+          await expect(
+            execute(preview.confirmationId, "stale-setting-move"),
+          ).rejects.toMatchObject({ code: "confirmation_stale" });
+          expect(await Bun.file(join(vaultRoot, "source.txt")).text()).toBe(
+            "source\n",
+          );
+          expect((await prepare()).files).toHaveLength(1);
+          await setLinks(false);
+          await execute(
+            (await prepare()).confirmationId,
+            "no-link-update-move",
+          );
+          expect(await Bun.file(join(vaultRoot, "renamed.txt")).text()).toBe(
+            "source\n",
+          );
+          expect(await Bun.file(join(vaultRoot, "reference.md")).text()).toBe(
+            reference,
+          );
+          await coordinator.undoOperation({
+            ...audit,
+            operationId: "undo-no-link-update",
+            targetOperationId: "no-link-update-move",
+          });
+          expect(await Bun.file(join(vaultRoot, "source.txt")).text()).toBe(
+            "source\n",
+          );
+          expect(await Bun.file(join(vaultRoot, "reference.md")).text()).toBe(
+            reference,
+          );
+        },
+      );
+    },
+  );
   test("rejects snapshot children beneath a link before writing through the copy API", async () => {
     await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
       const outside = join(dirname(vaultRoot), "outside-snapshot");

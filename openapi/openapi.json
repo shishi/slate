@@ -2177,6 +2177,9 @@
           "assetDirectory": {
             "type": "string",
             "minLength": 1
+          },
+          "autoUpdateLinks": {
+            "type": "boolean"
           }
         },
         "required": [

@@ -847,11 +847,17 @@ describe("App", () => {
     const updateSettings = vi
       .fn()
       .mockRejectedValueOnce(new Error("offline"))
-      .mockResolvedValueOnce({ assetDirectory: "media/images" });
+      .mockResolvedValueOnce({
+        assetDirectory: "media/images",
+        autoUpdateLinks: true,
+      });
     render(
       <App
         api={createApi({
-          getSettings: async () => ({ assetDirectory: "_assets" }),
+          getSettings: async () => ({
+            assetDirectory: "_assets",
+            autoUpdateLinks: false,
+          }),
           updateSettings,
         })}
       />,
@@ -865,6 +871,11 @@ describe("App", () => {
       ),
     );
     expect(within(dialog).getByText(/^添付先はサーバー共通/)).toBeVisible();
+    const autoUpdateLinks = within(dialog).getByLabelText(
+      "改名・移動時にリンクを自動更新",
+    );
+    expect(autoUpdateLinks).not.toBeChecked();
+    fireEvent.click(autoUpdateLinks);
     fireEvent.change(within(dialog).getByLabelText("添付先ディレクトリー"), {
       target: { value: "media/images" },
     });
@@ -881,6 +892,7 @@ describe("App", () => {
     );
     expect(updateSettings).toHaveBeenLastCalledWith({
       assetDirectory: "media/images",
+      autoUpdateLinks: true,
     });
   });
 

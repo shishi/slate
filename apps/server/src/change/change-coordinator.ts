@@ -4285,10 +4285,12 @@ export class ChangeCoordinator {
       sourceRevisions.push([move.sourcePath, sourceRevision]);
     }
 
-    const scanner = new VaultScanner(this.reader);
-    await scanner.start();
-    if (!scanner.referenceIndex().analysisComplete) {
-      throw new ChangeError("reference_analysis_incomplete");
+    const autoUpdateLinks = this.ledger.getAutoUpdateLinks();
+    if (autoUpdateLinks) {
+      const scanner = new VaultScanner(this.reader);
+      await scanner.start();
+      if (!scanner.referenceIndex().analysisComplete)
+        throw new ChangeError("reference_analysis_incomplete");
     }
     const entries = await this.reader.listTree();
     const existingPaths = new Set(
@@ -4303,7 +4305,12 @@ export class ChangeCoordinator {
       { revision: string; format: TextFormat }
     >();
     for (const entry of entries) {
-      if (entry.type !== "file" || !isMarkdownPath(entry.path)) continue;
+      if (
+        !autoUpdateLinks ||
+        entry.type !== "file" ||
+        !isMarkdownPath(entry.path)
+      )
+        continue;
       const file = await this.reader.read(entry.path);
       if (file.kind !== "text") {
         throw new ChangeError("reference_analysis_incomplete");
@@ -4341,6 +4348,7 @@ export class ChangeCoordinator {
       .update(
         JSON.stringify([
           "slate-batch-move-preview-v1",
+          autoUpdateLinks,
           moves,
           sourceRevisions,
           entries.map((entry) => [entry.type, entry.path]),
@@ -4388,10 +4396,12 @@ export class ChangeCoordinator {
       throw new ChangeError("unsupported_entry_type");
     }
 
-    const scanner = new VaultScanner(this.reader);
-    await scanner.start();
-    if (!scanner.referenceIndex().analysisComplete) {
-      throw new ChangeError("reference_analysis_incomplete");
+    const autoUpdateLinks = this.ledger.getAutoUpdateLinks();
+    if (autoUpdateLinks) {
+      const scanner = new VaultScanner(this.reader);
+      await scanner.start();
+      if (!scanner.referenceIndex().analysisComplete)
+        throw new ChangeError("reference_analysis_incomplete");
     }
     const entries = await this.reader.listTree();
     const existingPaths = new Set(
@@ -4405,7 +4415,11 @@ export class ChangeCoordinator {
       { revision: string; format: TextFormat }
     >();
     for (const entry of entries) {
-      if (entry.type !== "file" || !isMarkdownPath(entry.path)) {
+      if (
+        !autoUpdateLinks ||
+        entry.type !== "file" ||
+        !isMarkdownPath(entry.path)
+      ) {
         continue;
       }
       const file = await this.reader.read(entry.path);
@@ -4449,6 +4463,7 @@ export class ChangeCoordinator {
       .update(
         JSON.stringify([
           "slate-move-preview-v1",
+          autoUpdateLinks,
           input.sourcePath,
           input.destinationPath,
           sourceRevision,

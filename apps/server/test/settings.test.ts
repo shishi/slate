@@ -50,21 +50,37 @@ describe("server asset directory settings", () => {
   test("defaults to _assets and persists a missing nested directory across restart", async () => {
     const initial = await app.request("/api/v1/settings");
     expect(initial.status).toBe(200);
-    expect(await initial.json()).toEqual({ assetDirectory: "_assets" });
+    expect(await initial.json()).toEqual({
+      assetDirectory: "_assets",
+      autoUpdateLinks: true,
+    });
 
-    const updated = await app.request(
-      "/api/v1/settings",
-      settingsRequest("notes/添付/images", { Origin: allowedOrigin }),
-    );
+    const updated = await app.request("/api/v1/settings", {
+      ...settingsRequest("notes/添付/images", { Origin: allowedOrigin }),
+      body: JSON.stringify({
+        assetDirectory: "notes/添付/images",
+        autoUpdateLinks: false,
+      }),
+    });
     expect(updated.status).toBe(200);
     expect(await updated.json()).toEqual({
       assetDirectory: "notes/添付/images",
+      autoUpdateLinks: false,
     });
     ledger.close();
     ledger = Ledger.open(join(sandbox, "state", "ledger.sqlite"));
     app = createApp(config(), { ledger });
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "notes/添付/images",
+      autoUpdateLinks: false,
+    });
+    const legacyUpdate = await app.request(
+      "/api/v1/settings",
+      settingsRequest("attachments"),
+    );
+    expect(await legacyUpdate.json()).toEqual({
+      assetDirectory: "attachments",
+      autoUpdateLinks: false,
     });
   });
 
@@ -210,6 +226,7 @@ describe("server asset directory settings", () => {
     }
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
+      autoUpdateLinks: true,
     });
   });
 
@@ -231,6 +248,7 @@ describe("server asset directory settings", () => {
     }
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
+      autoUpdateLinks: true,
     });
   });
 
@@ -248,6 +266,7 @@ describe("server asset directory settings", () => {
     }
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
+      autoUpdateLinks: true,
     });
     expect(
       (await app.request("/api/v1/settings", settingsRequest("attachments")))

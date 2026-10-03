@@ -24,6 +24,7 @@ export function AssetSettings({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
+  const [autoUpdateLinks, setAutoUpdateLinks] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -75,6 +76,7 @@ export function AssetSettings({
         const settings = await api.getSettings();
         if (active) {
           setAssetDirectory(settings.assetDirectory);
+          setAutoUpdateLinks(settings.autoUpdateLinks ?? true);
           setLoaded(true);
         }
       } catch {
@@ -101,8 +103,12 @@ export function AssetSettings({
     setError(null);
     setNotice(null);
     try {
-      const settings = await api.updateSettings({ assetDirectory });
+      const settings = await api.updateSettings({
+        assetDirectory,
+        autoUpdateLinks,
+      });
       setAssetDirectory(settings.assetDirectory);
+      setAutoUpdateLinks(settings.autoUpdateLinks ?? true);
       setNotice(ja.settings.saved);
     } catch {
       setError(ja.settings.saveFailed);
@@ -302,6 +308,19 @@ export function AssetSettings({
             <p id="asset-settings-description">
               {ja.settings.assetDescription}
             </p>
+            <label>
+              <input
+                type="checkbox"
+                checked={autoUpdateLinks}
+                disabled={!loaded || saving}
+                onChange={(event) => {
+                  setAutoUpdateLinks(event.currentTarget.checked);
+                  setNotice(null);
+                }}
+              />
+              {ja.settings.autoUpdateLinks}
+            </label>
+            <p>{ja.settings.linkUpdateDescription}</p>
             {loading ? <p role="status">{ja.settings.loading}</p> : null}
             {error ? <p role="alert">{error}</p> : null}
             {notice ? <p role="status">{notice}</p> : null}

@@ -24,7 +24,7 @@ export const ja = {
       "消去のために新たなサーバー変更は送信しません。すでに送信済みの処理は取り消せません。オフライン起動用のアプリは残ります。",
     erase: "消去する",
     scope:
-      "添付先はサーバー共通で、すべての端末に適用されます。表示とエディターの設定はこのブラウザーに保存され、オフラインでもすぐ反映されます。",
+      "添付先はサーバー共通で、リンク自動更新とともにすべての端末に適用されます。表示とエディターの設定はこのブラウザーに保存され、オフラインでもすぐ反映されます。",
     deviceTitle: "この端末の表示とエディター",
     lineWrapping: "長い行を折り返す",
     lineNumbers: "行番号を表示",
@@ -59,7 +59,10 @@ export const ja = {
     eraseVault: "この端末の Vault データを消去",
     eraseUnavailable:
       "このブラウザーでは複数タブ間の安全な消去を保証できないため、アプリ内からの消去は利用できません。",
-    sharedTitle: "サーバー共通の添付先",
+    sharedTitle: "サーバー共通の添付先とリンク",
+    autoUpdateLinks: "改名・移動時にリンクを自動更新",
+    linkUpdateDescription:
+      "有効な場合、確認したMarkdown・Wikiの参照を改名・移動と一緒に更新します。無効な場合、参照元の本文は変更しません。外部移動で壊れたリンクの手動修復はどちらでも使えます。",
     assetDirectory: "添付先ディレクトリー",
     assetDescription:
       "Vault 相対のパスを指定します（例: media/images）。既存の添付ファイルは移動しません。",
@@ -653,7 +656,7 @@ export const ja = {
       {
         label: "move link maintenance",
         description:
-          "単一・一括移動前の標準Markdown・wikiリンク影響確認、確認後の一括更新、クラッシュ復旧、対象が変わっていない場合の操作単位Undo",
+          "単一・一括移動前の標準Markdown・wikiリンク影響確認、確認後の一括更新、クラッシュ復旧、対象が変わっていない場合の操作単位Undo。自動更新は既定で有効で、サーバー共通設定から切り替えられる",
       },
       {
         label: "recoverable file Undo",
@@ -692,11 +695,6 @@ export const ja = {
       {
         label: "MCP audit activity",
         description: "Remote MCP の保持上限付き監査記録と表示",
-      },
-      {
-        label: "link repair setting",
-        description:
-          "リンク修復のUI設定。添付先、エディター、検索、表示モードとレイアウトは端末・サーバー設定を分離",
       },
       {
         label: "cross-browser release tests",

@@ -993,6 +993,7 @@ export interface PropertyTypeRequest {
 export interface ServerSettings {
   /** @minLength 1 */
   assetDirectory: string;
+  autoUpdateLinks?: boolean;
 }
 
 export type LivenessResponseStatus =

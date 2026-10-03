@@ -7,7 +7,10 @@ import { resolveWriteSafePath } from "../domain/path-policy";
 import type { Ledger } from "../storage/ledger";
 
 const serverSettings = z
-  .object({ assetDirectory: z.string().min(1) })
+  .object({
+    assetDirectory: z.string().min(1),
+    autoUpdateLinks: z.boolean().optional(),
+  })
   .openapi("ServerSettings");
 const settingsError = z.object({ code: z.string() }).openapi("SettingsError");
 const errorResponse = {
@@ -120,14 +123,20 @@ export function registerSettingsRoutes(
   app.openapi(getSettingsRoute, (context) => {
     if (!ledger) return context.json({ code: "settings_unavailable" }, 503);
     try {
-      return context.json({ assetDirectory: ledger.getAssetDirectory() }, 200);
+      return context.json(
+        {
+          assetDirectory: ledger.getAssetDirectory(),
+          autoUpdateLinks: ledger.getAutoUpdateLinks(),
+        },
+        200,
+      );
     } catch {
       return context.json({ code: "internal_error" }, 500);
     }
   });
   app.openapi(putSettingsRoute, async (context) => {
     if (!ledger) return context.json({ code: "settings_unavailable" }, 503);
-    const { assetDirectory } = context.req.valid("json");
+    const { assetDirectory, autoUpdateLinks } = context.req.valid("json");
     try {
       const absolute = await resolveWriteSafePath(vaultRoot, assetDirectory);
       if (
@@ -152,8 +161,14 @@ export function registerSettingsRoutes(
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
-      ledger.setAssetDirectory(assetDirectory);
-      return context.json({ assetDirectory }, 200);
+      ledger.setServerSettings({ assetDirectory, autoUpdateLinks });
+      return context.json(
+        {
+          assetDirectory,
+          autoUpdateLinks: ledger.getAutoUpdateLinks(),
+        },
+        200,
+      );
     } catch (error) {
       if (error instanceof VaultError)
         return context.json({ code: error.code }, 400);

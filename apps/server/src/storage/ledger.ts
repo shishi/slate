@@ -558,14 +558,34 @@ export class Ledger {
     return settings.asset_directory;
   }
 
-  setAssetDirectory(path: string): void {
+  getAutoUpdateLinks(): boolean {
+    const settings = this.database
+      .query<{ auto_update_links: number }, []>(
+        "SELECT auto_update_links FROM link_settings WHERE id = 1",
+      )
+      .get();
+    if (!settings) throw new Error("link_settings_unavailable");
+    return settings.auto_update_links === 1;
+  }
+
+  setServerSettings({
+    assetDirectory,
+    autoUpdateLinks,
+  }: {
+    assetDirectory: string;
+    autoUpdateLinks?: boolean;
+  }): void {
     this.transaction(() => {
       this.database
         .query("INSERT OR IGNORE INTO asset_directories (path) VALUES (?)")
-        .run(path);
+        .run(assetDirectory);
       this.database
         .query("UPDATE asset_settings SET asset_directory = ? WHERE id = 1")
-        .run(path);
+        .run(assetDirectory);
+      if (autoUpdateLinks !== undefined)
+        this.database
+          .query("UPDATE link_settings SET auto_update_links = ? WHERE id = 1")
+          .run(autoUpdateLinks ? 1 : 0);
     });
   }
 
