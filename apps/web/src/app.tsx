@@ -72,6 +72,12 @@ import {
   CommandSwitcher,
   type SwitcherItem,
 } from "./features/workspace/command-switcher";
+import {
+  DocumentOwnership,
+  editingProtectionAvailable,
+  type OwnershipState,
+  type SharedDocument,
+} from "./features/workspace/document-ownership";
 import { DocumentToc } from "./features/workspace/document-toc";
 import {
   adjustPanelWidth,
@@ -126,6 +132,12 @@ export type BrowserApi = {
   readFile: (
     path: string,
   ) => Promise<VaultFileResponse & { queuedOperationId?: string }>;
+  readEditingFile?: (
+    path: string,
+  ) => Promise<
+    VaultFileResponse & { queuedOperationId?: string; baselineValue?: string }
+  >;
+  releaseEditingFile?: (path: string) => void;
   listRevisions?: (path: string) => Promise<RevisionListResponse>;
   readRevision?: (
     path: string,
@@ -188,6 +200,7 @@ type OpenDocument = {
   warning?: string;
   addExternalChangesToHistory?: boolean;
   queuedOperationId?: string;
+  baselineValue?: string;
 };
 
 type DocumentIdentity = Pick<OpenDocument, "path" | "value" | "revision">;
@@ -494,7 +507,9 @@ function movePath(path: string, source: string, destination: string): string {
 
 function toOpenDocument(
   path: string,
-  file: Awaited<ReturnType<BrowserApi["readFile"]>>,
+  file: Awaited<ReturnType<BrowserApi["readFile"]>> & {
+    baselineValue?: string;
+  },
 ): OpenDocument {
   const sessionId = operationId();
   if (file.kind === "text" && file.content !== undefined) {
@@ -505,6 +520,7 @@ function toOpenDocument(
       revision: file.revision,
       readOnly: false,
       queuedOperationId: file.queuedOperationId,
+      baselineValue: file.baselineValue,
       warning:
         file.warning === "large_file"
           ? "大きなファイルです。編集時の負荷に注意してください。"
@@ -651,6 +667,34 @@ export function App({
   const selectionRequestRef = useRef(0);
   const documentGenerationRef = useRef(0);
   const currentDocumentRef = useRef<OpenDocument | null>(null);
+  const ownershipRef = useRef<DocumentOwnership | null>(null);
+  const protectionAvailable = editingProtectionAvailable();
+  const [ownershipState, setOwnershipState] = useState<{
+    state: OwnershipState;
+    reason?: string;
+  }>({ state: "following" });
+  const ownsDocument = () =>
+    !protectionAvailable ||
+    Boolean(
+      ownershipRef.current?.path === currentDocumentRef.current?.path &&
+        ownershipRef.current?.canSave,
+    );
+  const canEditDocument = () =>
+    !protectionAvailable ||
+    Boolean(
+      ownershipRef.current?.path === currentDocumentRef.current?.path &&
+        ownershipRef.current?.canEdit,
+    );
+  const ownsDocumentRef = useRef(ownsDocument);
+  const canEditDocumentRef = useRef(canEditDocument);
+  ownsDocumentRef.current = ownsDocument;
+  canEditDocumentRef.current = canEditDocument;
+  const documentEditable =
+    !protectionAvailable ||
+    Boolean(
+      ownershipRef.current?.path === document?.path &&
+        ownershipRef.current?.canEdit,
+    );
   const operationDialogRef = useRef<HTMLDialogElement>(null);
   const explorerUploadInputRef = useRef<HTMLInputElement>(null);
   const explorerUploadParentRef = useRef("");
@@ -980,6 +1024,8 @@ export function App({
     }) => {
       if (historyBusyRef.current)
         throw new Error("history_mutation_in_progress");
+      if (!ownsDocumentRef.current())
+        throw new Error("document_edit_ownership_required");
       const generation = documentGenerationRef.current;
       const identity = documentIdentity(currentDocumentRef.current);
       const displayedPath = displayedDocumentPathRef.current;
@@ -1052,12 +1098,14 @@ export function App({
     enabled: Boolean(
       document &&
         !document.readOnly &&
+        ownsDocument() &&
         !fileLoading &&
         !historyBusy &&
         Object.keys(recoveryBusy).length === 0,
     ),
     path: document?.sessionId,
     queuedOperationId: document?.queuedOperationId,
+    baselineValue: document?.baselineValue,
     save: saveDocument,
     onCanonicalContent: (content, savedValue) => {
       const current = currentDocumentRef.current;
@@ -1102,20 +1150,121 @@ export function App({
     return autosave.flush();
   }, [autosave, sync]);
 
+  const ownershipCallbacksRef = useRef({
+    acquire: async () => {},
+    snapshot: (): SharedDocument | null => null,
+    follow: (_snapshot: SharedDocument) => {},
+    flush: async (): Promise<string | null> => null,
+  });
+  ownershipCallbacksRef.current = {
+    acquire: async () => {
+      const current = currentDocumentRef.current;
+      if (!current) return;
+      const owner = ownershipRef.current;
+      const generation = documentGenerationRef.current;
+      const file = await (api.readEditingFile ?? api.readFile)(current.path);
+      if (
+        ownershipRef.current !== owner ||
+        currentDocumentRef.current?.path !== current.path ||
+        generation !== documentGenerationRef.current
+      ) {
+        api.releaseEditingFile?.(current.path);
+        throw new Error("document_selection_changed");
+      }
+      const next = toOpenDocument(current.path, file);
+      currentDocumentRef.current = next;
+      effectiveSavePathRef.current = current.path;
+      setDocument(next);
+    },
+    snapshot: () => {
+      const current = currentDocumentRef.current;
+      return current ? { value: current.value, ...autosave.snapshot() } : null;
+    },
+    follow: (snapshot) => {
+      const current = currentDocumentRef.current;
+      if (
+        !current ||
+        ownershipRef.current?.path !== current.path ||
+        ownsDocumentRef.current()
+      )
+        return;
+      const next = {
+        ...current,
+        value: snapshot.value,
+        revision: snapshot.revision,
+        baselineValue: snapshot.baselineValue,
+        queuedOperationId: snapshot.queuedOperationId,
+        addExternalChangesToHistory: false,
+      };
+      currentDocumentRef.current = next;
+      setDocument(next);
+    },
+    flush: async () => {
+      if (
+        attachmentBusyRef.current > 0 ||
+        fileMutationBusyRef.current > 0 ||
+        historyBusyRef.current ||
+        fileLoading ||
+        conflictResolving ||
+        Object.keys(recoveryBusy).length > 0 ||
+        operationSubmittingRef.current
+      )
+        return "ファイルの操作中のため、編集権を引き渡せませんでした。";
+      if (
+        sync?.state?.conflicts.some(
+          (conflict) => conflict.path === currentDocumentRef.current?.path,
+        )
+      )
+        return "競合を解消してから編集権を引き渡してください。";
+      const result = await flushDocument();
+      return result.status === "synced"
+        ? null
+        : "保存できないため、編集権を引き渡せませんでした。";
+    },
+  };
+  useLayoutEffect(() => {
+    if (!protectionAvailable || !document?.path || document.readOnly) return;
+    const owner = new DocumentOwnership(document.path, {
+      acquire: () => ownershipCallbacksRef.current.acquire(),
+      snapshot: () => ownershipCallbacksRef.current.snapshot(),
+      follow: (snapshot) => ownershipCallbacksRef.current.follow(snapshot),
+      flush: () => ownershipCallbacksRef.current.flush(),
+      changed: (state, reason) => {
+        if (state === "following" || state === "error")
+          api.releaseEditingFile?.(document.path);
+        setOwnershipState({ state, reason });
+      },
+    });
+    ownershipRef.current = owner;
+    setOwnershipState({ state: owner.state });
+    return () => {
+      owner.close();
+      api.releaseEditingFile?.(document.path);
+      if (ownershipRef.current === owner) ownershipRef.current = null;
+    };
+  }, [api, document?.path, document?.readOnly, protectionAvailable]);
+  // Publish when the displayed content or its autosave baseline changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these values trigger publishing the current ref snapshot.
+  useEffect(() => {
+    ownershipRef.current?.publish();
+  }, [document?.value, autosave.revision, autosave.status]);
+
   const historyBlockedReason =
-    fileLoading || historyBusy
-      ? "ファイルの操作が完了するまでお待ちください。"
-      : sync?.state?.status === "offline" || !navigator.onLine
-        ? "オフラインではファイルを変更する操作を実行できません。"
-        : (!document?.readOnly && autosave.status !== "synced") ||
-            (sync?.state?.pendingCount ?? 0) > 0 ||
-            (sync?.state?.conflicts.length ?? 0) > 0 ||
-            sync?.draftStatus === "draft_saving" ||
-            sync?.draftStatus === "draft_error" ||
-            sync?.draftStatus === "stale_path_error" ||
-            sync?.draftStatus === "quota_error"
-          ? "編集を保存し、競合を解消してから操作してください。"
-          : null;
+    !document?.readOnly && !documentEditable
+      ? "このタブには編集権がありません。"
+      : fileLoading || historyBusy
+        ? "ファイルの操作が完了するまでお待ちください。"
+        : sync?.state?.status === "offline" || !navigator.onLine
+          ? "オフラインではファイルを変更する操作を実行できません。"
+          : (!document?.readOnly && autosave.status !== "synced") ||
+              (sync?.state?.pendingCount ?? 0) > 0 ||
+              (sync?.state?.conflicts.length ?? 0) > 0 ||
+              sync?.draftStatus === "draft_saving" ||
+              sync?.draftStatus === "draft_error" ||
+              sync?.draftStatus === "stale_path_error" ||
+              sync?.draftStatus === "quota_error"
+            ? "編集を保存し、競合を解消してから操作してください。"
+            : null;
   const historyStateRef = useRef({
     blockedReason: historyBlockedReason,
     revision: autosave.revision,
@@ -1135,6 +1284,7 @@ export function App({
       : historyStateRef.current.revision;
     if (
       !current ||
+      (!current.readOnly && !canEditDocumentRef.current()) ||
       historyStateRef.current.blockedReason ||
       historyBusyRef.current ||
       (kind === "timestamp_repair" && fileMutationBusyRef.current > 0) ||
@@ -1248,7 +1398,13 @@ export function App({
   const updateDocumentValue = useCallback(
     (value: string, addExternalChangesToHistory = true) => {
       const current = currentDocumentRef.current;
-      if (!current || current.readOnly || current.value === value) return;
+      if (
+        !current ||
+        current.readOnly ||
+        !canEditDocumentRef.current() ||
+        current.value === value
+      )
+        return;
       if (sync) {
         draftRevisionRef.current += 1;
         void sync
@@ -1481,6 +1637,7 @@ export function App({
   }, [api, autosave.status, conflictPath, conflictReload, syncConflictId]);
 
   const adoptServerConflict = () => {
+    if (!canEditDocumentRef.current()) return;
     if (!conflictServer) return;
     setDocument((current) =>
       current?.path === conflictServer.path
@@ -1492,6 +1649,7 @@ export function App({
   };
 
   const overwriteConflict = async () => {
+    if (!canEditDocumentRef.current()) return;
     if (!document || !conflictServer || document.path !== conflictServer.path) {
       return;
     }
@@ -1546,6 +1704,7 @@ export function App({
   };
 
   const resolveSyncConflict = async (choice: "local" | "server") => {
+    if (!canEditDocumentRef.current()) return;
     if (!document || !syncConflict || !sync?.resolveConflict) return;
     setConflictResolving(true);
     setConflictError(null);
@@ -3005,6 +3164,20 @@ export function App({
     destinationPath: string,
   ) => {
     if (!sync?.recoverStaleMutation || !destinationPath.trim()) return;
+    if (
+      protectionAvailable &&
+      mode === "reapply" &&
+      destinationPath.trim() !== currentDocumentRef.current?.path
+    ) {
+      setRecoveryError(
+        "復旧先のファイルを開き、このタブで編集権を取得してください。",
+      );
+      return;
+    }
+    if (currentDocumentRef.current && !canEditDocumentRef.current()) {
+      setRecoveryError("このタブで編集権を取得してから復旧してください。");
+      return;
+    }
     const recoveryIdentity = staleRecoveryIdentity(claimId, kind);
     const generation = documentGenerationRef.current + 1;
     documentGenerationRef.current = generation;
@@ -3301,6 +3474,7 @@ export function App({
       if (
         !current ||
         current.readOnly ||
+        !canEditDocumentRef.current() ||
         !api.uploadFile ||
         fileMutationBusyRef.current > 0
       ) {
@@ -3712,7 +3886,7 @@ export function App({
       onUserScrollIntent={() => {
         programmaticSourceOffsetRef.current = null;
       }}
-      readOnly={document.readOnly}
+      readOnly={document.readOnly || !documentEditable}
       sourceNavigation={
         sourceNavigation?.sessionId === document.sessionId
           ? sourceNavigation
@@ -4276,7 +4450,7 @@ export function App({
               コマンド
             </button>
             <button
-              disabled={!document || document.readOnly}
+              disabled={!document || document.readOnly || !documentEditable}
               onClick={() => void flushDocument()}
               type="button"
             >
@@ -4284,6 +4458,34 @@ export function App({
             </button>
           </div>
           {fileLoading ? <p>ファイルを読み込み中</p> : null}
+          {document && !document.readOnly ? (
+            protectionAvailable ? (
+              <div role="status">
+                {!documentEditable ? (
+                  <p>
+                    {ownershipState.state === "transferring"
+                      ? "保存して編集権を引き渡しています。"
+                      : ownershipState.state === "acquiring"
+                        ? "最新の編集内容を取得しています。"
+                        : "別のタブで編集中です。このタブは読み取り専用です。"}
+                  </p>
+                ) : null}
+                {ownershipState.reason ? <p>{ownershipState.reason}</p> : null}
+                {ownershipState.state === "following" ? (
+                  <button
+                    type="button"
+                    onClick={() => ownershipRef.current?.request()}
+                  >
+                    このタブで編集
+                  </button>
+                ) : null}
+              </div>
+            ) : (
+              <p role="status">
+                この環境では複数タブの編集保護を利用できません。同じファイルは一つのタブで編集してください。
+              </p>
+            )
+          ) : null}
           {document?.warning ? <p role="status">{document.warning}</p> : null}
           {(autosave.status === "conflict" || syncConflict) && document ? (
             <section
@@ -4462,8 +4664,10 @@ export function App({
                       availablePaths={tree.entries
                         .filter((entry) => entry.type === "file")
                         .map((entry) => entry.path)}
-                      onChangeSource={(value) =>
-                        updateDocumentValue(value, true)
+                      onChangeSource={
+                        documentEditable
+                          ? (value) => updateDocumentValue(value, true)
+                          : undefined
                       }
                       onEditSource={(offset) => navigateSource(offset, true)}
                       onOpenVaultFile={(path, headingId) => {
@@ -4699,55 +4903,60 @@ export function App({
               {documentLanguage === "markdown" &&
               document &&
               !document.readOnly ? (
-                <MarkdownProperties
-                  key={`properties:${document.sessionId}`}
-                  onChange={(value) => updateDocumentValue(value, true)}
-                  repairBlockedReason={
-                    historyBlockedReason ??
-                    (operationSubmitting ||
-                    undoBusy ||
-                    Object.keys(recoveryBusy).length > 0
-                      ? "ファイルの操作が完了するまでお待ちください。"
-                      : null)
-                  }
-                  onPreviewTimestampRepair={
-                    api.previewTimestampRepair && api.repairTimestamps
-                      ? async () => {
-                          const current = currentDocumentRef.current;
-                          if (
-                            !current ||
-                            current.readOnly ||
-                            historyStateRef.current.blockedReason ||
-                            fileMutationBusyRef.current > 0
-                          )
-                            throw new Error("timestamp_repair_pending_edits");
-                          return api.previewTimestampRepair?.({
-                            ...audit,
-                            path: current.path,
-                            baseRevision: historyStateRef.current.revision,
-                          });
-                        }
-                      : undefined
-                  }
-                  onRepairTimestamps={async (preview) => {
-                    const warning = await mutateHistory(
-                      "timestamp_repair",
-                      preview.confirmationId,
-                      {
-                        path: preview.path,
-                        revision: preview.baseRevision,
-                        content: document.value,
-                      },
-                    );
-                    setNotice(
-                      warning ??
-                        "管理日時を修復しました。履歴から元に戻せます。",
-                    );
-                    return warning;
-                  }}
-                  pane
-                  source={document.value}
-                />
+                <fieldset
+                  disabled={!documentEditable}
+                  style={{ border: 0, margin: 0, padding: 0 }}
+                >
+                  <MarkdownProperties
+                    key={`properties:${document.sessionId}`}
+                    onChange={(value) => updateDocumentValue(value, true)}
+                    repairBlockedReason={
+                      historyBlockedReason ??
+                      (operationSubmitting ||
+                      undoBusy ||
+                      Object.keys(recoveryBusy).length > 0
+                        ? "ファイルの操作が完了するまでお待ちください。"
+                        : null)
+                    }
+                    onPreviewTimestampRepair={
+                      api.previewTimestampRepair && api.repairTimestamps
+                        ? async () => {
+                            const current = currentDocumentRef.current;
+                            if (
+                              !current ||
+                              current.readOnly ||
+                              historyStateRef.current.blockedReason ||
+                              fileMutationBusyRef.current > 0
+                            )
+                              throw new Error("timestamp_repair_pending_edits");
+                            return api.previewTimestampRepair?.({
+                              ...audit,
+                              path: current.path,
+                              baseRevision: historyStateRef.current.revision,
+                            });
+                          }
+                        : undefined
+                    }
+                    onRepairTimestamps={async (preview) => {
+                      const warning = await mutateHistory(
+                        "timestamp_repair",
+                        preview.confirmationId,
+                        {
+                          path: preview.path,
+                          revision: preview.baseRevision,
+                          content: document.value,
+                        },
+                      );
+                      setNotice(
+                        warning ??
+                          "管理日時を修復しました。履歴から元に戻せます。",
+                      );
+                      return warning;
+                    }}
+                    pane
+                    source={document.value}
+                  />
+                </fieldset>
               ) : (
                 <section
                   aria-label="属性"

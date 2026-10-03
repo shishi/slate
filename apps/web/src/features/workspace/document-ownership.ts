@@ -1,0 +1,172 @@
+export const DOCUMENT_EDIT_LOCK_PREFIX = "slate-edit:";
+
+export type SharedDocument = {
+  value: string;
+  revision: string;
+  baselineValue: string;
+  queuedOperationId?: string;
+};
+
+export type OwnershipState =
+  | "following"
+  | "acquiring"
+  | "editing"
+  | "transferring"
+  | "error";
+
+type Message =
+  | { type: "hello" | "request"; sender: string }
+  | { type: "snapshot"; sender: string; snapshot: SharedDocument }
+  | { type: "denied"; sender: string; reason: string };
+
+export function editingProtectionAvailable(): boolean {
+  return Boolean(navigator.locks && typeof BroadcastChannel !== "undefined");
+}
+
+// The lock lasts for the selected document's editing lifetime. Short storage
+// mutations continue to use the separate slate-browser-mutation lock.
+export class DocumentOwnership {
+  state: OwnershipState = "following";
+  readonly #id = crypto.randomUUID();
+  readonly #channel: BroadcastChannel;
+  #waiting: AbortController | null = null;
+  #release: (() => void) | null = null;
+  #closed = false;
+  #handoffRequested = false;
+
+  constructor(
+    readonly path: string,
+    readonly callbacks: {
+      acquire: () => Promise<void>;
+      snapshot: () => SharedDocument | null;
+      follow: (snapshot: SharedDocument) => void;
+      flush: () => Promise<string | null>;
+      changed: (state: OwnershipState, reason?: string) => void;
+    },
+  ) {
+    this.#channel = new BroadcastChannel(`slate-edit:${path}`);
+    this.#channel.onmessage = (event: MessageEvent<Message>) => {
+      if (this.#closed) return;
+      const message = event.data;
+      if (message.sender === this.#id) return;
+      if (message.type === "hello") this.publish();
+      if (message.type === "snapshot" && this.state === "following")
+        callbacks.follow(message.snapshot);
+      if (message.type === "denied" && this.state === "following")
+        callbacks.changed(this.state, message.reason);
+      if (message.type === "request") {
+        if (this.state === "editing") void this.#handoff();
+        else if (this.state === "acquiring") this.#handoffRequested = true;
+        else if (this.state === "following") {
+          // Put other waiters behind the requesting tab, which is already queued.
+          this.#waiting?.abort();
+          this.#enqueue();
+        }
+      }
+    };
+    this.#enqueue();
+    this.#channel.postMessage({ type: "hello", sender: this.#id });
+  }
+
+  get canSave(): boolean {
+    return this.state === "editing" || this.state === "transferring";
+  }
+  get canEdit(): boolean {
+    return this.state === "editing";
+  }
+
+  #change(state: OwnershipState, reason?: string) {
+    this.state = state;
+    if (!this.#closed) this.callbacks.changed(state, reason);
+  }
+
+  #enqueue() {
+    if (this.#closed) return;
+    const waiting = new AbortController();
+    this.#waiting = waiting;
+    void navigator.locks
+      .request(
+        `${DOCUMENT_EDIT_LOCK_PREFIX}${this.path}`,
+        { signal: waiting.signal },
+        async () => {
+          if (this.#closed) return;
+          this.#waiting = null;
+          const held = new Promise<void>((resolve) => {
+            this.#release = resolve;
+          });
+          this.#change("acquiring");
+          try {
+            await this.callbacks.acquire();
+            if (this.#closed) return;
+            if (this.#handoffRequested) {
+              this.#handoffRequested = false;
+              // No input was enabled during acquisition, so this tab has no
+              // unflushed edits. Leave the durable snapshot for the requester.
+              this.#change("following");
+              this.#release?.();
+              this.#enqueue();
+              return;
+            }
+            this.#change("editing");
+            this.publish();
+            await held;
+          } catch {
+            this.#change(
+              "error",
+              "最新の編集内容を取得できませんでした。ファイルを開き直してください。",
+            );
+          } finally {
+            this.#release = null;
+          }
+        },
+      )
+      .catch(() => {
+        if (!waiting.signal.aborted)
+          this.#change("error", "編集権を取得できませんでした。");
+      });
+  }
+
+  request() {
+    if (this.state !== "following") return;
+    this.#channel.postMessage({ type: "request", sender: this.#id });
+  }
+
+  publish() {
+    if (!this.canSave || this.#closed) return;
+    const snapshot = this.callbacks.snapshot();
+    if (snapshot)
+      this.#channel.postMessage({
+        type: "snapshot",
+        sender: this.#id,
+        snapshot,
+      });
+  }
+
+  async #handoff() {
+    this.#change("transferring");
+    let reason: string | null;
+    try {
+      reason = await this.callbacks.flush();
+    } catch {
+      reason = "保存できないため、編集権を引き渡せませんでした。";
+    }
+    if (this.#closed) return;
+    if (reason) {
+      this.#change("editing", reason);
+      this.#channel.postMessage({ type: "denied", sender: this.#id, reason });
+      return;
+    }
+    this.publish();
+    this.#change("following");
+    this.#release?.();
+    this.#enqueue();
+  }
+
+  close() {
+    this.#closed = true;
+    this.state = "following";
+    this.#waiting?.abort();
+    this.#release?.();
+    this.#channel.close();
+  }
+}

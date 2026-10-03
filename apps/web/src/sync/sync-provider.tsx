@@ -1345,6 +1345,49 @@ export function createOfflineApi(
     await reconcileUndoIntents(remote, database, vault, mutationGate);
     await engine.resumeAfterMoveRecovery();
   };
+  const readDurableEditingFile = async (path: string) => {
+    const draft = await database.get("drafts", path);
+    const pending = (await database.getAll("pendingOperations"))
+      .filter((operation) => operation.path === path)
+      .sort((left, right) => right.createdAt - left.createdAt)[0];
+    if (pending) {
+      await database.put("pendingOperations", {
+        ...pending,
+        confirmationRequired: true,
+      });
+      engine.observeEditingOperation(
+        pending,
+        await database.count("pendingOperations"),
+      );
+    }
+    if (draft || pending) {
+      const content =
+        draft && (!pending || draft.updatedAt >= pending.createdAt)
+          ? draft.content
+          : (pending?.content ?? "");
+      const replica = await database.get("replica", path);
+      const cached = await vault.read(path);
+      return {
+        kind: "text" as const,
+        content,
+        revision:
+          (draft && (!pending || draft.updatedAt >= pending.createdAt)
+            ? draft.baseRevision
+            : pending?.baseRevision) ??
+          pending?.baseRevision ??
+          replica?.revision ??
+          "legacy-draft-base-unknown",
+        baselineValue:
+          pending?.content ?? (cached ? decoder.decode(cached) : ""),
+        ...(pending ? { queuedOperationId: pending.operationId } : {}),
+        size: new TextEncoder().encode(content).length,
+        encoding: "utf-8" as const,
+        bom: false,
+        newline: "lf" as const,
+      };
+    }
+    return undefined;
+  };
   const uploadFile = remote.uploadFile;
   const uploadFiles = remote.uploadFiles;
   return {
@@ -1515,6 +1558,44 @@ export function createOfflineApi(
           }));
         if (entries.length === 0) throw new Error("offline_tree_unavailable");
         return { entries };
+      }
+    },
+    releaseEditingFile: (path) => engine.releaseEditingOperation(path),
+    readEditingFile: async (path) => {
+      const durable = await mutationGate.runExclusive(() =>
+        readDurableEditingFile(path),
+      );
+      if (durable) return durable;
+      let latest: Awaited<ReturnType<typeof readDurableEditingFile>>;
+      try {
+        const file = await fetchAndCacheCoherently(
+          database,
+          mutationGate,
+          () => remote.readFile(path),
+          async (file) => {
+            latest = await readDurableEditingFile(path);
+            if (!latest) await cacheFile(database, vault, path, file);
+          },
+        );
+        return latest ?? file;
+      } catch {
+        return mutationGate.runExclusive(async () => {
+          const durable = await readDurableEditingFile(path);
+          if (durable) return durable;
+          const replica = await database.get("replica", path);
+          const content = await vault.read(path);
+          if (!replica || !content || replica.onlineOnly)
+            throw new Error("offline_file_unavailable");
+          return {
+            kind: "text" as const,
+            content: decoder.decode(content),
+            revision: replica.revision,
+            size: replica.size,
+            encoding: "utf-8" as const,
+            bom: false,
+            newline: "lf" as const,
+          };
+        });
       }
     },
     readFile: async (path) => {

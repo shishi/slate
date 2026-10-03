@@ -182,6 +182,239 @@ function openEntryActions(label: string) {
 }
 
 describe("App", () => {
+  test("follows the owner's canonical baseline without saving or enqueuing drafts", async () => {
+    let receive: ((event: MessageEvent) => void) | null = null;
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        set onmessage(callback: (event: MessageEvent) => void) {
+          receive = callback;
+        }
+        postMessage() {}
+        close() {}
+      },
+    );
+    const original = navigator.locks;
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: { request: () => new Promise(() => {}) },
+    });
+    const saveText = vi.fn(createApi().saveText);
+    const enqueueDraft = vi.fn(async () => undefined);
+    const mounted = render(
+      <App
+        api={createApi({ saveText })}
+        sync={{ enqueueDraft, flushDrafts: async () => undefined }}
+      />,
+    );
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+      expect(editor).toHaveAttribute("contenteditable", "false");
+      act(() =>
+        receive?.(
+          new MessageEvent("message", {
+            data: {
+              type: "snapshot",
+              sender: "owner",
+              snapshot: {
+                value: "canonical owner",
+                revision: "canonical-revision",
+                baselineValue: "canonical owner",
+              },
+            },
+          }),
+        ),
+      );
+      await settleEffects();
+      expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+        "canonical owner",
+      );
+      act(() =>
+        EditorView.findFromDOM(editor)?.dispatch({
+          changes: {
+            from: 0,
+            to: "canonical owner".length,
+            insert: "forbidden",
+          },
+        }),
+      );
+      await settleEffects();
+      expect(enqueueDraft).not.toHaveBeenCalled();
+      expect(saveText).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: original,
+      });
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("retains edit ownership when flushing drafts for handoff fails", async () => {
+    let receive: ((event: MessageEvent) => void) | null = null;
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        set onmessage(callback: (event: MessageEvent) => void) {
+          receive = callback;
+        }
+        postMessage() {}
+        close() {}
+      },
+    );
+    const original = navigator.locks;
+    const released = vi.fn();
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        request: async (
+          _name: string,
+          _options: unknown,
+          callback: () => Promise<void>,
+        ) => {
+          await Promise.resolve();
+          await callback();
+          released();
+        },
+      },
+    });
+    const flushDrafts = vi.fn(async () => {
+      throw new Error("disk unavailable");
+    });
+    const mounted = render(
+      <App
+        api={createApi()}
+        sync={{ enqueueDraft: async () => undefined, flushDrafts }}
+      />,
+    );
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+      expect(editor).toHaveAttribute("contenteditable", "true");
+      act(() =>
+        receive?.(
+          new MessageEvent("message", {
+            data: { type: "request", sender: "requester" },
+          }),
+        ),
+      );
+      await waitFor(() => expect(flushDrafts).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(editor).toHaveAttribute("contenteditable", "true"),
+      );
+      expect(released).not.toHaveBeenCalled();
+      expect(
+        screen.getByText("保存できないため、編集権を引き渡せませんでした。"),
+      ).toBeVisible();
+    } finally {
+      mounted.unmount();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: original,
+      });
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each(["handoff", "close"] as const)(
+    "releases a document acquisition after %s",
+    async (action) => {
+      let receive: ((event: MessageEvent) => void) | null = null;
+      vi.stubGlobal(
+        "BroadcastChannel",
+        class {
+          set onmessage(callback: (event: MessageEvent) => void) {
+            receive = callback;
+          }
+          postMessage() {}
+          close() {}
+        },
+      );
+      const original = navigator.locks;
+      const released = vi.fn();
+      let requested = false;
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async (
+            _name: string,
+            _options: unknown,
+            callback: () => Promise<void>,
+          ) => {
+            if (requested) return new Promise(() => {});
+            requested = true;
+            await Promise.resolve();
+            await callback();
+            released();
+          },
+        },
+      });
+      const acquisition =
+        Promise.withResolvers<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+      let observing = false;
+      const readEditingFile = vi.fn(async () => {
+        const file = await acquisition.promise;
+        observing = true;
+        return file;
+      });
+      const releaseEditingFile = () => {
+        observing = false;
+      };
+      const flushDrafts = vi.fn(async () => undefined);
+      const mounted = render(
+        <App
+          api={createApi({ readEditingFile, releaseEditingFile })}
+          sync={{ enqueueDraft: async () => undefined, flushDrafts }}
+        />,
+      );
+      try {
+        await settleEffects();
+        fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+        await waitFor(() => expect(readEditingFile).toHaveBeenCalled());
+        if (action === "close") {
+          fireEvent.click(
+            screen.getByRole("button", { name: "note.md を閉じる" }),
+          );
+          await waitFor(() =>
+            expect(
+              screen.queryByRole("textbox", { name: "ソースエディター" }),
+            ).not.toBeInTheDocument(),
+          );
+        } else
+          act(() =>
+            receive?.(
+              new MessageEvent("message", {
+                data: { type: "request", sender: "requester" },
+              }),
+            ),
+          );
+        await act(async () =>
+          acquisition.resolve(await createApi().readFile("note.md")),
+        );
+        await waitFor(() => expect(released).toHaveBeenCalled());
+        expect(observing).toBe(false);
+        if (action === "handoff") {
+          expect(flushDrafts).not.toHaveBeenCalled();
+          expect(
+            screen.getByRole("textbox", { name: "ソースエディター" }),
+          ).toHaveAttribute("contenteditable", "false");
+        }
+      } finally {
+        mounted.unmount();
+        Object.defineProperty(navigator, "locks", {
+          configurable: true,
+          value: original,
+        });
+        vi.unstubAllGlobals();
+      }
+    },
+  );
   afterEach(() => vi.useRealTimers());
 
   test("previews, cancels and confirms managed timestamp repair without autosaving the estimates", async () => {

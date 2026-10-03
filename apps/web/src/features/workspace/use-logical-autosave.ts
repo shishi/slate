@@ -29,10 +29,16 @@ export type LogicalAutosaveOptions = {
   path?: string | null;
   queuedOperationId?: string;
   save: (request: AutosaveRequest) => Promise<AutosaveResult>;
+  baselineValue?: string;
   onCanonicalContent?: (content: string, savedValue: string) => void;
 };
 
 export type LogicalAutosave = {
+  snapshot: () => {
+    revision: string;
+    baselineValue: string;
+    queuedOperationId?: string;
+  };
   status: AutosaveStatus;
   revision: string;
   flush: () => Promise<{ status: AutosaveStatus; revision: string }>;
@@ -72,6 +78,7 @@ export function useLogicalAutosave({
   enabled,
   path = null,
   queuedOperationId,
+  baselineValue,
   save,
   onCanonicalContent,
 }: LogicalAutosaveOptions): LogicalAutosave {
@@ -86,7 +93,7 @@ export function useLogicalAutosave({
   const saveRef = useRef(save);
   const onCanonicalContentRef = useRef(onCanonicalContent);
   const revisionRef = useRef(revision);
-  const baselineValueRef = useRef(value);
+  const baselineValueRef = useRef(baselineValue ?? value);
   const pendingValueRef = useRef<string | null>(null);
   const firstDirtyAtRef = useRef<number | null>(null);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -315,12 +322,19 @@ export function useLogicalAutosave({
     firstDirtyAtRef.current = null;
     revisionRef.current = revision;
     setCurrentRevision(revision);
-    baselineValueRef.current = valueRef.current;
+    baselineValueRef.current = baselineValue ?? valueRef.current;
     conflictRef.current = false;
     errorRef.current = false;
     queuedOperationRef.current = queuedOperationId ?? null;
     updateStatus(enabledRef.current ? "synced" : "disabled");
-  }, [path, revision, queuedOperationId, clearTimers, updateStatus]);
+  }, [
+    path,
+    revision,
+    queuedOperationId,
+    baselineValue,
+    clearTimers,
+    updateStatus,
+  ]);
 
   useEffect(() => {
     enabledRef.current = enabled;
@@ -368,6 +382,11 @@ export function useLogicalAutosave({
   }, [clearTimers, drain, updateStatus]);
 
   return {
+    snapshot: () => ({
+      revision: revisionRef.current,
+      baselineValue: baselineValueRef.current,
+      queuedOperationId: queuedOperationRef.current ?? undefined,
+    }),
     status,
     revision: currentRevision,
     flush,

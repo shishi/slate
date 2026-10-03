@@ -1,5 +1,140 @@
 import { expect, type Page, test } from "@playwright/test";
 
+test("coordinates editing ownership and handoff between same-origin tabs", async ({
+  page,
+  context,
+}) => {
+  const path = "tab-ownership.html";
+  const otherPath = "tab-independent.html";
+  for (const name of [path, otherPath]) {
+    const response = await page.request.post("/api/v1/operations/create-file", {
+      data: {
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "playwright",
+        path: name,
+        content: "<p>initial</p>",
+      },
+    });
+    expect(response.ok()).toBe(true);
+  }
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
+  await page.getByRole("button", { name: "編集", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  await expect(editor).toHaveAttribute("contenteditable", "true");
+  let follower = await context.newPage();
+  const independent = await context.newPage();
+  try {
+    await follower.goto("/");
+    await follower
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await follower.getByRole("button", { name: "編集", exact: true }).click();
+    const followerEditor = follower.getByRole("textbox", {
+      name: "ソースエディター",
+    });
+    await expect(followerEditor).toHaveAttribute("contenteditable", "false");
+    await editor.fill("<p>owner typing</p>");
+    await expect(followerEditor).toContainText("owner typing");
+    await independent.goto("/");
+    await independent
+      .getByRole("treeitem", { name: otherPath, exact: true })
+      .press("Enter");
+    await independent
+      .getByRole("button", { name: "編集", exact: true })
+      .click();
+    await expect(
+      independent.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveAttribute("contenteditable", "true");
+    await independent.close();
+
+    await editor.fill("<p>dirty handoff</p>");
+    await follower.getByRole("button", { name: "このタブで編集" }).click();
+    await expect(editor).toHaveAttribute("contenteditable", "false");
+    await expect(followerEditor).toHaveAttribute("contenteditable", "true");
+    await expect(followerEditor).toContainText("dirty handoff");
+    const read = async () =>
+      (await page.request.get(`/api/v1/files?path=${path}`)).json();
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe("<p>dirty handoff</p>");
+    await followerEditor.fill("<p>new owner</p>");
+    await expect(editor).toContainText("new owner");
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe("<p>new owner</p>");
+    await follower.close();
+    await expect(editor).toHaveAttribute("contenteditable", "true");
+    await expect(editor).toContainText("new owner");
+    await editor.fill("<p>owner closed and resumed</p>");
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe("<p>owner closed and resumed</p>");
+    follower = await context.newPage();
+    await follower.goto("/");
+    await follower
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await follower.getByRole("button", { name: "編集", exact: true }).click();
+    const offlineFollowerEditor = follower.getByRole("textbox", {
+      name: "ソースエディター",
+    });
+    await expect(offlineFollowerEditor).toHaveAttribute(
+      "contenteditable",
+      "false",
+    );
+    for (const tab of [page, follower]) {
+      await expect
+        .poll(() =>
+          tab.evaluate(() => navigator.serviceWorker.controller !== null),
+        )
+        .toBe(true);
+    }
+    await context.setOffline(true);
+    await editor.fill("<p>offline handoff survives</p>");
+    await expect(offlineFollowerEditor).toContainText(
+      "offline handoff survives",
+    );
+    await follower.getByRole("button", { name: "このタブで編集" }).click();
+    await expect(editor).toHaveAttribute("contenteditable", "false");
+    await expect(offlineFollowerEditor).toHaveAttribute(
+      "contenteditable",
+      "true",
+    );
+    await expect(offlineFollowerEditor).toContainText(
+      "offline handoff survives",
+    );
+    await context.setOffline(false);
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe("<p>offline handoff survives</p>");
+    await offlineFollowerEditor.fill("<p>editing after reconnect</p>");
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe("<p>editing after reconnect</p>");
+    await expect(editor).toContainText("editing after reconnect");
+    await context.setOffline(true);
+    await offlineFollowerEditor.fill("<p>offline owner closed</p>");
+    await page.getByRole("button", { name: "このタブで編集" }).click();
+    await expect(editor).toHaveAttribute("contenteditable", "true");
+    await expect(editor).toContainText("offline owner closed");
+    await follower.close();
+    await context.setOffline(false);
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe("<p>offline owner closed</p>");
+    await editor.fill("<p>continued after closed owner</p>");
+    await expect
+      .poll(async () => (await read()).content)
+      .toBe("<p>continued after closed owner</p>");
+  } finally {
+    await context.setOffline(false);
+    if (!follower.isClosed()) await follower.close();
+    if (!independent.isClosed()) await independent.close();
+  }
+});
+
 async function dragSeparator(
   page: Page,
   name: string,

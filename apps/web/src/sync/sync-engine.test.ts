@@ -2077,7 +2077,7 @@ describe("SyncEngine", () => {
     },
   );
 
-  test("promotes a recovery draft to durable pending work during initialization", async () => {
+  test("leaves an active owner's draft alone and recovers it after the owner closes", async () => {
     const vault = new MemoryVault();
     database = await openSlateDatabase(databaseName);
     await vault.write("note.md", encoder.encode("server content"));
@@ -2106,6 +2106,21 @@ describe("SyncEngine", () => {
       requestPersistence: async () => true,
     });
 
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: async (
+          _name: string,
+          _options: unknown,
+          callback: (lock: null) => Promise<void>,
+        ) => callback(null),
+      },
+    });
+    await engine.initialize();
+    expect(await database.getAll("pendingOperations")).toHaveLength(0);
+    expect(await database.get("drafts", "note.md")).toMatchObject({
+      content: "recovered literal draft",
+    });
+    vi.unstubAllGlobals();
     await engine.initialize();
 
     const pending = await database.getAll("pendingOperations");

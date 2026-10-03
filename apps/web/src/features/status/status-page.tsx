@@ -134,6 +134,11 @@ const available: readonly Capability[] = [
 
 const availableWithLimitations: readonly Capability[] = [
   {
+    label: "single-writer tab coordination",
+    description:
+      "同じブラウザーの同一サイト・同一ファイルを一つのタブで編集し、ほかのタブは読み取り追従。保存と下書き保全後に編集権を引き継ぐ。Web LocksとBroadcastChannel対応環境のみ",
+  },
+  {
     label: "timestamp repair",
     description:
       "選択したMarkdownの不足日時を、ファイル作成・更新日時または保持した履歴から推定し、プレビューで確認して明示修復。オンラインのみ。既存値と不正なYAMLは変更しない",
@@ -262,10 +267,6 @@ const planned: readonly Capability[] = [
   {
     label: "multi-device merge",
     description: "バイナリー競合の両版保持と、削除対編集での内容保護",
-  },
-  {
-    label: "single-writer tab coordination",
-    description: "同一端末の複数タブにおける編集権の調停",
   },
   {
     label: "local replica erase",

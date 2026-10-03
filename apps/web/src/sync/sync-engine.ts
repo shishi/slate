@@ -1,3 +1,4 @@
+import { DOCUMENT_EDIT_LOCK_PREFIX } from "../features/workspace/document-ownership";
 import {
   type BrowserMutationGate,
   consumeMutationClaim,
@@ -355,6 +356,7 @@ export class SyncEngine {
   #synchronizing: Promise<void> | null = null;
   #synchronizationRequested = false;
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
+  #editingOperation: PendingOperationRecord | null = null;
   #state: SyncState = {
     status: "idle",
     persistentStorage: null,
@@ -633,6 +635,48 @@ export class SyncEngine {
     await this.#database.delete("settings", operationOutcomeKey(operationId));
   }
 
+  observeEditingOperation(
+    operation: PendingOperationRecord,
+    pendingCount: number,
+  ): void {
+    this.#editingOperation = { ...operation };
+    this.#update({
+      pendingCount,
+      status: this.#state.conflicts.length > 0 ? "conflict" : "offline",
+    });
+  }
+
+  releaseEditingOperation(path: string): void {
+    if (this.#editingOperation?.path === path) this.#editingOperation = null;
+  }
+
+  async #confirmEditingOperation(): Promise<void> {
+    const operation = this.#editingOperation;
+    if (!operation) return;
+    const { outcome } = await this.#operationSnapshot(
+      operation.operationId,
+      operation,
+    );
+    if (outcome?.status !== "saved" || !outcome.contentDigest) return;
+    const content = await this.#vault.read(outcome.path);
+    if (!content || (await sha256Digest(content)) !== outcome.contentDigest)
+      return;
+    if (this.#editingOperation !== operation) return;
+    this.#editingOperation = null;
+    this.#update({
+      confirmedSave: {
+        operationId: operation.operationId,
+        path: operation.path,
+        baseRevision: operation.baseRevision,
+        savedValue: operation.content,
+        revision: outcome.revision,
+        content: decoder.decode(content),
+        ...(outcome.merged === true ? { merged: true } : {}),
+      },
+    });
+    await this.retireOperationOutcome(operation.operationId);
+  }
+
   async #drainSynchronizationRequests(): Promise<void> {
     let passes = 0;
     while (
@@ -643,6 +687,7 @@ export class SyncEngine {
       passes += 1;
       await this.#synchronizeOnce();
     }
+    await this.#confirmEditingOperation();
     if (!this.#synchronizationRequested) return;
 
     this.#synchronizationRequested = false;
@@ -1091,62 +1136,75 @@ export class SyncEngine {
       ),
     ]);
     for (const draft of await this.#database.getAll("drafts")) {
-      if (protectedPaths.has(draft.path)) continue;
-      const replica = await this.#database.get("replica", draft.path);
-      if (
-        !replica ||
-        (replica.kind !== "text" && replica.kind !== "html") ||
-        replica.onlineOnly
-      ) {
-        continue;
-      }
-      if (!draft.baseRevision) {
-        const remote = remoteEntries.find(
-          (entry) =>
-            entry.path === draft.path &&
-            (entry.kind === "text" || entry.kind === "html"),
-        );
-        if (!remote) continue;
-        const serverContent = decoder.decode(
-          bytes(await this.#transport.readEntry(remote)),
-        );
-        await this.#vault.write(draft.path, encoder.encode(draft.content));
-        const conflict: ConflictRecord = {
+      const recover = async () => {
+        if (protectedPaths.has(draft.path)) return;
+        const replica = await this.#database.get("replica", draft.path);
+        if (
+          !replica ||
+          (replica.kind !== "text" && replica.kind !== "html") ||
+          replica.onlineOnly
+        ) {
+          return;
+        }
+        if (!draft.baseRevision) {
+          const remote = remoteEntries.find(
+            (entry) =>
+              entry.path === draft.path &&
+              (entry.kind === "text" || entry.kind === "html"),
+          );
+          if (!remote) return;
+          const serverContent = decoder.decode(
+            bytes(await this.#transport.readEntry(remote)),
+          );
+          await this.#vault.write(draft.path, encoder.encode(draft.content));
+          const conflict: ConflictRecord = {
+            operationId: crypto.randomUUID(),
+            path: draft.path,
+            baseRevision: "legacy-draft-base-unknown",
+            localValue: draft.content,
+            serverValue: serverContent,
+            serverRevision: remote.revision,
+            ...(remote.updatedAt ? { serverUpdatedAt: remote.updatedAt } : {}),
+            createdAt: draft.updatedAt,
+          };
+          const transaction = this.#database.transaction(
+            ["conflicts", "drafts"],
+            "readwrite",
+          );
+          await transaction.objectStore("conflicts").put(conflict);
+          await transaction.objectStore("drafts").delete(draft.path);
+          await transaction.done;
+          protectedPaths.add(draft.path);
+          return;
+        }
+        const operation: SyncOperation = {
           operationId: crypto.randomUUID(),
           path: draft.path,
-          baseRevision: "legacy-draft-base-unknown",
-          localValue: draft.content,
-          serverValue: serverContent,
-          serverRevision: remote.revision,
-          ...(remote.updatedAt ? { serverUpdatedAt: remote.updatedAt } : {}),
+          baseRevision: draft.baseRevision,
+          content: draft.content,
           createdAt: draft.updatedAt,
         };
+        await this.#vault.write(draft.path, encoder.encode(draft.content));
         const transaction = this.#database.transaction(
-          ["conflicts", "drafts"],
+          ["drafts", "pendingOperations"],
           "readwrite",
         );
-        await transaction.objectStore("conflicts").put(conflict);
+        await transaction.objectStore("pendingOperations").put(operation);
         await transaction.objectStore("drafts").delete(draft.path);
         await transaction.done;
         protectedPaths.add(draft.path);
-        continue;
-      }
-      const operation: SyncOperation = {
-        operationId: crypto.randomUUID(),
-        path: draft.path,
-        baseRevision: draft.baseRevision,
-        content: draft.content,
-        createdAt: draft.updatedAt,
       };
-      await this.#vault.write(draft.path, encoder.encode(draft.content));
-      const transaction = this.#database.transaction(
-        ["drafts", "pendingOperations"],
-        "readwrite",
-      );
-      await transaction.objectStore("pendingOperations").put(operation);
-      await transaction.objectStore("drafts").delete(draft.path);
-      await transaction.done;
-      protectedPaths.add(draft.path);
+      const locks =
+        typeof navigator === "undefined" ? undefined : navigator.locks;
+      if (locks) {
+        await locks.request(
+          `${DOCUMENT_EDIT_LOCK_PREFIX}${draft.path}`,
+          { ifAvailable: true },
+          async (lock) => {
+            if (lock) await recover();
+          },
+        );
+      } else await recover();
     }
     const conflicts = await this.#database.getAll("conflicts");
     const pendingCount = await this.#database.count("pendingOperations");

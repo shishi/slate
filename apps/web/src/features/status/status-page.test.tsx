@@ -52,7 +52,6 @@ const planned = [
   "advanced PDF viewer",
   "full offline mutations",
   "multi-device merge",
-  "single-writer tab coordination",
   "local replica erase",
   "Remote MCP",
   "MCP audit activity",
@@ -84,6 +83,7 @@ const unsupported = [
 ] as const;
 
 const availableWithLimitations = [
+  "single-writer tab coordination",
   "timestamp repair",
   "external-change reconciliation",
   "frontmatter properties",

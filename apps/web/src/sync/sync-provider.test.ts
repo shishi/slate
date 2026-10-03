@@ -114,6 +114,94 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("acquires durable pending content and newer drafts before online server content", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const queue = new DraftQueue({ database });
+    const readFile = vi.fn(async () => ({
+      kind: "text",
+      content: "old server",
+      revision: "server",
+      size: 10,
+      encoding: "utf-8",
+      bom: false,
+      newline: "lf",
+    }));
+    const remote = {
+      readFile,
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
+        operationId: request.operationId,
+        path: request.path,
+        revision: "confirmed",
+        content: "canonical saved",
+        kind: "save",
+        replayed: false,
+        warnings: [],
+      }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(remote, database, vault, engine, queue);
+    await database.put("pendingOperations", {
+      operationId: "pending",
+      path: "note.md",
+      content: "local saved",
+      baseRevision: "base",
+      createdAt: 1,
+    });
+    expect(await api.readEditingFile?.("note.md")).toMatchObject({
+      content: "local saved",
+      revision: "base",
+      baselineValue: "local saved",
+      queuedOperationId: "pending",
+    });
+    await database.put("drafts", {
+      path: "note.md",
+      content: "latest unsaved",
+      baseRevision: "base",
+      revision: 2,
+      updatedAt: 2,
+    });
+    expect(await api.readEditingFile?.("note.md")).toMatchObject({
+      content: "latest unsaved",
+      revision: "base",
+      baselineValue: "local saved",
+      queuedOperationId: "pending",
+    });
+    expect(readFile).not.toHaveBeenCalled();
+    expect(engine.state).toMatchObject({ pendingCount: 1, status: "offline" });
+    const oldOwner = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const oldApi = createOfflineApi(remote, database, vault, oldOwner, queue);
+    await oldApi.readEditingFile?.("note.md");
+    oldApi.releaseEditingFile?.("note.md");
+    await oldOwner.synchronize();
+    await engine.synchronize();
+    expect(engine.state.confirmedSave).toMatchObject({
+      operationId: "pending",
+      baseRevision: "base",
+      savedValue: "local saved",
+      revision: "confirmed",
+      content: "canonical saved",
+    });
+    expect(
+      await database.get("settings", "syncOperationOutcome:pending"),
+    ).toBeUndefined();
+    expect(await api.readEditingFile?.("note.md")).toMatchObject({
+      content: "latest unsaved",
+      revision: "base",
+      baselineValue: "canonical saved",
+    });
+  });
+
   test("protects drafts during timestamp repair and caches the confirmed canonical values", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
