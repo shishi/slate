@@ -158,9 +158,11 @@ export function TrashPane({
               <span aria-hidden="true" className="trash-item-icon">
                 {item.type === "directory"
                   ? "▾"
-                  : item.type === "file"
-                    ? "◇"
-                    : "?"}
+                  : item.type === "symlink"
+                    ? "↗"
+                    : item.type === "file"
+                      ? "◇"
+                      : "?"}
               </span>
               <span>
                 <strong>{basename(item.originalPath ?? item.trashId)}</strong>

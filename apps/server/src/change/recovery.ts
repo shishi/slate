@@ -3,7 +3,11 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open, readdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { VaultError } from "../domain/errors";
-import { resolveWriteSafePath } from "../domain/path-policy";
+import {
+  resolveVaultEntryPath,
+  resolveWriteSafePath,
+} from "../domain/path-policy";
+import { readSymlinkEntry } from "../domain/symlink-entry";
 import type { StoredOperation } from "../storage/ledger";
 import { VaultReader } from "../vault/vault-reader";
 import {
@@ -49,7 +53,7 @@ const EMPTY_DIRECTORY_TREE_REVISION = createHash("sha256")
 type EntryState =
   | { kind: "missing" }
   | {
-      kind: "file";
+      kind: "file" | "symlink";
       revision: string;
       updatedAt: string;
       dev: number;
@@ -61,6 +65,16 @@ type EntryState =
 async function entryState(path: string): Promise<EntryState> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
+    if ((await lstat(path)).isSymbolicLink()) {
+      const entry = await readSymlinkEntry(path);
+      return {
+        kind: "symlink",
+        revision: entry.revision,
+        updatedAt: entry.updatedAt,
+        dev: entry.dev,
+        ino: entry.ino,
+      };
+    }
     handle = await open(
       path,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -285,13 +299,16 @@ function matchesIntended(
   const identity = sourceIdentity(operation);
   const identityMatches =
     !identity ||
-    ((state.kind === "file" || state.kind === "directory") &&
+    ((state.kind === "file" ||
+      state.kind === "symlink" ||
+      state.kind === "directory") &&
       state.dev === identity.dev &&
       state.ino === identity.ino);
   return (
     identityMatches &&
     (operation.intendedRevision
-      ? state.kind === "file" && state.revision === operation.intendedRevision
+      ? (state.kind === "file" || state.kind === "symlink") &&
+        state.revision === operation.intendedRevision
       : state.kind === "directory")
   );
 }
@@ -309,7 +326,7 @@ function matchesSource(state: EntryState, operation: StoredOperation): boolean {
   }
   if (operation.intendedRevision) {
     return (
-      state.kind === "file" &&
+      (state.kind === "file" || state.kind === "symlink") &&
       (state.revision === operation.baseRevision ||
         state.revision === operation.intendedRevision)
     );
@@ -755,11 +772,11 @@ async function recoverStagedLinkMove(
     report.conflicts.push(operation.operationId);
     return;
   }
-  const sourcePath = await resolveVaultPath(
+  const sourcePath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.sourcePath,
   );
-  const destinationPath = await resolveVaultPath(
+  const destinationPath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.destinationPath,
   );
@@ -1022,7 +1039,8 @@ async function recoverStagedLinkMove(
   if (destinationLink) result.revision = destinationLink.afterRevision;
   const completedDestination = await entryState(destinationPath);
   const completedSourceRevision =
-    completedDestination.kind === "file"
+    completedDestination.kind === "file" ||
+    completedDestination.kind === "symlink"
       ? completedDestination.revision
       : completedDestination.kind === "directory"
         ? await directoryTreeRevision(destinationPath)
@@ -1076,7 +1094,9 @@ function matchesIdentity(
   identity: { dev: number; ino: number },
 ): boolean {
   return (
-    (state.kind === "file" || state.kind === "directory") &&
+    (state.kind === "file" ||
+      state.kind === "symlink" ||
+      state.kind === "directory") &&
     state.dev === identity.dev &&
     state.ino === identity.ino
   );
@@ -1093,11 +1113,11 @@ async function recoverUndo(
     report.conflicts.push(operation.operationId);
     return;
   }
-  const sourcePath = await resolveVaultPath(
+  const sourcePath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.sourcePath,
   );
-  const destinationPath = await resolveVaultPath(
+  const destinationPath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.destinationPath,
   );
@@ -1135,7 +1155,7 @@ async function recoverUndo(
         )));
   if (!reverseMoveCommitted) {
     const sourceRevisionMatches =
-      source.kind === "file"
+      source.kind === "file" || source.kind === "symlink"
         ? source.revision === metadata.completedSourceRevision
         : source.kind === "directory"
           ? (await directoryTreeRevision(sourcePath)) ===
@@ -1208,7 +1228,9 @@ async function recoverUndo(
     try {
       await renameNoReplaceAndSync(sourcePath, destinationPath, {
         expectedRevision:
-          source.kind === "file" ? metadata.completedSourceRevision : undefined,
+          source.kind === "file" || source.kind === "symlink"
+            ? metadata.completedSourceRevision
+            : undefined,
         expectedTreeRevision:
           source.kind === "directory"
             ? metadata.completedSourceRevision
@@ -1529,14 +1551,17 @@ async function recoverMove(
     return;
   }
   const destinationPath = operation.destinationPath
-    ? await resolveVaultPath(coordinator.vaultRoot, operation.destinationPath)
+    ? await resolveVaultEntryPath(
+        coordinator.vaultRoot,
+        operation.destinationPath,
+      )
     : undefined;
   if (!destinationPath) {
     coordinator.ledger.markConflict(operation.operationId);
     report.conflicts.push(operation.operationId);
     return;
   }
-  const sourcePath = await resolveVaultPath(
+  const sourcePath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.sourcePath,
   );
@@ -1579,7 +1604,9 @@ async function recoverMove(
     finalize(
       coordinator,
       operation,
-      source.kind === "file" ? source.updatedAt : undefined,
+      source.kind === "file" || source.kind === "symlink"
+        ? source.updatedAt
+        : undefined,
     );
     report.retried.push(operation.operationId);
     return;
@@ -1669,7 +1696,8 @@ async function entryMatchesRevision(
   path: string,
   revision: string,
 ): Promise<boolean> {
-  if (state.kind === "file") return state.revision === revision;
+  if (state.kind === "file" || state.kind === "symlink")
+    return state.revision === revision;
   return (
     state.kind === "directory" &&
     (await directoryTreeRevision(path)) === revision
@@ -1712,7 +1740,9 @@ function entryMatchesIdentity(
   identity: { dev: number; ino: number },
 ): boolean {
   return (
-    (state.kind === "file" || state.kind === "directory") &&
+    (state.kind === "file" ||
+      state.kind === "symlink" ||
+      state.kind === "directory") &&
     state.dev === identity.dev &&
     state.ino === identity.ino
   );
@@ -1736,11 +1766,11 @@ async function recoverTrash(
     markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  const sourcePath = await resolveVaultPath(
+  const sourcePath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.sourcePath,
   );
-  const destinationPath = await statePath(
+  const destinationPath = await resolveVaultEntryPath(
     coordinator.stateRoot,
     operation.trashPath,
   );
@@ -1788,7 +1818,7 @@ async function recoverTrash(
       markRecoveryConflict(coordinator, operation, report);
       return;
     }
-    const tombstone = await resolveVaultPath(
+    const tombstone = await resolveVaultEntryPath(
       coordinator.vaultRoot,
       tombstonePath,
     );
@@ -1838,7 +1868,10 @@ async function recoverTrash(
           return;
         }
         await renameNoReplaceAndSync(sourcePath, tombstone, {
-          expectedRevision: source.kind === "file" ? copiedRevision : undefined,
+          expectedRevision:
+            source.kind === "file" || source.kind === "symlink"
+              ? copiedRevision
+              : undefined,
           expectedTreeRevision:
             source.kind === "directory" ? copiedRevision : undefined,
           expectedSource: identity,
@@ -1954,7 +1987,9 @@ async function recoverTrash(
   try {
     await renameNoReplaceAndSync(sourcePath, destinationPath, {
       expectedRevision:
-        source.kind === "file" ? operation.intendedRevision : undefined,
+        source.kind === "file" || source.kind === "symlink"
+          ? operation.intendedRevision
+          : undefined,
       expectedTreeRevision:
         source.kind === "directory" ? operation.intendedRevision : undefined,
       expectedSource: identity,
@@ -1988,11 +2023,11 @@ async function recoverRestore(
     markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  const sourcePath = await statePath(
+  const sourcePath = await resolveVaultEntryPath(
     coordinator.stateRoot,
     operation.trashPath,
   );
-  const destinationPath = await resolveVaultPath(
+  const destinationPath = await resolveVaultEntryPath(
     coordinator.vaultRoot,
     operation.destinationPath,
   );
@@ -2033,7 +2068,9 @@ async function recoverRestore(
     try {
       await renameNoReplaceAndSync(sourcePath, destinationPath, {
         expectedRevision:
-          source.kind === "file" ? operation.intendedRevision : undefined,
+          source.kind === "file" || source.kind === "symlink"
+            ? operation.intendedRevision
+            : undefined,
         expectedTreeRevision:
           source.kind === "directory" ? operation.intendedRevision : undefined,
         expectedSource: identity,
@@ -2081,7 +2118,7 @@ async function recoverRestore(
     markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  const tombstonePath = await statePath(
+  const tombstonePath = await resolveVaultEntryPath(
     coordinator.stateRoot,
     operation.tempPath,
   );
@@ -2097,7 +2134,9 @@ async function recoverRestore(
     if (sourceMatches && tombstone.kind === "missing") {
       await renameNoReplaceAndSync(sourcePath, tombstonePath, {
         expectedRevision:
-          source.kind === "file" ? operation.intendedRevision : undefined,
+          source.kind === "file" || source.kind === "symlink"
+            ? operation.intendedRevision
+            : undefined,
         expectedTreeRevision:
           source.kind === "directory" ? operation.intendedRevision : undefined,
         expectedSource: identity,
@@ -2193,11 +2232,11 @@ async function recoverPurge(
     markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  const sourcePath = await statePath(
+  const sourcePath = await resolveVaultEntryPath(
     coordinator.stateRoot,
     operation.trashPath,
   );
-  const tombstonePath = await statePath(
+  const tombstonePath = await resolveVaultEntryPath(
     coordinator.stateRoot,
     operation.tempPath,
   );
@@ -2240,7 +2279,9 @@ async function recoverPurge(
     if (sourceMatches && tombstone.kind === "missing") {
       await renameNoReplaceAndSync(sourcePath, tombstonePath, {
         expectedRevision:
-          source.kind === "file" ? operation.intendedRevision : undefined,
+          source.kind === "file" || source.kind === "symlink"
+            ? operation.intendedRevision
+            : undefined,
         expectedTreeRevision:
           source.kind === "directory" ? operation.intendedRevision : undefined,
         expectedSource: identity,
@@ -2425,14 +2466,16 @@ async function recoverBatchTrash(
     }
     const [source, destination] = await Promise.all([
       entryState(
-        await resolveVaultPath(coordinator.vaultRoot, child.sourcePath),
+        await resolveVaultEntryPath(coordinator.vaultRoot, child.sourcePath),
       ),
-      entryState(await statePath(coordinator.stateRoot, child.trashPath)),
+      entryState(
+        await resolveVaultEntryPath(coordinator.stateRoot, child.trashPath),
+      ),
     ]);
     let tombstone: EntryState = { kind: "missing" };
     if (typeof child.payload.tombstonePath === "string") {
       tombstone = await entryState(
-        await resolveVaultPath(
+        await resolveVaultEntryPath(
           coordinator.vaultRoot,
           child.payload.tombstonePath,
         ),

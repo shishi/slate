@@ -592,11 +592,13 @@ describe("VaultScanner", () => {
           { code: "missing_timestamp", path: "missing-timestamps.md" },
           { code: "invalid_frontmatter", path: "invalid.md" },
           { code: "unsupported_encoding", path: "unsupported.bin" },
-          { code: "symlink_unsupported", path: "escape.md" },
           { code: "broken_wikilink", path: "broken.md" },
           { code: "broken_markdown_link", path: "broken.md" },
         ]),
       );
+      expect(
+        scanner.state.issues.filter((issue) => issue.path === "escape.md"),
+      ).toEqual([]);
       expect(scanner.state.limitations).toContain(
         "Reference analysis is conservative and may retain assets mentioned in comments or code examples.",
       );

@@ -19,10 +19,12 @@ import { applyManagedTimestamps } from "../domain/frontmatter";
 import {
   assertWriteRootsSeparated,
   resolveExistingVaultPath,
+  resolveVaultEntryPath,
   resolveWriteSafePath,
   resolveWriteSafeRoot,
   validateVaultPath,
 } from "../domain/path-policy";
+import { readSymlinkEntry } from "../domain/symlink-entry";
 import {
   decodeEditableText,
   encodeEditableText,
@@ -330,7 +332,7 @@ export type TrashItem = {
   trashId: string;
   originalPath?: string;
   trashedAt?: string;
-  type: "file" | "directory" | "unsupported";
+  type: "file" | "directory" | "symlink" | "unsupported";
   size?: number;
   revision?: string;
 };
@@ -518,6 +520,12 @@ async function hashFile(path: string): Promise<string> {
 
 function operationToken(operationId: string): string {
   return createHash("sha256").update(operationId).digest("hex").slice(0, 24);
+}
+
+async function hashFileOrSymlink(path: string): Promise<string> {
+  return (await lstat(path)).isSymbolicLink()
+    ? (await readSymlinkEntry(path)).revision
+    : hashFile(path);
 }
 
 const EMPTY_DIRECTORY_TREE_REVISION = createHash("sha256")
@@ -2673,7 +2681,7 @@ export class ChangeCoordinator {
         sourcePath,
         destinationPath,
       }));
-    const source = await this.resolveExisting(sourcePath);
+    const source = await this.resolveExistingEntry(sourcePath);
     const sourceStatus = await lstat(source);
     if (
       sourceStatus.isDirectory() &&
@@ -2686,8 +2694,8 @@ export class ChangeCoordinator {
       source,
     );
     let fileRevision: string | undefined;
-    if (sourceStatus.isFile()) {
-      fileRevision = (await this.reader.readRaw(sourcePath)).revision;
+    if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
+      fileRevision = await hashFileOrSymlink(source);
       if (
         fileRevision !== prepared.sourceRevision ||
         (input.baseRevision && input.baseRevision !== fileRevision)
@@ -2841,9 +2849,10 @@ export class ChangeCoordinator {
       path: link.movedPath,
       revision: link.afterRevision,
     }));
-    const completedSourceRevision = sourceStatus.isFile()
-      ? (result.revision ?? fileRevision)
-      : await directoryTreeRevision(destination);
+    const completedSourceRevision =
+      sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+        ? (result.revision ?? fileRevision)
+        : await directoryTreeRevision(destination);
     this.ledger.updatePendingPayload(input.operationId, {
       result,
       sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
@@ -3009,7 +3018,7 @@ export class ChangeCoordinator {
     }
     const sourcePath = validateMutationPath(target.destinationPath);
     const destinationPath = validateMutationPath(target.sourcePath);
-    const source = await this.resolveExisting(sourcePath);
+    const source = await this.resolveExistingEntry(sourcePath);
     const sourceStatus = await lstat(source);
     const destination = await this.resolveNewDestination(
       destinationPath,
@@ -3029,8 +3038,8 @@ export class ChangeCoordinator {
       throw new ChangeError("operation_not_undoable");
     }
     let currentSourceRevision: string;
-    if (sourceStatus.isFile()) {
-      currentSourceRevision = await hashFile(source);
+    if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
+      currentSourceRevision = await hashFileOrSymlink(source);
     } else if (sourceStatus.isDirectory()) {
       currentSourceRevision = await directoryTreeRevision(source);
     } else {
@@ -3099,9 +3108,10 @@ export class ChangeCoordinator {
     const written: typeof staged = [];
     try {
       await renameNoReplaceAndSync(source, destination, {
-        expectedRevision: sourceStatus.isFile()
-          ? currentSourceRevision
-          : undefined,
+        expectedRevision:
+          sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+            ? currentSourceRevision
+            : undefined,
         expectedTreeRevision: sourceStatus.isDirectory()
           ? currentSourceRevision
           : undefined,
@@ -3376,7 +3386,7 @@ export class ChangeCoordinator {
     }
     const sourcePath = validateMutationPath(target.destinationPath);
     const destinationPath = validateMutationPath(target.sourcePath);
-    const source = await this.resolveExisting(sourcePath);
+    const source = await this.resolveExistingEntry(sourcePath);
     const sourceStatus = await lstat(source);
     await this.resolveNewDestination(destinationPath, source);
     const storedLinkMove = parseStagedLinkMove(target.payload.linkMove);
@@ -3392,11 +3402,12 @@ export class ChangeCoordinator {
     if (!linkMove?.completedSourceRevision) {
       throw new ChangeError("operation_not_undoable");
     }
-    const currentSourceRevision = sourceStatus.isFile()
-      ? await hashFile(source)
-      : sourceStatus.isDirectory()
-        ? await directoryTreeRevision(source)
-        : undefined;
+    const currentSourceRevision =
+      sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+        ? await hashFileOrSymlink(source)
+        : sourceStatus.isDirectory()
+          ? await directoryTreeRevision(source)
+          : undefined;
     if (!currentSourceRevision) {
       throw new ChangeError("unsupported_entry_type");
     }
@@ -3912,17 +3923,18 @@ export class ChangeCoordinator {
     }
     const sourcePath = validateMutationPath(target.sourcePath);
     const destinationPath = validateMutationPath(target.destinationPath);
-    const source = await this.resolveExisting(sourcePath);
+    const source = await this.resolveExistingEntry(sourcePath);
     const sourceStatus = await lstat(source);
     const destination = await this.resolveNewDestination(
       destinationPath,
       source,
     );
-    const currentSourceRevision = sourceStatus.isFile()
-      ? await hashFile(source)
-      : sourceStatus.isDirectory()
-        ? await directoryTreeRevision(source)
-        : undefined;
+    const currentSourceRevision =
+      sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+        ? await hashFileOrSymlink(source)
+        : sourceStatus.isDirectory()
+          ? await directoryTreeRevision(source)
+          : undefined;
     if (!currentSourceRevision) {
       throw new ChangeError("unsupported_entry_type");
     }
@@ -3996,9 +4008,10 @@ export class ChangeCoordinator {
     const written: typeof staged = [];
     try {
       await renameNoReplaceAndSync(source, destination, {
-        expectedRevision: sourceStatus.isFile()
-          ? currentSourceRevision
-          : undefined,
+        expectedRevision:
+          sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+            ? currentSourceRevision
+            : undefined,
         expectedTreeRevision: sourceStatus.isDirectory()
           ? currentSourceRevision
           : undefined,
@@ -4201,7 +4214,7 @@ export class ChangeCoordinator {
     const sourceRevisions: Array<readonly [string, string]> = [];
     const sourceTreeEntries: Array<DirectoryTreeSnapshotEntry[] | null> = [];
     for (const move of moves) {
-      const source = await this.resolveExisting(move.sourcePath);
+      const source = await this.resolveExistingEntry(move.sourcePath);
       const status = await lstat(source);
       if (
         status.isDirectory() &&
@@ -4211,8 +4224,8 @@ export class ChangeCoordinator {
       }
       await this.resolveNewDestination(move.destinationPath, source);
       let sourceRevision: string;
-      if (status.isFile()) {
-        sourceRevision = (await this.reader.readRaw(move.sourcePath)).revision;
+      if (status.isFile() || status.isSymbolicLink()) {
+        sourceRevision = await hashFileOrSymlink(source);
         sourceTreeEntries.push(null);
         if (move.baseRevision && move.baseRevision !== sourceRevision) {
           throw new ChangeError("revision_conflict");
@@ -4238,7 +4251,7 @@ export class ChangeCoordinator {
     const entries = await this.reader.listTree();
     const existingPaths = new Set(
       entries
-        .filter((entry) => entry.type === "file")
+        .filter((entry) => entry.type !== "directory")
         .map((entry) => entry.path),
     );
     const sources: ReferenceSource[] = [];
@@ -4308,7 +4321,7 @@ export class ChangeCoordinator {
   private async prepareMovePlan(
     input: MovePreviewInput & { sourcePath: string; destinationPath: string },
   ): Promise<PreparedMovePlan> {
-    const source = await this.resolveExisting(input.sourcePath);
+    const source = await this.resolveExistingEntry(input.sourcePath);
     const sourceStatus = await lstat(source);
     if (
       sourceStatus.isDirectory() &&
@@ -4318,8 +4331,8 @@ export class ChangeCoordinator {
     }
     await this.resolveNewDestination(input.destinationPath, source);
     let sourceRevision: string;
-    if (sourceStatus.isFile()) {
-      sourceRevision = (await this.reader.readRaw(input.sourcePath)).revision;
+    if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
+      sourceRevision = await hashFileOrSymlink(source);
       if (input.baseRevision && input.baseRevision !== sourceRevision) {
         throw new ChangeError("revision_conflict");
       }
@@ -4341,7 +4354,7 @@ export class ChangeCoordinator {
     const entries = await this.reader.listTree();
     const existingPaths = new Set(
       entries
-        .filter((entry) => entry.type === "file")
+        .filter((entry) => entry.type !== "directory")
         .map((entry) => entry.path),
     );
     const sources: ReferenceSource[] = [];
@@ -5017,12 +5030,12 @@ export class ChangeCoordinator {
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
     const path = validateMutationPath(input.path);
-    const source = await this.resolveExisting(path);
+    const source = await this.resolveExistingEntry(path);
     const sourceStatus = await lstat(source);
     let fileRevision: string | undefined;
     let treeRevision: string | undefined;
-    if (sourceStatus.isFile()) {
-      fileRevision = (await this.reader.readRaw(path)).revision;
+    if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
+      fileRevision = await hashFileOrSymlink(source);
     } else if (sourceStatus.isDirectory()) {
       treeRevision = await directoryTreeRevision(source);
     } else if (!sourceStatus.isDirectory()) {
@@ -5130,13 +5143,14 @@ export class ChangeCoordinator {
       ) {
         throw new ChangeError("invalid_vault_path");
       }
-      const source = await this.resolveExisting(item.path);
+      const source = await this.resolveExistingEntry(item.path);
       const sourceStatus = await lstat(source);
-      const sourceRevision = sourceStatus.isFile()
-        ? (await this.reader.readRaw(item.path)).revision
-        : sourceStatus.isDirectory()
-          ? await directoryTreeRevision(source)
-          : undefined;
+      const sourceRevision =
+        sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+          ? await hashFileOrSymlink(source)
+          : sourceStatus.isDirectory()
+            ? await directoryTreeRevision(source)
+            : undefined;
       if (
         !sourceRevision ||
         (item.baseRevision && item.baseRevision !== sourceRevision)
@@ -5339,7 +5353,7 @@ export class ChangeCoordinator {
         throw new ChangeError("revision_conflict");
       }
       const destinationRevision = options.fileRevision
-        ? await hashFile(options.destination)
+        ? await hashFileOrSymlink(options.destination)
         : await directoryTreeRevision(options.destination);
       if (destinationRevision !== copiedRevision) {
         throw new ChangeError("revision_conflict");
@@ -5365,7 +5379,7 @@ export class ChangeCoordinator {
         expectedSource: sourceIdentity,
       });
       const tombstoneRevision = options.fileRevision
-        ? await hashFile(tombstone)
+        ? await hashFileOrSymlink(tombstone)
         : await directoryTreeRevision(tombstone);
       if (tombstoneRevision !== copiedRevision) {
         await renameNoReplaceAndSync(tombstone, options.source, {
@@ -5434,6 +5448,9 @@ export class ChangeCoordinator {
       if (status.isFile()) {
         type = "file";
         revision = await hashFile(path);
+      } else if (status.isSymbolicLink()) {
+        type = "symlink";
+        revision = await hashFileOrSymlink(path);
       } else if (status.isDirectory()) {
         const snapshot = await trashDirectoryRevision(path);
         type = snapshot.unsupported ? "unsupported" : "directory";
@@ -5507,7 +5524,10 @@ export class ChangeCoordinator {
         throw Object.assign(new Error("cross_device_move"), { code: "EXDEV" });
       }
       await renameNoReplaceAndSync(source, destination, {
-        expectedRevision: sourceStatus.isFile() ? sourceRevision : undefined,
+        expectedRevision:
+          sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+            ? sourceRevision
+            : undefined,
         expectedTreeRevision: sourceStatus.isDirectory()
           ? sourceRevision
           : undefined,
@@ -5559,10 +5579,14 @@ export class ChangeCoordinator {
       input.destinationPath ?? originalPath ?? "",
     );
     const trashRoot = await this.resolveTrashRoot();
-    const source = await resolveWriteSafePath(trashRoot, trashId);
+    const source = await resolveVaultEntryPath(trashRoot, trashId);
     const sourceStatus = await optionalStatus(source);
     if (!sourceStatus) throw new ChangeError("vault_path_not_found");
-    if (!sourceStatus.isFile() && !sourceStatus.isDirectory()) {
+    if (
+      !sourceStatus.isFile() &&
+      !sourceStatus.isDirectory() &&
+      !sourceStatus.isSymbolicLink()
+    ) {
       throw new ChangeError("unsupported_entry_type");
     }
     const destination = await this.resolveNewDestination(destinationPath);
@@ -5572,9 +5596,10 @@ export class ChangeCoordinator {
     if (sourceSnapshot?.unsupported) {
       throw new ChangeError("unsupported_entry_type");
     }
-    const sourceRevision = sourceStatus.isFile()
-      ? await hashFile(source)
-      : sourceSnapshot?.revision;
+    const sourceRevision =
+      sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+        ? await hashFileOrSymlink(source)
+        : sourceSnapshot?.revision;
     if (!sourceRevision) throw new ChangeError("revision_conflict");
     if (sourceRevision !== input.baseRevision) {
       throw new ChangeError("revision_conflict");
@@ -5638,15 +5663,17 @@ export class ChangeCoordinator {
           });
         },
       );
-      const copiedRevision = options.sourceStatus.isFile()
-        ? options.sourceRevision
-        : copied.treeRevision;
+      const copiedRevision =
+        options.sourceStatus.isFile() || options.sourceStatus.isSymbolicLink()
+          ? options.sourceRevision
+          : copied.treeRevision;
       if (!copiedRevision || copiedRevision !== options.sourceRevision) {
         throw new ChangeError("revision_conflict");
       }
-      const destinationRevision = options.sourceStatus.isFile()
-        ? await hashFile(options.destination)
-        : await directoryTreeRevision(options.destination);
+      const destinationRevision =
+        options.sourceStatus.isFile() || options.sourceStatus.isSymbolicLink()
+          ? await hashFileOrSymlink(options.destination)
+          : await directoryTreeRevision(options.destination);
       if (destinationRevision !== copiedRevision || !destinationIdentity) {
         throw new ChangeError("revision_conflict");
       }
@@ -5661,9 +5688,10 @@ export class ChangeCoordinator {
         sourceIsDirectory: options.sourceStatus.isDirectory(),
       });
       await renameNoReplaceAndSync(options.source, tombstone, {
-        expectedRevision: options.sourceStatus.isFile()
-          ? options.sourceRevision
-          : undefined,
+        expectedRevision:
+          options.sourceStatus.isFile() || options.sourceStatus.isSymbolicLink()
+            ? options.sourceRevision
+            : undefined,
         expectedTreeRevision: options.sourceStatus.isDirectory()
           ? options.sourceRevision
           : undefined,
@@ -5725,10 +5753,14 @@ export class ChangeCoordinator {
     this.assertNewOperation(input.operationId);
     const trashId = validateTrashId(input.trashId);
     const trashRoot = await this.resolveTrashRoot();
-    const source = await resolveWriteSafePath(trashRoot, trashId);
+    const source = await resolveVaultEntryPath(trashRoot, trashId);
     const sourceStatus = await optionalStatus(source);
     if (!sourceStatus) throw new ChangeError("vault_path_not_found");
-    if (!sourceStatus.isFile() && !sourceStatus.isDirectory()) {
+    if (
+      !sourceStatus.isFile() &&
+      !sourceStatus.isDirectory() &&
+      !sourceStatus.isSymbolicLink()
+    ) {
       throw new ChangeError("unsupported_entry_type");
     }
     const trashOperation = activeTrashOperation(
@@ -5739,9 +5771,10 @@ export class ChangeCoordinator {
     const directorySnapshot = sourceStatus.isDirectory()
       ? await trashDirectoryRevision(source)
       : undefined;
-    const sourceRevision = sourceStatus.isFile()
-      ? await hashFile(source)
-      : directorySnapshot?.revision;
+    const sourceRevision =
+      sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+        ? await hashFileOrSymlink(source)
+        : directorySnapshot?.revision;
     if (!sourceRevision) throw new ChangeError("revision_conflict");
     if (sourceRevision !== input.baseRevision) {
       throw new ChangeError("revision_conflict");
@@ -5784,7 +5817,10 @@ export class ChangeCoordinator {
     });
     try {
       await renameNoReplaceAndSync(source, tombstone, {
-        expectedRevision: sourceStatus.isFile() ? sourceRevision : undefined,
+        expectedRevision:
+          sourceStatus.isFile() || sourceStatus.isSymbolicLink()
+            ? sourceRevision
+            : undefined,
         expectedTreeRevision: sourceStatus.isDirectory()
           ? sourceRevision
           : undefined,
@@ -5875,6 +5911,17 @@ export class ChangeCoordinator {
   private async resolveExisting(path: string): Promise<string> {
     try {
       return await resolveExistingVaultPath(this.vaultRoot, path);
+    } catch (error) {
+      return toChangeError(error);
+    }
+  }
+
+  private async resolveExistingEntry(path: string): Promise<string> {
+    try {
+      const entry = await resolveVaultEntryPath(this.vaultRoot, path);
+      if (!(await optionalStatus(entry)))
+        throw new ChangeError("vault_path_not_found");
+      return entry;
     } catch (error) {
       return toChangeError(error);
     }

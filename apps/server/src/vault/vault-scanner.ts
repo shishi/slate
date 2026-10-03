@@ -201,9 +201,7 @@ export class VaultScanner {
       this.state.progress.total = candidates.length;
       this.publish();
       const existingPaths = new Set(
-        candidates
-          .filter((candidate) => !candidate.symlink)
-          .map((candidate) => candidate.path),
+        candidates.map((candidate) => candidate.path),
       );
       this.documentPaths = [...existingPaths];
       const referenceSources: Array<{
@@ -213,9 +211,7 @@ export class VaultScanner {
       }> = [];
       for (const candidate of candidates) {
         try {
-          if (candidate.symlink) {
-            this.addIssue("symlink_unsupported", candidate.path);
-          } else {
+          if (!candidate.symlink) {
             const file = await this.reader.read(candidate.path);
             if (file.kind === "binary") {
               if (file.reason === "unsupported_encoding")
@@ -432,9 +428,6 @@ export class VaultScanner {
           continue;
         }
         if (status.isSymbolicLink()) {
-          if (isReferenceSourcePath(path)) {
-            this.referenceTraversalComplete = false;
-          }
           candidates.push({
             path,
             symlink: true,

@@ -276,7 +276,7 @@ const trashItem = z.object({
   trashId: z.string(),
   originalPath: z.string().optional(),
   trashedAt: z.string().datetime().optional(),
-  type: z.enum(["file", "directory", "unsupported"]),
+  type: z.enum(["file", "directory", "symlink", "unsupported"]),
   size: z.number().int().nonnegative().optional(),
   revision: z.string().optional(),
 });

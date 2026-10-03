@@ -2016,8 +2016,10 @@ export function App({
       const affectsDocument = Boolean(
         selectedPath && isPathAtOrBelow(selectedPath, sourcePath),
       );
-      let savedRevision = autosave.revision;
-      if (affectsDocument) {
+      let savedRevision = document?.readOnly
+        ? document.revision
+        : autosave.revision;
+      if (affectsDocument && !document?.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
           setNotice("未解決の編集があるため、移動を中止しました。");
           return false;
@@ -2303,7 +2305,9 @@ export function App({
     fileMutationBusyRef.current += 1;
     try {
       const selected = currentDocumentRef.current;
-      let savedRevision = autosave.revision;
+      let savedRevision = selected?.readOnly
+        ? selected.revision
+        : autosave.revision;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
           setNotice("未解決の編集があるため、移動を中止しました。");
@@ -2341,7 +2345,9 @@ export function App({
     fileMutationBusyRef.current += 1;
     try {
       const selected = currentDocumentRef.current;
-      let savedRevision = autosave.revision;
+      let savedRevision = selected?.readOnly
+        ? selected.revision
+        : autosave.revision;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
           setNotice("未解決の編集があるため、一括移動を中止しました。");
@@ -3017,8 +3023,10 @@ export function App({
               const affectsDocument = Boolean(
                 selectedPath && isPathAtOrBelow(selectedPath, operation.path),
               );
-              let savedRevision = autosave.revision;
-              if (affectsDocument) {
+              let savedRevision = document?.readOnly
+                ? document.revision
+                : autosave.revision;
+              if (affectsDocument && !document?.readOnly) {
                 if (
                   autosave.status === "error" ||
                   autosave.status === "conflict"
@@ -3105,8 +3113,10 @@ export function App({
                     isPathAtOrBelow(selectedPath, path),
                   ),
               );
-              let savedRevision = autosave.revision;
-              if (affectsDocument) {
+              let savedRevision = document?.readOnly
+                ? document.revision
+                : autosave.revision;
+              if (affectsDocument && !document?.readOnly) {
                 if (
                   autosave.status === "error" ||
                   autosave.status === "conflict"

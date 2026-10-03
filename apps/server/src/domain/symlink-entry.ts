@@ -16,6 +16,9 @@ export async function readSymlinkEntry(path: string) {
   // Include the entry kind so a link cannot share a revision with ordinary text.
   const bytes = Buffer.concat([Buffer.from("symlink\0"), target]);
   return {
+    targetBytes: target,
+    dev: after.dev,
+    ino: after.ino,
     linkTarget: target.toString("utf8"),
     revision: createHash("sha256").update(bytes).digest("hex"),
     size: after.size,

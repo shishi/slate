@@ -1,4 +1,4 @@
-import { symlink } from "node:fs/promises";
+import { readlink, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { pdfFixture } from "./pdf-fixture";
@@ -32,6 +32,42 @@ test("shows a symlink as entry information and restores it offline without openi
   await expect(
     viewer.getByRole("link", { name: "ダウンロード", exact: true }),
   ).toHaveCount(0);
+  await entry.click({ button: "right" });
+  await page
+    .getByRole("menuitem", { name: "名前変更・移動", exact: true })
+    .click();
+  await page
+    .getByRole("textbox", { name: "移動先のパス" })
+    .fill("renamed-alias.md");
+  await page.getByRole("button", { name: "移動", exact: true }).click();
+  await expect(
+    page.getByRole("treeitem", { name: "renamed-alias.md", exact: true }),
+  ).toBeVisible();
+  expect(
+    await readlink(join(process.cwd(), "data/e2e-vault/renamed-alias.md")),
+  ).toBe("note.md");
+  await page
+    .getByRole("button", { name: "移動を元に戻す", exact: true })
+    .click();
+  await expect(entry).toBeVisible();
+  await entry.click({ button: "right" });
+  await page
+    .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Trashへ移動する", exact: true })
+    .click();
+  await expect(entry).toHaveCount(0);
+  await page.getByRole("button", { name: "Trashを開く", exact: true }).click();
+  await page
+    .getByRole("button", { name: "元の場所へ復元", exact: true })
+    .click();
+  await expect(entry).toBeVisible();
+  expect(await readlink(join(process.cwd(), "data/e2e-vault/alias.md"))).toBe(
+    "note.md",
+  );
+  await entry.press("Enter");
+  await expect(viewer.getByText("note.md", { exact: true })).toBeVisible();
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   await context.setOffline(true);
   await page.reload();

@@ -805,6 +805,7 @@ export type TrashListResponseItemsItemType =
 export const TrashListResponseItemsItemType = {
   file: "file",
   directory: "directory",
+  symlink: "symlink",
   unsupported: "unsupported",
 } as const;
 

@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  readlink,
   rename,
   rm,
   stat,
@@ -190,6 +191,180 @@ describe("atomic text replacement across files", () => {
       expect(await Bun.file(interruptedTemp).exists()).toBe(false);
     });
   });
+});
+
+describe("symlink entry operations", () => {
+  test.each([false, true])(
+    "recovers interrupted link operations (copy fallback: %s)",
+    async (copyFallback) => {
+      await withCoordinator(
+        async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+          const target = join(stateRoot, "outside.md");
+          await writeFile(target, "Unchanged outside target");
+          await symlink(target, join(vaultRoot, "alias.md"));
+          await coordinator.createFile({
+            ...audit,
+            operationId: "reference",
+            path: "reference.md",
+            content: "[alias](alias.md)",
+          });
+          const complete = ledger.complete.bind(ledger);
+          let interruptedOperation = "move-link";
+          ledger.complete = (id, result, revisions) => {
+            if (id !== interruptedOperation) complete(id, result, revisions);
+          };
+          const preview = await coordinator.previewMove({
+            ...audit,
+            sourcePath: "alias.md",
+            destinationPath: "renamed.md",
+          });
+          await coordinator.moveEntry({
+            ...audit,
+            operationId: interruptedOperation,
+            sourcePath: "alias.md",
+            destinationPath: "renamed.md",
+            confirmationId: preview.confirmationId,
+          });
+          const recover = async (operationId: string) => {
+            interruptedOperation = "";
+            const report = await recoverPendingChanges(coordinator);
+            expect(report.conflicts).toEqual([]);
+            expect(report.finalized).toContain(operationId);
+          };
+          await recover("move-link");
+          interruptedOperation = "undo-link";
+          await coordinator.undoOperation({
+            ...audit,
+            operationId: interruptedOperation,
+            targetOperationId: "move-link",
+          });
+          await recover("undo-link");
+          expect(await readlink(join(vaultRoot, "alias.md"))).toBe(target);
+          interruptedOperation = "trash-link";
+          const trashed = await coordinator.trashEntry({
+            ...audit,
+            operationId: interruptedOperation,
+            path: "alias.md",
+          });
+          await recover("trash-link");
+          interruptedOperation = "restore-link";
+          await coordinator.restoreTrash({
+            ...audit,
+            operationId: interruptedOperation,
+            trashId: trashed.trashId ?? "",
+            baseRevision: trashed.revision ?? "",
+            destinationPath: "restored.md",
+          });
+          await recover("restore-link");
+          expect(await readlink(join(vaultRoot, "restored.md"))).toBe(target);
+          expect(await Bun.file(target).text()).toBe(
+            "Unchanged outside target",
+          );
+        },
+        {
+          forceTrashCopyFallback: copyFallback,
+          forceRestoreCopyFallback: copyFallback,
+        },
+      );
+    },
+  );
+  test.each([false, true])(
+    "renames, trashes, restores and undoes the link itself without touching its target (copy fallback: %s)",
+    async (copyFallback) => {
+      await withCoordinator(
+        async ({ coordinator, vaultRoot, stateRoot }) => {
+          const target = join(stateRoot, "outside.md");
+          await writeFile(target, "Preserve outside target");
+          await symlink(target, join(vaultRoot, "alias.md"));
+          await coordinator.createFile({
+            ...audit,
+            operationId: "link-reference",
+            path: "reference.md",
+            content: "[alias](alias.md)",
+          });
+          const original = await Bun.file(
+            join(vaultRoot, "reference.md"),
+          ).text();
+          const preview = await coordinator.previewMove({
+            ...audit,
+            sourcePath: "alias.md",
+            destinationPath: "renamed.md",
+          });
+          const moved = await coordinator.moveEntry({
+            ...audit,
+            operationId: "rename-link",
+            sourcePath: "alias.md",
+            destinationPath: "renamed.md",
+            confirmationId: preview.confirmationId,
+          });
+          expect(await readlink(join(vaultRoot, "renamed.md"))).toBe(target);
+          expect(
+            await Bun.file(join(vaultRoot, "reference.md")).text(),
+          ).toContain("[alias](renamed.md)");
+          await coordinator.undoOperation({
+            ...audit,
+            operationId: "undo-rename-link",
+            targetOperationId: moved.operationId,
+          });
+          expect(await readlink(join(vaultRoot, "alias.md"))).toBe(target);
+          expect(await Bun.file(join(vaultRoot, "reference.md")).text()).toBe(
+            original,
+          );
+          const trashed = await coordinator.trashEntry({
+            ...audit,
+            operationId: "trash-link",
+            path: "alias.md",
+          });
+          expect(
+            await readlink(join(stateRoot, "trash", trashed.trashId ?? "")),
+          ).toBe(target);
+          await coordinator.undoOperation({
+            ...audit,
+            operationId: "undo-trash-link",
+            targetOperationId: trashed.operationId,
+          });
+          expect(await readlink(join(vaultRoot, "alias.md"))).toBe(target);
+          const again = await coordinator.trashEntry({
+            ...audit,
+            operationId: "trash-link-again",
+            path: "alias.md",
+          });
+          await coordinator.restoreTrash({
+            ...audit,
+            operationId: "restore-link",
+            trashId: again.trashId ?? "",
+            baseRevision: again.revision ?? "",
+            destinationPath: "restored.md",
+          });
+          expect(await readlink(join(vaultRoot, "restored.md"))).toBe(target);
+          const finalTrash = await coordinator.trashEntry({
+            ...audit,
+            operationId: "purge-link-source",
+            path: "restored.md",
+          });
+          const item = (await coordinator.listTrash()).items.find(
+            (item) => item.trashId === finalTrash.trashId,
+          );
+          expect(item).toMatchObject({
+            type: "symlink",
+            revision: finalTrash.revision,
+          });
+          await coordinator.purgeTrash({
+            ...audit,
+            operationId: "purge-link",
+            trashId: finalTrash.trashId ?? "",
+            baseRevision: item?.revision ?? "",
+          });
+          expect((await coordinator.listTrash()).items).toEqual([]);
+          expect(await Bun.file(target).text()).toBe("Preserve outside target");
+        },
+        {
+          forceTrashCopyFallback: copyFallback,
+          forceRestoreCopyFallback: copyFallback,
+        },
+      );
+    },
+  );
 });
 
 describe("confirmed repair of externally moved links", () => {

@@ -9,9 +9,11 @@ import {
   readlink,
   rename,
   rm,
+  symlink,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { VaultError } from "../domain/errors";
+import { readSymlinkEntry } from "../domain/symlink-entry";
 
 export class CopyEntryError extends Error {
   readonly code = "unsupported_entry_type";
@@ -322,11 +324,16 @@ export async function renameNoReplaceAndSync(
     if (options.expectedRevision) {
       let movedHandle: Awaited<ReturnType<typeof open>> | undefined;
       try {
-        movedHandle = await open(
-          stableDestination,
-          constants.O_RDONLY | constants.O_NOFOLLOW,
-        );
-        const movedRevision = await hashOpenFile(movedHandle);
+        let movedRevision: string;
+        if (movedDestination.isSymbolicLink())
+          movedRevision = (await readSymlinkEntry(stableDestination)).revision;
+        else {
+          movedHandle = await open(
+            stableDestination,
+            constants.O_RDONLY | constants.O_NOFOLLOW,
+          );
+          movedRevision = await hashOpenFile(movedHandle);
+        }
         if (movedRevision !== options.expectedRevision) {
           await rollbackMove();
           throw new AtomicPathChangedError();
@@ -598,7 +605,11 @@ export async function copyEntryDurable(
   ): Promise<void> => {
     const status = await lstat(currentSource);
     if (status.isSymbolicLink()) {
-      throw new VaultError("symlink_unsupported");
+      const entry = await readSymlinkEntry(currentSource);
+      await symlink(entry.targetBytes, currentDestination);
+      if (root) await onRootOwned();
+      await syncDirectory(dirname(currentDestination));
+      return;
     }
     if (status.isFile()) {
       const contentHash = createHash("sha256");
