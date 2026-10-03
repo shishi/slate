@@ -170,16 +170,17 @@ function isQuotaExceeded(error: unknown): boolean {
   return error instanceof DOMException && error.name === "QuotaExceededError";
 }
 
-function initialPriority(kind: RemoteEntry["kind"]): number {
-  switch (kind) {
+function initialPriority(entry: RemoteEntry): number {
+  switch (entry.kind) {
     case "metadata":
       return 0;
     case "text":
-      return 1;
     case "html":
-      return 2;
+      return 1;
     case "binary":
-      return 3;
+      return /\.(?:png|jpe?g|svg|gif|webp|avif|bmp|ico|pdf)$/i.test(entry.path)
+        ? 2
+        : 3;
     case "other":
       return 4;
   }
@@ -981,7 +982,7 @@ export class SyncEngine {
     const entries = await this.#transport.listEntries();
     entries.sort(
       (left, right) =>
-        initialPriority(left.kind) - initialPriority(right.kind) ||
+        initialPriority(left) - initialPriority(right) ||
         left.path.localeCompare(right.path),
     );
     for (const entry of entries) {

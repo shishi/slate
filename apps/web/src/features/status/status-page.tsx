@@ -72,7 +72,7 @@ const available: readonly Capability[] = [
   {
     label: "basic offline replica/sync",
     description:
-      "基本的なオフライン複製と同期。保持した共通旧版でテキストを自動統合し、保存待ち中の追加入力も保持する",
+      "基本的なオフライン複製と同期。初期複製はメタデータ、テキストとHTML、画像とPDF、その他バイナリーの順。保持した共通旧版でテキストを自動統合し、保存待ち中の追加入力も保持する",
   },
   {
     label: "conflict preservation",
@@ -246,7 +246,8 @@ const planned: readonly Capability[] = [
   },
   {
     label: "replica priority and storage UI",
-    description: "複製優先順位と容量・除外状態の確認",
+    description:
+      "容量使用量、オンライン限定のファイル、容量不足で除外したファイルの確認画面",
   },
   {
     label: "multi-device merge",

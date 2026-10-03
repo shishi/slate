@@ -1802,6 +1802,36 @@ describe("SyncEngine", () => {
         size: 3,
       },
       {
+        path: "a-archive.zip",
+        kind: "binary",
+        revision: "archive-1",
+        size: 3,
+      },
+      {
+        path: "z-page.html",
+        kind: "html",
+        revision: "html-2",
+        size: 4,
+      },
+      {
+        path: "a-page.html",
+        kind: "html",
+        revision: "html-1",
+        size: 4,
+      },
+      {
+        path: "b-scan.PDF",
+        kind: "binary",
+        revision: "pdf-1",
+        size: 3,
+      },
+      {
+        path: "c-photo.JPG",
+        kind: "binary",
+        revision: "image-2",
+        size: 3,
+      },
+      {
         path: "note.md",
         kind: "text",
         revision: "text-1",
@@ -1816,14 +1846,25 @@ describe("SyncEngine", () => {
         },
         readEntry: async (entry) => {
           order.push(entry.path);
-          return entry.kind === "text" ? "note" : new Uint8Array([1, 2, 3]);
+          return entry.kind === "text" || entry.kind === "html"
+            ? "note"
+            : new Uint8Array([1, 2, 3]);
         },
       }),
     });
 
     await engine.initialize();
 
-    expect(order).toEqual(["metadata", "note.md", "image.png"]);
+    expect(order).toEqual([
+      "metadata",
+      "a-page.html",
+      "note.md",
+      "z-page.html",
+      "b-scan.PDF",
+      "c-photo.JPG",
+      "image.png",
+      "a-archive.zip",
+    ]);
     expect(decoder.decode(await vault.read("note.md"))).toBe("note");
     expect(engine.state.persistentStorage).toBe(true);
   });
