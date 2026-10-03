@@ -1,6 +1,92 @@
 import { expect, test } from "bun:test";
 import { searchVault } from "./vault-search";
 
+test("filters parsed properties and tags and searches HTML display text across markup", () => {
+  const documents = [
+    {
+      path: "notes/alpha.md",
+      content:
+        "---\ntitle: Alpha search title\ntags: [work/team]\nstatus: done\nupdated_at: 2026-03-02T00:00:00Z\n---\n# Project heading\nVisible [[unused path|visible alias]] phrase and #inline/tag",
+    },
+    {
+      path: "notes/beta.html",
+      content:
+        "<title>HTML title</title><h1>HTML heading</h1><p>Visible <strong>joined</strong> phrase &amp; decoded</p><script>sourceonly</script>",
+    },
+  ];
+  expect(
+    searchVault(
+      documents,
+      "path:notes ext:md tag:work property:status=done",
+    ).map((result) => result.path),
+  ).toEqual(["notes/alpha.md"]);
+  expect(
+    searchVault(
+      documents,
+      'property:title="Alpha search title" tag:inline',
+    ).map((result) => result.path),
+  ).toEqual(["notes/alpha.md"]);
+  expect(
+    searchVault(documents, 'ext:html "joined phrase & decoded"').map(
+      (result) => result.path,
+    ),
+  ).toEqual(["notes/beta.html"]);
+  expect(searchVault(documents, "path:notes property:status=title")).toEqual(
+    [],
+  );
+  expect(
+    searchVault(documents, '"visible alias phrase"').map(
+      (result) => result.path,
+    ),
+  ).toEqual(["notes/alpha.md"]);
+});
+
+test("weights semantic fields above source and uses managed update dates for ties", () => {
+  const documents = [
+    { path: "body.md", content: "keyword" },
+    { path: "heading.md", content: "# keyword" },
+    { path: "property.md", content: "---\ntags: [keyword]\n---\nother" },
+    { path: "keyword/place.md", content: "other" },
+    { path: "title.md", content: "---\ntitle: keyword\n---\nother" },
+    { path: "keyword.md", content: "other" },
+    { path: "source.html", content: "<script>keyword</script><p>other</p>" },
+    {
+      path: "comment.md",
+      content: "%%keyword%%\nother",
+      updatedAt: "2030-01-01T00:00:00Z",
+    },
+  ];
+  expect(
+    searchVault(documents, "keyword").map((result) => result.path),
+  ).toEqual([
+    "keyword.md",
+    "title.md",
+    "keyword/place.md",
+    "property.md",
+    "heading.md",
+    "body.md",
+    "comment.md",
+    "source.html",
+  ]);
+  expect(
+    searchVault(
+      [
+        {
+          path: "a.md",
+          content: "---\nupdated_at: 2002-01-01T00:00:00Z\n---\ndatedphrase",
+          updatedAt: "2030-01-01T00:00:00Z",
+        },
+        {
+          path: "b.md",
+          content: "---\nupdated_at: 2020-01-01T00:00:00Z\n---\ndatedphrase",
+          updatedAt: "2000-01-01T00:00:00Z",
+        },
+      ],
+      "datedphrase",
+    ).map((result) => result.path),
+  ).toEqual(["b.md", "a.md"]);
+});
+
 test("searches graphemes, one-character queries and literal phrases with AND", () => {
   const documents = [
     {

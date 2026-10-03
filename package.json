@@ -17,7 +17,12 @@
     "generate:api": "bun apps/server/scripts/write-openapi.ts && bun --bun orval --config orval.config.ts"
   },
   "dependencies": {
-    "@codemirror/merge": "6.12.1"
+    "@codemirror/merge": "6.12.1",
+    "parse5": "8.0.1",
+    "remark-gfm": "4.0.1",
+    "remark-parse": "11.0.0",
+    "unified": "11.0.5",
+    "yaml": "2.9.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.10",

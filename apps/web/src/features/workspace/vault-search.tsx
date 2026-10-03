@@ -70,8 +70,12 @@ export function VaultSearch({
         />
       </label>
       <p>
-        ファイル名・パス・本文を検索します。空白区切りは
+        ファイル名・title・パス・タグ・属性・見出し・本文を検索します。空白区切りは
         AND、引用符で囲むとフレーズを検索します。最大100件を表示します。
+      </p>
+      <p>
+        絞り込み:
+        path:notes、ext:md、tag:work、property:status=done。空白を含む値は引用符で囲めます。
       </p>
       {loading ? <p role="status">検索中です。</p> : null}
       {error ? <p role="alert">{error}</p> : null}

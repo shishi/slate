@@ -5,8 +5,12 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   request,
 }) => {
   for (const [path, content] of [
-    ["search-alpha.html", "<p>日本語 赤い 花</p>"],
+    ["search-alpha.html", "<p>日本語 <strong>赤い</strong> 花 &amp; 件</p>"],
     ["search-beta.html", "<p>日本語 赤い花</p>"],
+    [
+      "search-tagged.md",
+      "---\ntitle: search metadata\ntags: [work/team]\nstatus: done\n---\n# heading\n本文",
+    ],
   ]) {
     expect(
       (
@@ -42,7 +46,24 @@ test("full-text search agrees with the server and prioritizes offline edits", as
     search.getByRole("button", { name: /search-beta.html/ }),
   ).toHaveCount(0);
   await expect(search.locator("mark")).toContainText("日本語");
-  await search.getByRole("button", { name: /search-alpha.html/ }).click();
+  const filtered = "path:search ext:md tag:work property:status=done";
+  expect(
+    (
+      await (
+        await request.get("/api/v1/search", { params: { query: filtered } })
+      ).json()
+    ).results.map((result: { path: string }) => result.path),
+  ).toEqual(["search-tagged.md"]);
+  await search
+    .getByRole("textbox", { name: "検索語", exact: true })
+    .fill(filtered);
+  await expect(
+    search.getByRole("button", { name: /search-tagged.md/ }),
+  ).toHaveCount(1);
+  await expect(
+    search.getByRole("button", { name: /search-alpha.html/ }),
+  ).toHaveCount(0);
+  await search.getByRole("button", { name: /search-tagged.md/ }).click();
   await page.getByRole("button", { name: "編集", exact: true }).click();
   await expect
     .poll(() =>
@@ -51,14 +72,16 @@ test("full-text search agrees with the server and prioritizes offline edits", as
     .toBe(true);
   await page.context().setOffline(true);
   const editor = page.getByRole("textbox", { name: "ソースエディター" });
-  await editor.fill("<p>未同期だけの検索 👩‍💻</p>");
+  await editor.fill(
+    "---\ntitle: local metadata\ntags: [personal]\nstatus: draft\n---\n未同期だけの検索 👩‍💻",
+  );
   await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "全文検索", exact: true }).click();
   await search
     .getByRole("textbox", { name: "検索語", exact: true })
-    .fill("未同期 👩‍💻");
+    .fill("tag:personal property:status=draft 未同期 👩‍💻");
   await expect(
-    search.getByRole("button", { name: /search-alpha.html/ }),
+    search.getByRole("button", { name: /search-tagged.md/ }),
   ).toHaveCount(1);
   await expect(
     search.getByText("この端末に保持したファイルを検索しています。", {
@@ -67,9 +90,9 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   ).toBeVisible();
   await search
     .getByRole("textbox", { name: "検索語", exact: true })
-    .fill('"赤い 花"');
+    .fill(filtered);
   await expect(
-    search.getByRole("button", { name: /search-alpha.html/ }),
+    search.getByRole("button", { name: /search-tagged.md/ }),
   ).toHaveCount(0);
   await expect(
     search.getByText("一致するファイルがありません", { exact: true }),
@@ -86,26 +109,26 @@ test("full-text search agrees with the server and prioritizes offline edits", as
     await page.context().setOffline(false);
     await search
       .getByRole("textbox", { name: "検索語", exact: true })
-      .fill("未同期 👩‍💻");
+      .fill("tag:personal property:status=draft 未同期 👩‍💻");
     await expect(
-      search.getByRole("button", { name: /search-alpha.html/ }),
+      search.getByRole("button", { name: /search-tagged.md/ }),
     ).toHaveCount(1);
     await expect(
       search.getByText("未同期の内容", { exact: true }),
     ).toBeVisible();
     await search
       .getByRole("textbox", { name: "検索語", exact: true })
-      .fill('"赤い 花"');
+      .fill(filtered);
     await expect(
       search.getByText("一致するファイルがありません", { exact: true }),
     ).toBeVisible();
     expect(
       (
         await (
-          await request.get("/api/v1/search", { params: { query } })
+          await request.get("/api/v1/search", { params: { query: filtered } })
         ).json()
       ).results.map((result: { path: string }) => result.path),
-    ).toEqual(["search-alpha.html"]);
+    ).toEqual(["search-tagged.md"]);
   } finally {
     release();
   }

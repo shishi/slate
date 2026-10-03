@@ -11,7 +11,7 @@ type RemarkNode = {
   type: string;
   value?: string;
   url?: string;
-  alt?: string;
+  alt?: string | null;
   children?: RemarkNode[];
   data?: {
     hName?: string;

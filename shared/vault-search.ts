@@ -1,3 +1,10 @@
+import { type DefaultTreeAdapterTypes, parse, parseFragment } from "parse5";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+import { parseDocument } from "yaml";
+import { remarkObsidian } from "../apps/web/src/features/preview/obsidian-markdown";
+
 export const MAX_SEARCH_RESULTS = 100;
 export const MAX_SEARCH_QUERY_BYTES = 4_096;
 
@@ -26,9 +33,210 @@ export type SearchResponse = {
 
 const segmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
 const normalized = (value: string) => value.normalize("NFKC").toLowerCase();
+const markdownParser = unified().use(remarkParse).use(remarkGfm);
+const MAX_STRUCTURED_SEARCH_BYTES = 10 * 1024 * 1024;
 
-function field(value: string, weight: number) {
-  return { value, text: normalized(value), weight };
+type FieldKind =
+  | "filename"
+  | "title"
+  | "path"
+  | "tag"
+  | "property"
+  | "heading"
+  | "body"
+  | "source"
+  | "ext";
+type SearchField = ReturnType<typeof field>;
+type SearchTerm =
+  | { kind: "text" | "path" | "ext" | "tag"; value: string }
+  | { kind: "property"; value: string; key: string; propertyValue?: true };
+type MarkdownNode = {
+  type: string;
+  value?: string;
+  alt?: string | null;
+  children?: MarkdownNode[];
+  data?: { hProperties?: Record<string, unknown> };
+};
+
+function field(
+  value: string,
+  weight: number,
+  kind: FieldKind,
+  propertyKey?: string,
+) {
+  return { value, text: normalized(value), weight, kind, propertyKey };
+}
+
+function htmlText(node: DefaultTreeAdapterTypes.Node): string {
+  if (node.nodeName === "#text" && "value" in node) return node.value;
+  if (
+    ["head", "script", "style", "template", "#comment"].includes(node.nodeName)
+  )
+    return "";
+  if (node.nodeName === "br") return "\n";
+  const text =
+    "childNodes" in node ? node.childNodes.map(htmlText).join("") : "";
+  return /^(?:p|div|h[1-6]|li|section|article|header|footer|tr)$/.test(
+    node.nodeName,
+  )
+    ? `${text}\n`
+    : text;
+}
+
+function markdownText(node: MarkdownNode): string {
+  if (node.type === "html") return htmlText(parseFragment(node.value ?? ""));
+  if (node.value !== undefined) return node.value;
+  if (node.alt != null) return node.alt;
+  const block = ["root", "list", "blockquote", "table", "tableRow"].includes(
+    node.type,
+  );
+  return node.children?.map(markdownText).join(block ? "\n" : "") ?? "";
+}
+
+function documentFields(document: SearchDocument) {
+  const path = document.path;
+  const content = document.content ?? "";
+  const extension = path.split("/").at(-1)?.split(".").slice(1).at(-1) ?? "";
+  const fields: SearchField[] = [
+    field(path.split("/").at(-1) ?? path, 1_000, "filename"),
+    field(path, 600, "path"),
+    field(extension, 0, "ext"),
+  ];
+  let updatedAt = document.updatedAt;
+  const markdown = /\.(?:md|markdown)$/i.test(path);
+  const html = /\.html?$/i.test(path);
+  // Large-file mode already begins at 10 MiB; retain source search without constructing a syntax tree.
+  if (
+    (!markdown && !html) ||
+    new TextEncoder().encode(content).length > MAX_STRUCTURED_SEARCH_BYTES
+  ) {
+    fields.push(
+      field(
+        content,
+        markdown || html ? 10 : 100,
+        markdown || html ? "source" : "body",
+      ),
+    );
+    return { fields, updatedAt };
+  }
+  fields.push(field(content, 10, "source"));
+  if (html) {
+    const tree = parse(content);
+    const visit = (node: DefaultTreeAdapterTypes.Node) => {
+      if (["script", "style", "template", "#comment"].includes(node.nodeName))
+        return;
+      if (node.nodeName === "title")
+        fields.push(field(htmlText(node).trim(), 800, "title"));
+      if (/^h[1-6]$/.test(node.nodeName))
+        fields.push(field(htmlText(node).trim(), 200, "heading"));
+      if ("childNodes" in node) node.childNodes.forEach(visit);
+    };
+    visit(tree);
+    fields.push(field(htmlText(tree).trim(), 100, "body"));
+  } else {
+    let body = content;
+    const frontmatter = content.match(
+      /^\ufeff?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/,
+    );
+    if (frontmatter) {
+      body = content.slice(frontmatter[0].length);
+      try {
+        const parsed = parseDocument(frontmatter[1]);
+        const properties: unknown =
+          parsed.errors.length === 0 ? parsed.toJS() : undefined;
+        if (
+          properties &&
+          typeof properties === "object" &&
+          !Array.isArray(properties)
+        ) {
+          for (const [key, value] of Object.entries(properties)) {
+            const rendered =
+              typeof value === "string" ? value : JSON.stringify(value);
+            if (rendered === undefined) continue;
+            fields.push(
+              field(`${key}: ${rendered}`, 400, "property", normalized(key)),
+            );
+            if (key === "title" && typeof value === "string")
+              fields.push(field(value, 800, "title"));
+            if (
+              key === "updated_at" &&
+              typeof value === "string" &&
+              Number.isFinite(Date.parse(value))
+            )
+              updatedAt = value;
+            if (key === "tags") {
+              const tags = Array.isArray(value)
+                ? value
+                : typeof value === "string"
+                  ? value.split(/[\s,]+/u)
+                  : [];
+              for (const tag of tags)
+                if (typeof tag === "string")
+                  fields.push(field(tag.replace(/^#/, ""), 400, "tag"));
+            }
+          }
+        }
+      } catch {
+        /* Invalid frontmatter remains searchable in the source field. */
+      }
+    }
+    const tree = markdownParser.parse(body);
+    remarkObsidian({ documentPath: path })(tree, { value: body });
+    const visit = (node: MarkdownNode) => {
+      if (node.type === "heading")
+        fields.push(field(markdownText(node), 200, "heading"));
+      const tag = node.data?.hProperties?.dataTag;
+      if (typeof tag === "string") fields.push(field(tag, 400, "tag"));
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+    fields.push(field(markdownText(tree), 100, "body"));
+  }
+  return {
+    fields: fields.sort((left, right) => right.weight - left.weight),
+    updatedAt,
+  };
+}
+
+function searchTerms(query: string): SearchTerm[] {
+  return [...query.matchAll(/(?:[^\s"]+|"[^"]*")+/gu)].map((match) => {
+    const value = normalized(match[0].replace(/"([^"]*)"/g, "$1"));
+    const selected = value.match(/^(path|ext|tag|property):(.*)$/s);
+    if (!selected) return { kind: "text", value };
+    const kind = selected[1] as Exclude<SearchTerm["kind"], "text">;
+    let needle = selected[2];
+    if (kind === "property") {
+      const separator = needle.indexOf("=");
+      return separator < 0
+        ? { kind, key: needle, value: needle }
+        : {
+            kind,
+            key: needle.slice(0, separator),
+            value: needle.slice(separator + 1),
+            propertyValue: true,
+          };
+    }
+    if (kind === "tag") needle = needle.replace(/^#/, "");
+    if (kind === "ext") needle = needle.replace(/^\./, "");
+    return { kind, value: needle };
+  });
+}
+
+function fieldMatch(candidate: SearchField, term: SearchTerm): number {
+  if (!term.value) return -1;
+  if (term.kind !== "text" && candidate.kind !== term.kind) return -1;
+  if (term.kind === "ext") return candidate.text === term.value ? 0 : -1;
+  if (term.kind === "tag")
+    return candidate.text === term.value ||
+      candidate.text.startsWith(`${term.value}/`)
+      ? 0
+      : -1;
+  if (term.kind === "property") {
+    if (candidate.propertyKey !== term.key) return -1;
+    const offset = term.propertyValue ? candidate.propertyKey.length + 2 : 0;
+    return candidate.text.indexOf(term.value, offset);
+  }
+  return candidate.text.indexOf(term.value);
 }
 
 function originalRange(value: string, start: number, end: number) {
@@ -71,20 +279,14 @@ export function searchVault(
 ): SearchResult[] {
   if (new TextEncoder().encode(query).length > MAX_SEARCH_QUERY_BYTES)
     throw new Error("search_query_too_long");
-  const terms = [...query.matchAll(/"([^"]+)"|(\S+)/gu)].map((match) =>
-    normalized(match[1] ?? match[2]),
-  );
+  const terms = searchTerms(query);
   if (terms.length === 0) return [];
   const indexed = documents.map((document) => ({
     document,
-    fields: [
-      field(document.path.split("/").at(-1) ?? document.path, 300),
-      field(document.path, 200),
-      field(document.content ?? "", 100),
-    ],
+    ...documentFields(document),
   }));
   const postings = new Map<string, Set<number>>();
-  const queryGrams = terms.flatMap((term) => [...bigrams(term)]);
+  const queryGrams = terms.flatMap((term) => [...bigrams(term.value)]);
   if (queryGrams.length > 0)
     indexed.forEach(({ fields }, index) => {
       for (const { text } of fields)
@@ -106,34 +308,35 @@ export function searchVault(
   }
   const results: SearchResult[] = [];
   for (const index of candidates) {
-    const { document, fields } = indexed[index];
+    const { document, fields, updatedAt } = indexed[index];
     let score = 0;
+    let matchedAll = true;
     let excerpt:
       | { value: string; start: number; end: number; weight: number }
       | undefined;
     for (const term of terms) {
       // Bigrams narrow candidates; literal verification rejects reordered or separated grams.
       const match = fields
-        .map((candidate) => ({ candidate, at: candidate.text.indexOf(term) }))
+        .map((candidate) => ({ candidate, at: fieldMatch(candidate, term) }))
         .find(({ at }) => at >= 0);
       if (!match) {
-        score = 0;
+        matchedAll = false;
         break;
       }
-      score += match.candidate.weight;
+      if (term.kind === "text") score += match.candidate.weight;
       if (!excerpt || match.candidate.weight > excerpt.weight) {
         excerpt = {
           value: match.candidate.value,
           ...originalRange(
             match.candidate.value,
             match.at,
-            match.at + term.length,
+            match.at + term.value.length,
           ),
           weight: match.candidate.weight,
         };
       }
     }
-    if (!score || !excerpt) continue;
+    if (!matchedAll || !excerpt) continue;
     const start = Math.max(0, excerpt.start - 40);
     const end = Math.min(
       excerpt.value.length,
@@ -141,11 +344,11 @@ export function searchVault(
     );
     results.push({
       path: document.path,
-      score,
+      score: score || 1,
       snippet: excerpt.value.slice(start, end),
       highlightStart: excerpt.start - start,
       highlightEnd: excerpt.end - start,
-      ...(document.updatedAt ? { updatedAt: document.updatedAt } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
       ...(document.local ? { local: document.local } : {}),
     });
   }
