@@ -108,6 +108,48 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("stops after the already submitted save without sending further pending work", async () => {
+    let submitted!: () => void;
+    let complete!: (result: SaveResult) => void;
+    const started = new Promise<void>((resolve) => {
+      submitted = resolve;
+    });
+    const save = vi.fn(async () => {
+      submitted();
+      return new Promise<SaveResult>((resolve) => {
+        complete = resolve;
+      });
+    });
+    const { engine } = await createEngine({ remote: transport({ save }) });
+    await engine.enqueue({
+      operationId: "first",
+      path: "a.md",
+      baseRevision: "1",
+      content: "first",
+      createdAt: 1,
+    });
+    await engine.enqueue({
+      operationId: "second",
+      path: "b.md",
+      baseRevision: "1",
+      content: "second",
+      createdAt: 2,
+    });
+    const running = engine.synchronize();
+    await started;
+    let stopped = false;
+    const stopping = engine.stop().then(() => {
+      stopped = true;
+    });
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    complete({ status: "saved", revision: "2" });
+    await stopping;
+    await running;
+    await engine.synchronize();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(await database?.get("pendingOperations", "second")).toBeDefined();
+  });
   test("persists canonical server content and byte size before reporting a save", async () => {
     const canonical = "canonical server text 🐈";
     const { engine, vault } = await createEngine({

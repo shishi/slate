@@ -1,4 +1,5 @@
 import { type DBSchema, type IDBPDatabase, openDB } from "idb";
+import { deleteSlateDatabase } from "./database";
 
 export interface LocalVault {
   read(path: string): Promise<Uint8Array | undefined>;
@@ -45,7 +46,15 @@ async function parentDirectory(
 }
 
 export class OpfsLocalVault implements LocalVault {
+  #closed = false;
+  readonly #mutations = new Set<Promise<void>>();
+
   constructor(private readonly root: FileSystemDirectoryHandle) {}
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    await Promise.allSettled(this.#mutations);
+  }
 
   async read(path: string): Promise<Uint8Array | undefined> {
     const segments = pathSegments(path);
@@ -65,6 +74,17 @@ export class OpfsLocalVault implements LocalVault {
   }
 
   async write(path: string, content: Uint8Array): Promise<void> {
+    if (this.#closed) throw new Error("local_vault_closed");
+    const writing = this.#write(path, content);
+    this.#mutations.add(writing);
+    try {
+      await writing;
+    } finally {
+      this.#mutations.delete(writing);
+    }
+  }
+
+  async #write(path: string, content: Uint8Array): Promise<void> {
     const segments = pathSegments(path);
     const directory = await parentDirectory(this.root, segments, true);
     const handle = await directory.getFileHandle(segments.at(-1) as string, {
@@ -94,6 +114,17 @@ export class OpfsLocalVault implements LocalVault {
   }
 
   async remove(path: string): Promise<void> {
+    if (this.#closed) throw new Error("local_vault_closed");
+    const removing = this.#remove(path);
+    this.#mutations.add(removing);
+    try {
+      await removing;
+    } finally {
+      this.#mutations.delete(removing);
+    }
+  }
+
+  async #remove(path: string): Promise<void> {
     const segments = pathSegments(path);
     try {
       const directory = await parentDirectory(this.root, segments, false);
@@ -107,9 +138,16 @@ export class OpfsLocalVault implements LocalVault {
 }
 
 export class IndexedDbLocalVault implements LocalVault {
+  readonly #mutations = new Set<Promise<unknown>>();
+
   constructor(
     private readonly database: IDBPDatabase<IndexedDbLocalVaultSchema>,
   ) {}
+
+  async close(): Promise<void> {
+    this.database.close();
+    await Promise.allSettled(this.#mutations);
+  }
 
   async read(path: string): Promise<Uint8Array | undefined> {
     pathSegments(path);
@@ -118,7 +156,16 @@ export class IndexedDbLocalVault implements LocalVault {
 
   async write(path: string, content: Uint8Array): Promise<void> {
     pathSegments(path);
-    await this.database.put("files", { path, content: content.slice() });
+    const writing = this.database.put("files", {
+      path,
+      content: content.slice(),
+    });
+    this.#mutations.add(writing);
+    try {
+      await writing;
+    } finally {
+      this.#mutations.delete(writing);
+    }
   }
 
   async list(): Promise<string[]> {
@@ -127,13 +174,19 @@ export class IndexedDbLocalVault implements LocalVault {
 
   async remove(path: string): Promise<void> {
     pathSegments(path);
-    await this.database.delete("files", path);
+    const removing = this.database.delete("files", path);
+    this.#mutations.add(removing);
+    try {
+      await removing;
+    } finally {
+      this.#mutations.delete(removing);
+    }
   }
 }
 
 export async function createLocalVault(
   indexedDbName = "slate-local-vault",
-): Promise<LocalVault> {
+): Promise<LocalVault & { close(): Promise<void> }> {
   const storage = navigator.storage as
     | (StorageManager & {
         getDirectory?: () => Promise<FileSystemDirectoryHandle>;
@@ -148,4 +201,15 @@ export async function createLocalVault(
     },
   });
   return new IndexedDbLocalVault(database);
+}
+
+export async function eraseLocalVault(): Promise<void> {
+  if (typeof navigator.storage?.getDirectory === "function") {
+    const root = (await navigator.storage.getDirectory()) as DirectoryHandle;
+    for await (const [name] of root.entries()) {
+      await root.removeEntry(name, { recursive: true });
+    }
+  }
+  // A previous browser session may have used the fallback before OPFS existed.
+  await deleteSlateDatabase("slate-local-vault");
 }

@@ -582,6 +582,7 @@ export function App({
             | "draftStatus"
             | "recoverStaleMutation"
             | "readStorageOverview"
+            | "eraseLocalData"
             | "resolveConflict"
             | "staleRecoveries"
             | "state"
@@ -3926,6 +3927,7 @@ export function App({
         <AssetSettings
           api={api}
           readStorageOverview={sync?.readStorageOverview}
+          eraseLocalData={sync?.eraseLocalData}
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}

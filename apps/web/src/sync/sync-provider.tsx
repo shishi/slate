@@ -1,9 +1,11 @@
 import {
   createContext,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { ApiError, NetworkError } from "../api/client";
@@ -27,6 +29,7 @@ import {
 import {
   DatabaseUpgradeBlockedError,
   type DraftMutationClaim,
+  deleteSlateDatabase,
   type MoveIntentRecord,
   type MutationClaim,
   moveIntentMoves,
@@ -41,7 +44,11 @@ import {
   type DraftSnapshot,
   type DraftStatus,
 } from "../storage/draft-queue";
-import { createLocalVault, type LocalVault } from "../storage/local-vault";
+import {
+  createLocalVault,
+  eraseLocalVault,
+  type LocalVault,
+} from "../storage/local-vault";
 import {
   type OperationSynchronizationOutcome,
   type RemoteEntry,
@@ -59,6 +66,7 @@ export type SyncServices = {
   enqueueDraft: (snapshot: DraftSnapshot) => Promise<void>;
   flushDrafts: () => Promise<void>;
   readStorageOverview: () => Promise<StorageOverview>;
+  eraseLocalData?: () => Promise<void>;
   staleRecoveries: StaleMutationRecovery[];
   recoverStaleMutation: (
     request: RecoverStaleMutationRequest,
@@ -100,6 +108,30 @@ const SyncContext = createContext<SyncServices | null>(null);
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const MAX_AUTOMATIC_SYNCHRONIZATION_PASSES = 2;
+const LOCAL_SESSION_LOCK = "slate-local-data-session";
+const LOCAL_ERASURE_KEY = "slate.local-data-erasure";
+
+async function acquireLocalSession(): Promise<() => Promise<void>> {
+  if (!navigator.locks) return async () => {};
+  return new Promise((resolve, reject) => {
+    let release!: () => void;
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    const request = navigator.locks.request(
+      LOCAL_SESSION_LOCK,
+      { mode: "shared" },
+      () => {
+        resolve(async () => {
+          release();
+          await request;
+        });
+        return held;
+      },
+    );
+    void request.catch(reject);
+  });
+}
 
 function documentReferencesCacheKey(
   path: string,
@@ -1307,13 +1339,27 @@ function operationResult(
 }
 
 export function createOfflineApi(
-  remote: BrowserApi,
+  source: BrowserApi,
   database: SlateDatabase,
   vault: LocalVault,
   engine: SyncEngine,
   queue: DraftQueue,
   mutationGate: BrowserMutationGate = createBrowserMutationGate(),
+  isActive: () => boolean = () => true,
 ): BrowserApi {
+  // Check again at the network boundary: an existing action can resume after
+  // awaiting drafts or a mutation lock, after this session has been stopped.
+  const remote = new Proxy(source, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function"
+        ? (...args: unknown[]) => {
+            if (!isActive()) return Promise.reject(new Error("sync_stopped"));
+            return Reflect.apply(value, target, args);
+          }
+        : value;
+    },
+  });
   let referenceScanGeneration = 0;
   let referenceIndexCachedForCurrentScan = false;
   let referenceIndexCache: Promise<void> | null = null;
@@ -1995,15 +2041,129 @@ export function SyncProvider({
     "blocked" | "other" | null
   >(null);
   const [initializationAttempt, setInitializationAttempt] = useState(0);
+  const [erasureState, setErasureState] = useState<
+    "stopping" | "pending" | "erased" | "blocked" | "failed" | null
+  >(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const closeSession = useRef<() => Promise<void>>(async () => {});
+
+  const eraseLocalData = useCallback(async () => {
+    if (!navigator.locks) return;
+    setErasureState("stopping");
+    try {
+      await closeSession.current();
+      await navigator.locks.request(
+        LOCAL_SESSION_LOCK,
+        { mode: "exclusive", ifAvailable: true },
+        async (lock) => {
+          if (!lock) {
+            setErasureState("blocked");
+            return;
+          }
+          localStorage.setItem(LOCAL_ERASURE_KEY, "pending");
+          await eraseLocalVault();
+          await deleteSlateDatabase();
+          for (const key of [
+            "slate.workspace.v1",
+            "slate.workspace-layout.v1",
+            "slate.explorer.preferences.v1",
+          ]) {
+            localStorage.removeItem(key);
+          }
+          localStorage.setItem(LOCAL_ERASURE_KEY, "erased");
+          setErasureState("erased");
+        },
+      );
+    } catch {
+      setErasureState("failed");
+    }
+  }, []);
+
+  const resumeSync = async () => {
+    setResumeError(null);
+    try {
+      const canResume = await navigator.locks.request(
+        LOCAL_SESSION_LOCK,
+        { mode: "exclusive", ifAvailable: true },
+        (lock) => {
+          const erasure = localStorage.getItem(LOCAL_ERASURE_KEY);
+          if (erasure && erasure !== "erased") {
+            setErasureState("pending");
+            return false;
+          }
+          if (erasure === "erased") {
+            if (!lock) {
+              setResumeError(
+                "ほかの Slate タブが処理中です。処理が終わってから、同期を再開してください。",
+              );
+              return false;
+            }
+            localStorage.removeItem(LOCAL_ERASURE_KEY);
+          }
+          // Another tab may have resumed already. Initialization acquires a
+          // shared lease and rechecks erasure state before opening storage.
+          return true;
+        },
+      );
+      if (!canResume) return;
+      setServices(null);
+      setSyncState(null);
+      setDraftStatus(null);
+      setStaleRecoveries([]);
+      setErasureState(null);
+      setInitializationAttempt((attempt) => attempt + 1);
+    } catch {
+      setResumeError("同期を再開できませんでした。再試行してください。");
+    }
+  };
 
   useEffect(() => {
     let active = true;
-    let close: (() => void) | undefined;
+    let ownedDatabase: SlateDatabase | undefined;
+    let ownedVault: Awaited<ReturnType<typeof createLocalVault>> | undefined;
+    let ownedEngine: SyncEngine | undefined;
+    let ownedQueue: DraftQueue | undefined;
+    let releaseSession: (() => Promise<void>) | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let detachAutomaticSync: (() => void) | undefined;
+    const mutationGate = createBrowserMutationGate();
+    let closing: Promise<void> | undefined;
+    const close = (): Promise<void> => {
+      active = false;
+      detachAutomaticSync?.();
+      unsubscribe?.();
+      const stopping = ownedEngine?.stop();
+      closing ??= (async () => {
+        await initializing.catch(() => undefined);
+        await stopping?.catch(() => undefined);
+        await ownedEngine?.stop().catch(() => undefined);
+        await ownedQueue?.flush().catch(() => undefined);
+        await mutationGate.runExclusive(async () => {
+          await ownedVault?.close();
+          ownedDatabase?.close();
+        });
+        await releaseSession?.();
+      })();
+      return closing;
+    };
+    closeSession.current = close;
     setInitializationError(null);
-    void (async (_attempt: number) => {
+    const initializing = (async (_attempt: number) => {
+      releaseSession = await acquireLocalSession();
+      if (!active) return;
+      const erasure = localStorage.getItem(LOCAL_ERASURE_KEY);
+      if (erasure) {
+        setErasureState(erasure === "erased" ? "erased" : "pending");
+        await releaseSession();
+        releaseSession = undefined;
+        return;
+      }
       const database = await openDatabase();
+      ownedDatabase = database;
+      if (!active) return;
       const vault = await createLocalVault();
-      const mutationGate = createBrowserMutationGate();
+      ownedVault = vault;
+      if (!active) return;
       const refreshStaleRecoveries = async () => {
         const recoveries = await staleMutationRecoveries(database);
         if (active) setStaleRecoveries(recoveries);
@@ -2011,16 +2171,19 @@ export function SyncProvider({
       let mutationRecoveryFailed = false;
       try {
         await reconcileMoveIntents(api, database, vault, mutationGate);
+        if (!active) return;
         await reconcileUndoIntents(api, database, vault, mutationGate);
       } catch {
         mutationRecoveryFailed = true;
       }
+      if (!active) return;
       const engine = new SyncEngine({
         database,
         vault,
         transport: new BrowserSyncTransport(api),
         mutationGate,
       });
+      ownedEngine = engine;
       const queue = new DraftQueue({
         database,
         mutationGate,
@@ -2033,25 +2196,20 @@ export function SyncProvider({
           }
         },
       });
-      const unsubscribe = engine.subscribe((state) => {
+      ownedQueue = queue;
+      unsubscribe = engine.subscribe((state) => {
         if (active) setSyncState(state);
       });
       await engine.initialize();
       if (!active) {
-        unsubscribe();
-        database.close();
         return;
       }
       if (mutationRecoveryFailed) {
         engine.markMoveRecoveryBlocked();
       }
       await refreshStaleRecoveries();
-      const stopAutomaticSync = startAutomaticSync(engine);
-      close = () => {
-        stopAutomaticSync();
-        unsubscribe();
-        database.close();
-      };
+      if (!active) return;
+      detachAutomaticSync = startAutomaticSync(engine);
       const offlineApi = createOfflineApi(
         api,
         database,
@@ -2059,11 +2217,13 @@ export function SyncProvider({
         engine,
         queue,
         mutationGate,
+        () => active,
       );
       const staleClaim = async (
         claimId: string,
         kind: MutationClaim["kind"],
       ) => {
+        if (!active) throw new Error("sync_stopped");
         const claim = await readMutationClaim(database, claimId, kind);
         if (claim?.errorCode !== "stale_mutation_path") {
           throw new Error("stale_mutation_claim_not_found");
@@ -2087,9 +2247,13 @@ export function SyncProvider({
         state: engine.state,
         draftStatus: null,
         staleRecoveries: [],
-        enqueueDraft: (snapshot) => queue.enqueue(snapshot),
+        enqueueDraft: (snapshot) =>
+          active
+            ? queue.enqueue(snapshot)
+            : Promise.reject(new Error("sync_stopped")),
         flushDrafts: () => queue.flush(),
         readStorageOverview: () => engine.getStorageOverview(),
+        eraseLocalData: navigator.locks ? eraseLocalData : undefined,
         discardStaleMutation: retireStaleClaim,
         recoverStaleMutation: async ({
           claimId,
@@ -2208,18 +2372,19 @@ export function SyncProvider({
           };
         },
       });
-    })(initializationAttempt).catch((error) => {
+    })(initializationAttempt);
+    void initializing.catch((error) => {
       if (active) {
         setInitializationError(
           error instanceof DatabaseUpgradeBlockedError ? "blocked" : "other",
         );
       }
+      void close();
     });
     return () => {
-      active = false;
-      close?.();
+      void close();
     };
-  }, [api, openDatabase, initializationAttempt]);
+  }, [api, openDatabase, initializationAttempt, eraseLocalData]);
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
@@ -2269,6 +2434,37 @@ export function SyncProvider({
     worker.postMessage({ type: "SKIP_WAITING" });
   };
 
+  if (erasureState) {
+    return (
+      <main>
+        {erasureState === "erased" ? (
+          <>
+            <h1>この端末の Vault データを消去しました</h1>
+            <p>
+              サーバーとほかの端末のデータは残っています。同期を再開するまで、この端末には複製しません。
+            </p>
+            {resumeError ? <p role="alert">{resumeError}</p> : null}
+            <button type="button" onClick={() => void resumeSync()}>
+              同期を再開
+            </button>
+          </>
+        ) : erasureState === "stopping" ? (
+          <p role="status">端末内データの消去を準備しています。</p>
+        ) : (
+          <>
+            <p role="alert">
+              {erasureState === "blocked"
+                ? "ほかの Slate タブが開いています。端末内データは消去していません。ほかのタブを閉じて再試行してください。"
+                : "端末内データの消去は完了していません。消去を再試行してください。"}
+            </p>
+            <button type="button" onClick={() => void eraseLocalData()}>
+              消去を再試行
+            </button>
+          </>
+        )}
+      </main>
+    );
+  }
   if (initializationError) {
     return (
       <div role="alert">

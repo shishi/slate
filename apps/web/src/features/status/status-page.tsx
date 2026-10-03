@@ -180,6 +180,11 @@ const availableWithLimitations: readonly Capability[] = [
       "設定から端末の概算使用量・容量、永続化許可、オンライン限定ファイルと容量不足の除外理由を確認。初期複製はテキスト、画像・PDF、その他バイナリーの順。容量が取得できないブラウザーでも一覧を表示する",
   },
   {
+    label: "local replica erase",
+    description:
+      "確認後にこのブラウザーの複製・下書き・保留操作を消去し、明示再開まで同期を停止。Web Locks対応環境で、ほかのSlateタブを閉じて実行。サーバーと別端末は消去せず、オフライン複製の遠隔消去はできない",
+  },
+  {
     label: "online attachments",
     description:
       "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
@@ -267,10 +272,6 @@ const planned: readonly Capability[] = [
   {
     label: "multi-device merge",
     description: "バイナリー競合の両版保持と、削除対編集での内容保護",
-  },
-  {
-    label: "local replica erase",
-    description: "端末内 Vault データの明示消去",
   },
   { label: "Remote MCP", description: "リモート MCP 接続" },
   {

@@ -114,6 +114,49 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("does not cache a late remote read after the local database is closed and erased", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const started = deferred<void>();
+    const response = deferred<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+    const remote = {
+      readFile: async () => {
+        started.resolve();
+        return response.promise;
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const reading = api.readFile("late.md");
+    await started.promise;
+    database.close();
+    await deleteSlateDatabase(databaseName);
+    const rejection = expect(reading).rejects.toThrow();
+    response.resolve({
+      kind: "text",
+      content: "private remote text",
+      revision: "1",
+      size: 19,
+      encoding: "utf-8",
+      bom: false,
+      newline: "lf",
+    });
+    await rejection;
+    expect(vault.files.size).toBe(0);
+    expect(
+      (await indexedDB.databases()).some(({ name }) => name === databaseName),
+    ).toBe(false);
+  });
   test("acquires durable pending content and newer drafts before online server content", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

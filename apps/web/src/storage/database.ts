@@ -236,7 +236,13 @@ export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
 }
 
 export async function deleteSlateDatabase(name = "slate"): Promise<void> {
-  await deleteDB(name);
+  await new Promise<void>((resolve, reject) => {
+    void deleteDB(name, {
+      blocked() {
+        reject(new Error("local_database_delete_blocked"));
+      },
+    }).then(resolve, reject);
+  });
 }
 
 export async function writeDraft(

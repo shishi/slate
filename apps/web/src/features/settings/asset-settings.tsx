@@ -6,10 +6,12 @@ export function AssetSettings({
   api,
   onClose,
   readStorageOverview,
+  eraseLocalData,
 }: {
   api: BrowserApi;
   onClose: () => void;
   readStorageOverview?: () => Promise<StorageOverview>;
+  eraseLocalData?: () => Promise<void>;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
@@ -23,6 +25,7 @@ export function AssetSettings({
   const [storageLoading, setStorageLoading] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [storageRead, setStorageRead] = useState(0);
+  const [confirmErasure, setConfirmErasure] = useState(false);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: storageRead requests a fresh snapshot on explicit refresh.
   useEffect(() => {
@@ -108,132 +111,173 @@ export function AssetSettings({
       className="operation-dialog asset-settings-dialog"
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        if (confirmErasure) setConfirmErasure(false);
+        else onClose();
       }}
       ref={dialogRef}
     >
-      <h2 id="asset-settings-title">設定</h2>
-      <p>
-        添付先はサーバー共通で、すべての端末に適用されます。画面レイアウトは端末ごとに保存されます。
-      </p>
-      <section aria-labelledby="local-storage-title">
-        <h3 id="local-storage-title">この端末のストレージ</h3>
-        <p>
-          使用量と容量は、このサイト全体のブラウザ保存領域の概算です。サーバーの
-          Vault 使用量ではありません。
-        </p>
-        <p>
-          永続化が許可されても、ブラウザのデータ消去でオフライン用データが失われることがあります。
-        </p>
-        {storageOverview ? (
-          <>
+      <h2 id="asset-settings-title">
+        {confirmErasure ? "端末内データの消去" : "設定"}
+      </h2>
+      {confirmErasure ? (
+        <>
+          <p>
+            このブラウザーのこのサイトにある Vault
+            の複製、下書き、保留操作、競合、復旧記録と Vault
+            に関する端末設定を消去します。未同期の内容は失われ、Undo
+            できません。
+          </p>
+          <p>
+            サーバーの
+            Vault・履歴・Trash・設定、別のブラウザー・プロファイル・端末のデータは消去しません。オフライン端末の複製は遠隔消去できません。
+          </p>
+          <p>
+            消去のために新たなサーバー変更は送信しません。すでに送信済みの処理は取り消せません。オフライン起動用のアプリは残ります。
+          </p>
+          <button type="button" onClick={() => setConfirmErasure(false)}>
+            キャンセル
+          </button>
+          <button type="button" onClick={() => void eraseLocalData?.()}>
+            消去する
+          </button>
+        </>
+      ) : (
+        <>
+          <p>
+            添付先はサーバー共通で、すべての端末に適用されます。画面レイアウトは端末ごとに保存されます。
+          </p>
+          <section aria-labelledby="local-storage-title">
+            <h3 id="local-storage-title">この端末のストレージ</h3>
             <p>
-              使用量:{" "}
-              {storageOverview.estimate?.usage === undefined ? (
-                "取得不可"
-              ) : (
-                <span>
-                  {storageOverview.estimate.usage.toLocaleString("ja-JP")}{" "}
-                  バイト
-                </span>
-              )}
+              使用量と容量は、このサイト全体のブラウザ保存領域の概算です。サーバーの
+              Vault 使用量ではありません。
             </p>
             <p>
-              容量:{" "}
-              {storageOverview.estimate?.quota === undefined ? (
-                "取得不可"
-              ) : (
-                <span>
-                  {storageOverview.estimate.quota.toLocaleString("ja-JP")}{" "}
-                  バイト
-                </span>
-              )}
+              永続化が許可されても、ブラウザのデータ消去でオフライン用データが失われることがあります。
             </p>
-            <p>
-              永続化:{" "}
-              {storageOverview.persistentStorage === null
-                ? "確認不可"
-                : storageOverview.persistentStorage
-                  ? "許可済み"
-                  : "未許可"}
-            </p>
-            <h4>オンライン限定ファイル</h4>
-            {storageOverview.onlineOnlyFiles.length === 0 ? (
-              <p>オンライン限定ファイルはありません。</p>
-            ) : (
-              <ul className="storage-overview-files">
-                {storageOverview.onlineOnlyFiles.map((file) => (
-                  <li key={file.path}>
-                    <span>{file.path}</span> —{" "}
-                    {file.size.toLocaleString("ja-JP")} バイト —{" "}
+            {storageOverview ? (
+              <>
+                <p>
+                  使用量:{" "}
+                  {storageOverview.estimate?.usage === undefined ? (
+                    "取得不可"
+                  ) : (
                     <span>
-                      {file.cacheExclusion === "lru"
-                        ? "容量不足で古く使っていない複製を除外"
-                        : file.cacheExclusion === "quota"
-                          ? "初期複製時の容量不足"
-                          : "理由の記録なし"}
+                      {storageOverview.estimate.usage.toLocaleString("ja-JP")}{" "}
+                      バイト
                     </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </>
-        ) : null}
-        {storageLoading ? (
-          <p role="status">端末のストレージ情報を読み込んでいます。</p>
-        ) : null}
-        {storageError ? <p role="alert">{storageError}</p> : null}
-        {!readStorageOverview ? (
-          <p>端末のストレージ情報は取得できません。</p>
-        ) : null}
-        <button
-          disabled={!readStorageOverview || storageLoading}
-          onClick={() => setStorageRead((current) => current + 1)}
-          type="button"
-        >
-          表示を更新
-        </button>
-      </section>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          void save();
-        }}
-      >
-        <label>
-          添付先ディレクトリー
-          <input
-            aria-describedby="asset-settings-description"
-            autoComplete="off"
-            disabled={!loaded || saving}
-            onChange={(event) => {
-              setAssetDirectory(event.currentTarget.value);
-              setNotice(null);
+                  )}
+                </p>
+                <p>
+                  容量:{" "}
+                  {storageOverview.estimate?.quota === undefined ? (
+                    "取得不可"
+                  ) : (
+                    <span>
+                      {storageOverview.estimate.quota.toLocaleString("ja-JP")}{" "}
+                      バイト
+                    </span>
+                  )}
+                </p>
+                <p>
+                  永続化:{" "}
+                  {storageOverview.persistentStorage === null
+                    ? "確認不可"
+                    : storageOverview.persistentStorage
+                      ? "許可済み"
+                      : "未許可"}
+                </p>
+                <h4>オンライン限定ファイル</h4>
+                {storageOverview.onlineOnlyFiles.length === 0 ? (
+                  <p>オンライン限定ファイルはありません。</p>
+                ) : (
+                  <ul className="storage-overview-files">
+                    {storageOverview.onlineOnlyFiles.map((file) => (
+                      <li key={file.path}>
+                        <span>{file.path}</span> —{" "}
+                        {file.size.toLocaleString("ja-JP")} バイト —{" "}
+                        <span>
+                          {file.cacheExclusion === "lru"
+                            ? "容量不足で古く使っていない複製を除外"
+                            : file.cacheExclusion === "quota"
+                              ? "初期複製時の容量不足"
+                              : "理由の記録なし"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            ) : null}
+            {storageLoading ? (
+              <p role="status">端末のストレージ情報を読み込んでいます。</p>
+            ) : null}
+            {storageError ? <p role="alert">{storageError}</p> : null}
+            {!readStorageOverview ? (
+              <p>端末のストレージ情報は取得できません。</p>
+            ) : null}
+            <button
+              disabled={!readStorageOverview || storageLoading}
+              onClick={() => setStorageRead((current) => current + 1)}
+              type="button"
+            >
+              表示を更新
+            </button>
+            <button
+              type="button"
+              disabled={!eraseLocalData}
+              onClick={() => setConfirmErasure(true)}
+            >
+              この端末の Vault データを消去
+            </button>
+            {!eraseLocalData ? (
+              <p>
+                このブラウザーでは複数タブ間の安全な消去を保証できないため、アプリ内からの消去は利用できません。
+              </p>
+            ) : null}
+          </section>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void save();
             }}
-            required
-            type="text"
-            value={assetDirectory}
-          />
-        </label>
-        <p id="asset-settings-description">
-          Vault 相対のパスを指定します（例:
-          media/images）。既存の添付ファイルは移動しません。
-        </p>
-        {loading ? <p role="status">設定を読み込んでいます。</p> : null}
-        {error ? <p role="alert">{error}</p> : null}
-        {notice ? <p role="status">{notice}</p> : null}
-        <div className="dialog-actions">
-          <button onClick={onClose} type="button">
-            閉じる
-          </button>
-          <button
-            disabled={!loaded || !api.updateSettings || saving}
-            type="submit"
           >
-            {saving ? "保存中…" : "保存"}
-          </button>
-        </div>
-      </form>
+            <label>
+              添付先ディレクトリー
+              <input
+                aria-describedby="asset-settings-description"
+                autoComplete="off"
+                disabled={!loaded || saving}
+                onChange={(event) => {
+                  setAssetDirectory(event.currentTarget.value);
+                  setNotice(null);
+                }}
+                required
+                type="text"
+                value={assetDirectory}
+              />
+            </label>
+            <p id="asset-settings-description">
+              Vault 相対のパスを指定します（例:
+              media/images）。既存の添付ファイルは移動しません。
+            </p>
+            {loading ? <p role="status">設定を読み込んでいます。</p> : null}
+            {error ? <p role="alert">{error}</p> : null}
+            {notice ? <p role="status">{notice}</p> : null}
+            <div className="dialog-actions">
+              <button onClick={onClose} type="button">
+                閉じる
+              </button>
+              <button
+                disabled={!loaded || !api.updateSettings || saving}
+                type="submit"
+              >
+                {saving ? "保存中…" : "保存"}
+              </button>
+            </div>
+          </form>
+        </>
+      )}
     </dialog>
   );
 }

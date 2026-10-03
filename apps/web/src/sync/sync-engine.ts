@@ -355,6 +355,7 @@ export class SyncEngine {
   #moveRecoveryBlocked = false;
   #synchronizing: Promise<void> | null = null;
   #synchronizationRequested = false;
+  #stopped = false;
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
   #editingOperation: PendingOperationRecord | null = null;
   #state: SyncState = {
@@ -480,6 +481,7 @@ export class SyncEngine {
   }
 
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
+    if (this.#stopped) throw new Error("sync_stopped");
     const operationId = input.operationId ?? crypto.randomUUID();
     const registered = await registerPendingMutationClaim(this.#database, {
       operationId,
@@ -528,6 +530,7 @@ export class SyncEngine {
   }
 
   synchronize(): Promise<void> {
+    if (this.#stopped) return Promise.resolve();
     this.#synchronizationRequested = true;
     if (this.#synchronizing) return this.#synchronizing;
     this.#operationOutcomes.clear();
@@ -544,6 +547,12 @@ export class SyncEngine {
       },
     );
     return running;
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    this.#synchronizationRequested = false;
+    await this.#synchronizing;
   }
 
   async operationOutcome(
@@ -680,6 +689,7 @@ export class SyncEngine {
   async #drainSynchronizationRequests(): Promise<void> {
     let passes = 0;
     while (
+      !this.#stopped &&
       this.#synchronizationRequested &&
       passes < MAX_SYNCHRONIZATION_PASSES
     ) {
@@ -732,6 +742,7 @@ export class SyncEngine {
     this.#update({ status: "syncing", pendingCount: pending.length });
 
     for (const operation of pending) {
+      if (this.#stopped) return;
       let result: SaveResult;
       try {
         result = await this.#transport.save(operation);

@@ -1,5 +1,176 @@
 import { expect, test } from "@playwright/test";
 
+test("erases device Vault data offline and only replicates after explicit resume", async ({
+  context,
+  page,
+}) => {
+  const path = "device-erase.html";
+  const serverContent = "<p>server copy survives</p>";
+  const created = await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "playwright",
+      path,
+      content: serverContent,
+    },
+  });
+  expect(created.ok()).toBe(true);
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
+  await page.getByRole("button", { name: "編集", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  await expect(editor).toHaveAttribute("contenteditable", "true");
+  await expect
+    .poll(() =>
+      page.evaluate(() => navigator.serviceWorker.controller !== null),
+    )
+    .toBe(true);
+  const other = await context.newPage();
+  let paused: Awaited<ReturnType<typeof context.newPage>> | undefined;
+  try {
+    await other.goto("/");
+    await expect(
+      other.getByRole("treeitem", { name: path, exact: true }),
+    ).toBeVisible();
+    await context.setOffline(true);
+    await editor.fill("<p>unsynced private content</p>");
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await page.evaluate(async () => {
+      localStorage.setItem("unrelated-preference", "keep");
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open("slate-local-vault", 1);
+        request.onupgradeneeded = () => {
+          request.result.createObjectStore("files", { keyPath: "path" });
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const transaction = database.transaction("files", "readwrite");
+      transaction
+        .objectStore("files")
+        .put({ path: "old-private.md", content: "stale fallback copy" });
+      await new Promise<void>((resolve, reject) => {
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+      });
+      database.close();
+    });
+    await page.getByRole("button", { name: "設定", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "設定", exact: true });
+    await settings
+      .getByRole("button", {
+        name: "この端末の Vault データを消去",
+        exact: true,
+      })
+      .click();
+    const confirmation = page.getByRole("dialog", {
+      name: "端末内データの消去",
+      exact: true,
+    });
+    await expect(confirmation).toContainText("未同期");
+    await expect(confirmation).toContainText("遠隔消去");
+    await confirmation
+      .getByRole("button", { name: "キャンセル", exact: true })
+      .click();
+    await expect(confirmation).toBeHidden();
+    await settings.getByRole("button", { name: "閉じる", exact: true }).click();
+    await expect(editor).toContainText("unsynced private content");
+    await page.getByRole("button", { name: "設定", exact: true }).click();
+    await settings
+      .getByRole("button", {
+        name: "この端末の Vault データを消去",
+        exact: true,
+      })
+      .click();
+    await confirmation
+      .getByRole("button", { name: "消去する", exact: true })
+      .click();
+    await expect(page.getByRole("alert")).toContainText("ほかの Slate タブ");
+    expect(
+      await page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        const names: string[] = [];
+        for await (const name of root.keys()) names.push(name);
+        return names.length;
+      }),
+    ).toBeGreaterThan(0);
+    expect(
+      await page.evaluate(async () =>
+        (await indexedDB.databases()).some((db) => db.name === "slate"),
+      ),
+    ).toBe(true);
+    await other.close();
+    await page
+      .getByRole("button", { name: "消去を再試行", exact: true })
+      .click();
+    const completed = page.getByRole("heading", {
+      name: "この端末の Vault データを消去しました",
+      exact: true,
+    });
+    await expect(completed).toBeVisible();
+    await page.reload();
+    await expect(completed).toBeVisible();
+    const readStorage = () =>
+      page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        const names: string[] = [];
+        for await (const name of root.keys()) names.push(name);
+        return {
+          opfs: names,
+          vaultDatabases: (await indexedDB.databases()).filter(
+            (db) => db.name === "slate" || db.name === "slate-local-vault",
+          ),
+          workspace: localStorage.getItem("slate.workspace.v1"),
+          unrelated: localStorage.getItem("unrelated-preference"),
+          serviceWorker: navigator.serviceWorker.controller !== null,
+        };
+      });
+    expect(await readStorage()).toEqual({
+      opfs: [],
+      vaultDatabases: [],
+      workspace: null,
+      unrelated: "keep",
+      serviceWorker: true,
+    });
+    paused = await context.newPage();
+    await paused.goto("/");
+    await expect(
+      paused.getByRole("heading", {
+        name: "この端末の Vault データを消去しました",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await context.setOffline(false);
+    const server = await page.request.get(`/api/v1/files?path=${path}`);
+    expect((await server.json()).content).toBe(serverContent);
+    await page.reload();
+    await expect(completed).toBeVisible();
+    expect((await readStorage()).vaultDatabases).toEqual([]);
+    await page.getByRole("button", { name: "同期を再開", exact: true }).click();
+    await expect(
+      page.getByRole("treeitem", { name: path, exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await page.getByRole("button", { name: "編集", exact: true }).click();
+    await expect(
+      page.getByRole("textbox", { name: "ソースエディター" }),
+    ).toContainText("server copy survives");
+    await paused
+      .getByRole("button", { name: "同期を再開", exact: true })
+      .click();
+    await expect(
+      paused.getByRole("treeitem", { name: path, exact: true }),
+    ).toBeVisible();
+  } finally {
+    await context.setOffline(false);
+    if (!other.isClosed()) await other.close();
+    if (paused && !paused.isClosed()) await paused.close();
+  }
+});
+
 test("reloads offline, queues an edit, and synchronizes after reconnect", async ({
   context,
   page,
