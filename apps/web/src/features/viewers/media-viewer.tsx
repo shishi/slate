@@ -84,26 +84,40 @@ export function FileInfoViewer({
   path,
   size,
   updatedAt,
+  linkTarget,
 }: {
   contentUrl: string;
   mediaType: string;
   path: string;
   size: number;
   updatedAt?: string;
+  linkTarget?: string;
 }) {
   return (
     <section
       aria-label="ファイル情報"
       className="file-info-viewer media-viewer"
     >
-      <div className="viewer-toolbar">
-        <DownloadLink contentUrl={contentUrl} path={path} />
-      </div>
+      {linkTarget === undefined ? (
+        <div className="viewer-toolbar">
+          <DownloadLink contentUrl={contentUrl} path={path} />
+        </div>
+      ) : (
+        <p>
+          シンボリックリンクです。リンク先を開かず、リンク自体の情報だけを表示します。
+        </p>
+      )}
       <dl>
         <dt>パス</dt>
         <dd>{path}</dd>
         <dt>種類</dt>
-        <dd>{mediaType}</dd>
+        <dd>{linkTarget === undefined ? mediaType : "シンボリックリンク"}</dd>
+        {linkTarget !== undefined ? (
+          <>
+            <dt>リンク先</dt>
+            <dd>{linkTarget}</dd>
+          </>
+        ) : null}
         <dt>サイズ</dt>
         <dd>{formatSize(size)}</dd>
         <dt>更新日時</dt>

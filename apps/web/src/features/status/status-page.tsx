@@ -135,6 +135,11 @@ const available: readonly Capability[] = [
 
 const availableWithLimitations: readonly Capability[] = [
   {
+    label: "symlink metadata",
+    description:
+      "リンク先を辿らず、リンク自体をツリー・情報タブで表示し、情報だけ端末へ複製。オフライン再読込にも対応。リンク自体の改名とTrashは未実装",
+  },
+  {
     label: "external link repair",
     description:
       "外部移動で切れたMarkdown・Wiki・HTML・CSSの参照を内容ハッシュと履歴から推定し、移動先選択・差分確認後に一括修復。オンラインで未同期編集がない場合だけ適用し、一括Undoに対応",
@@ -245,7 +250,7 @@ const availableWithLimitations: readonly Capability[] = [
 const planned: readonly Capability[] = [
   {
     label: "symlink entries",
-    description: "リンク先を辿らないシンボリックリンク自体の表示と操作",
+    description: "リンク先を辿らないシンボリックリンク自体の名前変更とTrash",
   },
   {
     label: "asset management and attachments",

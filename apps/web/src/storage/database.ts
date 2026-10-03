@@ -17,7 +17,8 @@ export type ReplicaRecord = {
   lastAccessed: number;
   onlineOnly: boolean;
   cacheExclusion?: "lru" | "quota";
-  entryType?: "directory" | "file";
+  entryType?: "directory" | "file" | "symlink";
+  linkTarget?: string;
   hidden?: boolean;
   updatedAt?: string;
 };

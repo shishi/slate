@@ -132,3 +132,16 @@ export async function resolveExistingVaultPath(
   }
   return candidate;
 }
+
+export async function resolveVaultEntryPath(
+  root: string,
+  path: string,
+): Promise<string> {
+  const safePath = validateVaultPath(path);
+  const parent = dirname(safePath);
+  const canonicalParent =
+    parent === "."
+      ? await resolveWriteSafeRoot(root)
+      : await resolveWriteSafePath(root, parent);
+  return resolve(canonicalParent, basename(safePath));
+}

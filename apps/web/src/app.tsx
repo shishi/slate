@@ -222,6 +222,7 @@ type OpenDocument = {
   mediaType?: string;
   size?: number;
   updatedAt?: string;
+  linkTarget?: string;
   warning?: string;
   addExternalChangesToHistory?: boolean;
   queuedOperationId?: string;
@@ -571,12 +572,15 @@ function toOpenDocument(
     mediaType: file.mediaType ?? "application/octet-stream",
     size: file.size,
     updatedAt: file.updatedAt,
+    linkTarget: file.linkTarget,
     warning:
-      file.reason === "file_too_large"
-        ? "ファイルが大きすぎるため読み取り専用です。"
-        : viewerFor(file.mediaType)
-          ? undefined
-          : "このファイル形式はソース編集できません。",
+      file.kind === "symlink"
+        ? undefined
+        : file.reason === "file_too_large"
+          ? "ファイルが大きすぎるため読み取り専用です。"
+          : viewerFor(file.mediaType)
+            ? undefined
+            : "このファイル形式はソース編集できません。",
   };
 }
 
@@ -847,7 +851,7 @@ export function App({
     try {
       const nextTree = await refreshTree();
       const existingFiles = nextTree.entries
-        .filter((entry) => entry.type === "file")
+        .filter((entry) => entry.type !== "directory")
         .map((entry) => entry.path);
       const existingFileSet = new Set(existingFiles);
       setWorkspace((current) =>
@@ -1685,7 +1689,7 @@ export function App({
     const restored = reconcileWorkspaceState(
       workspace,
       tree.entries
-        .filter((entry) => entry.type === "file")
+        .filter((entry) => entry.type !== "directory")
         .map((entry) => entry.path),
     );
     setWorkspace(restored);
@@ -2137,7 +2141,7 @@ export function App({
         try {
           const nextTree = await refreshTree();
           const existingFiles = nextTree.entries
-            .filter((entry) => entry.type === "file")
+            .filter((entry) => entry.type !== "directory")
             .map((entry) => entry.path);
           const existingFileSet = new Set(existingFiles);
           setWorkspace((current) =>
@@ -3755,7 +3759,7 @@ export function App({
   const quickOpenItems: SwitcherItem[] = useMemo(
     () =>
       tree.entries
-        .filter((entry) => entry.type === "file")
+        .filter((entry) => entry.type !== "directory")
         .map((entry) => ({
           id: `open:${entry.path}`,
           label: pathBasename(entry.path),
@@ -3967,7 +3971,7 @@ export function App({
           setNotice(`${path} を復元しました。`);
           if (
             nextTree.entries.some(
-              (entry) => entry.path === path && entry.type === "file",
+              (entry) => entry.path === path && entry.type !== "directory",
             )
           ) {
             void openFile(path);
@@ -4767,6 +4771,7 @@ export function App({
             />
           ) : documentViewer === "file" && document ? (
             <FileInfoViewer
+              linkTarget={document.linkTarget}
               contentUrl={documentContentUrl}
               mediaType={document.mediaType ?? "application/octet-stream"}
               path={document.path}

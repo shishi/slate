@@ -27,7 +27,7 @@ export type StagedLinkMove = {
   totalOccurrences?: number;
   sourceRevision?: string;
   completedSourceRevision?: string;
-  entrySnapshot?: Array<readonly ["directory" | "file", string]>;
+  entrySnapshot?: Array<readonly ["directory" | "file" | "symlink", string]>;
   markdownSnapshot?: Array<readonly [string, string]>;
 };
 
@@ -171,12 +171,15 @@ function parseEntrySnapshot(
 ): StagedLinkMove["entrySnapshot"] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) return undefined;
-  const entries: Array<readonly ["directory" | "file", string]> = [];
+  const entries: Array<readonly ["directory" | "file" | "symlink", string]> =
+    [];
   for (const item of value) {
     if (
       !Array.isArray(item) ||
       item.length !== 2 ||
-      (item[0] !== "directory" && item[0] !== "file") ||
+      (item[0] !== "directory" &&
+        item[0] !== "file" &&
+        item[0] !== "symlink") ||
       typeof item[1] !== "string"
     ) {
       return undefined;

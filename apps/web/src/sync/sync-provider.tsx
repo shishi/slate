@@ -537,6 +537,7 @@ function isPartialBatchUndo(error: unknown): boolean {
 }
 
 function kindFor(path: string, file: VaultFileResponse): RemoteEntry["kind"] {
+  if (file.kind === "symlink") return "metadata";
   if (file.kind !== "text") return "binary";
   return /\.html?$/i.test(path) ? "html" : "text";
 }
@@ -573,6 +574,21 @@ export class BrowserSyncTransport implements SyncTransport {
     const tree = await this.api.getTree();
     const entries: RemoteEntry[] = [];
     for (const entry of tree.entries) {
+      if (entry.type === "symlink") {
+        if (!entry.revision || entry.linkTarget === undefined)
+          throw new Error("symlink_metadata_missing");
+        entries.push({
+          path: entry.path,
+          kind: "metadata",
+          revision: entry.revision,
+          size: entry.size ?? 0,
+          entryType: "symlink",
+          linkTarget: entry.linkTarget,
+          hidden: entry.hidden,
+          updatedAt: entry.updatedAt,
+        });
+        continue;
+      }
       if (entry.type === "directory") {
         entries.push({
           path: entry.path,
@@ -737,6 +753,24 @@ async function cacheTree(
   }
   for (const entry of tree.entries) {
     const current = await database.get("replica", entry.path);
+    if (entry.type === "symlink") {
+      if (protectedPaths.has(entry.path)) continue;
+      await vault.remove(entry.path);
+      await database.put("replica", {
+        path: entry.path,
+        kind: "metadata",
+        revision: entry.revision ?? "metadata",
+        size: entry.size ?? 0,
+        synced: true,
+        lastAccessed: Date.now(),
+        onlineOnly: false,
+        entryType: "symlink",
+        linkTarget: entry.linkTarget,
+        hidden: entry.hidden,
+        updatedAt: entry.updatedAt,
+      });
+      continue;
+    }
     await database.put("replica", {
       path: entry.path,
       kind: current?.kind ?? "metadata",
@@ -1266,9 +1300,15 @@ async function cacheFile(
   file: VaultFileResponse,
 ): Promise<void> {
   const content = file.kind === "text" ? file.content : undefined;
+  if (
+    file.kind === "symlink" &&
+    (await protectedReplicaPaths(database)).has(path)
+  )
+    return;
   if (content !== undefined)
     await vault.write(path, new TextEncoder().encode(content));
   const current = await database.get("replica", path);
+  if (file.kind === "symlink") await vault.remove(path);
   await database.put("replica", {
     path,
     kind: kindFor(path, file),
@@ -1276,14 +1316,15 @@ async function cacheFile(
     size: file.size,
     synced: true,
     lastAccessed: Date.now(),
-    onlineOnly: content === undefined,
+    onlineOnly: file.kind === "symlink" ? false : content === undefined,
     ...(content === undefined &&
     current?.onlineOnly &&
     current.revision === file.revision &&
     current.cacheExclusion
       ? { cacheExclusion: current.cacheExclusion }
       : {}),
-    entryType: "file",
+    entryType: file.kind === "symlink" ? "symlink" : "file",
+    ...(file.kind === "symlink" ? { linkTarget: file.linkTarget } : {}),
     hidden:
       current?.hidden ?? path.split("/").some((part) => part.startsWith(".")),
     updatedAt: current?.updatedAt,
@@ -1798,10 +1839,13 @@ export function createOfflineApi(
             )
             .map((entry) => ({
               path: entry.path,
-              type: entry.entryType as "directory" | "file",
+              type: entry.entryType as "directory" | "file" | "symlink",
               hidden: entry.hidden ?? false,
               updatedAt: entry.updatedAt,
-              size: entry.entryType === "file" ? entry.size : undefined,
+              size: entry.entryType !== "directory" ? entry.size : undefined,
+              ...(entry.entryType === "symlink"
+                ? { linkTarget: entry.linkTarget, revision: entry.revision }
+                : {}),
             }));
           return {
             ...nextTree,
@@ -1817,10 +1861,13 @@ export function createOfflineApi(
           .filter((entry) => entry.entryType !== undefined)
           .map((entry) => ({
             path: entry.path,
-            type: entry.entryType as "directory" | "file",
+            type: entry.entryType as "directory" | "file" | "symlink",
             hidden: entry.hidden ?? false,
             updatedAt: entry.updatedAt,
-            size: entry.entryType === "file" ? entry.size : undefined,
+            size: entry.entryType !== "directory" ? entry.size : undefined,
+            ...(entry.entryType === "symlink"
+              ? { linkTarget: entry.linkTarget, revision: entry.revision }
+              : {}),
           }));
         if (entries.length === 0) throw new Error("offline_tree_unavailable");
         return { entries };
@@ -1849,6 +1896,17 @@ export function createOfflineApi(
           const durable = await readDurableEditingFile(path);
           if (durable) return durable;
           const replica = await database.get("replica", path);
+          if (
+            replica?.entryType === "symlink" &&
+            replica.linkTarget !== undefined
+          )
+            return {
+              kind: "symlink" as const,
+              linkTarget: replica.linkTarget,
+              revision: replica.revision,
+              size: replica.size,
+              updatedAt: replica.updatedAt,
+            };
           const content = await vault.read(path);
           if (!replica || !content || replica.onlineOnly)
             throw new Error("offline_file_unavailable");
@@ -1874,6 +1932,17 @@ export function createOfflineApi(
         );
       } catch {
         const replica = await database.get("replica", path);
+        if (
+          replica?.entryType === "symlink" &&
+          replica.linkTarget !== undefined
+        )
+          return {
+            kind: "symlink" as const,
+            linkTarget: replica.linkTarget,
+            revision: replica.revision,
+            size: replica.size,
+            updatedAt: replica.updatedAt,
+          };
         const content = await vault.read(path);
         if (!replica || !content || replica.onlineOnly) {
           throw new Error("offline_file_unavailable");

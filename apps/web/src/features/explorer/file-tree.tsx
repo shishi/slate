@@ -3,7 +3,7 @@ import { EntryActions } from "./entry-actions";
 
 export type FileTreeEntry = {
   path: string;
-  type: "directory" | "file";
+  type: "directory" | "file" | "symlink";
   hidden: boolean;
   updatedAt?: string;
   size?: number;
@@ -141,10 +141,18 @@ function topLevelPaths(paths: Iterable<string>): string[] {
   );
 }
 
-type FileKind = "directory" | "markdown" | "html" | "image" | "pdf" | "file";
+type FileKind =
+  | "directory"
+  | "markdown"
+  | "html"
+  | "image"
+  | "pdf"
+  | "file"
+  | "symlink";
 
 function fileKind(entry: FileTreeEntry): FileKind {
   if (entry.type === "directory") return "directory";
+  if (entry.type === "symlink") return "symlink";
   const extension = entry.path.split(".").at(-1)?.toLowerCase();
   if (extension === "md" || extension === "markdown") return "markdown";
   if (extension === "html" || extension === "htm") return "html";
@@ -189,6 +197,7 @@ function FileKindIcon({ entry }: { entry: FileTreeEntry }) {
       ) : null}
       {kind === "html" ? <path d="m8 9-2 2 2 2m4-4 2 2-2 2" /> : null}
       {kind === "pdf" ? <path d="M6 13.5h8M6 10.5h5" /> : null}
+      {kind === "symlink" ? <path d="M6 13h5m-2-2 2 2-2 2" /> : null}
     </svg>
   );
 }

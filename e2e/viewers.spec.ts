@@ -1,5 +1,46 @@
+import { symlink } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { pdfFixture } from "./pdf-fixture";
+
+test("shows a symlink as entry information and restores it offline without opening the target", async ({
+  page,
+  context,
+}) => {
+  await symlink("note.md", join(process.cwd(), "data/e2e-vault/alias.md"));
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (
+      url.pathname === "/api/v1/content" &&
+      url.searchParams.get("path") === "alias.md"
+    )
+      requests.push(request.url());
+  });
+  await page.goto("/");
+  const entry = page.getByRole("treeitem", { name: "alias.md", exact: true });
+  await expect(entry.locator('[data-file-kind="symlink"]')).toBeVisible();
+  await entry.press("Enter");
+  const viewer = page.getByRole("region", {
+    name: "ファイル情報",
+    exact: true,
+  });
+  await expect(
+    viewer.getByText("シンボリックリンク", { exact: true }),
+  ).toBeVisible();
+  await expect(viewer.getByText("note.md", { exact: true })).toBeVisible();
+  await expect(
+    viewer.getByRole("link", { name: "ダウンロード", exact: true }),
+  ).toHaveCount(0);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await context.setOffline(true);
+  await page.reload();
+  await expect(viewer.getByText("note.md", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("tab", { name: "alias.md", exact: true }),
+  ).toBeVisible();
+  expect(requests).toHaveLength(0);
+});
 
 test("renders selectable PDF text with page navigation, thumbnails, zoom and document search", async ({
   page,

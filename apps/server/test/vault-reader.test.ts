@@ -8,12 +8,44 @@ import {
   readlink,
   rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
 import { VaultReader } from "../src/vault/vault-reader";
+
+test("lists symlink entries and reads their own targets without following or downloading them", async () => {
+  await withVault(async (root) => {
+    for (const [path, target] of [
+      ["alias.md", "Alpha/note.md"],
+      ["alias-dir", "Alpha"],
+      ["dangling.md", "../missing.md"],
+    ]) {
+      await symlink(target, join(root, path));
+      const reader = new VaultReader(root);
+      expect(
+        (await reader.listTree()).find((entry) => entry.path === path),
+      ).toMatchObject({ type: "symlink", linkTarget: target });
+      const file = await reader.read(path);
+      expect(file).toMatchObject({ kind: "symlink", linkTarget: target });
+      expect("content" in file).toBe(false);
+      await expect(reader.readRaw(path)).rejects.toMatchObject({
+        code: "symlink_unsupported",
+      });
+    }
+    const reader = new VaultReader(root);
+    expect(
+      (await reader.listTree()).some((entry) =>
+        entry.path.startsWith("alias-dir/"),
+      ),
+    ).toBe(false);
+    await expect(reader.read("alias-dir/note.md")).rejects.toMatchObject({
+      code: "symlink_unsupported",
+    });
+  });
+});
 
 async function withVault(run: (root: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "slate-reader-"));

@@ -137,7 +137,8 @@
             "type": "string",
             "enum": [
               "directory",
-              "file"
+              "file",
+              "symlink"
             ]
           },
           "hidden": {
@@ -149,6 +150,12 @@
           },
           "size": {
             "type": "number"
+          },
+          "linkTarget": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
           }
         },
         "required": [
@@ -164,8 +171,12 @@
             "type": "string",
             "enum": [
               "text",
-              "binary"
+              "binary",
+              "symlink"
             ]
+          },
+          "linkTarget": {
+            "type": "string"
           },
           "content": {
             "type": "string"

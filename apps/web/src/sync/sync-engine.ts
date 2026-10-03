@@ -22,7 +22,8 @@ export type RemoteEntry = {
   kind: ReplicaRecord["kind"];
   revision: string;
   size: number;
-  entryType?: "directory" | "file";
+  entryType?: "directory" | "file" | "symlink";
+  linkTarget?: string;
   hidden?: boolean;
   updatedAt?: string;
 };

@@ -395,7 +395,7 @@ type PreparedMovePlan = {
   sourceRevision?: string;
   linkPlan: DocumentLinkMovePlan;
   files: PreparedLinkRewrite[];
-  entrySnapshot: Array<readonly ["directory" | "file", string]>;
+  entrySnapshot: Array<readonly ["directory" | "file" | "symlink", string]>;
   markdownSnapshot: Array<readonly [string, string]>;
 };
 
@@ -406,7 +406,7 @@ type PreparedBatchMovePlan = {
   sourceTreeEntries: Array<DirectoryTreeSnapshotEntry[] | null>;
   linkPlan: DocumentLinkMovesPlan;
   files: PreparedLinkRewrite[];
-  entrySnapshot: Array<readonly ["directory" | "file", string]>;
+  entrySnapshot: Array<readonly ["directory" | "file" | "symlink", string]>;
   markdownSnapshot: Array<readonly [string, string]>;
 };
 

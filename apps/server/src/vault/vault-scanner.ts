@@ -224,7 +224,7 @@ export class VaultScanner {
                 referenceAnalysisComplete = false;
                 this.addIssue("reference_source_unreadable", candidate.path);
               }
-            } else {
+            } else if (file.kind === "text") {
               const extension = extname(candidate.path).toLowerCase();
               if (isMarkdownPath(candidate.path)) {
                 referenceSources.push({

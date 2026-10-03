@@ -75,6 +75,7 @@ export type VaultEntryType =
 export const VaultEntryType = {
   directory: "directory",
   file: "file",
+  symlink: "symlink",
 } as const;
 
 export interface VaultEntry {
@@ -83,6 +84,8 @@ export interface VaultEntry {
   hidden: boolean;
   updatedAt?: string;
   size?: number;
+  linkTarget?: string;
+  revision?: string;
 }
 
 export interface VaultTreeResponse {
@@ -95,6 +98,7 @@ export type VaultFileResponseKind =
 export const VaultFileResponseKind = {
   text: "text",
   binary: "binary",
+  symlink: "symlink",
 } as const;
 
 export type VaultFileResponseReason =
@@ -131,6 +135,7 @@ export const VaultFileResponseWarning = {
 
 export interface VaultFileResponse {
   kind: VaultFileResponseKind;
+  linkTarget?: string;
   content?: string;
   revision: string;
   updatedAt?: string;

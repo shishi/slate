@@ -114,6 +114,93 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("replicates symlinks as metadata and reads them offline without requesting target bytes", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let online = true;
+    const entry = {
+      path: "alias.md",
+      type: "symlink" as const,
+      hidden: false,
+      linkTarget: "../outside.md",
+      revision: "link-revision",
+      size: 13,
+    };
+    const readFile = vi.fn<BrowserApi["readFile"]>(async () => {
+      throw new Error("network_request_failed");
+    });
+    const remote = {
+      getTree: async () => {
+        if (!online) throw new Error("network_request_failed");
+        return { entries: [entry] };
+      },
+      readFile,
+    } as unknown as BrowserApi;
+    const transport = new BrowserSyncTransport(remote);
+    const readEntry = vi.spyOn(transport, "readEntry");
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport,
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await engine.initialize();
+    expect(readEntry).not.toHaveBeenCalled();
+    expect(readFile).not.toHaveBeenCalled();
+    expect(vault.files.size).toBe(0);
+    online = false;
+    expect((await api.getTree()).entries).toEqual([entry]);
+    expect(await api.readFile(entry.path)).toMatchObject({
+      kind: "symlink",
+      revision: "link-revision",
+      linkTarget: "../outside.md",
+    });
+    expect(await api.readEditingFile?.(entry.path)).toMatchObject({
+      kind: "symlink",
+      linkTarget: "../outside.md",
+    });
+    expect(vault.files.size).toBe(0);
+    const local = "unsynced original file";
+    await database.put("replica", {
+      path: entry.path,
+      kind: "text",
+      revision: "old-file",
+      size: local.length,
+      synced: false,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+    });
+    await vault.write(entry.path, new TextEncoder().encode(local));
+    await database.put("pendingOperations", {
+      operationId: "old-file-edit",
+      path: entry.path,
+      content: local,
+      baseRevision: "old-file",
+      createdAt: 1,
+    });
+    online = true;
+    await api.getTree();
+    readFile.mockResolvedValueOnce({
+      kind: "symlink",
+      linkTarget: entry.linkTarget,
+      revision: entry.revision,
+      size: entry.size,
+    });
+    await api.readFile(entry.path);
+    expect(new TextDecoder().decode(await vault.read(entry.path))).toBe(local);
+    expect(await api.readEditingFile?.(entry.path)).toMatchObject({
+      kind: "text",
+      content: local,
+    });
+  });
   test("does not cache a late remote read after the local database is closed and erased", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

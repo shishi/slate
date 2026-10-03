@@ -61,10 +61,12 @@ const searchRoute = createRoute({
 const treeEntry = z
   .object({
     path: z.string(),
-    type: z.enum(["directory", "file"]),
+    type: z.enum(["directory", "file", "symlink"]),
     hidden: z.boolean(),
     updatedAt: z.string().datetime().optional(),
     size: z.number().optional(),
+    linkTarget: z.string().optional(),
+    revision: z.string().optional(),
   })
   .openapi("VaultEntry");
 const treeResponse = z
@@ -72,7 +74,8 @@ const treeResponse = z
   .openapi("VaultTreeResponse");
 const fileResponse = z
   .object({
-    kind: z.enum(["text", "binary"]),
+    kind: z.enum(["text", "binary", "symlink"]),
+    linkTarget: z.string().optional(),
     content: z.string().optional(),
     revision: z.string(),
     updatedAt: z.string().datetime().optional(),

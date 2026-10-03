@@ -4,7 +4,11 @@ import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
 import { basename, extname, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { VaultError } from "../domain/errors";
-import { resolveExistingVaultPath } from "../domain/path-policy";
+import {
+  resolveExistingVaultPath,
+  resolveVaultEntryPath,
+} from "../domain/path-policy";
+import { readSymlinkEntry } from "../domain/symlink-entry";
 import { type DecodedText, decodeEditableText } from "../domain/text-codec";
 import { isMarkdownPath } from "./markdown-path";
 
@@ -13,10 +17,20 @@ export const MAX_READ_BYTES = 50 * 1024 * 1024;
 
 export type VaultEntry = {
   path: string;
-  type: "directory" | "file";
+  type: "directory" | "file" | "symlink";
   hidden: boolean;
   updatedAt?: string;
   size?: number;
+  linkTarget?: string;
+  revision?: string;
+};
+
+export type SymlinkRead = {
+  kind: "symlink";
+  linkTarget: string;
+  revision: string;
+  updatedAt: string;
+  size: number;
 };
 
 export type TextRead = {
@@ -227,10 +241,7 @@ export class VaultReader {
       );
       const visible = inspected
         .filter(
-          (child) =>
-            !isExcluded(child.name) &&
-            !child.name.includes("\\") &&
-            !child.status.isSymbolicLink(),
+          (child) => !isExcluded(child.name) && !child.name.includes("\\"),
         )
         .sort(compareEntries);
       for (const child of visible) {
@@ -244,6 +255,17 @@ export class VaultReader {
             updatedAt: child.status.mtime.toISOString(),
           });
           await visit(child.absolute, hidden);
+        } else if (child.status.isSymbolicLink()) {
+          const link = await readSymlinkEntry(child.absolute);
+          files.push({
+            path,
+            type: "symlink",
+            hidden,
+            linkTarget: link.linkTarget,
+            revision: link.revision,
+            size: link.size,
+            updatedAt: link.updatedAt,
+          });
         } else if (child.status.isFile()) {
           files.push({
             path,
@@ -260,7 +282,23 @@ export class VaultReader {
     return [...directories, ...files];
   }
 
-  async read(path: string): Promise<TextRead | BinaryRead> {
+  async read(path: string): Promise<TextRead | BinaryRead | SymlinkRead> {
+    const entry = await resolveVaultEntryPath(this.root, path);
+    const status = await lstat(entry).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        throw new VaultError("vault_path_not_found");
+      throw error;
+    });
+    if (status.isSymbolicLink()) {
+      const link = await readSymlinkEntry(entry);
+      return {
+        kind: "symlink",
+        linkTarget: link.linkTarget,
+        revision: link.revision,
+        size: link.size,
+        updatedAt: link.updatedAt,
+      };
+    }
     const file = await this.openFile(path);
     try {
       if (file.size > MAX_READ_BYTES) {
