@@ -378,6 +378,146 @@ describe("createOfflineApi", () => {
     },
   );
 
+  test.each([false, true])(
+    "retains offline Trash bytes through reload and server changes=%s",
+    async (changed) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const local = new Uint8Array([0, 255, 1]);
+      const server = new Uint8Array([7, 8, 128]);
+      await vault.write("trash-offline.bin", local);
+      await database.put("replica", {
+        path: "trash-offline.bin",
+        kind: "binary",
+        revision: "original-revision",
+        size: local.length,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+        mediaType: "application/octet-stream",
+      });
+      let online = false;
+      const trashEntry = vi.fn(
+        async (request: Parameters<BrowserApi["trashEntry"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(request.baseRevision).toBe("original-revision");
+          if (changed) throw new ApiError(409, "revision_conflict");
+          return {
+            operationId: request.operationId,
+            kind: "trash",
+            path: request.path,
+            originalPath: request.path,
+            trashId: "server-trash",
+            revision: request.baseRevision,
+            replayed: false,
+            warnings: [],
+          };
+        },
+      );
+      const remote = {
+        getTree: async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return { entries: [] };
+        },
+        trashEntry,
+        readFile: async () => ({
+          kind: "binary",
+          revision: "server-revision",
+          size: server.length,
+          mediaType: "application/octet-stream",
+        }),
+        readFileBytes: async () => server,
+      } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      if (!changed) {
+        await api.trashEntry({
+          operationId: "cancel-offline-trash",
+          actor: "user",
+          client: "slate-web",
+          path: "trash-offline.bin",
+        });
+        expect(
+          await api.undoOperation({
+            operationId: "cancel-trash-undo",
+            actor: "user",
+            client: "slate-web",
+            targetOperationId: "cancel-offline-trash",
+          }),
+        ).toMatchObject({ kind: "undo" });
+        expect((await api.getTree()).entries).toContainEqual(
+          expect.objectContaining({ path: "trash-offline.bin" }),
+        );
+        expect(await vault.read("trash-offline.bin")).toEqual(local);
+      }
+      expect(
+        await api.trashEntry({
+          operationId: "offline-trash",
+          actor: "user",
+          client: "slate-web",
+          path: "trash-offline.bin",
+        }),
+      ).toMatchObject({ kind: "trash", queued: true });
+      expect((await api.getTree()).entries).toEqual([]);
+      expect(trashEntry).not.toHaveBeenCalled();
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.clear();
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      await engine.initialize();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect((await api.getTree()).entries).toEqual([]);
+      expect(await vault.read("trash-offline.bin")).toEqual(local);
+      online = true;
+      await engine.synchronize();
+      expect(trashEntry).toHaveBeenCalledOnce();
+      expect(await database.count("pendingOperations")).toBe(0);
+      if (changed) {
+        const conflict = engine.state.conflicts[0];
+        expect(conflict).toMatchObject({
+          path: "trash-offline.bin",
+          localBytes: local,
+          serverBytes: server,
+        });
+        expect((await api.getTree()).entries).toContainEqual(
+          expect.objectContaining({ path: "trash-offline.bin" }),
+        );
+        await engine.resolveConflict(conflict.operationId, "server");
+        expect(await vault.read("trash-offline.bin")).toEqual(server);
+      } else {
+        expect(await vault.read("trash-offline.bin")).toBeUndefined();
+        expect(
+          await database.get("replica", "trash-offline.bin"),
+        ).toBeUndefined();
+      }
+    },
+  );
+
   test("recovers interrupted offline creation claims into visible file and directory entries", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

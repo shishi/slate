@@ -453,6 +453,30 @@ export function isSameUpload(
   );
 }
 
+export function isSameTrash(
+  left: PendingOperationRecord["trash"],
+  right: PendingOperationRecord["trash"],
+): boolean {
+  if (!left || !right) return left === right;
+  return (
+    left.actor === right.actor &&
+    left.client === right.client &&
+    left.batch === right.batch &&
+    left.items.length === right.items.length &&
+    left.items.every((item, index) => {
+      const other = right.items[index];
+      return (
+        other &&
+        item.path === other.path &&
+        item.baseRevision === other.baseRevision &&
+        JSON.stringify(item.replica) === JSON.stringify(other.replica) &&
+        item.content.length === other.content.length &&
+        item.content.every((byte, offset) => byte === other.content[offset])
+      );
+    })
+  );
+}
+
 export function isSamePendingOperation(
   left: PendingOperationRecord,
   right: PendingOperationRecord | undefined,
@@ -468,6 +492,7 @@ export function isSamePendingOperation(
       right.createDirectory?.actor === left.createDirectory?.actor &&
       right.createDirectory?.client === left.createDirectory?.client &&
       isSameUpload(left.upload, right.upload) &&
+      isSameTrash(left.trash, right.trash) &&
       right.createdAt === left.createdAt &&
       (right.autoMerge === true) === (left.autoMerge === true) &&
       right.confirmationRequired === left.confirmationRequired,

@@ -42,6 +42,18 @@ export type PendingOperationRecord = {
     mediaType: string;
     files?: Array<{ path: string; content: Uint8Array; mediaType: string }>;
   };
+  trash?: {
+    actor: string;
+    client: string;
+    batch?: true;
+    started?: true;
+    items: Array<{
+      path: string;
+      baseRevision: string;
+      content: Uint8Array;
+      replica: ReplicaRecord;
+    }>;
+  };
   /** Frozen server revision for a save based on an offline-created file. */
   resolvedBaseRevision?: string;
 };
@@ -62,6 +74,7 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
   serverUpdatedAt?: string;
   serverDeleted?: true;
   serverBytes?: Uint8Array;
+  localBytes?: Uint8Array;
   serverMediaType?: string;
 };
 

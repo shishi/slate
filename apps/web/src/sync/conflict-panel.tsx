@@ -26,9 +26,11 @@ export function ConflictPanel({
       <div>
         <section aria-labelledby="local-conflict-title">
           <h3 id="local-conflict-title">ローカル版</h3>
-          {conflict.upload ? (
+          {conflict.upload || conflict.localBytes ? (
             <p>
-              {conflict.upload.content.byteLength.toLocaleString("ja-JP")}{" "}
+              {(
+                conflict.localBytes ?? conflict.upload?.content
+              )?.byteLength.toLocaleString("ja-JP")}{" "}
               バイト
             </p>
           ) : (
@@ -50,7 +52,7 @@ export function ConflictPanel({
       </div>
       <div className="conflict-actions">
         <button onClick={() => onKeepLocal(conflict)} type="button">
-          {conflict.upload
+          {conflict.upload || conflict.trash
             ? "ローカル版をダウンロード"
             : conflict.serverDeleted || conflict.createFile
               ? "編集内容をダウンロード"

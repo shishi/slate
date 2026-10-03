@@ -1,4 +1,159 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+
+for (const changed of [false, true]) {
+  test(`queues Trash offline and ${changed ? "preserves both binary versions on external update" : "cancels before sending and undoes a synchronized batch"}`, async ({
+    page,
+    context,
+    request,
+  }) => {
+    const image = `offline-trash-${changed}.png`;
+    const note = `offline-trash-${changed}.html`;
+    const localBytes = await (
+      await request.get("/api/v1/content?path=image.png")
+    ).body();
+    const serverBytes = Buffer.from([7, 8, 128]);
+    expect(
+      (
+        await request.post(
+          `/api/v1/operations/upload?operationId=${crypto.randomUUID()}&actor=e2e&client=playwright&path=${image}&exactPath=true`,
+          {
+            headers: { "Content-Type": "application/octet-stream" },
+            data: localBytes,
+          },
+        )
+      ).ok(),
+    ).toBe(true);
+    expect(
+      (
+        await request.post("/api/v1/operations/create-file", {
+          data: {
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "playwright",
+            path: note,
+            content: "<p>offline trash</p>",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    await page.goto("/");
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
+    const paths = changed ? [image] : [image, note];
+    const remove = async () => {
+      for (const path of paths)
+        await page
+          .getByRole("treeitem", { name: path, exact: true })
+          .click({ modifiers: paths.length > 1 ? ["Control"] : [] });
+      await page
+        .getByRole("treeitem", { name: image, exact: true })
+        .click({ button: "right" });
+      await page
+        .getByRole("menuitem", {
+          name: changed ? "Trashへ移動" : "選択項目をTrashへ移動",
+          exact: true,
+        })
+        .click();
+      await page
+        .getByRole("button", {
+          name: changed ? "Trashへ移動する" : "2項目をTrashへ移動する",
+          exact: true,
+        })
+        .click();
+      for (const path of paths)
+        await expect(
+          page.getByRole("treeitem", { name: path, exact: true }),
+        ).toHaveCount(0);
+    };
+    await context.setOffline(true);
+    try {
+      await remove();
+      await page.reload();
+      for (const path of paths)
+        await expect(
+          page.getByRole("treeitem", { name: path, exact: true }),
+        ).toHaveCount(0);
+      if (!changed) {
+        await page
+          .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+          .click();
+        for (const path of paths)
+          await expect(
+            page.getByRole("treeitem", { name: path, exact: true }),
+          ).toBeVisible();
+        expect(
+          await (await request.get(`/api/v1/content?path=${image}`)).body(),
+        ).toEqual(localBytes);
+        await remove();
+        await page.reload();
+      } else
+        await writeFile(
+          resolve(process.cwd(), "data/e2e-vault", image),
+          serverBytes,
+        );
+      await context.setOffline(false);
+      if (changed) {
+        await expect(
+          page.getByRole("treeitem", { name: image, exact: true }),
+        ).toBeVisible();
+        await page
+          .getByRole("treeitem", { name: image, exact: true })
+          .press("Enter");
+        await expect(
+          page.getByText(
+            "Trashへの移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてTrashへ移動できます。",
+            { exact: true },
+          ),
+        ).toBeVisible();
+        for (const [label, bytes] of [
+          ["ローカル版をダウンロード", localBytes],
+          ["サーバー版をダウンロード", serverBytes],
+        ] as const) {
+          const downloading = page.waitForEvent("download");
+          await page.getByRole("button", { name: label, exact: true }).click();
+          const download = await downloading;
+          expect(await readFile((await download.path()) as string)).toEqual(
+            bytes,
+          );
+        }
+        expect(
+          await (await request.get(`/api/v1/content?path=${image}`)).body(),
+        ).toEqual(serverBytes);
+        await page
+          .getByRole("button", { name: "サーバー版を使用", exact: true })
+          .click();
+        await expect(
+          page.getByRole("heading", { name: "保存競合の解決", exact: true }),
+        ).toHaveCount(0);
+      } else {
+        for (const path of paths)
+          await expect
+            .poll(async () =>
+              (await request.get(`/api/v1/files?path=${path}`)).status(),
+            )
+            .toBe(404);
+        await expect(
+          page.getByText("2項目をTrashへ移動しました。", { exact: true }),
+        ).toBeVisible();
+        await page
+          .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+          .click();
+        for (const path of paths)
+          await expect(
+            page.getByRole("treeitem", { name: path, exact: true }),
+          ).toBeVisible();
+        expect(
+          await (await request.get(`/api/v1/content?path=${image}`)).body(),
+        ).toEqual(localBytes);
+      }
+    } finally {
+      await context.setOffline(false);
+    }
+  });
+}
 
 for (const collision of [false, true]) {
   test(`creates and edits a file offline, reloads, then ${collision ? "preserves a name collision" : "synchronizes the new file"}`, async ({

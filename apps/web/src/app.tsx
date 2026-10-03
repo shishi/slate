@@ -220,8 +220,12 @@ export type BrowserApi = {
   duplicateEntries: (
     request: BatchDuplicateRequest,
   ) => Promise<OperationResult>;
-  trashEntry: (request: TrashEntryRequest) => Promise<OperationResult>;
-  trashEntries: (request: BatchTrashRequest) => Promise<OperationResult>;
+  trashEntry: (
+    request: TrashEntryRequest,
+  ) => Promise<OperationResult & { queued?: boolean }>;
+  trashEntries: (
+    request: BatchTrashRequest,
+  ) => Promise<OperationResult & { queued?: boolean }>;
   listTrash: () => Promise<TrashListResponse>;
   restoreTrash: (request: RestoreTrashRequest) => Promise<OperationResult>;
   purgeTrash: (request: PurgeTrashRequest) => Promise<OperationResult>;
@@ -291,6 +295,7 @@ type UndoableOperation =
         | "復元";
       path: string;
       paths?: string[];
+      queued?: boolean;
     };
 
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
@@ -1207,6 +1212,57 @@ export function App({
   });
 
   const confirmedSave = sync?.state?.confirmedSave;
+  const pendingTrash = sync?.state?.pendingTrash;
+  const confirmedTrash = sync?.state?.confirmedTrash;
+  const trashConflictIds = sync?.state?.conflicts
+    .filter((conflict) => conflict.trash)
+    .map((conflict) => conflict.operationId)
+    .join(",");
+  useEffect(() => {
+    if (!trashConflictIds) return;
+    let active = true;
+    void api.getTree().then(
+      (nextTree) => {
+        if (active) setTree(nextTree);
+      },
+      () => {
+        if (active) setError("Trashの競合後に一覧を更新できませんでした。");
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [api, trashConflictIds]);
+  useEffect(() => {
+    if (!confirmedTrash) return;
+    setUndoableOperation({
+      kind: "file",
+      operationId: confirmedTrash.operationId,
+      action: confirmedTrash.batch ? "一括Trash" : "Trashへの移動",
+      path: confirmedTrash.paths.join("、"),
+      paths: confirmedTrash.paths,
+    });
+    setNotice(
+      confirmedTrash.batch
+        ? `${confirmedTrash.paths.length}項目をTrashへ移動しました。`
+        : "Trashへ移動しました。",
+    );
+  }, [confirmedTrash]);
+  useEffect(() => {
+    if (pendingTrash)
+      setUndoableOperation({
+        kind: "file",
+        operationId: pendingTrash.operationId,
+        action: pendingTrash.batch ? "一括Trash" : "Trashへの移動",
+        path: pendingTrash.paths.join("、"),
+        paths: pendingTrash.paths,
+        queued: true,
+      });
+    else
+      setUndoableOperation((current) =>
+        current?.kind === "file" && current.queued ? null : current,
+      );
+  }, [pendingTrash]);
   const confirmedUploadBatch = sync?.state?.confirmedUploadBatch;
   useEffect(() => {
     if (!confirmedUploadBatch) return;
@@ -1875,7 +1931,12 @@ export function App({
   };
 
   const resolveSyncConflict = async (choice: "local" | "server") => {
-    if (!canEditDocumentRef.current() && !syncConflict?.upload) return;
+    if (
+      !canEditDocumentRef.current() &&
+      !syncConflict?.upload &&
+      !syncConflict?.trash
+    )
+      return;
     if (!document || !syncConflict || !sync?.resolveConflict) return;
     setConflictResolving(true);
     setConflictError(null);
@@ -3130,7 +3191,12 @@ export function App({
                 operationId: result.operationId,
                 action: "Trashへの移動",
                 path: result.path,
+                queued: result.queued,
               });
+              if (result.queued)
+                setNotice(
+                  "Trashへの移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。",
+                );
               setScan((current) =>
                 current
                   ? {
@@ -3224,6 +3290,7 @@ export function App({
                 operationId: result.operationId,
                 action: "一括Trash",
                 path: operation.paths.join("、"),
+                queued: result.queued,
               });
               setScan((current) =>
                 current
@@ -3259,7 +3326,11 @@ export function App({
                 setDocument(null);
                 setPendingWorkspaceOpenPath(nextWorkspace.activePath);
               }
-              setNotice(`${operation.paths.length}項目をTrashへ移動しました。`);
+              setNotice(
+                result.queued
+                  ? `${operation.paths.length}項目のTrashへの移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。`
+                  : `${operation.paths.length}項目をTrashへ移動しました。`,
+              );
             } finally {
               fileMutationBusyRef.current -= 1;
             }
@@ -3322,7 +3393,11 @@ export function App({
       setError(
         operationMessage === "move_blocked_by_unsynced_work"
           ? "未解決のローカル編集があるため、移動を中止しました。"
-          : "操作を完了できませんでした。",
+          : operationMessage === "trash_blocked_by_unsynced_work"
+            ? "未同期の編集や競合があるため、Trashへの移動を中止しました。"
+            : operationMessage === "offline_trash_unavailable"
+              ? "オフラインのTrashは、端末に保持した同期済みの通常ファイルで使えます。"
+              : "操作を完了できませんでした。",
       );
     } finally {
       operationSubmittingRef.current = false;
@@ -4850,15 +4925,17 @@ export function App({
             >
               <h2 id="conflict-resolution-title">保存競合の解決</h2>
               <p>
-                {syncConflict?.upload && syncConflict.serverDeleted
-                  ? "一括アップロードを停止しました。ローカル版を保持しています。ダウンロードして別の名前でアップロードできます。"
-                  : syncConflict?.serverDeleted
-                    ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
-                    : syncConflict?.createFile
-                      ? "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。"
-                      : syncConflict?.upload
-                        ? "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。"
-                        : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
+                {syncConflict?.trash
+                  ? "Trashへの移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてTrashへ移動できます。"
+                  : syncConflict?.upload && syncConflict.serverDeleted
+                    ? "一括アップロードを停止しました。ローカル版を保持しています。ダウンロードして別の名前でアップロードできます。"
+                    : syncConflict?.serverDeleted
+                      ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
+                      : syncConflict?.createFile
+                        ? "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。"
+                        : syncConflict?.upload
+                          ? "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。"
+                          : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
               </p>
               {conflictLoading ? <p>サーバーの最新版を取得中</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}
@@ -4892,6 +4969,13 @@ export function App({
                         downloadFile(conflict.path, conflict.serverBytes);
                     }}
                     onKeepLocal={() => {
+                      if (syncConflict?.trash) {
+                        downloadFile(
+                          document.path,
+                          syncConflict.localBytes ?? syncConflict.localValue,
+                        );
+                        return;
+                      }
                       if (syncConflict?.upload) {
                         downloadFile(
                           document.path,

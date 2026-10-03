@@ -636,58 +636,123 @@ export class BrowserSyncTransport implements SyncTransport {
   ): Promise<SaveResult> {
     let result: OperationResult;
     try {
-      result = operation.upload?.files
-        ? ((await this.api.uploadFiles?.({
-            operationId: operation.operationId,
-            actor: operation.upload.actor,
-            client: operation.upload.client,
-            parentPath: operation.path.split("/").slice(0, -1).join("/"),
-            exactPath: true,
-            files: operation.upload.files.map(
-              (file) =>
-                new File(
-                  [Uint8Array.from(file.content).buffer],
-                  file.path.split("/").at(-1) ?? "",
-                  { type: file.mediaType },
-                ),
-            ),
-          })) as OperationResult)
-        : operation.upload
-          ? ((await this.api.uploadFile?.({
+      result = operation.trash
+        ? operation.trash.batch
+          ? await this.api.trashEntries({
+              operationId: operation.operationId,
+              actor: operation.trash.actor,
+              client: operation.trash.client,
+              items: operation.trash.items.map(({ path, baseRevision }) => ({
+                path,
+                baseRevision,
+              })),
+            })
+          : await this.api.trashEntry({
+              operationId: operation.operationId,
+              actor: operation.trash.actor,
+              client: operation.trash.client,
+              path: operation.path,
+              baseRevision: operation.trash.items[0]?.baseRevision,
+            })
+        : operation.upload?.files
+          ? ((await this.api.uploadFiles?.({
               operationId: operation.operationId,
               actor: operation.upload.actor,
               client: operation.upload.client,
-              path: operation.path,
-              exactPath: "true",
-              content: new Blob([
-                Uint8Array.from(operation.upload.content).buffer,
-              ]),
+              parentPath: operation.path.split("/").slice(0, -1).join("/"),
+              exactPath: true,
+              files: operation.upload.files.map(
+                (file) =>
+                  new File(
+                    [Uint8Array.from(file.content).buffer],
+                    file.path.split("/").at(-1) ?? "",
+                    { type: file.mediaType },
+                  ),
+              ),
             })) as OperationResult)
-          : operation.createDirectory
-            ? await this.api.createDirectory({
+          : operation.upload
+            ? ((await this.api.uploadFile?.({
                 operationId: operation.operationId,
-                ...operation.createDirectory,
+                actor: operation.upload.actor,
+                client: operation.upload.client,
                 path: operation.path,
-              })
-            : operation.createFile
-              ? await this.api.createFile({
+                exactPath: "true",
+                content: new Blob([
+                  Uint8Array.from(operation.upload.content).buffer,
+                ]),
+              })) as OperationResult)
+            : operation.createDirectory
+              ? await this.api.createDirectory({
                   operationId: operation.operationId,
-                  ...operation.createFile,
+                  ...operation.createDirectory,
                   path: operation.path,
-                  content: operation.content,
                 })
-              : await this.api.saveText({
-                  operationId: operation.operationId,
-                  actor: "user",
-                  client: "slate-web",
-                  path: operation.path,
-                  baseRevision: operation.baseRevision,
-                  content: operation.content,
-                  ...(operation.autoMerge !== undefined
-                    ? { autoMerge: operation.autoMerge }
-                    : {}),
-                });
+              : operation.createFile
+                ? await this.api.createFile({
+                    operationId: operation.operationId,
+                    ...operation.createFile,
+                    path: operation.path,
+                    content: operation.content,
+                  })
+                : await this.api.saveText({
+                    operationId: operation.operationId,
+                    actor: "user",
+                    client: "slate-web",
+                    path: operation.path,
+                    baseRevision: operation.baseRevision,
+                    content: operation.content,
+                    ...(operation.autoMerge !== undefined
+                      ? { autoMerge: operation.autoMerge }
+                      : {}),
+                  });
     } catch (error) {
+      if (operation.trash) {
+        if (
+          !(
+            error instanceof ApiError &&
+            (error.status === 404 ||
+              error.code === "revision_conflict" ||
+              error.code === "batch_trash_partial")
+          )
+        )
+          return transportFailure(error);
+        const files: Extract<
+          SaveResult,
+          { status: "trash_conflicts" }
+        >["files"] = [];
+        try {
+          for (const item of operation.trash.items) {
+            try {
+              const server = await this.api.readFile(item.path);
+              if (server.kind === "text")
+                files.push({
+                  path: item.path,
+                  serverValue: server.content,
+                  serverRevision: server.revision,
+                  serverUpdatedAt: server.updatedAt,
+                });
+              else if (server.kind === "binary") {
+                const serverBytes = await this.api.readFileBytes?.(item.path);
+                if (!serverBytes) return { status: "failed", kind: "protocol" };
+                files.push({
+                  path: item.path,
+                  serverBytes,
+                  serverRevision: await sha256Digest(serverBytes),
+                  serverMediaType: server.mediaType,
+                  serverUpdatedAt: server.updatedAt,
+                });
+              } else return { status: "failed", kind: "protocol" };
+            } catch (readError) {
+              if (!(readError instanceof ApiError && readError.status === 404))
+                throw readError;
+              files.push({ path: item.path });
+            }
+          }
+          return { status: "trash_conflicts", files };
+        } catch (readError) {
+          return transportFailure(readError);
+        }
+      }
       if (!isConflict(error)) return transportFailure(error);
       if (operation.upload?.files) {
         const files: Extract<
@@ -770,6 +835,26 @@ export class BrowserSyncTransport implements SyncTransport {
         return transportFailure(readError);
       }
     }
+    if (operation.trash) {
+      if (
+        result.operationId !== operation.operationId ||
+        result.path !== operation.path ||
+        result.kind !== (operation.trash.batch ? "batch_trash" : "trash") ||
+        (operation.trash.batch
+          ? result.trashedEntries?.length !== operation.trash.items.length ||
+            !operation.trash.items.every(
+              (item, index) =>
+                result.trashedEntries?.[index]?.originalPath === item.path &&
+                Boolean(result.trashedEntries[index].revision),
+            )
+          : !result.revision || !result.trashId)
+      )
+        return { status: "failed", kind: "protocol" };
+      return {
+        status: "saved",
+        revision: result.revision ?? result.trashedEntries?.[0]?.revision ?? "",
+      };
+    }
     if (operation.upload?.files) {
       const first = result.uploadedEntries?.[0];
       if (
@@ -826,6 +911,7 @@ async function protectedReplicaPaths(
     ...(await database.getAll("drafts")).map((draft) => draft.path),
     ...(await database.getAll("pendingOperations")).flatMap(
       (operation) =>
+        operation.trash?.items.map((item) => item.path) ??
         operation.upload?.files?.map((file) => file.path) ?? [operation.path],
     ),
     ...(await database.getAll("conflicts")).map((conflict) => conflict.path),
@@ -1034,10 +1120,17 @@ async function createMoveIntent(
     ...drafts.map((record) => record.path),
     ...pendingOperations.flatMap(
       (record) =>
+        record.trash?.items.map((item) => item.path) ??
         record.upload?.files?.map((file) => file.path) ?? [record.path],
     ),
     ...conflicts.map((record) => record.path),
-    ...claims.flatMap((claim) => [claim.requestedPath, claim.effectivePath]),
+    ...claims.flatMap((claim) => [
+      claim.requestedPath,
+      claim.effectivePath,
+      ...(claim.kind === "pending"
+        ? (claim.payload.trash?.items.map((item) => item.path) ?? [])
+        : []),
+    ]),
   ].some((path) =>
     moves.some(({ sourcePath }) => isPathAtOrBelow(path, sourcePath)),
   );
@@ -1595,8 +1688,9 @@ export function createOfflineApi(
     const pending = (await database.getAll("pendingOperations"))
       .filter(
         (operation) =>
-          operation.path === path ||
-          operation.upload?.files?.some((file) => file.path === path),
+          !operation.trash &&
+          (operation.path === path ||
+            operation.upload?.files?.some((file) => file.path === path)),
       )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
     if (pending?.upload)
@@ -1613,20 +1707,26 @@ export function createOfflineApi(
         ).mediaType,
       };
     const binaryConflict = (await database.getAll("conflicts")).find(
-      (conflict) => conflict.path === path && conflict.upload,
+      (conflict) =>
+        conflict.path === path && (conflict.upload || conflict.localBytes),
     );
-    if (binaryConflict?.upload)
+    if (binaryConflict && (binaryConflict.upload || binaryConflict.localBytes))
       return {
         kind: "binary" as const,
         revision: binaryConflict.baseRevision,
-        size: binaryConflict.upload.content.byteLength,
-        mediaType: binaryConflict.upload.mediaType,
+        size:
+          (binaryConflict.localBytes ?? binaryConflict.upload?.content)
+            ?.byteLength ?? 0,
+        mediaType:
+          binaryConflict.upload?.mediaType ??
+          binaryConflict.trash?.items[0]?.replica.mediaType ??
+          "application/octet-stream",
       };
     const deletedConflict = (await database.getAll("conflicts"))
       .filter(
         (conflict) =>
           conflict.path === path &&
-          (conflict.serverDeleted || conflict.createFile),
+          (conflict.serverDeleted || conflict.createFile || conflict.trash),
       )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
     if (pending) {
@@ -1747,6 +1847,78 @@ export function createOfflineApi(
       path = `${stem}-${suffix}${extension}`;
     occupied.add(path.toLocaleLowerCase("en-US"));
     return path;
+  };
+  const queueOfflineTrash = async (
+    request: { operationId: string; actor: string; client: string },
+    requested: Array<{ path: string; baseRevision?: string }>,
+    batch: boolean,
+  ) => {
+    if (!isActive()) throw new Error("sync_stopped");
+    await queue.flush();
+    const items: NonNullable<
+      Parameters<SyncEngine["enqueue"]>[0]["trash"]
+    >["items"] = [];
+    let size = 0;
+    for (const item of requested) {
+      const replica = await database.get("replica", item.path);
+      if (
+        replica?.entryType !== "file" ||
+        !replica.synced ||
+        replica.onlineOnly ||
+        (replica.kind !== "text" &&
+          replica.kind !== "html" &&
+          replica.kind !== "binary")
+      )
+        throw new Error("offline_trash_unavailable");
+      if (item.baseRevision && item.baseRevision !== replica.revision)
+        throw new Error("trash_blocked_by_unsynced_work");
+      size += replica.size;
+      if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
+      const content = await vault.read(item.path);
+      if (!content) throw new Error("offline_file_unavailable");
+      items.push({
+        path: item.path,
+        baseRevision: replica.revision,
+        replica,
+        content,
+      });
+    }
+    const first = items[0];
+    if (!first) throw new Error("trash_requires_entries");
+    const operation = await engine.enqueue({
+      operationId: request.operationId,
+      path: first.path,
+      baseRevision: first.baseRevision,
+      content: "",
+      trash: {
+        actor: request.actor,
+        client: request.client,
+        ...(batch ? { batch: true } : {}),
+        items,
+      },
+    });
+    return {
+      operationId: operation.operationId,
+      path: first.path,
+      kind: batch ? ("batch_trash" as const) : ("trash" as const),
+      revision: first.baseRevision,
+      replayed: false,
+      warnings: [],
+      queued: true,
+    };
+  };
+  const hidePendingTrash = async (
+    tree: VaultTreeResponse,
+  ): Promise<VaultTreeResponse> => {
+    const paths = new Set(
+      (await database.getAll("pendingOperations")).flatMap(
+        (operation) => operation.trash?.items.map((item) => item.path) ?? [],
+      ),
+    );
+    return {
+      ...tree,
+      entries: tree.entries.filter((entry) => !paths.has(entry.path)),
+    };
   };
   return {
     ...remote,
@@ -2187,10 +2359,14 @@ export function createOfflineApi(
     },
     trashEntry: async (request) => {
       await reconcileMutationIntents();
+      if (typeof navigator !== "undefined" && navigator.onLine === false)
+        return queueOfflineTrash(request, [request], false);
       return remote.trashEntry(request);
     },
     trashEntries: async (request) => {
       await reconcileMutationIntents();
+      if (typeof navigator !== "undefined" && navigator.onLine === false)
+        return queueOfflineTrash(request, request.items, true);
       return remote.trashEntries(request);
     },
     restoreTrash: async (request) => {
@@ -2250,7 +2426,10 @@ export function createOfflineApi(
         await engine.resumeAfterMoveRecovery();
         return mutationGate.runExclusive(async () => {
           const deletedPaths = (await database.getAll("conflicts"))
-            .filter((conflict) => conflict.serverDeleted || conflict.createFile)
+            .filter(
+              (conflict) =>
+                conflict.serverDeleted || conflict.createFile || conflict.trash,
+            )
             .map((conflict) => conflict.path);
           deletedPaths.push(
             ...(await database.getAll("pendingOperations"))
@@ -2287,10 +2466,10 @@ export function createOfflineApi(
                 ? { linkTarget: entry.linkTarget, revision: entry.revision }
                 : {}),
             }));
-          return {
+          return hidePendingTrash({
             ...nextTree,
             entries: [...nextTree.entries, ...recoveryEntries],
-          };
+          });
         });
       } catch (error) {
         const hasPartialMove = (await database.getAll("moveIntents")).some(
@@ -2310,7 +2489,7 @@ export function createOfflineApi(
               : {}),
           }));
         if (entries.length === 0) throw new Error("offline_tree_unavailable");
-        return { entries };
+        return hidePendingTrash({ entries });
       }
     },
     releaseEditingFile: (path) => engine.releaseEditingOperation(path),
@@ -2668,6 +2847,22 @@ export function createOfflineApi(
       });
     },
     undoOperation: async (request, contentPath) => {
+      const localTrash = await database.get(
+        "pendingOperations",
+        request.targetOperationId,
+      );
+      if (
+        localTrash?.trash &&
+        (await engine.cancelTrash(request.targetOperationId))
+      )
+        return {
+          operationId: request.operationId,
+          kind: "undo",
+          path: localTrash.path,
+          undoneOperationId: request.targetOperationId,
+          replayed: false,
+          warnings: [],
+        };
       await reconcileMoveIntents(remote, database, vault, mutationGate);
       const reconciled = await reconcileUndoIntents(
         remote,
