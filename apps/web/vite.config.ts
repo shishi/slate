@@ -105,7 +105,7 @@ export default defineConfig({
         ],
       },
       workbox: {
-        importScripts: ["/share-target.js"],
+        importScripts: ["/share-target.js", "/vault-content.js"],
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         navigateFallback: "index.html",

@@ -94,11 +94,11 @@ export function SharedAttachments({
       </ul>
       <p>
         添付先の文書を開いてください。
-        {!online ? "オンラインに戻るまでファイルを保持します。" : ""}
+        {!online ? "オフラインで添付し、再接続後に同期できます。" : ""}
       </p>
       <button
         type="button"
-        disabled={!canAttach || !online || busy || !files.length}
+        disabled={!canAttach || busy || !files.length}
         onClick={() => void attach()}
       >
         この文書の末尾に添付

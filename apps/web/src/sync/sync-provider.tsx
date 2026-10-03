@@ -608,6 +608,7 @@ export class BrowserSyncTransport implements SyncTransport {
       entries.push({
         path: entry.path,
         kind: kindFor(entry.path, file),
+        ...(file.kind === "binary" ? { mediaType: file.mediaType } : {}),
         revision: file.revision,
         size: file.size,
         entryType: "file",
@@ -635,32 +636,61 @@ export class BrowserSyncTransport implements SyncTransport {
   ): Promise<SaveResult> {
     let result: OperationResult;
     try {
-      result = operation.createDirectory
-        ? await this.api.createDirectory({
+      result = operation.upload
+        ? ((await this.api.uploadFile?.({
             operationId: operation.operationId,
-            ...operation.createDirectory,
+            actor: operation.upload.actor,
+            client: operation.upload.client,
             path: operation.path,
-          })
-        : operation.createFile
-          ? await this.api.createFile({
+            exactPath: "true",
+            content: new Blob([
+              Uint8Array.from(operation.upload.content).buffer,
+            ]),
+          })) as OperationResult)
+        : operation.createDirectory
+          ? await this.api.createDirectory({
               operationId: operation.operationId,
-              ...operation.createFile,
+              ...operation.createDirectory,
               path: operation.path,
-              content: operation.content,
             })
-          : await this.api.saveText({
-              operationId: operation.operationId,
-              actor: "user",
-              client: "slate-web",
-              path: operation.path,
-              baseRevision: operation.baseRevision,
-              content: operation.content,
-              ...(operation.autoMerge !== undefined
-                ? { autoMerge: operation.autoMerge }
-                : {}),
-            });
+          : operation.createFile
+            ? await this.api.createFile({
+                operationId: operation.operationId,
+                ...operation.createFile,
+                path: operation.path,
+                content: operation.content,
+              })
+            : await this.api.saveText({
+                operationId: operation.operationId,
+                actor: "user",
+                client: "slate-web",
+                path: operation.path,
+                baseRevision: operation.baseRevision,
+                content: operation.content,
+                ...(operation.autoMerge !== undefined
+                  ? { autoMerge: operation.autoMerge }
+                  : {}),
+              });
     } catch (error) {
       if (!isConflict(error)) return transportFailure(error);
+      if (operation.upload) {
+        try {
+          const server = await this.api.readFile(operation.path);
+          const serverBytes = await this.api.readFileBytes?.(operation.path);
+          if (!serverBytes) return { status: "failed", kind: "protocol" };
+          return {
+            status: "conflict",
+            serverValue: "",
+            serverRevision: await sha256Digest(serverBytes),
+            serverBytes,
+            serverUpdatedAt: server.updatedAt,
+            serverMediaType:
+              server.kind === "binary" ? server.mediaType : "text/plain",
+          };
+        } catch (readError) {
+          return transportFailure(readError);
+        }
+      }
       if (operation.createDirectory) {
         try {
           const tree = await this.api.getTree();
@@ -697,15 +727,19 @@ export class BrowserSyncTransport implements SyncTransport {
     if (
       result.operationId !== operation.operationId ||
       result.kind !==
-        (operation.createDirectory
-          ? "create_directory"
-          : operation.createFile
-            ? "create_file"
-            : "save") ||
+        (operation.upload
+          ? "upload"
+          : operation.createDirectory
+            ? "create_directory"
+            : operation.createFile
+              ? "create_file"
+              : "save") ||
       result.path !== operation.path ||
       typeof result.revision !== "string" ||
       result.revision.length === 0 ||
-      (!operation.createDirectory && typeof result.content !== "string")
+      (!operation.createDirectory &&
+        !operation.upload &&
+        typeof result.content !== "string")
     ) {
       return { status: "failed", kind: "protocol" };
     }
@@ -818,6 +852,7 @@ async function cacheTree(
       entryType: entry.type,
       hidden: entry.hidden,
       updatedAt: entry.updatedAt,
+      mediaType: current?.mediaType,
     });
   }
 }
@@ -1358,6 +1393,7 @@ async function cacheFile(
       : {}),
     entryType: file.kind === "symlink" ? "symlink" : "file",
     ...(file.kind === "symlink" ? { linkTarget: file.linkTarget } : {}),
+    ...(file.kind === "binary" ? { mediaType: file.mediaType } : {}),
     hidden:
       current?.hidden ?? path.split("/").some((part) => part.startsWith(".")),
     updatedAt: current?.updatedAt,
@@ -1489,6 +1525,23 @@ export function createOfflineApi(
     const pending = (await database.getAll("pendingOperations"))
       .filter((operation) => operation.path === path)
       .sort((left, right) => right.createdAt - left.createdAt)[0];
+    if (pending?.upload)
+      return {
+        kind: "binary" as const,
+        revision: pending.baseRevision,
+        size: pending.upload.content.byteLength,
+        mediaType: pending.upload.mediaType,
+      };
+    const binaryConflict = (await database.getAll("conflicts")).find(
+      (conflict) => conflict.path === path && conflict.upload,
+    );
+    if (binaryConflict?.upload)
+      return {
+        kind: "binary" as const,
+        revision: binaryConflict.baseRevision,
+        size: binaryConflict.upload.content.byteLength,
+        mediaType: binaryConflict.upload.mediaType,
+      };
     const deletedConflict = (await database.getAll("conflicts"))
       .filter(
         (conflict) =>
@@ -1542,6 +1595,7 @@ export function createOfflineApi(
   const queueOfflineCreation = async (
     request: CreateFileRequest,
     directory: boolean,
+    upload?: NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>,
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     const segments = request.path.split("/");
@@ -1559,7 +1613,9 @@ export function createOfflineApi(
         (character) =>
           character.charCodeAt(0) <= 0x1f || character.charCodeAt(0) === 0x7f,
       ) ||
-      (!directory && !/\.(md|markdown|html|htm)$/i.test(request.path))
+      (!directory &&
+        !upload &&
+        !/\.(md|markdown|html|htm)$/i.test(request.path))
     )
       throw new Error("invalid_vault_path");
     const parent = segments.slice(0, -1).join("/");
@@ -1572,13 +1628,17 @@ export function createOfflineApi(
     const operation = await engine.enqueue({
       operationId: request.operationId,
       path: request.path,
-      baseRevision: `${directory ? "local-directory" : "local-create"}:${request.operationId}`,
+      baseRevision: `${directory ? "local-directory" : upload ? "local-upload" : "local-create"}:${request.operationId}`,
       content: directory ? "" : (request.content ?? ""),
-      ...(directory ? { createDirectory: audit } : { createFile: audit }),
+      ...(upload
+        ? { upload }
+        : directory
+          ? { createDirectory: audit }
+          : { createFile: audit }),
     });
     return {
       operationId: operation.operationId,
-      kind: directory ? "create_directory" : "create_file",
+      kind: upload ? "upload" : directory ? "create_directory" : "create_file",
       path: operation.path,
       revision: operation.baseRevision,
       ...(directory ? {} : { content: operation.content }),
@@ -1589,6 +1649,40 @@ export function createOfflineApi(
   };
   return {
     ...remote,
+    getSettings: remote.getSettings
+      ? async () => {
+          try {
+            const settings = await remote.getSettings?.();
+            return await mutationGate.runExclusive(async () => {
+              if (!settings || !isActive()) throw new Error("sync_stopped");
+              await database.put("settings", {
+                key: "assetDirectory",
+                value: settings.assetDirectory,
+              });
+              return settings;
+            });
+          } catch (error) {
+            if (!isActive()) throw error;
+            const cached = await database.get("settings", "assetDirectory");
+            if (cached?.key === "assetDirectory")
+              return { assetDirectory: cached.value };
+            throw error;
+          }
+        }
+      : undefined,
+    updateSettings: remote.updateSettings
+      ? async (request) => {
+          const settings = await remote.updateSettings?.(request);
+          return mutationGate.runExclusive(async () => {
+            if (!settings || !isActive()) throw new Error("sync_stopped");
+            await database.put("settings", {
+              key: "assetDirectory",
+              value: settings.assetDirectory,
+            });
+            return settings;
+          });
+        }
+      : undefined,
     getRunOrigin: remote.getRunOrigin
       ? async () => {
           try {
@@ -1901,6 +1995,42 @@ export function createOfflineApi(
     uploadFile: uploadFile
       ? async (request) => {
           await reconcileMutationIntents();
+          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            if (request.content.size > 50 * 1024 * 1024)
+              throw new Error("file_too_large");
+            const content = new Uint8Array(await request.content.arrayBuffer());
+            const occupied = new Set(
+              (await database.getAll("replica")).map((entry) =>
+                entry.path.toLocaleLowerCase("en-US"),
+              ),
+            );
+            const extension = /\.[^./]+$/.exec(request.path)?.[0] ?? "";
+            const stem = extension
+              ? request.path.slice(0, -extension.length)
+              : request.path;
+            let path = request.path;
+            for (
+              let suffix = 2;
+              occupied.has(path.toLocaleLowerCase("en-US"));
+              suffix += 1
+            )
+              path = `${stem}-${suffix}${extension}`;
+            return queueOfflineCreation(
+              {
+                operationId: request.operationId,
+                actor: request.actor,
+                client: request.client,
+                path,
+              },
+              false,
+              {
+                actor: request.actor,
+                client: request.client,
+                content,
+                mediaType: request.content.type || "application/octet-stream",
+              },
+            );
+          }
           return uploadFile(request);
         }
       : undefined,
@@ -1998,7 +2128,9 @@ export function createOfflineApi(
             ...(await database.getAll("pendingOperations"))
               .filter(
                 (operation) =>
-                  operation.createFile || operation.createDirectory,
+                  operation.createFile ||
+                  operation.createDirectory ||
+                  operation.upload,
               )
               .map((operation) => operation.path),
           );
@@ -2085,6 +2217,13 @@ export function createOfflineApi(
           const content = await vault.read(path);
           if (!replica || !content || replica.onlineOnly)
             throw new Error("offline_file_unavailable");
+          if (replica.kind === "binary")
+            return {
+              kind: "binary" as const,
+              revision: replica.revision,
+              size: replica.size,
+              mediaType: replica.mediaType ?? "application/octet-stream",
+            };
           return {
             kind: "text" as const,
             content: decoder.decode(content),
@@ -2098,6 +2237,16 @@ export function createOfflineApi(
       }
     },
     readFile: async (path) => {
+      const upload = (await database.getAll("pendingOperations")).find(
+        (operation) => operation.path === path && operation.upload,
+      );
+      if (upload?.upload)
+        return {
+          kind: "binary",
+          revision: upload.baseRevision,
+          size: upload.upload.content.byteLength,
+          mediaType: upload.upload.mediaType,
+        };
       try {
         return await fetchAndCacheCoherently(
           database,
@@ -2122,6 +2271,13 @@ export function createOfflineApi(
         if (!replica || !content || replica.onlineOnly) {
           throw new Error("offline_file_unavailable");
         }
+        if (replica.kind === "binary")
+          return {
+            kind: "binary",
+            revision: replica.revision,
+            size: replica.size,
+            mediaType: replica.mediaType ?? "application/octet-stream",
+          };
         const value = decoder.decode(content);
         const pending = (await database.getAll("pendingOperations"))
           .filter(
@@ -2705,6 +2861,9 @@ export function SyncProvider({
         mutationGate,
         () => active,
       );
+      if (offlineApi.getSettings)
+        await offlineApi.getSettings().catch(() => undefined);
+      if (!active) return;
       const staleClaim = async (
         claimId: string,
         kind: MutationClaim["kind"],

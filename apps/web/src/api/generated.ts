@@ -1040,12 +1040,21 @@ export type PostApiV1OperationsUploadParams = {
    */
   path: string;
   deduplicate?: PostApiV1OperationsUploadDeduplicate;
+  exactPath?: PostApiV1OperationsUploadExactPath;
 };
 
 export type PostApiV1OperationsUploadDeduplicate =
   (typeof PostApiV1OperationsUploadDeduplicate)[keyof typeof PostApiV1OperationsUploadDeduplicate];
 
 export const PostApiV1OperationsUploadDeduplicate = {
+  true: "true",
+  false: "false",
+} as const;
+
+export type PostApiV1OperationsUploadExactPath =
+  (typeof PostApiV1OperationsUploadExactPath)[keyof typeof PostApiV1OperationsUploadExactPath];
+
+export const PostApiV1OperationsUploadExactPath = {
   true: "true",
   false: "false",
 } as const;

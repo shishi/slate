@@ -117,6 +117,115 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each([false, true])(
+    "keeps offline attachment bytes through reload and retains both versions on collision=%s",
+    async (collision) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const localBytes = new Uint8Array([0, 255, 1, 254]);
+      const serverBytes = new Uint8Array([3, 4, 5]);
+      let online = false;
+      const remote = {
+        getTree: async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return { entries: [] };
+        },
+        uploadFile: vi.fn(
+          async (
+            request: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0],
+          ) => {
+            if (!online) throw new NetworkError(new TypeError("offline"));
+            expect(request.exactPath).toBe("true");
+            expect(new Uint8Array(await request.content.arrayBuffer())).toEqual(
+              localBytes,
+            );
+            if (collision) throw new ApiError(409, "destination_exists");
+            return {
+              operationId: request.operationId,
+              kind: "upload",
+              path: request.path,
+              revision: "uploaded-1",
+              replayed: false,
+              warnings: [],
+            };
+          },
+        ),
+        readFile: async () => ({
+          kind: "binary",
+          revision: "server-1",
+          size: serverBytes.length,
+          mediaType: "application/octet-stream",
+        }),
+        readFileBytes: async () => serverBytes,
+      } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect(
+        await api.uploadFile?.({
+          operationId: "offline-upload",
+          actor: "user",
+          client: "slate-web",
+          path: "offline.bin",
+          content: new Blob([localBytes]),
+        }),
+      ).toMatchObject({ kind: "upload", path: "offline.bin", queued: true });
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      await engine.initialize();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect(await api.readEditingFile?.("offline.bin")).toMatchObject({
+        kind: "binary",
+        size: localBytes.length,
+      });
+      expect(await vault.read("offline.bin")).toEqual(localBytes);
+      online = true;
+      await engine.synchronize();
+      expect(await database.getAll("pendingOperations")).toEqual([]);
+      if (collision) {
+        expect(engine.state.conflicts).toHaveLength(1);
+        expect(engine.state.conflicts[0].upload?.content).toEqual(localBytes);
+        expect(engine.state.conflicts[0].serverBytes).toEqual(serverBytes);
+        await expect(
+          engine.resolveConflict("offline-upload", "local"),
+        ).rejects.toThrow("creation_conflict_requires_copy");
+        await engine.resolveConflict("offline-upload", "server");
+        expect(await vault.read("offline.bin")).toEqual(serverBytes);
+      } else {
+        expect(await database.get("replica", "offline.bin")).toMatchObject({
+          kind: "binary",
+          synced: true,
+          revision: "uploaded-1",
+        });
+        expect(await vault.read("offline.bin")).toEqual(localBytes);
+      }
+    },
+  );
+
   test("recovers interrupted offline creation claims into visible file and directory entries", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

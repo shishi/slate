@@ -84,6 +84,19 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 };
 
 export const browserApi: BrowserApi = {
+  readFileBytes: async (path) => {
+    const response = await networkFetch(
+      `/api/v1/content?path=${encodeURIComponent(path)}`,
+      sameOrigin,
+    );
+    if (!response.ok)
+      throw new ApiError(response.status, "content_unavailable");
+    if (Number(response.headers.get("Content-Length")) > 50 * 1024 * 1024)
+      throw new Error("file_too_large");
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > 50 * 1024 * 1024) throw new Error("file_too_large");
+    return bytes;
+  },
   findLinkRepairs: async () =>
     unwrap(
       await postApiV1OperationsLinkRepairCandidates(sameOrigin, networkFetch),

@@ -140,6 +140,7 @@ import type {
 export type BrowserApi = {
   getRunOrigin?: () => Promise<string | null>;
   readRunDependency?: (path: string) => Promise<Uint8Array>;
+  readFileBytes?: (path: string) => Promise<Uint8Array>;
   getPropertyTypes?: () => Promise<PropertyTypes>;
   setPropertyType?: (
     key: string,
@@ -197,7 +198,7 @@ export type BrowserApi = {
   ) => Promise<OperationResult & { queued?: boolean }>;
   uploadFile?: (
     request: PostApiV1OperationsUploadParams & { content: Blob },
-  ) => Promise<OperationResult>;
+  ) => Promise<OperationResult & { queued?: boolean }>;
   uploadFiles?: (request: {
     operationId: string;
     actor: string;
@@ -464,11 +465,23 @@ async function copyText(text: string): Promise<void> {
   }
 }
 
-function downloadFile(path: string, content?: string): void {
+function downloadFile(path: string, content?: string | Uint8Array): void {
   const objectUrl =
     content !== undefined
       ? URL.createObjectURL(
-          new Blob([content], { type: "text/plain;charset=utf-8" }),
+          new Blob(
+            [
+              typeof content === "string"
+                ? content
+                : Uint8Array.from(content).buffer,
+            ],
+            {
+              type:
+                typeof content === "string"
+                  ? "text/plain;charset=utf-8"
+                  : "application/octet-stream",
+            },
+          ),
         )
       : undefined;
   const anchor = globalThis.document.createElement("a");
@@ -1845,7 +1858,7 @@ export function App({
   };
 
   const resolveSyncConflict = async (choice: "local" | "server") => {
-    if (!canEditDocumentRef.current()) return;
+    if (!canEditDocumentRef.current() && !syncConflict?.upload) return;
     if (!document || !syncConflict || !sync?.resolveConflict) return;
     setConflictResolving(true);
     setConflictError(null);
@@ -4817,7 +4830,9 @@ export function App({
                   ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
                   : syncConflict?.createFile
                     ? "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。"
-                    : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
+                    : syncConflict?.upload
+                      ? "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。"
+                      : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
               </p>
               {conflictLoading ? <p>サーバーの最新版を取得中</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}
@@ -4846,7 +4861,18 @@ export function App({
                       }
                     }
                     onClose={() => setConflictPanelClosed(true)}
+                    onDownloadServer={(conflict) => {
+                      if (conflict.serverBytes)
+                        downloadFile(conflict.path, conflict.serverBytes);
+                    }}
                     onKeepLocal={() => {
+                      if (syncConflict?.upload) {
+                        downloadFile(
+                          document.path,
+                          syncConflict.upload.content,
+                        );
+                        return;
+                      }
                       if (
                         syncConflict?.serverDeleted ||
                         syncConflict?.createFile

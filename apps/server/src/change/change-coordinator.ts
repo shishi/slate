@@ -223,6 +223,7 @@ export type UploadFileInput = AuditInput & {
   path: string;
   content: Uint8Array;
   deduplicate?: boolean;
+  exactPath?: boolean;
 };
 
 export type BatchUploadItem = {
@@ -591,6 +592,7 @@ function requestFingerprint(request: MutationRequest): string {
         ["contentSha256", "string", hashBytes(input.content)],
         ["deduplicate", "boolean", input.deduplicate !== false],
       );
+      if (input.exactPath === true) fields.push(["exactPath", "boolean", true]);
       break;
     case "batch_upload":
       fields.push([
@@ -2240,6 +2242,7 @@ export class ChangeCoordinator {
     for (const entry of entries) {
       if (
         input.deduplicate === false ||
+        input.exactPath === true ||
         !entry.isFile() ||
         entry.name.startsWith(".slate-tmp-") ||
         extname(entry.name).toLocaleLowerCase("en-US") !== requestedExtension
@@ -2315,6 +2318,11 @@ export class ChangeCoordinator {
       entries.map((entry) => entry.name.toLocaleLowerCase("en-US")),
     );
     let destinationName = requestedName;
+    if (
+      input.exactPath &&
+      occupied.has(requestedName.toLocaleLowerCase("en-US"))
+    )
+      throw new ChangeError("destination_exists");
     for (
       let suffix = 2;
       occupied.has(destinationName.toLocaleLowerCase("en-US"));

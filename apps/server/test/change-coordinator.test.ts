@@ -2017,6 +2017,36 @@ describe("ChangeCoordinator", () => {
         content: otherBytes,
         ...audit,
       });
+      await expect(
+        coordinator.uploadFile({
+          operationId: "offline-exact-collision",
+          path: "_assets/photo.png",
+          content: otherBytes,
+          exactPath: true,
+          ...audit,
+        }),
+      ).rejects.toMatchObject({ code: "destination_exists" });
+      const exact = await coordinator.uploadFile({
+        operationId: "offline-exact-new",
+        path: "_assets/offline.png",
+        content: firstBytes,
+        exactPath: true,
+        ...audit,
+      });
+      expect(exact.path).toBe("_assets/offline.png");
+      expect(
+        await coordinator.uploadFile({
+          operationId: "offline-exact-new",
+          path: "_assets/offline.png",
+          content: firstBytes,
+          exactPath: true,
+          ...audit,
+        }),
+      ).toMatchObject({
+        path: exact.path,
+        revision: exact.revision,
+        replayed: true,
+      });
       const replayed = await coordinator.uploadFile({
         operationId: "upload-numbered",
         path: "_assets/PHOTO.png",
@@ -2049,6 +2079,7 @@ describe("ChangeCoordinator", () => {
       expect((await readdir(join(vaultRoot, "_assets"))).sort()).toEqual([
         ".slate-tmp-crash",
         "PHOTO-2.png",
+        "offline.png",
         "photo.png",
       ]);
       expect(ledger.revisionCount("_assets/photo.png")).toBe(2);

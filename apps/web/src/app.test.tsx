@@ -2964,7 +2964,7 @@ describe("App", () => {
     ]);
     expect(treeReads).toBeGreaterThanOrEqual(2);
     expect(
-      screen.getByText("notes に2件のファイルをアップロードしました。"),
+      await screen.findByText("notes に2件のファイルをアップロードしました。"),
     ).toBeVisible();
     expect(
       screen.getByText("元に戻せる操作: アップロード — notes の2件"),

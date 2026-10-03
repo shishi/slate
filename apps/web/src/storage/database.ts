@@ -21,6 +21,8 @@ export type ReplicaRecord = {
   linkTarget?: string;
   hidden?: boolean;
   updatedAt?: string;
+  mediaType?: string;
+  uploadOperationId?: string;
 };
 
 export type PendingOperationRecord = {
@@ -33,6 +35,12 @@ export type PendingOperationRecord = {
   confirmationRequired?: boolean;
   createFile?: { actor: string; client: string };
   createDirectory?: { actor: string; client: string };
+  upload?: {
+    actor: string;
+    client: string;
+    content: Uint8Array;
+    mediaType: string;
+  };
   /** Frozen server revision for a save based on an offline-created file. */
   resolvedBaseRevision?: string;
 };
@@ -52,6 +60,8 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
   serverRevision: string;
   serverUpdatedAt?: string;
   serverDeleted?: true;
+  serverBytes?: Uint8Array;
+  serverMediaType?: string;
 };
 
 export type DraftMutationClaim = {
@@ -90,6 +100,7 @@ export type SettingRecord =
   | { key: `createdRevision:${string}`; value: string }
   | { key: "runOrigin"; value: string }
   | { key: "propertyTypes"; value: string }
+  | { key: "assetDirectory"; value: string }
   | {
       key: "persistentStorage";
       value: boolean;

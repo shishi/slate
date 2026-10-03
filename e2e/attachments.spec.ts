@@ -2,6 +2,250 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+for (const collision of [false, true]) {
+  test(`attaches an image offline and ${collision ? "exports both conflicting binaries" : "synchronizes its fixed link"}`, async ({
+    context,
+    page,
+    request,
+  }) => {
+    const note = `offline-attachment-${collision}.html`;
+    const name = `offline-attachment-${collision}.png`;
+    const assetDirectory = `_assets/offline-e2e-${collision}`;
+    const path = `${assetDirectory}/${name}`;
+    expect(
+      (
+        await request.put("/api/v1/settings", { data: { assetDirectory } })
+      ).ok(),
+    ).toBe(true);
+    const localBytes = await readFile(
+      resolve(process.cwd(), "data/e2e-vault/image.png"),
+    );
+    const serverBytes = Buffer.from([1, 2, 255, 0]);
+    expect(
+      (
+        await request.post("/api/v1/operations/create-file", {
+          data: {
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "playwright",
+            path: note,
+            content: "<p>offline attachment</p>",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    await page.goto("/");
+    await page
+      .getByRole("treeitem", { name: note, exact: true })
+      .press("Enter");
+    await page.getByRole("button", { name: "編集", exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    await expect
+      .poll(() =>
+        page.evaluate(() => navigator.serviceWorker.controller !== null),
+      )
+      .toBe(true);
+    await context.setOffline(true);
+    try {
+      await page
+        .getByLabel("添付ファイルを選択")
+        .setInputFiles({ name, mimeType: "image/png", buffer: localBytes });
+      await expect(editor).toContainText(path);
+      await expect(
+        page.getByText("ローカル保留", { exact: true }),
+      ).toBeVisible();
+      await page.reload();
+      await expect(editor).toContainText(path);
+      expect(
+        await page.evaluate(async (attachmentPath) => {
+          const response = await fetch(
+            `/api/v1/content?path=${encodeURIComponent(attachmentPath)}`,
+          );
+          return {
+            status: response.status,
+            bytes: [...new Uint8Array(await response.arrayBuffer())],
+          };
+        }, path),
+      ).toEqual({ status: 200, bytes: [...localBytes] });
+      expect(
+        await page.evaluate(async (attachmentPath) => {
+          const response = await fetch(
+            `/api/v1/content?path=${encodeURIComponent(attachmentPath)}`,
+            { headers: { Range: "bytes=1-3" } },
+          );
+          return {
+            status: response.status,
+            bytes: [...new Uint8Array(await response.arrayBuffer())],
+          };
+        }, path),
+      ).toEqual({ status: 206, bytes: [...localBytes.subarray(1, 4)] });
+      if (collision) {
+        expect(
+          (
+            await request.post("/api/v1/operations/create-directory", {
+              data: {
+                operationId: crypto.randomUUID(),
+                actor: "e2e",
+                client: "playwright",
+                path: assetDirectory,
+              },
+            })
+          ).ok(),
+        ).toBe(true);
+        const existing = await request.post(
+          `/api/v1/operations/upload?operationId=${crypto.randomUUID()}&actor=e2e&client=playwright&path=${encodeURIComponent(path)}&exactPath=true`,
+          {
+            headers: { "Content-Type": "application/octet-stream" },
+            data: serverBytes,
+          },
+        );
+        expect(existing.ok()).toBe(true);
+      }
+      await context.setOffline(false);
+      if (collision) {
+        await page.getByRole("treeitem", { name, exact: true }).press("Enter");
+        await expect(
+          page.getByText(
+            "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。",
+            { exact: true },
+          ),
+        ).toBeVisible();
+        for (const [label, bytes] of [
+          ["ローカル版をダウンロード", localBytes],
+          ["サーバー版をダウンロード", serverBytes],
+        ] as const) {
+          const download = page.waitForEvent("download");
+          await page.getByRole("button", { name: label, exact: true }).click();
+          const downloaded = await download;
+          expect(downloaded.suggestedFilename()).toBe(name);
+          expect(await readFile((await downloaded.path()) as string)).toEqual(
+            bytes,
+          );
+        }
+        expect(
+          await (
+            await request.get(
+              `/api/v1/content?path=${encodeURIComponent(path)}`,
+            )
+          ).body(),
+        ).toEqual(serverBytes);
+      } else {
+        await expect
+          .poll(async () => {
+            const response = await request.get(
+              `/api/v1/content?path=${encodeURIComponent(path)}`,
+            );
+            return response.ok()
+              ? (await response.body()).equals(localBytes)
+              : false;
+          })
+          .toBe(true);
+        await expect
+          .poll(
+            async () =>
+              (await (await request.get(`/api/v1/files?path=${note}`)).json())
+                .content,
+          )
+          .toContain(path);
+      }
+    } finally {
+      await context.setOffline(false);
+      expect(
+        (
+          await request.put("/api/v1/settings", {
+            data: { assetDirectory: "_assets" },
+          })
+        ).ok(),
+      ).toBe(true);
+    }
+  });
+}
+
+test("attaches OS shared files offline and preserves bytes after consuming the inbox", async ({
+  page,
+  context,
+  request,
+}) => {
+  const note = "offline-shared.html";
+  const name = "offline-shared.bin";
+  const bytes = [0, 255, 128, 1];
+  expect(
+    (
+      await request.post("/api/v1/operations/create-file", {
+        data: {
+          operationId: crypto.randomUUID(),
+          actor: "e2e",
+          client: "playwright",
+          path: note,
+          content: "<p>shared offline</p>",
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: note, exact: true }).press("Enter");
+  await page.getByRole("button", { name: "編集", exact: true }).click();
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await page.evaluate(
+    async ({ name, bytes }) => {
+      const cache = await caches.open("slate-shared-attachments");
+      await cache.put(
+        "/__slate-shares/offline-e2e/0",
+        new Response(new Uint8Array(bytes), {
+          headers: {
+            "X-Slate-File-Name": encodeURIComponent(name),
+            "Content-Type": "application/octet-stream",
+          },
+        }),
+      );
+      window.dispatchEvent(new Event("focus"));
+    },
+    { name, bytes },
+  );
+  const inbox = page.getByRole("region", {
+    name: "共有されたファイル",
+    exact: true,
+  });
+  await expect(inbox).toContainText(name);
+  await context.setOffline(true);
+  try {
+    await inbox
+      .getByRole("button", { name: "この文書の末尾に添付" })
+      .click({ timeout: 2000 });
+    await expect(inbox).toHaveCount(0);
+    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    await expect(editor).toContainText(`_assets/${name}`);
+    await page.reload();
+    await expect(editor).toContainText(`_assets/${name}`);
+    expect(
+      await page.evaluate(async (name) => {
+        const response = await fetch(
+          `/api/v1/content?path=${encodeURIComponent(`_assets/${name}`)}`,
+        );
+        return [...new Uint8Array(await response.arrayBuffer())];
+      }, name),
+    ).toEqual(bytes);
+    await context.setOffline(false);
+    await expect
+      .poll(async () => {
+        const response = await request.get(
+          `/api/v1/content?path=${encodeURIComponent(`_assets/${name}`)}`,
+        );
+        return response.ok() ? [...(await response.body())] : null;
+      })
+      .toEqual(bytes);
+    await expect
+      .poll(
+        async () =>
+          (await (await request.get(`/api/v1/files?path=${note}`)).json())
+            .content,
+      )
+      .toContain(`_assets/${name}`);
+  } finally {
+    await context.setOffline(false);
+  }
+});
+
 test("receives shared files, retains them offline and retries failed attachments", async ({
   page,
   context,

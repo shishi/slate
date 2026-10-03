@@ -76,6 +76,7 @@ const uploadFileRequest = z
     ...audit,
     path: z.string().min(1),
     deduplicate: z.enum(["true", "false"]).optional(),
+    exactPath: z.enum(["true", "false"]).optional(),
   })
   .openapi("UploadFileRequest");
 const batchUploadRequest = z
@@ -848,13 +849,14 @@ export function registerOperationRoutes(
     ) {
       return context.json({ code: "invalid_request" }, 400);
     }
-    const { deduplicate, ...input } = context.req.valid("query");
+    const { deduplicate, exactPath, ...input } = context.req.valid("query");
     const content = new Uint8Array(await context.req.arrayBuffer());
     return handle(context, coordinator, (service) =>
       service.uploadFile({
         ...input,
         content,
         deduplicate: deduplicate !== "false",
+        exactPath: exactPath === "true",
       }),
     );
   });

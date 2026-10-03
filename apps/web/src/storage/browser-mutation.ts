@@ -442,6 +442,15 @@ export function isSamePendingOperation(
       right.createFile?.client === left.createFile?.client &&
       right.createDirectory?.actor === left.createDirectory?.actor &&
       right.createDirectory?.client === left.createDirectory?.client &&
+      right.upload?.actor === left.upload?.actor &&
+      right.upload?.client === left.upload?.client &&
+      right.upload?.mediaType === left.upload?.mediaType &&
+      (right.upload?.content.length ?? 0) ===
+        (left.upload?.content.length ?? 0) &&
+      (!left.upload ||
+        left.upload.content.every(
+          (byte, index) => byte === right.upload?.content[index],
+        )) &&
       right.createdAt === left.createdAt &&
       (right.autoMerge === true) === (left.autoMerge === true) &&
       right.confirmationRequired === left.confirmationRequired,

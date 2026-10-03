@@ -1,0 +1,172 @@
+function idbResult(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function existingDatabase(name) {
+  if (typeof indexedDB.databases !== "function") return null;
+  if (!(await indexedDB.databases()).some((database) => database.name === name))
+    return null;
+  return idbResult(indexedDB.open(name));
+}
+
+async function cachedVaultContent(path, request) {
+  const segments = path.split("/");
+  if (
+    path.includes("\\") ||
+    path.includes("\0") ||
+    segments.some((segment) => !segment || segment === "." || segment === "..")
+  )
+    return null;
+  const database = await existingDatabase("slate");
+  if (!database) return null;
+  let replica;
+  let bytes;
+  try {
+    const transaction = database.transaction(
+      ["replica", "pendingOperations", "conflicts"],
+      "readonly",
+    );
+    replica = await idbResult(transaction.objectStore("replica").get(path));
+    if (replica?.uploadOperationId) {
+      const [pending, conflict] = await Promise.all([
+        idbResult(
+          transaction
+            .objectStore("pendingOperations")
+            .get(replica.uploadOperationId),
+        ),
+        idbResult(
+          transaction.objectStore("conflicts").get(replica.uploadOperationId),
+        ),
+      ]);
+      bytes = pending?.upload.content ?? conflict?.upload.content;
+    }
+  } finally {
+    database.close();
+  }
+  if (
+    !replica ||
+    replica.onlineOnly ||
+    replica.entryType !== "file" ||
+    replica.kind !== "binary" ||
+    replica.size > 50 * 1024 * 1024
+  )
+    return null;
+  if (!bytes) {
+    if (typeof navigator.storage?.getDirectory === "function") {
+      let directory = await navigator.storage.getDirectory();
+      for (const segment of segments.slice(0, -1))
+        directory = await directory.getDirectoryHandle(segment);
+      const handle = await directory.getFileHandle(segments.at(-1));
+      const file = await handle.getFile();
+      if (file.size > 50 * 1024 * 1024) return null;
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } else {
+      const fallback = await existingDatabase("slate-local-vault");
+      if (!fallback) return null;
+      try {
+        bytes = (
+          await idbResult(
+            fallback
+              .transaction("files", "readonly")
+              .objectStore("files")
+              .get(path),
+          )
+        )?.content;
+      } finally {
+        fallback.close();
+      }
+    }
+  }
+  if (!bytes || bytes.byteLength > 50 * 1024 * 1024) return null;
+  const mediaType = /^(image\/|audio\/|video\/|application\/pdf$)/.test(
+    replica.mediaType ?? "",
+  )
+    ? replica.mediaType
+    : "application/octet-stream";
+  const headers = {
+    "Content-Type": mediaType,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Accept-Ranges": "bytes",
+    ...(mediaType === "image/svg+xml"
+      ? { "Content-Security-Policy": "sandbox; default-src 'none'" }
+      : {}),
+  };
+  const range = request.headers.get("Range");
+  if (range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    const suffix = match && !match[1] ? Number(match[2]) : null;
+    const start =
+      suffix !== null ? Math.max(0, bytes.length - suffix) : Number(match?.[1]);
+    const end =
+      suffix !== null || !match?.[2] ? bytes.length - 1 : Number(match[2]);
+    if (
+      !match ||
+      (!match[1] && !match[2]) ||
+      (suffix !== null && (!Number.isSafeInteger(suffix) || suffix < 1)) ||
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      start > end ||
+      start >= bytes.length
+    )
+      return new Response(null, {
+        status: 416,
+        headers: { ...headers, "Content-Range": `bytes */${bytes.length}` },
+      });
+    return new Response(
+      request.method === "HEAD"
+        ? null
+        : bytes.slice(start, Math.min(end + 1, bytes.length)),
+      {
+        status: 206,
+        headers: {
+          ...headers,
+          "Content-Length": String(Math.min(end, bytes.length - 1) - start + 1),
+          "Content-Range": `bytes ${start}-${Math.min(end, bytes.length - 1)}/${bytes.length}`,
+        },
+      },
+    );
+  }
+  return new Response(request.method === "HEAD" ? null : bytes, {
+    headers: { ...headers, "Content-Length": String(bytes.length) },
+  });
+}
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname !== "/api/v1/content" ||
+    !["GET", "HEAD"].includes(event.request.method)
+  )
+    return;
+  event.respondWith(
+    (async () => {
+      try {
+        const response = await fetch(event.request);
+        if (response.ok) return response;
+      } catch {
+        // Local bytes also serve documents that have not reached the server yet.
+      }
+      const read = () =>
+        cachedVaultContent(url.searchParams.get("path") ?? "", event.request);
+      try {
+        const response = navigator.locks
+          ? await navigator.locks.request(
+              "slate-local-data-session",
+              { mode: "shared" },
+              () => navigator.locks.request("slate-browser-mutation", read),
+            )
+          : await read();
+        if (response) return response;
+      } catch {
+        // Missing, erased, evicted, or unavailable local bytes remain unavailable.
+      }
+      return new Response(null, { status: 503 });
+    })(),
+  );
+});

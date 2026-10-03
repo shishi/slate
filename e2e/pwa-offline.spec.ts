@@ -202,6 +202,23 @@ test("erases device Vault data offline and only replicates after explicit resume
     await context.setOffline(true);
     await editor.fill("<p>unsynced private content</p>");
     await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await page.getByLabel("添付ファイルを選択").setInputFiles({
+      name: "erase-private.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from([0, 255, 1]),
+    });
+    await expect(editor).toContainText("erase-private.bin");
+    expect(
+      await page.evaluate(async () => {
+        const response = await fetch(
+          "/api/v1/content?path=_assets/erase-private.bin",
+        );
+        return {
+          status: response.status,
+          bytes: [...new Uint8Array(await response.arrayBuffer())],
+        };
+      }),
+    ).toEqual({ status: 200, bytes: [0, 255, 1] });
     await page.evaluate(async () => {
       const shares = await caches.open("slate-shared-attachments");
       await shares.put(
@@ -284,6 +301,13 @@ test("erases device Vault data offline and only replicates after explicit resume
     await expect(completed).toBeVisible();
     await page.reload();
     await expect(completed).toBeVisible();
+    expect(
+      await page.evaluate(
+        async () =>
+          (await fetch("/api/v1/content?path=_assets/erase-private.bin"))
+            .status,
+      ),
+    ).toBe(503);
     const readStorage = () =>
       page.evaluate(async () => {
         const root = await navigator.storage.getDirectory();
