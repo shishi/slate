@@ -102,6 +102,12 @@ test("shows a symlink as entry information and restores it offline without openi
       await page
         .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
         .click();
+      await expect(
+        page.getByRole("button", {
+          name: "ファイル操作を元に戻す",
+          exact: true,
+        }),
+      ).toHaveCount(0);
       await expect(entry).toBeVisible();
       expect(
         await readlink(join(process.cwd(), "data/e2e-vault/alias.md")),

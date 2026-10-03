@@ -386,6 +386,8 @@ describe("createOfflineApi", () => {
     ["symlink", true],
     ["directory", false],
     ["directory", true],
+    ["folder", false],
+    ["folder", true],
   ] as const)(
     "retains offline Trash %s through reload and server changes=%s",
     async (kind, changed) => {
@@ -394,27 +396,66 @@ describe("createOfflineApi", () => {
       const vault = new MemoryVault();
       const local = new Uint8Array([0, 255, 1]);
       const server = new Uint8Array([7, 8, 128]);
-      if (kind === "binary") await vault.write("trash-offline.bin", local);
+      const contentPath =
+        kind === "folder" ? "trash-offline.bin/é.bin" : "trash-offline.bin";
+      const binary = kind === "binary" || kind === "folder";
+      if (binary) await vault.write(contentPath, local);
       await database.put("replica", {
         path: "trash-offline.bin",
         kind: kind === "binary" ? "binary" : "metadata",
-        revision: kind === "directory" ? "directory" : "original-revision",
+        revision:
+          kind === "directory" || kind === "folder"
+            ? "directory"
+            : "original-revision",
         size: local.length,
         synced: true,
         lastAccessed: 1,
         onlineOnly: false,
-        entryType: kind === "binary" ? "file" : kind,
+        entryType:
+          kind === "binary" ? "file" : kind === "folder" ? "directory" : kind,
         ...(kind === "symlink" ? { linkTarget: "note.md" } : {}),
         mediaType: "application/octet-stream",
       });
+      if (kind === "folder") {
+        await database.put("replica", {
+          path: contentPath,
+          kind: "binary",
+          revision: "original-revision",
+          size: local.length,
+          synced: true,
+          lastAccessed: 1,
+          onlineOnly: false,
+          entryType: "file",
+          mediaType: "application/octet-stream",
+        });
+        await database.put("replica", {
+          path: "trash-offline.bin/empty",
+          kind: "metadata",
+          revision: "directory",
+          size: 0,
+          synced: true,
+          lastAccessed: 1,
+          onlineOnly: false,
+          entryType: "directory",
+        });
+      }
       let online = false;
       const trashEntry = vi.fn(
         async (request: Parameters<BrowserApi["trashEntry"]>[0]) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
           expect(request.baseRevision).toBe(
-            kind === "directory"
-              ? createHash("sha256").update("[]").digest("hex")
-              : "original-revision",
+            kind === "folder"
+              ? `tree-v1:${createHash("sha256")
+                  .update(
+                    JSON.stringify([
+                      ["empty", "directory"],
+                      ["é.bin", "file", "original-revision"],
+                    ]),
+                  )
+                  .digest("hex")}`
+              : kind === "directory"
+                ? createHash("sha256").update("[]").digest("hex")
+                : "original-revision",
           );
           if (changed) throw new ApiError(409, "revision_conflict");
           return {
@@ -482,8 +523,8 @@ describe("createOfflineApi", () => {
         expect((await api.getTree()).entries).toContainEqual(
           expect.objectContaining({ path: "trash-offline.bin" }),
         );
-        expect(await vault.read("trash-offline.bin")).toEqual(
-          kind === "binary" ? local : undefined,
+        expect(await vault.read(contentPath)).toEqual(
+          binary ? local : undefined,
         );
       }
       expect(
@@ -515,9 +556,7 @@ describe("createOfflineApi", () => {
         new DraftQueue({ database }),
       );
       expect((await api.getTree()).entries).toEqual([]);
-      expect(await vault.read("trash-offline.bin")).toEqual(
-        kind === "binary" ? local : undefined,
-      );
+      expect(await vault.read(contentPath)).toEqual(binary ? local : undefined);
       online = true;
       await engine.synchronize();
       expect(trashEntry).toHaveBeenCalledOnce();
@@ -531,10 +570,29 @@ describe("createOfflineApi", () => {
       }
       expect(await database.count("pendingOperations")).toBe(0);
       if (changed) {
+        if (kind === "folder") {
+          await engine.stop();
+          database.close();
+          database = await openSlateDatabase(databaseName);
+          engine = new SyncEngine({
+            database,
+            vault,
+            transport: new BrowserSyncTransport(remote),
+            requestPersistence: async () => true,
+          });
+          await engine.initialize();
+          api = createOfflineApi(
+            remote,
+            database,
+            vault,
+            engine,
+            new DraftQueue({ database }),
+          );
+        }
         const conflict = engine.state.conflicts[0];
         expect(conflict).toMatchObject({
-          path: "trash-offline.bin",
-          ...(kind === "binary"
+          path: contentPath,
+          ...(binary
             ? { localBytes: local, serverBytes: server }
             : {
                 localValue: "note.md",
@@ -545,6 +603,13 @@ describe("createOfflineApi", () => {
         expect((await api.getTree()).entries).toContainEqual(
           expect.objectContaining({ path: "trash-offline.bin" }),
         );
+        if (kind === "folder")
+          expect((await api.getTree()).entries).toContainEqual(
+            expect.objectContaining({
+              path: "trash-offline.bin/empty",
+              type: "directory",
+            }),
+          );
         if (kind === "symlink") {
           expect(
             await api.readEditingFile?.("trash-offline.bin"),
@@ -555,8 +620,8 @@ describe("createOfflineApi", () => {
           });
         }
         await engine.resolveConflict(conflict.operationId, "server");
-        expect(await vault.read("trash-offline.bin")).toEqual(
-          kind === "binary" ? server : undefined,
+        expect(await vault.read(contentPath)).toEqual(
+          binary ? server : undefined,
         );
         if (kind === "symlink")
           expect(
@@ -572,6 +637,8 @@ describe("createOfflineApi", () => {
         expect(
           await database.get("replica", "trash-offline.bin"),
         ).toBeUndefined();
+        if (kind === "folder")
+          expect(await database.get("replica", contentPath)).toBeUndefined();
       }
       if (kind === "symlink")
         expect(remote.readFileBytes).not.toHaveBeenCalled();

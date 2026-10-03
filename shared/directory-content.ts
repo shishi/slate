@@ -1,0 +1,18 @@
+export type DirectoryContentEntry = readonly [
+  path: string,
+  kind: "directory" | "file",
+  revision?: string,
+];
+
+export const DIRECTORY_CONTENT_REVISION_PREFIX = "tree-v1:";
+
+export function serializeDirectoryContent(
+  entries: readonly DirectoryContentEntry[],
+): string {
+  // A fixed order keeps browser revision guards independent of locale.
+  return JSON.stringify(
+    [...entries].sort((left, right) =>
+      left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0,
+    ),
+  );
+}

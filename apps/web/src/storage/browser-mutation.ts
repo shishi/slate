@@ -462,6 +462,7 @@ export function isSameTrash(
     left.actor === right.actor &&
     left.client === right.client &&
     left.batch === right.batch &&
+    JSON.stringify(left.roots) === JSON.stringify(right.roots) &&
     left.items.length === right.items.length &&
     left.items.every((item, index) => {
       const other = right.items[index];

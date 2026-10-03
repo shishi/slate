@@ -8,6 +8,11 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  DIRECTORY_CONTENT_REVISION_PREFIX,
+  type DirectoryContentEntry,
+  serializeDirectoryContent,
+} from "../../../../shared/directory-content";
 import type { PropertyTypes } from "../../../../shared/property-types";
 import {
   compareSearchResults,
@@ -642,10 +647,12 @@ export class BrowserSyncTransport implements SyncTransport {
               operationId: operation.operationId,
               actor: operation.trash.actor,
               client: operation.trash.client,
-              items: operation.trash.items.map(({ path, baseRevision }) => ({
-                path,
-                baseRevision,
-              })),
+              items: (operation.trash.roots ?? operation.trash.items).map(
+                ({ path, baseRevision }) => ({
+                  path,
+                  baseRevision,
+                }),
+              ),
             })
           : await this.api.trashEntry({
               operationId: operation.operationId,
@@ -717,7 +724,7 @@ export class BrowserSyncTransport implements SyncTransport {
         )
           return transportFailure(error);
         if (
-          operation.trash.items.some(
+          operation.trash.items.every(
             (item) => item.replica.entryType === "directory",
           )
         )
@@ -730,6 +737,7 @@ export class BrowserSyncTransport implements SyncTransport {
         >["files"] = [];
         try {
           for (const item of operation.trash.items) {
+            if (item.replica.entryType === "directory") continue;
             try {
               const server = await this.api.readFile(item.path);
               if (server.kind === "text")
@@ -857,8 +865,9 @@ export class BrowserSyncTransport implements SyncTransport {
         result.path !== operation.path ||
         result.kind !== (operation.trash.batch ? "batch_trash" : "trash") ||
         (operation.trash.batch
-          ? result.trashedEntries?.length !== operation.trash.items.length ||
-            !operation.trash.items.every(
+          ? result.trashedEntries?.length !==
+              (operation.trash.roots ?? operation.trash.items).length ||
+            !(operation.trash.roots ?? operation.trash.items).every(
               (item, index) =>
                 result.trashedEntries?.[index]?.originalPath === item.path &&
                 Boolean(result.trashedEntries[index].revision),
@@ -923,6 +932,10 @@ export class BrowserSyncTransport implements SyncTransport {
 async function protectedReplicaPaths(
   database: SlateDatabase,
 ): Promise<Set<string>> {
+  const conflicts = await database.getAll("conflicts");
+  const roots = conflicts.flatMap(
+    (conflict) => conflict.trash?.roots?.map((root) => root.path) ?? [],
+  );
   const protectedPaths = new Set([
     ...(await database.getAll("drafts")).map((draft) => draft.path),
     ...(await database.getAll("pendingOperations")).flatMap(
@@ -930,7 +943,14 @@ async function protectedReplicaPaths(
         operation.trash?.items.map((item) => item.path) ??
         operation.upload?.files?.map((file) => file.path) ?? [operation.path],
     ),
-    ...(await database.getAll("conflicts")).map((conflict) => conflict.path),
+    ...conflicts.map((conflict) => conflict.path),
+    ...(roots.length
+      ? (await database.getAll("replica"))
+          .filter((entry) =>
+            roots.some((root) => isPathAtOrBelow(entry.path, root)),
+          )
+          .map((entry) => entry.path)
+      : []),
   ]);
   for (const record of await database.getAll("settings")) {
     const claim = mutationClaim(record);
@@ -1891,51 +1911,64 @@ export function createOfflineApi(
       Parameters<SyncEngine["enqueue"]>[0]["trash"]
     >["items"] = [];
     const replicas = await database.getAll("replica");
-    const directoriesOnly = requested.every(
-      (item) =>
-        replicas.find((entry) => entry.path === item.path)?.entryType ===
-        "directory",
-    );
+    const roots: Array<{ path: string; baseRevision: string }> = [];
     let size = 0;
-    for (const item of requested) {
-      const replica = replicas.find((entry) => entry.path === item.path);
-      const symlink =
-        replica?.entryType === "symlink" && replica.linkTarget !== undefined;
-      const emptyDirectory =
-        replica?.entryType === "directory" &&
-        directoriesOnly &&
-        !replicas.some((entry) => entry.path.startsWith(`${item.path}/`));
+    for (const root of requested) {
+      const replica = replicas.find((entry) => entry.path === root.path);
+      if (!replica) throw new Error("offline_trash_unavailable");
+      const directory = replica.entryType === "directory";
+      const descendants = directory
+        ? replicas.filter((entry) => entry.path.startsWith(`${root.path}/`))
+        : [];
       if (
-        !replica ||
-        (replica.entryType !== "file" && !symlink && !emptyDirectory) ||
-        !replica.synced ||
-        replica.onlineOnly ||
-        (!symlink &&
-          !emptyDirectory &&
-          replica.kind !== "text" &&
-          replica.kind !== "html" &&
-          replica.kind !== "binary")
+        descendants.some(
+          (entry) =>
+            entry.entryType !== "directory" && entry.entryType !== "file",
+        )
       )
         throw new Error("offline_trash_unavailable");
-      const revision = emptyDirectory
-        ? await sha256Digest(encoder.encode("[]"))
+      const snapshot = descendants.map(
+        (entry): DirectoryContentEntry =>
+          entry.entryType === "directory"
+            ? [entry.path.slice(root.path.length + 1), "directory"]
+            : [entry.path.slice(root.path.length + 1), "file", entry.revision],
+      );
+      const revision = directory
+        ? `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`
         : replica.revision;
-      if (item.baseRevision && item.baseRevision !== revision)
+      if (root.baseRevision && root.baseRevision !== revision)
         throw new Error("trash_blocked_by_unsynced_work");
-      size += replica.size;
-      if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
-      const content = symlink
-        ? encoder.encode(replica.linkTarget)
-        : emptyDirectory
-          ? new Uint8Array()
-          : await vault.read(item.path);
-      if (!content) throw new Error("offline_file_unavailable");
-      items.push({
-        path: item.path,
-        baseRevision: revision,
-        replica,
-        content,
-      });
+      roots.push({ path: root.path, baseRevision: revision });
+      for (const entry of [replica, ...descendants]) {
+        const symlink =
+          entry.entryType === "symlink" && entry.linkTarget !== undefined;
+        const metadata = entry.entryType === "directory";
+        if (
+          !entry.synced ||
+          entry.onlineOnly ||
+          (!metadata &&
+            !symlink &&
+            (entry.entryType !== "file" ||
+              !["text", "html", "binary"].includes(entry.kind)))
+        )
+          throw new Error("offline_trash_unavailable");
+        if (size + entry.size > 50 * 1024 * 1024)
+          throw new Error("file_too_large");
+        const content = symlink
+          ? encoder.encode(entry.linkTarget)
+          : metadata
+            ? new Uint8Array()
+            : await vault.read(entry.path);
+        if (!content) throw new Error("offline_file_unavailable");
+        size += content.byteLength;
+        if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
+        items.push({
+          path: entry.path,
+          baseRevision: entry.path === root.path ? revision : entry.revision,
+          replica: entry,
+          content,
+        });
+      }
     }
     const first = items[0];
     if (!first) throw new Error("trash_requires_entries");
@@ -1948,6 +1981,9 @@ export function createOfflineApi(
         actor: request.actor,
         client: request.client,
         ...(batch ? { batch: true } : {}),
+        ...(items.some((item) => item.replica.entryType === "directory")
+          ? { roots }
+          : {}),
         items,
       },
     });
@@ -2479,7 +2515,14 @@ export function createOfflineApi(
         );
         await engine.resumeAfterMoveRecovery();
         return mutationGate.runExclusive(async () => {
-          const deletedPaths = (await database.getAll("conflicts"))
+          const conflicts = await database.getAll("conflicts");
+          const directoryRecoveryRoots = conflicts.flatMap(
+            (conflict) =>
+              conflict.trash?.roots
+                ?.filter((root) => root.path !== conflict.path)
+                .map((root) => root.path) ?? [],
+          );
+          const deletedPaths = conflicts
             .filter(
               (conflict) =>
                 conflict.serverDeleted || conflict.createFile || conflict.trash,
@@ -2508,7 +2551,12 @@ export function createOfflineApi(
               (entry) =>
                 entry.entryType !== undefined &&
                 !remotePaths.has(entry.path) &&
-                deletedPaths.some((path) => isPathAtOrBelow(path, entry.path)),
+                (deletedPaths.some((path) =>
+                  isPathAtOrBelow(path, entry.path),
+                ) ||
+                  directoryRecoveryRoots.some((root) =>
+                    isPathAtOrBelow(entry.path, root),
+                  )),
             )
             .map((entry) => ({
               path: entry.path,

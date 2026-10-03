@@ -447,6 +447,7 @@ async function operationIdentityFingerprint(
             operation.trash.actor,
             operation.trash.client,
             operation.trash.batch === true,
+            operation.trash.roots,
             await Promise.all(
               operation.trash.items.map(async (item) => [
                 item.path,
@@ -647,7 +648,9 @@ export class SyncEngine {
       pendingTrash: lastTrash?.trash
         ? {
             operationId: lastTrash.operationId,
-            paths: lastTrash.trash.items.map((item) => item.path),
+            paths: (lastTrash.trash.roots ?? lastTrash.trash.items).map(
+              (item) => item.path,
+            ),
             batch: lastTrash.trash.batch === true,
           }
         : undefined,
@@ -656,6 +659,9 @@ export class SyncEngine {
 
     let remoteEntries: RemoteEntry[] = [];
     try {
+      const roots = conflicts.flatMap(
+        (conflict) => conflict.trash?.roots?.map((root) => root.path) ?? [],
+      );
       remoteEntries = await this.#initialReplica(
         new Set([
           ...pending.flatMap(
@@ -666,6 +672,16 @@ export class SyncEngine {
               ],
           ),
           ...conflicts.map((conflict) => conflict.path),
+          ...(roots.length
+            ? (await this.#database.getAll("replica"))
+                .filter((entry) =>
+                  roots.some(
+                    (root) =>
+                      entry.path === root || entry.path.startsWith(`${root}/`),
+                  ),
+                )
+                .map((entry) => entry.path)
+            : []),
           ...drafts.map((draft) => draft.path),
         ]),
       );
@@ -731,23 +747,32 @@ export class SyncEngine {
           await consumeMutationClaim(this.#database, claim);
           throw new MutationPathError("stale_mutation_path");
         }
+        const roots = operation.trash.roots ?? operation.trash.items;
+        const paths = new Set(operation.trash.items.map((item) => item.path));
+        if (
+          (await this.#database.getAll("replica")).some(
+            (entry) =>
+              roots.some((root) => entry.path.startsWith(`${root.path}/`)) &&
+              !paths.has(entry.path),
+          )
+        ) {
+          await consumeMutationClaim(this.#database, claim);
+          throw new Error("trash_blocked_by_unsynced_work");
+        }
         for (const item of operation.trash.items) {
           const current = await this.#database.get("replica", item.path);
-          const emptyDirectory =
+          const directory =
             current?.entryType === "directory" &&
             item.replica.entryType === "directory" &&
-            !(await this.#database.getAll("replica")).some((entry) =>
-              entry.path.startsWith(`${item.path}/`),
-            );
+            current.revision === item.replica.revision;
           if (
             !current?.synced ||
-            (!emptyDirectory && current.revision !== item.baseRevision)
+            (!directory && current.revision !== item.baseRevision)
           ) {
             await consumeMutationClaim(this.#database, claim);
             throw new Error("trash_blocked_by_unsynced_work");
           }
         }
-        const paths = new Set(operation.trash.items.map((item) => item.path));
         const work = [
           ...(await this.#database.getAll("pendingOperations")).flatMap(
             (entry) =>
@@ -806,7 +831,9 @@ export class SyncEngine {
           ? {
               pendingTrash: {
                 operationId: operation.operationId,
-                paths: operation.trash.items.map((item) => item.path),
+                paths: (operation.trash.roots ?? operation.trash.items).map(
+                  (item) => item.path,
+                ),
                 batch: operation.trash.batch === true,
               },
             }
@@ -1117,9 +1144,9 @@ export class SyncEngine {
           status: "save_error",
           rejectedTrash: {
             operationId: operation.operationId,
-            paths: operation.trash?.items.map((item) => item.path) ?? [
-              operation.path,
-            ],
+            paths: (operation.trash?.roots ?? operation.trash?.items)?.map(
+              (item) => item.path,
+            ) ?? [operation.path],
           },
         });
         return;
@@ -1151,6 +1178,7 @@ export class SyncEngine {
             .get(operation.operationId);
           if (isSameOperationIdentity(operation, current)) {
             for (const [index, item] of trash.items.entries()) {
+              if (item.replica.entryType === "directory") continue;
               const server = result.files.find(
                 (entry) => entry.path === item.path,
               );
@@ -1159,7 +1187,19 @@ export class SyncEngine {
                 path: item.path,
                 baseRevision: item.baseRevision,
                 createdAt: operation.createdAt,
-                trash: { ...trash, items: [item] },
+                trash: {
+                  ...trash,
+                  items: [item],
+                  ...(trash.roots
+                    ? {
+                        roots: trash.roots.filter(
+                          (root) =>
+                            item.path === root.path ||
+                            item.path.startsWith(`${root.path}/`),
+                        ),
+                      }
+                    : {}),
+                },
                 localValue:
                   item.replica.kind === "binary"
                     ? ""
@@ -1214,7 +1254,11 @@ export class SyncEngine {
               ),
           ]);
           const removed = trash.items.filter(
-            (item) => !protectedPaths.has(item.path),
+            (item) =>
+              ![...protectedPaths].some(
+                (path) =>
+                  path === item.path || path.startsWith(`${item.path}/`),
+              ),
           );
           for (const item of removed)
             if (item.replica.entryType === "file")
@@ -1236,7 +1280,7 @@ export class SyncEngine {
                 : this.#state.pendingTrash,
             confirmedTrash: {
               operationId: operation.operationId,
-              paths: trash.items.map((item) => item.path),
+              paths: (trash.roots ?? trash.items).map((item) => item.path),
               batch: trash.batch === true,
             },
           });

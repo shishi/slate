@@ -13,6 +13,7 @@
   },
   "include": [
     "src",
+    "../../shared/directory-content.ts",
     "../../shared/property-types.ts",
     "test",
     "scripts",

@@ -47,6 +47,7 @@ export type PendingOperationRecord = {
     client: string;
     batch?: true;
     started?: true;
+    roots?: Array<{ path: string; baseRevision: string }>;
     items: Array<{
       path: string;
       baseRevision: string;

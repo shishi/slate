@@ -4636,6 +4636,70 @@ describe("ChangeCoordinator", () => {
     );
   });
 
+  test.each([false, true])(
+    "accepts a portable directory Trash snapshot and rejects added children, batch=%s",
+    async (batch) => {
+      await withCoordinator(async ({ coordinator, vaultRoot }) => {
+        await mkdir(join(vaultRoot, "snapshot-folder/empty"), {
+          recursive: true,
+        });
+        await writeFile(join(vaultRoot, "snapshot-folder/Z.html"), "z");
+        await writeFile(join(vaultRoot, "snapshot-folder/é.html"), "accent");
+        await writeFile(join(vaultRoot, "other.html"), "other");
+        const baseRevision = `tree-v1:${revision(
+          JSON.stringify([
+            ["Z.html", "file", revision("z")],
+            ["empty", "directory"],
+            ["é.html", "file", revision("accent")],
+          ]),
+        )}`;
+        const input = {
+          ...audit,
+          operationId: "portable-trash",
+          path: "snapshot-folder",
+          baseRevision,
+        };
+        const run = () =>
+          batch
+            ? coordinator.trashEntries({
+                ...audit,
+                operationId: input.operationId,
+                items: [
+                  { path: "other.html", baseRevision: revision("other") },
+                  { path: input.path, baseRevision },
+                ],
+              })
+            : coordinator.trashEntry(input);
+        await writeFile(
+          join(vaultRoot, "snapshot-folder/added.html"),
+          "external",
+        );
+        await expect(run()).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(await Bun.file(join(vaultRoot, "other.html")).text()).toBe(
+          "other",
+        );
+        await rm(join(vaultRoot, "snapshot-folder/added.html"));
+        const result = await run();
+        expect(
+          batch ? result.trashedEntries?.[1]?.revision : result.revision,
+        ).toMatch(/^[a-f0-9]{64}$/);
+        await coordinator.undoOperation({
+          ...audit,
+          operationId: "undo-portable-trash",
+          targetOperationId: input.operationId,
+        });
+        expect(
+          await Bun.file(join(vaultRoot, "snapshot-folder/é.html")).text(),
+        ).toBe("accent");
+        expect(
+          (await stat(join(vaultRoot, "snapshot-folder/empty"))).isDirectory(),
+        ).toBe(true);
+      });
+    },
+  );
+
   test("trashes files and directories with no-replace moves", async () => {
     await withCoordinator(
       async ({ coordinator, ledger, vaultRoot, stateRoot }) => {

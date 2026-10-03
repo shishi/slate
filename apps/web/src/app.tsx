@@ -1218,7 +1218,7 @@ export function App({
   useEffect(() => {
     if (rejectedTrash)
       setNotice(
-        `${rejectedTrash.paths.join("、")} の対象がサーバーで変わったため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
+        `${rejectedTrash.paths.join("、")} の確認した版とサーバーの状態が一致しないため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
       );
   }, [rejectedTrash]);
   const trashConflictIds = sync?.state?.conflicts
@@ -3403,7 +3403,7 @@ export function App({
           : operationMessage === "trash_blocked_by_unsynced_work"
             ? "未同期の編集や競合があるため、Trashへの移動を中止しました。"
             : operationMessage === "offline_trash_unavailable"
-              ? "オフラインのTrashは、同期済みのファイルとリンク、または空ディレクトリーだけの選択で使えます。"
+              ? "オフラインのTrashには、対象と配下の全ファイルを同期済みの状態で端末に保持する必要があります。リンクを含むディレクトリーは移動できません。"
               : "操作を完了できませんでした。",
       );
     } finally {

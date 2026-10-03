@@ -13,6 +13,10 @@ import {
   sep,
 } from "node:path";
 import { isMap, parseDocument } from "yaml";
+import {
+  DIRECTORY_CONTENT_REVISION_PREFIX,
+  serializeDirectoryContent,
+} from "../../../../shared/directory-content";
 import { mergeText } from "../../../../shared/text-merge";
 import { VaultError } from "../domain/errors";
 import { applyManagedTimestamps } from "../domain/frontmatter";
@@ -5065,16 +5069,23 @@ export class ChangeCoordinator {
     const sourceStatus = await lstat(source);
     let fileRevision: string | undefined;
     let treeRevision: string | undefined;
+    let requestRevision: string | undefined;
     if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
       fileRevision = await hashFileOrSymlink(source);
     } else if (sourceStatus.isDirectory()) {
-      treeRevision = await directoryTreeRevision(source);
+      const snapshot = await directoryTreeSnapshot(source);
+      treeRevision = snapshot.revision;
+      if (input.baseRevision?.startsWith(DIRECTORY_CONTENT_REVISION_PREFIX))
+        requestRevision = `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`;
     } else if (!sourceStatus.isDirectory()) {
       throw new ChangeError("unsupported_entry_type");
     }
     const sourceRevision = fileRevision ?? treeRevision;
     if (!sourceRevision) throw new ChangeError("revision_conflict");
-    if (input.baseRevision && input.baseRevision !== sourceRevision) {
+    if (
+      input.baseRevision &&
+      input.baseRevision !== (requestRevision ?? sourceRevision)
+    ) {
       throw new ChangeError("revision_conflict");
     }
     const trashId = `${operationToken(input.operationId)}-${basename(path)}`;
@@ -5176,15 +5187,20 @@ export class ChangeCoordinator {
       }
       const source = await this.resolveExistingEntry(item.path);
       const sourceStatus = await lstat(source);
-      const sourceRevision =
-        sourceStatus.isFile() || sourceStatus.isSymbolicLink()
-          ? await hashFileOrSymlink(source)
-          : sourceStatus.isDirectory()
-            ? await directoryTreeRevision(source)
-            : undefined;
+      let sourceRevision: string | undefined;
+      let requestRevision: string | undefined;
+      if (sourceStatus.isFile() || sourceStatus.isSymbolicLink())
+        sourceRevision = await hashFileOrSymlink(source);
+      else if (sourceStatus.isDirectory()) {
+        const snapshot = await directoryTreeSnapshot(source);
+        sourceRevision = snapshot.revision;
+        if (item.baseRevision?.startsWith(DIRECTORY_CONTENT_REVISION_PREFIX))
+          requestRevision = `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`;
+      }
       if (
         !sourceRevision ||
-        (item.baseRevision && item.baseRevision !== sourceRevision)
+        (item.baseRevision &&
+          item.baseRevision !== (requestRevision ?? sourceRevision))
       ) {
         throw new ChangeError("revision_conflict");
       }

@@ -3,14 +3,19 @@ import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
 for (const changed of [false, true]) {
-  test(`queues empty directories Trash offline and ${changed ? "rejects an added child before moving either directory" : "cancels and undoes synchronization"}`, async ({
+  test(`queues directories and files Trash offline and ${changed ? "preserves both versions when the second directory changes" : "cancels and undoes synchronization"}`, async ({
     page,
     context,
     request,
   }) => {
     const path = `offline-empty-trash-${changed}`;
-    const paths = [path, `${path}-second`];
-    for (const target of paths)
+    const paths = [path, `${path}-second`, `${path}-loose.html`];
+    const image = `${paths[1]}/trash-original.png`;
+    const localBytes = await (
+      await request.get("/api/v1/content?path=image.png")
+    ).body();
+    const serverBytes = Buffer.from([7, 8, 128]);
+    for (const target of [paths[0], paths[1], `${paths[1]}/empty`])
       expect(
         (
           await request.post("/api/v1/operations/create-directory", {
@@ -23,6 +28,31 @@ for (const changed of [false, true]) {
           })
         ).ok(),
       ).toBe(true);
+    for (const target of [`${path}/é.html`, paths[2]])
+      expect(
+        (
+          await request.post("/api/v1/operations/create-file", {
+            data: {
+              operationId: crypto.randomUUID(),
+              actor: "e2e",
+              client: "playwright",
+              path: target,
+              content: "<p>retained nested content</p>",
+            },
+          })
+        ).ok(),
+      ).toBe(true);
+    expect(
+      (
+        await request.post(
+          `/api/v1/operations/upload?operationId=${crypto.randomUUID()}&actor=e2e&client=playwright&path=${image}&exactPath=true`,
+          {
+            headers: { "Content-Type": "application/octet-stream" },
+            data: localBytes,
+          },
+        )
+      ).ok(),
+    ).toBe(true);
     await page.goto("/");
     await page.waitForFunction(
       () => navigator.serviceWorker.controller !== null,
@@ -33,8 +63,11 @@ for (const changed of [false, true]) {
       for (const target of paths)
         await page
           .getByRole("treeitem", { name: target, exact: true })
+          .locator(":scope > .tree-entry-label")
           .click({ modifiers: ["Control"] });
-      await entry.click({ button: "right" });
+      await entry
+        .locator(":scope > .tree-entry-label")
+        .click({ button: "right" });
       await page
         .getByRole("menuitem", {
           name: "選択項目をTrashへ移動",
@@ -43,7 +76,7 @@ for (const changed of [false, true]) {
         .click();
       await page
         .getByRole("button", {
-          name: "2項目をTrashへ移動する",
+          name: "3項目をTrashへ移動する",
           exact: true,
         })
         .click();
@@ -83,24 +116,56 @@ for (const changed of [false, true]) {
             })
           ).ok(),
         ).toBe(true);
+        await writeFile(
+          resolve(process.cwd(), "data/e2e-vault", image),
+          serverBytes,
+        );
       }
       await context.setOffline(false);
       if (changed) {
-        await expect(
-          page.getByText("保存エラー", { exact: true }),
-        ).toBeVisible();
-        await expect(
-          page.getByText(
-            `${paths.join("、")} の対象がサーバーで変わったため、Trashへの移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
-            { exact: true },
-          ),
-        ).toBeVisible();
+        await expect(page.getByText("競合", { exact: true })).toBeVisible();
         expect(
           (await request.get(`/api/v1/files?path=${paths[1]}/new.html`)).ok(),
         ).toBe(true);
+        const tree = await (await request.get("/api/v1/tree")).json();
+        for (const target of paths)
+          expect(tree.entries).toContainEqual(
+            expect.objectContaining({ path: target }),
+          );
+        await page.reload();
+        await expect(
+          page
+            .getByRole("treeitem", { name: paths[1], exact: true })
+            .getByRole("treeitem", { name: /^empty(?:（|$)/ }),
+        ).toBeVisible();
+        await page
+          .getByRole("treeitem", { name: paths[1], exact: true })
+          .getByRole("treeitem", { name: /^trash-original\.png(?:（|$)/ })
+          .press("Enter");
+        await expect(
+          page.getByText(
+            "Trashへの移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてTrashへ移動できます。",
+            { exact: true },
+          ),
+        ).toBeVisible();
+        for (const [label, bytes] of [
+          ["ローカル版をダウンロード", localBytes],
+          ["サーバー版をダウンロード", serverBytes],
+        ] as const) {
+          const downloading = page.waitForEvent("download");
+          await page.getByRole("button", { name: label, exact: true }).click();
+          const download = await downloading;
+          expect(await readFile((await download.path()) as string)).toEqual(
+            bytes,
+          );
+        }
+        expect(
+          await (await request.get(`/api/v1/content?path=${image}`)).body(),
+        ).toEqual(serverBytes);
+        return;
       } else {
         await expect(
-          page.getByText("2項目をTrashへ移動しました。", { exact: true }),
+          page.getByText("3項目をTrashへ移動しました。", { exact: true }),
         ).toBeVisible();
         const tree = await (await request.get("/api/v1/tree")).json();
         for (const target of paths)
@@ -115,10 +180,14 @@ for (const changed of [false, true]) {
         await expect(
           page.getByRole("treeitem", { name: target, exact: true }),
         ).toBeVisible();
-      if (changed)
-        await expect(
-          page.getByRole("treeitem", { name: "new.html", exact: true }),
-        ).toBeVisible();
+      await expect(
+        page
+          .getByRole("treeitem", { name: paths[1], exact: true })
+          .getByRole("treeitem", { name: /^empty(?:（|$)/ }),
+      ).toBeVisible();
+      expect(
+        await (await request.get(`/api/v1/content?path=${image}`)).body(),
+      ).toEqual(localBytes);
     } finally {
       await context.setOffline(false);
     }
