@@ -63,6 +63,7 @@ import {
   eraseLocalVault,
   type LocalVault,
 } from "../storage/local-vault";
+import { ja } from "../ui/ja";
 import {
   type OperationSynchronizationOutcome,
   type RemoteEntry,
@@ -3041,11 +3042,11 @@ export function UpdateBanner({
 }) {
   if (!updateAvailable) return null;
   return (
-    <aside aria-label="アプリ更新" role="status">
-      <p>更新を利用できます。</p>
-      {hasPendingWork ? <p>保留中の編集を同期してから適用できます。</p> : null}
+    <aside aria-label={ja.sync.updateTitle} role="status">
+      <p>{ja.sync.updateAvailable}</p>
+      {hasPendingWork ? <p>{ja.sync.updatePending}</p> : null}
       <button disabled={hasPendingWork} onClick={onApply} type="button">
-        更新を適用
+        {ja.sync.applyUpdate}
       </button>
     </aside>
   );
@@ -3058,8 +3059,13 @@ export function StoragePersistenceStatus({
 }) {
   return (
     <output aria-live="polite">
-      永続ストレージ:{" "}
-      {persistent === null ? "確認中" : persistent ? "有効" : "未許可"}
+      {ja.sync.persistence(
+        persistent === null
+          ? ja.sync.checking
+          : persistent
+            ? ja.sync.allowed
+            : ja.sync.denied,
+      )}
     </output>
   );
 }
@@ -3189,9 +3195,7 @@ export function SyncProvider({
           }
           if (erasure === "erased") {
             if (!lock) {
-              setResumeError(
-                "ほかの Slate タブが処理中です。処理が終わってから、同期を再開してください。",
-              );
+              setResumeError(ja.sync.resumeBusy);
               return false;
             }
             localStorage.removeItem(LOCAL_ERASURE_KEY);
@@ -3209,7 +3213,7 @@ export function SyncProvider({
       setErasureState(null);
       setInitializationAttempt((attempt) => attempt + 1);
     } catch {
-      setResumeError("同期を再開できませんでした。再試行してください。");
+      setResumeError(ja.sync.resumeFailed);
     }
   };
 
@@ -3538,26 +3542,24 @@ export function SyncProvider({
       <main>
         {erasureState === "erased" ? (
           <>
-            <h1>この端末の Vault データを消去しました</h1>
-            <p>
-              サーバーとほかの端末のデータは残っています。同期を再開するまで、この端末には複製しません。
-            </p>
+            <h1>{ja.sync.erased}</h1>
+            <p>{ja.sync.erasedHelp}</p>
             {resumeError ? <p role="alert">{resumeError}</p> : null}
             <button type="button" onClick={() => void resumeSync()}>
-              同期を再開
+              {ja.sync.resume}
             </button>
           </>
         ) : erasureState === "stopping" ? (
-          <p role="status">端末内データの消去を準備しています。</p>
+          <p role="status">{ja.sync.preparingErase}</p>
         ) : (
           <>
             <p role="alert">
               {erasureState === "blocked"
-                ? "ほかの Slate タブが開いています。端末内データは消去していません。ほかのタブを閉じて再試行してください。"
-                : "端末内データの消去は完了していません。消去を再試行してください。"}
+                ? ja.sync.eraseBlocked
+                : ja.sync.eraseFailed}
             </p>
             <button type="button" onClick={() => void eraseLocalData()}>
-              消去を再試行
+              {ja.sync.retryErase}
             </button>
           </>
         )}
@@ -3569,19 +3571,19 @@ export function SyncProvider({
       <div role="alert">
         <p>
           {initializationError === "blocked"
-            ? "別の Slate タブを閉じてから再試行してください。"
-            : "ローカルデータを準備できませんでした。再試行してください。"}
+            ? ja.sync.initializationBlocked
+            : ja.sync.initializationFailed}
         </p>
         <button
           onClick={() => setInitializationAttempt((attempt) => attempt + 1)}
           type="button"
         >
-          再試行
+          {ja.sync.retry}
         </button>
       </div>
     );
   }
-  if (!value) return <p role="status">ローカルデータを準備中</p>;
+  if (!value) return <p role="status">{ja.sync.initializing}</p>;
   return (
     <SyncContext.Provider value={value}>
       <UpdateBanner

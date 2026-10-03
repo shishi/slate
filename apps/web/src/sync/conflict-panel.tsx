@@ -1,4 +1,5 @@
 import type { ConflictRecord } from "../storage/database";
+import { ja } from "../ui/ja";
 
 export type ConflictPanelProps = {
   conflict: ConflictRecord;
@@ -18,32 +19,35 @@ export function ConflictPanel({
   return (
     <section aria-labelledby="sync-conflict-title" className="conflict-panel">
       <header>
-        <h2 id="sync-conflict-title">同期競合: {conflict.path}</h2>
+        <h2 id="sync-conflict-title">{ja.sync.conflict(conflict.path)}</h2>
         <button onClick={onClose} type="button">
-          閉じる
+          {ja.common.close}
         </button>
       </header>
       <div>
         <section aria-labelledby="local-conflict-title">
-          <h3 id="local-conflict-title">ローカル版</h3>
+          <h3 id="local-conflict-title">{ja.sync.local}</h3>
           {conflict.upload || conflict.localBytes ? (
             <p>
-              {(
-                conflict.localBytes ?? conflict.upload?.content
-              )?.byteLength.toLocaleString("ja-JP")}{" "}
-              バイト
+              {ja.sync.bytes(
+                (
+                  conflict.localBytes ?? conflict.upload?.content
+                )?.byteLength.toLocaleString("ja-JP"),
+              )}
             </p>
           ) : (
             <pre>{conflict.localValue}</pre>
           )}
         </section>
         <section aria-labelledby="server-conflict-title">
-          <h3 id="server-conflict-title">サーバー版</h3>
+          <h3 id="server-conflict-title">{ja.sync.server}</h3>
           {conflict.serverDeleted ? (
-            <p>サーバーでは削除されています</p>
+            <p>{ja.sync.serverDeleted}</p>
           ) : conflict.serverBytes ? (
             <p>
-              {conflict.serverBytes.byteLength.toLocaleString("ja-JP")} バイト
+              {ja.sync.bytes(
+                conflict.serverBytes.byteLength.toLocaleString("ja-JP"),
+              )}
             </p>
           ) : (
             <pre>{conflict.serverValue}</pre>
@@ -53,19 +57,19 @@ export function ConflictPanel({
       <div className="conflict-actions">
         <button onClick={() => onKeepLocal(conflict)} type="button">
           {conflict.upload || conflict.trash
-            ? "ローカル版をダウンロード"
+            ? ja.sync.downloadLocal
             : conflict.serverDeleted || conflict.createFile
-              ? "編集内容をダウンロード"
-              : "ローカル版を保持"}
+              ? ja.sync.downloadEdits
+              : ja.sync.keepLocal}
         </button>
         {conflict.serverBytes && onDownloadServer ? (
           <button type="button" onClick={() => onDownloadServer(conflict)}>
-            サーバー版をダウンロード
+            {ja.sync.downloadServer}
           </button>
         ) : null}
         {!conflict.serverDeleted && (
           <button onClick={() => onUseServer(conflict)} type="button">
-            サーバー版を使用
+            {ja.sync.useServer}
           </button>
         )}
       </div>

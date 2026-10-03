@@ -42,7 +42,6 @@ const available = [
 ] as const;
 
 const planned = [
-  "asset management and attachments",
   "full offline mutations",
   "multi-device merge",
   "Remote MCP",
@@ -90,7 +89,7 @@ const availableWithLimitations = [
   "replica priority and storage UI",
   "local replica erase",
   "full-text bigram search",
-  "online attachments",
+  "attachments",
   "orphan asset detection",
   "references pane",
   "move link maintenance",
@@ -190,6 +189,13 @@ describe("StatusPage", () => {
     expect(frontmatterProperties).toHaveTextContent(
       "ファイル単位のloss-aware編集。未対応のYAML値と自動管理日時は読み取り専用",
     );
+
+    const attachments = within(
+      screen.getByRole("region", { name: /Available with limitations$/ }),
+    )
+      .getByText("attachments")
+      .closest("li");
+    expect(attachments).toHaveTextContent("オフラインでも1ファイル最大50 MiB");
 
     const fileUndo = within(
       screen.getByRole("region", { name: /Available with limitations$/ }),
