@@ -1609,6 +1609,25 @@ export function createOfflineApi(
           });
         }
       : undefined,
+    replaceText: async (request) => {
+      await reconcileMutationIntents();
+      await queue.flush();
+      return mutationGate.runExclusive(async () => {
+        if ((await protectedReplicaPaths(database)).has(request.path))
+          throw new Error("history_pending_edits");
+        const result = await remote.saveText({ ...request, autoMerge: false });
+        try {
+          await advanceMutationEpoch(database);
+          const file = await remote.readFile(result.path);
+          if (file.revision !== result.revision)
+            throw new Error("history_current_revision_changed");
+          await cacheFile(database, vault, result.path, file);
+        } catch (error) {
+          throw new Error("history_refresh_failed", { cause: error });
+        }
+        return result;
+      });
+    },
     createFile: async (request) => {
       await reconcileMutationIntents();
       return remote.createFile(request);

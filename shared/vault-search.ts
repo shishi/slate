@@ -11,6 +11,69 @@ export const MAX_SEARCH_QUERY_BYTES = 4_096;
 
 export type SearchOptions = { mode?: "text" | "regex"; path?: string };
 
+export const MAX_REPLACEMENT_MATCHES = 100_000;
+export type RegexReplacementCandidate = {
+  start: number;
+  end: number;
+  before: string;
+  after: string;
+};
+
+function compileRegex(query: string): RE2JS {
+  if (new TextEncoder().encode(query).length > MAX_SEARCH_QUERY_BYTES)
+    throw new Error("search_query_too_long");
+  try {
+    return RE2JS.compile(query);
+  } catch {
+    throw new Error("search_pattern_invalid");
+  }
+}
+
+export function regexReplacementCandidates(
+  source: string,
+  query: string,
+  replacement: string,
+): RegexReplacementCandidate[] {
+  const pattern = compileRegex(query);
+  const matcher = pattern.matcher(source);
+  const groups = pattern.namedGroups();
+  const candidates: RegexReplacementCandidate[] = [];
+  while (matcher.find()) {
+    if (candidates.length === MAX_REPLACEMENT_MATCHES)
+      throw new Error("replacement_match_limit");
+    const before = matcher.group() ?? "";
+    const after = replacement.replace(
+      /\$(\$|&|\d{1,2}|<[^>]+>)/g,
+      (token, reference: string) => {
+        if (reference === "$") return "$";
+        if (reference === "&") return before;
+        if (reference.startsWith("<")) {
+          const name = reference.slice(1, -1);
+          return Object.hasOwn(groups, name)
+            ? (matcher.group(groups[name]) ?? "")
+            : token;
+        }
+        const index = Number(reference);
+        if (index > 0 && index <= matcher.groupCount())
+          return matcher.group(index) ?? "";
+        const first = Number(reference[0]);
+        return reference.length === 2 &&
+          first > 0 &&
+          first <= matcher.groupCount()
+          ? (matcher.group(first) ?? "") + reference[1]
+          : token;
+      },
+    );
+    candidates.push({
+      start: matcher.start(),
+      end: matcher.end(),
+      before,
+      after,
+    });
+  }
+  return candidates;
+}
+
 export type SearchDocument = {
   path: string;
   content?: string;
@@ -286,12 +349,7 @@ export function searchVault(
   if (options.path !== undefined)
     documents = documents.filter((document) => document.path === options.path);
   if (options.mode === "regex") {
-    let pattern: RE2JS;
-    try {
-      pattern = RE2JS.compile(query);
-    } catch {
-      throw new Error("search_pattern_invalid");
-    }
+    const pattern = compileRegex(query);
     const results: SearchResult[] = [];
     for (const document of documents) {
       if (document.content === undefined) continue;

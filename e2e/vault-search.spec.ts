@@ -1,5 +1,101 @@
 import { expect, test } from "@playwright/test";
 
+test("previews selected current-file replacements and refuses a changed revision", async ({
+  page,
+  request,
+}) => {
+  const path = "regex-replace.html";
+  const source = "<p>日本語 1234 / 日本語 5678</p>";
+  expect(
+    (
+      await request.post("/api/v1/operations/create-file", {
+        data: {
+          path,
+          content: source,
+          operationId: crypto.randomUUID(),
+          actor: "e2e",
+          client: "replace",
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
+  await page.getByRole("button", { name: "全文検索", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "全文検索", exact: true });
+  await dialog
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .check();
+  await dialog
+    .getByRole("checkbox", { name: "現在のファイルだけ", exact: true })
+    .check();
+  await dialog
+    .getByRole("textbox", { name: "検索語", exact: true })
+    .fill("(日本語) (\\d{4})");
+  await dialog
+    .getByRole("textbox", { name: "置換後", exact: true })
+    .fill("$1 [$2]");
+  await dialog
+    .getByRole("button", { name: "置換をプレビュー", exact: true })
+    .click();
+  await dialog
+    .getByRole("checkbox", { name: "置換候補2", exact: true })
+    .uncheck();
+  const comparison = dialog.getByRole("region", {
+    name: "置換前と置換後の比較",
+    exact: true,
+  });
+  await expect(comparison.locator(".cm-editor").nth(1)).toContainText(
+    "日本語 [1234] / 日本語 5678",
+  );
+  await dialog
+    .getByRole("button", { name: "選択した候補を置換", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  const after = await (
+    await request.get("/api/v1/files", { params: { path } })
+  ).json();
+  expect(after.content).toBe("<p>日本語 [1234] / 日本語 5678</p>");
+  await page.getByRole("button", { name: "全文検索", exact: true }).click();
+  await dialog
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .check();
+  await dialog
+    .getByRole("checkbox", { name: "現在のファイルだけ", exact: true })
+    .check();
+  await dialog
+    .getByRole("textbox", { name: "検索語", exact: true })
+    .fill("日本語");
+  await dialog
+    .getByRole("textbox", { name: "置換後", exact: true })
+    .fill("changed");
+  await dialog
+    .getByRole("button", { name: "置換をプレビュー", exact: true })
+    .click();
+  expect(
+    (
+      await request.post("/api/v1/operations/save", {
+        data: {
+          path,
+          content: "external content",
+          baseRevision: after.revision,
+          operationId: crypto.randomUUID(),
+          actor: "e2e",
+          client: "other-device",
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+  await dialog
+    .getByRole("button", { name: "選択した候補を置換", exact: true })
+    .click();
+  await expect(dialog.getByRole("alert")).toContainText("置換できませんでした");
+  expect(
+    (await (await request.get("/api/v1/files", { params: { path } })).json())
+      .content,
+  ).toBe("external content");
+});
+
 test("full-text search agrees with the server and prioritizes offline edits", async ({
   page,
   request,

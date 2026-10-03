@@ -1,5 +1,31 @@
 import { expect, test } from "bun:test";
-import { searchVault } from "./vault-search";
+import { regexReplacementCandidates, searchVault } from "./vault-search";
+
+test("previews replacement captures and rejects more than 100000 candidates", () => {
+  expect(
+    regexReplacementCandidates(
+      "👩‍💻 日本語 1234 / 日本語 5678",
+      "(?P<label>日本語) (\\d{4})",
+      "$<label> [$2] $$ $&",
+    ),
+  ).toEqual([
+    {
+      start: 6,
+      end: 14,
+      before: "日本語 1234",
+      after: "日本語 [1234] $ 日本語 1234",
+    },
+    {
+      start: 17,
+      end: 25,
+      before: "日本語 5678",
+      after: "日本語 [5678] $ 日本語 5678",
+    },
+  ]);
+  expect(() =>
+    regexReplacementCandidates("a".repeat(100001), "a", "b"),
+  ).toThrow("replacement_match_limit");
+});
 
 test("searches source with RE2 and exact file scope while rejecting unsupported expressions", () => {
   const documents = [

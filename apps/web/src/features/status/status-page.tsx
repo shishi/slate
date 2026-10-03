@@ -193,7 +193,7 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "full-text bigram search",
     description:
-      "AND・フレーズ・属性などの4種類の絞り込みと順位付け、RE2のソース本文検索、現在ファイルの範囲指定。未同期内容を優先。最大100件、構造抽出は10MiBまで、オフラインは端末に保持した範囲",
+      "AND・フレーズ・4種類の絞り込み、RE2ソース検索と現在ファイルの候補選択・差分付き置換。検索は最大100件、置換候補は最大100,000件。置換はオンラインで未同期編集と競合がない場合だけ適用",
   },
   {
     label: "online attachments",
@@ -252,7 +252,7 @@ const planned: readonly Capability[] = [
   },
   {
     label: "regular-expression replace",
-    description: "RE2 互換の置換候補選択、差分確認、原子的な一括適用",
+    description: "Vault全体のRE2置換候補選択、差分確認、原子的な一括適用",
   },
   {
     label: "backup and safe migration",

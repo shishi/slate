@@ -13,7 +13,17 @@ export type HistoryDocument = {
   content?: string;
 };
 
-function Comparison({ before, current }: { before: string; current: string }) {
+export function TextComparison({
+  before,
+  current,
+  label = "履歴と現在の比較",
+  caption = "選択した版 / 現在の内容",
+}: {
+  before: string;
+  current: string;
+  label?: string;
+  caption?: string;
+}) {
   const parent = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!parent.current) return;
@@ -31,8 +41,8 @@ function Comparison({ before, current }: { before: string; current: string }) {
     return () => view.destroy();
   }, [before, current]);
   return (
-    <section aria-label="履歴と現在の比較" className="revision-comparison">
-      <p>選択した版 / 現在の内容</p>
+    <section aria-label={label} className="revision-comparison">
+      <p>{caption}</p>
       <div ref={parent} />
     </section>
   );
@@ -271,7 +281,7 @@ export function RevisionHistoryPane({
               {historical.kind === "text" &&
               historical.content !== undefined &&
               current.content !== undefined ? (
-                <Comparison
+                <TextComparison
                   before={historical.content}
                   current={current.content}
                 />

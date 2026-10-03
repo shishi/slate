@@ -159,6 +159,7 @@ export type BrowserApi = {
   saveText: (
     request: SaveTextRequest,
   ) => Promise<OperationResult & { queued?: boolean }>;
+  replaceText?: (request: SaveTextRequest) => Promise<OperationResult>;
   createFile: (request: CreateFileRequest) => Promise<OperationResult>;
   uploadFile?: (
     request: PostApiV1OperationsUploadParams & { content: Blob },
@@ -1289,7 +1290,7 @@ export function App({
     revision: autosave.revision,
   };
   const mutateHistory = async (
-    kind: "restore" | "undo" | "timestamp_repair",
+    kind: "restore" | "undo" | "timestamp_repair" | "replace_text",
     target: string,
     expected: HistoryDocument,
   ): Promise<string | undefined> => {
@@ -1324,6 +1325,16 @@ export function App({
             path: expected.path,
             revision: target,
             baseRevision: expected.revision,
+          });
+        } else if (kind === "replace_text") {
+          if (!api.replaceText) throw new Error("replace_unavailable");
+          result = await api.replaceText({
+            ...audit,
+            operationId: operationId(),
+            path: expected.path,
+            baseRevision: expected.revision,
+            content: target,
+            autoMerge: false,
           });
         } else if (kind === "timestamp_repair") {
           if (!api.repairTimestamps)
@@ -3974,6 +3985,22 @@ export function App({
       {searchOpen && api.search ? (
         <VaultSearch
           currentPath={document?.path}
+          currentDocument={
+            document && !document.readOnly && documentEditable
+              ? {
+                  path: document.path,
+                  revision: autosave.revision,
+                  content: document.value,
+                }
+              : undefined
+          }
+          replacementBlockedReason={historyBlockedReason}
+          onReplace={
+            api.replaceText
+              ? (content, expected) =>
+                  mutateHistory("replace_text", content, expected)
+              : undefined
+          }
           search={api.search}
           flushDrafts={sync?.flushDrafts}
           onClose={() => setSearchOpen(false)}
