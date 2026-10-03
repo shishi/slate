@@ -1,22 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BrowserApi } from "../../app";
 import type { StorageOverview } from "../../sync/sync-engine";
-import type { LayoutState } from "../workspace/layout-state";
 
 export function AssetSettings({
   api,
   onClose,
   readStorageOverview,
   eraseLocalData,
-  theme,
-  onThemeChange,
 }: {
   api: BrowserApi;
   onClose: () => void;
   readStorageOverview?: () => Promise<StorageOverview>;
   eraseLocalData?: () => Promise<void>;
-  theme: LayoutState["theme"];
-  onThemeChange: (theme: LayoutState["theme"]) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
@@ -149,26 +144,8 @@ export function AssetSettings({
       ) : (
         <>
           <p>
-            添付先はサーバー共通で、すべての端末に適用されます。テーマと画面レイアウトはこの端末のブラウザーに保存されます。
+            添付先はサーバー共通で、すべての端末に適用されます。画面レイアウトは端末ごとに保存されます。
           </p>
-          <section aria-labelledby="appearance-settings-title">
-            <h3 id="appearance-settings-title">この端末の表示</h3>
-            <label>
-              テーマ
-              <select
-                value={theme}
-                onChange={(event) =>
-                  onThemeChange(
-                    event.currentTarget.value as LayoutState["theme"],
-                  )
-                }
-              >
-                <option value="dark">ダーク</option>
-                <option value="light">ライト</option>
-                <option value="system">OS に合わせる</option>
-              </select>
-            </label>
-          </section>
           <section aria-labelledby="local-storage-title">
             <h3 id="local-storage-title">この端末のストレージ</h3>
             <p>

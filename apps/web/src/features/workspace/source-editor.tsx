@@ -41,33 +41,19 @@ export type SourceNavigation = {
 
 export type SourceScrollOrigin = "restore" | "user";
 
-const slateHighlightStyle = HighlightStyle.define([
-  { tag: tags.keyword, color: "var(--syntax-keyword)" },
-  { tag: tags.name, color: "var(--syntax-name)" },
-  {
-    tag: [tags.typeName, tags.className, tags.tagName],
-    color: "var(--syntax-type)",
-  },
-  {
-    tag: [tags.propertyName, tags.attributeName],
-    color: "var(--syntax-property)",
-  },
-  { tag: tags.string, color: "var(--syntax-string)" },
-  { tag: tags.literal, color: "var(--syntax-literal)" },
-  { tag: tags.comment, color: "var(--syntax-comment)", fontStyle: "italic" },
-  { tag: tags.operator, color: "var(--syntax-operator)" },
-  {
-    tag: [tags.link, tags.url],
-    color: "var(--syntax-name)",
-    textDecoration: "underline",
-  },
-  { tag: tags.heading, color: "var(--syntax-name)", fontWeight: "700" },
-  { tag: tags.meta, color: "var(--syntax-meta)" },
-  {
-    tag: tags.invalid,
-    color: "var(--danger)",
-    textDecoration: "underline wavy",
-  },
+const slateDarkHighlightStyle = HighlightStyle.define([
+  { tag: tags.keyword, color: "#cba6f7" },
+  { tag: tags.name, color: "#89b4fa" },
+  { tag: [tags.typeName, tags.className, tags.tagName], color: "#f9e2af" },
+  { tag: [tags.propertyName, tags.attributeName], color: "#89dceb" },
+  { tag: tags.string, color: "#a6e3a1" },
+  { tag: tags.literal, color: "#fab387" },
+  { tag: tags.comment, color: "#7f849c", fontStyle: "italic" },
+  { tag: tags.operator, color: "#94e2d5" },
+  { tag: [tags.link, tags.url], color: "#89b4fa", textDecoration: "underline" },
+  { tag: tags.heading, color: "#89b4fa", fontWeight: "700" },
+  { tag: tags.meta, color: "#f5c2e7" },
+  { tag: tags.invalid, color: "#ff9c9c", textDecoration: "underline wavy" },
 ]);
 
 export type SourceEditorProps = {
@@ -338,7 +324,7 @@ export function SourceEditor({
       extensions: [
         lineNumbers(),
         highlightActiveLine(),
-        syntaxHighlighting(slateHighlightStyle, { fallback: true }),
+        syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
         keymap.of([
           {

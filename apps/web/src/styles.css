@@ -9,42 +9,9 @@
   --accent: #8cb4ff;
   --danger: #ff9c9c;
   --focus: #b7ccff;
-  --syntax-keyword: #cba6f7;
-  --syntax-name: #89b4fa;
-  --syntax-type: #f9e2af;
-  --syntax-property: #89dceb;
-  --syntax-string: #a6e3a1;
-  --syntax-literal: #fab387;
-  --syntax-comment: #7f849c;
-  --syntax-operator: #94e2d5;
-  --syntax-meta: #f5c2e7;
-  --highlight-background: #675d19;
   background: var(--background);
   color: var(--text);
   font-family: Inter, ui-sans-serif, system-ui, sans-serif;
-}
-
-:root[data-theme="light"] {
-  color-scheme: light;
-  --background: #fafbfc;
-  --surface: #f1f3f5;
-  --surface-raised: #e6e9ed;
-  --border: #b8c0ca;
-  --text: #20252b;
-  --muted: #57616d;
-  --accent: #285baf;
-  --danger: #a82235;
-  --focus: #285baf;
-  --syntax-keyword: #7942a1;
-  --syntax-name: #285baf;
-  --syntax-type: #865800;
-  --syntax-property: #146779;
-  --syntax-string: #356b2e;
-  --syntax-literal: #a44b16;
-  --syntax-comment: #66707d;
-  --syntax-operator: #236f64;
-  --syntax-meta: #9b3f7a;
-  --highlight-background: #fff0a6;
 }
 
 * {
@@ -304,8 +271,8 @@ select:focus-visible,
 }
 
 .danger-button {
-  border-color: color-mix(in srgb, var(--danger) 65%, var(--border));
-  color: var(--danger);
+  border-color: #a84e55;
+  color: #ffb4b9;
 }
 
 .trash-dialog {
@@ -1123,7 +1090,7 @@ select:focus-visible,
 .obsidian-highlight {
   border-radius: 0.15rem;
   padding-inline: 0.1rem;
-  background: var(--highlight-background);
+  background: #675d19;
   color: var(--text);
 }
 
@@ -1437,19 +1404,19 @@ select:focus-visible,
 }
 
 .tree-entry-icon[data-file-kind="markdown"] {
-  color: var(--accent);
+  color: #8fb8ff;
 }
 
 .tree-entry-icon[data-file-kind="html"] {
-  color: var(--syntax-literal);
+  color: #e8a36f;
 }
 
 .tree-entry-icon[data-file-kind="image"] {
-  color: var(--syntax-string);
+  color: #7bcfa7;
 }
 
 .tree-entry-icon[data-file-kind="pdf"] {
-  color: var(--danger);
+  color: #ef8b8b;
 }
 
 [role="treeitem"][aria-selected="true"] > .tree-entry-label {
