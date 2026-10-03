@@ -87,7 +87,7 @@ export const browserApi: BrowserApi = {
   readFileBytes: async (path) => {
     const response = await networkFetch(
       `/api/v1/content?path=${encodeURIComponent(path)}`,
-      sameOrigin,
+      { ...sameOrigin, headers: { "X-Slate-Server-Content": "true" } },
     );
     if (!response.ok)
       throw new ApiError(response.status, "content_unavailable");
@@ -219,8 +219,9 @@ export const browserApi: BrowserApi = {
       ),
       200,
     ),
-  uploadFiles: async ({ files, ...request }) => {
+  uploadFiles: async ({ files, exactPath, ...request }) => {
     const query = new URLSearchParams(request);
+    if (exactPath) query.set("exactPath", "true");
     const form = new FormData();
     for (const file of files) form.append("files", file);
     const response = await networkFetch(

@@ -428,6 +428,31 @@ export async function listStaleMutationClaims(
   );
 }
 
+export function isSameUpload(
+  left: PendingOperationRecord["upload"],
+  right: PendingOperationRecord["upload"],
+): boolean {
+  if (!left || !right) return left === right;
+  return (
+    left.actor === right.actor &&
+    left.client === right.client &&
+    left.mediaType === right.mediaType &&
+    left.content.length === right.content.length &&
+    left.content.every((byte, index) => byte === right.content[index]) &&
+    (left.files?.length ?? 0) === (right.files?.length ?? 0) &&
+    (left.files ?? []).every((file, index) => {
+      const other = right.files?.[index];
+      return (
+        other &&
+        file.path === other.path &&
+        file.mediaType === other.mediaType &&
+        file.content.length === other.content.length &&
+        file.content.every((byte, offset) => byte === other.content[offset])
+      );
+    })
+  );
+}
+
 export function isSamePendingOperation(
   left: PendingOperationRecord,
   right: PendingOperationRecord | undefined,
@@ -442,15 +467,7 @@ export function isSamePendingOperation(
       right.createFile?.client === left.createFile?.client &&
       right.createDirectory?.actor === left.createDirectory?.actor &&
       right.createDirectory?.client === left.createDirectory?.client &&
-      right.upload?.actor === left.upload?.actor &&
-      right.upload?.client === left.upload?.client &&
-      right.upload?.mediaType === left.upload?.mediaType &&
-      (right.upload?.content.length ?? 0) ===
-        (left.upload?.content.length ?? 0) &&
-      (!left.upload ||
-        left.upload.content.every(
-          (byte, index) => byte === right.upload?.content[index],
-        )) &&
+      isSameUpload(left.upload, right.upload) &&
       right.createdAt === left.createdAt &&
       (right.autoMerge === true) === (left.autoMerge === true) &&
       right.confirmationRequired === left.confirmationRequired,

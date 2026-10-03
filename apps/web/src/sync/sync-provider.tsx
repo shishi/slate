@@ -636,43 +636,89 @@ export class BrowserSyncTransport implements SyncTransport {
   ): Promise<SaveResult> {
     let result: OperationResult;
     try {
-      result = operation.upload
-        ? ((await this.api.uploadFile?.({
+      result = operation.upload?.files
+        ? ((await this.api.uploadFiles?.({
             operationId: operation.operationId,
             actor: operation.upload.actor,
             client: operation.upload.client,
-            path: operation.path,
-            exactPath: "true",
-            content: new Blob([
-              Uint8Array.from(operation.upload.content).buffer,
-            ]),
+            parentPath: operation.path.split("/").slice(0, -1).join("/"),
+            exactPath: true,
+            files: operation.upload.files.map(
+              (file) =>
+                new File(
+                  [Uint8Array.from(file.content).buffer],
+                  file.path.split("/").at(-1) ?? "",
+                  { type: file.mediaType },
+                ),
+            ),
           })) as OperationResult)
-        : operation.createDirectory
-          ? await this.api.createDirectory({
+        : operation.upload
+          ? ((await this.api.uploadFile?.({
               operationId: operation.operationId,
-              ...operation.createDirectory,
+              actor: operation.upload.actor,
+              client: operation.upload.client,
               path: operation.path,
-            })
-          : operation.createFile
-            ? await this.api.createFile({
+              exactPath: "true",
+              content: new Blob([
+                Uint8Array.from(operation.upload.content).buffer,
+              ]),
+            })) as OperationResult)
+          : operation.createDirectory
+            ? await this.api.createDirectory({
                 operationId: operation.operationId,
-                ...operation.createFile,
+                ...operation.createDirectory,
                 path: operation.path,
-                content: operation.content,
               })
-            : await this.api.saveText({
-                operationId: operation.operationId,
-                actor: "user",
-                client: "slate-web",
-                path: operation.path,
-                baseRevision: operation.baseRevision,
-                content: operation.content,
-                ...(operation.autoMerge !== undefined
-                  ? { autoMerge: operation.autoMerge }
-                  : {}),
-              });
+            : operation.createFile
+              ? await this.api.createFile({
+                  operationId: operation.operationId,
+                  ...operation.createFile,
+                  path: operation.path,
+                  content: operation.content,
+                })
+              : await this.api.saveText({
+                  operationId: operation.operationId,
+                  actor: "user",
+                  client: "slate-web",
+                  path: operation.path,
+                  baseRevision: operation.baseRevision,
+                  content: operation.content,
+                  ...(operation.autoMerge !== undefined
+                    ? { autoMerge: operation.autoMerge }
+                    : {}),
+                });
     } catch (error) {
       if (!isConflict(error)) return transportFailure(error);
+      if (operation.upload?.files) {
+        const files: Extract<
+          SaveResult,
+          { status: "upload_conflicts" }
+        >["files"] = [];
+        try {
+          for (const file of operation.upload.files) {
+            try {
+              const server = await this.api.readFile(file.path);
+              const serverBytes = await this.api.readFileBytes?.(file.path);
+              if (!serverBytes) return { status: "failed", kind: "protocol" };
+              files.push({
+                path: file.path,
+                serverBytes,
+                serverRevision: await sha256Digest(serverBytes),
+                serverMediaType:
+                  server.kind === "binary" ? server.mediaType : "text/plain",
+                serverUpdatedAt: server.updatedAt,
+              });
+            } catch (readError) {
+              if (!(readError instanceof ApiError && readError.status === 404))
+                throw readError;
+              files.push({ path: file.path });
+            }
+          }
+          return { status: "upload_conflicts", files };
+        } catch (readError) {
+          return transportFailure(readError);
+        }
+      }
       if (operation.upload) {
         try {
           const server = await this.api.readFile(operation.path);
@@ -724,6 +770,26 @@ export class BrowserSyncTransport implements SyncTransport {
         return transportFailure(readError);
       }
     }
+    if (operation.upload?.files) {
+      const first = result.uploadedEntries?.[0];
+      if (
+        !first ||
+        result.operationId !== operation.operationId ||
+        result.kind !== "batch_upload" ||
+        result.uploadedEntries?.length !== operation.upload.files.length ||
+        !operation.upload.files.every(
+          (file, index) =>
+            result.uploadedEntries?.[index]?.path === file.path &&
+            Boolean(result.uploadedEntries[index].revision),
+        )
+      )
+        return { status: "failed", kind: "protocol" };
+      return {
+        status: "saved",
+        revision: first.revision,
+        uploadedEntries: result.uploadedEntries,
+      };
+    }
     if (
       result.operationId !== operation.operationId ||
       result.kind !==
@@ -758,8 +824,9 @@ async function protectedReplicaPaths(
 ): Promise<Set<string>> {
   const protectedPaths = new Set([
     ...(await database.getAll("drafts")).map((draft) => draft.path),
-    ...(await database.getAll("pendingOperations")).map(
-      (operation) => operation.path,
+    ...(await database.getAll("pendingOperations")).flatMap(
+      (operation) =>
+        operation.upload?.files?.map((file) => file.path) ?? [operation.path],
     ),
     ...(await database.getAll("conflicts")).map((conflict) => conflict.path),
   ]);
@@ -965,7 +1032,10 @@ async function createMoveIntent(
   });
   const hasUnsyncedWork = [
     ...drafts.map((record) => record.path),
-    ...pendingOperations.map((record) => record.path),
+    ...pendingOperations.flatMap(
+      (record) =>
+        record.upload?.files?.map((file) => file.path) ?? [record.path],
+    ),
     ...conflicts.map((record) => record.path),
     ...claims.flatMap((claim) => [claim.requestedPath, claim.effectivePath]),
   ].some((path) =>
@@ -1523,14 +1593,24 @@ export function createOfflineApi(
   const readDurableEditingFile = async (path: string) => {
     const draft = await database.get("drafts", path);
     const pending = (await database.getAll("pendingOperations"))
-      .filter((operation) => operation.path === path)
+      .filter(
+        (operation) =>
+          operation.path === path ||
+          operation.upload?.files?.some((file) => file.path === path),
+      )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
     if (pending?.upload)
       return {
         kind: "binary" as const,
         revision: pending.baseRevision,
-        size: pending.upload.content.byteLength,
-        mediaType: pending.upload.mediaType,
+        size: (
+          pending.upload.files?.find((file) => file.path === path) ??
+          pending.upload
+        ).content.byteLength,
+        mediaType: (
+          pending.upload.files?.find((file) => file.path === path) ??
+          pending.upload
+        ).mediaType,
       };
     const binaryConflict = (await database.getAll("conflicts")).find(
       (conflict) => conflict.path === path && conflict.upload,
@@ -1598,32 +1678,34 @@ export function createOfflineApi(
     upload?: NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>,
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
-    const segments = request.path.split("/");
-    if (
-      segments.some(
-        (segment) =>
-          !segment ||
-          segment === "." ||
-          segment === ".." ||
-          /[. ]$/.test(segment) ||
-          /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(segment),
-      ) ||
-      /[\\<>:"|?*]/.test(request.path) ||
-      [...request.path].some(
-        (character) =>
-          character.charCodeAt(0) <= 0x1f || character.charCodeAt(0) === 0x7f,
-      ) ||
-      (!directory &&
-        !upload &&
-        !/\.(md|markdown|html|htm)$/i.test(request.path))
-    )
-      throw new Error("invalid_vault_path");
-    const parent = segments.slice(0, -1).join("/");
-    if (
-      parent &&
-      (await database.get("replica", parent))?.entryType !== "directory"
-    )
-      throw new Error("offline_parent_unavailable");
+    for (const path of upload?.files?.map((file) => file.path) ?? [
+      request.path,
+    ]) {
+      const segments = path.split("/");
+      if (
+        segments.some(
+          (segment) =>
+            !segment ||
+            segment === "." ||
+            segment === ".." ||
+            /[. ]$/.test(segment) ||
+            /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(segment),
+        ) ||
+        /[\\<>:"|?*]/.test(path) ||
+        [...path].some(
+          (character) =>
+            character.charCodeAt(0) <= 0x1f || character.charCodeAt(0) === 0x7f,
+        ) ||
+        (!directory && !upload && !/\.(md|markdown|html|htm)$/i.test(path))
+      )
+        throw new Error("invalid_vault_path");
+      const parent = segments.slice(0, -1).join("/");
+      if (
+        parent &&
+        (await database.get("replica", parent))?.entryType !== "directory"
+      )
+        throw new Error("offline_parent_unavailable");
+    }
     const audit = { actor: request.actor, client: request.client };
     const operation = await engine.enqueue({
       operationId: request.operationId,
@@ -1638,7 +1720,13 @@ export function createOfflineApi(
     });
     return {
       operationId: operation.operationId,
-      kind: upload ? "upload" : directory ? "create_directory" : "create_file",
+      kind: upload?.files
+        ? "batch_upload"
+        : upload
+          ? "upload"
+          : directory
+            ? "create_directory"
+            : "create_file",
       path: operation.path,
       revision: operation.baseRevision,
       ...(directory ? {} : { content: operation.content }),
@@ -1646,6 +1734,19 @@ export function createOfflineApi(
       warnings: [],
       queued: true,
     };
+  };
+  const availableUploadPath = (requested: string, occupied: Set<string>) => {
+    const extension = /\.[^./]+$/.exec(requested)?.[0] ?? "";
+    const stem = extension ? requested.slice(0, -extension.length) : requested;
+    let path = requested;
+    for (
+      let suffix = 2;
+      occupied.has(path.toLocaleLowerCase("en-US"));
+      suffix += 1
+    )
+      path = `${stem}-${suffix}${extension}`;
+    occupied.add(path.toLocaleLowerCase("en-US"));
+    return path;
   };
   return {
     ...remote,
@@ -2004,17 +2105,7 @@ export function createOfflineApi(
                 entry.path.toLocaleLowerCase("en-US"),
               ),
             );
-            const extension = /\.[^./]+$/.exec(request.path)?.[0] ?? "";
-            const stem = extension
-              ? request.path.slice(0, -extension.length)
-              : request.path;
-            let path = request.path;
-            for (
-              let suffix = 2;
-              occupied.has(path.toLocaleLowerCase("en-US"));
-              suffix += 1
-            )
-              path = `${stem}-${suffix}${extension}`;
+            const path = availableUploadPath(request.path, occupied);
             return queueOfflineCreation(
               {
                 operationId: request.operationId,
@@ -2037,6 +2128,43 @@ export function createOfflineApi(
     uploadFiles: uploadFiles
       ? async (request) => {
           await reconcileMutationIntents();
+          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            if (
+              request.files.reduce((size, file) => size + file.size, 0) >
+              50 * 1024 * 1024
+            )
+              throw new Error("file_too_large");
+            const occupied = new Set(
+              (await database.getAll("replica")).map((entry) =>
+                entry.path.toLocaleLowerCase("en-US"),
+              ),
+            );
+            const files = await Promise.all(
+              request.files.map(async (file) => ({
+                path: availableUploadPath(
+                  request.parentPath
+                    ? `${request.parentPath}/${file.name}`
+                    : file.name,
+                  occupied,
+                ),
+                content: new Uint8Array(await file.arrayBuffer()),
+                mediaType: file.type || "application/octet-stream",
+              })),
+            );
+            const first = files[0];
+            if (!first) throw new Error("upload_requires_files");
+            return queueOfflineCreation(
+              { ...request, path: first.path },
+              false,
+              {
+                actor: request.actor,
+                client: request.client,
+                content: first.content,
+                mediaType: first.mediaType,
+                files,
+              },
+            );
+          }
           return uploadFiles(request);
         }
       : undefined,
@@ -2132,7 +2260,12 @@ export function createOfflineApi(
                   operation.createDirectory ||
                   operation.upload,
               )
-              .map((operation) => operation.path),
+              .flatMap(
+                (operation) =>
+                  operation.upload?.files?.map((file) => file.path) ?? [
+                    operation.path,
+                  ],
+              ),
           );
           const remotePaths = new Set(
             nextTree.entries.map((entry) => entry.path),
@@ -2238,14 +2371,23 @@ export function createOfflineApi(
     },
     readFile: async (path) => {
       const upload = (await database.getAll("pendingOperations")).find(
-        (operation) => operation.path === path && operation.upload,
+        (operation) =>
+          operation.upload &&
+          (operation.path === path ||
+            operation.upload.files?.some((file) => file.path === path)),
       );
       if (upload?.upload)
         return {
           kind: "binary",
           revision: upload.baseRevision,
-          size: upload.upload.content.byteLength,
-          mediaType: upload.upload.mediaType,
+          size: (
+            upload.upload.files?.find((file) => file.path === path) ??
+            upload.upload
+          ).content.byteLength,
+          mediaType: (
+            upload.upload.files?.find((file) => file.path === path) ??
+            upload.upload
+          ).mediaType,
         };
       try {
         return await fetchAndCacheCoherently(

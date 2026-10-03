@@ -3355,6 +3355,18 @@
             "required": false,
             "name": "parentPath",
             "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            "required": false,
+            "name": "exactPath",
+            "in": "query"
           }
         ],
         "requestBody": {

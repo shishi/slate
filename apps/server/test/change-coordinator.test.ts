@@ -2115,6 +2115,7 @@ describe("ChangeCoordinator", () => {
       const secondBytes = new Uint8Array([0, 1, 2, 255]);
       const request = {
         operationId: "batch-upload-files",
+        exactPath: true,
         items: [
           { path: "first.txt", content: firstBytes },
           { path: "second.bin", content: secondBytes },
@@ -2137,6 +2138,19 @@ describe("ChangeCoordinator", () => {
         ],
       });
       expect(replay).toEqual({ ...result, replayed: true });
+      await expect(
+        coordinator.uploadFiles({
+          ...request,
+          operationId: "batch-upload-collision",
+          items: [
+            { path: "unwritten.bin", content: firstBytes },
+            { path: "second.bin", content: firstBytes },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: "destination_exists" });
+      await expect(
+        readFile(join(vaultRoot, "unwritten.bin")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
       expect(
         new Uint8Array(await readFile(join(vaultRoot, "first.txt"))),
       ).toEqual(firstBytes);

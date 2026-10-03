@@ -205,7 +205,8 @@ export type BrowserApi = {
     client: string;
     parentPath: string;
     files: File[];
-  }) => Promise<OperationResult>;
+    exactPath?: boolean;
+  }) => Promise<OperationResult & { queued?: boolean }>;
   createDirectory: (
     request: CreateDirectoryRequest,
   ) => Promise<OperationResult & { queued?: boolean }>;
@@ -1206,6 +1207,22 @@ export function App({
   });
 
   const confirmedSave = sync?.state?.confirmedSave;
+  const confirmedUploadBatch = sync?.state?.confirmedUploadBatch;
+  useEffect(() => {
+    if (!confirmedUploadBatch) return;
+    const parentPath =
+      confirmedUploadBatch.paths[0]?.split("/").slice(0, -1).join("/") ?? "";
+    setUndoableOperation({
+      kind: "file",
+      operationId: confirmedUploadBatch.operationId,
+      action: "アップロード",
+      path: `${parentPath || "Vaultルート"} の${confirmedUploadBatch.paths.length}件`,
+      paths: confirmedUploadBatch.paths,
+    });
+    setNotice(
+      `${parentPath ? `${parentPath} に` : "Vaultルートへ"}${confirmedUploadBatch.paths.length}件のファイルをアップロードしました。`,
+    );
+  }, [confirmedUploadBatch]);
   useEffect(() => {
     if (
       !autosave.pendingConfirmation ||
@@ -3606,7 +3623,7 @@ export function App({
                 lastModified: file.lastModified,
               });
         });
-        let result: OperationResult;
+        let result: OperationResult & { queued?: boolean };
         try {
           result = await upload({
             ...audit,
@@ -3641,6 +3658,13 @@ export function App({
           await refreshTree();
         } catch {
           setError("Explorerを更新できませんでした。");
+        }
+        if (result.queued) {
+          setUndoableOperation(null);
+          setNotice(
+            `${portableFiles.length}件のファイルを端末に保持しました。再接続後にアップロードします。`,
+          );
+          return;
         }
         setUndoableOperation({
           kind: "file",
@@ -4826,13 +4850,15 @@ export function App({
             >
               <h2 id="conflict-resolution-title">保存競合の解決</h2>
               <p>
-                {syncConflict?.serverDeleted
-                  ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
-                  : syncConflict?.createFile
-                    ? "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。"
-                    : syncConflict?.upload
-                      ? "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。"
-                      : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
+                {syncConflict?.upload && syncConflict.serverDeleted
+                  ? "一括アップロードを停止しました。ローカル版を保持しています。ダウンロードして別の名前でアップロードできます。"
+                  : syncConflict?.serverDeleted
+                    ? "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。"
+                    : syncConflict?.createFile
+                      ? "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。"
+                      : syncConflict?.upload
+                        ? "添付先に同じ名前のファイルがあります。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。"
+                        : "ローカル編集を保持しています。サーバー版を確認して解決方法を選んでください。"}
               </p>
               {conflictLoading ? <p>サーバーの最新版を取得中</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}

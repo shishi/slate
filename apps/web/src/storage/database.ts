@@ -40,6 +40,7 @@ export type PendingOperationRecord = {
     client: string;
     content: Uint8Array;
     mediaType: string;
+    files?: Array<{ path: string; content: Uint8Array; mediaType: string }>;
   };
   /** Frozen server revision for a save based on an offline-created file. */
   resolvedBaseRevision?: string;

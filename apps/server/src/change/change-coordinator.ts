@@ -233,6 +233,7 @@ export type BatchUploadItem = {
 
 export type BatchUploadInput = AuditInput & {
   items: BatchUploadItem[];
+  exactPath?: boolean;
 };
 
 export type CreateDirectoryInput = AuditInput & { path: string };
@@ -602,6 +603,7 @@ function requestFingerprint(request: MutationRequest): string {
           input.items.map((item) => [item.path, hashBytes(item.content)]),
         ),
       ]);
+      if (input.exactPath === true) fields.push(["exactPath", "boolean", true]);
       break;
     case "create_directory":
       fields.push(["path", "string", input.path]);
@@ -2359,6 +2361,26 @@ export class ChangeCoordinator {
     if (input.items.length === 0) {
       throw new ChangeError("invalid_vault_path");
     }
+    if (input.exactPath) {
+      const requested = new Set<string>();
+      for (const item of input.items) {
+        const path = validateMutationPath(item.path);
+        const parentPath = dirname(path) === "." ? "" : dirname(path);
+        const parent = parentPath
+          ? await this.resolveExisting(parentPath)
+          : await this.resolveVaultRoot();
+        const name = basename(path).toLocaleLowerCase("en-US");
+        const foldedPath = path.toLocaleLowerCase("en-US");
+        if (
+          requested.has(foldedPath) ||
+          (await readdir(parent)).some(
+            (entry) => entry.toLocaleLowerCase("en-US") === name,
+          )
+        )
+          throw new ChangeError("destination_exists");
+        requested.add(foldedPath);
+      }
+    }
     const childOperationIds = input.items.map(
       (_, index) => `${input.operationId}:upload:${index}`,
     );
@@ -2403,6 +2425,7 @@ export class ChangeCoordinator {
             path: item.path,
             content: item.content,
             deduplicate: false,
+            exactPath: input.exactPath,
           },
           input.operationId,
         );

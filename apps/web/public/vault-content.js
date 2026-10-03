@@ -41,7 +41,10 @@ async function cachedVaultContent(path, request) {
           transaction.objectStore("conflicts").get(replica.uploadOperationId),
         ),
       ]);
-      bytes = pending?.upload.content ?? conflict?.upload.content;
+      const upload = pending?.upload ?? conflict?.upload;
+      bytes = upload?.files
+        ? upload.files.find((file) => file.path === path)?.content
+        : upload?.content;
     }
   } finally {
     database.close();
@@ -141,6 +144,7 @@ self.addEventListener("fetch", (event) => {
   if (
     url.origin !== self.location.origin ||
     url.pathname !== "/api/v1/content" ||
+    event.request.headers.get("X-Slate-Server-Content") === "true" ||
     !["GET", "HEAD"].includes(event.request.method)
   )
     return;

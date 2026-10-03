@@ -226,6 +226,158 @@ describe("createOfflineApi", () => {
     },
   );
 
+  test.each([false, true])(
+    "retains an offline Explorer upload batch through reload and conflict=%s",
+    async (collision) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const first = new Uint8Array([0, 255, 1]);
+      const second = new Uint8Array([254, 2, 128]);
+      const server = new Uint8Array([7, 8, 9]);
+      let online = false;
+      const uploadFiles = vi.fn(
+        async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(request).toMatchObject({
+            operationId: "offline-batch",
+            exactPath: true,
+            parentPath: "",
+          });
+          expect(
+            await Promise.all(
+              request.files.map(async (file) => [
+                ...new Uint8Array(await file.arrayBuffer()),
+              ]),
+            ),
+          ).toEqual([[...first], [...second]]);
+          if (collision) throw new ApiError(409, "destination_exists");
+          return {
+            operationId: request.operationId,
+            kind: "batch_upload",
+            path: "batch-first.bin",
+            replayed: false,
+            warnings: [],
+            uploadedEntries: [
+              { path: "batch-first.bin", revision: "first-revision" },
+              { path: "batch-second.bin", revision: "second-revision" },
+            ],
+          };
+        },
+      );
+      const remote = {
+        getTree: async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return { entries: [] };
+        },
+        uploadFiles,
+        readFile: async (path: string) => {
+          if (path !== "batch-second.bin")
+            throw new ApiError(404, "vault_path_not_found");
+          return {
+            kind: "binary",
+            revision: "existing",
+            size: server.length,
+            mediaType: "application/octet-stream",
+          };
+        },
+        readFileBytes: async () => server,
+      } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect(
+        await api.uploadFiles?.({
+          operationId: "offline-batch",
+          actor: "user",
+          client: "slate-web",
+          parentPath: "",
+          files: [
+            new File([first], "batch-first.bin"),
+            new File([second], "batch-second.bin"),
+          ],
+        }),
+      ).toMatchObject({ kind: "batch_upload", queued: true });
+      expect(await database.count("pendingOperations")).toBe(1);
+      expect(uploadFiles).not.toHaveBeenCalled();
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.clear();
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      await engine.initialize();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      for (const [path, bytes] of [
+        ["batch-first.bin", first],
+        ["batch-second.bin", second],
+      ] as const) {
+        expect((await api.getTree()).entries).toContainEqual(
+          expect.objectContaining({ path }),
+        );
+        expect(await api.readEditingFile?.(path)).toMatchObject({
+          kind: "binary",
+          size: bytes.length,
+        });
+        expect(await vault.read(path)).toEqual(bytes);
+      }
+      online = true;
+      await engine.synchronize();
+      expect(uploadFiles).toHaveBeenCalledOnce();
+      expect(await database.count("pendingOperations")).toBe(0);
+      if (collision) {
+        expect(engine.state.conflicts).toHaveLength(2);
+        const missing = engine.state.conflicts.find(
+          (conflict) => conflict.path === "batch-first.bin",
+        );
+        const existing = engine.state.conflicts.find(
+          (conflict) => conflict.path === "batch-second.bin",
+        );
+        expect(missing).toMatchObject({
+          serverDeleted: true,
+          upload: { content: first },
+        });
+        expect(existing).toMatchObject({
+          serverBytes: server,
+          upload: { content: second },
+        });
+        await engine.resolveConflict("offline-batch:upload:1", "server");
+        expect(await vault.read("batch-second.bin")).toEqual(server);
+        expect(await vault.read("batch-first.bin")).toEqual(first);
+      } else {
+        expect(await database.get("replica", "batch-first.bin")).toMatchObject({
+          synced: true,
+          revision: "first-revision",
+        });
+        expect(await database.get("replica", "batch-second.bin")).toMatchObject(
+          { synced: true, revision: "second-revision" },
+        );
+      }
+    },
+  );
+
   test("recovers interrupted offline creation claims into visible file and directory entries", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

@@ -83,6 +83,7 @@ const batchUploadRequest = z
   .object({
     ...audit,
     parentPath: z.string().optional(),
+    exactPath: z.enum(["true", "false"]).optional(),
   })
   .openapi("BatchUploadRequest");
 const multipartFile = z.file().openapi({ type: "string", format: "binary" });
@@ -861,7 +862,7 @@ export function registerOperationRoutes(
     );
   });
   app.openapi(batchUploadRoute, async (context) => {
-    const { parentPath = "", ...input } = context.req.valid("query");
+    const { parentPath = "", exactPath, ...input } = context.req.valid("query");
     const validated = context.req.valid("form");
     const files = Array.isArray(validated.files)
       ? validated.files
@@ -873,7 +874,7 @@ export function registerOperationRoutes(
       })),
     );
     return handle(context, coordinator, (service) =>
-      service.uploadFiles({ ...input, items }),
+      service.uploadFiles({ ...input, items, exactPath: exactPath === "true" }),
     );
   });
   app.openapi(createDirectoryRoute, (context) =>

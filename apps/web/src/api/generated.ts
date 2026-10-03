@@ -1073,7 +1073,16 @@ export type PostApiV1OperationsUploadBatchParams = {
    */
   client: string;
   parentPath?: string;
+  exactPath?: PostApiV1OperationsUploadBatchExactPath;
 };
+
+export type PostApiV1OperationsUploadBatchExactPath =
+  (typeof PostApiV1OperationsUploadBatchExactPath)[keyof typeof PostApiV1OperationsUploadBatchExactPath];
+
+export const PostApiV1OperationsUploadBatchExactPath = {
+  true: "true",
+  false: "false",
+} as const;
 
 export type PostApiV1OperationsUploadBatchBody = {
   /** @minItems 1 */
