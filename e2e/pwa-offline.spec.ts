@@ -37,6 +37,13 @@ test("erases device Vault data offline and only replicates after explicit resume
     await editor.fill("<p>unsynced private content</p>");
     await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
     await page.evaluate(async () => {
+      const shares = await caches.open("slate-shared-attachments");
+      await shares.put(
+        "/__slate-shares/erase-test/0",
+        new Response("private shared file", {
+          headers: { "X-Slate-File-Name": "private.txt" },
+        }),
+      );
       localStorage.setItem("unrelated-preference", "keep");
       const database = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = indexedDB.open("slate-local-vault", 1);
@@ -117,6 +124,7 @@ test("erases device Vault data offline and only replicates after explicit resume
         const names: string[] = [];
         for await (const name of root.keys()) names.push(name);
         return {
+          sharedFiles: await caches.has("slate-shared-attachments"),
           opfs: names,
           vaultDatabases: (await indexedDB.databases()).filter(
             (db) => db.name === "slate" || db.name === "slate-local-vault",
@@ -127,6 +135,7 @@ test("erases device Vault data offline and only replicates after explicit resume
         };
       });
     expect(await readStorage()).toEqual({
+      sharedFiles: false,
       opfs: [],
       vaultDatabases: [],
       workspace: null,

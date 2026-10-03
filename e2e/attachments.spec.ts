@@ -2,6 +2,114 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("receives shared files, retains them offline and retries failed attachments", async ({
+  page,
+  context,
+}) => {
+  await page.goto("/");
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await page.evaluate(() => {
+    const form = document.createElement("form");
+    form.action = "/share-target";
+    form.method = "POST";
+    form.enctype = "multipart/form-data";
+    const input = document.createElement("input");
+    input.type = "file";
+    input.name = "files";
+    input.multiple = true;
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File(["first share"], "shared-first.txt", { type: "text/plain" }),
+    );
+    transfer.items.add(
+      new File([new Uint8Array([0, 255, 1])], "shared-second.bin", {
+        type: "application/octet-stream",
+      }),
+    );
+    input.files = transfer.files;
+    form.append(input);
+    document.body.append(form);
+    form.submit();
+  });
+  const inbox = page.getByRole("region", {
+    name: "共有されたファイル",
+    exact: true,
+  });
+  await expect(inbox).toContainText("shared-first.txt");
+  await expect(inbox).toContainText("shared-second.bin");
+  await context.setOffline(true);
+  await page.reload();
+  await expect(inbox).toContainText("shared-second.bin");
+  await expect(
+    inbox.getByRole("button", { name: "この文書の末尾に添付" }),
+  ).toBeDisabled();
+  await context.setOffline(false);
+  await page
+    .getByRole("treeitem", { name: "attachment.md", exact: true })
+    .press("Enter");
+  await page.route("**/api/v1/operations/upload?*", async (route) => {
+    if (
+      new URL(route.request().url()).searchParams
+        .get("path")
+        ?.endsWith("shared-second.bin")
+    )
+      await route.abort();
+    else await route.continue();
+  });
+  await inbox.getByRole("button", { name: "この文書の末尾に添付" }).click();
+  await expect(inbox).not.toContainText("shared-first.txt");
+  await expect(inbox).toContainText("shared-second.bin");
+  await expect(inbox).toContainText("添付できなかったファイルは保持しています");
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  await expect(editor).toContainText(
+    "[shared-first.txt](_assets/shared-first.txt)",
+  );
+  await page.unroute("**/api/v1/operations/upload?*");
+  const other = await context.newPage();
+  await other.goto("/");
+  await other
+    .getByRole("treeitem", { name: "note.md", exact: true })
+    .press("Enter");
+  const otherInbox = other.getByRole("region", {
+    name: "共有されたファイル",
+    exact: true,
+  });
+  await expect(otherInbox).toContainText("shared-second.bin");
+  let releaseUpload!: () => void;
+  let uploadStarted!: () => void;
+  const held = new Promise<void>((resolve) => {
+    releaseUpload = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    uploadStarted = resolve;
+  });
+  await page.route("**/api/v1/operations/upload?*", async (route) => {
+    uploadStarted();
+    await held;
+    await route.continue();
+  });
+  await inbox.getByRole("button", { name: "この文書の末尾に添付" }).click();
+  await started;
+  await otherInbox
+    .getByRole("button", { name: "この文書の末尾に添付" })
+    .click();
+  releaseUpload();
+  await expect(inbox).toHaveCount(0);
+  await expect(otherInbox).toHaveCount(0);
+  await expect(
+    other.getByRole("textbox", { name: "ソースエディター" }),
+  ).not.toContainText("shared-second.bin");
+  await other.close();
+  await expect(editor).toContainText(
+    "[shared-second.bin](_assets/shared-second.bin)",
+  );
+  expect(
+    await readFile(
+      resolve(process.cwd(), "data/e2e-vault/_assets/shared-second.bin"),
+    ),
+  ).toEqual(Buffer.from([0, 255, 1]));
+});
+
 test("uses shared nested attachment settings for picker, drop, and paste while retaining reuse and numbering", async ({
   page,
 }) => {

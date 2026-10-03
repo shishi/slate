@@ -39,15 +39,11 @@ const available = [
 ] as const;
 
 const planned = [
-  "link maintenance",
-  "symlink entries",
   "asset management and attachments",
-  "regular-expression replace",
   "backup and safe migration",
   "vault-wide property type registry",
   "bulk property conversion",
   "HTML Run isolation",
-  "advanced PDF viewer",
   "full offline mutations",
   "multi-device merge",
   "Remote MCP",
@@ -80,6 +76,8 @@ const unsupported = [
 ] as const;
 
 const availableWithLimitations = [
+  "symlink metadata",
+  "external link repair",
   "HTML site Safe Preview",
   "single-writer tab coordination",
   "timestamp repair",

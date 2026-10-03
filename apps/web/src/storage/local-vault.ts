@@ -204,6 +204,8 @@ export async function createLocalVault(
 }
 
 export async function eraseLocalVault(): Promise<void> {
+  if (typeof caches !== "undefined")
+    await caches.delete("slate-shared-attachments");
   if (typeof navigator.storage?.getDirectory === "function") {
     const root = (await navigator.storage.getDirectory()) as DirectoryHandle;
     for await (const [name] of root.entries()) {

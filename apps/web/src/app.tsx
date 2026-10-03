@@ -105,6 +105,7 @@ import {
   sourceOffsetAtPreviewTop,
 } from "./features/workspace/markdown-scroll-sync";
 import { SaveState } from "./features/workspace/save-state";
+import { SharedAttachments } from "./features/workspace/shared-attachments";
 import {
   SourceEditor,
   type SourceNavigation,
@@ -4085,6 +4086,21 @@ export function App({
           ) : null}
         </div>
       </header>
+      <SharedAttachments
+        canAttach={Boolean(
+          document && !document.readOnly && documentEditable && api.uploadFile,
+        )}
+        onAttach={async (file) => {
+          const markup = await uploadAttachments([file]);
+          const current = currentDocumentRef.current;
+          if (!current || current.readOnly || !canEditDocumentRef.current())
+            throw new Error("attachment_document_changed");
+          updateDocumentValue(
+            `${current.value}${current.value.endsWith("\n") ? "" : "\n"}${markup}\n`,
+          );
+          await sync?.flushDrafts();
+        }}
+      />
       {linkRepairOpen &&
       api.findLinkRepairs &&
       api.previewLinkRepair &&

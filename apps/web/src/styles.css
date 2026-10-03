@@ -54,6 +54,17 @@ select:focus-visible,
   min-height: 100vh;
 }
 
+.shared-attachments {
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.shared-attachments ul {
+  max-height: 8rem;
+  overflow: auto;
+}
+
 .app-header {
   display: flex;
   align-items: center;

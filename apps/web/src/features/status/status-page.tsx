@@ -98,7 +98,8 @@ const available: readonly Capability[] = [
   },
   {
     label: "image/PDF standalone viewing",
-    description: "画像と PDF の単独表示",
+    description:
+      "画像と PDF の単独表示。PDF のページ移動、サムネイル、拡大縮小、文字選択、文書内検索に対応。OCR は行わない",
   },
   { label: "document TOC", description: "Markdown と HTML の文書内目次" },
   {
@@ -137,7 +138,7 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "symlink metadata",
     description:
-      "リンク先を辿らず、リンク自体をツリー・情報タブで表示し、情報だけ端末へ複製。オフライン再読込にも対応。リンク自体の改名とTrashは未実装",
+      "リンク先を辿らず、リンク自体をツリー・情報タブで表示し、情報だけ端末へ複製。オフライン再読込にも対応。オンラインでリンク自体を改名・Trash・復元・Undo",
   },
   {
     label: "external link repair",
@@ -203,12 +204,12 @@ const availableWithLimitations: readonly Capability[] = [
   {
     label: "full-text bigram search",
     description:
-      "AND・フレーズ・4種類の絞り込み、RE2ソース検索と現在ファイルの候補選択・差分付き置換。検索は最大100件、置換候補は最大100,000件。置換はオンラインで未同期編集と競合がない場合だけ適用",
+      "AND・フレーズ・4種類の絞り込み、RE2ソース検索と現在ファイル・Vault全体の候補選択・差分付き置換。検索は最大100件、置換候補は最大100,000件。置換はオンラインで未同期編集と競合がない場合だけ適用",
   },
   {
     label: "online attachments",
     description:
-      "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。オフラインと OS 共有は未対応",
+      "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、重複排除に対応。対応 PWA の OS 共有を受信し、選択文書へ添付。オフラインでの添付は未対応",
   },
   {
     label: "orphan asset detection",
@@ -249,16 +250,8 @@ const availableWithLimitations: readonly Capability[] = [
 
 const planned: readonly Capability[] = [
   {
-    label: "symlink entries",
-    description: "リンク先を辿らないシンボリックリンク自体の名前変更とTrash",
-  },
-  {
     label: "asset management and attachments",
-    description: "OS共有、オフライン添付",
-  },
-  {
-    label: "regular-expression replace",
-    description: "Vault全体のRE2置換候補選択、差分確認、原子的な一括適用",
+    description: "オフライン添付",
   },
   {
     label: "backup and safe migration",
@@ -273,10 +266,6 @@ const planned: readonly Capability[] = [
     description: "属性値の型を確認付きで一括変換",
   },
   { label: "HTML Run isolation", description: "HTML Run の隔離実行" },
-  {
-    label: "advanced PDF viewer",
-    description: "PDFのページ移動、thumbnail、拡大縮小、本文検索と選択",
-  },
   {
     label: "full offline mutations",
     description: "オフラインでの構造変更と添付",

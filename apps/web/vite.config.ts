@@ -89,6 +89,12 @@ export default defineConfig({
         display: "standalone",
         background_color: "#17191d",
         theme_color: "#17191d",
+        share_target: {
+          action: "/share-target",
+          method: "POST",
+          enctype: "multipart/form-data",
+          params: { files: [{ name: "files", accept: ["*/*"] }] },
+        },
         icons: [
           {
             src: "/icon.svg",
@@ -99,6 +105,7 @@ export default defineConfig({
         ],
       },
       workbox: {
+        importScripts: ["/share-target.js"],
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         navigateFallback: "index.html",
