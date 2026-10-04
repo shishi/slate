@@ -1039,6 +1039,24 @@ export interface ReadinessErrorResponse {
   code: ReadinessErrorResponseCode;
 }
 
+export type McpActivityResponseEntriesItem = {
+  id: number;
+  occurredAt: string;
+  client: string;
+  /** @nullable */
+  operationId?: string | null;
+  tool: string;
+  target: string;
+  success: boolean;
+  /** @nullable */
+  revision?: string | null;
+};
+
+export interface McpActivityResponse {
+  entries: McpActivityResponseEntriesItem[];
+  nextCursor?: number;
+}
+
 export type GetApiV1SearchParams = {
   /**
    * @minLength 1
@@ -1222,6 +1240,21 @@ export type GetApiV1RevisionsContent500 = {
 };
 
 export type GetApiV1RevisionsContent503 = {
+  code: string;
+};
+
+export type GetApiV1ActivityParams = {
+  /**
+   * @exclusiveMinimum 0
+   */
+  beforeId?: number;
+};
+
+export type GetApiV1Activity400 = {
+  code: string;
+};
+
+export type GetApiV1Activity503 = {
   code: string;
 };
 
@@ -4514,4 +4547,69 @@ export const getReadyz = async (
     status: res.status,
     headers: res.headers,
   } as getReadyzResponse;
+};
+
+export type getApiV1ActivityResponse200 = {
+  data: McpActivityResponse;
+  status: 200;
+};
+
+export type getApiV1ActivityResponse400 = {
+  data: GetApiV1Activity400;
+  status: 400;
+};
+
+export type getApiV1ActivityResponse503 = {
+  data: GetApiV1Activity503;
+  status: 503;
+};
+
+export type getApiV1ActivityResponseSuccess = getApiV1ActivityResponse200 & {
+  headers: Headers;
+};
+export type getApiV1ActivityResponseError = (
+  | getApiV1ActivityResponse400
+  | getApiV1ActivityResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1ActivityResponse =
+  | getApiV1ActivityResponseSuccess
+  | getApiV1ActivityResponseError;
+
+export const getGetApiV1ActivityUrl = (params?: GetApiV1ActivityParams) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/activity?${stringifiedParams}`
+    : `/api/v1/activity`;
+};
+
+export const getApiV1Activity = async (
+  params?: GetApiV1ActivityParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1ActivityResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1ActivityUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1ActivityResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1ActivityResponse;
 };

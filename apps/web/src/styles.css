@@ -1569,6 +1569,37 @@ select:focus-visible,
   overflow-wrap: anywhere;
 }
 
+.activity-dialog {
+  width: min(80rem, calc(100vw - 2rem));
+  max-block-size: calc(100dvh - 2rem);
+  overflow: auto;
+}
+
+.activity-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.activity-table {
+  overflow-x: auto;
+}
+
+.activity-table table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.activity-table th,
+.activity-table td {
+  padding: 0.5rem;
+  border-block-end: 1px solid var(--border);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
 .asset-settings-dialog > *,
 .asset-settings-dialog input {
   min-inline-size: 0;

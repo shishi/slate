@@ -169,6 +169,43 @@ function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
   };
 }
 
+test("shows MCP activity and pages through retained metadata", async () => {
+  const getActivity = vi.fn(async (beforeId?: number) => ({
+    entries: [
+      {
+        id: beforeId ? 1 : 2,
+        occurredAt: "2026-10-04T00:00:00Z",
+        client: "test-agent",
+        operationId: beforeId ? "older-edit" : "latest-edit",
+        tool: "save_text",
+        target: beforeId ? "old.html" : "new.html",
+        success: !beforeId,
+        revision: "file-revision",
+      },
+    ],
+    ...(beforeId ? {} : { nextCursor: 2 }),
+  }));
+  render(<App api={createApi({ getActivity })} />);
+  await settleEffects();
+  fireEvent.click(screen.getByRole("button", { name: "アクティビティ" }));
+  await settleEffects();
+  const dialog = screen.getByRole("dialog", { name: "アクティビティ" });
+  expect(within(dialog).getByText("latest-edit")).toBeVisible();
+  expect(within(dialog).getByText("成功")).toBeVisible();
+  expect(within(dialog).getByText("test-agent")).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("button", { name: "古い記録" }));
+  await settleEffects();
+  expect(getActivity).toHaveBeenLastCalledWith(2);
+  expect(within(dialog).getByText("older-edit")).toBeVisible();
+  expect(within(dialog).getByText("失敗")).toBeVisible();
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "最新の記録を更新" }),
+  );
+  await settleEffects();
+  expect(getActivity).toHaveBeenLastCalledWith(undefined);
+  expect(within(dialog).getByText("latest-edit")).toBeVisible();
+});
+
 async function settleEffects() {
   await act(async () => {
     await Promise.resolve();

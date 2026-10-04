@@ -1,4 +1,24 @@
 export const ja = {
+  activity: {
+    title: "アクティビティ",
+    scope:
+      "MCPの操作記録を新しい順に表示します。本文は記録せず、最大90日かつ10,000件を保持します。",
+    refresh: "最新の記録を更新",
+    loading: "記録を読み込み中…",
+    failed: "アクティビティを読み込めませんでした。接続後に更新してください。",
+    empty: "保持している記録はありません。",
+    date: "日時",
+    client: "クライアント",
+    tool: "操作",
+    target: "対象",
+    result: "結果",
+    operation: "操作ID",
+    revision: "生成リビジョン",
+    success: "成功",
+    failure: "失敗",
+    newer: "新しい記録",
+    older: "古い記録",
+  },
   common: {
     close: "閉じる",
     cancel: "キャンセル",

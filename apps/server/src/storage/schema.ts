@@ -1,4 +1,4 @@
-export const LEDGER_SCHEMA_VERSION = 3;
+export const LEDGER_SCHEMA_VERSION = 4;
 
 export const LEDGER_SCHEMA = `
 CREATE TABLE IF NOT EXISTS operations (
@@ -72,4 +72,17 @@ CREATE TABLE IF NOT EXISTS property_types (
   key TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('text', 'number', 'boolean', 'date', 'datetime', 'link', 'list'))
 );
+
+CREATE TABLE IF NOT EXISTS mcp_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  occurred_at TEXT NOT NULL,
+  client TEXT NOT NULL,
+  operation_id TEXT,
+  tool TEXT NOT NULL,
+  target TEXT NOT NULL,
+  success INTEGER NOT NULL CHECK (success IN (0, 1)),
+  revision TEXT
+);
+
+CREATE INDEX IF NOT EXISTS mcp_audit_occurred_at ON mcp_audit(occurred_at);
 `;

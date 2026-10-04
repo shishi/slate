@@ -1,0 +1,389 @@
+import type { OpenAPIHono } from "@hono/zod-openapi";
+import {
+  createMcpHandler,
+  McpServer,
+  ResourceTemplate,
+} from "@modelcontextprotocol/server";
+import { parseDocument } from "yaml";
+import { z } from "zod";
+import { splitFrontmatter } from "../../../shared/frontmatter";
+import { hasMarkdownExtension } from "../../../shared/markdown-path";
+import {
+  type ChangeCoordinator,
+  ChangeError,
+} from "./change/change-coordinator";
+import type { ServerConfig } from "./config";
+import { VaultError } from "./domain/errors";
+import { validateVaultPath } from "./domain/path-policy";
+import type { Ledger } from "./storage/ledger";
+import { isExcludedVaultEntry, type VaultReader } from "./vault/vault-reader";
+import type { VaultScanner } from "./vault/vault-scanner";
+
+export function registerMcpRoutes(
+  app: OpenAPIHono,
+  config: ServerConfig,
+  reader: VaultReader,
+  scanner: VaultScanner,
+  ledger?: Ledger,
+  coordinator?: ChangeCoordinator,
+): void {
+  const origin = new URL(config.allowedOrigin);
+  if (
+    origin.protocol !== "https:" ||
+    !origin.hostname.endsWith(".ts.net") ||
+    !ledger ||
+    !coordinator
+  )
+    return;
+  const pathSchema = z.string().min(1);
+  const publishedPath = (path: string) => {
+    validateVaultPath(path);
+    if (path.split("/").some(isExcludedVaultEntry))
+      throw new Error("vault_path_not_found");
+  };
+  const published = async (path: string) => {
+    publishedPath(path);
+    if (
+      !(await reader.listTree()).some(
+        (entry) => entry.path === path && entry.type !== "directory",
+      )
+    )
+      throw new Error("vault_path_not_found");
+  };
+  const read = async (path: string, includeBinary = false) => {
+    await published(path);
+    const file = await reader.read(path);
+    if (
+      !includeBinary ||
+      file.kind !== "binary" ||
+      file.size > 50 * 1024 * 1024
+    )
+      return file;
+    const opened = await reader.openContent(path);
+    try {
+      if (opened.size > 50 * 1024 * 1024)
+        return { ...file, size: opened.size, revision: opened.revision };
+      const bytes = await new Response(opened.stream()).arrayBuffer();
+      return {
+        ...file,
+        revision: opened.revision,
+        size: bytes.byteLength,
+        contentBase64: Buffer.from(bytes).toString("base64"),
+      };
+    } finally {
+      await opened.close();
+    }
+  };
+  const api = async (route: string, query: Record<string, string> = {}) => {
+    const response = await app.request(
+      `${route}?${new URLSearchParams(query)}`,
+    );
+    const body = await response.json();
+    if (!response.ok)
+      throw new Error(
+        typeof body.code === "string" ? body.code : "mcp_request_failed",
+      );
+    return body;
+  };
+  const handler = createMcpHandler(({ requestInfo }) => {
+    const server = new McpServer({ name: "slate", version: config.version });
+    const audit = async <T>(
+      tool: string,
+      target: string,
+      operation: () => Promise<T>,
+      operationId?: string,
+      client?: string,
+    ): Promise<T> => {
+      const identity =
+        client ??
+        server.server.getClientVersion()?.name ??
+        requestInfo?.headers.get("User-Agent") ??
+        "mcp";
+      try {
+        const result = await operation();
+        ledger.recordMcpAudit({
+          tool,
+          target,
+          operationId,
+          client: identity,
+          success: true,
+          revision:
+            typeof result === "object" &&
+            result &&
+            "revision" in result &&
+            typeof result.revision === "string"
+              ? result.revision
+              : undefined,
+        });
+        return result;
+      } catch (error) {
+        ledger.recordMcpAudit({
+          tool,
+          target,
+          operationId,
+          client: identity,
+          success: false,
+        });
+        throw new Error(
+          error instanceof ChangeError || error instanceof VaultError
+            ? error.code
+            : error instanceof Error && /^[a-z_]+$/.test(error.message)
+              ? error.message
+              : "mcp_request_failed",
+        );
+      }
+    };
+    const tool = <T extends z.ZodRawShape>(
+      name: string,
+      description: string,
+      shape: T,
+      run: (args: z.infer<z.ZodObject<T>>) => Promise<unknown>,
+      writes = false,
+    ) => {
+      server.registerTool(
+        name,
+        {
+          description,
+          inputSchema: z.object(shape),
+          annotations: {
+            readOnlyHint: !writes,
+            destructiveHint: writes,
+            idempotentHint: true,
+            openWorldHint: false,
+          },
+        },
+        async (args) => {
+          try {
+            const value = await audit(
+              name,
+              "path" in args && typeof args.path === "string"
+                ? args.path
+                : "vault",
+              () => run(args),
+              "operationId" in args && typeof args.operationId === "string"
+                ? args.operationId
+                : undefined,
+              "client" in args && typeof args.client === "string"
+                ? args.client
+                : undefined,
+            );
+            const structuredContent =
+              typeof value === "object" && value !== null ? value : { value };
+            return {
+              content: [{ type: "text" as const, text: JSON.stringify(value) }],
+              structuredContent: structuredContent as Record<string, unknown>,
+            };
+          } catch (error) {
+            const code =
+              error instanceof Error ? error.message : "mcp_request_failed";
+            return {
+              content: [{ type: "text" as const, text: code }],
+              isError: true,
+            };
+          }
+        },
+      );
+    };
+    tool(
+      "list_files",
+      "List the published Vault tree; excludes internal management files.",
+      {},
+      async () => ({ entries: await reader.listTree() }),
+    );
+    tool(
+      "read_file",
+      "Read text or metadata. Binary bytes require includeBinary and are limited to 50 MiB.",
+      { path: pathSchema, includeBinary: z.boolean().optional() },
+      ({ path, includeBinary }) => read(path, includeBinary),
+    );
+    tool(
+      "search",
+      "Search published file names and text using the Slate search semantics.",
+      {
+        query: z.string().min(1),
+        mode: z.enum(["text", "regex"]).optional(),
+        path: pathSchema.optional(),
+      },
+      (args) =>
+        api("/api/v1/search", {
+          query: args.query,
+          ...(args.mode ? { mode: args.mode } : {}),
+          ...(args.path ? { path: args.path } : {}),
+        }),
+    );
+    tool(
+      "get_frontmatter",
+      "Read Markdown frontmatter without changing file bytes.",
+      { path: pathSchema },
+      async ({ path }) => {
+        if (!hasMarkdownExtension(path))
+          throw new Error("unsupported_file_type");
+        const file = await read(path);
+        if (file.kind !== "text") throw new Error("unsupported_file_type");
+        const yaml = splitFrontmatter(file.content);
+        const document = parseDocument(yaml?.yaml ?? "");
+        if (document.errors.length) throw new Error("invalid_frontmatter");
+        return { path, revision: file.revision, frontmatter: document.toJS() };
+      },
+    );
+    tool(
+      "get_links",
+      "Read outgoing links, backlinks and broken links with analysis status.",
+      { path: pathSchema },
+      async ({ path }) => {
+        await published(path);
+        if (scanner.state.status !== "running") await scanner.start();
+        return scanner.referencesFor(path);
+      },
+    );
+    tool(
+      "list_revisions",
+      "List retained revisions for a published Vault file.",
+      { path: pathSchema },
+      async ({ path }) => {
+        publishedPath(path);
+        return { revisions: await coordinator.listRevisions(path) };
+      },
+    );
+    tool(
+      "read_revision",
+      "Explicitly read a historical revision; binary content is metadata only.",
+      { path: pathSchema, revision: z.string().regex(/^[0-9a-f]{64}$/) },
+      ({ path, revision }) => {
+        publishedPath(path);
+        return coordinator.readRevision(path, revision);
+      },
+    );
+    tool(
+      "list_trash",
+      "Explicitly list recoverable Trash entries without purging them.",
+      {},
+      () => coordinator.listTrash(),
+    );
+    tool(
+      "list_conflicts",
+      "Explicitly list server operation conflicts; browser drafts stay on their device.",
+      {},
+      async () => ({
+        conflicts: ledger
+          .listOperations()
+          .filter((operation) => operation.state === "conflict")
+          .map(
+            ({
+              operationId,
+              kind,
+              sourcePath,
+              destinationPath,
+              intendedRevision,
+              observedAt,
+            }) => ({
+              operationId,
+              kind,
+              sourcePath,
+              destinationPath,
+              revision: intendedRevision,
+              observedAt,
+            }),
+          ),
+      }),
+    );
+    tool(
+      "list_orphan_assets",
+      "Explicitly list unreferenced asset candidates with analysis status.",
+      {},
+      async () => {
+        if (scanner.state.status !== "running") await scanner.start();
+        const state = scanner.state;
+        return {
+          analysisComplete: state.orphanAnalysisComplete,
+          candidates: state.orphanAssets,
+        };
+      },
+    );
+    tool(
+      "save_text",
+      "Immediately save text using its base revision and an idempotent operation ID. Does not force overwrite.",
+      {
+        path: pathSchema,
+        baseRevision: z.string().min(1),
+        operationId: z.string().min(1),
+        client: z.string().min(1),
+        content: z.string(),
+      },
+      async (args) => {
+        await published(args.path);
+        return coordinator.saveText({ ...args, actor: "mcp" });
+      },
+      true,
+    );
+    server.registerResource(
+      "vault",
+      "slate://vault",
+      { description: "Published Vault tree", mimeType: "application/json" },
+      async (uri) => {
+        const value = await audit("resources/read", uri.href, async () => ({
+          entries: await reader.listTree(),
+        }));
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: "application/json",
+              text: JSON.stringify(value),
+            },
+          ],
+        };
+      },
+    );
+    server.registerResource(
+      "file",
+      new ResourceTemplate("slate://vault/{path}", {
+        list: async () => ({
+          resources: (await reader.listTree())
+            .filter((entry) => entry.type !== "directory")
+            .map((entry) => ({
+              name: entry.path,
+              uri: `slate://vault/${encodeURIComponent(entry.path)}`,
+            })),
+        }),
+      }),
+      {
+        description:
+          "Text file or file metadata; no automatic binary embedding",
+      },
+      async (uri, variables) => {
+        const path = decodeURIComponent(String(variables.path));
+        const file = await audit("resources/read", path, () => read(path));
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType:
+                file.kind === "text"
+                  ? /\.md$/i.test(path)
+                    ? "text/markdown"
+                    : /\.html?$/i.test(path)
+                      ? "text/html"
+                      : "text/plain"
+                  : "application/json",
+              text: file.kind === "text" ? file.content : JSON.stringify(file),
+              _meta: { revision: file.revision },
+            },
+          ],
+        };
+      },
+    );
+    return server;
+  });
+  app.all("/mcp", async (context) => {
+    // Tailnet membership is enforced by the host's private Tailscale Serve
+    // listener. A container sees the bridge peer, not the original tailnet IP.
+    if (
+      new URL(context.req.url).host !== origin.host ||
+      (context.req.header("Origin") &&
+        context.req.header("Origin") !== origin.origin)
+    )
+      return context.json({ code: "mcp_tailnet_required" }, 403);
+    return handler.fetch(context.req.raw);
+  });
+}

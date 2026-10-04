@@ -32,6 +32,7 @@ import type {
   LinkRepairPreviewRequest,
   LinkRepairPreviewResponse,
   LinkRepairRequest,
+  McpActivityResponse,
   MoveEntryRequest,
   MovePreviewRequest,
   MovePreviewResponse,
@@ -54,6 +55,7 @@ import type {
   VaultFileResponse,
   VaultTreeResponse,
 } from "./api/generated";
+import { ActivityPanel } from "./features/activity/activity-panel";
 import { OrphanAssetsPane } from "./features/assets/orphan-assets-pane";
 import {
   attachmentMarkup,
@@ -163,6 +165,7 @@ export type BrowserApi = {
     request: TimestampRepairRequest,
   ) => Promise<OperationResult>;
   getSettings?: () => Promise<ServerSettings>;
+  getActivity?: (beforeId?: number) => Promise<McpActivityResponse>;
   recoverOfflineMoves?: (destinationPath: string) => Promise<{ path: string }>;
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
   getTree: () => Promise<VaultTreeResponse>;
@@ -689,6 +692,7 @@ export function App({
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
   const [htmlRun, setHtmlRun] = useState<{
     path: string;
     source: string;
@@ -4307,6 +4311,11 @@ export function App({
           <button onClick={() => setSettingsOpen(true)} type="button">
             {ja.settings.title}
           </button>
+          {api.getActivity ? (
+            <button type="button" onClick={() => setActivityOpen(true)}>
+              {ja.activity.title}
+            </button>
+          ) : null}
           {api.search ? (
             <button onClick={() => setSearchOpen(true)} type="button">
               {ja.search.title}
@@ -4397,6 +4406,12 @@ export function App({
             setSearchOpen(false);
             void openFile(path);
           }}
+        />
+      ) : null}
+      {activityOpen && api.getActivity ? (
+        <ActivityPanel
+          getActivity={api.getActivity}
+          onClose={() => setActivityOpen(false)}
         />
       ) : null}
       {settingsOpen ? (

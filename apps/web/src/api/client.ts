@@ -1,5 +1,6 @@
 import type { BrowserApi } from "../app";
 import {
+  getApiV1Activity,
   getApiV1Files,
   getApiV1PropertyTypes,
   getApiV1ReferenceIndex,
@@ -172,6 +173,15 @@ export const browserApi: BrowserApi = {
     ),
   getSettings: async () =>
     unwrap(await getApiV1Settings(sameOrigin, networkFetch), 200),
+  getActivity: async (beforeId) =>
+    unwrap(
+      await getApiV1Activity(
+        beforeId === undefined ? undefined : { beforeId },
+        sameOrigin,
+        networkFetch,
+      ),
+      200,
+    ),
   updateSettings: async (settings) =>
     unwrap(await putApiV1Settings(settings, sameOrigin, networkFetch), 200),
   getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),

@@ -73,7 +73,7 @@ type OpenedFile = Omit<RawRead, "bytes"> & {
   handle: FileHandle;
 };
 
-function isExcluded(name: string): boolean {
+export function isExcludedVaultEntry(name: string): boolean {
   return (
     name === ".git" ||
     name === ".DS_Store" ||
@@ -246,7 +246,8 @@ export class VaultReader {
       );
       const visible = inspected
         .filter(
-          (child) => !isExcluded(child.name) && !child.name.includes("\\"),
+          (child) =>
+            !isExcludedVaultEntry(child.name) && !child.name.includes("\\"),
         )
         .sort(compareEntries);
       for (const child of visible) {

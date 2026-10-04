@@ -136,6 +136,32 @@ Origin設定はそのURLと完全一致させ、Runの通信制限ヘッダー�
 現在の Containerfile はコンテナー内で `0.0.0.0` を待ち受けます。
 Compose はホスト側を `127.0.0.1` に限定します。
 
+## Remote MCP とアクティビティ
+
+Main の Origin を `https://slate.<実際のDNSサフィックス>.ts.net` に設定すると、
+同じホストの `/mcp` で Streamable HTTP の MCP を利用できます。
+上の Tailscale Serve と localhost 限定の公開を使ってください。
+tailnet 参加者を信頼し、参加の制限はホスト側の Tailscale が担います。
+Funnel やインターネットへ公開するプロキシでは公開しないでください。
+Slate は Host と、送られた Origin の一致を確認しますが、独自認証は追加しません。
+通常の localhost HTTP 設定では `/mcp` を公開しません。
+
+`slate://vault` は公開ファイル一覧、`slate://vault/{path}` はファイル参照です。
+パス全体を URI エンコードします。`.git` などの内部管理ファイルは公開しません。
+`list_files`、`read_file`、`search`、`get_frontmatter`、`get_links`、
+`list_revisions`、`read_revision`、`list_trash`、`list_conflicts`、
+`list_orphan_assets` で一覧・検索・内容と専用の履歴情報を取得できます。
+バイナリーは通常メタデータだけを返し、`read_file` の `includeBinary: true` で
+最大 50 MiB の内容を Base64 で取得できます。超過するファイルはメタデータだけです。
+`save_text` は `path`、`content`、`baseRevision`、`operationId`、`client` を指定し、
+基準の版が一致する場合だけ即時保存します。同じ操作 ID の再送は二重保存しません。
+端末内の未同期ドラフトはサーバーの MCP から参照できません。
+
+ヘッダーの「アクティビティ」から MCP の監査記録を確認できます。
+本文や引数を記録せず、日時・クライアント・操作 ID・tool・対象・成否・生成した版を、
+最大 90 日かつ最新 10,000 件まで保持します。画面は 100 件ずつ表示します。
+移動などの確認付き操作と期限付き添付アップロード URL は引き続き実装対象です。
+
 ## 添付先の設定
 
 ヘッダーの「設定」から、添付先ディレクトリーを Vault 相対パスで指定します。

@@ -33,6 +33,17 @@ export type OperationState =
   | "rolled_back"
   | "conflict";
 
+export type McpAuditRecord = {
+  id: number;
+  occurredAt: string;
+  client: string;
+  operationId?: string | null;
+  tool: string;
+  target: string;
+  success: boolean;
+  revision?: string | null;
+};
+
 export type PendingIntent = {
   operationId: string;
   kind: OperationKind;
@@ -157,6 +168,59 @@ function revisionFromRow(row: RevisionRow): RevisionRecord {
 }
 
 export class Ledger {
+  private pruneMcpAudit(now: Date): void {
+    this.database
+      .query("DELETE FROM mcp_audit WHERE occurred_at < ?")
+      .run(new Date(now.getTime() - 90 * 86400000).toISOString());
+    this.database.exec(
+      "DELETE FROM mcp_audit WHERE id <= (SELECT id FROM mcp_audit ORDER BY id DESC LIMIT 1 OFFSET 10000)",
+    );
+  }
+
+  recordMcpAudit(
+    record: Omit<McpAuditRecord, "id" | "occurredAt">,
+    now = new Date(),
+  ): void {
+    this.database
+      .transaction(() => {
+        this.database
+          .query(
+            "INSERT INTO mcp_audit(occurred_at, client, operation_id, tool, target, success, revision) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            now.toISOString(),
+            record.client,
+            record.operationId ?? null,
+            record.tool,
+            record.target,
+            record.success ? 1 : 0,
+            record.revision ?? null,
+          );
+        this.pruneMcpAudit(now);
+      })
+      .immediate();
+  }
+
+  listMcpAudit(
+    limit = 100,
+    beforeId?: number,
+    now = new Date(),
+  ): McpAuditRecord[] {
+    this.pruneMcpAudit(now);
+    return this.database
+      .query<
+        Omit<McpAuditRecord, "success"> & { success: number },
+        [number, number]
+      >(
+        "SELECT id, occurred_at AS occurredAt, client, operation_id AS operationId, tool, target, success, revision FROM mcp_audit WHERE id < ? ORDER BY id DESC LIMIT ?",
+      )
+      .all(
+        beforeId ?? Number.MAX_SAFE_INTEGER,
+        Math.max(1, Math.min(10000, limit)),
+      )
+      .map((record) => ({ ...record, success: record.success === 1 }));
+  }
+
   getPropertyTypes(): PropertyTypes {
     return Object.fromEntries(
       this.database

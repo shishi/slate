@@ -2,6 +2,8 @@ import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 import type { ChangeCoordinator } from "./change/change-coordinator";
 import type { ServerConfig } from "./config";
+import { registerMcpRoutes } from "./mcp";
+import { registerActivityRoutes } from "./routes/activity";
 import {
   registerVaultReadRoutes,
   registerVaultScanRoutes,
@@ -61,11 +63,9 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
     ),
   );
   const reader = new VaultReader(config.vaultRoot);
+  const scanner = new VaultScanner(reader, { ledger: services.ledger });
   registerVaultReadRoutes(app, reader);
-  registerVaultScanRoutes(
-    app,
-    new VaultScanner(reader, { ledger: services.ledger }),
-  );
+  registerVaultScanRoutes(app, scanner);
   registerOperationRoutes(app, config.allowedOrigin, services.coordinator);
   registerRevisionRoutes(app, services.coordinator);
   registerSettingsRoutes(
@@ -75,5 +75,14 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
     services.ledger,
   );
   registerHealthRoutes(app, config.vaultRoot, services.ledger);
+  registerActivityRoutes(app, services.ledger);
+  registerMcpRoutes(
+    app,
+    config,
+    reader,
+    scanner,
+    services.ledger,
+    services.coordinator,
+  );
   return app;
 }
