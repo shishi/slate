@@ -99,15 +99,20 @@ test("moves a multi-selection together by dragging one selected entry", async ({
   ).toHaveCount(0);
 });
 
-for (const collision of [false, true]) {
-  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : "synchronizes reference changes with Undo after reload"}`, async ({
+for (const { collision, chain } of [
+  { collision: false, chain: false },
+  { collision: true, chain: false },
+  { collision: false, chain: true },
+]) {
+  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : chain ? "synchronizes chained renames with Undo after reload" : "synchronizes reference changes with Undo after reload"}`, async ({
     page,
     context,
     request,
   }) => {
     const root = resolve(process.cwd(), "data/e2e-vault");
-    const source = `offline-move-${collision}`;
-    const destination = `${source}-renamed`;
+    const source = `offline-move-${collision}-${chain}`;
+    const intermediate = `${source}-renamed`;
+    const destination = chain ? `${source}-final` : intermediate;
     const referencePath = `${source}-reference.md`;
     const raw = Buffer.concat([
       Buffer.from([255, 254]),
@@ -171,11 +176,28 @@ for (const collision of [false, true]) {
         .getByRole("menuitem", { name: "名前変更・移動", exact: true })
         .click();
       const dialog = page.getByRole("dialog", { name: "名前変更・移動" });
-      await dialog.getByRole("textbox").fill(destination);
+      await dialog.getByRole("textbox").fill(intermediate);
       await dialog.getByRole("button", { name: "移動", exact: true }).click();
       await dialog
         .getByRole("button", { name: "リンクを更新して移動", exact: true })
         .click();
+      await expect(
+        page.getByRole("treeitem", { name: intermediate, exact: true }),
+      ).toBeVisible();
+      if (chain) {
+        await page
+          .getByRole("treeitem", { name: intermediate, exact: true })
+          .locator(":scope > .tree-entry-label")
+          .click({ button: "right" });
+        await page
+          .getByRole("menuitem", { name: "名前変更・移動", exact: true })
+          .click();
+        await dialog.getByRole("textbox").fill(destination);
+        await dialog.getByRole("button", { name: "移動", exact: true }).click();
+        await dialog
+          .getByRole("button", { name: "リンクを更新して移動", exact: true })
+          .click();
+      }
       await expect(
         page.getByRole("treeitem", { name: destination, exact: true }),
       ).toBeVisible();
@@ -250,12 +272,15 @@ for (const collision of [false, true]) {
       await page
         .getByRole("button", { name: "移動を元に戻す", exact: true })
         .click();
+      const restored = chain ? intermediate : source;
       await expect(
-        page.getByRole("treeitem", { name: source, exact: true }),
+        page.getByRole("treeitem", { name: restored, exact: true }),
       ).toBeVisible();
-      expect(await readFile(resolve(root, `${source}/raw.html`))).toEqual(raw);
+      expect(await readFile(resolve(root, `${restored}/raw.html`))).toEqual(
+        raw,
+      );
       expect(await readFile(resolve(root, referencePath), "utf8")).toContain(
-        `[raw](${source}/raw.html)`,
+        `[raw](${restored}/raw.html)`,
       );
       if (collision)
         expect(
@@ -266,7 +291,7 @@ for (const collision of [false, true]) {
         ).toBe("server survives\n");
     } finally {
       await context.setOffline(false);
-      for (const path of [source, destination, referencePath])
+      for (const path of [source, intermediate, destination, referencePath])
         await rm(resolve(root, path), { recursive: true, force: true });
     }
   });

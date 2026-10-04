@@ -115,7 +115,12 @@ function resolveFromRecords(
   let moveIntentId: string | undefined;
   for (const intent of intents.sort(byCreatedAt)) {
     const active = resolveActiveMove(intent, resolved);
-    if (active) return active;
+    if (active) {
+      if (active.error) return active;
+      resolved = active.path;
+      moveIntentId = active.moveIntentId;
+      continue;
+    }
     const mapping = intent.mappings.find(
       (candidate) =>
         candidate.sourcePath === resolved &&

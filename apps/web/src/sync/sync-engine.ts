@@ -903,9 +903,9 @@ export class SyncEngine {
         if (!mapping) continue;
         const replica = await this.#database.get(
           "replica",
-          mapping.destinationPath,
+          claim.effectivePath,
         );
-        if (replica?.revision.startsWith(`local-create:${intent.operationId}:`))
+        if (replica?.revision.startsWith("local-create:"))
           operation.baseRevision = replica.revision;
       }
       if (operation.trash) {
@@ -1286,7 +1286,7 @@ export class SyncEngine {
         !intent.offline ||
         intent.status !== "queued" ||
         !intent.offline.dependencies?.some((dependency) =>
-          allPending.some(
+          [...allPending, ...moveIntents].some(
             (operation) => operation.operationId === dependency.operationId,
           ),
         ),

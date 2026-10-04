@@ -114,9 +114,12 @@ export class OfflineMoves {
     client: string,
     moves: MoveIntentMove[],
   ): Promise<MoveIntentRecord> {
+    const activeMoves = (await this.database.getAll("moveIntents")).filter(
+      (intent) => intent.status !== "completed",
+    );
     if (
-      (await this.database.getAll("moveIntents")).some(
-        (intent) => intent.status !== "completed",
+      activeMoves.some(
+        (intent) => !intent.offline?.applied || intent.status === "conflict",
       )
     )
       throw new Error("move_reconciliation_pending");
@@ -156,6 +159,12 @@ export class OfflineMoves {
           operation.path,
         ],
       }));
+    for (const intent of activeMoves) {
+      const paths =
+        intent.offline?.entries.map((entry) => entry.destinationPath) ?? [];
+      if (paths.some(relevantPath))
+        dependencies.push({ operationId: intent.operationId, paths });
+    }
     const allowed = new Set(
       dependencies.map((dependency) => dependency.operationId),
     );
@@ -287,7 +296,10 @@ export class OfflineMoves {
       ...first,
       moves: canonicalMoves,
       status: "queued",
-      createdAt: Date.now(),
+      createdAt: Math.max(
+        Date.now(),
+        ...activeMoves.map((intent) => intent.createdAt + 1),
+      ),
       mappings: entries
         .filter(
           (entry) =>
@@ -407,10 +419,27 @@ export class OfflineMoves {
   async #apply(intent: MoveIntentRecord): Promise<void> {
     const offline = intent.offline;
     if (!offline) return;
+    const laterPaths = new Set(
+      offline.applied
+        ? (await this.database.getAll("moveIntents")).flatMap((later) =>
+            later.createdAt > intent.createdAt
+              ? (later.offline?.entries.map((entry) => entry.replica.path) ??
+                [])
+              : [],
+          )
+        : [],
+    );
     for (const entry of offline.entries) {
       if (!entry.content) continue;
-      if (offline.applied && (await this.vault.read(entry.destinationPath)))
-        continue;
+      if (offline.applied) {
+        if (!(await this.database.get("replica", entry.destinationPath)))
+          continue;
+        if (
+          laterPaths.has(entry.destinationPath) ||
+          (await this.vault.read(entry.destinationPath))
+        )
+          continue;
+      }
       await this.vault.write(
         entry.destinationPath,
         entry.rewrittenContent === undefined
@@ -465,7 +494,14 @@ export class OfflineMoves {
 
   async reconcile(localOnly = false): Promise<void> {
     await this.gate.runExclusive(async () => {
-      for (let intent of await this.database.getAll("moveIntents")) {
+      const ordered = (await this.database.getAll("moveIntents")).sort(
+        (left, right) =>
+          left.createdAt - right.createdAt ||
+          left.operationId.localeCompare(right.operationId),
+      );
+      for (const record of ordered) {
+        let intent = await this.database.get("moveIntents", record.operationId);
+        if (!intent) continue;
         if (!intent.offline) continue;
         const offline = intent.offline;
         await this.#apply(intent);
@@ -473,9 +509,10 @@ export class OfflineMoves {
         if (localOnly || intent.status === "conflict") continue;
         if (offline.dependencies?.length && !offline.dependenciesReady) {
           const pending = await this.database.getAll("pendingOperations");
+          const moves = await this.database.getAll("moveIntents");
           if (
             offline.dependencies.some((dependency) =>
-              pending.some(
+              [...pending, ...moves].some(
                 (operation) => operation.operationId === dependency.operationId,
               ),
             )
@@ -658,6 +695,11 @@ export class OfflineMoves {
     const edited = new Set([
       ...pending.map((operation) => operation.path),
       ...drafts.map((draft) => draft.path),
+      ...(await this.database.getAll("moveIntents")).flatMap((later) =>
+        later.createdAt > intent.createdAt
+          ? (later.offline?.entries.map((entry) => entry.replica.path) ?? [])
+          : [],
+      ),
     ]);
     for (const entry of offline.entries) {
       const rewritten = plan.files.find(
@@ -683,9 +725,19 @@ export class OfflineMoves {
     const pending = await this.database.getAll("pendingOperations");
     const drafts = await this.database.getAll("drafts");
     const settings = await this.database.getAll("settings");
+    const dependents = (await this.database.getAll("moveIntents")).filter(
+      (later) =>
+        later.offline?.dependencies?.some(
+          (dependency) => dependency.operationId === intent.operationId,
+        ),
+    );
     const edited = new Set([
       ...pending.map((item) => item.path),
       ...drafts.map((item) => item.path),
+      ...dependents.flatMap(
+        (later) =>
+          later.offline?.entries.map((entry) => entry.replica.path) ?? [],
+      ),
       ...settings.flatMap((item) =>
         item.key.startsWith("mutationClaim:") && typeof item.value === "object"
           ? [item.value.effectivePath]
@@ -709,20 +761,61 @@ export class OfflineMoves {
       const current = await transaction
         .objectStore("replica")
         .get(entry.destinationPath);
-      if (!current) continue;
       const updated = canonical.get(entry.destinationPath);
       const revision = updated?.revision ?? entry.replica.revision;
-      if (current.revision.startsWith(`local-create:${intent.operationId}:`))
+      if (
+        entry.rewrittenContent !== undefined ||
+        (entry.replica.entryType === "file" &&
+          intent.offline.dependencies?.some((dependency) =>
+            dependency.paths.includes(entry.replica.path),
+          ))
+      )
         await transaction.objectStore("settings").put({
           key: `createdRevision:local-create:${intent.operationId}:${encodeURIComponent(entry.destinationPath)}`,
           value: revision,
         });
-      await transaction.objectStore("replica").put({
-        ...current,
-        revision,
-        synced: !edited.has(entry.destinationPath),
-        size: updated?.size ?? current.size,
-      });
+      if (
+        current &&
+        !dependents.some((later) =>
+          later.offline?.entries.some(
+            (item) => item.replica.path === entry.destinationPath,
+          ),
+        )
+      )
+        await transaction.objectStore("replica").put({
+          ...current,
+          revision,
+          synced: !edited.has(entry.destinationPath),
+          size: updated?.size ?? current.size,
+        });
+      for (const dependent of dependents) {
+        const child = dependent.offline?.entries.find(
+          (item) => item.replica.path === entry.destinationPath,
+        );
+        if (!child) continue;
+        child.replica = { ...child.replica, revision, synced: true };
+        child.content = updated
+          ? encoder.encode(updated.content)
+          : entry.rewrittenContent === undefined
+            ? entry.content
+            : encoder.encode(entry.rewrittenContent);
+        if (
+          dependent.offline &&
+          entry.destinationPath in dependent.offline.referenceRevisions
+        )
+          dependent.offline.referenceRevisions[entry.destinationPath] =
+            revision;
+      }
+    }
+    for (const dependent of dependents) {
+      if (!dependent.offline) continue;
+      dependent.offline.completedDependencies = [
+        ...new Set([
+          ...(dependent.offline.completedDependencies ?? []),
+          intent.operationId,
+        ]),
+      ];
+      await transaction.objectStore("moveIntents").put(dependent);
     }
     const epoch = await transaction
       .objectStore("settings")
@@ -740,6 +833,14 @@ export class OfflineMoves {
     return this.gate.runExclusive(async () => {
       const intent = await this.database.get("moveIntents", operationId);
       if (!intent?.offline) return false;
+      if (
+        (await this.database.getAll("moveIntents")).some((later) =>
+          later.offline?.dependencies?.some(
+            (dependency) => dependency.operationId === operationId,
+          ),
+        )
+      )
+        throw new Error("move_reconciliation_pending");
       if (intent.status !== "queued" && !intent.offline.rejected)
         throw new Error("move_reconciliation_pending");
       await this.#assertNoWork(
@@ -779,7 +880,10 @@ export class OfflineMoves {
           entry.destinationPath !== entry.replica.path
         )
           await this.vault.remove(entry.destinationPath);
-      this.observe(undefined);
+      const remaining = (await this.database.getAll("moveIntents"))
+        .filter((item) => item.offline?.applied)
+        .sort((left, right) => left.createdAt - right.createdAt);
+      this.observe(remaining.at(-1));
       return true;
     });
   }

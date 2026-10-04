@@ -546,12 +546,14 @@ describe("createOfflineApi", () => {
     },
   );
   test.each([
-    { batch: false, changed: false, edit: true },
-    { batch: true, changed: false, edit: false },
-    { batch: false, changed: true, edit: false },
+    { batch: false, changed: false, edit: true, chain: false },
+    { batch: true, changed: false, edit: false, chain: false },
+    { batch: false, changed: true, edit: false, chain: false },
+    { batch: false, changed: false, edit: true, chain: true },
+    { batch: false, changed: true, edit: false, chain: true },
   ])(
     "moves cached folders offline through reload: %j",
-    async ({ batch, changed, edit }) => {
+    async ({ batch, changed, edit, chain }) => {
       vi.stubGlobal("navigator", { onLine: false });
       database = await openSlateDatabase(databaseName);
       const vault = new MemoryVault();
@@ -562,6 +564,8 @@ describe("createOfflineApi", () => {
       } as const;
       const reference = "[note](folder/note.md)\r\n";
       const rewritten = "[note](moved/note.md)\r\n";
+      const destination = chain ? "final" : "moved";
+      const finalReference = `[note](${destination}/note.md)\r\n`;
       const revision = (text: string) =>
         createHash("sha256")
           .update(encodeEditableText(text, format))
@@ -619,26 +623,13 @@ describe("createOfflineApi", () => {
       let interruptMove = edit;
       let successfulMoves = 0;
       let autoUpdateLinks = false;
-      const files = [
-        {
-          path: "reference.md",
-          movedPath: "reference.md",
-          rewrites: [
-            {
-              kind: "markdown" as const,
-              oldTarget: "folder/note.md",
-              newTarget: "moved/note.md",
-              occurrences: 1,
-            },
-          ],
-        },
-      ];
+      let remoteRoot = "folder";
       const preview = vi.fn(
         async (request: Parameters<BrowserApi["previewMoveEntries"]>[0]) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
           expect(request.referenceRevisions).toEqual({
-            "folder/note.md": revision("note\r\n"),
-            "reference.md": revision(reference),
+            [`${remoteRoot}/note.md`]: revision("note\r\n"),
+            "reference.md": revision(`[note](${remoteRoot}/note.md)\r\n`),
           });
           expect(request.moves[0].baseRevision).toMatch(/^tree-v1:/);
           expect(request.autoUpdateLinks).toBe(true);
@@ -647,7 +638,20 @@ describe("createOfflineApi", () => {
             confirmationId: "server-preview",
             expiresAt: new Date(Date.now() + 300_000).toISOString(),
             moves: request.moves,
-            files,
+            files: [
+              {
+                path: "reference.md",
+                movedPath: "reference.md",
+                rewrites: [
+                  {
+                    kind: "markdown" as const,
+                    oldTarget: `${request.moves[0].sourcePath}/note.md`,
+                    newTarget: `${request.moves[0].destinationPath}/note.md`,
+                    occurrences: 1,
+                  },
+                ],
+              },
+            ],
             totalOccurrences: 1,
           };
         },
@@ -661,13 +665,17 @@ describe("createOfflineApi", () => {
             throw new NetworkError(new TypeError("lost move response"));
           }
           moved = true;
+          remoteRoot = request.moves[0].destinationPath;
           successfulMoves += 1;
           return {
             operationId: request.operationId,
             kind: batch ? "batch_move" : "move",
-            path: "moved",
+            path: remoteRoot,
             updatedLinks: [
-              { path: "reference.md", revision: revision(rewritten) },
+              {
+                path: "reference.md",
+                revision: revision(`[note](${remoteRoot}/note.md)\r\n`),
+              },
             ],
             warnings: [],
             replayed: false,
@@ -679,7 +687,9 @@ describe("createOfflineApi", () => {
           if (!online) throw new NetworkError(new TypeError("offline"));
           expect(moved).toBe(true);
           expect(request.baseRevision).toBe(
-            revision(request.path === "reference.md" ? rewritten : "note\r\n"),
+            revision(
+              request.path === "reference.md" ? finalReference : "note\r\n",
+            ),
           );
           return {
             operationId: request.operationId,
@@ -706,9 +716,12 @@ describe("createOfflineApi", () => {
             throw new ApiError(404, "entry_not_found");
           return {
             kind: "text",
-            content: rewritten,
-            revision: revision(rewritten),
-            size: encodeEditableText(rewritten, format).length,
+            content: `[note](${remoteRoot}/note.md)\r\n`,
+            revision: revision(`[note](${remoteRoot}/note.md)\r\n`),
+            size: encodeEditableText(
+              `[note](${remoteRoot}/note.md)\r\n`,
+              format,
+            ).length,
             ...format,
           } as const;
         },
@@ -796,6 +809,43 @@ describe("createOfflineApi", () => {
       );
       expect(await database.get("replica", "folder/empty")).toBeDefined();
       await queueMove();
+      if (chain) {
+        const queueSecond = async () => {
+          const request = {
+            actor: "user",
+            client: "web",
+            sourcePath: "moved",
+            destinationPath: "final",
+          };
+          const preview = await api.previewMove(request);
+          return api.moveEntry({
+            ...request,
+            operationId: "second-move",
+            confirmationId: preview.confirmationId,
+          });
+        };
+        await queueSecond();
+        await expect(
+          api.undoOperation({
+            operationId: "cancel-parent-too-early",
+            actor: "user",
+            client: "web",
+            targetOperationId: "offline-move",
+          }),
+        ).rejects.toThrow("move_reconciliation_pending");
+        await api.undoOperation({
+          operationId: "cancel-second",
+          actor: "user",
+          client: "web",
+          targetOperationId: "second-move",
+        });
+        expect(engine.state.pendingMove?.operationId).toBe("offline-move");
+        expect(await vault.read("reference.md")).toEqual(
+          new TextEncoder().encode(rewritten),
+        );
+        expect(await database.get("replica", "moved/note.md")).toBeDefined();
+        await queueSecond();
+      }
       if (edit) {
         online = true;
         await engine.synchronize();
@@ -812,7 +862,9 @@ describe("createOfflineApi", () => {
           updatedAt: Date.now(),
         });
         await delayedDrafts.flush();
-        expect(await database.get("drafts", "moved/note.md")).toMatchObject({
+        expect(
+          await database.get("drafts", `${destination}/note.md`),
+        ).toMatchObject({
           content: "delayed draft\r\n",
         });
         const file = await api.readEditingFile?.("reference.md");
@@ -824,7 +876,7 @@ describe("createOfflineApi", () => {
             client: "web",
             path: "reference.md",
             baseRevision: file.revision,
-            content: `${rewritten}offline edit\r\n`,
+            content: `${finalReference}offline edit\r\n`,
           }),
         ).toMatchObject({ queued: true });
         expect(
@@ -836,13 +888,13 @@ describe("createOfflineApi", () => {
             baseRevision: revision("note\r\n"),
             content: "moved note edit\r\n",
           }),
-        ).toMatchObject({ queued: true, path: "moved/note.md" });
+        ).toMatchObject({ queued: true, path: `${destination}/note.md` });
       }
       await engine.stop();
       database.close();
       database = await openSlateDatabase(databaseName);
-      vault.files.delete("moved/data.bin");
-      vault.files.delete("moved/note.md");
+      vault.files.delete(`${destination}/data.bin`);
+      vault.files.delete(`${destination}/note.md`);
       engine = new SyncEngine({
         database,
         vault,
@@ -857,24 +909,36 @@ describe("createOfflineApi", () => {
         new DraftQueue({ database }),
       );
       await engine.initialize();
-      expect(await vault.read("moved/data.bin")).toEqual(
+      expect(await vault.read(`${destination}/data.bin`)).toEqual(
         new Uint8Array([0, 255, 12]),
       );
-      expect(await database.get("replica", "moved/empty")).toBeDefined();
-      expect(await database.get("replica", "moved/link")).toMatchObject({
+      expect(
+        await database.get("replica", `${destination}/empty`),
+      ).toBeDefined();
+      expect(
+        await database.get("replica", `${destination}/link`),
+      ).toMatchObject({
         linkTargetBytes: new Uint8Array([128, 47, 120]),
       });
       expect(
         (await api.getTree()).entries.map((entry) => entry.path),
-      ).toContain("moved/note.md");
+      ).toContain(`${destination}/note.md`);
+      if (chain) expect(await vault.read("moved/note.md")).toBeUndefined();
       online = true;
       await engine.synchronize();
       if (changed) {
         expect(move).not.toHaveBeenCalled();
         expect(engine.state.status).toBe("save_error");
         expect(await api.readFile("reference.md")).toMatchObject({
-          content: rewritten,
+          content: finalReference,
         });
+        if (chain)
+          await api.undoOperation({
+            operationId: "cancel-rejected-child",
+            actor: "user",
+            client: "web",
+            targetOperationId: "second-move",
+          });
         await api.undoOperation({
           operationId: "cancel-rejected",
           actor: "user",
@@ -886,16 +950,16 @@ describe("createOfflineApi", () => {
         );
         expect(await database.get("replica", "moved")).toBeUndefined();
       } else {
-        expect(successfulMoves).toBe(1);
+        expect(successfulMoves).toBe(chain ? 2 : 1);
         expect(await database.count("pendingOperations")).toBe(0);
         expect(await vault.read("reference.md")).toEqual(
           new TextEncoder().encode(
-            edit ? `${rewritten}offline edit\r\n` : rewritten,
+            edit ? `${finalReference}offline edit\r\n` : finalReference,
           ),
         );
         expect(save).toHaveBeenCalledTimes(edit ? 2 : 0);
         if (edit)
-          expect(await vault.read("moved/note.md")).toEqual(
+          expect(await vault.read(`${destination}/note.md`)).toEqual(
             new TextEncoder().encode("moved note edit\r\n"),
           );
       }
