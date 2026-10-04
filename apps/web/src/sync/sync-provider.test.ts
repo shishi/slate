@@ -649,16 +649,81 @@ describe("createOfflineApi", () => {
     },
   );
   test.each([
-    { batch: false, changed: false, edit: true, chain: false, trash: false },
-    { batch: true, changed: false, edit: false, chain: false, trash: false },
-    { batch: false, changed: true, edit: false, chain: false, trash: false },
-    { batch: false, changed: false, edit: true, chain: true, trash: false },
-    { batch: false, changed: true, edit: false, chain: true, trash: false },
-    { batch: false, changed: false, edit: false, chain: true, trash: true },
-    { batch: false, changed: true, edit: false, chain: true, trash: true },
+    {
+      batch: false,
+      changed: false,
+      edit: true,
+      chain: false,
+      trash: false,
+      partial: false,
+    },
+    {
+      batch: true,
+      changed: false,
+      edit: false,
+      chain: false,
+      trash: false,
+      partial: false,
+    },
+    {
+      batch: false,
+      changed: true,
+      edit: false,
+      chain: false,
+      trash: false,
+      partial: false,
+    },
+    {
+      batch: false,
+      changed: false,
+      edit: true,
+      chain: true,
+      trash: false,
+      partial: false,
+    },
+    {
+      batch: false,
+      changed: true,
+      edit: false,
+      chain: true,
+      trash: false,
+      partial: false,
+    },
+    {
+      batch: false,
+      changed: false,
+      edit: false,
+      chain: true,
+      trash: true,
+      partial: false,
+    },
+    {
+      batch: false,
+      changed: true,
+      edit: false,
+      chain: true,
+      trash: true,
+      partial: false,
+    },
+    {
+      batch: true,
+      changed: false,
+      edit: false,
+      chain: false,
+      trash: false,
+      partial: true,
+    },
+    {
+      batch: true,
+      changed: false,
+      edit: false,
+      chain: false,
+      trash: false,
+      partial: "canonical" as const,
+    },
   ])(
     "moves cached folders offline through reload: %j",
-    async ({ batch, changed, edit, chain, trash }) => {
+    async ({ batch, changed, edit, chain, trash, partial }) => {
       vi.stubGlobal("navigator", { onLine: false });
       database = await openSlateDatabase(databaseName);
       const vault = new MemoryVault();
@@ -730,6 +795,39 @@ describe("createOfflineApi", () => {
       let autoUpdateLinks = false;
       let remoteRoot = "folder";
       const structuralCalls: string[] = [];
+      const restored = new Map<
+        string,
+        {
+          type: "file" | "directory" | "symlink";
+          content?: Uint8Array;
+          linkTarget?: string;
+        }
+      >();
+      const recoveryRequests = new Map<string, string>();
+      let loseRecoveryResponse = partial;
+      const recordRecovery = (
+        operationId: string,
+        path: string,
+        content?: Uint8Array,
+      ) => {
+        const fingerprint = JSON.stringify([
+          path,
+          content ? [...content] : null,
+        ]);
+        if (recoveryRequests.has(operationId))
+          expect(recoveryRequests.get(operationId)).toBe(fingerprint);
+        recoveryRequests.set(operationId, fingerprint);
+      };
+      if (partial)
+        vi.stubGlobal("fetch", async (input: string) => {
+          const path =
+            new URL(input, "http://slate.test").searchParams.get("path") ?? "";
+          return new Response(
+            (
+              restored.get(path)?.content ?? new Uint8Array([0, 255, 12])
+            ).slice().buffer,
+          );
+        });
       const preview = vi.fn(
         async (request: Parameters<BrowserApi["previewMoveEntries"]>[0]) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
@@ -773,6 +871,7 @@ describe("createOfflineApi", () => {
           moved = true;
           remoteRoot = request.moves[0].destinationPath;
           successfulMoves += 1;
+          if (partial === true) throw new ApiError(409, "batch_move_partial");
           return {
             operationId: request.operationId,
             kind: batch ? "batch_move" : "move",
@@ -829,6 +928,18 @@ describe("createOfflineApi", () => {
           request: Parameters<BrowserApi["createDirectory"]>[0],
         ) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
+          if (partial) {
+            recordRecovery(request.operationId, request.path);
+            restored.set(request.path, { type: "directory" });
+            return {
+              operationId: request.operationId,
+              path: request.path,
+              kind: "create_directory",
+              revision: "directory",
+              replayed: false,
+              warnings: [],
+            };
+          }
           expect(successfulMoves).toBe(2);
           structuralCalls.push("directory");
           return {
@@ -860,6 +971,23 @@ describe("createOfflineApi", () => {
           request: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0],
         ) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
+          if (partial) {
+            const content = new Uint8Array(await request.content.arrayBuffer());
+            recordRecovery(request.operationId, request.path, content);
+            restored.set(request.path, { type: "file", content });
+            if (loseRecoveryResponse) {
+              loseRecoveryResponse = false;
+              throw new NetworkError(new TypeError("lost recovery response"));
+            }
+            return {
+              operationId: request.operationId,
+              path: request.path,
+              kind: "upload",
+              revision: createHash("sha256").update(content).digest("hex"),
+              replayed: false,
+              warnings: [],
+            };
+          }
           expect(successfulMoves).toBe(2);
           structuralCalls.push("upload");
           expect(new Uint8Array(await request.content.arrayBuffer())).toEqual(
@@ -898,21 +1026,107 @@ describe("createOfflineApi", () => {
             warnings: [],
           };
         },
+        duplicateEntry: async (
+          request: Parameters<BrowserApi["duplicateEntry"]>[0],
+        ) => {
+          const snapshot = request.snapshot?.[0];
+          if (snapshot?.kind !== "symlink")
+            throw new Error("missing recovery link");
+          const content = Uint8Array.from(
+            Buffer.from(snapshot.targetBase64 ?? "", "base64"),
+          );
+          recordRecovery(request.operationId, request.destinationPath, content);
+          restored.set(request.destinationPath, {
+            type: "symlink",
+            content,
+            linkTarget: snapshot.target,
+          });
+          return {
+            operationId: request.operationId,
+            path: request.destinationPath,
+            kind: "duplicate",
+            revision: createHash("sha256")
+              .update(Buffer.concat([Buffer.from("symlink\0"), content]))
+              .digest("hex"),
+            replayed: false,
+            warnings: [],
+          };
+        },
         getSettings: async () => {
           if (!online) throw new NetworkError(new TypeError("offline"));
           return { assetDirectory: "assets", autoUpdateLinks };
         },
         getTree: async () => {
+          if (partial && online)
+            return {
+              entries: [
+                { path: "moved", type: "directory", hidden: false },
+                {
+                  path: "reference.md",
+                  type: "file",
+                  hidden: false,
+                  revision: revision(
+                    partial === "canonical"
+                      ? "externally changed\r\n"
+                      : rewritten,
+                  ),
+                },
+                ...[...restored].map(([path, entry]) => ({
+                  path,
+                  type: entry.type,
+                  hidden: false,
+                  size: entry.content?.byteLength ?? 0,
+                  revision: entry.content
+                    ? createHash("sha256").update(entry.content).digest("hex")
+                    : "directory",
+                  linkTarget: entry.linkTarget,
+                  linkTargetBase64:
+                    entry.type === "symlink"
+                      ? Buffer.from(entry.content ?? []).toString("base64")
+                      : undefined,
+                })),
+              ],
+            };
           throw new NetworkError(new TypeError("offline"));
         },
         readFile: async (path: string) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
+          const recovered = restored.get(path);
+          if (recovered?.type === "file" && recovered.content) {
+            const decoded = decodeEditableText(recovered.content);
+            const hash = createHash("sha256")
+              .update(recovered.content)
+              .digest("hex");
+            return /\.(md|html)$/.test(path) && decoded.editable
+              ? {
+                  kind: "text",
+                  content: decoded.text,
+                  revision: hash,
+                  size: recovered.content.byteLength,
+                  encoding: decoded.encoding,
+                  bom: decoded.bom,
+                  newline: decoded.newline,
+                }
+              : {
+                  kind: "binary",
+                  revision: hash,
+                  size: recovered.content.byteLength,
+                  mediaType: "application/octet-stream",
+                };
+          }
           if (path !== "reference.md")
             throw new ApiError(404, "entry_not_found");
           return {
             kind: "text",
-            content: `[note](${remoteRoot}/note.md)\r\n`,
-            revision: revision(`[note](${remoteRoot}/note.md)\r\n`),
+            content:
+              partial === "canonical"
+                ? "externally changed\r\n"
+                : `[note](${remoteRoot}/note.md)\r\n`,
+            revision: revision(
+              partial === "canonical"
+                ? "externally changed\r\n"
+                : `[note](${remoteRoot}/note.md)\r\n`,
+            ),
             size: encodeEditableText(
               `[note](${remoteRoot}/note.md)\r\n`,
               format,
@@ -1172,6 +1386,82 @@ describe("createOfflineApi", () => {
       if (chain) expect(await vault.read("moved/note.md")).toBeUndefined();
       online = true;
       await engine.synchronize();
+      if (partial) {
+        expect(engine.state.status).toBe("save_error");
+        expect(await database.get("moveIntents", "offline-move")).toMatchObject(
+          { status: "conflict" },
+        );
+        await expect(
+          api.undoOperation({
+            operationId: "unsafe-cancel",
+            actor: "user",
+            client: "web",
+            targetOperationId: "offline-move",
+          }),
+        ).rejects.toThrow("move_reconciliation_pending");
+        expect(api.recoverOfflineMoves).toBeTypeOf("function");
+        await expect(
+          api.recoverOfflineMoves?.("recovery-copy"),
+        ).rejects.toBeInstanceOf(NetworkError);
+        expect(await database.get("moveIntents", "offline-move")).toMatchObject(
+          { offline: { recovery: { destinationPath: "recovery-copy" } } },
+        );
+        await api.saveText({
+          operationId: "late-recovery-input",
+          actor: "user",
+          client: "web",
+          path: "moved/note.md",
+          baseRevision: revision("note\r\n"),
+          content: "late input\r\n",
+        });
+        await engine.stop();
+        database.close();
+        database = await openSlateDatabase(databaseName);
+        engine = new SyncEngine({
+          database,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+          requestPersistence: async () => true,
+        });
+        api = createOfflineApi(
+          remote,
+          database,
+          vault,
+          engine,
+          new DraftQueue({ database }),
+        );
+        await engine.initialize();
+        expect(await api.recoverOfflineMoves?.("recovery-copy")).toEqual({
+          path: "recovery-copy",
+        });
+        expect(
+          restored.get("recovery-copy/before/1/folder/note.md")?.content,
+        ).toEqual(encodeEditableText("note\r\n", format));
+        expect(
+          restored.get("recovery-copy/before/1/reference.md")?.content,
+        ).toEqual(encodeEditableText(reference, format));
+        expect(
+          restored.get("recovery-copy/local/reference.md")?.content,
+        ).toEqual(encodeEditableText(rewritten, format));
+        expect(
+          restored.get("recovery-copy/local/moved/data.bin")?.content,
+        ).toEqual(new Uint8Array([0, 255, 12]));
+        expect(restored.get("recovery-copy/local/moved/link")?.content).toEqual(
+          new Uint8Array([128, 47, 120]),
+        );
+        expect(
+          restored.get("recovery-copy/pending/1/operations/1/moved/note.md")
+            ?.content,
+        ).toEqual(encodeEditableText("late input\r\n", format));
+        expect(await database.count("moveIntents")).toBe(0);
+        expect(await database.count("pendingOperations")).toBe(0);
+        expect(
+          (await api.getTree()).entries.some((entry) =>
+            entry.path.startsWith("recovery-copy/"),
+          ),
+        ).toBe(true);
+        return;
+      }
       if (changed) {
         expect(move).not.toHaveBeenCalled();
         expect(trashRemote).not.toHaveBeenCalled();

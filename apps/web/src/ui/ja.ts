@@ -77,6 +77,18 @@ export const ja = {
     moveQueued: "移動を端末に保持しました。再接続後に同期します。",
     moveRejected:
       "移動元・参照元・移動先が変わったため、移動を同期できません。端末の内容は保持しています。",
+    moveRecoveryTitle: "移動の競合から復旧",
+    moveRecoveryDescription:
+      "保留中の移動前の内容をbefore、端末の複製をlocal、未送信の保存・下書き・競合をpendingへコピーします。コピーが完了してから移動の保留を解消し、サーバーの現在の状態を読み込みます。既存のサーバーファイルは上書きしません。",
+    moveRecoveryPath: "復旧先のディレクトリー名（Vault直下）",
+    recoverMove: "復旧コピーを保存して競合を解消",
+    recoveringMove: "復旧コピーを保存中",
+    moveRecoveryFailed:
+      "復旧コピーを完了できませんでした。端末の内容と移動の保留は保持しています。接続と復旧先を確認して、同じ操作を再実行してください。",
+    moveRecoveryRefreshFailed:
+      "復旧コピーは保存しましたが、サーバーの現在の状態を読み込めませんでした。接続後に一覧を更新してください。",
+    moveRecovered: (path: string) =>
+      `端末の内容を${path}へ保存し、移動の保留を解消しました。`,
     moveUnavailable:
       "オフライン移動には、配下の全内容、移動先の親ディレクトリーとサーバー設定を端末に保持する必要があります。リンク修復が有効な場合は、Vault内の全Markdownの内容も必要です。",
     copiedItems: (count: number) => `${count}項目を複製しました。`,

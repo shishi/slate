@@ -194,6 +194,22 @@ export type MoveIntentRecord = {
     dependencies?: Array<{ operationId: string; paths: string[] }>;
     completedDependencies?: string[];
     dependenciesReady?: true;
+    recovery?: {
+      operationId: string;
+      destinationPath: string;
+      entries: Array<{
+        path: string;
+        entryType: "file" | "directory" | "symlink";
+        content?: Uint8Array;
+        linkTarget?: string;
+      }>;
+      moveOperationIds: string[];
+      pendingOperationIds: string[];
+      drafts: DraftSnapshot[];
+      conflicts: ConflictRecord[];
+      replicaPaths: string[];
+      generation: number;
+    };
     entries: Array<{
       replica: ReplicaRecord;
       destinationPath: string;

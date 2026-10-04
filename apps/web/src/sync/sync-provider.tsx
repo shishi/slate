@@ -74,6 +74,7 @@ import {
   type LocalVault,
 } from "../storage/local-vault";
 import { ja } from "../ui/ja";
+import { recoverOfflineMoves } from "./offline-move-recovery";
 import { OfflineMoves } from "./offline-moves";
 import {
   byCreatedAt,
@@ -2427,6 +2428,21 @@ export function createOfflineApi(
   };
   return {
     ...remote,
+    recoverOfflineMoves: async (destinationPath) => {
+      await queue.flush();
+      const result = await recoverOfflineMoves(
+        remote,
+        database,
+        vault,
+        mutationGate,
+        destinationPath,
+        (tree) => cacheTree(database, vault, tree),
+      );
+      engine.observeOfflineMove(undefined);
+      await engine.resumeAfterMoveRecovery();
+      await engine.initialize();
+      return result;
+    },
     previewMove: async (request) => {
       await queue.flush();
       try {

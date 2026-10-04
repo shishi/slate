@@ -602,6 +602,8 @@ export class OfflineMoves {
                 baseRevision: intent.baseRevision,
                 confirmationId: intent.confirmationId,
               });
+          // Keep the exact remote request until canonical link revisions are published.
+          await this.#complete(intent, result);
         } catch (error) {
           if (
             error instanceof ApiError &&
@@ -616,17 +618,28 @@ export class OfflineMoves {
             });
             continue;
           }
-          if (!(error instanceof ApiError) || error.status >= 500) throw error;
+          if (
+            (!(error instanceof ApiError) || error.status >= 500) &&
+            !(
+              error instanceof Error &&
+              error.message === "canonical_content_unverified"
+            )
+          )
+            throw error;
           await this.database.put("moveIntents", {
             ...intent,
             status: "conflict",
           });
           this.observe({ ...intent, status: "conflict" });
-          continue;
         }
-        // Keep the exact remote request until canonical link revisions are published.
-        await this.#complete(intent, result);
       }
+      const remaining = (await this.database.getAll("moveIntents"))
+        .filter((intent) => intent.offline)
+        .sort((left, right) => left.createdAt - right.createdAt);
+      const visible =
+        remaining.find((intent) => intent.status === "conflict") ??
+        remaining.at(-1);
+      if (visible) this.observe(visible);
     });
   }
 

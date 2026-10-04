@@ -163,6 +163,7 @@ export type BrowserApi = {
     request: TimestampRepairRequest,
   ) => Promise<OperationResult>;
   getSettings?: () => Promise<ServerSettings>;
+  recoverOfflineMoves?: (destinationPath: string) => Promise<{ path: string }>;
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
   getTree: () => Promise<VaultTreeResponse>;
   readFile: (
@@ -1221,10 +1222,45 @@ export function App({
   const pendingTrash = sync?.state?.pendingTrash;
   const pendingCopy = sync?.state?.pendingCopy;
   const pendingMove = sync?.state?.pendingMove;
+  const [moveRecoveryPath, setMoveRecoveryPath] = useState(
+    () => `recovered-move-${operationId()}`,
+  );
+  const [moveRecoveryBusy, setMoveRecoveryBusy] = useState(false);
+  useEffect(() => {
+    if (pendingMove?.offline?.recovery)
+      setMoveRecoveryPath(pendingMove.offline.recovery.destinationPath);
+  }, [pendingMove?.offline?.recovery]);
+  const recoverOfflineMove = async () => {
+    if (!api.recoverOfflineMoves || moveRecoveryBusy) return;
+    setMoveRecoveryBusy(true);
+    setError(null);
+    fileMutationBusyRef.current++;
+    try {
+      await sync?.flushDrafts?.();
+      const result = await api.recoverOfflineMoves(moveRecoveryPath);
+      setUndoableOperation(null);
+      const refreshed = await refreshAuthoritativeWorkspace();
+      setNotice(ja.app.moveRecovered(result.path));
+      if (!refreshed) setError(ja.app.moveRecoveryRefreshFailed);
+    } catch {
+      setError(ja.app.moveRecoveryFailed);
+    } finally {
+      fileMutationBusyRef.current--;
+      setMoveRecoveryBusy(false);
+    }
+  };
   const confirmedMove = sync?.state?.confirmedMove;
   const rejectedMove = sync?.state?.rejectedMove;
   useEffect(() => {
     const intent = confirmedMove ?? pendingMove;
+    if (
+      intent?.status === "conflict" &&
+      intent.offline &&
+      !intent.offline.rejected
+    ) {
+      setUndoableOperation(null);
+      return;
+    }
     if (!intent?.offline) {
       setUndoableOperation((current) =>
         current?.kind !== "file" && current?.queued ? null : current,
@@ -4430,6 +4466,33 @@ export function App({
         />
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
+      {pendingMove?.status === "conflict" &&
+      pendingMove.offline &&
+      api.recoverOfflineMoves ? (
+        <section aria-label={ja.app.moveRecoveryTitle}>
+          <h2>{ja.app.moveRecoveryTitle}</h2>
+          <p>{ja.app.moveRecoveryDescription}</p>
+          <label>
+            {ja.app.moveRecoveryPath}
+            <input
+              value={moveRecoveryPath}
+              disabled={
+                moveRecoveryBusy || Boolean(pendingMove.offline.recovery)
+              }
+              onChange={(event) =>
+                setMoveRecoveryPath(event.currentTarget.value)
+              }
+            />
+          </label>
+          <button
+            type="button"
+            disabled={moveRecoveryBusy}
+            onClick={() => void recoverOfflineMove()}
+          >
+            {moveRecoveryBusy ? ja.app.recoveringMove : ja.app.recoverMove}
+          </button>
+        </section>
+      ) : null}
       {scanError ? <p role="alert">{scanError}</p> : null}
       {notice || undoableOperation ? (
         <div className="operation-notice">

@@ -3,7 +3,9 @@ import {
   mkdir,
   readFile,
   readlink,
+  rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -100,14 +102,21 @@ test("moves a multi-selection together by dragging one selected entry", async ({
   ).toHaveCount(0);
 });
 
-for (const { collision, chain, trash, draft } of [
-  { collision: false, chain: false, trash: false, draft: false },
-  { collision: true, chain: false, trash: false, draft: false },
-  { collision: false, chain: true, trash: false, draft: false },
-  { collision: false, chain: true, trash: true, draft: false },
-  { collision: false, chain: false, trash: false, draft: true },
+for (const { collision, chain, trash, draft, partial } of [
+  {
+    collision: false,
+    chain: false,
+    trash: false,
+    draft: false,
+    partial: false,
+  },
+  { collision: true, chain: false, trash: false, draft: false, partial: false },
+  { collision: false, chain: true, trash: false, draft: false, partial: false },
+  { collision: false, chain: true, trash: true, draft: false, partial: false },
+  { collision: false, chain: false, trash: false, draft: true, partial: false },
+  { collision: false, chain: false, trash: false, draft: false, partial: true },
 ]) {
-  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : trash ? "synchronizes chained renames followed by Trash with Undo" : draft ? "saves a durable draft before moving with Undo" : chain ? "synchronizes chained renames with Undo after reload" : "synchronizes reference changes with Undo after reload"}`, async ({
+  test(`renames a cached folder offline and ${partial ? "recovers a partial move after a lost copy response and reload" : collision ? "cancels after a destination collision" : trash ? "synchronizes chained renames followed by Trash with Undo" : draft ? "saves a durable draft before moving with Undo" : chain ? "synchronizes chained renames with Undo after reload" : "synchronizes reference changes with Undo after reload"}`, async ({
     page,
     context,
     request,
@@ -117,6 +126,7 @@ for (const { collision, chain, trash, draft } of [
     const intermediate = `${source}-renamed`;
     const destination = chain ? `${source}-final` : intermediate;
     const referencePath = `${source}-reference.md`;
+    const recoveryRoot = `recovered-${source}`;
     const raw = Buffer.concat([
       Buffer.from([255, 254]),
       Buffer.from("<p>original\r\n</p>\r\n", "utf16le"),
@@ -177,6 +187,7 @@ for (const { collision, chain, trash, draft } of [
           database.close();
         }
       }, source);
+      const originalReference = await readFile(resolve(root, referencePath));
       await context.setOffline(true);
       if (draft)
         await page.evaluate(
@@ -346,8 +357,122 @@ for (const { collision, chain, trash, draft } of [
           "server survives\n",
         );
       }
+      if (partial) {
+        await page.route("**/api/v1/operations/move", async (route) => {
+          await rename(resolve(root, source), resolve(root, destination));
+          await route.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({ code: "revision_conflict" }),
+          });
+        });
+        let loseCopyResponse = true;
+        await page.route(
+          /\/api\/v1\/operations\/upload(?:\?|$)/,
+          async (route) => {
+            if (
+              loseCopyResponse &&
+              new URL(route.request().url()).searchParams
+                .get("path")
+                ?.startsWith(`${recoveryRoot}/`)
+            ) {
+              loseCopyResponse = false;
+              await route.fetch();
+              await route.fulfill({
+                status: 503,
+                contentType: "application/json",
+                body: JSON.stringify({ code: "vault_unavailable" }),
+              });
+            } else await route.continue();
+          },
+        );
+      }
       await context.setOffline(false);
-      if (collision) {
+      if (partial) {
+        const recovery = page.getByRole("region", {
+          name: "移動の競合から復旧",
+        });
+        await expect(recovery).toBeVisible();
+        const destinationInput = recovery.getByRole("textbox", {
+          name: "復旧先のディレクトリー名（Vault直下）",
+        });
+        await destinationInput.fill(recoveryRoot);
+        await recovery
+          .getByRole("button", {
+            name: "復旧コピーを保存して競合を解消",
+            exact: true,
+          })
+          .click();
+        await expect(
+          page.getByText(
+            "復旧コピーを完了できませんでした。端末の内容と移動の保留は保持しています。接続と復旧先を確認して、同じ操作を再実行してください。",
+            { exact: true },
+          ),
+        ).toBeVisible();
+        await page.reload();
+        await expect(recovery).toBeVisible();
+        await expect(destinationInput).toHaveValue(recoveryRoot);
+        await expect(destinationInput).toBeDisabled();
+        await recovery
+          .getByRole("button", {
+            name: "復旧コピーを保存して競合を解消",
+            exact: true,
+          })
+          .click();
+        await expect(
+          page.getByText(
+            `端末の内容を${recoveryRoot}へ保存し、移動の保留を解消しました。`,
+            { exact: true },
+          ),
+        ).toBeVisible();
+        await expect(recovery).toHaveCount(0);
+        for (const copy of [`before/1/${source}`, `local/${destination}`]) {
+          expect(
+            await readFile(resolve(root, recoveryRoot, copy, "raw.html")),
+          ).toEqual(raw);
+          expect(
+            await readFile(resolve(root, recoveryRoot, copy, "data.bin")),
+          ).toEqual(binary);
+          expect(
+            await readlink(resolve(root, recoveryRoot, copy, "link"), {
+              encoding: "buffer",
+            }),
+          ).toEqual(target);
+          expect(
+            (
+              await stat(resolve(root, recoveryRoot, copy, "empty"))
+            ).isDirectory(),
+          ).toBe(true);
+        }
+        expect(
+          await readFile(
+            resolve(root, recoveryRoot, "before/1", referencePath),
+          ),
+        ).toEqual(originalReference);
+        expect(
+          await readFile(
+            resolve(root, recoveryRoot, "local", referencePath),
+            "utf8",
+          ),
+        ).toBe(
+          originalReference
+            .toString("utf8")
+            .replace(
+              `[raw](${source}/raw.html)`,
+              `[raw](${destination}/raw.html)`,
+            ),
+        );
+        expect(await readFile(resolve(root, referencePath))).toEqual(
+          originalReference,
+        );
+        expect(await readFile(resolve(root, destination, "raw.html"))).toEqual(
+          raw,
+        );
+        await expect(
+          page.getByRole("button", { name: "移動を元に戻す", exact: true }),
+        ).toHaveCount(0);
+        return;
+      } else if (collision) {
         await expect(
           page.getByText(
             "移動元・参照元・移動先が変わったため、移動を同期できません。端末の内容は保持しています。",
@@ -459,7 +584,13 @@ for (const { collision, chain, trash, draft } of [
         ).toBe("server survives\n");
     } finally {
       await context.setOffline(false);
-      for (const path of [source, intermediate, destination, referencePath])
+      for (const path of [
+        source,
+        intermediate,
+        destination,
+        referencePath,
+        recoveryRoot,
+      ])
         await rm(resolve(root, path), { recursive: true, force: true });
     }
   });
