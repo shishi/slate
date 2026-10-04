@@ -23,7 +23,6 @@ type WatchBackend = Pick<FSWatcher, "close" | "on" | "once">;
 
 function isExcluded(name: string): boolean {
   return (
-    name === ".git" ||
     name === ".DS_Store" ||
     name === "Thumbs.db" ||
     name.endsWith(".swp") ||

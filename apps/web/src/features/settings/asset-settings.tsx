@@ -338,6 +338,8 @@ export function AssetSettings({
               {ja.settings.autoUpdateLinks}
             </label>
             <p>{ja.settings.linkUpdateDescription}</p>
+            <h3>{ja.settings.excludedEntriesTitle}</h3>
+            <p>{ja.settings.excludedEntries}</p>
             <label>
               {ja.settings.textWarningMiB}
               <input

@@ -76,6 +76,7 @@ test("save Undo and confirmed history restore Undo persist after reload", async 
   await expect
     .poll(async () => (await read()).content)
     .toBe("<p>new current</p>");
+  await expect(editor).toHaveText("<p>new current</p>");
   const remote = await read();
   const replica = await page.evaluate(async (entryPath) => {
     const opening = indexedDB.open("slate");

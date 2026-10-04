@@ -75,7 +75,6 @@ type OpenedFile = Omit<RawRead, "bytes"> & {
 
 export function isExcludedVaultEntry(name: string): boolean {
   return (
-    name === ".git" ||
     name === ".DS_Store" ||
     name === "Thumbs.db" ||
     name.endsWith(".swp") ||
@@ -161,7 +160,7 @@ function browserMediaTypeFor(path: string): string | null {
   }
 }
 
-function mediaTypeFor(path: string): string {
+export function mediaTypeFor(path: string): string {
   if (isMarkdownPath(path)) return "text/plain; charset=utf-8";
   switch (extname(path).toLowerCase()) {
     case ".txt":

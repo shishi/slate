@@ -44,6 +44,8 @@ export const VaultSearchResponseResultsItemLocal = {
 
 export type VaultSearchResponseResultsItem = {
   path: string;
+  size?: number;
+  mediaType?: string;
   score: number;
   snippet: string;
   highlightStart: number;

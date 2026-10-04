@@ -45,7 +45,7 @@ describe("atomic text replacement across files", () => {
   test("saves selected files with retained bytes, idempotent replay and one Undo", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
       const before = ["<p>old one</p>", "old two\r\n"];
-      const paths = ["one.html", "two.txt"];
+      const paths = ["one.html", "two.md"];
       for (const [index, path] of paths.entries())
         await writeFile(join(vaultRoot, path), before[index] ?? "");
       const input = {
@@ -58,10 +58,20 @@ describe("atomic text replacement across files", () => {
         })),
       };
       const result = await coordinator.saveTexts(input);
+      expect(
+        ledger.getOperation(input.operationId)?.payload.timestampEstimates,
+      ).toEqual([
+        expect.objectContaining({
+          path: "two.md",
+          field: "created_at",
+          source: expect.any(String),
+          value: expect.any(String),
+        }),
+      ]);
       expect(result.savedEntries).toHaveLength(2);
       expect((await coordinator.saveTexts(input)).replayed).toBe(true);
       for (const [index, path] of paths.entries()) {
-        expect(await Bun.file(join(vaultRoot, path)).text()).toBe(
+        expect(await Bun.file(join(vaultRoot, path)).text()).toContain(
           input.items[index]?.content,
         );
         expect(
@@ -385,12 +395,7 @@ describe("confirmed repair of externally moved links", () => {
           content:
             "[[old|label]]\n[standard](old.md#part)\n```\n[[old]]\n```\n",
         });
-        await coordinator.createFile({
-          ...audit,
-          operationId: "second-link",
-          path: "second.md",
-          content: "[second](old.md)",
-        });
+        await writeFile(join(vaultRoot, "second.md"), "[second](old.md)");
         const original = await Bun.file(join(vaultRoot, "source.md")).text();
         await rename(join(vaultRoot, "old.md"), join(vaultRoot, "renamed.md"));
         clock = new Date(clock.getTime() + 60_000);
@@ -433,6 +438,16 @@ describe("confirmed repair of externally moved links", () => {
           confirmationId: preview.confirmationId,
         };
         const result = await coordinator.repairLinks(apply);
+        expect(
+          ledger.getOperation(apply.operationId)?.payload.timestampEstimates,
+        ).toEqual([
+          expect.objectContaining({
+            path: "second.md",
+            field: "created_at",
+            source: expect.any(String),
+            value: expect.any(String),
+          }),
+        ]);
         expect(result.savedEntries).toHaveLength(3);
         expect(await Bun.file(join(vaultRoot, "renamed.md")).text()).toContain(
           "[self](renamed.md)",
@@ -2174,6 +2189,22 @@ describe("ChangeCoordinator", () => {
       expect(ledger.latestRevision("invalid.md")?.observedAt).toBe(
         now.toISOString(),
       );
+      const batch = await coordinator.saveTexts({
+        operationId: "invalid-yaml-batch",
+        items: [
+          {
+            path: "invalid.md",
+            baseRevision: revision(requested),
+            content: requested,
+          },
+        ],
+        ...audit,
+      });
+      expect(batch.warnings).toEqual(["invalid_frontmatter"]);
+      expect(await Bun.file(notePath).text()).toBe(requested);
+      expect(
+        ledger.getOperation("invalid-yaml-batch")?.payload.timestampEstimates,
+      ).toBeUndefined();
     });
   });
 
@@ -2903,7 +2934,6 @@ describe("ChangeCoordinator", () => {
     ".slate-tmp-pending.bin",
     "draft.swp",
     "backup~",
-    ".git",
     ".DS_Store",
     "Thumbs.db",
   ])("rejects Explorer-excluded upload name %s", async (name) => {
@@ -3177,7 +3207,7 @@ describe("ChangeCoordinator", () => {
     );
   }, 15_000);
 
-  test("rejects every batch move when the confirmed Vault snapshot changed", async () => {
+  test("rejects every batch move when a newly added reference changes its previewed diff", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
       await mkdir(join(vaultRoot, "archive"));
       await writeFile(join(vaultRoot, "a.md"), "a\n");
@@ -3188,7 +3218,7 @@ describe("ChangeCoordinator", () => {
         { sourcePath: "b.md", destinationPath: "archive/b.md" },
       ];
       const preview = await coordinator.previewMoveEntries({ moves, ...audit });
-      await writeFile(join(vaultRoot, "index.md"), "external change\n");
+      await writeFile(join(vaultRoot, "index.md"), "new reference [a](a.md)\n");
 
       await expect(
         coordinator.moveEntries({
@@ -3205,6 +3235,69 @@ describe("ChangeCoordinator", () => {
         false,
       );
       expect(ledger.getOperation("stale-batch-move")).toBeUndefined();
+    });
+  });
+
+  test("confirms moves after unrelated edits and additions without rewriting those files", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await writeFile(join(vaultRoot, "target.txt"), "target\n");
+      await writeFile(join(vaultRoot, "unrelated.md"), "no links\n");
+      const moves = [
+        { sourcePath: "target.txt", destinationPath: "moved.txt" },
+      ];
+      const preview = await coordinator.previewMoveEntries({ moves, ...audit });
+      await writeFile(join(vaultRoot, "unrelated.md"), "independent edit\n");
+      await writeFile(join(vaultRoot, "new.txt"), "independent addition\n");
+      await coordinator.moveEntries({
+        operationId: "unrelated-edits-move",
+        moves,
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+      expect(await readFile(join(vaultRoot, "moved.txt"), "utf8")).toBe(
+        "target\n",
+      );
+      expect(await readFile(join(vaultRoot, "unrelated.md"), "utf8")).toBe(
+        "independent edit\n",
+      );
+      expect(await readFile(join(vaultRoot, "new.txt"), "utf8")).toBe(
+        "independent addition\n",
+      );
+    });
+  });
+
+  test("uses the existing timestamp estimate when first editing an imported Markdown file", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      for (const [filename, original] of [
+        ["imported.md", "before\n"],
+        ["repaired.md", "---\ntitle: [broken\n---\nbefore\n"],
+      ] as const) {
+        const path = join(vaultRoot, filename);
+        await writeFile(path, original);
+        const oldTime = new Date("2020-01-01T00:00:00.000Z");
+        await utimes(path, oldTime, oldTime);
+        const request = {
+          path: filename,
+          baseRevision: revision(original),
+          ...audit,
+        };
+        const estimate = {
+          field: "created_at",
+          value: oldTime.toISOString(),
+          source: "filesystem_mtime",
+        };
+        const operationId = `first-edit-${filename}`;
+        const saved = await coordinator.saveText({
+          ...request,
+          operationId,
+          content: "after\n",
+        });
+        expect(saved.content).toContain(`created_at: ${estimate.value}`);
+        expect(saved.content).toContain(`updated_at: ${now.toISOString()}`);
+        expect(
+          ledger.getOperation(operationId)?.payload.timestampEstimates,
+        ).toEqual([estimate]);
+      }
     });
   });
 
@@ -3228,6 +3321,19 @@ describe("ChangeCoordinator", () => {
         confirmationId: preview.confirmationId,
         ...audit,
       });
+      expect(
+        ledger.getOperation("batch-before-undo:move:1")?.payload
+          .timestampEstimates,
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: "index.md",
+            field: "created_at",
+            source: expect.any(String),
+            value: expect.any(String),
+          }),
+        ]),
+      );
 
       const undone = await coordinator.undoOperation({
         operationId: "undo-batch",

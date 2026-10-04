@@ -220,7 +220,7 @@ test("navigates Markdown and switches the TOC pane at the 800px boundary", async
   });
   await finalTocEntry.click();
   await expect(
-    page.getByRole("button", { name: "プレビュー" }),
+    page.getByRole("button", { name: "分割", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
   await expect(finalTocEntry).toHaveAttribute("aria-current", "location");
   await expect(finalHeading).toBeInViewport();

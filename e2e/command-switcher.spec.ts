@@ -17,7 +17,7 @@ test("quick-opens files and runs fixed workspace commands", async ({
 
   await page.keyboard.press("Control+KeyE");
   await expect(
-    page.getByRole("button", { name: "プレビュー" }),
+    page.getByRole("button", { name: "プレビュー", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator(".katex")).toHaveCount(2);
 
@@ -30,6 +30,22 @@ test("quick-opens files and runs fixed workspace commands", async ({
     "split",
   );
 
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  await editor.click();
+  await editor.press("Control+End");
+  await editor.press("Control+Shift+KeyT");
+  const tableDialog = page.getByRole("dialog", { name: "表を挿入" });
+  await tableDialog.getByRole("spinbutton", { name: "本文行数" }).fill("2");
+  await tableDialog.getByRole("spinbutton", { name: "列数" }).fill("3");
+  await tableDialog.getByRole("button", { name: "挿入", exact: true }).click();
+  await expect(editor).toContainText("列 3");
+  await page.keyboard.press("Control+KeyP");
+  await palette.getByRole("combobox").fill("右に列を追加");
+  await palette.getByRole("combobox").press("Enter");
+  await expect(editor).toContainText(
+    /\|\s*列 1\s*\|\s*列\s*\|\s*列 2\s*\|\s*列 3\s*\|/,
+  );
+
   await page.setViewportSize({ width: 390, height: 844 });
   const mobileToolbar = page.getByRole("toolbar", { name: "モバイル編集" });
   await expect(mobileToolbar).toBeVisible();
@@ -40,11 +56,14 @@ test("quick-opens files and runs fixed workspace commands", async ({
     mobileToolbar.getByRole("button", { name: "保存", exact: true }),
   ).toBeVisible();
   const modeGroup = page.getByRole("group", { name: "表示モード" });
-  for (const name of ["編集", "プレビュー", "分割"]) {
+  for (const name of ["編集", "プレビュー"]) {
     await expect(
       modeGroup.getByRole("button", { name, exact: true }),
     ).toBeVisible();
   }
+  await expect(
+    modeGroup.getByRole("button", { name: "分割", exact: true }),
+  ).toHaveCount(0);
 
   await page.keyboard.press("Control+KeyN");
   const newNote = page.getByRole("dialog", { name: "ファイルを作成" });

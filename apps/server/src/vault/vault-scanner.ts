@@ -75,7 +75,6 @@ const SCAN_LIMITATIONS = [
 
 function isExcluded(name: string): boolean {
   return (
-    name === ".git" ||
     name === ".DS_Store" ||
     name === "Thumbs.db" ||
     name.endsWith(".swp") ||

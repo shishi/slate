@@ -401,6 +401,7 @@ function renderTable(
 function insertedTable(
   source: string,
   selection: MarkdownSelection,
+  dimensions?: { rows: number; columns: number },
 ): MarkdownEdit {
   const selected = source.slice(selection.from, selection.to);
   const escapeTablePipes = (value: string) => {
@@ -411,18 +412,28 @@ function insertedTable(
     }
     return escaped;
   };
+  const columns = dimensions?.columns ?? 2;
   const selectedRows = selected
-    ? selected.split("\n").map((line) => [escapeTablePipes(line), ""])
+    ? selected
+        .split("\n")
+        .map((line) => [escapeTablePipes(line), ...Array(columns - 1).fill("")])
     : null;
+  const rows = Array.from(
+    { length: Math.max(dimensions?.rows ?? 1, selectedRows?.length ?? 0) },
+    (_, index) =>
+      selectedRows?.[index] ??
+      Array(columns).fill(selectedRows ? "" : ja.editor.content),
+  );
   const model: TableModel = {
-    header: [ja.editor.firstColumn, ja.editor.secondColumn],
-    alignments: ["none", "none"],
-    rows: selectedRows ?? [[ja.editor.content, ja.editor.content]],
+    header: Array.from(
+      { length: columns },
+      (_, index) => `${ja.editor.column} ${index + 1}`,
+    ),
+    alignments: Array(columns).fill("none"),
+    rows,
     headerPrefix: "",
     separatorPrefix: "",
-    rowPrefixes: (selectedRows ?? [[ja.editor.content, ja.editor.content]]).map(
-      () => "",
-    ),
+    rowPrefixes: rows.map(() => ""),
   };
   const rendered = renderTable(model, selectedRows ? 1 : 0, 0);
   const before =
@@ -453,8 +464,10 @@ export function applyMarkdownTableEdit(
   source: string,
   selection: MarkdownSelection,
   command: MarkdownTableCommand,
+  dimensions?: { rows: number; columns: number },
 ): MarkdownEdit | null {
-  if (command === "insert-table") return insertedTable(source, selection);
+  if (command === "insert-table")
+    return insertedTable(source, selection, dimensions);
   const table = locateTable(source, selection.from);
   if (!table) return null;
 

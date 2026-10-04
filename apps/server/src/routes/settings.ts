@@ -2,6 +2,10 @@ import { lstat } from "node:fs/promises";
 import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 import { PROPERTY_TYPES } from "../../../../shared/property-types";
+import {
+  ChangeError,
+  validateMutationPath,
+} from "../change/change-coordinator";
 import { VaultError } from "../domain/errors";
 import { resolveWriteSafePath } from "../domain/path-policy";
 import type { Ledger } from "../storage/ledger";
@@ -148,13 +152,13 @@ export function registerSettingsRoutes(
         (textMaxMiB ?? current.textMaxMiB)
       )
         return context.json({ code: "invalid_text_size_limits" }, 400);
+      validateMutationPath(assetDirectory);
       const absolute = await resolveWriteSafePath(vaultRoot, assetDirectory);
       if (
         assetDirectory
           .split("/")
           .some(
             (name) =>
-              name === ".git" ||
               name === ".DS_Store" ||
               name === "Thumbs.db" ||
               name.endsWith(".swp") ||
@@ -186,7 +190,7 @@ export function registerSettingsRoutes(
         200,
       );
     } catch (error) {
-      if (error instanceof VaultError)
+      if (error instanceof VaultError || error instanceof ChangeError)
         return context.json({ code: error.code }, 400);
       if ((error as NodeJS.ErrnoException).code === "ENOTDIR") {
         return context.json({ code: "invalid_asset_directory" }, 400);

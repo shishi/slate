@@ -41,6 +41,7 @@ try {
     fetch: app.fetch,
     hostname: config.host,
     port: config.port,
+    maxRequestBodySize: Infinity,
   });
 
   const shutdown = createRuntimeStop({ server, watcher, ledger });

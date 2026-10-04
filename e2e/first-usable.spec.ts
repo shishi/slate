@@ -244,7 +244,7 @@ test("completes the first usable Vault journey", async ({
   await page.getByRole("button", { name: "ファイルを表示" }).click();
   await openFile(page, "renamed.md");
 
-  await page.getByRole("button", { name: "プレビュー" }).click();
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
   await expect(
     page.getByRole("region", { name: "Markdown Safeプレビュー" }),
   ).toBeVisible();

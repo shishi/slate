@@ -1,10 +1,17 @@
 // @vitest-environment jsdom
 
+import { currentCompletions, startCompletion } from "@codemirror/autocomplete";
 import { undo } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import "../../test/setup";
 import { SourceEditor } from "./source-editor";
@@ -23,6 +30,30 @@ function relativeLuminance(color: string): number {
   });
   return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
 }
+
+test("completes native HTML tags alongside Markdown-specific completions", async () => {
+  render(
+    <SourceEditor
+      language="html"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value="<di"
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "ソースエディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: { anchor: 3 } });
+  view.focus();
+  expect(startCompletion(view)).toBe(true);
+  await waitFor(() =>
+    expect(currentCompletions(view.state).map(({ label }) => label)).toContain(
+      "div",
+    ),
+  );
+});
 
 function contrastRatio(foreground: string, background: string): number {
   const lighter = Math.max(
@@ -322,7 +353,7 @@ test("inserts a Callout with an in-range editable selection", () => {
   ).toBe("内容");
 });
 
-test("inserts a Markdown table with its dedicated shortcut", () => {
+test("inserts a Markdown table with chosen dimensions from its dedicated shortcut", () => {
   render(
     <SourceEditor
       language="markdown"
@@ -338,7 +369,20 @@ test("inserts a Markdown table with its dedicated shortcut", () => {
 
   fireEvent.keyDown(editor, { ctrlKey: true, key: "t", shiftKey: true });
 
-  expect(view.state.doc.toString()).toContain("| 列 1 | 列 2 |");
+  const dialog = screen.getByRole("dialog", { name: "表を挿入" });
+  fireEvent.change(
+    within(dialog).getByRole("spinbutton", { name: "本文行数" }),
+    {
+      target: { value: "3" },
+    },
+  );
+  fireEvent.change(within(dialog).getByRole("spinbutton", { name: "列数" }), {
+    target: { value: "4" },
+  });
+  fireEvent.submit(dialog);
+
+  expect(view.state.doc.toString()).toContain("| 列 1 | 列 2 | 列 3 | 列 4 |");
+  expect(view.state.doc.lines).toBe(5);
   expect(screen.getByRole("combobox", { name: "表編集" })).toBeVisible();
   for (const name of [
     "表を挿入",

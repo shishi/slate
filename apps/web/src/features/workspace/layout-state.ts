@@ -31,7 +31,7 @@ export const DEFAULT_LAYOUT_STATE: LayoutState = {
   explorerCollapsed: false,
   tocCollapsed: false,
   splitPercent: 50,
-  markdownViewMode: "source",
+  markdownViewMode: "split",
   htmlViewMode: "safe",
   scrollSyncEnabled: true,
   editorLineWrapping: false,

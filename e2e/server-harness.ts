@@ -22,6 +22,7 @@ let stopping = false;
 const proxy = Bun.serve({
   hostname: "127.0.0.1",
   port: 8787,
+  maxRequestBodySize: Infinity,
   async fetch(request) {
     if (await Bun.file(outageMarker).exists()) {
       return new Response("E2E backend unavailable", { status: 503 });

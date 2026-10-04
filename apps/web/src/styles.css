@@ -886,6 +886,13 @@ select:focus-visible,
   background: var(--surface);
 }
 
+.document-properties {
+  min-block-size: 0;
+  max-block-size: 35%;
+  overflow: auto;
+  flex-shrink: 0;
+}
+
 .markdown-properties > summary {
   cursor: pointer;
   font-weight: 650;
@@ -1757,10 +1764,6 @@ select:focus-visible,
 
   .source-editor {
     min-height: calc(100vh - 6.25rem);
-  }
-
-  .document-workspace-split[data-view-mode="split"] .document-preview-pane {
-    border-inline-start: 0;
   }
 
   .property-name-actions,

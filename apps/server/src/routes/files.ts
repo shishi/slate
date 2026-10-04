@@ -7,7 +7,7 @@ import {
 } from "../../../../shared/vault-search";
 import { VaultError } from "../domain/errors";
 import { validateVaultPath } from "../domain/path-policy";
-import type { VaultReader } from "../vault/vault-reader";
+import { mediaTypeFor, type VaultReader } from "../vault/vault-reader";
 import type { VaultScanner } from "../vault/vault-scanner";
 
 const pathQuery = z
@@ -21,6 +21,8 @@ const searchResponse = z
     results: z.array(
       z.object({
         path: z.string(),
+        size: z.number().optional(),
+        mediaType: z.string().optional(),
         score: z.number(),
         snippet: z.string(),
         highlightStart: z.number(),
@@ -320,12 +322,21 @@ export function registerVaultReadRoutes(
     }
     try {
       const documents: SearchDocument[] = [];
+      const metadata = new Map<string, { size?: number; mediaType: string }>();
       const unavailablePaths: string[] = [];
       for (const entry of await reader.listTree()) {
         if (entry.type !== "file") continue;
         if (options.path !== undefined && entry.path !== options.path) continue;
+        metadata.set(entry.path, {
+          size: entry.size,
+          mediaType: mediaTypeFor(entry.path),
+        });
         try {
           const file = await reader.read(entry.path);
+          metadata.set(entry.path, {
+            size: file.size,
+            mediaType: mediaTypeFor(entry.path),
+          });
           documents.push({
             path: entry.path,
             ...(file.kind === "text" ? { content: file.content } : {}),
@@ -345,7 +356,10 @@ export function registerVaultReadRoutes(
       }
       return context.json(
         {
-          results: searchVault(documents, query, options),
+          results: searchVault(documents, query, options).map((result) => ({
+            ...result,
+            ...metadata.get(result.path),
+          })),
           scope: "vault" as const,
           unavailablePaths,
         },

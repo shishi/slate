@@ -81,7 +81,7 @@ test("renders Obsidian Markdown and follows a wiki heading link", async ({
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
   await page.getByRole("treeitem", { name: "obsidian.md" }).press("Enter");
-  await page.getByRole("button", { name: "プレビュー" }).click();
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
 
   const preview = page.getByRole("region", {
     name: "Markdown Safeプレビュー",
@@ -104,7 +104,7 @@ test("renders Obsidian Markdown and follows a wiki heading link", async ({
     "wiki-target.md",
   );
   await expect(
-    page.getByRole("button", { name: "プレビュー" }),
+    page.getByRole("button", { name: "プレビュー", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
   await expect(
     page.getByRole("heading", { name: "Destination heading" }),
@@ -117,11 +117,13 @@ test("resizes an embedded image by dragging and persists the Markdown width", as
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/");
   await page.getByRole("treeitem", { name: "obsidian.md" }).press("Enter");
-  await page.getByRole("button", { name: "プレビュー" }).click();
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
 
   const image = page.getByRole("img", { name: "Embedded image" });
   const handle = page.getByRole("separator", { name: "画像幅を変更" });
   await expect(image).toBeVisible();
+  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await handle.scrollIntoViewIfNeeded();
   const imageBounds = await image.boundingBox();
   const handleBounds = await handle.boundingBox();
   if (!imageBounds || !handleBounds) {

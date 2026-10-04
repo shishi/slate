@@ -412,6 +412,7 @@ export type ChangeResult = Record<string, unknown> & {
 type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
   revision: string;
   format: TextFormat;
+  timestampEstimate?: TimestampRepairPreview["estimates"][number];
 };
 
 type PreparedMovePlan = {
@@ -722,7 +723,7 @@ function toChangeError(error: unknown): never {
   throw error;
 }
 
-function validateMutationPath(path: string): string {
+export function validateMutationPath(path: string): string {
   let safePath: string;
   try {
     safePath = validateVaultPath(path);
@@ -817,7 +818,6 @@ function validateTrashId(trashId: string): string {
 
 function isExplorerExcludedName(name: string): boolean {
   return (
-    name === ".git" ||
     name === ".DS_Store" ||
     name === "Thumbs.db" ||
     name.endsWith(".swp") ||
@@ -858,6 +858,7 @@ function saveMarkdown(
   current: string,
   observedAt: Date,
   newline: "lf" | "crlf",
+  estimatedCreatedAt?: string,
 ): { content: string; warning?: "invalid_frontmatter" } {
   const managed = applyManagedTimestamps(requested, observedAt, newline);
   if (managed.warning) return managed;
@@ -886,7 +887,7 @@ function saveMarkdown(
     "created_at",
     existingCreatedAt?.present
       ? existingCreatedAt.value
-      : observedAt.toISOString(),
+      : (estimatedCreatedAt ?? observedAt.toISOString()),
   );
   const line = newline === "crlf" ? "\r\n" : "\n";
   const yaml = normalizeNewlines(document.toString(), newline);
@@ -1241,25 +1242,38 @@ export class ChangeCoordinator {
       if (plan.files.length === 0) throw new ChangeError("confirmation_stale");
       const observedAt = this.now();
       const warnings = new Set<string>();
-      const files: PreparedLinkRewrite[] = plan.files.map((file) => {
-        const metadata = vault.metadata.get(file.path);
-        if (!metadata) throw new ChangeError("reference_analysis_incomplete");
-        const managed = isMarkdownPath(file.path)
-          ? saveMarkdown(
-              file.rewrittenSource,
-              file.source,
-              observedAt,
-              metadata.format.newline,
-            )
-          : {
-              content: normalizeNewlines(
+      const files: PreparedLinkRewrite[] = await Promise.all(
+        plan.files.map(async (file) => {
+          const metadata = vault.metadata.get(file.path);
+          if (!metadata) throw new ChangeError("reference_analysis_incomplete");
+          const current = isMarkdownPath(file.path)
+            ? await this.readEditable(file.path)
+            : undefined;
+          const managed = isMarkdownPath(file.path)
+            ? saveMarkdown(
                 file.rewrittenSource,
+                file.source,
+                observedAt,
                 metadata.format.newline,
-              ),
-            };
-        if (managed.warning) warnings.add(managed.warning);
-        return { ...file, ...metadata, rewrittenSource: managed.content };
-      });
+                current?.createdAtEstimate?.value,
+              )
+            : {
+                content: normalizeNewlines(
+                  file.rewrittenSource,
+                  metadata.format.newline,
+                ),
+              };
+          if (managed.warning) warnings.add(managed.warning);
+          return {
+            ...file,
+            ...metadata,
+            rewrittenSource: managed.content,
+            ...(!managed.warning && current?.createdAtEstimate
+              ? { timestampEstimate: current.createdAtEstimate }
+              : {}),
+          };
+        }),
+      );
       const references = {
         missingPaths,
         targets: [...targets].map(([path, revision]) => ({ path, revision })),
@@ -1340,6 +1354,11 @@ export class ChangeCoordinator {
         confirmation.warnings,
         undefined,
         confirmation.references,
+        confirmation.files.flatMap((file) =>
+          file.timestampEstimate
+            ? [{ path: file.path, ...file.timestampEstimate }]
+            : [],
+        ),
       );
     });
   }
@@ -1412,6 +1431,9 @@ export class ChangeCoordinator {
         prepared.observedAt,
         fingerprint,
         prepared.warnings,
+        undefined,
+        undefined,
+        prepared.timestampEstimates,
       );
     });
   }
@@ -1457,6 +1479,9 @@ export class ChangeCoordinator {
     }> = [];
     const warnings = new Set<string>();
     const paths = new Set<string>();
+    const timestampEstimates: Array<
+      TimestampRepairPreview["estimates"][number] & { path: string }
+    > = [];
     if (items.length === 0) throw new ChangeError("invalid_vault_path");
     for (const item of items) {
       const path = validateMutationPath(item.path);
@@ -1469,15 +1494,34 @@ export class ChangeCoordinator {
         item.content,
         current.format.newline,
       );
-      const managed = isMarkdownPath(path)
-        ? saveMarkdown(
-            normalized,
-            current.content,
-            observedAt,
-            current.format.newline,
-          )
-        : { content: normalized };
+      const managed =
+        normalized === current.content
+          ? {
+              content: current.content,
+              warning: isMarkdownPath(path)
+                ? applyManagedTimestamps(
+                    current.content,
+                    observedAt,
+                    current.format.newline,
+                  ).warning
+                : undefined,
+            }
+          : isMarkdownPath(path)
+            ? saveMarkdown(
+                normalized,
+                current.content,
+                observedAt,
+                current.format.newline,
+                current.createdAtEstimate?.value,
+              )
+            : { content: normalized };
       if (managed.warning) warnings.add(managed.warning);
+      if (
+        normalized !== current.content &&
+        !managed.warning &&
+        current.createdAtEstimate
+      )
+        timestampEstimates.push({ path, ...current.createdAtEstimate });
       const afterBytes = encodeEditableText(managed.content, current.format);
       formats.push(current.format);
       files.push({
@@ -1502,6 +1546,7 @@ export class ChangeCoordinator {
       changes,
       observedAt: observedAt.toISOString(),
       warnings: [...warnings],
+      timestampEstimates,
     };
   }
 
@@ -1513,6 +1558,9 @@ export class ChangeCoordinator {
     warnings: string[],
     undoneOperationId?: string,
     references?: LinkRepairReferences,
+    timestampEstimates: Array<
+      TimestampRepairPreview["estimates"][number] & { path: string }
+    > = [],
   ): Promise<ChangeResult> {
     for (const file of files) {
       const absolute = await resolveWriteSafePath(
@@ -1556,6 +1604,7 @@ export class ChangeCoordinator {
           ...(references ? { references } : {}),
         },
         result,
+        ...(timestampEstimates.length ? { timestampEstimates } : {}),
       },
       state: "pending",
       warnings,
@@ -1723,24 +1772,7 @@ export class ChangeCoordinator {
       }
       const estimates: TimestampRepairPreview["estimates"] = [];
       if (!document?.has("created_at")) {
-        let value = status.mtime.toISOString();
-        let source: TimestampRepairPreview["estimates"][number]["source"] =
-          "filesystem_mtime";
-        if (status.birthtimeMs > 0 && status.birthtimeMs <= status.mtimeMs) {
-          value = status.birthtime.toISOString();
-          source = "filesystem_birthtime";
-        } else {
-          const observation = this.ledger
-            .listRevisions(path)
-            .map((record) => Date.parse(record.observedAt))
-            .filter((date) => Number.isFinite(date) && date <= status.mtimeMs)
-            .sort((a, b) => a - b)[0];
-          if (observation !== undefined) {
-            value = new Date(observation).toISOString();
-            source = "earliest_retained_observation";
-          }
-        }
-        estimates.push({ field: "created_at", value, source });
+        estimates.push(this.estimateCreatedAt(path, status));
       }
       if (!document?.has("updated_at"))
         estimates.push({
@@ -1861,6 +1893,7 @@ export class ChangeCoordinator {
         warnings: [],
         observedAt: this.now(),
         requestFingerprint: fingerprint,
+        payload: { timestampEstimates: confirmation.preview.estimates },
       });
     });
   }
@@ -1873,6 +1906,30 @@ export class ChangeCoordinator {
       status.mtimeMs,
       status.birthtimeMs,
     ]);
+  }
+
+  private estimateCreatedAt(
+    path: string,
+    status: Stats,
+  ): TimestampRepairPreview["estimates"][number] {
+    let value = status.mtime.toISOString();
+    let source: TimestampRepairPreview["estimates"][number]["source"] =
+      "filesystem_mtime";
+    if (status.birthtimeMs > 0 && status.birthtimeMs <= status.mtimeMs) {
+      value = status.birthtime.toISOString();
+      source = "filesystem_birthtime";
+    } else {
+      const observation = this.ledger
+        .listRevisions(path)
+        .map((record) => Date.parse(record.observedAt))
+        .filter((date) => Number.isFinite(date) && date <= status.mtimeMs)
+        .sort((a, b) => a - b)[0];
+      if (observation !== undefined) {
+        value = new Date(observation).toISOString();
+        source = "earliest_retained_observation";
+      }
+    }
+    return { field: "created_at", value, source };
   }
 
   private async timestampRepairStatus(
@@ -1951,7 +2008,7 @@ export class ChangeCoordinator {
   }
 
   async listRevisions(path: string) {
-    const records = this.ledger.listRevisions(validateMutationPath(path));
+    const records = this.ledger.listRevisions(validateVaultPath(path));
     return {
       revisions: await Promise.all(
         records.map(async (record) => ({
@@ -1963,7 +2020,7 @@ export class ChangeCoordinator {
   }
 
   async openRevisionContent(path: string, revision: string) {
-    validateMutationPath(path);
+    validateVaultPath(path);
     if (!this.ledger.hasRevision(path, revision))
       throw new ChangeError("revision_not_found");
     if (!(await this.revisionStore.has(revision)))
@@ -2472,10 +2529,26 @@ export class ChangeCoordinator {
             current.content,
             observedAt,
             current.format.newline,
+            current.createdAtEstimate?.value,
           )
         : { content: normalized };
     };
-    const managed = normalize(input.content);
+    let unchanged =
+      !stale &&
+      normalizeNewlines(input.content, current.format.newline) ===
+        current.content;
+    const managed = unchanged
+      ? {
+          content: current.content,
+          warning: isMarkdownPath(path)
+            ? applyManagedTimestamps(
+                current.content,
+                observedAt,
+                current.format.newline,
+              ).warning
+            : undefined,
+        }
+      : normalize(input.content);
     if (stale) {
       const base = await this.readRevision(path, input.baseRevision).catch(
         (error) => {
@@ -2505,7 +2578,8 @@ export class ChangeCoordinator {
         normalizedCurrent.content,
       );
       if (merged === null) throw new ChangeError("revision_conflict");
-      managed.content = merged;
+      unchanged = merged === normalizedCurrent.content;
+      managed.content = unchanged ? current.content : merged;
     }
     const bytes = encodeEditableText(managed.content, current.format);
     return this.writeFileChange({
@@ -2519,6 +2593,9 @@ export class ChangeCoordinator {
       warnings: managed.warning ? [managed.warning] : [],
       observedAt,
       requestFingerprint: fingerprint,
+      ...(!unchanged && !managed.warning && current.createdAtEstimate
+        ? { payload: { timestampEstimates: [current.createdAtEstimate] } }
+        : {}),
     });
   }
 
@@ -3128,7 +3205,9 @@ export class ChangeCoordinator {
       throw new ChangeError("unsupported_entry_type");
     }
     const observedAt = this.now().toISOString();
-    let stagedLinks: StagedLinkUpdate[];
+    let stagedLinks: Array<
+      StagedLinkUpdate & Pick<PreparedLinkRewrite, "timestampEstimate">
+    >;
     try {
       stagedLinks = await this.stageMovedLinks(
         prepared.files,
@@ -3158,12 +3237,19 @@ export class ChangeCoordinator {
     const linkMove = {
       version: 1,
       phase: "move_pending",
-      files: stagedLinks,
+      files: stagedLinks.map(
+        ({ timestampEstimate: _timestampEstimate, ...file }) => file,
+      ),
       totalOccurrences: prepared.linkPlan.totalOccurrences,
       sourceRevision: prepared.sourceRevision,
       entrySnapshot: prepared.entrySnapshot,
       markdownSnapshot: prepared.markdownSnapshot,
     };
+    const timestampEstimates = stagedLinks.flatMap((file) =>
+      file.timestampEstimate
+        ? [{ path: file.movedPath, ...file.timestampEstimate }]
+        : [],
+    );
     this.ledger.recordPending({
       ...input,
       kind: "move",
@@ -3177,6 +3263,7 @@ export class ChangeCoordinator {
         result,
         sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
         linkMove,
+        ...(timestampEstimates.length ? { timestampEstimates } : {}),
         ...(options.batchParentOperationId
           ? { batchParentOperationId: options.batchParentOperationId }
           : {}),
@@ -3211,6 +3298,7 @@ export class ChangeCoordinator {
         result,
         sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
         linkMove: { ...linkMove, phase: "links_pending" },
+        ...(timestampEstimates.length ? { timestampEstimates } : {}),
         ...(options.batchParentOperationId
           ? { batchParentOperationId: options.batchParentOperationId }
           : {}),
@@ -3233,6 +3321,7 @@ export class ChangeCoordinator {
           result,
           sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
           linkMove: { ...linkMove, phase: "rollback_pending" },
+          ...(timestampEstimates.length ? { timestampEstimates } : {}),
           ...(options.batchParentOperationId
             ? { batchParentOperationId: options.batchParentOperationId }
             : {}),
@@ -3280,6 +3369,7 @@ export class ChangeCoordinator {
         phase: "links_complete",
         completedSourceRevision,
       },
+      ...(timestampEstimates.length ? { timestampEstimates } : {}),
       ...(options.batchParentOperationId
         ? { batchParentOperationId: options.batchParentOperationId }
         : {}),
@@ -4743,8 +4833,12 @@ export class ChangeCoordinator {
           autoUpdateLinks,
           moves,
           sourceRevisions,
-          entries.map((entry) => [entry.type, entry.path]),
-          markdownSnapshot,
+          files.map(({ path, movedPath, revision, rewrittenSource }) => [
+            path,
+            movedPath,
+            revision,
+            rewrittenSource,
+          ]),
         ]),
       )
       .digest("hex");
@@ -4872,8 +4966,12 @@ export class ChangeCoordinator {
           input.sourcePath,
           input.destinationPath,
           sourceRevision,
-          entries.map((entry) => [entry.type, entry.path]),
-          [...metadata].map(([path, details]) => [path, details.revision]),
+          files.map(({ path, movedPath, revision, rewrittenSource }) => [
+            path,
+            movedPath,
+            revision,
+            rewrittenSource,
+          ]),
         ]),
       )
       .digest("hex");
@@ -4957,7 +5055,9 @@ export class ChangeCoordinator {
     files: readonly PreparedLinkRewrite[],
     operationId: string,
     observedAt: string,
-  ): Promise<StagedLinkUpdate[]> {
+  ): Promise<
+    Array<StagedLinkUpdate & Pick<PreparedLinkRewrite, "timestampEstimate">>
+  > {
     if (files.length === 0) return [];
     const stateRoot = await resolveWriteSafeRoot(this.stateRoot);
     const dataRoot = await resolveWriteSafePath(stateRoot, "operation-data");
@@ -4978,7 +5078,9 @@ export class ChangeCoordinator {
       await mkdir(operationRoot);
       operationRootOwned = true;
       await syncDirectory(dataRoot);
-      const staged: StagedLinkUpdate[] = [];
+      const staged: Array<
+        StagedLinkUpdate & Pick<PreparedLinkRewrite, "timestampEstimate">
+      > = [];
       for (const [index, file] of files.entries()) {
         const current = await this.readEditable(file.path);
         if (current.revision !== file.revision) {
@@ -4989,6 +5091,7 @@ export class ChangeCoordinator {
           current.content,
           new Date(observedAt),
           current.format.newline,
+          current.createdAtEstimate?.value,
         );
         const beforeBytes = encodeEditableText(current.content, current.format);
         const afterBytes = encodeEditableText(managed.content, current.format);
@@ -5028,6 +5131,9 @@ export class ChangeCoordinator {
           beforeStatePath,
           afterStatePath,
           warning: managed.warning,
+          ...(!managed.warning && current.createdAtEstimate
+            ? { timestampEstimate: current.createdAtEstimate }
+            : {}),
         });
       }
       return staged;
@@ -6570,15 +6676,34 @@ export class ChangeCoordinator {
     revision: string;
     format: TextFormat;
     content: string;
+    createdAtEstimate?: TimestampRepairPreview["estimates"][number];
   }> {
     try {
       const current = await this.reader.read(path);
       if (current.kind !== "text") {
         throw new ChangeError("unsupported_encoding");
       }
+      const parts = isMarkdownPath(path)
+        ? splitFrontmatter(current.content)
+        : undefined;
+      const document = parts ? parseDocument(parts.yaml) : undefined;
+      const needsCreatedAt =
+        isMarkdownPath(path) &&
+        (!document ||
+          document.errors.length > 0 ||
+          !isMap(document.contents) ||
+          !document.has("created_at"));
       return {
         revision: current.revision,
         content: current.content,
+        ...(needsCreatedAt
+          ? {
+              createdAtEstimate: this.estimateCreatedAt(
+                path,
+                await lstat(await this.resolveExisting(path)),
+              ),
+            }
+          : {}),
         format: {
           encoding: current.encoding,
           bom: current.bom,

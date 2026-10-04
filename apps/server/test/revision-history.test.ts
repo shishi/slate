@@ -50,30 +50,48 @@ const save = (operationId: string, baseRevision: string, content: string) => ({
 test("retains exact baseline and every logical save across reopening, including replay", async () => {
   const f = await fixture();
   try {
+    let clock = new Date("2026-10-04T09:00:00.000Z");
+    const coordinator = new ChangeCoordinator({ ...f, now: () => clock });
     const before = Buffer.from("\ufeffbefore\r\n");
-    await writeFile(join(f.vaultRoot, "note.txt"), before);
-    const input = save("save-1", hash(before), "after\n");
-    const result = await f.coordinator.saveText(input);
+    await writeFile(join(f.vaultRoot, "note.md"), before);
+    const input = {
+      ...save("save-1", hash(before), "after\n"),
+      path: "note.md",
+    };
+    const result = await coordinator.saveText(input);
     expect(await f.coordinator.revisionStore.readBytes(hash(before))).toEqual(
       new Uint8Array(before),
     );
-    const after = new Uint8Array(await readFile(join(f.vaultRoot, "note.txt")));
+    const after = new Uint8Array(await readFile(join(f.vaultRoot, "note.md")));
     expect(
       await f.coordinator.revisionStore.readBytes(result.revision ?? ""),
     ).toEqual(after);
-    expect((await f.coordinator.saveText(input)).replayed).toBe(true);
-    await f.coordinator.saveText(
-      save("save-2", result.revision ?? "", "after\n"),
-    );
+    expect((await coordinator.saveText(input)).replayed).toBe(true);
+    clock = new Date("2026-10-04T09:01:00.000Z");
+    const sameContent = await coordinator.saveText({
+      ...save("save-2", result.revision ?? "", result.content ?? ""),
+      path: "note.md",
+    });
+    expect(sameContent.revision).toBe(result.revision);
+    expect(sameContent.content).toBe(result.content);
+    clock = new Date("2026-10-04T09:02:00.000Z");
+    const mergedSameContent = await coordinator.saveText({
+      ...input,
+      operationId: "save-3",
+      content: result.content ?? "",
+      autoMerge: true,
+    });
+    expect(mergedSameContent.revision).toBe(result.revision);
+    expect(mergedSameContent.content).toBe(result.content);
     expect(
-      (await f.coordinator.listRevisions("note.txt")).revisions,
-    ).toHaveLength(3);
+      (await f.coordinator.listRevisions("note.md")).revisions,
+    ).toHaveLength(4);
     f.ledger.close();
     const ledger = Ledger.open(join(f.stateRoot, "ledger.sqlite"));
     try {
       const reopened = new ChangeCoordinator({ ...f, ledger });
       expect(
-        (await reopened.listRevisions("note.txt")).revisions.every(
+        (await reopened.listRevisions("note.md")).revisions.every(
           (r) => r.available,
         ),
       ).toBe(true);
@@ -83,6 +101,31 @@ test("retains exact baseline and every logical save across reopening, including 
     } finally {
       ledger.close();
     }
+  } finally {
+    await f.close();
+  }
+});
+
+test("reads retained history for an existing cross-platform-incompatible filename", async () => {
+  const f = await fixture();
+  try {
+    const path = "old?.md";
+    const bytes = new TextEncoder().encode("legacy source\n");
+    await writeFile(join(f.vaultRoot, path), bytes);
+    const revision = await f.coordinator.revisionStore.captureBytes(bytes);
+    f.ledger.recordExternalRevision(
+      path,
+      revision,
+      new Date().toISOString(),
+      "baseline",
+    );
+    expect(
+      (await f.coordinator.listRevisions(path)).revisions[0]?.revision,
+    ).toBe(revision);
+    expect(await f.coordinator.readRevision(path, revision)).toMatchObject({
+      kind: "text",
+      content: "legacy source\n",
+    });
   } finally {
     await f.close();
   }

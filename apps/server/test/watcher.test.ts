@@ -222,7 +222,7 @@ describe("Vault watcher", () => {
     const vaultRoot = join(root, "vault");
     const stateRoot = join(root, "state");
     await mkdir(join(vaultRoot, "nested"), { recursive: true });
-    await mkdir(join(vaultRoot, ".git"));
+    await mkdir(join(vaultRoot, ".slate-tmp-fixture"));
     await mkdir(stateRoot);
     const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
     const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
@@ -249,7 +249,7 @@ describe("Vault watcher", () => {
       payload: {},
     });
     await writeFile(join(vaultRoot, "pending.md"), pendingContent);
-    await writeFile(join(vaultRoot, ".git", "config"), "ignored");
+    await writeFile(join(vaultRoot, ".slate-tmp-fixture", "config"), "ignored");
     await writeFile(join(vaultRoot, "ignored.swp"), "ignored");
     const events: string[] = [];
     let releaseFirst!: () => void;
@@ -519,12 +519,21 @@ describe("Vault watcher", () => {
       await writeFile(join(vaultRoot, "gate.md"), "gate\n");
       await withTimeout(gate);
 
-      expect(events).toEqual(["note.md", "barrier.md", "gate.md"]);
+      expect(events).toEqual([
+        "note.md",
+        "barrier.md",
+        ".git/config",
+        "gate.md",
+      ]);
+      expect(ledger.latestRevision(".git/config")).toMatchObject({
+        actor: "external",
+        client: "watcher",
+      });
       expect(ledger.revisionCount("note.md")).toBe(2);
       expect(ledger.revisionCount("gate.md")).toBe(1);
       expect(ledger.latestRevision("ignored.swp")).toBeUndefined();
       expect(ledger.latestRevision(".slate-tmp-unowned")).toBeUndefined();
-      expect(ledger.revisionCount()).toBe(5);
+      expect(ledger.revisionCount()).toBe(6);
 
       await writeFile(join(vaultRoot, "note.md"), "external\n");
       await Bun.sleep(25);
@@ -533,12 +542,13 @@ describe("Vault watcher", () => {
       expect(events).toEqual([
         "note.md",
         "barrier.md",
+        ".git/config",
         "gate.md",
         "note.md",
         "revert-barrier.md",
       ]);
       expect(ledger.revisionCount("note.md")).toBe(3);
-      expect(ledger.revisionCount()).toBe(7);
+      expect(ledger.revisionCount()).toBe(8);
     } finally {
       await watcher.close();
       ledger.close();

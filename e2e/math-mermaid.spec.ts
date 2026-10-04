@@ -13,7 +13,7 @@ test("renders KaTeX and an isolated Mermaid diagram without external requests", 
   });
 
   await page.getByRole("treeitem", { name: "math-mermaid.md" }).press("Enter");
-  await page.getByRole("button", { name: "プレビュー" }).click();
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
   await expect(page.locator(".katex")).toHaveCount(2);
   await expect(
     page.getByRole("img", { name: "Mermaidダイアグラム" }),
@@ -50,7 +50,7 @@ test("rejects Mermaid image nodes before they can issue a request", async ({
   await page
     .getByRole("treeitem", { name: "unsafe-mermaid.md" })
     .press("Enter");
-  await page.getByRole("button", { name: "プレビュー" }).click();
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
 
   await expect(page.getByRole("alert")).toContainText("外部リソース");
   expect(externalRequests).toEqual([]);

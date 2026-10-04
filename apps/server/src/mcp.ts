@@ -28,6 +28,7 @@ import type { Ledger } from "./storage/ledger";
 import {
   isExcludedVaultEntry,
   MAX_READ_BYTES,
+  mediaTypeFor,
   type VaultReader,
 } from "./vault/vault-reader";
 import type { VaultScanner } from "./vault/vault-scanner";
@@ -383,7 +384,14 @@ export function registerMcpRoutes(
       "list_files",
       "List the published Vault tree; excludes internal management files.",
       {},
-      async () => ({ entries: await reader.listTree() }),
+      async () => ({
+        entries: (await reader.listTree()).map((entry) => ({
+          ...entry,
+          ...(entry.type === "file"
+            ? { mediaType: mediaTypeFor(entry.path) }
+            : {}),
+        })),
+      }),
     );
     tool(
       "read_file",
@@ -943,7 +951,12 @@ export function registerMcpRoutes(
       { description: "Published Vault tree", mimeType: "application/json" },
       async (uri) => {
         const value = await audit("resources/read", uri.href, async () => ({
-          entries: await reader.listTree(),
+          entries: (await reader.listTree()).map((entry) => ({
+            ...entry,
+            ...(entry.type === "file"
+              ? { mediaType: mediaTypeFor(entry.path) }
+              : {}),
+          })),
         }));
         return {
           contents: [

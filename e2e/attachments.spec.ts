@@ -524,7 +524,7 @@ test("uploads arbitrary attachments, previews an image, and opens an attached PD
   ).toBeVisible();
   await expect(editor).toContainText("[pasted.txt](_assets/pasted.txt)");
 
-  await page.getByRole("button", { name: "プレビュー" }).click();
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
   const image = page.getByRole("img", { name: "uploaded image.png" });
   await expect(image).toHaveAttribute(
     "src",

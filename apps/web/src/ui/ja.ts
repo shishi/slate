@@ -82,6 +82,9 @@ export const ja = {
     eraseUnavailable:
       "このブラウザーでは複数タブ間の安全な消去を保証できないため、アプリ内からの消去は利用できません。",
     sharedTitle: "サーバー共通の添付先とリンク",
+    excludedEntriesTitle: "同期対象外のファイル名",
+    excludedEntries:
+      ".DS_Store、Thumbs.db、末尾が .swp または ~ のファイル、先頭が .slate-tmp- のファイルは同期しません。その他の隠しファイル（.obsidian、.git など）は同期します。",
     autoUpdateLinks: "改名・移動時にリンクを自動更新",
     linkUpdateDescription:
       "有効な場合、確認したMarkdown・Wikiの参照を改名・移動と一緒に更新します。無効な場合、参照元の本文は変更しません。外部移動で壊れたリンクの手動修復はどちらでも使えます。",
@@ -445,6 +448,7 @@ export const ja = {
     refreshServer: "サーバー版を再取得",
     selectExplorerFile: "Explorerからファイルを選択してください。",
     propertiesHelp: "編集可能なMarkdownファイルを開くと表示されます。",
+    openDocumentProperties: "本文上部の属性を開く",
     diagnostics: "診断情報",
   },
   status: {
@@ -1105,6 +1109,8 @@ export const ja = {
     mathBlock: "数式ブロック",
     mermaid: "Mermaid",
     insertTable: "表を挿入",
+    tableRows: "本文行数",
+    tableColumns: "列数",
     formatTable: "表を整形",
     rowBefore: "上に行を追加",
     rowAfter: "下に行を追加",
@@ -1145,8 +1151,6 @@ export const ja = {
     content: "内容",
     calloutBody: "> 内容",
     calloutHeading: "> [!NOTE] 見出し\n",
-    firstColumn: "列 1",
-    secondColumn: "列 2",
     column: "列",
   },
   workspace: {

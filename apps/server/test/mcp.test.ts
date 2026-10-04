@@ -880,12 +880,24 @@ test("serves published Vault resources and tools, exact binary reads and idempot
       .results[0].path,
   ).toBe("folder/é%20.md");
   expect(
+    (await call("search", { query: "mcp-readable" })).structuredContent
+      .results[0],
+  ).toMatchObject({ size: 52, mediaType: "text/plain; charset=utf-8" });
+  expect(
     (await call("get_links", { path: "folder/é%20.md" })).structuredContent
       .outgoing[0].targetPath,
   ).toBe("note.html");
   const files = await call("list_files");
-  expect(JSON.stringify(files)).not.toContain(".git/config");
-  expect((await call("read_file", { path: ".git/config" })).isError).toBe(true);
+  expect(
+    files.structuredContent.entries.find(
+      (entry: { path: string }) => entry.path === "note.html",
+    ),
+  ).toMatchObject({ mediaType: "text/html; charset=utf-8", size: 16 });
+  expect(JSON.stringify(files)).toContain(".git/config");
+  expect(
+    (await call("read_file", { path: ".git/config" })).structuredContent
+      .content,
+  ).toBe("private internal data");
   expect(
     (await call("read_file", { path: "image.bin" })).structuredContent
       .contentBase64,

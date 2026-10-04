@@ -53,8 +53,7 @@ async function cachedVaultContent(path, request) {
     !replica ||
     replica.onlineOnly ||
     replica.entryType !== "file" ||
-    replica.kind !== "binary" ||
-    replica.size > 50 * 1024 * 1024
+    replica.kind !== "binary"
   )
     return null;
   if (!bytes) {
@@ -64,7 +63,6 @@ async function cachedVaultContent(path, request) {
         directory = await directory.getDirectoryHandle(segment);
       const handle = await directory.getFileHandle(segments.at(-1));
       const file = await handle.getFile();
-      if (file.size > 50 * 1024 * 1024) return null;
       bytes = new Uint8Array(await file.arrayBuffer());
     } else {
       const fallback = await existingDatabase("slate-local-vault");
@@ -83,7 +81,7 @@ async function cachedVaultContent(path, request) {
       }
     }
   }
-  if (!bytes || bytes.byteLength > 50 * 1024 * 1024) return null;
+  if (!bytes) return null;
   const mediaType = /^(image\/|audio\/|video\/|application\/pdf$)/.test(
     replica.mediaType ?? "",
   )

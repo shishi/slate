@@ -92,13 +92,15 @@ async function openDescriptorCount(
 }
 
 describe("VaultReader", () => {
-  test("lists a deterministic tree while hiding rather than excluding .obsidian", async () => {
+  test("lists a deterministic tree while marking .git and .obsidian as hidden", async () => {
     await withVault(async (root) => {
       const entries = await new VaultReader(root).listTree();
 
       expect(entries.map((entry) => entry.path)).toEqual([
+        ".git",
         ".obsidian",
         "Alpha",
+        ".git/config",
         ".obsidian/app.json",
         "Alpha/note.md",
         "binary.bin",
@@ -116,9 +118,7 @@ describe("VaultReader", () => {
       expect(entries.find((entry) => entry.path === "zeta.txt")).toMatchObject({
         updatedAt: (await lstat(join(root, "zeta.txt"))).mtime.toISOString(),
       });
-      expect(entries.some((entry) => entry.path.startsWith(".git"))).toBe(
-        false,
-      );
+      expect(entries.some((entry) => entry.path.startsWith(".git"))).toBe(true);
     });
   });
 

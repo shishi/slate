@@ -12,6 +12,7 @@ import {
 
 describe("workspace layout state", () => {
   test("bounds panel widths and toggles each desktop panel", () => {
+    expect(DEFAULT_LAYOUT_STATE.markdownViewMode).toBe("split");
     let state = DEFAULT_LAYOUT_STATE;
     state = adjustPanelWidth(state, "explorer", 1_000);
     state = adjustPanelWidth(state, "toc", -1_000);

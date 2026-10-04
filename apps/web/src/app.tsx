@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type {
   PropertyType,
@@ -117,7 +118,9 @@ import {
 import { SaveState } from "./features/workspace/save-state";
 import { SharedAttachments } from "./features/workspace/shared-attachments";
 import {
+  markdownTableCommands,
   SourceEditor,
+  type SourceEditorCommand,
   type SourceNavigation,
 } from "./features/workspace/source-editor";
 import { sourceLanguageForPath } from "./features/workspace/source-language";
@@ -662,6 +665,15 @@ function isSameDocumentIdentity(
         document.revision === identity.revision;
 }
 
+function subscribeViewportResize(onChange: () => void): () => void {
+  window.addEventListener("resize", onChange);
+  return () => window.removeEventListener("resize", onChange);
+}
+
+function isCompactViewport(): boolean {
+  return window.innerWidth <= 800;
+}
+
 export function App({
   api,
   sync = null,
@@ -692,6 +704,14 @@ export function App({
   const [workspace, setWorkspace] = useState(loadWorkspaceState);
   const [documentViewMode, setDocumentViewMode] =
     useState<DocumentViewMode>("source");
+  const compactViewport = useSyncExternalStore(
+    subscribeViewportResize,
+    isCompactViewport,
+  );
+  const effectiveDocumentViewMode =
+    compactViewport && documentViewMode === "split"
+      ? "source"
+      : documentViewMode;
   const [treeLoading, setTreeLoading] = useState(true);
   const [treeLoaded, setTreeLoaded] = useState(false);
   const [fileLoading, setFileLoading] = useState(false);
@@ -757,6 +777,10 @@ export function App({
   const [explorerView, setExplorerView] = useState<"files" | "trash">("files");
   const [tocOpen, setTocOpen] = useState(false);
   const [rightPaneView, setRightPaneView] = useState<RightPaneView>("toc");
+  const propertiesPanelRef = useRef<HTMLFieldSetElement>(null);
+  const editorCommandRef = useRef<
+    ((command: SourceEditorCommand) => boolean) | null
+  >(null);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const historyBusyRef = useRef(false);
@@ -3865,7 +3889,7 @@ export function App({
       return;
     }
     if (documentLanguage === "html") return;
-    if (documentViewMode === "source") return;
+    if (effectiveDocumentViewMode === "source") return;
     const target = [
       ...(markdownPreviewRef.current?.querySelectorAll("[id]") ?? []),
     ].find(
@@ -3878,13 +3902,13 @@ export function App({
   }, [
     document?.sessionId,
     documentLanguage,
-    documentViewMode,
+    effectiveDocumentViewMode,
     pendingTocNavigation,
   ]);
 
   const navigateToc = (id: string) => {
     if (!document) return;
-    if (safePreviewAvailable && documentViewMode === "source") {
+    if (safePreviewAvailable && effectiveDocumentViewMode === "source") {
       setDocumentViewMode("safe");
       if (documentLanguage === "markdown" || documentLanguage === "html") {
         setLayoutState((current) =>
@@ -3954,7 +3978,7 @@ export function App({
       requestId: sourceNavigationSequenceRef.current,
       sessionId: document.sessionId,
     });
-    if (focus && documentViewMode === "safe") {
+    if (focus && effectiveDocumentViewMode === "safe") {
       chooseDocumentViewMode("source");
     }
   };
@@ -4177,8 +4201,10 @@ export function App({
   }, []);
   const toggleSourcePreview = useCallback(() => {
     if (!safePreviewAvailable) return;
-    chooseDocumentViewMode(documentViewMode === "source" ? "safe" : "source");
-  }, [chooseDocumentViewMode, documentViewMode, safePreviewAvailable]);
+    chooseDocumentViewMode(
+      effectiveDocumentViewMode === "safe" ? "source" : "safe",
+    );
+  }, [chooseDocumentViewMode, effectiveDocumentViewMode, safePreviewAvailable]);
   const newNote = useCallback(
     (returnFocus?: HTMLElement | null) => {
       showOperation(
@@ -4205,6 +4231,19 @@ export function App({
   );
   const commandItems: SwitcherItem[] = useMemo(
     () => [
+      ...markdownTableCommands.map(({ command, label }) => ({
+        id: `editor:${command}`,
+        label,
+        searchText: `table ${command}`,
+        disabled: documentLanguage !== "markdown" || !documentEditable,
+      })),
+      {
+        id: "editor:insert-link",
+        label: ja.editor.insertLink,
+        detail: "Ctrl/Cmd+K",
+        searchText: "insert wiki markdown link",
+        disabled: documentLanguage !== "markdown" || !documentEditable,
+      },
       {
         id: "quick-open",
         label: ja.app.quickOpen,
@@ -4268,12 +4307,25 @@ export function App({
     [
       activeWorkspaceTab?.pinned,
       document,
+      documentEditable,
+      documentLanguage,
       layoutState.explorerCollapsed,
       layoutState.tocCollapsed,
       safePreviewAvailable,
     ],
   );
   const runCommand = (item: SwitcherItem) => {
+    const editorCommand =
+      markdownTableCommands.find(
+        ({ command }) => item.id === `editor:${command}`,
+      )?.command ?? (item.id === "editor:insert-link" ? "insert-link" : null);
+    if (editorCommand) {
+      closeSwitcher(false);
+      if (effectiveDocumentViewMode === "safe")
+        chooseDocumentViewMode("source");
+      editorCommandRef.current?.(editorCommand);
+      return;
+    }
     switch (item.id) {
       case "quick-open":
         setSwitcherMode("quick-open");
@@ -4414,6 +4466,68 @@ export function App({
     },
     [openFile, refreshTree],
   );
+  const documentProperties =
+    documentLanguage === "markdown" && document && !document.readOnly ? (
+      <fieldset
+        className="document-properties"
+        ref={propertiesPanelRef}
+        disabled={!documentEditable}
+        style={{ border: 0, margin: 0, padding: 0 }}
+      >
+        <MarkdownProperties
+          api={api}
+          onConvertProperty={
+            api.readReplacementDocuments && api.replaceTexts
+              ? (key, kind) => setPropertyConversion({ key, kind })
+              : undefined
+          }
+          key={`properties:${document.sessionId}`}
+          onChange={(value) => updateDocumentValue(value, true)}
+          repairBlockedReason={
+            historyBlockedReason ??
+            (operationSubmitting ||
+            undoBusy ||
+            Object.keys(recoveryBusy).length > 0
+              ? ja.app.operationBusy
+              : null)
+          }
+          onPreviewTimestampRepair={
+            api.previewTimestampRepair && api.repairTimestamps
+              ? async () => {
+                  const current = currentDocumentRef.current;
+                  if (
+                    !current ||
+                    current.readOnly ||
+                    historyStateRef.current.blockedReason ||
+                    fileMutationBusyRef.current > 0
+                  )
+                    throw new Error("timestamp_repair_pending_edits");
+                  return api.previewTimestampRepair?.({
+                    ...audit,
+                    path: current.path,
+                    baseRevision: historyStateRef.current.revision,
+                  });
+                }
+              : undefined
+          }
+          onRepairTimestamps={async (preview) => {
+            const warning = await mutateHistory(
+              "timestamp_repair",
+              preview.confirmationId,
+              {
+                path: preview.path,
+                revision: preview.baseRevision,
+                content: document.value,
+              },
+            );
+            setNotice(warning ?? ja.properties.repaired);
+            return warning;
+          }}
+          source={document.value}
+        />
+      </fieldset>
+    ) : null;
+
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
@@ -4428,6 +4542,9 @@ export function App({
         .filter((entry) => entry.type === "file")
         .map((entry) => entry.path)}
       onReadTagCandidates={api.listTags}
+      onCommandReady={(run) => {
+        editorCommandRef.current = run;
+      }}
       onReadLinkSource={async (path) =>
         (await api.readFile(path)).content ?? ""
       }
@@ -4452,7 +4569,7 @@ export function App({
         }
         if (
           documentLanguage !== "markdown" ||
-          documentViewMode !== "split" ||
+          effectiveDocumentViewMode !== "split" ||
           !layoutState.scrollSyncEnabled
         ) {
           return;
@@ -5123,26 +5240,28 @@ export function App({
                 className="view-mode-switch"
               >
                 <button
-                  aria-pressed={documentViewMode === "source"}
+                  aria-pressed={effectiveDocumentViewMode === "source"}
                   onClick={() => chooseDocumentViewMode("source")}
                   type="button"
                 >
                   {ja.app.edit}
                 </button>
                 <button
-                  aria-pressed={documentViewMode === "safe"}
+                  aria-pressed={effectiveDocumentViewMode === "safe"}
                   onClick={() => chooseDocumentViewMode("safe")}
                   type="button"
                 >
                   {ja.app.preview}
                 </button>
-                <button
-                  aria-pressed={documentViewMode === "split"}
-                  onClick={() => chooseDocumentViewMode("split")}
-                  type="button"
-                >
-                  {ja.app.split}
-                </button>
+                {!compactViewport ? (
+                  <button
+                    aria-pressed={effectiveDocumentViewMode === "split"}
+                    onClick={() => chooseDocumentViewMode("split")}
+                    type="button"
+                  >
+                    {ja.app.split}
+                  </button>
+                ) : null}
                 {documentLanguage === "markdown" ? (
                   <button
                     aria-label={ja.app.scrollSync}
@@ -5424,6 +5543,7 @@ export function App({
               ) : null}
             </section>
           ) : null}
+          {documentProperties}
           {documentViewer === "image" && document ? (
             <ImageViewer
               contentUrl={documentContentUrl}
@@ -5455,7 +5575,7 @@ export function App({
                   ? "document-workspace-split"
                   : "document-workspace-single"
               }`}
-              data-view-mode={documentViewMode}
+              data-view-mode={effectiveDocumentViewMode}
               style={
                 {
                   "--source-pane-width": `${layoutState.splitPercent}%`,
@@ -5463,7 +5583,7 @@ export function App({
               }
             >
               <div className="document-source-pane">{sourceEditor}</div>
-              {safePreviewAvailable && documentViewMode === "split" ? (
+              {safePreviewAvailable && effectiveDocumentViewMode === "split" ? (
                 <hr
                   aria-label={ja.app.resizePreview}
                   aria-orientation="vertical"
@@ -5537,7 +5657,7 @@ export function App({
                     }
                     programmaticPreviewScrollRef.current = null;
                     if (
-                      documentViewMode !== "split" ||
+                      effectiveDocumentViewMode !== "split" ||
                       !layoutState.scrollSyncEnabled
                     ) {
                       return;
@@ -5798,75 +5918,29 @@ export function App({
               id="right-pane-properties"
               role="tabpanel"
             >
-              {documentLanguage === "markdown" &&
-              document &&
-              !document.readOnly ? (
-                <fieldset
-                  disabled={!documentEditable}
-                  style={{ border: 0, margin: 0, padding: 0 }}
-                >
-                  <MarkdownProperties
-                    api={api}
-                    onConvertProperty={
-                      api.readReplacementDocuments && api.replaceTexts
-                        ? (key, kind) => setPropertyConversion({ key, kind })
-                        : undefined
-                    }
-                    key={`properties:${document.sessionId}`}
-                    onChange={(value) => updateDocumentValue(value, true)}
-                    repairBlockedReason={
-                      historyBlockedReason ??
-                      (operationSubmitting ||
-                      undoBusy ||
-                      Object.keys(recoveryBusy).length > 0
-                        ? ja.app.operationBusy
-                        : null)
-                    }
-                    onPreviewTimestampRepair={
-                      api.previewTimestampRepair && api.repairTimestamps
-                        ? async () => {
-                            const current = currentDocumentRef.current;
-                            if (
-                              !current ||
-                              current.readOnly ||
-                              historyStateRef.current.blockedReason ||
-                              fileMutationBusyRef.current > 0
-                            )
-                              throw new Error("timestamp_repair_pending_edits");
-                            return api.previewTimestampRepair?.({
-                              ...audit,
-                              path: current.path,
-                              baseRevision: historyStateRef.current.revision,
-                            });
-                          }
-                        : undefined
-                    }
-                    onRepairTimestamps={async (preview) => {
-                      const warning = await mutateHistory(
-                        "timestamp_repair",
-                        preview.confirmationId,
-                        {
-                          path: preview.path,
-                          revision: preview.baseRevision,
-                          content: document.value,
-                        },
-                      );
-                      setNotice(warning ?? ja.properties.repaired);
-                      return warning;
+              <section
+                aria-label={ja.properties.title}
+                className="markdown-properties-pane"
+              >
+                <h2>{ja.properties.title}</h2>
+                {documentProperties ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const details =
+                        propertiesPanelRef.current?.querySelector("details");
+                      if (!details) return;
+                      details.open = true;
+                      details.scrollIntoView?.({ block: "nearest" });
+                      details.querySelector("summary")?.focus();
                     }}
-                    pane
-                    source={document.value}
-                  />
-                </fieldset>
-              ) : (
-                <section
-                  aria-label={ja.properties.title}
-                  className="markdown-properties markdown-properties-pane"
-                >
-                  <h2>{ja.properties.title}</h2>
+                  >
+                    {ja.app.openDocumentProperties}
+                  </button>
+                ) : (
                   <p>{ja.app.propertiesHelp}</p>
-                </section>
-              )}
+                )}
+              </section>
             </div>
             <div
               aria-labelledby="right-pane-tab-links"

@@ -1,10 +1,13 @@
-import { autocompletion } from "@codemirror/autocomplete";
+import {
+  autocompletion,
+  type CompletionContext,
+} from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { css } from "@codemirror/lang-css";
 import { html } from "@codemirror/lang-html";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
-import { markdown } from "@codemirror/lang-markdown";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import {
   HighlightStyle,
   syntaxHighlighting,
@@ -61,6 +64,7 @@ export type SourceNavigation = {
 };
 
 export type SourceScrollOrigin = "restore" | "user";
+export type SourceEditorCommand = MarkdownTableCommand | "insert-link";
 
 const slateDarkHighlightStyle = HighlightStyle.define([
   { tag: tags.keyword, color: "#cba6f7" },
@@ -102,6 +106,9 @@ export type SourceEditorProps = {
   linkTargets?: readonly string[];
   onReadLinkSource?: (path: string) => Promise<string>;
   onReadTagCandidates?: () => Promise<readonly string[]>;
+  onCommandReady?: (
+    run: ((command: SourceEditorCommand) => boolean) | null,
+  ) => void;
 };
 
 type MarkdownLinkDraft = {
@@ -147,6 +154,7 @@ function applyMarkdownCommand(
 function applyMarkdownTableCommand(
   view: EditorView,
   command: MarkdownTableCommand,
+  dimensions?: { rows: number; columns: number },
 ): boolean {
   if (view.state.readOnly) return false;
   const selection = view.state.selection.main;
@@ -154,6 +162,7 @@ function applyMarkdownTableCommand(
     view.state.doc.toString(),
     { from: selection.from, to: selection.to },
     command,
+    dimensions,
   );
   if (!edit) return false;
   view.dispatch({
@@ -190,7 +199,7 @@ const markdownInsertCommands: readonly {
   { command: "mermaid", label: ja.editor.mermaid },
 ];
 
-const markdownTableCommands: readonly {
+export const markdownTableCommands: readonly {
   command: MarkdownTableCommand;
   label: string;
 }[] = [
@@ -232,11 +241,16 @@ export function SourceEditor({
   linkTargets = [],
   onReadLinkSource,
   onReadTagCandidates,
+  onCommandReady,
 }: SourceEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const linkTargetListId = useId();
   const [linkDraft, setLinkDraft] = useState<MarkdownLinkDraft | null>(null);
+  const [tableDimensions, setTableDimensions] = useState<{
+    rows: number;
+    columns: number;
+  } | null>(null);
   const [fileLinkHeadings, setFileLinkHeadings] = useState<{
     path: string;
     headings: DocumentHeading[];
@@ -254,6 +268,7 @@ export function SourceEditor({
     | undefined
   >(undefined);
   const openLinkDialogRef = useRef<() => boolean>(() => false);
+  const openTableDialogRef = useRef<() => boolean>(() => false);
   const viewRef = useRef<EditorView | null>(null);
   const initialValueRef = useRef(value);
   const initialLanguageRef = useRef(language);
@@ -269,6 +284,7 @@ export function SourceEditor({
   const onAttachmentErrorRef = useRef(onAttachmentError);
   const onReadLinkSourceRef = useRef(onReadLinkSource);
   const onReadTagCandidatesRef = useRef(onReadTagCandidates);
+  const onCommandReadyRef = useRef(onCommandReady);
   const tagCandidatesRef = useRef<Promise<readonly string[]> | null>(null);
   const cancelInitialScrollRef = useRef<() => void>(() => undefined);
   const applyingExternalRef = useRef(false);
@@ -288,6 +304,7 @@ export function SourceEditor({
   onAttachmentErrorRef.current = onAttachmentError;
   onReadLinkSourceRef.current = onReadLinkSource;
   onReadTagCandidatesRef.current = onReadTagCandidates;
+  onCommandReadyRef.current = onCommandReady;
   documentPathRef.current = documentPath;
 
   openLinkDialogRef.current = () => {
@@ -304,6 +321,18 @@ export function SourceEditor({
       style: "wiki",
       target: "",
       label: view.state.doc.sliceString(selection.from, selection.to),
+    });
+    return true;
+  };
+  openTableDialogRef.current = () => {
+    const view = viewRef.current;
+    if (!view || view.state.readOnly || languageRef.current !== "markdown")
+      return false;
+    const selection = view.state.selection.main;
+    const selected = view.state.sliceDoc(selection.from, selection.to);
+    setTableDimensions({
+      rows: selected ? selected.split("\n").length : 1,
+      columns: 2,
     });
     return true;
   };
@@ -425,65 +454,61 @@ export function SourceEditor({
         syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
         EditorView.theme({}, { dark: true }),
-        autocompletion({
-          override: [
-            async (context) => {
-              if (languageRef.current !== "markdown" || context.state.readOnly)
-                return null;
-              const token = context.matchBefore(/#[\p{Letter}\p{Number}_/-]+/u);
+        autocompletion(),
+        markdownLanguage.data.of({
+          autocomplete: async (context: CompletionContext) => {
+            if (languageRef.current !== "markdown" || context.state.readOnly)
+              return null;
+            const token = context.matchBefore(/#[\p{Letter}\p{Number}_/-]+/u);
+            if (
+              !token ||
+              /[\p{Letter}\p{Number}_/\\-]/u.test(
+                context.state.sliceDoc(Math.max(0, token.from - 1), token.from),
+              )
+            )
+              return null;
+            for (
+              let node: ReturnType<typeof syntaxTree>["topNode"] | null =
+                syntaxTree(context.state).resolveInner(context.pos - 1, -1);
+              node;
+              node = node.parent
+            ) {
               if (
-                !token ||
-                /[\p{Letter}\p{Number}_/\\-]/u.test(
-                  context.state.sliceDoc(
-                    Math.max(0, token.from - 1),
-                    token.from,
-                  ),
+                /^(?:FencedCode|CodeBlock|InlineCode|Link|Image|URL|HTMLBlock|HTMLTag)$/.test(
+                  node.name,
                 )
               )
                 return null;
-              for (
-                let node: ReturnType<typeof syntaxTree>["topNode"] | null =
-                  syntaxTree(context.state).resolveInner(context.pos - 1, -1);
-                node;
-                node = node.parent
-              ) {
-                if (
-                  /^(?:FencedCode|CodeBlock|InlineCode|Link|Image|URL|HTMLBlock|HTMLTag)$/.test(
-                    node.name,
-                  )
-                )
-                  return null;
-              }
-              tagCandidatesRef.current ??= Promise.resolve(
-                onReadTagCandidatesRef.current?.() ?? [],
-              ).catch(() => []);
-              const known = await tagCandidatesRef.current;
-              const local = extractMarkdownTags(
-                documentPathRef.current ?? "current.md",
-                context.state.doc.toString(),
-              );
-              const prefix = token.text
-                .slice(1)
-                .normalize("NFC")
-                .toLocaleLowerCase("en-US");
-              const candidates = [...new Set([...known, ...local])]
-                .filter((tag) =>
-                  tag
-                    .normalize("NFC")
-                    .toLocaleLowerCase("en-US")
-                    .startsWith(prefix),
-                )
-                .sort()
-                .slice(0, MAX_SEARCH_RESULTS);
-              return {
-                from: token.from + 1,
-                options: candidates.map((label) => ({
-                  label,
-                  type: "keyword",
-                })),
-              };
-            },
-          ],
+            }
+            tagCandidatesRef.current ??= Promise.resolve(
+              onReadTagCandidatesRef.current?.() ?? [],
+            ).catch(() => []);
+            const known = await tagCandidatesRef.current;
+            const local = extractMarkdownTags(
+              documentPathRef.current ?? "current.md",
+              context.state.doc.toString(),
+            );
+            const prefix = token.text
+              .slice(1)
+              .normalize("NFC")
+              .toLocaleLowerCase("en-US");
+            const candidates = [...new Set([...known, ...local])]
+              .filter((tag) =>
+                tag
+                  .normalize("NFC")
+                  .toLocaleLowerCase("en-US")
+                  .startsWith(prefix),
+              )
+              .sort()
+              .slice(0, MAX_SEARCH_RESULTS);
+            return {
+              from: token.from + 1,
+              options: candidates.map((label) => ({
+                label,
+                type: "keyword",
+              })),
+            };
+          },
         }),
         keymap.of([
           {
@@ -512,9 +537,7 @@ export function SourceEditor({
           },
           {
             key: "Mod-Shift-t",
-            run: (view) =>
-              languageRef.current === "markdown" &&
-              applyMarkdownTableCommand(view, "insert-table"),
+            run: () => openTableDialogRef.current(),
           },
           {
             key: "Mod-k",
@@ -744,12 +767,20 @@ export function SourceEditor({
       passive: true,
     });
     viewRef.current = view;
+    onCommandReadyRef.current?.((command) => {
+      if (view.state.readOnly || languageRef.current !== "markdown")
+        return false;
+      if (command === "insert-link") return openLinkDialogRef.current();
+      if (command === "insert-table") return openTableDialogRef.current();
+      return applyMarkdownTableCommand(view, command);
+    });
     return () => {
       active = false;
       pendingAttachments.clear();
       attachFilesAtRef.current = undefined;
       cancelInitialScrollRef.current = () => undefined;
       viewRef.current = null;
+      onCommandReadyRef.current?.(null);
       if (restoreFrame !== null) {
         editorWindow?.cancelAnimationFrame(restoreFrame);
       }
@@ -897,10 +928,14 @@ export function SourceEditor({
                 onChange={(event) => {
                   const view = viewRef.current;
                   if (view) {
-                    applyMarkdownTableCommand(
-                      view,
-                      event.currentTarget.value as MarkdownTableCommand,
-                    );
+                    if (event.currentTarget.value === "insert-table") {
+                      openTableDialogRef.current();
+                    } else {
+                      applyMarkdownTableCommand(
+                        view,
+                        event.currentTarget.value as MarkdownTableCommand,
+                      );
+                    }
                   }
                   event.currentTarget.value = "";
                 }}
@@ -957,6 +992,78 @@ export function SourceEditor({
             </>
           ) : null}
         </div>
+      ) : null}
+      {tableDimensions && !readOnly && language === "markdown" ? (
+        <form
+          aria-label={ja.editor.insertTable}
+          className="source-editor-link-dialog"
+          role="dialog"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              setTableDimensions(null);
+              viewRef.current?.focus();
+            }
+          }}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const view = viewRef.current;
+            if (
+              !view ||
+              !Number.isInteger(tableDimensions.rows) ||
+              tableDimensions.rows < 1 ||
+              !Number.isInteger(tableDimensions.columns) ||
+              tableDimensions.columns < 1
+            )
+              return;
+            applyMarkdownTableCommand(view, "insert-table", tableDimensions);
+            setTableDimensions(null);
+          }}
+        >
+          <label>
+            {ja.editor.tableRows}
+            <input
+              ref={focusLinkTarget}
+              type="number"
+              min={1}
+              step={1}
+              required
+              value={tableDimensions.rows}
+              onChange={(event) =>
+                setTableDimensions({
+                  ...tableDimensions,
+                  rows: Number(event.currentTarget.value),
+                })
+              }
+            />
+          </label>
+          <label>
+            {ja.editor.tableColumns}
+            <input
+              type="number"
+              min={1}
+              step={1}
+              required
+              value={tableDimensions.columns}
+              onChange={(event) =>
+                setTableDimensions({
+                  ...tableDimensions,
+                  columns: Number(event.currentTarget.value),
+                })
+              }
+            />
+          </label>
+          <button type="submit">{ja.editor.insert}</button>
+          <button
+            type="button"
+            onClick={() => {
+              setTableDimensions(null);
+              viewRef.current?.focus();
+            }}
+          >
+            {ja.common.cancel}
+          </button>
+        </form>
       ) : null}
       {linkDraft && !readOnly && language === "markdown" ? (
         <form

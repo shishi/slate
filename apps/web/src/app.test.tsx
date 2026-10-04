@@ -4062,7 +4062,7 @@ describe("App", () => {
         explorerCollapsed: true,
         tocCollapsed: true,
         splitPercent: 50,
-        markdownViewMode: "source",
+        markdownViewMode: "split",
         htmlViewMode: "safe",
         scrollSyncEnabled: true,
         editorLineWrapping: false,
@@ -6492,7 +6492,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const markdownWorkspace = container.querySelector(".document-workspace");
-    expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
+    expect(markdownWorkspace).toHaveAttribute("data-view-mode", "split");
     const markdownPreview = screen.getByRole("region", {
       name: "Markdown Safeプレビュー",
     });
@@ -6506,6 +6506,52 @@ describe("App", () => {
     expect(markdownEditor?.state.doc.toString()).toBe(markdownSource);
     if (!markdownEditor)
       throw new Error("CodeMirror EditorView was not created");
+    const desktopWidth = window.innerWidth;
+    const resizeViewport = (width: number) => {
+      act(() => {
+        window.innerWidth = width;
+        fireEvent(window, new Event("resize"));
+      });
+    };
+    try {
+      resizeViewport(800);
+      expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
+      expect(screen.getByRole("button", { name: "編集" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      expect(
+        screen.queryByRole("separator", { name: "編集・プレビュー幅を変更" }),
+      ).toBeNull();
+      expect(screen.queryByRole("button", { name: "分割" })).toBeNull();
+      expect(
+        JSON.parse(localStorage.getItem("slate.workspace-layout.v1") ?? "{}")
+          .markdownViewMode,
+      ).toBe("split");
+      resizeViewport(801);
+      expect(markdownWorkspace).toHaveAttribute("data-view-mode", "split");
+      expect(
+        screen.getByRole("separator", { name: "編集・プレビュー幅を変更" }),
+      ).toBeInTheDocument();
+      expect(
+        EditorView.findFromDOM(
+          screen.getByRole("textbox", { name: "ソースエディター" }),
+        ),
+      ).toBe(markdownEditor);
+      expect(screen.getByRole("button", { name: "分割" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      resizeViewport(800);
+      fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+      expect(markdownWorkspace).toHaveAttribute("data-view-mode", "safe");
+      fireEvent.click(screen.getByRole("button", { name: "編集" }));
+      resizeViewport(801);
+      expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
+      fireEvent.click(screen.getByRole("button", { name: "分割" }));
+    } finally {
+      resizeViewport(desktopWidth);
+    }
     act(() => {
       markdownEditor.dispatch({
         changes: {
@@ -6894,6 +6940,7 @@ describe("App", () => {
       const targetScroll = vi.fn();
       target.scrollIntoView = targetScroll;
       const toc = screen.getByRole("navigation", { name: "文書の目次" });
+      fireEvent.click(screen.getByRole("button", { name: "編集" }));
       expect(target.closest(".document-workspace")).toHaveAttribute(
         "data-view-mode",
         "source",
@@ -7564,7 +7611,7 @@ describe("App", () => {
     ).toBeVisible();
   });
 
-  test("shows Markdown properties only in the switchable right pane", async () => {
+  test("shows foldable Markdown properties above editing and preview without a second form", async () => {
     const source = "---\ntitle: Hello\n---\nBody\n";
     const { container } = render(
       <App
@@ -7585,19 +7632,26 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
 
-    const sourcePane = container.querySelector(".document-source-pane");
-    expect(sourcePane).not.toBeNull();
-    expect(sourcePane?.querySelector(".markdown-properties")).toBeNull();
+    const properties = container.querySelector(".document-properties");
+    expect(properties).not.toBeNull();
+    const details = properties?.querySelector("details");
+    expect(details).toHaveAttribute("open");
     expect(
-      screen.queryByRole("region", { name: "プロパティー title" }),
-    ).toBeNull();
+      screen.getByRole("region", { name: "プロパティー title" }),
+    ).toBeVisible();
+    if (!details) throw new Error("Properties details was not created");
+    fireEvent.click(within(details).getByText("属性", { selector: "summary" }));
+    expect(details).not.toHaveAttribute("open");
 
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-
-    const properties = screen.getByRole("region", { name: "属性" });
+    fireEvent.click(
+      screen.getByRole("button", { name: "本文上部の属性を開く" }),
+    );
+    expect(details).toHaveAttribute("open");
     expect(
-      within(properties).getByRole("region", { name: "プロパティー title" }),
+      within(details).getByRole("region", { name: "プロパティー title" }),
     ).toBeVisible();
+    expect(container.querySelectorAll(".markdown-properties")).toHaveLength(1);
     expect(
       screen.getByRole("textbox", { name: "ソースエディター" }),
     ).toBeVisible();
@@ -7638,7 +7692,7 @@ describe("App", () => {
     );
   });
 
-  test("preserves unfinished property form state while switching right-pane tabs", async () => {
+  test("preserves unfinished property form state while folded and switching right-pane tabs", async () => {
     const source = "---\ntitle: Hello\n---\nBody\n";
     render(
       <App
@@ -7663,9 +7717,19 @@ describe("App", () => {
       target: { value: "draft-property" },
     });
 
+    const details = screen.getByText("属性", {
+      selector: "summary",
+    }).parentElement;
+    if (!details) throw new Error("Properties details was not created");
+    fireEvent.click(screen.getByText("属性", { selector: "summary" }));
     fireEvent.click(screen.getByRole("tab", { name: "目次" }));
-    expect(screen.queryByRole("textbox", { name: "新しい属性名" })).toBeNull();
+    expect(
+      screen.getByRole("textbox", { name: "新しい属性名" }),
+    ).not.toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "本文上部の属性を開く" }),
+    );
 
     expect(screen.getByRole("textbox", { name: "新しい属性名" })).toHaveValue(
       "draft-property",
@@ -8448,6 +8512,50 @@ describe("App", () => {
     expect(
       await screen.findByRole("dialog", { name: "ファイルを作成" }),
     ).toBeVisible();
+  });
+
+  test("runs table editing and insertion and link insertion through the command palette", async () => {
+    const source = "| A | B |\n| --- | --- |\n| x | y |";
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: source,
+            revision: "revision-1",
+            size: source.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: { anchor: 2 } });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    let query = screen.getByRole("combobox", { name: "コマンドパレット" });
+    fireEvent.change(query, { target: { value: "右に列を追加" } });
+    fireEvent.keyDown(query, { key: "Enter" });
+    expect(view.state.doc.line(1).text.match(/\|/g)).toHaveLength(4);
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe(source);
+    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    query = screen.getByRole("combobox", { name: "コマンドパレット" });
+    fireEvent.change(query, { target: { value: "表を挿入" } });
+    fireEvent.keyDown(query, { key: "Enter" });
+    expect(screen.getByRole("dialog", { name: "表を挿入" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    query = screen.getByRole("combobox", { name: "コマンドパレット" });
+    fireEvent.change(query, { target: { value: "リンクを挿入" } });
+    fireEvent.keyDown(query, { key: "Enter" });
+    expect(screen.getByRole("dialog", { name: "リンクを挿入" })).toBeVisible();
   });
 
   test("maps fixed new, preview, and close shortcuts to workspace commands", async () => {

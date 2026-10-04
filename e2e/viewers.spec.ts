@@ -3,6 +3,75 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { pdfFixture } from "./pdf-fixture";
 
+test("uploads and serves a cached attachment offline above the runtime default body limit", async ({
+  page,
+  context,
+  request,
+}) => {
+  test.setTimeout(60_000);
+  const path = "large-offline.bin";
+  const bytes = Buffer.alloc(129 * 1024 * 1024, 37);
+  const uploaded = await request.post("/api/v1/operations/upload", {
+    params: {
+      path,
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "large-offline-attachment",
+    },
+    headers: { "Content-Type": "application/octet-stream" },
+    data: bytes,
+  });
+  expect(uploaded.status()).toBe(200);
+  await page.goto("/");
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async (path) => {
+          const database = await new Promise<IDBDatabase>((resolve, reject) => {
+            const open = indexedDB.open("slate");
+            open.onsuccess = () => resolve(open.result);
+            open.onerror = () => reject(open.error);
+          });
+          try {
+            return await new Promise<boolean>((resolve, reject) => {
+              const read = database
+                .transaction("replica")
+                .objectStore("replica")
+                .get(path);
+              read.onsuccess = () => resolve(read.result?.onlineOnly === false);
+              read.onerror = () => reject(read.error);
+            });
+          } finally {
+            database.close();
+          }
+        }, path),
+      { timeout: 30_000 },
+    )
+    .toBe(true);
+  await context.setOffline(true);
+  try {
+    expect(
+      await page.evaluate(async (path) => {
+        const response = await fetch(`/api/v1/content?path=${path}`, {
+          headers: { Range: "bytes=0-15" },
+        });
+        return {
+          status: response.status,
+          range: response.headers.get("Content-Range"),
+          bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
+        };
+      }, path),
+    ).toEqual({
+      status: 206,
+      range: `bytes 0-15/${bytes.byteLength}`,
+      bytes: Array<number>(16).fill(37),
+    });
+  } finally {
+    await context.setOffline(false);
+  }
+});
+
 test("shows a symlink as entry information and restores it offline without opening the target", async ({
   page,
   context,
@@ -365,7 +434,9 @@ test("switches editing, preview, and split layouts at every width", async ({
   await expect(editor).toBeVisible();
   await expect(
     page.getByRole("region", { name: "Markdown Safeプレビュー" }),
-  ).toBeHidden();
+  ).toBeVisible();
+  await expect(workspace).toHaveAttribute("data-view-mode", "split");
+  await modeGroup.getByRole("button", { name: "編集", exact: true }).click();
   await expect(modeGroup).toBeVisible();
   await expect(sourcePane).toBeVisible();
   await expect(previewPane).toBeHidden();
@@ -408,7 +479,9 @@ test("switches editing, preview, and split layouts at every width", async ({
     throw new Error("source editor is missing");
   }
 
-  await modeGroup.getByRole("button", { name: "プレビュー" }).click();
+  await modeGroup
+    .getByRole("button", { name: "プレビュー", exact: true })
+    .click();
   await expect(sourcePane).toBeHidden();
   await expect(previewPane).toBeVisible();
   const editorAfterSafe = await sourcePane
@@ -447,7 +520,7 @@ test("uses Safe previews and semantic standalone media viewers", async ({
   await page.goto("/");
 
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
-  await page.getByRole("button", { name: "プレビュー" }).click();
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
   const markdownPreview = page.getByRole("region", {
     name: "Markdown Safeプレビュー",
   });
