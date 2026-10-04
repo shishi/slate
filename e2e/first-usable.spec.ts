@@ -142,9 +142,11 @@ test("completes the first usable Vault journey", async ({
   expect(createdAt).toBeDefined();
   expect(initialUpdatedAt).toBeDefined();
 
-  await page
-    .getByRole("textbox", { name: "ソースエディター" })
-    .fill("# Journey\n\nonline edit");
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const webkit = browserName === "webkit";
+  const selectAllKey = webkit ? "Meta+a" : "Control+a";
+  await editor.press(selectAllKey);
+  await page.keyboard.insertText("# Journey\n\nonline edit");
   await waitForRemoteContent(page, "journey.md", "online edit");
   const edited = await readRemote(page, "journey.md");
   expect(edited.content).toContain(`created_at: ${createdAt}`);
@@ -257,7 +259,6 @@ test("completes the first usable Vault journey", async ({
   expect(htmlSource).not.toContain("<script");
 
   await expectOfflineShellReady(page);
-  const webkit = browserName === "webkit";
   if (webkit) await writeFile(outageMarker, "offline\n", "utf8");
   try {
     if (webkit) {
@@ -269,9 +270,8 @@ test("completes the first usable Vault journey", async ({
     }
     await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
     await openFile(page, "renamed.md");
-    await page
-      .getByRole("textbox", { name: "ソースエディター" })
-      .fill("# Journey\n\noffline queued edit");
+    await editor.press(selectAllKey);
+    await page.keyboard.insertText("# Journey\n\noffline queued edit");
     await expect(
       page.getByText(webkit ? "下書き保存済み" : "ローカル保留", {
         exact: true,
@@ -303,9 +303,8 @@ test("completes the first usable Vault journey", async ({
   });
   expect(external.ok()).toBe(true);
 
-  await page
-    .getByRole("textbox", { name: "ソースエディター" })
-    .fill("# Journey\n\nlocal stale value");
+  await editor.press(selectAllKey);
+  await page.keyboard.insertText("# Journey\n\nlocal stale value");
   const conflict = page.getByRole("region", { name: "同期競合: renamed.md" });
   await expect(conflict).toBeVisible({ timeout: 15_000 });
   await expect(
