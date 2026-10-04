@@ -2302,6 +2302,74 @@ export class SyncEngine {
     });
   }
 
+  async discardDeletedConflict(operationId: string): Promise<string> {
+    return this.#synchronizationGate.runExclusive(() =>
+      this.#mutationGate.runExclusive(async () => {
+        if (this.#stopped) throw new Error("sync_stopped");
+        const candidate = await this.#database.get("conflicts", operationId);
+        if (
+          !candidate?.serverDeleted ||
+          candidate.upload ||
+          candidate.trash ||
+          candidate.localBytes
+        )
+          throw new Error("deleted_recovery_unavailable");
+        const conflicts = await this.#database.getAll("conflicts");
+        const pending = await this.#database.getAll("pendingOperations");
+        const sourceConflicts = conflicts.filter(
+          (item) => item.path === candidate.path,
+        );
+        const sourcePending = pending.filter(
+          (item) => item.path === candidate.path,
+        );
+        if (
+          sourceConflicts.some(
+            (item) =>
+              !item.serverDeleted ||
+              item.upload ||
+              item.trash ||
+              item.localBytes,
+          ) ||
+          sourcePending.some(
+            (item) =>
+              item.upload ||
+              item.trash ||
+              item.createFile ||
+              item.createDirectory,
+          )
+        )
+          throw new Error("deleted_recovery_changed");
+        await this.#vault.remove(candidate.path);
+        const transaction = this.#database.transaction(
+          ["conflicts", "drafts", "replica", "pendingOperations"],
+          "readwrite",
+        );
+        for (const item of sourceConflicts)
+          await transaction.objectStore("conflicts").delete(item.operationId);
+        for (const item of sourcePending)
+          await transaction
+            .objectStore("pendingOperations")
+            .delete(item.operationId);
+        await transaction.objectStore("drafts").delete(candidate.path);
+        await transaction.objectStore("replica").delete(candidate.path);
+        await transaction.done;
+        this.releaseEditingOperation(candidate.path);
+        const remaining = await this.#database.getAll("conflicts");
+        const pendingCount = await this.#database.count("pendingOperations");
+        this.#update({
+          conflicts: remaining,
+          pendingCount,
+          status: remaining.length
+            ? "conflict"
+            : pendingCount
+              ? "offline"
+              : "synced",
+        });
+        return candidate.path;
+      }),
+    );
+  }
+
   async restoreDeletedConflict(
     operationId: string,
     destinationPath: string,

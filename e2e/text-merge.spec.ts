@@ -222,6 +222,141 @@ for (const restoreAsCopy of [false, true]) {
   });
 }
 
+test("deleted edits can be discarded offline after confirmation without changing a recreated server file", async ({
+  page,
+  request,
+}) => {
+  const path = "discard-deleted-edit.html";
+  const original = "<p>original</p>";
+  const local = "<p>local edit</p>";
+  const latest = "<p>latest local edit</p>";
+  const server = "<p>recreated server file</p>";
+  const otherPath = "kept-discard.html";
+  const create = (content: string, targetPath = path) =>
+    request.post("/api/v1/operations/create-file", {
+      data: {
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "playwright",
+        path: targetPath,
+        content,
+      },
+    });
+  expect((await create(original)).ok()).toBe(true);
+  expect((await create(original, otherPath)).ok()).toBe(true);
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: otherPath, exact: true })
+    .press("Enter");
+  await expect(
+    page.getByRole("tab", { name: otherPath, exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
+  await page.getByRole("button", { name: "編集", exact: true }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+    )
+    .toBe(true);
+  await page.context().setOffline(true);
+  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  await editor.fill(local);
+  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  expect(
+    (
+      await request.post("/api/v1/operations/trash", {
+        data: {
+          operationId: crypto.randomUUID(),
+          actor: "e2e",
+          client: "playwright",
+          path,
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.context().setOffline(false);
+  await expect(
+    page.getByText("サーバーでは削除されています", { exact: true }),
+  ).toBeVisible();
+  await page.context().setOffline(true);
+  await page.evaluate(async () => {
+    await new Promise<void>((acquired) => {
+      void navigator.locks.request("slate-browser-sync", async () => {
+        acquired();
+        await new Promise<void>((release) => {
+          Object.assign(window, { releaseDiscardLock: release });
+        });
+      });
+    });
+  });
+  await editor.fill(latest);
+  await expect(
+    page
+      .getByRole("region", { name: "ローカル版", exact: true })
+      .locator("pre"),
+  ).toHaveText(latest);
+  await expect
+    .poll(async () =>
+      page.evaluate(
+        async () =>
+          (await navigator.locks.query()).pending?.some(
+            (lock) => lock.name === "slate-browser-sync",
+          ) ?? false,
+      ),
+    )
+    .toBe(true);
+  expect((await create(server)).ok()).toBe(true);
+  page.once("dialog", (dialog) => dialog.dismiss());
+  const discard = page.getByRole("button", {
+    name: "編集内容を破棄",
+    exact: true,
+  });
+  await discard.click();
+  await expect(editor).toHaveText(latest);
+  await expect(
+    page.getByText("サーバーでは削除されています", { exact: true }),
+  ).toBeVisible();
+  page.once("dialog", (dialog) => dialog.accept());
+  await discard.click();
+  await expect(editor).toHaveAttribute("contenteditable", "false");
+  await page
+    .getByRole("treeitem", { name: otherPath, exact: true })
+    .press("Enter");
+  await page.evaluate(() => {
+    (
+      window as Window & { releaseDiscardLock: () => void }
+    ).releaseDiscardLock();
+  });
+  await expect(page.getByRole("tab", { name: path, exact: true })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("textbox", { name: "ソースエディター" }),
+  ).toHaveText(original);
+  await expect(
+    page.getByRole("tab", { name: otherPath, exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await page.reload();
+  await expect(
+    page.getByText("サーバーでは削除されています", { exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("treeitem", { name: path, exact: true }),
+  ).toHaveCount(0);
+  expect(
+    (await (await request.get(`/api/v1/files?path=${path}`)).json()).content,
+  ).toBe(server);
+  await page.context().setOffline(false);
+  await page.reload();
+  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
+  await expect(
+    page.getByRole("textbox", { name: "ソースエディター" }),
+  ).toHaveText(server);
+  await expect(
+    page.getByText("サーバーでは削除されています", { exact: true }),
+  ).toHaveCount(0);
+});
+
 test("independent device edits merge through newer typing and local Undo while overlaps keep both versions", async ({
   page,
   browser,

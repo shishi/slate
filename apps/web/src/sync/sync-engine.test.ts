@@ -108,6 +108,69 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("discards deleted edits locally including newer drafts and saves without touching other files", async () => {
+    const save = vi.fn();
+    const { engine, vault } = await createEngine({
+      remote: transport({ save }),
+    });
+    if (!database) throw new Error("database unavailable");
+    const localDatabase = database;
+    const candidate = {
+      operationId: "discard-me",
+      path: "deleted.html",
+      baseRevision: "old",
+      localValue: "local",
+      serverValue: "",
+      serverRevision: "",
+      serverDeleted: true as const,
+      createdAt: 1,
+    };
+    await localDatabase.put("conflicts", candidate);
+    await localDatabase.put("drafts", {
+      path: candidate.path,
+      baseRevision: "old",
+      content: "newer draft",
+      revision: 1,
+      updatedAt: 2,
+    });
+    await localDatabase.put("pendingOperations", {
+      operationId: "newer-save",
+      path: candidate.path,
+      baseRevision: "old",
+      content: "newer save",
+      createdAt: 3,
+    });
+    for (const path of [candidate.path, "kept.html"]) {
+      await vault.write(path, encoder.encode("local"));
+      await localDatabase.put("replica", {
+        path,
+        kind: "html",
+        revision: "old",
+        size: 5,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+        entryType: "file",
+      });
+    }
+    await expect(
+      engine.discardDeletedConflict(candidate.operationId),
+    ).resolves.toBe(candidate.path);
+    expect(save).not.toHaveBeenCalled();
+    expect(await localDatabase.getAll("conflicts")).toEqual([]);
+    expect(await localDatabase.getAll("pendingOperations")).toEqual([]);
+    expect(await localDatabase.getAll("drafts")).toEqual([]);
+    expect(await localDatabase.get("replica", candidate.path)).toBeUndefined();
+    expect(await vault.read(candidate.path)).toBeUndefined();
+    expect(await localDatabase.get("replica", "kept.html")).toBeDefined();
+    expect(decoder.decode(await vault.read("kept.html"))).toBe("local");
+    await engine.initialize();
+    expect(engine.state.conflicts).toEqual([]);
+    expect(engine.state.pendingCount).toBe(0);
+    expect(await vault.read(candidate.path)).toBeUndefined();
+    await engine.stop();
+  });
+
   test("restores deleted edits with the latest draft and keeps the candidate across a failed attempt and restart", async () => {
     const save = vi.fn(
       async (_operation: SyncOperation): Promise<SaveResult> => ({

@@ -379,6 +379,10 @@ export const ja = {
       "削除されたファイルの編集内容を端末に保持しています。元のパスまたは別のパスへ復元できます。同名ファイルは上書きしません。復元には接続が必要です。",
     deletedRecoveryPath: "復元先のパス",
     restoreDeletedEdits: "編集内容を復元",
+    discardDeletedEdits: "編集内容を破棄",
+    deletedEditsDiscarded: "保持していた編集内容を破棄しました。",
+    deletedDiscardFailed:
+      "編集内容を破棄できませんでした。再試行してください。",
     deletedRecoveryOccupied:
       "復元先にファイルがあります。別のパスを指定してください。",
     deletedRecoveryFailed:
@@ -543,7 +547,7 @@ export const ja = {
       {
         label: "conflict preservation",
         description:
-          "競合した両版の保持と、削除された保存先への編集内容の保持・ダウンロード・指定パスへの復元",
+          "競合した両版の保持と、削除された保存先への編集内容の保持・ダウンロード・指定パスへの復元・確認付きの破棄",
       },
       {
         label: "Markdown Safe Preview",

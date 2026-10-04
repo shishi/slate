@@ -112,6 +112,7 @@ export type SyncServices = {
     destinationPath: string,
     content: string,
   ) => Promise<RecoveredStaleDocument>;
+  discardDeletedConflict: (operationId: string) => Promise<string>;
 };
 
 export type StaleMutationRecovery = {
@@ -4027,6 +4028,10 @@ export function SyncProvider({
             content,
             revision: saved.revision,
           };
+        },
+        discardDeletedConflict: async (operationId) => {
+          await queue.flush();
+          return engine.discardDeletedConflict(operationId);
         },
         restoreDeletedConflict: async (
           operationId,

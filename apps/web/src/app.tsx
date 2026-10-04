@@ -670,6 +670,7 @@ export function App({
             | "eraseLocalData"
             | "resolveConflict"
             | "restoreDeletedConflict"
+            | "discardDeletedConflict"
             | "staleRecoveries"
             | "state"
           >
@@ -1201,6 +1202,7 @@ export function App({
         !document.readOnly &&
         ownsDocument() &&
         !fileLoading &&
+        !deletedRecoveryBusy &&
         !historyBusy &&
         Object.keys(recoveryBusy).length === 0,
     ),
@@ -1816,6 +1818,10 @@ export function App({
 
   const openFile = useCallback(
     async (path: string) => {
+      if (deletedRecoveryBusy) {
+        setNotice(ja.app.switchPending);
+        return false;
+      }
       if (
         attachmentBusyRef.current > 0 &&
         path !== currentDocumentRef.current?.path
@@ -1906,6 +1912,7 @@ export function App({
     [
       api,
       autosave,
+      deletedRecoveryBusy,
       document,
       layoutState.htmlViewMode,
       layoutState.markdownViewMode,
@@ -1927,11 +1934,11 @@ export function App({
   }, [openFile, tree.entries, treeLoaded, treeLoading, workspace]);
 
   useEffect(() => {
-    if (!pendingWorkspaceOpenPath || document) return;
+    if (!pendingWorkspaceOpenPath || document || deletedRecoveryBusy) return;
     const path = pendingWorkspaceOpenPath;
     setPendingWorkspaceOpenPath(null);
     void openFile(path);
-  }, [document, openFile, pendingWorkspaceOpenPath]);
+  }, [document, openFile, pendingWorkspaceOpenPath, deletedRecoveryBusy]);
 
   const conflictPath = document?.path;
   const syncConflict = sync?.state?.conflicts.find(
@@ -1948,6 +1955,10 @@ export function App({
       setConflictPanelClosed(false);
       return;
     }
+  }, [syncConflictId, conflictPath]);
+
+  useEffect(() => {
+    if (syncConflictId) return;
     if (autosave.status !== "conflict" || !conflictPath) {
       setConflictServer(null);
       setConflictError(null);
@@ -3645,6 +3656,49 @@ export function App({
     }
   };
 
+  const discardDeletedConflict = async () => {
+    const current = currentDocumentRef.current;
+    if (
+      !current ||
+      !syncConflict ||
+      !sync?.discardDeletedConflict ||
+      !canEditDocumentRef.current() ||
+      fileMutationBusyRef.current > 0
+    )
+      return;
+    if (!globalThis.confirm(ja.app.recoveryDiscardConfirm)) return;
+    fileMutationBusyRef.current += 1;
+    setDeletedRecoveryBusy(true);
+    setConflictError(null);
+    const generation = ++documentGenerationRef.current;
+    const identity = documentIdentity(current);
+    try {
+      await autosave.waitForSave();
+      const path = await sync.discardDeletedConflict(syncConflict.operationId);
+      if (
+        generation === documentGenerationRef.current &&
+        isSameDocumentIdentity(currentDocumentRef.current, identity)
+      ) {
+        const nextWorkspace = closeWorkspacePath(workspaceRef.current, path);
+        currentDocumentRef.current = null;
+        setDocument(null);
+        setWorkspace(nextWorkspace);
+        setPendingWorkspaceOpenPath(nextWorkspace.activePath);
+        setNotice(ja.app.deletedEditsDiscarded);
+      }
+      await refreshTree();
+    } catch {
+      if (
+        generation === documentGenerationRef.current &&
+        isSameDocumentIdentity(currentDocumentRef.current, identity)
+      )
+        setConflictError(ja.app.deletedDiscardFailed);
+    } finally {
+      fileMutationBusyRef.current -= 1;
+      setDeletedRecoveryBusy(false);
+    }
+  };
+
   const discardStaleMutation = async (
     claimId: string,
     kind: "draft" | "pending",
@@ -5233,6 +5287,15 @@ export function App({
                       >
                         {ja.app.restoreDeletedEdits}
                       </button>
+                      {sync.discardDeletedConflict ? (
+                        <button
+                          type="button"
+                          disabled={!documentEditable}
+                          onClick={() => void discardDeletedConflict()}
+                        >
+                          {ja.app.discardDeletedEdits}
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
                 </fieldset>
