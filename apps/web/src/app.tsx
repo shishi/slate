@@ -669,6 +669,7 @@ export function App({
             | "readStorageOverview"
             | "eraseLocalData"
             | "resolveConflict"
+            | "restoreDeletedConflict"
             | "staleRecoveries"
             | "state"
           >
@@ -751,6 +752,8 @@ export function App({
   const [conflictLoading, setConflictLoading] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [conflictResolving, setConflictResolving] = useState(false);
+  const [deletedRecoveryPath, setDeletedRecoveryPath] = useState("");
+  const [deletedRecoveryBusy, setDeletedRecoveryBusy] = useState(false);
   const [conflictReload, setConflictReload] = useState(0);
   const [conflictPanelClosed, setConflictPanelClosed] = useState(false);
   const [recoveryDestinations, setRecoveryDestinations] = useState<
@@ -787,11 +790,12 @@ export function App({
   ownsDocumentRef.current = ownsDocument;
   canEditDocumentRef.current = canEditDocument;
   const documentEditable =
-    !protectionAvailable ||
-    Boolean(
-      ownershipRef.current?.path === document?.path &&
-        ownershipRef.current?.canEdit,
-    );
+    !deletedRecoveryBusy &&
+    (!protectionAvailable ||
+      Boolean(
+        ownershipRef.current?.path === document?.path &&
+          ownershipRef.current?.canEdit,
+      ));
   const operationDialogRef = useRef<HTMLDialogElement>(null);
   const explorerUploadInputRef = useRef<HTMLInputElement>(null);
   const explorerUploadParentRef = useRef("");
@@ -1937,6 +1941,7 @@ export function App({
 
   useEffect(() => {
     if (syncConflictId) {
+      setDeletedRecoveryPath(conflictPath ?? "");
       setConflictServer(null);
       setConflictError(null);
       setConflictLoading(false);
@@ -3590,6 +3595,56 @@ export function App({
     }
   };
 
+  const restoreDeletedConflict = async () => {
+    const current = currentDocumentRef.current;
+    if (
+      !current ||
+      !syncConflict ||
+      !sync?.restoreDeletedConflict ||
+      !canEditDocumentRef.current() ||
+      fileMutationBusyRef.current > 0 ||
+      !deletedRecoveryPath.trim()
+    )
+      return;
+    fileMutationBusyRef.current += 1;
+    setDeletedRecoveryBusy(true);
+    setConflictError(null);
+    const generation = ++documentGenerationRef.current;
+    const identity = documentIdentity(current);
+    try {
+      const recovered = await sync.restoreDeletedConflict(
+        syncConflict.operationId,
+        deletedRecoveryPath.trim(),
+        current.value,
+      );
+      if (
+        generation === documentGenerationRef.current &&
+        isSameDocumentIdentity(currentDocumentRef.current, identity)
+      ) {
+        if (recovered.path !== current.path)
+          setWorkspace((workspace) =>
+            closeWorkspacePath(workspace, current.path),
+          );
+        adoptRecoveredDocument(recovered);
+        setConflictPanelClosed(true);
+      }
+      await refreshTree();
+    } catch (error) {
+      if (
+        generation === documentGenerationRef.current &&
+        isSameDocumentIdentity(currentDocumentRef.current, identity)
+      )
+        setConflictError(
+          error instanceof Error && error.message === "destination_exists"
+            ? ja.app.deletedRecoveryOccupied
+            : ja.app.deletedRecoveryFailed,
+        );
+    } finally {
+      fileMutationBusyRef.current -= 1;
+      setDeletedRecoveryBusy(false);
+    }
+  };
+
   const discardStaleMutation = async (
     claimId: string,
     kind: "draft" | "pending",
@@ -5101,7 +5156,11 @@ export function App({
                 </button>
               ) : null}
               {(syncConflict || conflictServer) && !conflictPanelClosed ? (
-                <fieldset disabled={conflictResolving || undefined}>
+                <fieldset
+                  disabled={
+                    conflictResolving || deletedRecoveryBusy || undefined
+                  }
+                >
                   <ConflictPanel
                     conflict={
                       (syncConflict?.serverDeleted || syncConflict?.createFile
@@ -5150,6 +5209,32 @@ export function App({
                       else adoptServerConflict();
                     }}
                   />
+                  {syncConflict?.serverDeleted &&
+                  !syncConflict.upload &&
+                  !syncConflict.trash &&
+                  !syncConflict.localBytes &&
+                  sync?.restoreDeletedConflict ? (
+                    <div className="conflict-actions">
+                      <label>
+                        {ja.app.deletedRecoveryPath}
+                        <input
+                          value={deletedRecoveryPath}
+                          onChange={(event) =>
+                            setDeletedRecoveryPath(event.target.value)
+                          }
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={
+                          !documentEditable || !deletedRecoveryPath.trim()
+                        }
+                        onClick={() => void restoreDeletedConflict()}
+                      >
+                        {ja.app.restoreDeletedEdits}
+                      </button>
+                    </div>
+                  ) : null}
                 </fieldset>
               ) : null}
             </section>

@@ -376,7 +376,13 @@ export const ja = {
     uploadConflictHelp:
       "一括アップロードを停止しました。ローカル版を保持しています。ダウンロードして別の名前でアップロードできます。",
     deletedConflictHelp:
-      "削除されたファイルの編集内容を復元候補として保持しています。ダウンロードした内容は Explorer からアップロードできます。",
+      "削除されたファイルの編集内容を端末に保持しています。元のパスまたは別のパスへ復元できます。同名ファイルは上書きしません。復元には接続が必要です。",
+    deletedRecoveryPath: "復元先のパス",
+    restoreDeletedEdits: "編集内容を復元",
+    deletedRecoveryOccupied:
+      "復元先にファイルがあります。別のパスを指定してください。",
+    deletedRecoveryFailed:
+      "復元できませんでした。編集内容は保持しています。接続と復元先を確認して再試行してください。",
     createConflictHelp:
       "同じ名前のサーバーファイルがあるため、新規作成を停止しました。ローカル版をダウンロードし、別の名前でアップロードできます。",
     attachmentConflictHelp:
@@ -537,7 +543,7 @@ export const ja = {
       {
         label: "conflict preservation",
         description:
-          "競合した両版の保持と、削除された保存先への編集内容の保持・ダウンロード",
+          "競合した両版の保持と、削除された保存先への編集内容の保持・ダウンロード・指定パスへの復元",
       },
       {
         label: "Markdown Safe Preview",

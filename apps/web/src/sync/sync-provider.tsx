@@ -107,6 +107,11 @@ export type SyncServices = {
     operationId: string,
     choice: "local" | "server",
   ) => Promise<{ value: string; revision: string; queuedOperationId?: string }>;
+  restoreDeletedConflict: (
+    operationId: string,
+    destinationPath: string,
+    content: string,
+  ) => Promise<RecoveredStaleDocument>;
 };
 
 export type StaleMutationRecovery = {
@@ -4022,6 +4027,18 @@ export function SyncProvider({
             content,
             revision: saved.revision,
           };
+        },
+        restoreDeletedConflict: async (
+          operationId,
+          destinationPath,
+          content,
+        ) => {
+          await queue.flush();
+          return engine.restoreDeletedConflict(
+            operationId,
+            destinationPath,
+            content,
+          );
         },
         resolveConflict: async (operationId, choice) => {
           const conflict = engine.state.conflicts.find(

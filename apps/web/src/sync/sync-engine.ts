@@ -2302,6 +2302,136 @@ export class SyncEngine {
     });
   }
 
+  async restoreDeletedConflict(
+    operationId: string,
+    destinationPath: string,
+    content: string,
+  ): Promise<{ path: string; content: string; revision: string }> {
+    return this.#synchronizationGate.runExclusive(() =>
+      this.#mutationGate.runExclusive(async () => {
+        if (this.#stopped) throw new Error("sync_stopped");
+        const conflict = await this.#database.get("conflicts", operationId);
+        if (
+          !conflict?.serverDeleted ||
+          conflict.upload ||
+          conflict.trash ||
+          conflict.localBytes
+        )
+          throw new Error("deleted_recovery_unavailable");
+        const draft = await this.#database.get("drafts", conflict.path);
+        const conflicts = await this.#database.getAll("conflicts");
+        const sourceConflicts = conflicts.filter(
+          (item) => item.path === conflict.path,
+        );
+        const latest =
+          sourceConflicts
+            .sort((left, right) => left.createdAt - right.createdAt)
+            .at(-1) ?? conflict;
+        const pending = await this.#database.getAll("pendingOperations");
+        const sourcePending = pending.filter(
+          (item) => item.path === conflict.path,
+        );
+        const latestPending = sourcePending.sort(byCreatedAt).at(-1);
+        const latestContent =
+          draft &&
+          (!latestPending || draft.updatedAt >= latestPending.createdAt)
+            ? draft.content
+            : (latestPending?.content ?? latest.localValue);
+        if (
+          content !== latestContent ||
+          sourceConflicts.some(
+            (item) =>
+              !item.serverDeleted ||
+              item.upload ||
+              item.trash ||
+              item.localBytes,
+          ) ||
+          sourcePending.some(
+            (item) =>
+              item.upload ||
+              item.trash ||
+              item.createFile ||
+              item.createDirectory,
+          ) ||
+          (destinationPath !== conflict.path &&
+            pending.some((item) => item.path === destinationPath))
+        )
+          throw new Error("deleted_recovery_changed");
+        if (
+          destinationPath !== conflict.path &&
+          ((await this.#database.get("replica", destinationPath))?.synced ===
+            false ||
+            (await this.#database.get("drafts", destinationPath)) ||
+            conflicts.some((item) => item.path === destinationPath))
+        )
+          throw new Error("destination_exists");
+        const bytes = encoder.encode(content);
+        // The server ledger can replay a successful upload after a lost response or reload.
+        const recoveryId = `restore-deleted:${await sha256Digest(
+          encoder.encode(
+            JSON.stringify([operationId, destinationPath, content]),
+          ),
+        )}`;
+        const result = await this.#transport.save({
+          operationId: recoveryId,
+          path: destinationPath,
+          content,
+          baseRevision: conflict.baseRevision,
+          createdAt: Date.now(),
+          upload: {
+            actor: "user",
+            client: "slate-web",
+            content: bytes,
+            mediaType: "text/plain",
+          },
+        });
+        if (result.status === "conflict") throw new Error("destination_exists");
+        if (result.status !== "saved")
+          throw new Error("deleted_recovery_failed");
+        await this.#vault.write(destinationPath, bytes);
+        if (destinationPath !== conflict.path)
+          await this.#vault.remove(conflict.path);
+        const transaction = this.#database.transaction(
+          ["conflicts", "drafts", "replica", "pendingOperations"],
+          "readwrite",
+        );
+        for (const item of sourceConflicts)
+          await transaction.objectStore("conflicts").delete(item.operationId);
+        for (const item of sourcePending)
+          await transaction
+            .objectStore("pendingOperations")
+            .delete(item.operationId);
+        await transaction.objectStore("drafts").delete(conflict.path);
+        if (destinationPath !== conflict.path)
+          await transaction.objectStore("replica").delete(conflict.path);
+        await transaction.objectStore("replica").put({
+          path: destinationPath,
+          revision: result.revision,
+          kind: /\.html?$/i.test(destinationPath) ? "html" : "text",
+          entryType: "file",
+          size: bytes.byteLength,
+          synced: true,
+          lastAccessed: Date.now(),
+          onlineOnly: false,
+          updatedAt: result.updatedAt,
+          textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+        });
+        await transaction.done;
+        const remaining = await this.#database.getAll("conflicts");
+        this.#update({
+          conflicts: remaining,
+          pendingCount: pending.length - sourcePending.length,
+          status: remaining.length
+            ? "conflict"
+            : pending.length > sourcePending.length
+              ? "offline"
+              : "synced",
+        });
+        return { path: destinationPath, content, revision: result.revision };
+      }),
+    );
+  }
+
   async resolveConflict(
     operationId: string,
     choice: "local" | "server",

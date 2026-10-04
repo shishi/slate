@@ -108,6 +108,108 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("restores deleted edits with the latest draft and keeps the candidate across a failed attempt and restart", async () => {
+    const save = vi.fn(
+      async (_operation: SyncOperation): Promise<SaveResult> => ({
+        status: "failed",
+        kind: "network",
+      }),
+    );
+    const remote = transport({ save });
+    const { engine, vault } = await createEngine({ remote });
+    if (!database) throw new Error("database unavailable");
+    const localDatabase = database;
+    const candidate = {
+      operationId: "deleted-edit",
+      path: "deleted.txt",
+      baseRevision: "old",
+      localValue: "older local edit",
+      serverValue: "",
+      serverRevision: "",
+      serverDeleted: true as const,
+      createdAt: 1,
+    };
+    await localDatabase.put("conflicts", candidate);
+    await localDatabase.put("drafts", {
+      path: candidate.path,
+      revision: 2,
+      baseRevision: "old",
+      content: "latest local edit 🐈",
+      updatedAt: 2,
+    });
+    await vault.write(candidate.path, encoder.encode(candidate.localValue));
+    await expect(
+      engine.restoreDeletedConflict(
+        candidate.operationId,
+        "restored.txt",
+        "latest local edit 🐈",
+      ),
+    ).rejects.toThrow("deleted_recovery_failed");
+    expect(await localDatabase.get("conflicts", candidate.operationId)).toEqual(
+      candidate,
+    );
+    expect(await localDatabase.get("drafts", candidate.path)).toMatchObject({
+      content: "latest local edit 🐈",
+    });
+    await localDatabase.delete("drafts", candidate.path);
+    await localDatabase.put("pendingOperations", {
+      operationId: "newer-edit",
+      path: candidate.path,
+      baseRevision: "old",
+      content: "latest local edit 🐈",
+      createdAt: 3,
+      confirmationRequired: true,
+    });
+    await localDatabase.put("replica", {
+      path: "restored.txt",
+      kind: "text",
+      revision: "restored-version",
+      size: encoder.encode("latest local edit 🐈").byteLength,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 3,
+      entryType: "file",
+    });
+    await engine.stop();
+    const restarted = new SyncEngine({
+      database: localDatabase,
+      vault,
+      transport: remote,
+      requestPersistence: async () => true,
+    });
+    save.mockResolvedValue({ status: "saved", revision: "restored-version" });
+    await expect(
+      restarted.restoreDeletedConflict(
+        candidate.operationId,
+        "restored.txt",
+        "latest local edit 🐈",
+      ),
+    ).resolves.toEqual({
+      path: "restored.txt",
+      content: "latest local edit 🐈",
+      revision: "restored-version",
+    });
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save.mock.calls[0]?.[0].operationId).toBe(
+      save.mock.calls[1]?.[0].operationId,
+    );
+    expect(save.mock.calls[1]?.[0].upload?.content).toEqual(
+      encoder.encode("latest local edit 🐈"),
+    );
+    expect(await localDatabase.getAll("conflicts")).toEqual([]);
+    expect(await localDatabase.getAll("pendingOperations")).toEqual([]);
+    expect(await localDatabase.get("drafts", candidate.path)).toBeUndefined();
+    expect(await localDatabase.get("replica", "restored.txt")).toMatchObject({
+      revision: "restored-version",
+      synced: true,
+    });
+    expect(decoder.decode(await vault.read("restored.txt"))).toBe(
+      "latest local edit 🐈",
+    );
+    expect(await vault.read(candidate.path)).toBeUndefined();
+    await restarted.stop();
+  });
+
   test("retains edits to a server-deleted file as a durable recovery candidate", async () => {
     const save = vi.fn(async () => ({ status: "deleted" as const }));
     const remote = transport({ save });

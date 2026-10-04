@@ -1926,6 +1926,93 @@ describe("App", () => {
     });
   });
 
+  test("stops both property and source editing while restoring deleted edits", async () => {
+    const content = "---\ntitle: Kept\n---\n# Note";
+    let complete!: (value: {
+      path: string;
+      content: string;
+      revision: string;
+    }) => void;
+    const restoreDeletedConflict = vi.fn(
+      () =>
+        new Promise<{ path: string; content: string; revision: string }>(
+          (resolve) => {
+            complete = resolve;
+          },
+        ),
+    );
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content,
+            revision: "old",
+            size: content.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          restoreDeletedConflict,
+          state: {
+            status: "conflict",
+            persistentStorage: true,
+            pendingCount: 0,
+            conflicts: [
+              {
+                operationId: "deleted-edit",
+                path: "note.md",
+                baseRevision: "old",
+                localValue: content,
+                serverValue: "",
+                serverRevision: "",
+                serverDeleted: true,
+                createdAt: 1,
+              },
+            ],
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+    const property = within(
+      screen.getByRole("region", { name: "プロパティー title" }),
+    ).getByRole("textbox", { name: "値" });
+    expect(property).not.toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "編集内容を復元" }));
+    await waitFor(() =>
+      expect(restoreDeletedConflict).toHaveBeenCalledWith(
+        "deleted-edit",
+        "note.md",
+        content,
+      ),
+    );
+    expect(property).toBeDisabled();
+    expect(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveAttribute("contenteditable", "false");
+    await act(async () => {
+      complete({ path: "note.md", content, revision: "restored" });
+    });
+    await waitFor(() =>
+      expect(
+        within(
+          screen.getByRole("region", { name: "プロパティー title" }),
+        ).getByRole("textbox", { name: "値" }),
+      ).not.toBeDisabled(),
+    );
+    expect(
+      screen.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveAttribute("contenteditable", "true");
+  });
+
   test("resolves a restored sync conflict only through an explicit choice", async () => {
     const conflict = {
       operationId: "restored-conflict",

@@ -1,96 +1,226 @@
 import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 
-test("server deletion retains offline edits for download and reload", async ({
-  page,
-  request,
-}) => {
-  const path = "deleted-edit-recovery.html";
-  const initial = "<p>original</p>";
-  const local = "<p>offline editing survives deletion</p>";
-  const latest = "<p>latest local editing survives deletion</p>";
-  const created = await request.post("/api/v1/operations/create-file", {
-    data: {
-      operationId: crypto.randomUUID(),
-      actor: "e2e",
-      client: "playwright",
-      path,
-      content: initial,
-    },
+for (const restoreAsCopy of [false, true]) {
+  test(`server deletion retains offline edits and restores them after a lost response (${restoreAsCopy ? "new path" : "original path"})`, async ({
+    page,
+    request,
+  }) => {
+    const path = restoreAsCopy
+      ? "deleted-edit-copy.html"
+      : "deleted-edit-recovery.html";
+    const restoredPath = restoreAsCopy ? "restored-edit-copy.txt" : path;
+    const initial = "<p>original</p>";
+    const local = "<p>offline editing survives deletion</p>";
+    const latest = "<p>latest local editing survives deletion</p>";
+    const created = await request.post("/api/v1/operations/create-file", {
+      data: {
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "playwright",
+        path,
+        content: initial,
+      },
+    });
+    expect(created.ok()).toBe(true);
+    await page.goto("/");
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await page.getByRole("button", { name: "編集", exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    await expect
+      .poll(() =>
+        page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+      )
+      .toBe(true);
+    await page.context().setOffline(true);
+    await editor.fill(local);
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    const trashed = await request.post("/api/v1/operations/trash", {
+      data: {
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "playwright",
+        path,
+      },
+    });
+    expect(trashed.ok()).toBe(true);
+    await page.context().setOffline(false);
+    await expect(
+      page.getByText("サーバーでは削除されています", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "サーバー版を使用", exact: true }),
+    ).toHaveCount(0);
+    await editor.fill(latest);
+    await expect(
+      page
+        .getByRole("region", { name: "ローカル版", exact: true })
+        .locator("pre"),
+    ).toHaveText(latest);
+    const downloaded = page.waitForEvent("download");
+    await page
+      .getByRole("button", { name: "編集内容をダウンロード", exact: true })
+      .click();
+    const download = await downloaded;
+    expect(download.suggestedFilename()).toBe(path);
+    const file = await download.path();
+    expect(file).not.toBeNull();
+    expect(await readFile(file as string, "utf8")).toBe(latest);
+    await page.context().setOffline(true);
+    await page.reload();
+    await expect(
+      page.getByText("サーバーでは削除されています", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("region", { name: "ローカル版", exact: true })
+        .locator("pre"),
+    ).toHaveText(latest);
+    expect((await request.get(`/api/v1/files?path=${path}`)).status()).toBe(
+      404,
+    );
+    await page.context().setOffline(false);
+    await page.reload();
+    await expect(
+      page.getByText("サーバーでは削除されています", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("treeitem", { name: path, exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: `${path} を閉じる`, exact: true })
+      .click();
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await expect(
+      page
+        .getByRole("region", { name: "ローカル版", exact: true })
+        .locator("pre"),
+    ).toHaveText(latest);
+    const occupiedPath = restoreAsCopy
+      ? "occupied-copy.html"
+      : "occupied-recovery.html";
+    const occupied = await request.post("/api/v1/operations/create-file", {
+      data: {
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "playwright",
+        path: occupiedPath,
+        content: initial,
+      },
+    });
+    expect(occupied.ok()).toBe(true);
+    const destination = page.getByRole("textbox", {
+      name: "復元先のパス",
+      exact: true,
+    });
+    await destination.fill(occupiedPath);
+    await page
+      .getByRole("button", { name: "編集内容を復元", exact: true })
+      .click();
+    await expect(
+      page.getByText(
+        "復元先にファイルがあります。別のパスを指定してください。",
+        {
+          exact: true,
+        },
+      ),
+    ).toBeVisible();
+    expect(
+      (await (await request.get(`/api/v1/files?path=${occupiedPath}`)).json())
+        .content,
+    ).toBe(initial);
+    await destination.fill(restoredPath);
+    let releaseResponse!: () => void;
+    let uploadCompleted!: () => void;
+    const responseReleased = new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+    const uploaded = new Promise<void>((resolve) => {
+      uploadCompleted = resolve;
+    });
+    await page.route(
+      "**/api/v1/operations/upload?**",
+      async (route) => {
+        const response = await route.fetch();
+        expect(response.ok()).toBe(true);
+        uploadCompleted();
+        await responseReleased;
+        await route.abort("failed");
+      },
+      { times: 1 },
+    );
+    await page
+      .getByRole("button", { name: "編集内容を復元", exact: true })
+      .click();
+    await uploaded;
+    try {
+      await expect(
+        page.getByRole("textbox", { name: "ソースエディター" }),
+      ).toHaveAttribute("contenteditable", "false");
+    } finally {
+      releaseResponse();
+    }
+    await expect(
+      page.getByText(
+        "復元できませんでした。編集内容は保持しています。接続と復元先を確認して再試行してください。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    expect(
+      (await (await request.get(`/api/v1/files?path=${restoredPath}`)).json())
+        .content,
+    ).toBe(latest);
+    await page.reload();
+    await expect(
+      page.getByText("サーバーでは削除されています", { exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("textbox", { name: "復元先のパス", exact: true })
+      .fill(restoredPath);
+    await page
+      .getByRole("button", { name: "編集内容を復元", exact: true })
+      .click();
+    await expect(
+      page.getByText("サーバーでは削除されています", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveText(latest);
+    const afterRestore = "<p>editing after restoration</p>";
+    await page
+      .getByRole("textbox", { name: "ソースエディター" })
+      .fill(afterRestore);
+    await expect
+      .poll(
+        async () =>
+          (
+            await (
+              await request.get(`/api/v1/files?path=${restoredPath}`)
+            ).json()
+          ).content,
+      )
+      .toBe(afterRestore);
+    await page.reload();
+    await expect(
+      page.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveText(afterRestore);
+    await expect(
+      page.getByText("サーバーでは削除されています", { exact: true }),
+    ).toHaveCount(0);
+    if (restoreAsCopy) {
+      expect((await request.get(`/api/v1/files?path=${path}`)).status()).toBe(
+        404,
+      );
+      await expect(
+        page.getByRole("treeitem", { name: path, exact: true }),
+      ).toHaveCount(0);
+    }
   });
-  expect(created.ok()).toBe(true);
-  await page.goto("/");
-  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
-  await page.getByRole("button", { name: "編集", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
-  await expect
-    .poll(() =>
-      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-    )
-    .toBe(true);
-  await page.context().setOffline(true);
-  await editor.fill(local);
-  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
-  const trashed = await request.post("/api/v1/operations/trash", {
-    data: {
-      operationId: crypto.randomUUID(),
-      actor: "e2e",
-      client: "playwright",
-      path,
-    },
-  });
-  expect(trashed.ok()).toBe(true);
-  await page.context().setOffline(false);
-  await expect(
-    page.getByText("サーバーでは削除されています", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "サーバー版を使用", exact: true }),
-  ).toHaveCount(0);
-  await editor.fill(latest);
-  await expect(
-    page
-      .getByRole("region", { name: "ローカル版", exact: true })
-      .locator("pre"),
-  ).toHaveText(latest);
-  const downloaded = page.waitForEvent("download");
-  await page
-    .getByRole("button", { name: "編集内容をダウンロード", exact: true })
-    .click();
-  const download = await downloaded;
-  expect(download.suggestedFilename()).toBe(path);
-  const file = await download.path();
-  expect(file).not.toBeNull();
-  expect(await readFile(file as string, "utf8")).toBe(latest);
-  await page.context().setOffline(true);
-  await page.reload();
-  await expect(
-    page.getByText("サーバーでは削除されています", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    page
-      .getByRole("region", { name: "ローカル版", exact: true })
-      .locator("pre"),
-  ).toHaveText(latest);
-  expect((await request.get(`/api/v1/files?path=${path}`)).status()).toBe(404);
-  await page.context().setOffline(false);
-  await page.reload();
-  await expect(
-    page.getByText("サーバーでは削除されています", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("treeitem", { name: path, exact: true }),
-  ).toBeVisible();
-  await page
-    .getByRole("button", { name: `${path} を閉じる`, exact: true })
-    .click();
-  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
-  await expect(
-    page
-      .getByRole("region", { name: "ローカル版", exact: true })
-      .locator("pre"),
-  ).toHaveText(latest);
-});
+}
 
 test("independent device edits merge through newer typing and local Undo while overlaps keep both versions", async ({
   page,
