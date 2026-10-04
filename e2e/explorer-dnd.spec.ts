@@ -99,12 +99,13 @@ test("moves a multi-selection together by dragging one selected entry", async ({
   ).toHaveCount(0);
 });
 
-for (const { collision, chain } of [
-  { collision: false, chain: false },
-  { collision: true, chain: false },
-  { collision: false, chain: true },
+for (const { collision, chain, trash } of [
+  { collision: false, chain: false, trash: false },
+  { collision: true, chain: false, trash: false },
+  { collision: false, chain: true, trash: false },
+  { collision: false, chain: true, trash: true },
 ]) {
-  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : chain ? "synchronizes chained renames with Undo after reload" : "synchronizes reference changes with Undo after reload"}`, async ({
+  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : trash ? "synchronizes chained renames followed by Trash with Undo" : chain ? "synchronizes chained renames with Undo after reload" : "synchronizes reference changes with Undo after reload"}`, async ({
     page,
     context,
     request,
@@ -201,13 +202,37 @@ for (const { collision, chain } of [
       await expect(
         page.getByRole("treeitem", { name: destination, exact: true }),
       ).toBeVisible();
+      if (trash) {
+        await page
+          .getByRole("treeitem", { name: destination, exact: true })
+          .locator(":scope > .tree-entry-label")
+          .click({ button: "right" });
+        await page
+          .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+          .click();
+        await page
+          .getByRole("button", { name: "Trashへ移動する", exact: true })
+          .click();
+        await expect(
+          page.getByText(/元に戻せる操作: Trashへの移動/),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("treeitem", { name: destination, exact: true }),
+        ).toHaveCount(0);
+      }
       await page.reload();
-      await expect(
-        page.getByRole("treeitem", { name: destination, exact: true }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", { name: "移動を元に戻す", exact: true }),
-      ).toBeVisible();
+      if (trash)
+        await expect(
+          page.getByRole("treeitem", { name: destination, exact: true }),
+        ).toHaveCount(0);
+      else {
+        await expect(
+          page.getByRole("treeitem", { name: destination, exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: "移動を元に戻す", exact: true }),
+        ).toBeVisible();
+      }
       if (collision) {
         await mkdir(resolve(root, destination));
         await writeFile(
@@ -223,6 +248,17 @@ for (const { collision, chain } of [
             { exact: true },
           ),
         ).toBeVisible();
+      } else if (trash) {
+        await expect(
+          page.getByText("Trashへ移動しました。", { exact: true }),
+        ).toBeVisible();
+        expect(
+          (
+            await request.get(
+              `/api/v1/files?path=${encodeURIComponent(`${destination}/raw.html`)}`,
+            )
+          ).status(),
+        ).toBe(404);
       } else {
         await expect
           .poll(async () =>
@@ -270,15 +306,26 @@ for (const { collision, chain } of [
           .toBe(0);
       }
       await page
-        .getByRole("button", { name: "移動を元に戻す", exact: true })
+        .getByRole("button", {
+          name: trash ? "ファイル操作を元に戻す" : "移動を元に戻す",
+          exact: true,
+        })
         .click();
-      const restored = chain ? intermediate : source;
+      const restored = trash ? destination : chain ? intermediate : source;
       await expect(
         page.getByRole("treeitem", { name: restored, exact: true }),
       ).toBeVisible();
       expect(await readFile(resolve(root, `${restored}/raw.html`))).toEqual(
         raw,
       );
+      expect(await readFile(resolve(root, `${restored}/data.bin`))).toEqual(
+        binary,
+      );
+      expect(
+        await readlink(resolve(root, `${restored}/link`), {
+          encoding: "buffer",
+        }),
+      ).toEqual(target);
       expect(await readFile(resolve(root, referencePath), "utf8")).toContain(
         `[raw](${restored}/raw.html)`,
       );

@@ -910,6 +910,9 @@ export class SyncEngine {
       }
       if (operation.trash) {
         const pending = await this.#database.getAll("pendingOperations");
+        const moved = (await this.#database.getAll("moveIntents"))
+          .filter((intent) => intent.offline?.applied)
+          .sort((left, right) => left.createdAt - right.createdAt);
         if (operation.path !== claim.payload.path) {
           await consumeMutationClaim(this.#database, claim);
           throw new MutationPathError("stale_mutation_path");
@@ -952,7 +955,15 @@ export class SyncEngine {
               )
               .sort(byCreatedAt)
               .at(-1);
-            if (latest?.operationId !== item.pendingOperationId) {
+            const movedDependency = moved.findLast((intent) =>
+              intent.offline?.entries.some(
+                (entry) => entry.destinationPath === item.path,
+              ),
+            );
+            if (
+              (latest?.operationId ?? movedDependency?.operationId) !==
+              item.pendingOperationId
+            ) {
               await consumeMutationClaim(this.#database, claim);
               throw new Error("trash_blocked_by_unsynced_work");
             }

@@ -754,9 +754,38 @@ export class OfflineMoves {
         await this.vault.write(updated.path, encoder.encode(file.content));
     }
     const transaction = this.database.transaction(
-      ["replica", "settings", "moveIntents"],
+      ["replica", "settings", "moveIntents", "pendingOperations"],
       "readwrite",
     );
+    for (const queued of pending) {
+      if (!queued.trash) continue;
+      let changed = false;
+      for (const item of queued.trash.items) {
+        if (item.pendingOperationId !== intent.operationId) continue;
+        const entry = intent.offline.entries.find(
+          (entry) => entry.destinationPath === item.path,
+        );
+        if (!entry) continue;
+        const updated = canonical.get(item.path);
+        item.confirmed = {
+          revision: updated?.revision ?? entry.replica.revision,
+          content:
+            entry.replica.entryType === "directory"
+              ? new Uint8Array()
+              : entry.replica.entryType === "symlink"
+                ? (entry.replica.linkTargetBytes ??
+                  encoder.encode(entry.replica.linkTarget))
+                : updated
+                  ? encoder.encode(updated.content)
+                  : entry.rewrittenContent === undefined
+                    ? (entry.content ?? item.content)
+                    : encoder.encode(entry.rewrittenContent),
+        };
+        changed = true;
+      }
+      if (changed)
+        await transaction.objectStore("pendingOperations").put(queued);
+    }
     for (const entry of intent.offline.entries) {
       const current = await transaction
         .objectStore("replica")

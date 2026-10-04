@@ -546,14 +546,16 @@ describe("createOfflineApi", () => {
     },
   );
   test.each([
-    { batch: false, changed: false, edit: true, chain: false },
-    { batch: true, changed: false, edit: false, chain: false },
-    { batch: false, changed: true, edit: false, chain: false },
-    { batch: false, changed: false, edit: true, chain: true },
-    { batch: false, changed: true, edit: false, chain: true },
+    { batch: false, changed: false, edit: true, chain: false, trash: false },
+    { batch: true, changed: false, edit: false, chain: false, trash: false },
+    { batch: false, changed: true, edit: false, chain: false, trash: false },
+    { batch: false, changed: false, edit: true, chain: true, trash: false },
+    { batch: false, changed: true, edit: false, chain: true, trash: false },
+    { batch: false, changed: false, edit: false, chain: true, trash: true },
+    { batch: false, changed: true, edit: false, chain: true, trash: true },
   ])(
     "moves cached folders offline through reload: %j",
-    async ({ batch, changed, edit, chain }) => {
+    async ({ batch, changed, edit, chain, trash }) => {
       vi.stubGlobal("navigator", { onLine: false });
       database = await openSlateDatabase(databaseName);
       const vault = new MemoryVault();
@@ -702,6 +704,22 @@ describe("createOfflineApi", () => {
           } as const;
         },
       );
+      const trashRemote = vi.fn(
+        async (request: Parameters<BrowserApi["trashEntry"]>[0]) => {
+          expect(remoteRoot).toBe(destination);
+          expect(request.path).toBe(destination);
+          expect(request.baseRevision).toMatch(/^tree-v1:/);
+          return {
+            operationId: request.operationId,
+            kind: "trash" as const,
+            path: request.path,
+            revision: request.baseRevision,
+            trashId: "trashed-moved-folder",
+            warnings: [],
+            replayed: false,
+          };
+        },
+      );
       const remote = {
         getSettings: async () => {
           if (!online) throw new NetworkError(new TypeError("offline"));
@@ -737,6 +755,7 @@ describe("createOfflineApi", () => {
         moveEntry: async (request: Parameters<BrowserApi["moveEntry"]>[0]) =>
           move({ ...request, moves: [request] }),
         saveText: save,
+        trashEntry: trashRemote,
       } as unknown as BrowserApi;
       let engine = new SyncEngine({
         database,
@@ -846,6 +865,28 @@ describe("createOfflineApi", () => {
         expect(await database.get("replica", "moved/note.md")).toBeDefined();
         await queueSecond();
       }
+      if (trash) {
+        const queueTrash = () =>
+          api.trashEntry({
+            operationId: "after-move-trash",
+            actor: "user",
+            client: "web",
+            path: destination,
+          });
+        expect(await queueTrash()).toMatchObject({ queued: true });
+        expect(
+          (await api.getTree()).entries.some(
+            (entry) => entry.path === `${destination}/note.md`,
+          ),
+        ).toBe(false);
+        expect(await engine.cancelTrash("after-move-trash")).toBe(true);
+        expect(
+          (await api.getTree()).entries.some(
+            (entry) => entry.path === `${destination}/note.md`,
+          ),
+        ).toBe(true);
+        await queueTrash();
+      }
       if (edit) {
         online = true;
         await engine.synchronize();
@@ -921,17 +962,22 @@ describe("createOfflineApi", () => {
         linkTargetBytes: new Uint8Array([128, 47, 120]),
       });
       expect(
-        (await api.getTree()).entries.map((entry) => entry.path),
-      ).toContain(`${destination}/note.md`);
+        (await api.getTree()).entries.some(
+          (entry) => entry.path === `${destination}/note.md`,
+        ),
+      ).toBe(!trash);
       if (chain) expect(await vault.read("moved/note.md")).toBeUndefined();
       online = true;
       await engine.synchronize();
       if (changed) {
         expect(move).not.toHaveBeenCalled();
+        expect(trashRemote).not.toHaveBeenCalled();
         expect(engine.state.status).toBe("save_error");
         expect(await api.readFile("reference.md")).toMatchObject({
           content: finalReference,
         });
+        if (trash)
+          expect(await engine.cancelTrash("after-move-trash")).toBe(true);
         if (chain)
           await api.undoOperation({
             operationId: "cancel-rejected-child",
@@ -951,6 +997,7 @@ describe("createOfflineApi", () => {
         expect(await database.get("replica", "moved")).toBeUndefined();
       } else {
         expect(successfulMoves).toBe(chain ? 2 : 1);
+        expect(trashRemote).toHaveBeenCalledTimes(trash ? 1 : 0);
         expect(await database.count("pendingOperations")).toBe(0);
         expect(await vault.read("reference.md")).toEqual(
           new TextEncoder().encode(
@@ -964,6 +1011,14 @@ describe("createOfflineApi", () => {
           );
       }
       expect(await database.count("moveIntents")).toBe(0);
+      if (trash && !changed) {
+        expect(
+          await database.get("replica", `${destination}/note.md`),
+        ).toBeUndefined();
+        expect(engine.state.confirmedTrash?.operationId).toBe(
+          "after-move-trash",
+        );
+      }
     },
   );
   test.each([false, true])(

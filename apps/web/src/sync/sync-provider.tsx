@@ -2302,6 +2302,9 @@ export function createOfflineApi(
     >["items"] = [];
     const replicas = await database.getAll("replica");
     const pending = await database.getAll("pendingOperations");
+    const moved = (await database.getAll("moveIntents"))
+      .filter((intent) => intent.offline?.applied)
+      .sort((left, right) => left.createdAt - right.createdAt);
     const roots: Array<{ path: string; baseRevision: string }> = [];
     let size = 0;
     for (const root of requested) {
@@ -2344,11 +2347,18 @@ export function createOfflineApi(
                 .sort(byCreatedAt)
                 .at(-1)
             : undefined;
+        const movedDependency = moved.findLast((intent) =>
+          intent.offline?.entries.some(
+            (item) => item.destinationPath === entry.path,
+          ),
+        );
+        const dependencyId =
+          dependency?.operationId ?? movedDependency?.operationId;
         const symlink =
           entry.entryType === "symlink" && entry.linkTarget !== undefined;
         const metadata = entry.entryType === "directory";
         if (
-          (!entry.synced && !dependency) ||
+          (!entry.synced && !dependencyId) ||
           entry.onlineOnly ||
           (!metadata &&
             !symlink &&
@@ -2370,7 +2380,7 @@ export function createOfflineApi(
           path: entry.path,
           baseRevision: entry.path === root.path ? revision : entry.revision,
           replica: entry,
-          ...(dependency ? { pendingOperationId: dependency.operationId } : {}),
+          ...(dependencyId ? { pendingOperationId: dependencyId } : {}),
           content,
         });
       }

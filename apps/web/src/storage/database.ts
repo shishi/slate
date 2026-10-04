@@ -66,7 +66,7 @@ export type PendingOperationRecord = {
       path: string;
       baseRevision: string;
       pendingOperationId?: string;
-      /** Published atomically with the preceding create, upload or save. */
+      /** Published atomically with the preceding create, upload, save or move. */
       confirmed?: { revision: string; content: Uint8Array };
       content: Uint8Array;
       replica: ReplicaRecord;
