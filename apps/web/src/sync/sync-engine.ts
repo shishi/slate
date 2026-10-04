@@ -3,10 +3,12 @@ import {
   type DirectoryContentEntry,
   serializeDirectoryContent,
 } from "../../../../shared/directory-content";
+import { hasMarkdownExtension } from "../../../../shared/markdown-path";
 import {
   encodeEditableText,
   type TextFormat,
 } from "../../../../shared/text-codec";
+import { mergeText } from "../../../../shared/text-merge";
 import { NetworkError } from "../api/client";
 import { DOCUMENT_EDIT_LOCK_PREFIX } from "../features/workspace/document-ownership";
 import {
@@ -355,7 +357,7 @@ function creationReplicas(operation: SyncOperation): ReplicaRecord[] {
 
 function operationContentFiles(
   operation: SyncOperation,
-  content = operation.content,
+  content = operation.resolvedContent ?? operation.content,
 ) {
   if (operation.trash)
     return operation.trash.items
@@ -1070,6 +1072,27 @@ export class SyncEngine {
     });
   }
 
+  async recoverMoveDrafts(moves: Array<{ sourcePath: string }>): Promise<void> {
+    if (this.#stopped) throw new Error("sync_stopped");
+    const mode = await this.#database.get("settings", "autoUpdateLinks");
+    const paths = new Set(
+      (await this.#database.getAll("drafts"))
+        .filter(
+          (draft) =>
+            moves.some(
+              (move) =>
+                draft.path === move.sourcePath ||
+                draft.path.startsWith(`${move.sourcePath}/`),
+            ) ||
+            (mode?.key === "autoUpdateLinks" &&
+              mode.value &&
+              hasMarkdownExtension(draft.path)),
+        )
+        .map((draft) => draft.path),
+    );
+    await this.#mutationGate.runExclusive(() => this.#recoverDrafts([], paths));
+  }
+
   synchronize(): Promise<void> {
     if (this.#stopped) return Promise.resolve();
     this.#synchronizationRequested = true;
@@ -1426,6 +1449,7 @@ export class SyncEngine {
       try {
         result = await this.#transport.save({
           ...currentOperation,
+          content: currentOperation.resolvedContent ?? currentOperation.content,
           baseRevision:
             currentOperation.resolvedBaseRevision ??
             currentOperation.baseRevision,
@@ -1781,7 +1805,12 @@ export class SyncEngine {
         continue;
       }
 
-      const canonicalContent = result.content ?? operation.content;
+      const contentMerged =
+        result.merged === true ||
+        (currentOperation.resolvedContent !== undefined &&
+          currentOperation.resolvedContent !== operation.content);
+      const canonicalContent =
+        result.content ?? currentOperation.resolvedContent ?? operation.content;
       const canonicalBytes =
         operation.upload?.content ?? encoder.encode(canonicalContent);
       let operationFingerprint: string;
@@ -1855,7 +1884,13 @@ export class SyncEngine {
             if (!moveOwnedPaths.has(file.path))
               await this.#vault.write(file.path, file.content);
           const transaction = this.#database.transaction(
-            ["replica", "pendingOperations", "settings", "moveIntents"],
+            [
+              "replica",
+              "pendingOperations",
+              "settings",
+              "moveIntents",
+              "conflicts",
+            ],
             "readwrite",
           );
           const pendingOperations =
@@ -1931,6 +1966,36 @@ export class SyncEngine {
           requests.push(pendingOperations.delete(operation.operationId));
           for (const queued of await pendingOperations.getAll()) {
             if (
+              !operation.upload &&
+              !operation.createFile &&
+              queued.baseRevision ===
+                `local-create:${operation.operationId}:${encodeURIComponent(operation.path)}`
+            ) {
+              const merged = mergeText(
+                operation.content,
+                queued.content,
+                canonicalContent,
+              );
+              if (merged === null) {
+                requests.push(
+                  transaction.objectStore("conflicts").put({
+                    operationId: queued.operationId,
+                    path: queued.path,
+                    baseRevision: result.revision,
+                    localValue: queued.content,
+                    serverValue: canonicalContent,
+                    serverRevision: result.revision,
+                    createdAt: queued.createdAt,
+                  }),
+                );
+                requests.push(pendingOperations.delete(queued.operationId));
+              } else {
+                queued.resolvedBaseRevision = result.revision;
+                queued.resolvedContent = merged;
+                requests.push(pendingOperations.put(queued));
+              }
+            }
+            if (
               !queued.trash?.items.some(
                 (item) => item.pendingOperationId === operation.operationId,
               )
@@ -1995,7 +2060,7 @@ export class SyncEngine {
                   revision: result.revision,
                   operationFingerprint,
                   contentDigest,
-                  ...(result.merged === true ? { merged: true } : {}),
+                  ...(contentMerged ? { merged: true } : {}),
                 }),
               }),
             );
@@ -2035,7 +2100,7 @@ export class SyncEngine {
           path: operation.path,
           revision: result.revision,
           content: canonicalContent,
-          ...(result.merged === true ? { merged: true } : {}),
+          ...(contentMerged ? { merged: true } : {}),
         },
       });
       if (operation.upload?.files && !moveDependency)
@@ -2057,7 +2122,7 @@ export class SyncEngine {
             savedValue: operation.content,
             revision: result.revision,
             content: canonicalContent,
-            ...(result.merged === true ? { merged: true } : {}),
+            ...(contentMerged ? { merged: true } : {}),
           },
         });
     }
@@ -2413,20 +2478,45 @@ export class SyncEngine {
     return entries;
   }
 
-  async #recoverDrafts(remoteEntries: RemoteEntry[]): Promise<void> {
+  async #recoverDrafts(
+    remoteEntries: RemoteEntry[],
+    paths?: Set<string>,
+  ): Promise<void> {
+    const preceding = await this.#database.getAll("pendingOperations");
+    const conflicts = await this.#database.getAll("conflicts");
     const protectedPaths = new Set([
-      ...(await this.#database.getAll("pendingOperations")).flatMap(
+      ...preceding.flatMap(
         (operation) =>
           operation.trash?.items.map((item) => item.path) ??
           operation.upload?.files?.map((file) => file.path) ?? [operation.path],
       ),
-      ...(await this.#database.getAll("conflicts")).map(
-        (conflict) => conflict.path,
-      ),
+      ...conflicts.map((conflict) => conflict.path),
     ]);
     for (const draft of await this.#database.getAll("drafts")) {
+      if (paths && !paths.has(draft.path)) continue;
       const recover = async () => {
-        if (protectedPaths.has(draft.path)) return;
+        const prior = paths
+          ? preceding
+              .filter(
+                (operation) =>
+                  !operation.trash &&
+                  (operation.path === draft.path ||
+                    operation.upload?.files?.some(
+                      (file) => file.path === draft.path,
+                    )),
+              )
+              .sort(byCreatedAt)
+              .at(-1)
+          : undefined;
+        if (
+          protectedPaths.has(draft.path) &&
+          (!prior ||
+            conflicts.some((conflict) => conflict.path === draft.path) ||
+            preceding.some((operation) =>
+              operation.trash?.items.some((item) => item.path === draft.path),
+            ))
+        )
+          return;
         const replica = await this.#database.get("replica", draft.path);
         if (
           !replica ||
@@ -2469,9 +2559,16 @@ export class SyncEngine {
         const operation: SyncOperation = {
           operationId: crypto.randomUUID(),
           path: draft.path,
-          baseRevision: draft.baseRevision,
+          baseRevision: prior
+            ? prior.createFile || prior.upload
+              ? replica.revision
+              : `local-create:${prior.operationId}:${encodeURIComponent(draft.path)}`
+            : draft.baseRevision,
           content: draft.content,
-          createdAt: draft.updatedAt,
+          createdAt: Math.max(
+            draft.updatedAt,
+            prior ? prior.createdAt + 1 : draft.updatedAt,
+          ),
         };
         await this.#vault.write(draft.path, encoder.encode(draft.content));
         const transaction = this.#database.transaction(
@@ -2495,17 +2592,17 @@ export class SyncEngine {
         );
       } else await recover();
     }
-    const conflicts = await this.#database.getAll("conflicts");
+    const remainingConflicts = await this.#database.getAll("conflicts");
     const pendingCount =
       (await this.#database.count("pendingOperations")) +
       (await this.#database.getAll("moveIntents")).filter(
         (intent) => intent.offline,
       ).length;
     this.#update({
-      conflicts,
+      conflicts: remainingConflicts,
       pendingCount,
       status:
-        conflicts.length > 0
+        remainingConflicts.length > 0
           ? "conflict"
           : pendingCount > 0
             ? "offline"

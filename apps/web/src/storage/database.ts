@@ -74,6 +74,8 @@ export type PendingOperationRecord = {
   };
   /** Frozen server revision for a save based on an offline-created file. */
   resolvedBaseRevision?: string;
+  /** Draft rebased onto a preceding queued save's confirmed content. */
+  resolvedContent?: string;
 };
 
 export type SyncOperationReceipt = {

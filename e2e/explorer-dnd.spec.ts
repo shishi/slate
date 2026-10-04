@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   mkdir,
   readFile,
@@ -99,13 +100,14 @@ test("moves a multi-selection together by dragging one selected entry", async ({
   ).toHaveCount(0);
 });
 
-for (const { collision, chain, trash } of [
-  { collision: false, chain: false, trash: false },
-  { collision: true, chain: false, trash: false },
-  { collision: false, chain: true, trash: false },
-  { collision: false, chain: true, trash: true },
+for (const { collision, chain, trash, draft } of [
+  { collision: false, chain: false, trash: false, draft: false },
+  { collision: true, chain: false, trash: false, draft: false },
+  { collision: false, chain: true, trash: false, draft: false },
+  { collision: false, chain: true, trash: true, draft: false },
+  { collision: false, chain: false, trash: false, draft: true },
 ]) {
-  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : trash ? "synchronizes chained renames followed by Trash with Undo" : chain ? "synchronizes chained renames with Undo after reload" : "synchronizes reference changes with Undo after reload"}`, async ({
+  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : trash ? "synchronizes chained renames followed by Trash with Undo" : draft ? "saves a durable draft before moving with Undo" : chain ? "synchronizes chained renames with Undo after reload" : "synchronizes reference changes with Undo after reload"}`, async ({
     page,
     context,
     request,
@@ -119,6 +121,13 @@ for (const { collision, chain, trash } of [
       Buffer.from([255, 254]),
       Buffer.from("<p>original\r\n</p>\r\n", "utf16le"),
     ]);
+    const draftContent = "<p>durable draft\r\n</p>\r\n";
+    const expectedRaw = draft
+      ? Buffer.concat([
+          Buffer.from([255, 254]),
+          Buffer.from(draftContent, "utf16le"),
+        ])
+      : raw;
     const binary = Buffer.from([0, 255, 12]);
     const target = Buffer.from([128, 47, 120]);
     try {
@@ -169,6 +178,36 @@ for (const { collision, chain, trash } of [
         }
       }, source);
       await context.setOffline(true);
+      if (draft)
+        await page.evaluate(
+          async ({ path, baseRevision, content }) => {
+            const database = await new Promise<IDBDatabase>((resolve) => {
+              const opening = indexedDB.open("slate");
+              opening.onsuccess = () => resolve(opening.result);
+            });
+            try {
+              await new Promise<void>((resolve, reject) => {
+                const transaction = database.transaction("drafts", "readwrite");
+                transaction.objectStore("drafts").put({
+                  path,
+                  baseRevision,
+                  content,
+                  revision: 1,
+                  updatedAt: Date.now(),
+                });
+                transaction.oncomplete = () => resolve();
+                transaction.onerror = () => reject(transaction.error);
+              });
+            } finally {
+              database.close();
+            }
+          },
+          {
+            path: `${source}/raw.html`,
+            baseRevision: createHash("sha256").update(raw).digest("hex"),
+            content: draftContent,
+          },
+        );
       await page
         .getByRole("treeitem", { name: source, exact: true })
         .locator(":scope > .tree-entry-label")
@@ -271,7 +310,7 @@ for (const { collision, chain, trash } of [
           .toBe(200);
         expect(
           await readFile(resolve(root, `${destination}/raw.html`)),
-        ).toEqual(raw);
+        ).toEqual(expectedRaw);
         expect(
           await readFile(resolve(root, `${destination}/data.bin`)),
         ).toEqual(binary);
@@ -316,7 +355,7 @@ for (const { collision, chain, trash } of [
         page.getByRole("treeitem", { name: restored, exact: true }),
       ).toBeVisible();
       expect(await readFile(resolve(root, `${restored}/raw.html`))).toEqual(
-        raw,
+        expectedRaw,
       );
       expect(await readFile(resolve(root, `${restored}/data.bin`))).toEqual(
         binary,

@@ -129,9 +129,15 @@ describe("createOfflineApi", () => {
     { kind: "upload", failed: false, single: false },
     { kind: "upload", failed: false, single: true },
     { kind: "save", failed: true, single: false },
+    { kind: "draft", failed: false, single: false },
+    { kind: "draft", failed: true, single: false },
+    { kind: "draft-after-save", failed: false, single: false },
+    { kind: "draft-after-save-conflict", failed: false, single: false },
   ] as const)(
     "moves after pending work through restart: %j",
     async ({ kind, failed, single }) => {
+      const rebaseConflict = kind === "draft-after-save-conflict";
+      const blocked = failed || rebaseConflict;
       vi.stubGlobal("navigator", { onLine: false });
       database = await openSlateDatabase(databaseName);
       const vault = new MemoryVault();
@@ -148,14 +154,16 @@ describe("createOfflineApi", () => {
         bom: kind === "upload",
         newline: kind === "create" ? "lf" : "crlf",
       } as const;
-      const body =
-        kind === "upload"
+      const body = kind.startsWith("draft-after-save")
+        ? "---\r\nupdated_at: 2026-10-03T00:00:00Z\r\n---\r\npending note\r\n"
+        : kind === "upload"
           ? "<p>pending\r\n</p>\r\n"
           : kind === "create"
             ? "pending note\n"
             : "pending note\r\n";
-      const canonical =
-        kind === "upload"
+      const canonical = kind.startsWith("draft-after-save")
+        ? body.replace("2026-10-03", "2026-10-04")
+        : kind === "upload"
           ? body
           : `---\nupdated_at: 2026-10-04T00:00:00Z\n---\n${body}`.replace(
               /(?<!\r)\n/g,
@@ -164,6 +172,7 @@ describe("createOfflineApi", () => {
       const binary = new Uint8Array([0, 255, 128]);
       let online = false;
       let created = false;
+      let interruptDraft = kind === "draft-after-save";
       let sourceRevision = "original";
       const calls: string[] = [];
       const serverDirectories = new Set<string>();
@@ -265,6 +274,35 @@ describe("createOfflineApi", () => {
           calls.push(`save:${request.path}`);
           if (request.path === textPath) {
             if (failed) throw new ApiError(409, "revision_conflict");
+            if (kind.startsWith("draft-after-save")) {
+              expect(request.baseRevision).toBe(
+                request.operationId === "earlier-save"
+                  ? "original"
+                  : "earlier-version",
+              );
+              if (request.operationId !== "earlier-save")
+                expect(request.content).toBe(canonical);
+              if (request.operationId !== "earlier-save" && interruptDraft) {
+                interruptDraft = false;
+                throw new NetworkError(
+                  new TypeError("lost draft save response"),
+                );
+              }
+            }
+            if (request.operationId === "earlier-save")
+              return {
+                operationId: request.operationId,
+                kind: "save",
+                path: request.path,
+                revision: "earlier-version",
+                content: canonical.replace(
+                  "pending note",
+                  rebaseConflict ? "server draft" : "earlier draft",
+                ),
+                merged: true,
+                replayed: false,
+                warnings: [],
+              };
             sourceRevision = "prior-save";
             return {
               operationId: request.operationId,
@@ -292,7 +330,9 @@ describe("createOfflineApi", () => {
           request: Parameters<BrowserApi["previewMove"]>[0],
         ) => {
           network();
-          expect(kind === "save" || created).toBe(true);
+          expect(kind === "save" || kind.startsWith("draft") || created).toBe(
+            true,
+          );
           expect(request.referenceRevisions).toEqual({});
           expect(request.autoUpdateLinks).toBe(false);
           if (fileMove) expect(request.baseRevision).toBe(sourceRevision);
@@ -351,7 +391,7 @@ describe("createOfflineApi", () => {
         new DraftQueue({ database }),
       );
       await api.getSettings?.();
-      if (kind === "save") {
+      if (kind === "save" || kind.startsWith("draft")) {
         for (const [path, entryType] of [
           ["folder", "directory"],
           ["folder/empty", "directory"],
@@ -369,16 +409,35 @@ describe("createOfflineApi", () => {
             ...(entryType === "file" ? { textFormat: format } : {}),
           });
         await vault.write(textPath, new TextEncoder().encode("original"));
-        expect(
+        if (kind.startsWith("draft-after-save")) {
           await api.saveText({
-            operationId: "prior-save",
+            operationId: "earlier-save",
             actor: "user",
             client: "web",
             path: textPath,
             baseRevision: "original",
+            content: body.replace("pending note", "earlier draft"),
+          });
+        }
+        if (kind.startsWith("draft")) {
+          await database.put("drafts", {
+            path: textPath,
+            revision: 1,
+            baseRevision: "original",
             content: body,
-          }),
-        ).toMatchObject({ queued: true });
+            updatedAt: Date.now(),
+          });
+        } else
+          expect(
+            await api.saveText({
+              operationId: "prior-save",
+              actor: "user",
+              client: "web",
+              path: textPath,
+              baseRevision: "original",
+              content: body,
+            }),
+          ).toMatchObject({ queued: true });
       } else {
         for (const path of ["folder", "folder/empty"])
           await api.createDirectory({
@@ -424,7 +483,11 @@ describe("createOfflineApi", () => {
             ],
           });
       }
-      const originalPending = await database.count("pendingOperations");
+      const originalPending = kind.startsWith("draft-after-save")
+        ? 2
+        : kind === "draft"
+          ? 1
+          : await database.count("pendingOperations");
       const queueMove = async () => {
         const preview = await api.previewMove({
           actor: "user",
@@ -455,7 +518,7 @@ describe("createOfflineApi", () => {
         new TextEncoder().encode(body),
       );
       await queueMove();
-      if (!failed) {
+      if (!blocked) {
         const file = await api.readEditingFile?.(destinationPath);
         if (file?.kind !== "text")
           throw new Error("missing moved pending text");
@@ -490,7 +553,7 @@ describe("createOfflineApi", () => {
       await engine.initialize();
       expect(await vault.read(destinationPath)).toEqual(
         new TextEncoder().encode(
-          failed ? body : `${body}edited after move\r\n`,
+          blocked ? body : `${body}edited after move\r\n`,
         ),
       );
       expect(
@@ -498,7 +561,36 @@ describe("createOfflineApi", () => {
       ).toBe(false);
       online = true;
       await engine.synchronize();
-      if (failed) {
+      if (kind === "draft-after-save") {
+        expect(engine.state.status).toBe("offline");
+        expect(
+          (await database.getAll("pendingOperations")).find(
+            (operation) => operation.path === textPath,
+          ),
+        ).toMatchObject({
+          resolvedBaseRevision: "earlier-version",
+          resolvedContent: canonical,
+        });
+        await engine.stop();
+        database.close();
+        database = await openSlateDatabase(databaseName);
+        engine = new SyncEngine({
+          database,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+          requestPersistence: async () => true,
+        });
+        api = createOfflineApi(
+          remote,
+          database,
+          vault,
+          engine,
+          new DraftQueue({ database }),
+        );
+        await engine.initialize();
+        await engine.synchronize();
+      }
+      if (blocked) {
         expect(calls).toEqual([`save:${textPath}`]);
         expect(engine.state.status).toBe("save_error");
         expect(await vault.read(destinationPath)).toEqual(
@@ -511,13 +603,24 @@ describe("createOfflineApi", () => {
           targetOperationId: "move-after-pending",
         });
         expect(await database.count("conflicts")).toBe(1);
+        if (rebaseConflict)
+          expect((await database.getAll("conflicts"))[0]).toMatchObject({
+            localValue: body,
+            serverValue: canonical.replace("pending note", "server draft"),
+          });
         expect(await vault.read(textPath)).toEqual(
-          new TextEncoder().encode(body),
+          new TextEncoder().encode(
+            rebaseConflict
+              ? canonical.replace("pending note", "server draft")
+              : body,
+          ),
         );
       } else {
         const expected =
-          kind === "save"
-            ? [`save:${textPath}`]
+          kind === "save" || kind.startsWith("draft")
+            ? kind.startsWith("draft-after-save")
+              ? [`save:${textPath}`, `save:${textPath}`, `save:${textPath}`]
+              : [`save:${textPath}`]
             : [
                 "create:folder",
                 "create:folder/empty",

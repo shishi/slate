@@ -2433,6 +2433,7 @@ export function createOfflineApi(
         return await remote.previewMove(request);
       } catch (error) {
         if (!(error instanceof NetworkError)) throw error;
+        await engine.recoverMoveDrafts([request]);
         return offlineMoves.preview(
           request.actor,
           request.client,
@@ -2447,6 +2448,7 @@ export function createOfflineApi(
         return await remote.previewMoveEntries(request);
       } catch (error) {
         if (!(error instanceof NetworkError)) throw error;
+        await engine.recoverMoveDrafts(request.moves);
         return offlineMoves.preview(
           request.actor,
           request.client,
