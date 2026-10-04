@@ -294,6 +294,7 @@ function creationReplica(
 ): ReplicaRecord {
   const textFormat =
     file?.textFormat ??
+    operation.upload?.textFormat ??
     (!operation.upload && !operation.createDirectory
       ? { encoding: "utf-8" as const, bom: false, newline: "lf" as const }
       : undefined);
@@ -377,7 +378,13 @@ function operationContentFiles(
         })) ?? [
         {
           path: operation.path,
-          content: operation.upload?.content ?? encoder.encode(content),
+          content: operation.upload?.textFormat
+            ? encoder.encode(
+                new TextDecoder(operation.upload.textFormat.encoding).decode(
+                  operation.upload.content,
+                ),
+              )
+            : (operation.upload?.content ?? encoder.encode(content)),
         },
       ]);
 }
@@ -546,6 +553,16 @@ async function operationIdentityFingerprint(
             operation.upload.client,
             operation.upload.mediaType,
             await sha256Digest(operation.upload.content),
+            ...(operation.upload.textFormat
+              ? [
+                  [
+                    "textFormat",
+                    operation.upload.textFormat.encoding,
+                    operation.upload.textFormat.bom,
+                    operation.upload.textFormat.newline,
+                  ],
+                ]
+              : []),
             ...(operation.upload.files
               ? [
                   await Promise.all(
@@ -693,6 +710,20 @@ export class SyncEngine {
     const offlineMoves = (await this.#database.getAll("moveIntents")).filter(
       (intent) => intent.offline,
     );
+    const moveDependencyIds = new Set(
+      offlineMoves.flatMap(
+        (intent) =>
+          intent.offline?.dependencies?.map(
+            (dependency) => dependency.operationId,
+          ) ?? [],
+      ),
+    );
+    const moveOwnedPaths = new Set(
+      offlineMoves.flatMap(
+        (intent) =>
+          intent.offline?.entries.map((entry) => entry.replica.path) ?? [],
+      ),
+    );
     for (const operation of pending) {
       if (operation.trash)
         for (const item of operation.trash.items)
@@ -700,10 +731,22 @@ export class SyncEngine {
             await this.#database.put("replica", item.replica);
       if (operation.createFile || operation.createDirectory || operation.upload)
         for (const replica of creationReplicas(operation))
-          if (!(await this.#database.get("replica", replica.path)))
+          if (
+            !(
+              moveDependencyIds.has(operation.operationId) &&
+              moveOwnedPaths.has(replica.path)
+            ) &&
+            !(await this.#database.get("replica", replica.path))
+          )
             await this.#database.put("replica", replica);
       for (const file of operationContentFiles(operation))
-        await this.#vault.write(file.path, file.content);
+        if (
+          !(
+            moveDependencyIds.has(operation.operationId) &&
+            moveOwnedPaths.has(file.path)
+          )
+        )
+          await this.#vault.write(file.path, file.content);
     }
     const conflicts = await this.#database.getAll("conflicts");
     const lastTrash = pending.filter((operation) => operation.trash).at(-1);
@@ -850,6 +893,21 @@ export class SyncEngine {
         ...claim.payload,
         path: claim.effectivePath,
       };
+      for (const intent of await this.#database.getAll("moveIntents")) {
+        if (!intent.offline?.applied) continue;
+        const mapping = intent.mappings.find(
+          (mapping) =>
+            mapping.sourcePath === claim.requestedPath &&
+            mapping.baseRevision === claim.baseRevision,
+        );
+        if (!mapping) continue;
+        const replica = await this.#database.get(
+          "replica",
+          mapping.destinationPath,
+        );
+        if (replica?.revision.startsWith(`local-create:${intent.operationId}:`))
+          operation.baseRevision = replica.revision;
+      }
       if (operation.trash) {
         const pending = await this.#database.getAll("pendingOperations");
         if (operation.path !== claim.payload.path) {
@@ -1202,10 +1260,35 @@ export class SyncEngine {
       });
       return;
     }
-    const moveRecoveryUnresolved = await this.#mutationGate.runExclusive(
-      async () =>
-        (await this.#database.getAll("moveIntents")).some(
-          (intent) => intent.status !== "completed",
+    const moveIntents = await this.#database.getAll("moveIntents");
+    const allPending = (await this.#database.getAll("pendingOperations")).sort(
+      byCreatedAt,
+    );
+    const moveDependencyIds = new Set(
+      moveIntents.flatMap((intent) =>
+        intent.status === "queued"
+          ? (intent.offline?.dependencies
+              ?.filter(
+                (dependency) =>
+                  !intent.offline?.completedDependencies?.includes(
+                    dependency.operationId,
+                  ),
+              )
+              .map((dependency) => dependency.operationId) ?? [])
+          : [],
+      ),
+    );
+    const unresolved = moveIntents.filter(
+      (intent) => intent.status !== "completed",
+    );
+    const moveRecoveryUnresolved = unresolved.some(
+      (intent) =>
+        !intent.offline ||
+        intent.status !== "queued" ||
+        !intent.offline.dependencies?.some((dependency) =>
+          allPending.some(
+            (operation) => operation.operationId === dependency.operationId,
+          ),
         ),
     );
     if (moveRecoveryUnresolved) {
@@ -1218,9 +1301,11 @@ export class SyncEngine {
       });
       return;
     }
-    const pending = (await this.#database.getAll("pendingOperations")).sort(
-      byCreatedAt,
-    );
+    const pending = unresolved.length
+      ? allPending.filter((operation) =>
+          moveDependencyIds.has(operation.operationId),
+        )
+      : allPending;
     if (pending.length === 0) {
       const conflicts = await this.#database.getAll("conflicts");
       this.#update({
@@ -1707,6 +1792,7 @@ export class SyncEngine {
       }
 
       let committed: boolean;
+      let moveDependency = false;
       try {
         committed = await this.#mutationGate.runExclusive(async () => {
           const [current, currentPending] = await Promise.all([
@@ -1718,6 +1804,27 @@ export class SyncEngine {
             currentPending,
           );
           if (!sameOperation) return false;
+          const dependentMoves = (
+            await this.#database.getAll("moveIntents")
+          ).filter((intent) =>
+            intent.offline?.dependencies?.some(
+              (dependency) => dependency.operationId === operation.operationId,
+            ),
+          );
+          moveDependency = dependentMoves.length > 0;
+          const moveOwnedPaths = new Set(
+            dependentMoves.flatMap(
+              (intent) =>
+                intent.offline?.entries.map((entry) => entry.replica.path) ??
+                [],
+            ),
+          );
+          const originalCreatedRevision =
+            current?.revision ??
+            dependentMoves
+              .flatMap((intent) => intent.offline?.entries ?? [])
+              .find((entry) => entry.replica.path === operation.path)?.replica
+              .revision;
           const createdUploads = operation.upload?.files
             ? creationReplicas(operation)
             : undefined;
@@ -1734,43 +1841,82 @@ export class SyncEngine {
             };
           });
           for (const file of operationContentFiles(operation, canonicalContent))
-            await this.#vault.write(file.path, file.content);
+            if (!moveOwnedPaths.has(file.path))
+              await this.#vault.write(file.path, file.content);
           const transaction = this.#database.transaction(
-            ["replica", "pendingOperations", "settings"],
+            ["replica", "pendingOperations", "settings", "moveIntents"],
             "readwrite",
           );
           const pendingOperations =
             transaction.objectStore("pendingOperations");
           const requests: Array<PromiseLike<unknown>> = uploadedReplicas
-            ? uploadedReplicas.map((replica) =>
-                transaction.objectStore("replica").put(replica),
-              )
-            : [
-                transaction.objectStore("replica").put({
-                  path: operation.path,
-                  kind: operation.upload
-                    ? "binary"
-                    : operation.createDirectory
-                      ? "metadata"
-                      : current?.kind === "html"
-                        ? "html"
-                        : "text",
-                  revision: result.revision,
-                  size: canonicalBytes.byteLength,
-                  synced: true,
-                  lastAccessed: Date.now(),
-                  onlineOnly: false,
-                  entryType: current?.entryType ?? "file",
-                  hidden: current?.hidden,
-                  updatedAt: result.updatedAt ?? current?.updatedAt,
-                  ...(current?.textFormat
-                    ? { textFormat: current.textFormat }
-                    : {}),
-                  ...(operation.upload
-                    ? { mediaType: operation.upload.mediaType }
-                    : {}),
-                }),
-              ];
+            ? uploadedReplicas
+                .filter((replica) => !moveOwnedPaths.has(replica.path))
+                .map((replica) =>
+                  transaction.objectStore("replica").put(replica),
+                )
+            : moveOwnedPaths.has(operation.path)
+              ? []
+              : [
+                  transaction.objectStore("replica").put({
+                    path: operation.path,
+                    kind:
+                      operation.upload && !operation.upload.textFormat
+                        ? "binary"
+                        : operation.createDirectory
+                          ? "metadata"
+                          : current?.kind === "html"
+                            ? "html"
+                            : "text",
+                    revision: result.revision,
+                    size: canonicalBytes.byteLength,
+                    synced: true,
+                    lastAccessed: Date.now(),
+                    onlineOnly: false,
+                    entryType: current?.entryType ?? "file",
+                    hidden: current?.hidden,
+                    updatedAt: result.updatedAt ?? current?.updatedAt,
+                    ...(current?.textFormat
+                      ? { textFormat: current.textFormat }
+                      : {}),
+                    ...(operation.upload
+                      ? { mediaType: operation.upload.mediaType }
+                      : {}),
+                  }),
+                ];
+          for (const intent of dependentMoves) {
+            if (!intent.offline) continue;
+            const dependency = intent.offline.dependencies?.find(
+              (dependency) => dependency.operationId === operation.operationId,
+            );
+            for (const entry of intent.offline.entries) {
+              if (!dependency?.paths.includes(entry.replica.path)) continue;
+              const revision =
+                result.uploadedEntries?.find(
+                  (file) => file.path === entry.replica.path,
+                )?.revision ?? result.revision;
+              entry.replica = {
+                ...entry.replica,
+                revision,
+                synced: true,
+                updatedAt: result.updatedAt ?? entry.replica.updatedAt,
+                uploadOperationId: undefined,
+              };
+              const content = operationContentFiles(
+                operation,
+                canonicalContent,
+              ).find((file) => file.path === entry.replica.path)?.content;
+              if (content) entry.content = content;
+              if (entry.replica.path in intent.offline.referenceRevisions)
+                intent.offline.referenceRevisions[entry.replica.path] =
+                  revision;
+            }
+            intent.offline.completedDependencies = [
+              ...(intent.offline.completedDependencies ?? []),
+              operation.operationId,
+            ];
+            requests.push(transaction.objectStore("moveIntents").put(intent));
+          }
           requests.push(pendingOperations.delete(operation.operationId));
           for (const queued of await pendingOperations.getAll()) {
             if (
@@ -1818,6 +1964,16 @@ export class SyncEngine {
               }),
             );
           }
+          if (
+            operation.upload?.textFormat &&
+            originalCreatedRevision?.startsWith("local-create:")
+          )
+            requests.push(
+              transaction.objectStore("settings").put({
+                key: `createdRevision:${originalCreatedRevision}`,
+                value: result.revision,
+              }),
+            );
           if (currentPending?.confirmationRequired === true) {
             requests.push(
               transaction.objectStore("settings").put({
@@ -1871,7 +2027,7 @@ export class SyncEngine {
           ...(result.merged === true ? { merged: true } : {}),
         },
       });
-      if (operation.upload?.files)
+      if (operation.upload?.files && !moveDependency)
         this.#update({
           confirmedUploadBatch: {
             operationId: operation.operationId,
@@ -1881,7 +2037,7 @@ export class SyncEngine {
             ...(operation.upload.copy ? { copy: operation.upload.copy } : {}),
           },
         });
-      if (!operation.upload && !operation.createDirectory)
+      if (!operation.upload && !operation.createDirectory && !moveDependency)
         this.#update({
           confirmedSave: {
             operationId: operation.operationId,
@@ -1895,6 +2051,28 @@ export class SyncEngine {
         });
     }
 
+    if (unresolved.length) {
+      try {
+        await this.#offlineMoveReconciler?.(false);
+      } catch (error) {
+        this.#update({
+          status: error instanceof NetworkError ? "offline" : "save_error",
+        });
+        return;
+      }
+      const remainingMoves = await this.#database.count("moveIntents");
+      if (remainingMoves) {
+        this.#update({
+          status: "save_error",
+          conflicts: await this.#database.getAll("conflicts"),
+          pendingCount:
+            (await this.#database.count("pendingOperations")) + remainingMoves,
+        });
+        return;
+      }
+      this.#synchronizationRequested =
+        (await this.#database.count("pendingOperations")) > 0;
+    }
     const conflicts = await this.#database.getAll("conflicts");
     const pendingCount = await this.#database.count("pendingOperations");
     this.#update({

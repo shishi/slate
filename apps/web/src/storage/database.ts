@@ -46,6 +46,7 @@ export type PendingOperationRecord = {
     started?: true;
     content: Uint8Array;
     mediaType: string;
+    textFormat?: TextFormat;
     files?: Array<{
       path: string;
       content: Uint8Array;
@@ -188,6 +189,9 @@ export type MoveIntentRecord = {
     autoUpdateLinks: boolean;
     referenceRevisions: Record<string, string>;
     previewFiles: MovePreviewResponse["files"];
+    dependencies?: Array<{ operationId: string; paths: string[] }>;
+    completedDependencies?: string[];
+    dependenciesReady?: true;
     entries: Array<{
       replica: ReplicaRecord;
       destinationPath: string;

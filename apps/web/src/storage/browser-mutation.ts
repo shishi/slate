@@ -448,6 +448,9 @@ export function isSameUpload(
         item.destinationPath === right.copyItems?.[index]?.destinationPath,
     ) &&
     left.mediaType === right.mediaType &&
+    left.textFormat?.encoding === right.textFormat?.encoding &&
+    left.textFormat?.bom === right.textFormat?.bom &&
+    left.textFormat?.newline === right.textFormat?.newline &&
     left.content.length === right.content.length &&
     left.content.every((byte, index) => byte === right.content[index]) &&
     (left.files?.length ?? 0) === (right.files?.length ?? 0) &&

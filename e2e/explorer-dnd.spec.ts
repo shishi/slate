@@ -271,3 +271,117 @@ for (const collision of [false, true]) {
     }
   });
 }
+
+test("moves an offline-created folder after its pending uploads and preserves raw bytes", async ({
+  page,
+  context,
+  request,
+}) => {
+  const root = resolve(process.cwd(), "data/e2e-vault");
+  const source = "pending-offline-move";
+  const destination = `${source}-renamed`;
+  const raw = Buffer.concat([
+    Buffer.from([255, 254]),
+    Buffer.from("<p>pending\r\ntext</p>\r\n", "utf16le"),
+  ]);
+  const binary = Buffer.from([0, 255, 128]);
+  try {
+    await page.goto("/");
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
+    await expect(page.getByRole("region", { name: "Explorer" })).toBeVisible();
+    // Settings are cached after initial replication, so wait for that publication.
+    await page.waitForFunction(async () => {
+      const database = await new Promise<IDBDatabase>((resolve) => {
+        const opening = indexedDB.open("slate");
+        opening.onsuccess = () => resolve(opening.result);
+      });
+      try {
+        return await new Promise<boolean>((resolve) => {
+          const reading = database
+            .transaction("settings")
+            .objectStore("settings")
+            .get("autoUpdateLinks");
+          reading.onsuccess = () => resolve(!!reading.result);
+        });
+      } finally {
+        database.close();
+      }
+    });
+    await context.setOffline(true);
+    const explorer = page.getByRole("region", { name: "Explorer" });
+    await explorer.focus();
+    await explorer.press("Shift+F10");
+    await page
+      .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+      .click();
+    await page
+      .getByRole("textbox", { name: "新しいディレクトリのパス" })
+      .fill(source);
+    await page.getByRole("button", { name: "作成", exact: true }).click();
+    const folder = page.getByRole("treeitem", { name: source, exact: true });
+    await folder
+      .locator(":scope > .tree-entry-label")
+      .click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: "ファイルをアップロード", exact: true })
+      .click();
+    await page.getByLabel("Explorerへファイルをアップロード").setInputFiles([
+      { name: "note.html", mimeType: "text/html", buffer: raw },
+      {
+        name: "data.bin",
+        mimeType: "application/octet-stream",
+        buffer: binary,
+      },
+    ]);
+    await expect(
+      folder.getByRole("treeitem", { name: "note.html", exact: true }),
+    ).toBeVisible();
+    await folder
+      .locator(":scope > .tree-entry-label")
+      .click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: "名前変更・移動", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "名前変更・移動" });
+    await dialog.getByRole("textbox").fill(destination);
+    await dialog.getByRole("button", { name: "移動", exact: true }).click();
+    await expect(
+      page.getByRole("treeitem", { name: destination, exact: true }),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByRole("treeitem", { name: destination, exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("treeitem", { name: source, exact: true }),
+    ).toHaveCount(0);
+    await context.setOffline(false);
+    await expect
+      .poll(async () =>
+        (
+          await request.get(`/api/v1/files?path=${destination}/note.html`)
+        ).status(),
+      )
+      .toBe(200);
+    expect(await readFile(resolve(root, `${destination}/note.html`))).toEqual(
+      raw,
+    );
+    expect(await readFile(resolve(root, `${destination}/data.bin`))).toEqual(
+      binary,
+    );
+    await page
+      .getByRole("button", { name: "移動を元に戻す", exact: true })
+      .click();
+    await expect(
+      page.getByRole("treeitem", { name: source, exact: true }),
+    ).toBeVisible();
+    expect(await readFile(resolve(root, `${source}/note.html`))).toEqual(raw);
+    expect(await readFile(resolve(root, `${source}/data.bin`))).toEqual(binary);
+  } finally {
+    await context.setOffline(false);
+    for (const path of [source, destination])
+      await rm(resolve(root, path), { recursive: true, force: true });
+  }
+});

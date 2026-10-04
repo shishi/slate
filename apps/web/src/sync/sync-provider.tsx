@@ -19,7 +19,10 @@ import {
   normalizeNewlines,
 } from "../../../../shared/frontmatter";
 import type { PropertyTypes } from "../../../../shared/property-types";
-import { encodeEditableText } from "../../../../shared/text-codec";
+import {
+  decodeEditableText,
+  encodeEditableText,
+} from "../../../../shared/text-codec";
 import {
   compareSearchResults,
   MAX_SEARCH_RESULTS,
@@ -1910,6 +1913,7 @@ export function createOfflineApi(
     const uploadFile = pending?.upload?.files?.find(
       (file) => file.path === path,
     );
+    const uploadFormat = uploadFile?.textFormat ?? pending?.upload?.textFormat;
     if (uploadFile?.entryType === "symlink")
       return {
         kind: "symlink" as const,
@@ -1917,7 +1921,7 @@ export function createOfflineApi(
         revision: pending?.baseRevision ?? "",
         size: uploadFile.content.byteLength,
       };
-    if (pending?.upload && !uploadFile?.textFormat)
+    if (pending?.upload && !uploadFormat)
       return {
         kind: "binary" as const,
         revision: pending.baseRevision,
@@ -1983,9 +1987,9 @@ export function createOfflineApi(
       const content =
         draft && (!pending || draft.updatedAt >= pending.createdAt)
           ? draft.content
-          : uploadFile?.textFormat
-            ? new TextDecoder(uploadFile.textFormat.encoding).decode(
-                uploadFile.content,
+          : uploadFormat && pending?.upload
+            ? new TextDecoder(uploadFormat.encoding).decode(
+                uploadFile?.content ?? pending.upload.content,
               )
             : (pending?.content ?? deletedConflict?.localValue ?? "");
       const replica = await database.get("replica", path);
@@ -2004,9 +2008,9 @@ export function createOfflineApi(
           replica?.revision ??
           "legacy-draft-base-unknown",
         baselineValue:
-          (uploadFile?.textFormat
-            ? new TextDecoder(uploadFile.textFormat.encoding).decode(
-                uploadFile.content,
+          (uploadFormat && pending?.upload
+            ? new TextDecoder(uploadFormat.encoding).decode(
+                uploadFile?.content ?? pending.upload.content,
               )
             : pending?.content) ??
           deletedConflict?.localValue ??
@@ -2032,6 +2036,25 @@ export function createOfflineApi(
     upload?: NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>,
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
+    if (upload) {
+      for (const file of upload.files ?? [upload]) {
+        if (
+          ("entryType" in file &&
+            (file.entryType === "directory" || file.entryType === "symlink")) ||
+          file.textFormat ||
+          /^(?:image|audio|video)\//.test(file.mediaType) ||
+          file.mediaType === "application/pdf"
+        )
+          continue;
+        const decoded = decodeEditableText(file.content);
+        if (decoded.editable)
+          file.textFormat = {
+            encoding: decoded.encoding,
+            bom: decoded.bom,
+            newline: decoded.newline,
+          };
+      }
+    }
     for (const path of upload?.files?.map((file) => file.path) ?? [
       request.path,
     ]) {
@@ -3129,6 +3152,7 @@ export function createOfflineApi(
             operation.upload.files?.some((file) => file.path === path)),
       );
       if (
+        upload?.upload?.textFormat ||
         upload?.upload?.files?.find((file) => file.path === path)?.textFormat ||
         upload?.upload?.files?.find((file) => file.path === path)?.entryType ===
           "symlink"

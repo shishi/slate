@@ -124,6 +124,428 @@ afterEach(async () => {
 
 describe("createOfflineApi", () => {
   test.each([
+    { kind: "save", failed: false, single: false },
+    { kind: "create", failed: false, single: false },
+    { kind: "upload", failed: false, single: false },
+    { kind: "upload", failed: false, single: true },
+    { kind: "save", failed: true, single: false },
+  ] as const)(
+    "moves after pending work through restart: %j",
+    async ({ kind, failed, single }) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const textPath =
+        kind === "upload" ? "folder/note.html" : "folder/note.md";
+      const fileMove = kind === "upload" && single;
+      const destinationPath = fileMove
+        ? "moved-note.html"
+        : textPath.replace("folder/", "moved/");
+      const sourceRoot = fileMove ? textPath : "folder";
+      const destinationRoot = fileMove ? destinationPath : "moved";
+      const format = {
+        encoding: kind === "upload" ? "utf-16le" : "utf-8",
+        bom: kind === "upload",
+        newline: kind === "create" ? "lf" : "crlf",
+      } as const;
+      const body =
+        kind === "upload"
+          ? "<p>pending\r\n</p>\r\n"
+          : kind === "create"
+            ? "pending note\n"
+            : "pending note\r\n";
+      const canonical =
+        kind === "upload"
+          ? body
+          : `---\nupdated_at: 2026-10-04T00:00:00Z\n---\n${body}`.replace(
+              /(?<!\r)\n/g,
+              format.newline === "crlf" ? "\r\n" : "\n",
+            );
+      const binary = new Uint8Array([0, 255, 128]);
+      let online = false;
+      let created = false;
+      let sourceRevision = "original";
+      const calls: string[] = [];
+      const serverDirectories = new Set<string>();
+      const network = () => {
+        if (!online) throw new NetworkError(new TypeError("offline"));
+      };
+      const remote = {
+        getTree: async () => {
+          throw new NetworkError(new TypeError("offline"));
+        },
+        getSettings: async () => ({
+          assetDirectory: "assets",
+          autoUpdateLinks: false,
+        }),
+        createDirectory: async (
+          request: Parameters<BrowserApi["createDirectory"]>[0],
+        ) => {
+          network();
+          calls.push(`create:${request.path}`);
+          serverDirectories.add(request.path);
+          return {
+            operationId: request.operationId,
+            kind: "create_directory",
+            path: request.path,
+            revision: "directory",
+            replayed: false,
+            warnings: [],
+          };
+        },
+        createFile: async (
+          request: Parameters<BrowserApi["createFile"]>[0],
+        ) => {
+          network();
+          calls.push(`create:${request.path}`);
+          created = true;
+          sourceRevision = "created";
+          return {
+            operationId: request.operationId,
+            kind: "create_file",
+            path: request.path,
+            revision: sourceRevision,
+            content: canonical,
+            replayed: false,
+            warnings: [],
+          };
+        },
+        uploadFile: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0],
+        ) => {
+          network();
+          calls.push("upload");
+          if (!serverDirectories.has("folder"))
+            throw new ApiError(404, "vault_path_not_found");
+          created = true;
+          sourceRevision = "uploaded-text";
+          expect(new Uint8Array(await request.content.arrayBuffer())).toEqual(
+            encodeEditableText(body, format),
+          );
+          return {
+            operationId: request.operationId,
+            kind: "upload",
+            path: textPath,
+            revision: sourceRevision,
+            replayed: false,
+            warnings: [],
+          };
+        },
+        uploadFiles: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          network();
+          calls.push("upload");
+          created = true;
+          sourceRevision = "uploaded-text";
+          expect(new Uint8Array(await request.files[0].arrayBuffer())).toEqual(
+            encodeEditableText(body, format),
+          );
+          return {
+            operationId: request.operationId,
+            kind: "batch_upload",
+            path: textPath,
+            uploadedEntries: [
+              { path: textPath, revision: sourceRevision },
+              { path: "folder/data.bin", revision: "uploaded-binary" },
+            ],
+            replayed: false,
+            warnings: [],
+          };
+        },
+        readFile: async () => ({
+          kind: "text",
+          content: "external",
+          revision: "external",
+          size: 8,
+          ...format,
+        }),
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          network();
+          calls.push(`save:${request.path}`);
+          if (request.path === textPath) {
+            if (failed) throw new ApiError(409, "revision_conflict");
+            sourceRevision = "prior-save";
+            return {
+              operationId: request.operationId,
+              kind: "save",
+              path: request.path,
+              revision: sourceRevision,
+              content: canonical,
+              replayed: false,
+              warnings: [],
+            };
+          }
+          expect(request.path).toBe(destinationPath);
+          expect(request.baseRevision).toBe(sourceRevision);
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            revision: "after-move",
+            content: request.content,
+            replayed: false,
+            warnings: [],
+          };
+        },
+        previewMove: async (
+          request: Parameters<BrowserApi["previewMove"]>[0],
+        ) => {
+          network();
+          expect(kind === "save" || created).toBe(true);
+          expect(request.referenceRevisions).toEqual({});
+          expect(request.autoUpdateLinks).toBe(false);
+          if (fileMove) expect(request.baseRevision).toBe(sourceRevision);
+          else expect(request.baseRevision).toMatch(/^tree-v1:/);
+          const children =
+            kind === "upload" && !single
+              ? [
+                  ["data.bin", "file", "uploaded-binary"],
+                  ["empty", "directory"],
+                  ["note.html", "file", sourceRevision],
+                ]
+              : [
+                  ["empty", "directory"],
+                  [
+                    kind === "upload" ? "note.html" : "note.md",
+                    "file",
+                    sourceRevision,
+                  ],
+                ];
+          if (!fileMove)
+            expect(request.baseRevision).toBe(
+              `tree-v1:${createHash("sha256").update(JSON.stringify(children)).digest("hex")}`,
+            );
+          return {
+            confirmationId: "pending-move-confirmation",
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            sourcePath: request.sourcePath,
+            destinationPath: request.destinationPath,
+            files: [],
+            totalOccurrences: 0,
+          };
+        },
+        moveEntry: async (request: Parameters<BrowserApi["moveEntry"]>[0]) => {
+          network();
+          calls.push("move");
+          return {
+            operationId: request.operationId,
+            kind: "move",
+            path: "moved",
+            replayed: false,
+            warnings: [],
+          };
+        },
+      } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await api.getSettings?.();
+      if (kind === "save") {
+        for (const [path, entryType] of [
+          ["folder", "directory"],
+          ["folder/empty", "directory"],
+          [textPath, "file"],
+        ] as const)
+          await database.put("replica", {
+            path,
+            entryType,
+            kind: entryType === "file" ? "text" : "metadata",
+            revision: "original",
+            size: body.length,
+            synced: true,
+            onlineOnly: false,
+            lastAccessed: 1,
+            ...(entryType === "file" ? { textFormat: format } : {}),
+          });
+        await vault.write(textPath, new TextEncoder().encode("original"));
+        expect(
+          await api.saveText({
+            operationId: "prior-save",
+            actor: "user",
+            client: "web",
+            path: textPath,
+            baseRevision: "original",
+            content: body,
+          }),
+        ).toMatchObject({ queued: true });
+      } else {
+        for (const path of ["folder", "folder/empty"])
+          await api.createDirectory({
+            operationId: `create:${path}`,
+            actor: "user",
+            client: "web",
+            path,
+          });
+        if (kind === "create")
+          await api.createFile({
+            operationId: "create-note",
+            actor: "user",
+            client: "web",
+            path: textPath,
+            content: body,
+          });
+        else if (single)
+          await api.uploadFile?.({
+            operationId: "upload",
+            actor: "user",
+            client: "web",
+            path: textPath,
+            content: new Blob(
+              [encodeEditableText(body, format).slice().buffer],
+              { type: "text/html" },
+            ),
+          });
+        else
+          await api.uploadFiles?.({
+            operationId: "upload",
+            actor: "user",
+            client: "web",
+            parentPath: "folder",
+            files: [
+              new File(
+                [encodeEditableText(body, format).slice().buffer],
+                "note.html",
+                { type: "text/html" },
+              ),
+              new File([binary.slice().buffer], "data.bin", {
+                type: "application/octet-stream",
+              }),
+            ],
+          });
+      }
+      const originalPending = await database.count("pendingOperations");
+      const queueMove = async () => {
+        const preview = await api.previewMove({
+          actor: "user",
+          client: "web",
+          sourcePath: sourceRoot,
+          destinationPath: destinationRoot,
+        });
+        expect(
+          await api.moveEntry({
+            operationId: "move-after-pending",
+            actor: "user",
+            client: "web",
+            sourcePath: sourceRoot,
+            destinationPath: destinationRoot,
+            confirmationId: preview.confirmationId,
+          }),
+        ).toMatchObject({ queued: true });
+      };
+      await queueMove();
+      await api.undoOperation({
+        operationId: "cancel-before-send",
+        actor: "user",
+        client: "web",
+        targetOperationId: "move-after-pending",
+      });
+      expect(await database.count("pendingOperations")).toBe(originalPending);
+      expect(await vault.read(textPath)).toEqual(
+        new TextEncoder().encode(body),
+      );
+      await queueMove();
+      if (!failed) {
+        const file = await api.readEditingFile?.(destinationPath);
+        if (file?.kind !== "text")
+          throw new Error("missing moved pending text");
+        expect(
+          await api.saveText({
+            operationId: "after-move",
+            actor: "user",
+            client: "web",
+            path: destinationPath,
+            baseRevision: file.revision,
+            content: `${body}edited after move\r\n`,
+          }),
+        ).toMatchObject({ queued: true });
+      }
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.delete(destinationPath);
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await engine.initialize();
+      expect(await vault.read(destinationPath)).toEqual(
+        new TextEncoder().encode(
+          failed ? body : `${body}edited after move\r\n`,
+        ),
+      );
+      expect(
+        (await api.getTree()).entries.some((entry) => entry.path === textPath),
+      ).toBe(false);
+      online = true;
+      await engine.synchronize();
+      if (failed) {
+        expect(calls).toEqual([`save:${textPath}`]);
+        expect(engine.state.status).toBe("save_error");
+        expect(await vault.read(destinationPath)).toEqual(
+          new TextEncoder().encode(body),
+        );
+        await api.undoOperation({
+          operationId: "cancel-failed-prior",
+          actor: "user",
+          client: "web",
+          targetOperationId: "move-after-pending",
+        });
+        expect(await database.count("conflicts")).toBe(1);
+        expect(await vault.read(textPath)).toEqual(
+          new TextEncoder().encode(body),
+        );
+      } else {
+        const expected =
+          kind === "save"
+            ? [`save:${textPath}`]
+            : [
+                "create:folder",
+                "create:folder/empty",
+                ...(kind === "create" ? [`create:${textPath}`] : ["upload"]),
+              ];
+        expect(calls).toEqual(
+          fileMove
+            ? [
+                "create:folder",
+                "upload",
+                "move",
+                "create:folder/empty",
+                `save:${destinationPath}`,
+              ]
+            : [...expected, "move", `save:${destinationPath}`],
+        );
+        expect(await database.count("pendingOperations")).toBe(0);
+        expect(await database.get("replica", destinationPath)).toMatchObject({
+          textFormat: format,
+          revision: "after-move",
+        });
+        if (kind === "upload" && !single)
+          expect(await vault.read("moved/data.bin")).toEqual(binary);
+      }
+      expect(await database.count("moveIntents")).toBe(0);
+    },
+  );
+  test.each([
     { batch: false, changed: false, edit: true },
     { batch: true, changed: false, edit: false },
     { batch: false, changed: true, edit: false },
@@ -194,6 +616,8 @@ describe("createOfflineApi", () => {
       }
       let online = false;
       let moved = false;
+      let interruptMove = edit;
+      let successfulMoves = 0;
       let autoUpdateLinks = false;
       const files = [
         {
@@ -232,7 +656,12 @@ describe("createOfflineApi", () => {
         async (request: Parameters<BrowserApi["moveEntries"]>[0]) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
           expect(request.confirmationId).toBe("server-preview");
+          if (interruptMove) {
+            interruptMove = false;
+            throw new NetworkError(new TypeError("lost move response"));
+          }
           moved = true;
+          successfulMoves += 1;
           return {
             operationId: request.operationId,
             kind: batch ? "batch_move" : "move",
@@ -368,6 +797,24 @@ describe("createOfflineApi", () => {
       expect(await database.get("replica", "folder/empty")).toBeDefined();
       await queueMove();
       if (edit) {
+        online = true;
+        await engine.synchronize();
+        expect(await database.get("moveIntents", "offline-move")).toMatchObject(
+          { status: "moving" },
+        );
+        online = false;
+        const delayedDrafts = new DraftQueue({ database });
+        await delayedDrafts.enqueue({
+          path: "folder/note.md",
+          revision: 1,
+          baseRevision: revision("note\r\n"),
+          content: "delayed draft\r\n",
+          updatedAt: Date.now(),
+        });
+        await delayedDrafts.flush();
+        expect(await database.get("drafts", "moved/note.md")).toMatchObject({
+          content: "delayed draft\r\n",
+        });
         const file = await api.readEditingFile?.("reference.md");
         if (file?.kind !== "text") throw new Error("missing local reference");
         expect(
@@ -439,7 +886,7 @@ describe("createOfflineApi", () => {
         );
         expect(await database.get("replica", "moved")).toBeUndefined();
       } else {
-        expect(move).toHaveBeenCalledOnce();
+        expect(successfulMoves).toBe(1);
         expect(await database.count("pendingOperations")).toBe(0);
         expect(await vault.read("reference.md")).toEqual(
           new TextEncoder().encode(

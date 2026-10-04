@@ -134,10 +134,10 @@ export class DraftQueue {
           const intent = claim.moveIntentId
             ? await this.#database.get("moveIntents", claim.moveIntentId)
             : undefined;
-          if (intent?.status === "moving") {
+          if (intent?.status === "moving" && !intent.offline?.applied) {
             throw new MutationPathError("move_reconciliation_pending");
           }
-          if (intent?.status === "conflict") {
+          if (intent?.status === "conflict" && !intent.offline?.applied) {
             throw new MutationPathError("move_reconciliation_conflict");
           }
           await consumeMutationClaim(this.#database, claim);
