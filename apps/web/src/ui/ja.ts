@@ -727,22 +727,27 @@ export const ja = {
         description:
           "tailnet内のStreamable HTTP。Vault参照、検索、通常編集、確認付き移動・Trash・リンク修復、最大50 MiBの明示バイナリー取得と期限付き添付URL。端末内ドラフトは参照できない",
       },
-    ],
-
-    planned: [
       {
         label: "full offline mutations",
         description:
-          "オフラインでの移動、改名。作成、添付、一括アップロード、通常ファイル・ディレクトリー・リンクの複製とTrashは対応済み",
+          "作成、添付、一括アップロード、複製、Trash、単一・一括移動と改名を端末へ保持して再接続後に同期。競合した移動は確認した原本とローカル内容を別の復旧先へコピーして再開する",
       },
       {
         label: "multi-device merge",
         description:
-          "添付・アップロード・バイナリー複製の同名衝突とTrash対象の外部変更以外のバイナリー競合の両版保持",
+          "同名添付・アップロード・複製の両版保持と、外部バイナリー変更との競合時の原バイトの取得・サーバー版採用。競合を強制上書きしない",
       },
       {
         label: "cross-browser release tests",
-        description: "Desktop、Android、WebKit、iPhone、iPad のリリース検査",
+        description:
+          "Desktop Chrome・Edge、Android Chrome とモバイル画面の自動検査、Playwright WebKit のオフライン起動と下書き保存の検査。実機検査は別途必要",
+      },
+    ],
+
+    planned: [
+      {
+        label: "physical-device release tests",
+        description: "iPhone、iPad、Android の実機リリース検査",
       },
     ],
 

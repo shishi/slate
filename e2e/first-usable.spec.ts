@@ -27,7 +27,7 @@ async function openFile(page, path) {
   await page.getByRole("treeitem", { name: path }).press("Enter");
   const sourceEditor = page.getByRole("textbox", { name: "ソースエディター" });
   if (!(await sourceEditor.isVisible())) {
-    await page.getByRole("button", { name: "編集" }).click();
+    await page.getByRole("button", { name: "編集", exact: true }).click();
   }
   await expect(sourceEditor).toBeVisible();
 }
@@ -270,6 +270,7 @@ test("@webkit-only loads, persists a recovery draft, and keeps the offline shell
   await openFile(page, "webkit-draft.md");
 
   await expectOfflineShellReady(page);
+  await page.close();
   await writeFile(outageMarker, "offline\n", "utf8");
   try {
     const offlinePage = await context.newPage();

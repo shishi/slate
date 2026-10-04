@@ -43,11 +43,7 @@ const available = [
   "MCP audit activity",
 ] as const;
 
-const planned = [
-  "full offline mutations",
-  "multi-device merge",
-  "cross-browser release tests",
-] as const;
+const planned = ["physical-device release tests"] as const;
 
 const unsupported = [
   "multiple Vaults",
@@ -97,6 +93,9 @@ const availableWithLimitations = [
   "durable online batch Trash",
   "revision content store and UI",
   "Remote MCP",
+  "full offline mutations",
+  "multi-device merge",
+  "cross-browser release tests",
 ] as const;
 
 const expectedByCategory = [

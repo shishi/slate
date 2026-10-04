@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
-import { defineConfig, devices, webkit } from "@playwright/test";
+import { resolve } from "node:path";
+import { defineConfig, devices } from "@playwright/test";
 import { createOutageMarkerPath } from "./e2e/outage-marker";
 
 const root = process.cwd();
@@ -21,26 +21,17 @@ const chromiumExecutable =
       return undefined;
     }
   })();
-const webkitLibraryPath = process.env.SLATE_WEBKIT_LIBRARY_PATH;
-const webkitBundle = join(dirname(webkit.executablePath()), "minibrowser-wpe");
-const webkitLaunchOptions = webkitLibraryPath
-  ? {
-      executablePath: join(webkitBundle, "bin", "MiniBrowser"),
-      env: {
-        ...process.env,
-        GIO_EXTRA_MODULES: process.env.SLATE_WEBKIT_GIO_MODULES,
-        LD_LIBRARY_PATH: [
-          join(webkitBundle, "lib"),
-          join(webkitBundle, "sys", "lib"),
-          webkitLibraryPath,
-        ].join(":"),
-        WEBKIT_EXEC_PATH: join(webkitBundle, "bin"),
-        WEBKIT_FORCE_COMPLEX_TEXT: "1",
-        WEBKIT_INJECTED_BUNDLE_PATH: join(webkitBundle, "lib"),
-        WEBKIT_INSPECTOR_RESOURCES_PATH: join(webkitBundle, "share"),
-      },
+const edgeExecutable =
+  process.env.PLAYWRIGHT_EDGE_EXECUTABLE_PATH ??
+  (() => {
+    try {
+      return execFileSync("which", ["microsoft-edge"], {
+        encoding: "utf8",
+      }).trim();
+    } catch {
+      return undefined;
     }
-  : undefined;
+  })();
 
 export default defineConfig({
   testDir: "./e2e",
@@ -56,9 +47,38 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      grepInvert: /@webkit-only/,
+      grepInvert: /@webkit-only|@android-native/,
       use: {
         ...devices["Desktop Chrome"],
+        launchOptions: chromiumExecutable
+          ? { executablePath: chromiumExecutable }
+          : undefined,
+      },
+    },
+    {
+      name: "edge",
+      grepInvert: /@webkit-only|@android-native/,
+      use: {
+        ...devices["Desktop Edge"],
+        launchOptions: edgeExecutable
+          ? { executablePath: edgeExecutable }
+          : undefined,
+      },
+    },
+    {
+      name: "android-chrome",
+      testMatch: "android-chrome.spec.ts",
+    },
+    {
+      name: "android-chrome-emulated",
+      testMatch: [
+        "explorer-preferences.spec.ts",
+        "viewers.spec.ts",
+        "workspace-toc.spec.ts",
+      ],
+      grep: /touch Explorer|mobile|800px boundary/,
+      use: {
+        ...devices["Pixel 7"],
         launchOptions: chromiumExecutable
           ? { executablePath: chromiumExecutable }
           : undefined,
@@ -70,7 +90,6 @@ export default defineConfig({
       testMatch: "first-usable.spec.ts",
       use: {
         ...devices["Desktop Safari"],
-        launchOptions: webkitLaunchOptions,
       },
     },
   ],

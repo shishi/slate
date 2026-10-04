@@ -1669,6 +1669,20 @@ select:focus-visible,
 }
 
 @media (max-width: 800px) {
+  .app-header,
+  .app-header-actions {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .app-header {
+    padding: 0.5rem;
+  }
+
+  .app-header button {
+    white-space: nowrap;
+  }
+
   .app-header nav {
     display: flex;
   }

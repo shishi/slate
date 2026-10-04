@@ -19,12 +19,11 @@ Vault を独自形式へ変換せず、Markdown、HTML、UTF-8 テキスト、�
 ```sh
 nix develop
 bun install --frozen-lockfile
-bun --bun playwright install chromium webkit
 cp .env.example .env
 ```
 
-Nix devShell はブラウザーの実行ライブラリーを提供します。
-Playwright は依存バージョンに一致するブラウザー revision を上のコマンドで導入します。
+Nix devShell は Bun、Node.js、coreutils を提供します。
+ブラウザー検査の準備は「テストとビルド」を参照してください。
 
 `.env` の `SLATE_VAULT_ROOT` と `SLATE_STATE_ROOT` を絶対パスへ変更します。
 2 つのルートは別のディレクトリーにします。
@@ -60,12 +59,44 @@ bun run typecheck
 bun run lint
 bun run build
 bun run test:e2e
-nix develop -c bun run test:e2e:webkit
+bun run test:e2e:edge
+bun run test:e2e:android:emulated
+bun run test:e2e:android
+bun run test:e2e:webkit:container
 ```
 
 Playwright の test runner は Node.js で起動します。`bun --bun playwright`
 は複数 spec の収集時に空の `BuildMessage` で停止するため使用しません。
 アプリケーションと build は Bun のままです。
+
+Desktop Chrome は `google-chrome`、Edge は `microsoft-edge` を PATH から使用します。
+実行ファイルは `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` と
+`PLAYWRIGHT_EDGE_EXECUTABLE_PATH` でも指定できます。見つからない場合は
+Playwright の Chromium と Microsoft Edge channel を使います。
+Chromium は `bun x playwright install chromium`、Edge は
+`bun x playwright install msedge` で導入できます。
+`android:emulated` は Pixel 7 の画面とタッチ入力を模擬し、Explorer と目次を検査します。
+
+`android` は Android 上の実際の Chrome を操作します。ADB と Chrome を備えた、
+ロック解除済みの専用テスト端末または Android エミュレーターを接続し、
+`bun x playwright install android` で Playwright の Android driver を用意します。
+接続が複数ある場合は `SLATE_ANDROID_SERIAL` で選びます。
+検査は Chrome を起動し直し、ADB のポート転送と debug app 設定を一時的に変更します。
+終了時に転送を解除し、debug app 設定を元へ戻します。
+編集、オフライン再読込、再接続後の同期を検査します。
+
+`webkit:container` は Linux のローカル Docker daemon を使用します。
+依存している Playwright と同じバージョンの公式イメージから WebKit を起動し、
+localhost 限定の検査サーバーへ接続します。終了時にコンテナーを削除します。
+Nix のホストライブラリーと配布版 WebKit を混在させず、オフライン起動と
+端末内の下書き保存を検査します。通常の対応環境では
+`bun x playwright install --with-deps webkit` と `bun run test:e2e:webkit` も使用できます。
+
+`bun run test:e2e:release` は上のブラウザー検査を順番に実行します。
+各検査が同じ Vault fixture とポートを使用するため、別の E2E コマンドを同時に実行しません。
+Android エミュレーターと Playwright WebKit の成功は、iPhone、iPad、Android の実機検査を代替しません。
+実機では専用のテスト Vault を使い、ファイル作成・編集・移動・Trash と復元、
+PWA 起動、オフライン編集と再起動後の保持、再接続後の同期、競合時の両版保持を確認します。
 
 `bun run build` は OpenAPI 3.1 文書とブラウザークライアントも更新します。
 ビルド済みサーバーは次のコマンドで起動します。
