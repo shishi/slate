@@ -500,20 +500,6 @@ for (const { collision, chain, trash, draft, partial } of [
             ).status(),
           )
           .toBe(200);
-        expect(
-          await readFile(resolve(root, `${destination}/raw.html`)),
-        ).toEqual(expectedRaw);
-        expect(
-          await readFile(resolve(root, `${destination}/data.bin`)),
-        ).toEqual(binary);
-        expect(
-          await readlink(resolve(root, `${destination}/link`), {
-            encoding: "buffer",
-          }),
-        ).toEqual(target);
-        expect(await readFile(resolve(root, referencePath), "utf8")).toContain(
-          `[raw](${destination}/raw.html)`,
-        );
         await expect
           .poll(async () =>
             page.evaluate(async () => {
@@ -535,6 +521,20 @@ for (const { collision, chain, trash, draft, partial } of [
             }),
           )
           .toBe(0);
+        expect(
+          await readFile(resolve(root, `${destination}/raw.html`)),
+        ).toEqual(expectedRaw);
+        expect(
+          await readFile(resolve(root, `${destination}/data.bin`)),
+        ).toEqual(binary);
+        expect(
+          await readlink(resolve(root, `${destination}/link`), {
+            encoding: "buffer",
+          }),
+        ).toEqual(target);
+        expect(await readFile(resolve(root, referencePath), "utf8")).toContain(
+          `[raw](${destination}/raw.html)`,
+        );
       }
       await page
         .getByRole("button", {

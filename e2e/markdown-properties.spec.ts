@@ -175,6 +175,8 @@ test("edits Markdown properties through canonical save and reload", async ({
     name: "属性",
     exact: true,
   });
+  await expect(sourceEditor).toBeVisible();
+  await expect(propertiesPane).toBeVisible();
   const [editorBox, propertiesBox] = await Promise.all([
     sourceEditor.boundingBox(),
     propertiesPane.boundingBox(),

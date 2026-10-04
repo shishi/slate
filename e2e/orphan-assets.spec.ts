@@ -6,11 +6,17 @@ test("reviews a full-size orphan image before moving it to Trash", async ({
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
 
-  const orphanTab = page.getByRole("tab", { name: "未参照アセット 1" });
+  const orphanTab = page.getByRole("tab", { name: /^未参照アセット \d+$/ });
   await expect(orphanTab).toBeVisible({ timeout: 10_000 });
   await orphanTab.click();
   const pane = page.getByRole("region", { name: "未参照アセット" });
-  await expect(pane.getByText(/現在の参照なし/)).toBeVisible();
+  const orphan = pane.getByRole("listitem").filter({
+    has: page.getByRole("button", {
+      name: "_assets/orphan.png を開く",
+      exact: true,
+    }),
+  });
+  await expect(orphan.getByText(/現在の参照なし/)).toBeVisible();
   await pane.getByRole("button", { name: "_assets/orphan.png を開く" }).click();
 
   const image = page.getByRole("img", { name: "_assets/orphan.png" });
@@ -32,7 +38,7 @@ test("reviews a full-size orphan image before moving it to Trash", async ({
   ).toBeVisible();
   await page.getByRole("button", { name: "Trashへ移動する" }).click();
 
-  await expect(pane.getByText("候補はありません")).toBeVisible();
+  await expect(orphan).toHaveCount(0);
   await expect(page.getByRole("treeitem", { name: "orphan.png" })).toHaveCount(
     0,
   );

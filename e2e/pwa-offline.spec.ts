@@ -920,7 +920,12 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
   ).toBeVisible();
   await expect(settings).toContainText(/使用量: [\d,]+ バイト/);
   await expect(settings).toContainText(/容量: [\d,]+ バイト/);
-  await expect(settings).toContainText("設定を読み込めませんでした");
+  const sharedSettings = await (
+    await page.request.get("/api/v1/settings")
+  ).json();
+  await expect(
+    settings.getByRole("textbox", { name: "添付先ディレクトリー" }),
+  ).toHaveValue(sharedSettings.assetDirectory);
   await page.evaluate(async () => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open("slate");

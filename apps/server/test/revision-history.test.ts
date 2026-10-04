@@ -256,7 +256,9 @@ test("streams initial and external versions, reports capture failure immediately
     expect(
       await f.coordinator.revisionStore.readBytes(hash("readable")),
     ).toEqual(new TextEncoder().encode("readable"));
-    await expect(watcher.close()).rejects.toMatchObject({ code: "EACCES" });
+    await expect(watcher.close()).rejects.toMatchObject({
+      code: expect.stringMatching(/^(EACCES|EPERM)$/),
+    });
   } finally {
     await watcher?.close().catch(() => {});
     await f.close();

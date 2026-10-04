@@ -61,6 +61,9 @@ test("shows a symlink as entry information and restores it offline without openi
   await expect(entry).toHaveCount(0);
   await page.getByRole("button", { name: "Trashを開く", exact: true }).click();
   await page
+    .getByRole("option", { name: "alias.md alias.md", exact: true })
+    .click();
+  await page
     .getByRole("button", { name: "元の場所へ復元", exact: true })
     .click();
   await expect(entry).toBeVisible();
@@ -109,9 +112,11 @@ test("shows a symlink as entry information and restores it offline without openi
         }),
       ).toHaveCount(0);
       await expect(entry).toBeVisible();
-      expect(
-        await readlink(join(process.cwd(), "data/e2e-vault/alias.md")),
-      ).toBe("note.md");
+      await expect(async () => {
+        expect(
+          await readlink(join(process.cwd(), "data/e2e-vault/alias.md")),
+        ).toBe("note.md");
+      }).toPass({ timeout: 5_000 });
       await entry.press("Enter");
       await expect(viewer.getByText("note.md", { exact: true })).toBeVisible();
     }

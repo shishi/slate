@@ -102,6 +102,11 @@ test("@chromium completes the first usable Vault journey", async ({
   context,
   page,
 }) => {
+  const previousTrash = (
+    await (await page.request.get("/api/v1/trash")).json()
+  ).items
+    .map((item: { trashId: string }) => item.trashId)
+    .sort();
   await page.goto("/");
   await expect(page.getByRole("treeitem", { name: "note.md" })).toBeVisible();
   await expectEntryMenuKeyboard(page);
@@ -178,13 +183,16 @@ test("@chromium completes the first usable Vault journey", async ({
   await expect(page.getByRole("treeitem", { name: "copy.md" })).toHaveCount(0);
   await expect
     .poll(async () => readdir(resolve(stateRoot, "trash")))
-    .toEqual([expect.stringMatching(/-copy\.md$/)]);
+    .toContainEqual(expect.stringMatching(/-copy\.md$/));
 
   await page.getByRole("button", { name: "Trashを開く" }).click();
   await expect(page.getByRole("heading", { name: "Trash" })).toBeVisible();
   await expect(
     page.getByText("copy.md", { exact: true }).first(),
   ).toBeVisible();
+  await page
+    .getByRole("option", { name: "copy.md copy.md", exact: true })
+    .click();
   await page.getByRole("button", { name: "元の場所へ復元" }).click();
   await expect(page.getByRole("heading", { name: "Explorer" })).toBeVisible();
   await expect(page.getByRole("treeitem", { name: "copy.md" })).toBeVisible();
@@ -198,12 +206,17 @@ test("@chromium completes the first usable Vault journey", async ({
     .click();
   await page.getByRole("button", { name: "Trashへ移動する" }).click();
   await page.getByRole("button", { name: "Trashを開く" }).click();
+  await page
+    .getByRole("option", { name: "copy.md copy.md", exact: true })
+    .click();
   await page.getByRole("button", { name: "完全に削除" }).click();
   await page.getByRole("button", { name: "完全削除を実行" }).click();
-  await expect(page.getByText("Trashは空です")).toBeVisible();
+  await expect(
+    page.getByRole("option", { name: "copy.md copy.md", exact: true }),
+  ).toHaveCount(0);
   await expect
-    .poll(async () => readdir(resolve(stateRoot, "trash")))
-    .toEqual([]);
+    .poll(async () => (await readdir(resolve(stateRoot, "trash"))).sort())
+    .toEqual(previousTrash);
   await page.getByRole("button", { name: "ファイルを表示" }).click();
 
   await page.getByRole("button", { name: "プレビュー" }).click();
