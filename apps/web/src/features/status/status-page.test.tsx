@@ -47,7 +47,6 @@ const planned = [
   "full offline mutations",
   "multi-device merge",
   "MCP conflict discard",
-  "link repair setting",
   "cross-browser release tests",
 ] as const;
 
