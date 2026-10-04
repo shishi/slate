@@ -597,6 +597,11 @@ export const ja = {
         description:
           "ワークスペース、設定、Explorer、属性、履歴、参照、同期、状態、エディターとビューアーの文言を型付き日本語カタログへ集約。パス・件数・期限付きの通知と確認文も共通に保持する",
       },
+      {
+        label: "MCP audit activity",
+        description:
+          "本文を除くMCP操作記録を最大90日かつ10,000件保持し、アクティビティ画面で100件ずつ表示する",
+      },
     ],
 
     availableWithLimitations: [
@@ -717,6 +722,11 @@ export const ja = {
         description:
           "保存と観測した外部更新の旧内容を保持し、履歴ペインで比較、確認付き復元、直前の保存・復元のUndo。初回取り込み前の旧内容は復元不可。履歴の参照と操作はオンライン",
       },
+      {
+        label: "Remote MCP",
+        description:
+          "tailnet内のStreamable HTTP。Vault参照、検索、通常編集、確認付き移動・Trash・リンク修復、最大50 MiBの明示バイナリー取得と期限付き添付URL。端末内ドラフトは参照できない",
+      },
     ],
 
     planned: [
@@ -730,10 +740,9 @@ export const ja = {
         description:
           "添付・アップロード・バイナリー複製の同名衝突とTrash対象の外部変更以外のバイナリー競合の両版保持",
       },
-      { label: "Remote MCP", description: "リモート MCP 接続" },
       {
-        label: "MCP audit activity",
-        description: "Remote MCP の保持上限付き監査記録と表示",
+        label: "MCP conflict discard",
+        description: "競合破棄のプレビューと一回限りの確定",
       },
       {
         label: "cross-browser release tests",

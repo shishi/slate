@@ -1,9 +1,11 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
   readFile,
+  rename,
   rm,
   truncate,
   writeFile,
@@ -18,6 +20,8 @@ let root: string;
 let vaultRoot: string;
 let ledger: Ledger;
 let app: ReturnType<typeof createApp>;
+let coordinator: ChangeCoordinator;
+let now: Date;
 const origin = "https://slate.example.ts.net";
 const config = () => ({
   host: "127.0.0.1",
@@ -43,14 +47,17 @@ beforeEach(async () => {
   await writeFile(join(vaultRoot, "large.bin"), "");
   await truncate(join(vaultRoot, "large.bin"), 50 * 1024 * 1024 + 1);
   ledger = Ledger.open(join(root, "state/ledger.sqlite"));
-  const coordinator = new ChangeCoordinator({
+  now = new Date();
+  coordinator = new ChangeCoordinator({
     vaultRoot,
     stateRoot: config().stateRoot,
     ledger,
+    now: () => now,
   });
   app = createApp(config(), { ledger, coordinator });
 });
 afterEach(async () => {
+  setSystemTime();
   ledger.close();
   await rm(root, { recursive: true, force: true });
 });
@@ -97,6 +104,279 @@ async function result(method: string, params: Record<string, unknown> = {}) {
 }
 const call = (name: string, args: Record<string, unknown> = {}) =>
   result("tools/call", { name, arguments: args });
+
+test("previews and confirms moves and link repairs once, rejects changed references and expiry, and explicitly reads binary history", async () => {
+  const client = "test-agent";
+  const original = (await call("read_file", { path: "note.html" }))
+    .structuredContent;
+  expect(
+    (
+      await call("save_text", {
+        path: "note.html",
+        baseRevision: original.revision,
+        content: original.content,
+        client,
+        operationId: "retain-before-move",
+      })
+    ).isError,
+  ).toBeUndefined();
+  const moves = [{ sourcePath: "note.html", destinationPath: "moved.html" }];
+  const preview = (await call("preview_move", { moves, client }))
+    .structuredContent;
+  expect(preview.totalOccurrences).toBe(1);
+  await writeFile(
+    join(vaultRoot, "folder/é%20.md"),
+    "[changed](../note.html)\n",
+  );
+  expect(
+    (
+      await call("confirm_move", {
+        moves,
+        client,
+        confirmationId: preview.confirmationId,
+        operationId: "stale-move",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, "note.html"), "utf8")).toContain(
+    "original",
+  );
+  const fresh = (await call("preview_move", { moves, client }))
+    .structuredContent;
+  const input = {
+    moves,
+    client,
+    confirmationId: fresh.confirmationId,
+    operationId: "confirmed-move",
+  };
+  expect((await call("confirm_move", input)).isError).toBeUndefined();
+  expect((await call("confirm_move", input)).structuredContent.replayed).toBe(
+    true,
+  );
+  expect(
+    (await call("confirm_move", { ...input, operationId: "reuse-move" }))
+      .isError,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, "folder/é%20.md"), "utf8")).toContain(
+    "../moved.html",
+  );
+  await rename(
+    join(vaultRoot, "moved.html"),
+    join(vaultRoot, "recovered.html"),
+  );
+  const repairs = [
+    { sourcePath: "moved.html", destinationPath: "recovered.html" },
+  ];
+  const repairResult = await call("preview_link_repair", {
+    moves: repairs,
+    client,
+  });
+  expect(repairResult).toHaveProperty("structuredContent");
+  const repair = repairResult.structuredContent;
+  expect(repair.totalOccurrences).toBe(1);
+  expect(
+    (
+      await call("confirm_link_repair", {
+        client,
+        confirmationId: repair.confirmationId,
+        operationId: "repair-links",
+      })
+    ).isError,
+  ).toBeUndefined();
+  expect(await readFile(join(vaultRoot, "folder/é%20.md"), "utf8")).toContain(
+    "../recovered.html",
+  );
+  const finalMoves = [
+    { sourcePath: "recovered.html", destinationPath: "final.html" },
+  ];
+  const expired = (await call("preview_move", { moves: finalMoves, client }))
+    .structuredContent;
+  now = new Date(now.getTime() + 5 * 60000);
+  expect(
+    (
+      await call("confirm_move", {
+        moves: finalMoves,
+        client,
+        confirmationId: expired.confirmationId,
+        operationId: "expired-move",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, "recovered.html"), "utf8")).toContain(
+    "original",
+  );
+  const uploaded = await coordinator.uploadFile({
+    path: "history.bin",
+    content: new Uint8Array([0, 128, 255]),
+    actor: "test",
+    client,
+    operationId: "history-upload",
+    exactPath: true,
+  });
+  const history = { path: "history.bin", revision: uploaded.revision };
+  expect(
+    (await call("read_revision", history)).structuredContent.contentBase64,
+  ).toBeUndefined();
+  expect(
+    (await call("read_revision", { ...history, includeBinary: true }))
+      .structuredContent.contentBase64,
+  ).toBe("AID/");
+  expect(
+    (await call("list_revisions", { path: "history.bin" })).structuredContent
+      .revisions,
+  ).toHaveLength(1);
+});
+
+test("confirms a whole Trash preview once and rejects changed files or expired previews without removing other targets", async () => {
+  const client = "test-agent";
+  const items = [{ path: "image.bin" }, { path: "folder" }];
+  const stale = (await call("preview_trash", { items, client }))
+    .structuredContent;
+  await writeFile(join(vaultRoot, "image.bin"), new Uint8Array([0, 128, 254]));
+  expect(
+    (
+      await call("confirm_trash", {
+        items: stale.items,
+        client,
+        confirmationId: stale.confirmationId,
+        operationId: "stale-trash",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, "folder/é%20.md"), "utf8")).toContain(
+    "original",
+  );
+  const fresh = (await call("preview_trash", { items, client }))
+    .structuredContent;
+  const input = {
+    items: fresh.items,
+    client,
+    confirmationId: fresh.confirmationId,
+    operationId: "confirmed-trash",
+  };
+  expect(
+    (await call("confirm_trash", input)).structuredContent.trashedEntries,
+  ).toHaveLength(2);
+  expect((await call("confirm_trash", input)).structuredContent.replayed).toBe(
+    true,
+  );
+  expect(
+    (await call("confirm_trash", { ...input, operationId: "reuse-trash" }))
+      .isError,
+  ).toBe(true);
+  expect((await call("list_trash")).structuredContent.items).toHaveLength(2);
+  const expiring = (
+    await call("preview_trash", { items: [{ path: "note.html" }], client })
+  ).structuredContent;
+  now = new Date(now.getTime() + 5 * 60000);
+  expect(
+    (
+      await call("confirm_trash", {
+        items: expiring.items,
+        client,
+        confirmationId: expiring.confirmationId,
+        operationId: "expired-trash",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, "note.html"), "utf8")).toContain(
+    "original",
+  );
+});
+
+test("uploads exact bytes through a single-use HTTPS URL with expiry and idempotent recovery using a fresh URL", async () => {
+  const content = new Uint8Array([0, 128, 255]);
+  const args = {
+    path: "uploaded.bin",
+    byteLength: content.byteLength,
+    revision: createHash("sha256").update(content).digest("hex"),
+    client: "test-agent",
+    operationId: "mcp-upload",
+  };
+  const issue = async (input = args) =>
+    (await call("create_upload_url", input)).structuredContent;
+  const ticket = await issue();
+  expect(ticket.url).toStartWith(`${origin}/mcp/uploads/`);
+  expect(
+    (
+      await app.fetch(
+        new Request(ticket.url, {
+          method: "PUT",
+          headers: { Origin: "https://evil.example" },
+          body: content,
+        }),
+      )
+    ).status,
+  ).toBe(403);
+  const uploaded = await app.fetch(
+    new Request(ticket.url, { method: "PUT", body: content }),
+  );
+  expect(uploaded.status).toBe(200);
+  expect((await uploaded.json()).revision).toBe(args.revision);
+  expect(new Uint8Array(await readFile(join(vaultRoot, args.path)))).toEqual(
+    content,
+  );
+  expect(
+    (await app.fetch(new Request(ticket.url, { method: "PUT", body: content })))
+      .status,
+  ).toBe(410);
+  const retry = await issue();
+  expect(
+    (
+      await (
+        await app.fetch(
+          new Request(retry.url, { method: "PUT", body: content }),
+        )
+      ).json()
+    ).replayed,
+  ).toBe(true);
+  const corrupt = await issue({
+    ...args,
+    path: "corrupt.bin",
+    operationId: "corrupt-upload",
+  });
+  expect(
+    (
+      await app.fetch(
+        new Request(corrupt.url, {
+          method: "PUT",
+          body: new Uint8Array([0, 128, 254]),
+        }),
+      )
+    ).status,
+  ).toBe(400);
+  setSystemTime(now);
+  const expired = await issue({
+    ...args,
+    path: "expired.bin",
+    operationId: "expired-upload",
+  });
+  setSystemTime(new Date(now.getTime() + 5 * 60000));
+  expect(
+    (
+      await app.fetch(
+        new Request(expired.url, { method: "PUT", body: content }),
+      )
+    ).status,
+  ).toBe(410);
+  expect(
+    (await call("list_files")).structuredContent.entries.some(
+      (entry: { path: string }) =>
+        ["corrupt.bin", "expired.bin"].includes(entry.path),
+    ),
+  ).toBe(false);
+  expect(
+    ledger
+      .listMcpAudit()
+      .some(
+        (entry) =>
+          entry.tool === "upload_file" &&
+          entry.target === args.path &&
+          entry.revision === args.revision &&
+          entry.success,
+      ),
+  ).toBe(true);
+});
 
 test("serves published Vault resources and tools, exact binary reads and idempotent revision-checked editing", async () => {
   const discovered = await rpc(

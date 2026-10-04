@@ -334,6 +334,7 @@ export type BatchTrashItem = {
 
 export type BatchTrashInput = AuditInput & {
   items: BatchTrashItem[];
+  confirmationId?: string;
 };
 
 export type RestoreTrashInput = AuditInput & {
@@ -966,6 +967,15 @@ export class ChangeCoordinator {
     BatchMoveConfirmation
   >();
   private mutationTail: Promise<void> = Promise.resolve();
+  private readonly trashConfirmations = new Map<
+    string,
+    {
+      actor: string;
+      client: string;
+      items: BatchTrashItem[];
+      expiresAtMs: number;
+    }
+  >();
 
   constructor(options: ChangeCoordinatorOptions) {
     assertStateRootOutsideVault(options.vaultRoot, options.stateRoot);
@@ -2047,6 +2057,30 @@ export class ChangeCoordinator {
 
   async trashEntries(input: BatchTrashInput): Promise<ChangeResult> {
     return this.runMutation(() => this.trashEntriesLocked(input));
+  }
+
+  async previewTrashEntries(
+    input: Omit<BatchTrashInput, "operationId" | "confirmationId">,
+  ) {
+    return this.runMutation(async () => {
+      const items = await this.prepareTrashItems(input.items);
+      const now = this.now().getTime();
+      for (const [id, confirmation] of this.trashConfirmations)
+        if (confirmation.expiresAtMs <= now) this.trashConfirmations.delete(id);
+      const confirmationId = randomUUID();
+      const expiresAtMs = now + 5 * 60_000;
+      this.trashConfirmations.set(confirmationId, {
+        actor: input.actor,
+        client: input.client,
+        items,
+        expiresAtMs,
+      });
+      return {
+        confirmationId,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        items,
+      };
+    });
   }
 
   async listTrash(): Promise<{ items: TrashItem[] }> {
@@ -5269,17 +5303,13 @@ export class ChangeCoordinator {
     return result;
   }
 
-  private async trashEntriesLocked(
-    input: BatchTrashInput,
-  ): Promise<ChangeResult> {
-    const fingerprint = requestFingerprint({ kind: "batch_trash", input });
-    const replay = this.replay(input.operationId, fingerprint);
-    if (replay) return replay;
-    this.assertNewOperation(input.operationId);
-    if (input.items.length === 0) {
+  private async prepareTrashItems(
+    requested: BatchTrashItem[],
+  ): Promise<BatchTrashItem[]> {
+    if (requested.length === 0) {
       throw new ChangeError("invalid_vault_path");
     }
-    const items = input.items.map((item) => ({
+    const items = requested.map((item) => ({
       ...item,
       path: validateMutationPath(item.path),
     }));
@@ -5316,6 +5346,30 @@ export class ChangeCoordinator {
       }
       item.baseRevision = sourceRevision;
     }
+    return items;
+  }
+
+  private async trashEntriesLocked(
+    input: BatchTrashInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "batch_trash", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    if (input.confirmationId) {
+      const confirmation = this.trashConfirmations.get(input.confirmationId);
+      this.trashConfirmations.delete(input.confirmationId);
+      if (
+        !confirmation ||
+        confirmation.actor !== input.actor ||
+        confirmation.client !== input.client ||
+        JSON.stringify(confirmation.items) !== JSON.stringify(input.items)
+      )
+        throw new ChangeError("confirmation_invalid");
+      if (confirmation.expiresAtMs <= this.now().getTime())
+        throw new ChangeError("confirmation_expired");
+    }
+    const items = await this.prepareTrashItems(input.items);
     const childOperationIds = items.map(
       (_, index) => `${input.operationId}:trash:${index}`,
     );

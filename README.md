@@ -153,14 +153,31 @@ Slate は Host と、送られた Origin の一致を確認しますが、独自
 `list_orphan_assets` で一覧・検索・内容と専用の履歴情報を取得できます。
 バイナリーは通常メタデータだけを返し、`read_file` の `includeBinary: true` で
 最大 50 MiB の内容を Base64 で取得できます。超過するファイルはメタデータだけです。
+`read_revision` も `includeBinary: true` を指定した場合だけ、同じ上限で履歴のバイナリーを返します。
 `save_text` は `path`、`content`、`baseRevision`、`operationId`、`client` を指定し、
 基準の版が一致する場合だけ即時保存します。同じ操作 ID の再送は二重保存しません。
 端末内の未同期ドラフトはサーバーの MCP から参照できません。
 
+移動は `preview_move` に `moves` と `client` を渡し、返った `confirmationId` と
+同じ移動内容を `confirm_move` に渡して確定します。
+外部で移動したファイルのリンク修復は `preview_link_repair` と `confirm_link_repair`、
+Trash は `preview_trash` と `confirm_trash` を使います。
+Trash の確定にはプレビューが返した基準の版付き `items` を渡します。
+確定操作には `operationId` と同じ `client` が必要です。
+確認 ID は一回限りで最大 5 分、対象や参照元が変わった場合は全体を拒否します。
+サーバーを再起動すると未確定の確認 ID は失効するため、プレビューからやり直します。
+
+添付は `create_upload_url` に `path`、`byteLength`、内容の SHA-256 の `revision`、
+`operationId`、`client` を指定し、返った HTTPS URL に生のバイトを PUT します。
+URL は一回限りで最大 5 分、添付は最大 50 MiB です。既存のパスは上書きしません。
+宣言した長さとハッシュが一致しない内容は保存しません。
+URL を使った後に応答を失った場合は、同じ操作 ID と内容で新しい URL を取得して再送できます。
+サーバー再起動でも未使用 URL は失効します。URL は tailnet のアクセス制限を置き換えません。
+
 ヘッダーの「アクティビティ」から MCP の監査記録を確認できます。
 本文や引数を記録せず、日時・クライアント・操作 ID・tool・対象・成否・生成した版を、
 最大 90 日かつ最新 10,000 件まで保持します。画面は 100 件ずつ表示します。
-移動などの確認付き操作と期限付き添付アップロード URL は引き続き実装対象です。
+競合破棄の確認付き操作は引き続き実装対象です。
 
 ## 添付先の設定
 

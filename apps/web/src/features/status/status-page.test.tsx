@@ -40,13 +40,13 @@ const available = [
   "image/audio/video/file viewers",
   "Markdown image resizing",
   "Japanese UI catalog",
+  "MCP audit activity",
 ] as const;
 
 const planned = [
   "full offline mutations",
   "multi-device merge",
-  "Remote MCP",
-  "MCP audit activity",
+  "MCP conflict discard",
   "link repair setting",
   "cross-browser release tests",
 ] as const;
@@ -98,6 +98,7 @@ const availableWithLimitations = [
   "Trash restore and manual purge",
   "durable online batch Trash",
   "revision content store and UI",
+  "Remote MCP",
 ] as const;
 
 const expectedByCategory = [
