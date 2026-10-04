@@ -729,6 +729,7 @@ describe("createOfflineApi", () => {
       let successfulMoves = 0;
       let autoUpdateLinks = false;
       let remoteRoot = "folder";
+      const structuralCalls: string[] = [];
       const preview = vi.fn(
         async (request: Parameters<BrowserApi["previewMoveEntries"]>[0]) => {
           if (!online) throw new NetworkError(new TypeError("offline"));
@@ -824,6 +825,79 @@ describe("createOfflineApi", () => {
         },
       );
       const remote = {
+        createDirectory: async (
+          request: Parameters<BrowserApi["createDirectory"]>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(successfulMoves).toBe(2);
+          structuralCalls.push("directory");
+          return {
+            operationId: request.operationId,
+            path: request.path,
+            kind: "create_directory",
+            revision: "directory",
+            replayed: false,
+            warnings: [],
+          };
+        },
+        createFile: async (
+          request: Parameters<BrowserApi["createFile"]>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(successfulMoves).toBe(2);
+          structuralCalls.push("file");
+          return {
+            operationId: request.operationId,
+            path: request.path,
+            kind: "create_file",
+            revision: "created-followup",
+            content: request.content,
+            replayed: false,
+            warnings: [],
+          };
+        },
+        uploadFile: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(successfulMoves).toBe(2);
+          structuralCalls.push("upload");
+          expect(new Uint8Array(await request.content.arrayBuffer())).toEqual(
+            new Uint8Array([255, 0, 128]),
+          );
+          return {
+            operationId: request.operationId,
+            path: request.path,
+            kind: "upload",
+            revision: "uploaded-followup",
+            replayed: false,
+            warnings: [],
+          };
+        },
+        uploadFiles: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(successfulMoves).toBe(2);
+          structuralCalls.push("copy");
+          expect(request.parentPath).toBe(destination);
+          const uploadedEntries = await Promise.all(
+            request.files.map(async (file) => ({
+              path: `${request.parentPath}/${file.name}`,
+              revision: createHash("sha256")
+                .update(Buffer.from(await file.arrayBuffer()))
+                .digest("hex"),
+            })),
+          );
+          return {
+            operationId: request.operationId,
+            path: uploadedEntries[0].path,
+            kind: "batch_upload",
+            uploadedEntries,
+            replayed: false,
+            warnings: [],
+          };
+        },
         getSettings: async () => {
           if (!online) throw new NetworkError(new TypeError("offline"));
           return { assetDirectory: "assets", autoUpdateLinks };
@@ -969,6 +1043,32 @@ describe("createOfflineApi", () => {
         await queueSecond();
       }
       if (trash) {
+        if (!changed) {
+          const audit = { actor: "user", client: "web" };
+          await api.createDirectory({
+            ...audit,
+            operationId: "followup-dir",
+            path: `${destination}/created`,
+          });
+          await api.createFile({
+            ...audit,
+            operationId: "followup-file",
+            path: `${destination}/created/note.html`,
+            content: "<p>created</p>",
+          });
+          await api.uploadFile?.({
+            ...audit,
+            operationId: "followup-upload",
+            path: `${destination}/uploaded.bin`,
+            content: new Blob([new Uint8Array([255, 0, 128]).buffer]),
+          });
+          await api.duplicateEntry({
+            ...audit,
+            operationId: "followup-copy",
+            sourcePath: `${destination}/note.md`,
+            destinationPath: `${destination}/copied.md`,
+          });
+        }
         const queueTrash = () =>
           api.trashEntry({
             operationId: "after-move-trash",
@@ -1100,7 +1200,15 @@ describe("createOfflineApi", () => {
         expect(await database.get("replica", "moved")).toBeUndefined();
       } else {
         expect(successfulMoves).toBe(chain ? 2 : 1);
+        if (trash) expect(engine.state.status).toBe("synced");
         expect(trashRemote).toHaveBeenCalledTimes(trash ? 1 : 0);
+        if (trash)
+          expect(structuralCalls).toEqual([
+            "directory",
+            "upload",
+            "copy",
+            "file",
+          ]);
         expect(await database.count("pendingOperations")).toBe(0);
         expect(await vault.read("reference.md")).toEqual(
           new TextEncoder().encode(

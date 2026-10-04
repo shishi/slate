@@ -371,7 +371,9 @@ export async function registerPendingMutationClaim(
     replicas,
     resolution,
     operation.path,
-    operation.baseRevision,
+    operation.createFile || operation.createDirectory || operation.upload
+      ? undefined
+      : operation.baseRevision,
   );
   const hasPriorLocalSave = [...pending, ...conflicts].some(
     (record) =>

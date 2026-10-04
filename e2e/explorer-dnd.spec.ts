@@ -242,6 +242,73 @@ for (const { collision, chain, trash, draft } of [
         page.getByRole("treeitem", { name: destination, exact: true }),
       ).toBeVisible();
       if (trash) {
+        const folder = page.getByRole("treeitem", {
+          name: destination,
+          exact: true,
+        });
+        await folder
+          .locator(":scope > .tree-entry-label")
+          .click({ button: "right" });
+        await page
+          .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+          .click();
+        await page
+          .getByRole("textbox", { name: "新しいディレクトリのパス" })
+          .fill(`${destination}/created`);
+        await page.getByRole("button", { name: "作成", exact: true }).click();
+        await expect(
+          page.getByRole("dialog", { name: "ディレクトリを作成", exact: true }),
+        ).toBeHidden();
+        await folder
+          .locator(":scope > .tree-entry-label")
+          .click({ button: "right" });
+        await page
+          .getByRole("menuitem", { name: "ファイルを作成", exact: true })
+          .click();
+        await page
+          .getByRole("textbox", { name: "新しいファイルのパス" })
+          .fill(`${destination}/created/new.html`);
+        await page.getByRole("button", { name: "作成", exact: true }).click();
+        await expect(
+          page.getByRole("dialog", { name: "ファイルを作成", exact: true }),
+        ).toBeHidden();
+        await folder
+          .locator(":scope > .tree-entry-label")
+          .click({ button: "right" });
+        await page
+          .getByRole("menuitem", {
+            name: "ファイルをアップロード",
+            exact: true,
+          })
+          .click();
+        await page
+          .getByLabel("Explorerへファイルをアップロード")
+          .setInputFiles([
+            {
+              name: "extra.bin",
+              mimeType: "application/octet-stream",
+              buffer: binary,
+            },
+          ]);
+        await expect(
+          folder.getByRole("treeitem", { name: "extra.bin", exact: true }),
+        ).toBeVisible();
+        await folder
+          .getByRole("treeitem", { name: "raw.html", exact: true })
+          .click({ button: "right" });
+        await page.getByRole("menuitem", { name: "複製", exact: true }).click();
+        await page
+          .getByRole("textbox", { name: "複製先のパス" })
+          .fill(`${destination}/raw-copy.html`);
+        await page
+          .getByRole("dialog", { name: "複製", exact: true })
+          .getByRole("button", { name: "複製", exact: true })
+          .click();
+        await expect(
+          page.getByText("複製を端末に保持しました。再接続後に同期します。", {
+            exact: true,
+          }),
+        ).toBeVisible();
         await page
           .getByRole("treeitem", { name: destination, exact: true })
           .locator(":scope > .tree-entry-label")
@@ -365,6 +432,21 @@ for (const { collision, chain, trash, draft } of [
           encoding: "buffer",
         }),
       ).toEqual(target);
+      if (trash) {
+        expect(await readFile(resolve(root, `${restored}/extra.bin`))).toEqual(
+          binary,
+        );
+        expect(
+          await readFile(resolve(root, `${restored}/raw-copy.html`)),
+        ).toEqual(raw);
+        expect(
+          (
+            await request.get(
+              `/api/v1/files?path=${encodeURIComponent(`${restored}/created/new.html`)}`,
+            )
+          ).status(),
+        ).toBe(200);
+      }
       expect(await readFile(resolve(root, referencePath), "utf8")).toContain(
         `[raw](${restored}/raw.html)`,
       );
