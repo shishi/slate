@@ -211,9 +211,13 @@ export type BrowserApi = {
   createDirectory: (
     request: CreateDirectoryRequest,
   ) => Promise<OperationResult & { queued?: boolean }>;
-  moveEntry: (request: MoveEntryRequest) => Promise<OperationResult>;
+  moveEntry: (
+    request: MoveEntryRequest,
+  ) => Promise<OperationResult & { queued?: boolean }>;
   previewMove: (request: MovePreviewRequest) => Promise<MovePreviewResponse>;
-  moveEntries: (request: BatchMoveRequest) => Promise<OperationResult>;
+  moveEntries: (
+    request: BatchMoveRequest,
+  ) => Promise<OperationResult & { queued?: boolean }>;
   previewMoveEntries: (
     request: BatchMovePreviewRequest,
   ) => Promise<BatchMovePreviewResponse>;
@@ -272,12 +276,14 @@ type UndoableMove =
       sourcePath: string;
       destinationPath: string;
       preview: MovePreviewResponse;
+      queued?: boolean;
     }
   | {
       kind: "batch";
       operationId: string;
       moves: BatchMovePreviewResponse["moves"];
       preview: BatchMovePreviewResponse;
+      queued?: boolean;
     };
 
 type UndoableOperation =
@@ -1214,6 +1220,56 @@ export function App({
   const confirmedSave = sync?.state?.confirmedSave;
   const pendingTrash = sync?.state?.pendingTrash;
   const pendingCopy = sync?.state?.pendingCopy;
+  const pendingMove = sync?.state?.pendingMove;
+  const confirmedMove = sync?.state?.confirmedMove;
+  const rejectedMove = sync?.state?.rejectedMove;
+  useEffect(() => {
+    const intent = confirmedMove ?? pendingMove;
+    if (!intent?.offline) {
+      setUndoableOperation((current) =>
+        current?.kind !== "file" && current?.queued ? null : current,
+      );
+      return;
+    }
+    const common = {
+      operationId: intent.operationId,
+      queued: !confirmedMove,
+      confirmationId: intent.confirmationId ?? "",
+      expiresAt: new Date(intent.createdAt + 300_000).toISOString(),
+      files: intent.offline.previewFiles,
+      totalOccurrences: intent.offline.previewFiles.reduce(
+        (total, file) =>
+          total +
+          file.rewrites.reduce((sum, rewrite) => sum + rewrite.occurrences, 0),
+        0,
+      ),
+    };
+    setUndoableOperation(
+      intent.moves
+        ? {
+            kind: "batch",
+            operationId: intent.operationId,
+            moves: intent.moves,
+            queued: common.queued,
+            preview: { ...common, moves: intent.moves },
+          }
+        : {
+            kind: "single",
+            operationId: intent.operationId,
+            sourcePath: intent.sourcePath,
+            destinationPath: intent.destinationPath,
+            queued: common.queued,
+            preview: {
+              ...common,
+              sourcePath: intent.sourcePath,
+              destinationPath: intent.destinationPath,
+            },
+          },
+    );
+  }, [pendingMove, confirmedMove]);
+  useEffect(() => {
+    if (rejectedMove) setNotice(ja.app.moveRejected);
+  }, [rejectedMove]);
   const rejectedCopy = sync?.state?.rejectedCopy;
   useEffect(() => {
     if (rejectedCopy) setNotice(ja.app.copyRejected);
@@ -2145,7 +2201,7 @@ export function App({
           return false;
         }
         const flushed = await autosave.flush();
-        if (flushed.status !== "synced") {
+        if (flushed.status === "error" || flushed.status === "conflict") {
           setNotice(ja.app.moveSaveFailed);
           return false;
         }
@@ -2168,7 +2224,9 @@ export function App({
         sourcePath,
         destinationPath,
         preview,
+        queued: result.queued,
       });
+      if (result.queued) setNotice(ja.app.moveQueued);
       setWorkspace((current) =>
         moveWorkspacePaths(current, sourcePath, destinationPath),
       );
@@ -2229,7 +2287,7 @@ export function App({
           return;
         }
         const flushed = await autosave.flush();
-        if (flushed.status !== "synced") {
+        if (flushed.status !== "synced" && !undo.queued) {
           setNotice(ja.app.undoSaveFailed(operationLabel));
           return;
         }
@@ -2417,7 +2475,7 @@ export function App({
           return null;
         }
         const flushed = await autosave.flush();
-        if (flushed.status !== "synced") {
+        if (flushed.status === "error" || flushed.status === "conflict") {
           setNotice(ja.app.moveSaveFailed);
           return null;
         }
@@ -2457,7 +2515,7 @@ export function App({
           return null;
         }
         const flushed = await autosave.flush();
-        if (flushed.status !== "synced") {
+        if (flushed.status === "error" || flushed.status === "conflict") {
           setNotice(ja.app.batchMoveSaveFailed);
           return null;
         }
@@ -2502,7 +2560,9 @@ export function App({
         operationId: result.operationId,
         moves: preview.moves,
         preview,
+        queued: result.queued,
       });
+      if (result.queued) setNotice(ja.app.moveQueued);
       setWorkspace((current) =>
         moves.reduce(
           (next, { sourcePath, destinationPath }) =>
@@ -2887,11 +2947,13 @@ export function App({
       setError(
         operationMessage === "move_blocked_by_unsynced_work"
           ? ja.app.moveLocalPending
-          : operationMessage === "batch_move_partial"
-            ? ja.app.batchMovePartialRefreshed
-            : operationMessage === "batch_trash_partial"
-              ? ja.app.batchTrashPartialRefreshed
-              : ja.app.operationFailed,
+          : operationMessage === "offline_move_unavailable"
+            ? ja.app.moveUnavailable
+            : operationMessage === "batch_move_partial"
+              ? ja.app.batchMovePartialRefreshed
+              : operationMessage === "batch_trash_partial"
+                ? ja.app.batchTrashPartialRefreshed
+                : ja.app.operationFailed,
       );
     }
   }
@@ -2979,7 +3041,11 @@ export function App({
             ) {
               setExplorerClipboard(null);
             }
-            setNotice(ja.app.moved(operation.sourcePath, operationPath));
+            setNotice(
+              preview.confirmationId.startsWith("offline-move:")
+                ? ja.app.moveQueued
+                : ja.app.moved(operation.sourcePath, operationPath),
+            );
           }
           break;
         case "duplicate":
@@ -3097,7 +3163,11 @@ export function App({
                 setError(ja.app.batchMoveRefreshFailed);
               }
             }
-            setNotice(ja.app.movedItems(destinations.length, operationPath));
+            setNotice(
+              preview.confirmationId.startsWith("offline-move:")
+                ? ja.app.moveQueued
+                : ja.app.movedItems(destinations.length, operationPath),
+            );
             if (
               explorerClipboard?.kind === "cut" &&
               JSON.stringify(explorerClipboard.sourcePaths) ===
@@ -3367,16 +3437,18 @@ export function App({
       setError(
         operationMessage === "move_blocked_by_unsynced_work"
           ? ja.app.moveLocalPending
-          : operationMessage === "trash_blocked_by_unsynced_work"
-            ? ja.app.trashUnsynced
-            : operationMessage === "offline_trash_unavailable"
-              ? ja.app.trashRequiresCache
-              : operation.kind === "duplicate" &&
-                  (operationMessage === "offline_copy_unavailable" ||
-                    operationMessage === "offline_file_unavailable" ||
-                    operationMessage === "offline_parent_unavailable")
-                ? ja.app.copyUnavailable
-                : ja.app.operationFailed,
+          : operationMessage === "offline_move_unavailable"
+            ? ja.app.moveUnavailable
+            : operationMessage === "trash_blocked_by_unsynced_work"
+              ? ja.app.trashUnsynced
+              : operationMessage === "offline_trash_unavailable"
+                ? ja.app.trashRequiresCache
+                : operation.kind === "duplicate" &&
+                    (operationMessage === "offline_copy_unavailable" ||
+                      operationMessage === "offline_file_unavailable" ||
+                      operationMessage === "offline_parent_unavailable")
+                  ? ja.app.copyUnavailable
+                  : ja.app.operationFailed,
       );
     } finally {
       operationSubmittingRef.current = false;

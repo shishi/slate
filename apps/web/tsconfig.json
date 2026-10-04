@@ -16,6 +16,10 @@
   },
   "include": [
     "src",
+    "../../shared/asset-references.ts",
+    "../../shared/document-references.ts",
+    "../../shared/link-maintenance.ts",
+    "../../shared/markdown-path.ts",
     "../../shared/directory-content.ts",
     "../../shared/property-types.ts",
     "vite.config.ts",

@@ -1,4 +1,11 @@
-import { rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
@@ -91,3 +98,176 @@ test("moves a multi-selection together by dragging one selected entry", async ({
     directory.getByRole("treeitem", { name: "batch-two.txt", exact: true }),
   ).toHaveCount(0);
 });
+
+for (const collision of [false, true]) {
+  test(`renames a cached folder offline and ${collision ? "cancels after a destination collision" : "synchronizes reference changes with Undo after reload"}`, async ({
+    page,
+    context,
+    request,
+  }) => {
+    const root = resolve(process.cwd(), "data/e2e-vault");
+    const source = `offline-move-${collision}`;
+    const destination = `${source}-renamed`;
+    const referencePath = `${source}-reference.md`;
+    const raw = Buffer.concat([
+      Buffer.from([255, 254]),
+      Buffer.from("<p>original\r\n</p>\r\n", "utf16le"),
+    ]);
+    const binary = Buffer.from([0, 255, 12]);
+    const target = Buffer.from([128, 47, 120]);
+    try {
+      await mkdir(resolve(root, `${source}/empty`), { recursive: true });
+      await writeFile(resolve(root, `${source}/raw.html`), raw);
+      await writeFile(resolve(root, `${source}/data.bin`), binary);
+      await symlink(target, resolve(root, `${source}/link`));
+      await writeFile(
+        resolve(root, referencePath),
+        `[raw](${source}/raw.html)\n`,
+      );
+      await page.goto("/");
+      await page.waitForFunction(
+        () => navigator.serviceWorker.controller !== null,
+      );
+      await expect(
+        page.getByRole("treeitem", { name: source, exact: true }),
+      ).toBeVisible();
+      await page.waitForFunction(async (source) => {
+        const database = await new Promise<IDBDatabase>((resolve, reject) => {
+          const opening = indexedDB.open("slate");
+          opening.onsuccess = () => resolve(opening.result);
+          opening.onerror = () => reject(opening.error);
+        });
+        try {
+          return await new Promise<boolean>((resolve, reject) => {
+            const reading = database
+              .transaction("replica")
+              .objectStore("replica")
+              .getAll();
+            reading.onsuccess = () =>
+              resolve(
+                [
+                  `${source}/raw.html`,
+                  `${source}/data.bin`,
+                  `${source}-reference.md`,
+                ].every((path) =>
+                  reading.result.some(
+                    (entry) =>
+                      entry.path === path && entry.synced && !entry.onlineOnly,
+                  ),
+                ),
+              );
+            reading.onerror = () => reject(reading.error);
+          });
+        } finally {
+          database.close();
+        }
+      }, source);
+      await context.setOffline(true);
+      await page
+        .getByRole("treeitem", { name: source, exact: true })
+        .locator(":scope > .tree-entry-label")
+        .click({ button: "right" });
+      await page
+        .getByRole("menuitem", { name: "名前変更・移動", exact: true })
+        .click();
+      const dialog = page.getByRole("dialog", { name: "名前変更・移動" });
+      await dialog.getByRole("textbox").fill(destination);
+      await dialog.getByRole("button", { name: "移動", exact: true }).click();
+      await dialog
+        .getByRole("button", { name: "リンクを更新して移動", exact: true })
+        .click();
+      await expect(
+        page.getByRole("treeitem", { name: destination, exact: true }),
+      ).toBeVisible();
+      await page.reload();
+      await expect(
+        page.getByRole("treeitem", { name: destination, exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "移動を元に戻す", exact: true }),
+      ).toBeVisible();
+      if (collision) {
+        await mkdir(resolve(root, destination));
+        await writeFile(
+          resolve(root, `${destination}/server-only.txt`),
+          "server survives\n",
+        );
+      }
+      await context.setOffline(false);
+      if (collision) {
+        await expect(
+          page.getByText(
+            "移動元・参照元・移動先が変わったため、移動を同期できません。端末の内容は保持しています。",
+            { exact: true },
+          ),
+        ).toBeVisible();
+      } else {
+        await expect
+          .poll(async () =>
+            (
+              await request.get(
+                `/api/v1/files?path=${encodeURIComponent(`${destination}/raw.html`)}`,
+              )
+            ).status(),
+          )
+          .toBe(200);
+        expect(
+          await readFile(resolve(root, `${destination}/raw.html`)),
+        ).toEqual(raw);
+        expect(
+          await readFile(resolve(root, `${destination}/data.bin`)),
+        ).toEqual(binary);
+        expect(
+          await readlink(resolve(root, `${destination}/link`), {
+            encoding: "buffer",
+          }),
+        ).toEqual(target);
+        expect(await readFile(resolve(root, referencePath), "utf8")).toContain(
+          `[raw](${destination}/raw.html)`,
+        );
+        await expect
+          .poll(async () =>
+            page.evaluate(async () => {
+              const database = await new Promise<IDBDatabase>((resolve) => {
+                const opening = indexedDB.open("slate");
+                opening.onsuccess = () => resolve(opening.result);
+              });
+              try {
+                return await new Promise<number>((resolve) => {
+                  const reading = database
+                    .transaction("moveIntents")
+                    .objectStore("moveIntents")
+                    .count();
+                  reading.onsuccess = () => resolve(reading.result);
+                });
+              } finally {
+                database.close();
+              }
+            }),
+          )
+          .toBe(0);
+      }
+      await page
+        .getByRole("button", { name: "移動を元に戻す", exact: true })
+        .click();
+      await expect(
+        page.getByRole("treeitem", { name: source, exact: true }),
+      ).toBeVisible();
+      expect(await readFile(resolve(root, `${source}/raw.html`))).toEqual(raw);
+      expect(await readFile(resolve(root, referencePath), "utf8")).toContain(
+        `[raw](${source}/raw.html)`,
+      );
+      if (collision)
+        expect(
+          await readFile(
+            resolve(root, `${destination}/server-only.txt`),
+            "utf8",
+          ),
+        ).toBe("server survives\n");
+    } finally {
+      await context.setOffline(false);
+      for (const path of [source, destination, referencePath])
+        await rm(resolve(root, path), { recursive: true, force: true });
+    }
+  });
+}

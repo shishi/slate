@@ -841,6 +841,76 @@ async function snapshotVault(
 
 describe("ChangeCoordinator", () => {
   test.each([false, true])(
+    "revalidates offline folder and reference revisions before move confirmation, batch=%s",
+    async (batch) => {
+      await withCoordinator(
+        async ({ coordinator, vaultRoot, ledger, stateRoot }) => {
+          await mkdir(join(vaultRoot, "folder"));
+          await writeFile(join(vaultRoot, "folder/note.txt"), "note\n");
+          const content = "[note](folder/note.txt)\n";
+          await writeFile(join(vaultRoot, "reference.md"), content);
+          const baseRevision = `tree-v1:${revision(
+            JSON.stringify([["note.txt", "file", revision("note\n")]]),
+          )}`;
+          const move = {
+            sourcePath: "folder",
+            destinationPath: "moved",
+            baseRevision,
+          };
+          const app = createApp(
+            {
+              host: "127.0.0.1",
+              port: 8787,
+              vaultRoot,
+              stateRoot,
+              allowedOrigin: "http://localhost:5173",
+              version: "0.1.0",
+            },
+            { coordinator },
+          );
+          const preview = async (
+            referenceRevision: string,
+            autoUpdateLinks = true,
+          ) =>
+            app.request(
+              batch
+                ? "/api/v1/operations/move-batch-preview"
+                : "/api/v1/operations/move-preview",
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  ...audit,
+                  ...(batch ? { moves: [move] } : move),
+                  referenceRevisions: { "reference.md": referenceRevision },
+                  autoUpdateLinks,
+                }),
+              },
+            );
+          const stale = await preview(revision("stale reference\n"));
+          expect(stale.status).toBe(409);
+          expect(await stale.json()).toMatchObject({
+            code: "confirmation_stale",
+          });
+          expect((await preview(revision(content))).status).toBe(200);
+          ledger.setServerSettings({
+            assetDirectory: "_assets",
+            autoUpdateLinks: false,
+          });
+          expect((await preview(revision(content))).status).toBe(409);
+          await writeFile(
+            join(vaultRoot, "folder/note.txt"),
+            "external change\n",
+          );
+          expect((await preview(revision(content), false)).status).toBe(409);
+          expect(
+            await Bun.file(join(vaultRoot, "folder/note.txt")).text(),
+          ).toBe("external change\n");
+        },
+      );
+    },
+  );
+  test.each([false, true])(
     "applies the shared link update setting to confirmed moves, batch=%s",
     async (batch) => {
       await withCoordinator(

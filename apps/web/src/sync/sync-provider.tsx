@@ -71,6 +71,7 @@ import {
   type LocalVault,
 } from "../storage/local-vault";
 import { ja } from "../ui/ja";
+import { OfflineMoves } from "./offline-moves";
 import {
   byCreatedAt,
   type OperationSynchronizationOutcome,
@@ -1611,6 +1612,7 @@ async function reconcileMoveIntents(
     }> = [];
     const intents = await database.getAll("moveIntents");
     for (const intent of intents) {
+      if (intent.offline) continue;
       if (intent.status === "completed") {
         if (intent.result) completed.push({ intent, result: intent.result });
         continue;
@@ -1853,6 +1855,16 @@ export function createOfflineApi(
     },
   });
   const replaceTexts = remote.replaceTexts;
+  const offlineMoves = new OfflineMoves(
+    remote,
+    database,
+    vault,
+    mutationGate,
+    (intent, confirmed) => engine.observeOfflineMove(intent, confirmed),
+  );
+  engine.setOfflineMoveReconciler((localOnly) =>
+    offlineMoves.reconcile(localOnly),
+  );
   const repairLinks = remote.repairLinks;
   let referenceScanGeneration = 0;
   let referenceIndexCachedForCurrentScan = false;
@@ -2382,23 +2394,63 @@ export function createOfflineApi(
   };
   return {
     ...remote,
+    previewMove: async (request) => {
+      await queue.flush();
+      try {
+        return await remote.previewMove(request);
+      } catch (error) {
+        if (!(error instanceof NetworkError)) throw error;
+        return offlineMoves.preview(
+          request.actor,
+          request.client,
+          [request],
+          false,
+        );
+      }
+    },
+    previewMoveEntries: async (request) => {
+      await queue.flush();
+      try {
+        return await remote.previewMoveEntries(request);
+      } catch (error) {
+        if (!(error instanceof NetworkError)) throw error;
+        return offlineMoves.preview(
+          request.actor,
+          request.client,
+          request.moves,
+          true,
+        );
+      }
+    },
     getSettings: remote.getSettings
       ? async () => {
           try {
             const settings = await remote.getSettings?.();
             return await mutationGate.runExclusive(async () => {
               if (!settings || !isActive()) throw new Error("sync_stopped");
-              await database.put("settings", {
+              const transaction = database.transaction("settings", "readwrite");
+              await transaction.store.put({
                 key: "assetDirectory",
                 value: settings.assetDirectory,
               });
+              await transaction.store.put({
+                key: "autoUpdateLinks",
+                value: settings.autoUpdateLinks ?? true,
+              });
+              await transaction.done;
               return settings;
             });
           } catch (error) {
             if (!isActive()) throw error;
             const cached = await database.get("settings", "assetDirectory");
-            if (cached?.key === "assetDirectory")
-              return { assetDirectory: cached.value };
+            if (cached?.key === "assetDirectory") {
+              const mode = await database.get("settings", "autoUpdateLinks");
+              return {
+                assetDirectory: cached.value,
+                autoUpdateLinks:
+                  mode?.key === "autoUpdateLinks" ? mode.value : true,
+              };
+            }
             throw error;
           }
         }
@@ -2408,10 +2460,16 @@ export function createOfflineApi(
           const settings = await remote.updateSettings?.(request);
           return mutationGate.runExclusive(async () => {
             if (!settings || !isActive()) throw new Error("sync_stopped");
-            await database.put("settings", {
+            const transaction = database.transaction("settings", "readwrite");
+            await transaction.store.put({
               key: "assetDirectory",
               value: settings.assetDirectory,
             });
+            await transaction.store.put({
+              key: "autoUpdateLinks",
+              value: settings.autoUpdateLinks ?? true,
+            });
+            await transaction.done;
             return settings;
           });
         }
@@ -2870,6 +2928,24 @@ export function createOfflineApi(
     },
     getTree: async () => {
       await reconcileMutationIntents();
+      if (
+        (await database.getAll("moveIntents")).some(
+          (intent) => intent.offline?.applied,
+        )
+      ) {
+        return hidePendingTrash({
+          entries: (await database.getAll("replica"))
+            .filter((entry) => entry.entryType !== undefined)
+            .map((entry) => ({
+              path: entry.path,
+              type: entry.entryType as "file" | "directory" | "symlink",
+              hidden: entry.hidden ?? false,
+              size: entry.size,
+              revision: entry.revision,
+              linkTarget: entry.linkTarget,
+            })),
+        });
+      }
       try {
         const nextTree = await fetchAndCacheCoherently(
           database,
@@ -2974,6 +3050,8 @@ export function createOfflineApi(
         readDurableEditingFile(path),
       );
       if (durable) return durable;
+      const moved = await offlineMoves.readFile(path);
+      if (moved) return moved;
       let latest: Awaited<ReturnType<typeof readDurableEditingFile>>;
       try {
         const file = await fetchAndCacheCoherently(
@@ -3027,6 +3105,8 @@ export function createOfflineApi(
       }
     },
     readFile: async (path) => {
+      const moved = await offlineMoves.readFile(path);
+      if (moved) return moved;
       const linkConflict = (await database.getAll("conflicts")).find(
         (conflict) =>
           conflict.path === path &&
@@ -3203,8 +3283,9 @@ export function createOfflineApi(
         if (
           settled.kind === "network" ||
           (settled.kind === "deferred" &&
-            request.baseRevision.startsWith("local-create:") &&
-            engine.state.status === "offline")
+            ((request.baseRevision.startsWith("local-create:") &&
+              engine.state.status === "offline") ||
+              (await offlineMoves.contains(effectivePath))))
         ) {
           await mutationGate.runExclusive(async () => {
             const transaction = database.transaction(
@@ -3256,6 +3337,10 @@ export function createOfflineApi(
       );
     },
     moveEntry: async (request) => {
+      if (request.confirmationId?.startsWith("offline-move:")) {
+        await queue.flush();
+        return offlineMoves.confirm(request);
+      }
       const reconciledMoves = await reconcileMoveIntents(
         remote,
         database,
@@ -3300,6 +3385,10 @@ export function createOfflineApi(
       });
     },
     moveEntries: async (request) => {
+      if (request.confirmationId?.startsWith("offline-move:")) {
+        await queue.flush();
+        return offlineMoves.confirm(request);
+      }
       const reconciledMoves = await reconcileMoveIntents(
         remote,
         database,
@@ -3352,6 +3441,22 @@ export function createOfflineApi(
       });
     },
     undoOperation: async (request, contentPath) => {
+      await queue.flush();
+      const localMove = await database.get(
+        "moveIntents",
+        request.targetOperationId,
+      );
+      if (await offlineMoves.cancel(request.targetOperationId)) {
+        await engine.resumeAfterMoveRecovery();
+        return {
+          operationId: request.operationId,
+          kind: "undo",
+          path: localMove?.sourcePath ?? "",
+          undoneOperationId: request.targetOperationId,
+          replayed: false,
+          warnings: [],
+        };
+      }
       const localTrash = await database.get(
         "pendingOperations",
         request.targetOperationId,
@@ -3689,6 +3794,15 @@ export function SyncProvider({
       unsubscribe = engine.subscribe((state) => {
         if (active) setSyncState(state);
       });
+      const offlineApi = createOfflineApi(
+        api,
+        database,
+        vault,
+        engine,
+        queue,
+        mutationGate,
+        () => active,
+      );
       await engine.initialize();
       if (!active) {
         return;
@@ -3699,15 +3813,6 @@ export function SyncProvider({
       await refreshStaleRecoveries();
       if (!active) return;
       detachAutomaticSync = startAutomaticSync(engine);
-      const offlineApi = createOfflineApi(
-        api,
-        database,
-        vault,
-        engine,
-        queue,
-        mutationGate,
-        () => active,
-      );
       if (offlineApi.getSettings)
         await offlineApi.getSettings().catch(() => undefined);
       if (!active) return;

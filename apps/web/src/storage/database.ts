@@ -6,7 +6,7 @@ import {
   openDB,
 } from "idb";
 import type { TextFormat } from "../../../../shared/text-codec";
-import type { OperationResult } from "../api/generated";
+import type { MovePreviewResponse, OperationResult } from "../api/generated";
 import type { DraftSnapshot } from "./draft-queue";
 
 export type ReplicaRecord = {
@@ -133,6 +133,7 @@ export type SettingRecord =
   | { key: "runOrigin"; value: string }
   | { key: "propertyTypes"; value: string }
   | { key: "assetDirectory"; value: string }
+  | { key: "autoUpdateLinks"; value: boolean }
   | {
       key: "persistentStorage";
       value: boolean;
@@ -180,7 +181,20 @@ export type MoveIntentRecord = {
   moves?: MoveIntentMove[];
   confirmationId?: string;
   createdAt: number;
-  status: "moving" | "completed" | "conflict";
+  status: "queued" | "moving" | "completed" | "conflict";
+  offline?: {
+    applied?: true;
+    rejected?: true;
+    autoUpdateLinks: boolean;
+    referenceRevisions: Record<string, string>;
+    previewFiles: MovePreviewResponse["files"];
+    entries: Array<{
+      replica: ReplicaRecord;
+      destinationPath: string;
+      content?: Uint8Array;
+      rewrittenContent?: string;
+    }>;
+  };
   mappings: MoveRedirectMapping[];
   result?: OperationResult;
 };

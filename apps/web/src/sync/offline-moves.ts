@@ -1,0 +1,630 @@
+import type { ReferenceSource } from "../../../../shared/asset-references";
+import {
+  type DirectoryContentEntry,
+  serializeDirectoryContent,
+} from "../../../../shared/directory-content";
+import { indexDocumentLinks } from "../../../../shared/document-references";
+import { planDocumentLinkMoves } from "../../../../shared/link-maintenance";
+import { hasMarkdownExtension } from "../../../../shared/markdown-path";
+import { ApiError } from "../api/client";
+import type {
+  MovePreviewResponse,
+  OperationResult,
+  VaultFileResponse,
+} from "../api/generated";
+import type { BrowserApi } from "../app";
+import type { BrowserMutationGate } from "../storage/browser-mutation";
+import {
+  type MoveIntentMove,
+  type MoveIntentRecord,
+  moveIntentMoves,
+  type SlateDatabase,
+} from "../storage/database";
+import type { LocalVault } from "../storage/local-vault";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const atOrBelow = (path: string, root: string) =>
+  path === root || path.startsWith(`${root}/`);
+const mappedPath = (path: string, moves: MoveIntentMove[]) => {
+  const move = moves.find((move) => atOrBelow(path, move.sourcePath));
+  return move
+    ? `${move.destinationPath}${path.slice(move.sourcePath.length)}`
+    : path;
+};
+const filesFingerprint = (files: MovePreviewResponse["files"]) =>
+  JSON.stringify(
+    [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  );
+
+/** Persists the original bytes before publishing an optimistic move. */
+export class OfflineMoves {
+  readonly #confirmations = new Map<
+    string,
+    { intent: MoveIntentRecord; expiresAt: number }
+  >();
+  constructor(
+    readonly remote: BrowserApi,
+    readonly database: SlateDatabase,
+    readonly vault: LocalVault,
+    readonly gate: BrowserMutationGate,
+    readonly observe: (
+      intent: MoveIntentRecord | undefined,
+      confirmed?: boolean,
+    ) => void,
+  ) {}
+
+  async #assertNoWork(paths: string[]): Promise<void> {
+    const [drafts, pending, conflicts, settings] = await Promise.all([
+      this.database.getAll("drafts"),
+      this.database.getAll("pendingOperations"),
+      this.database.getAll("conflicts"),
+      this.database.getAll("settings"),
+    ]);
+    const workPaths = [
+      ...drafts.map((item) => item.path),
+      ...pending.flatMap(
+        (item) =>
+          item.trash?.items.map((item) => item.path) ??
+          item.upload?.files?.map((item) => item.path) ?? [item.path],
+      ),
+      ...conflicts.map((item) => item.path),
+      ...settings.flatMap((item) =>
+        item.key.startsWith("mutationClaim:") && typeof item.value === "object"
+          ? [item.value.effectivePath, item.value.requestedPath]
+          : [],
+      ),
+    ];
+    if (workPaths.some((path) => paths.some((root) => atOrBelow(path, root))))
+      throw new Error("move_blocked_by_unsynced_work");
+  }
+
+  async #prepare(
+    actor: string,
+    client: string,
+    moves: MoveIntentMove[],
+  ): Promise<MoveIntentRecord> {
+    if (
+      (await this.database.getAll("moveIntents")).some(
+        (intent) => intent.status !== "completed",
+      )
+    )
+      throw new Error("move_reconciliation_pending");
+    const replicas = await this.database.getAll("replica");
+    const mode = await this.database.get("settings", "autoUpdateLinks");
+    if (mode?.key !== "autoUpdateLinks")
+      throw new Error("offline_move_unavailable");
+    const canonicalMoves: MoveIntentMove[] = [];
+    for (const move of moves) {
+      const source = replicas.find((entry) => entry.path === move.sourcePath);
+      const parent = move.destinationPath.split("/").slice(0, -1).join("/");
+      if (
+        !source?.synced ||
+        source.onlineOnly ||
+        !move.destinationPath ||
+        move.destinationPath
+          .split("/")
+          .some(
+            (part) =>
+              !part || part === "." || part === ".." || part.includes("\\"),
+          ) ||
+        atOrBelow(move.destinationPath, move.sourcePath) ||
+        replicas.some(
+          (entry) =>
+            entry.path.toLowerCase() === move.destinationPath.toLowerCase(),
+        ) ||
+        (parent &&
+          !replicas.some(
+            (entry) => entry.path === parent && entry.entryType === "directory",
+          ))
+      )
+        throw new Error("offline_move_unavailable");
+      if (
+        moves.some(
+          (other) =>
+            other !== move &&
+            (atOrBelow(move.sourcePath, other.sourcePath) ||
+              atOrBelow(move.destinationPath, other.destinationPath)),
+        )
+      )
+        throw new Error("offline_move_unavailable");
+      let baseRevision = source.revision;
+      if (source.entryType === "directory") {
+        const descendants: DirectoryContentEntry[] = replicas
+          .filter((entry) => entry.path.startsWith(`${source.path}/`))
+          .map((entry) =>
+            entry.entryType === "directory"
+              ? [entry.path.slice(source.path.length + 1), "directory"]
+              : [
+                  entry.path.slice(source.path.length + 1),
+                  entry.entryType === "symlink" ? "symlink" : "file",
+                  entry.revision,
+                ],
+          );
+        const digest = await crypto.subtle.digest(
+          "SHA-256",
+          encoder.encode(serializeDirectoryContent(descendants)),
+        );
+        baseRevision = `tree-v1:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+      }
+      if (move.baseRevision && move.baseRevision !== baseRevision)
+        throw new Error("revision_conflict");
+      canonicalMoves.push({ ...move, baseRevision });
+    }
+    await this.#assertNoWork(moves.map((move) => move.sourcePath));
+    const sources: ReferenceSource[] = [];
+    const referenceRevisions: Record<string, string> = {};
+    if (mode.value)
+      for (const replica of replicas) {
+        if (replica.entryType !== "file" || !hasMarkdownExtension(replica.path))
+          continue;
+        const content = await this.vault.read(replica.path);
+        if (
+          !replica.synced ||
+          replica.onlineOnly ||
+          !content ||
+          !replica.textFormat
+        )
+          throw new Error("offline_move_unavailable");
+        await this.#assertNoWork([replica.path]);
+        sources.push({
+          kind: "markdown",
+          path: replica.path,
+          source: decoder.decode(content),
+        });
+        referenceRevisions[replica.path] = replica.revision;
+      }
+    const existingPaths = new Set(
+      replicas
+        .filter((entry) => entry.entryType !== "directory")
+        .map((entry) => entry.path),
+    );
+    indexDocumentLinks(sources, existingPaths, () => {
+      throw new Error("offline_move_unavailable");
+    });
+    const plan = planDocumentLinkMoves({
+      moves: canonicalMoves,
+      existingPaths,
+      sources,
+    });
+    const entries: NonNullable<MoveIntentRecord["offline"]>["entries"] = [];
+    let byteLength = 0;
+    for (const replica of replicas) {
+      const destinationPath = mappedPath(replica.path, canonicalMoves);
+      const rewrite = plan.files.find((file) => file.path === replica.path);
+      if (destinationPath === replica.path && !rewrite) continue;
+      const content =
+        replica.entryType === "file"
+          ? await this.vault.read(replica.path)
+          : undefined;
+      if (
+        !replica.synced ||
+        replica.onlineOnly ||
+        (replica.entryType === "file" && !content)
+      )
+        throw new Error("offline_move_unavailable");
+      byteLength +=
+        content?.byteLength ?? replica.linkTargetBytes?.byteLength ?? 0;
+      if (byteLength > 50 * 1024 * 1024)
+        throw new Error("offline_move_unavailable");
+      entries.push({
+        replica,
+        destinationPath,
+        content,
+        ...(rewrite ? { rewrittenContent: rewrite.rewrittenSource } : {}),
+      });
+    }
+    const first = canonicalMoves[0];
+    if (!first) throw new Error("move_requires_entries");
+    return {
+      operationId: "",
+      actor,
+      client,
+      ...first,
+      moves: canonicalMoves,
+      status: "queued",
+      createdAt: Date.now(),
+      mappings: entries
+        .filter(
+          (entry) =>
+            entry.replica.entryType === "file" &&
+            entry.destinationPath !== entry.replica.path,
+        )
+        .map((entry) => ({
+          sourcePath: entry.replica.path,
+          destinationPath: entry.destinationPath,
+          baseRevision: entry.replica.revision,
+        })),
+      offline: {
+        autoUpdateLinks: mode.value,
+        referenceRevisions,
+        previewFiles: plan.files.map(({ path, movedPath, rewrites }) => ({
+          path,
+          movedPath,
+          rewrites,
+        })),
+        entries,
+      },
+    };
+  }
+
+  preview(
+    actor: string,
+    client: string,
+    moves: MoveIntentMove[],
+    batch: boolean,
+  ) {
+    return this.gate.runExclusive(async () => {
+      const intent = await this.#prepare(actor, client, moves);
+      if (!batch) intent.moves = undefined;
+      const confirmationId = `offline-move:${crypto.randomUUID()}`;
+      const expiresAt = Date.now() + 5 * 60 * 1000;
+      for (const [id, confirmation] of this.#confirmations)
+        if (confirmation.expiresAt < Date.now()) this.#confirmations.delete(id);
+      this.#confirmations.set(confirmationId, { intent, expiresAt });
+      const files = intent.offline?.previewFiles ?? [];
+      return {
+        confirmationId,
+        expiresAt: new Date(expiresAt).toISOString(),
+        sourcePath: intent.sourcePath,
+        destinationPath: intent.destinationPath,
+        moves: moveIntentMoves(intent),
+        files,
+        totalOccurrences: files.reduce(
+          (total, file) =>
+            total +
+            file.rewrites.reduce(
+              (sum, rewrite) => sum + rewrite.occurrences,
+              0,
+            ),
+          0,
+        ),
+      };
+    });
+  }
+
+  confirm(
+    request:
+      | Parameters<BrowserApi["moveEntry"]>[0]
+      | Parameters<BrowserApi["moveEntries"]>[0],
+  ): Promise<OperationResult & { queued: true }> {
+    return this.gate.runExclusive(async () => {
+      const confirmation = this.#confirmations.get(
+        request.confirmationId ?? "",
+      );
+      this.#confirmations.delete(request.confirmationId ?? "");
+      if (!confirmation || confirmation.expiresAt < Date.now())
+        throw new Error("confirmation_expired");
+      const intent = confirmation.intent;
+      const requestedMoves = "moves" in request ? request.moves : [request];
+      if (
+        intent.actor !== request.actor ||
+        intent.client !== request.client ||
+        requestedMoves.length !== moveIntentMoves(intent).length ||
+        requestedMoves.some(
+          (move, index) =>
+            move.sourcePath !== moveIntentMoves(intent)[index].sourcePath ||
+            move.destinationPath !==
+              moveIntentMoves(intent)[index].destinationPath,
+        )
+      )
+        throw new Error("confirmation_stale");
+      const fresh = await this.#prepare(
+        intent.actor,
+        intent.client,
+        moveIntentMoves(intent),
+      );
+      const snapshot = (offline: MoveIntentRecord["offline"]) =>
+        JSON.stringify(offline, (key, value) =>
+          key === "lastAccessed" ? undefined : value,
+        );
+      if (snapshot(fresh.offline) !== snapshot(intent.offline))
+        throw new ApiError(409, "confirmation_stale");
+      intent.operationId = request.operationId;
+      await this.database.put("moveIntents", intent);
+      await this.#apply(intent);
+      this.observe(intent);
+      return {
+        operationId: intent.operationId,
+        kind: intent.moves ? "batch_move" : "move",
+        path: intent.destinationPath,
+        revision: (await this.database.get("replica", intent.destinationPath))
+          ?.revision,
+        replayed: false,
+        warnings: [],
+        queued: true,
+      };
+    });
+  }
+
+  async #apply(intent: MoveIntentRecord): Promise<void> {
+    const offline = intent.offline;
+    if (!offline) return;
+    for (const entry of offline.entries) {
+      if (!entry.content) continue;
+      if (offline.applied && (await this.vault.read(entry.destinationPath)))
+        continue;
+      await this.vault.write(
+        entry.destinationPath,
+        entry.rewrittenContent === undefined
+          ? entry.content
+          : encoder.encode(entry.rewrittenContent),
+      );
+    }
+    if (!offline.applied) {
+      const transaction = this.database.transaction(
+        ["replica", "settings", "moveIntents"],
+        "readwrite",
+      );
+      for (const entry of offline.entries) {
+        const revision =
+          entry.rewrittenContent === undefined
+            ? entry.replica.revision
+            : `local-create:${intent.operationId}:${encodeURIComponent(entry.destinationPath)}`;
+        await transaction.objectStore("replica").put({
+          ...entry.replica,
+          path: entry.destinationPath,
+          revision,
+          synced: false,
+        });
+        if (entry.destinationPath !== entry.replica.path)
+          await transaction.objectStore("replica").delete(entry.replica.path);
+      }
+      offline.applied = true;
+      await transaction.objectStore("moveIntents").put(intent);
+      const epoch = await transaction
+        .objectStore("settings")
+        .get("mutationEpoch");
+      await transaction.objectStore("settings").put({
+        key: "mutationEpoch",
+        value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+      });
+      await transaction.done;
+    }
+    for (const entry of offline.entries)
+      if (
+        entry.replica.entryType === "file" &&
+        entry.destinationPath !== entry.replica.path &&
+        !(await this.database.get("replica", entry.replica.path))
+      )
+        await this.vault.remove(entry.replica.path);
+  }
+
+  async reconcile(localOnly = false): Promise<void> {
+    await this.gate.runExclusive(async () => {
+      for (let intent of await this.database.getAll("moveIntents")) {
+        if (!intent.offline) continue;
+        const offline = intent.offline;
+        await this.#apply(intent);
+        this.observe(intent);
+        if (localOnly || intent.status === "conflict") continue;
+        if (intent.status === "queued") {
+          try {
+            const guard = {
+              actor: intent.actor,
+              client: intent.client,
+              referenceRevisions: intent.offline.referenceRevisions,
+              autoUpdateLinks: intent.offline.autoUpdateLinks,
+            };
+            const preview = intent.moves
+              ? await this.remote.previewMoveEntries({
+                  ...guard,
+                  moves: intent.moves,
+                })
+              : await this.remote.previewMove({
+                  ...guard,
+                  sourcePath: intent.sourcePath,
+                  destinationPath: intent.destinationPath,
+                  baseRevision: intent.baseRevision,
+                });
+            if (
+              filesFingerprint(preview.files) !==
+              filesFingerprint(intent.offline.previewFiles)
+            )
+              throw new ApiError(409, "confirmation_stale");
+            intent = {
+              ...intent,
+              confirmationId: preview.confirmationId,
+              status: "moving",
+            };
+            await this.database.put("moveIntents", intent);
+          } catch (error) {
+            if (!(error instanceof ApiError) || error.status >= 500)
+              throw error;
+            intent = {
+              ...intent,
+              status: "conflict",
+              offline: { ...offline, rejected: true },
+            };
+            await this.database.put("moveIntents", intent);
+            this.observe(intent);
+            continue;
+          }
+        }
+        let result: OperationResult;
+        try {
+          result = intent.moves
+            ? await this.remote.moveEntries({
+                operationId: intent.operationId,
+                actor: intent.actor,
+                client: intent.client,
+                moves: intent.moves,
+                confirmationId: intent.confirmationId,
+              })
+            : await this.remote.moveEntry({
+                operationId: intent.operationId,
+                actor: intent.actor,
+                client: intent.client,
+                sourcePath: intent.sourcePath,
+                destinationPath: intent.destinationPath,
+                baseRevision: intent.baseRevision,
+                confirmationId: intent.confirmationId,
+              });
+        } catch (error) {
+          if (
+            error instanceof ApiError &&
+            ["confirmation_expired", "confirmation_invalid"].includes(
+              error.code,
+            )
+          ) {
+            await this.database.put("moveIntents", {
+              ...intent,
+              status: "queued",
+              confirmationId: undefined,
+            });
+            continue;
+          }
+          if (!(error instanceof ApiError) || error.status >= 500) throw error;
+          await this.database.put("moveIntents", {
+            ...intent,
+            status: "conflict",
+          });
+          this.observe({ ...intent, status: "conflict" });
+          continue;
+        }
+        // Keep the exact remote request until canonical link revisions are published.
+        await this.#complete(intent, result);
+      }
+    });
+  }
+
+  async #complete(
+    intent: MoveIntentRecord,
+    result: OperationResult,
+  ): Promise<void> {
+    if (!intent.offline) return;
+    const pending = await this.database.getAll("pendingOperations");
+    const drafts = await this.database.getAll("drafts");
+    const settings = await this.database.getAll("settings");
+    const edited = new Set([
+      ...pending.map((item) => item.path),
+      ...drafts.map((item) => item.path),
+      ...settings.flatMap((item) =>
+        item.key.startsWith("mutationClaim:") && typeof item.value === "object"
+          ? [item.value.effectivePath]
+          : [],
+      ),
+    ]);
+    const canonical = new Map<string, VaultFileResponse>();
+    for (const updated of result.updatedLinks ?? []) {
+      const file = await this.remote.readFile(updated.path);
+      if (file.kind !== "text" || file.revision !== updated.revision)
+        throw new Error("canonical_content_unverified");
+      canonical.set(updated.path, file);
+      if (!edited.has(updated.path))
+        await this.vault.write(updated.path, encoder.encode(file.content));
+    }
+    const transaction = this.database.transaction(
+      ["replica", "settings", "moveIntents"],
+      "readwrite",
+    );
+    for (const entry of intent.offline.entries) {
+      const current = await transaction
+        .objectStore("replica")
+        .get(entry.destinationPath);
+      if (!current) continue;
+      const updated = canonical.get(entry.destinationPath);
+      if (entry.rewrittenContent !== undefined && updated)
+        await transaction.objectStore("settings").put({
+          key: `createdRevision:local-create:${intent.operationId}:${encodeURIComponent(entry.destinationPath)}`,
+          value: updated.revision,
+        });
+      await transaction.objectStore("replica").put({
+        ...current,
+        revision: updated?.revision ?? current.revision,
+        synced: !edited.has(entry.destinationPath),
+        size: updated?.size ?? current.size,
+      });
+    }
+    const epoch = await transaction
+      .objectStore("settings")
+      .get("mutationEpoch");
+    await transaction.objectStore("settings").put({
+      key: "mutationEpoch",
+      value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+    });
+    await transaction.objectStore("moveIntents").delete(intent.operationId);
+    await transaction.done;
+    this.observe({ ...intent, result, status: "completed" }, true);
+  }
+
+  async cancel(operationId: string): Promise<boolean> {
+    return this.gate.runExclusive(async () => {
+      const intent = await this.database.get("moveIntents", operationId);
+      if (!intent?.offline) return false;
+      if (intent.status !== "queued" && !intent.offline.rejected)
+        throw new Error("move_reconciliation_pending");
+      await this.#assertNoWork(
+        intent.offline.entries.map((entry) => entry.destinationPath),
+      );
+      for (const entry of intent.offline.entries)
+        if (entry.content)
+          await this.vault.write(entry.replica.path, entry.content);
+      const transaction = this.database.transaction(
+        ["replica", "settings", "moveIntents"],
+        "readwrite",
+      );
+      for (const entry of intent.offline.entries) {
+        await transaction.objectStore("replica").put(entry.replica);
+        if (entry.destinationPath !== entry.replica.path)
+          await transaction
+            .objectStore("replica")
+            .delete(entry.destinationPath);
+      }
+      const epoch = await transaction
+        .objectStore("settings")
+        .get("mutationEpoch");
+      await transaction.objectStore("settings").put({
+        key: "mutationEpoch",
+        value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+      });
+      await transaction.objectStore("moveIntents").delete(operationId);
+      await transaction.done;
+      for (const entry of intent.offline.entries)
+        if (
+          entry.replica.entryType === "file" &&
+          entry.destinationPath !== entry.replica.path
+        )
+          await this.vault.remove(entry.destinationPath);
+      this.observe(undefined);
+      return true;
+    });
+  }
+
+  async contains(path: string): Promise<boolean> {
+    return (await this.database.getAll("moveIntents")).some(
+      (intent) =>
+        intent.offline?.applied &&
+        intent.offline.entries.some((entry) => entry.destinationPath === path),
+    );
+  }
+
+  async readFile(path: string): Promise<VaultFileResponse | undefined> {
+    if (!(await this.contains(path))) return undefined;
+    const replica = await this.database.get("replica", path);
+    if (!replica) return undefined;
+    if (replica.entryType === "symlink")
+      return {
+        kind: "symlink",
+        revision: replica.revision,
+        linkTarget: replica.linkTarget ?? "",
+        size: replica.size,
+      };
+    if (replica.kind === "binary" || replica.kind === "other")
+      return {
+        kind: "binary",
+        revision: replica.revision,
+        size: replica.size,
+        mediaType: replica.mediaType ?? "application/octet-stream",
+      };
+    const content = await this.vault.read(path);
+    if (!content || !replica.textFormat) return undefined;
+    return {
+      kind: "text",
+      content: decoder.decode(content),
+      revision: replica.revision,
+      size: replica.size,
+      ...replica.textFormat,
+    };
+  }
+}

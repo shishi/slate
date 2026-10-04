@@ -7,6 +7,7 @@ import {
   encodeEditableText,
   type TextFormat,
 } from "../../../../shared/text-codec";
+import { NetworkError } from "../api/client";
 import { DOCUMENT_EDIT_LOCK_PREFIX } from "../features/workspace/document-ownership";
 import {
   type BrowserMutationGate,
@@ -20,6 +21,7 @@ import {
 } from "../storage/browser-mutation";
 import type {
   ConflictRecord,
+  MoveIntentRecord,
   MutationClaim,
   PendingOperationRecord,
   ReplicaRecord,
@@ -130,6 +132,9 @@ export interface SyncTransport {
 }
 
 export type SyncState = {
+  pendingMove?: MoveIntentRecord;
+  confirmedMove?: MoveIntentRecord;
+  rejectedMove?: MoveIntentRecord;
   pendingCopy?: {
     operationId: string;
     paths: string[];
@@ -593,11 +598,13 @@ export class SyncEngine {
   readonly #synchronizationGate: SynchronizationGate;
   readonly #listeners = new Set<(state: SyncState) => void>();
   #moveRecoveryBlocked = false;
+  #offlineMoveReconciler?: (localOnly: boolean) => Promise<void>;
   #synchronizing: Promise<void> | null = null;
   #synchronizationRequested = false;
   #stopped = false;
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
   #editingOperation: PendingOperationRecord | null = null;
+  #lastEnqueuedAt = 0;
   #state: SyncState = {
     status: "idle",
     persistentStorage: null,
@@ -665,6 +672,7 @@ export class SyncEngine {
   }
 
   async initialize(): Promise<void> {
+    await this.#offlineMoveReconciler?.(true);
     let persistentStorage = false;
     try {
       persistentStorage = await this.#requestPersistence();
@@ -682,6 +690,9 @@ export class SyncEngine {
       byCreatedAt,
     );
     const drafts = await this.#database.getAll("drafts");
+    const offlineMoves = (await this.#database.getAll("moveIntents")).filter(
+      (intent) => intent.offline,
+    );
     for (const operation of pending) {
       if (operation.trash)
         for (const item of operation.trash.items)
@@ -715,7 +726,7 @@ export class SyncEngine {
           }
         : undefined,
       persistentStorage,
-      pendingCount: pending.length,
+      pendingCount: pending.length + offlineMoves.length,
       conflicts,
       pendingTrash: lastTrash?.trash
         ? {
@@ -755,14 +766,30 @@ export class SyncEngine {
                 .map((entry) => entry.path)
             : []),
           ...drafts.map((draft) => draft.path),
+          ...(await this.#database.getAll("moveIntents")).flatMap(
+            (intent) =>
+              intent.offline?.entries.flatMap((entry) => [
+                entry.replica.path,
+                entry.destinationPath,
+              ]) ?? [],
+          ),
         ]),
       );
-      this.#update({ status: conflicts.length > 0 ? "conflict" : "synced" });
+      this.#update({
+        status:
+          conflicts.length > 0
+            ? "conflict"
+            : offlineMoves.some((intent) => intent.status === "conflict")
+              ? "save_error"
+              : offlineMoves.length
+                ? "offline"
+                : "synced",
+      });
     } catch (error) {
       this.#update({
         status: isQuotaExceeded(error)
           ? "quota_error"
-          : pending.length > 0
+          : pending.length + offlineMoves.length > 0
             ? "offline"
             : "error",
       });
@@ -775,12 +802,21 @@ export class SyncEngine {
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
     if (this.#stopped) throw new Error("sync_stopped");
     const operationId = input.operationId ?? crypto.randomUUID();
+    const pending = await this.#database.getAll("pendingOperations");
+    const createdAt =
+      input.createdAt ??
+      Math.max(
+        Date.now(),
+        this.#lastEnqueuedAt + 1,
+        ...pending.map((operation) => operation.createdAt + 1),
+      );
+    this.#lastEnqueuedAt = Math.max(this.#lastEnqueuedAt, createdAt);
     const registered = await registerPendingMutationClaim(this.#database, {
       operationId,
       path: input.path,
       baseRevision: input.baseRevision,
       content: input.content,
-      createdAt: input.createdAt ?? Date.now(),
+      createdAt,
       ...(input.autoMerge !== undefined ? { autoMerge: input.autoMerge } : {}),
       confirmationRequired: input.confirmationRequired,
       ...(input.createFile ? { createFile: input.createFile } : {}),
@@ -954,10 +990,10 @@ export class SyncEngine {
       const intent = claim.moveIntentId
         ? await this.#database.get("moveIntents", claim.moveIntentId)
         : undefined;
-      if (intent?.status === "moving") {
+      if (intent?.status === "moving" && !intent.offline?.applied) {
         throw new MutationPathError("move_reconciliation_pending");
       }
-      if (intent?.status === "conflict") {
+      if (intent?.status === "conflict" && !intent.offline?.applied) {
         throw new MutationPathError("move_reconciliation_conflict");
       }
       await consumeMutationClaim(this.#database, claim);
@@ -1152,6 +1188,20 @@ export class SyncEngine {
   }
 
   async #synchronizeOnce(): Promise<void> {
+    try {
+      await this.#offlineMoveReconciler?.(false);
+    } catch (error) {
+      const pendingMoves = (await this.#database.getAll("moveIntents")).filter(
+        (intent) => intent.offline,
+      );
+      this.#update({
+        status: error instanceof NetworkError ? "offline" : "save_error",
+        pendingCount:
+          (await this.#database.count("pendingOperations")) +
+          pendingMoves.length,
+      });
+      return;
+    }
     const moveRecoveryUnresolved = await this.#mutationGate.runExclusive(
       async () =>
         (await this.#database.getAll("moveIntents")).some(
@@ -1160,7 +1210,12 @@ export class SyncEngine {
     );
     if (moveRecoveryUnresolved) {
       this.#moveRecoveryBlocked = true;
-      this.#update({ status: "save_error" });
+      this.#update({
+        status: "save_error",
+        pendingCount:
+          (await this.#database.count("pendingOperations")) +
+          (await this.#database.count("moveIntents")),
+      });
       return;
     }
     const pending = (await this.#database.getAll("pendingOperations")).sort(
@@ -1936,6 +1991,25 @@ export class SyncEngine {
     this.#update({ status: "save_error" });
   }
 
+  setOfflineMoveReconciler(
+    reconcile: (localOnly: boolean) => Promise<void>,
+  ): void {
+    this.#offlineMoveReconciler = reconcile;
+  }
+
+  observeOfflineMove(
+    intent: MoveIntentRecord | undefined,
+    confirmed = false,
+  ): void {
+    this.#update({
+      pendingMove: confirmed ? undefined : intent,
+      ...(!confirmed ? { confirmedMove: undefined } : {}),
+      ...(confirmed
+        ? { confirmedMove: intent, rejectedMove: undefined }
+        : { rejectedMove: intent?.status === "conflict" ? intent : undefined }),
+    });
+  }
+
   async resumeAfterMoveRecovery(): Promise<void> {
     if (!this.#moveRecoveryBlocked) return;
     const unresolved = (await this.#database.getAll("moveIntents")).some(
@@ -2233,7 +2307,11 @@ export class SyncEngine {
       } else await recover();
     }
     const conflicts = await this.#database.getAll("conflicts");
-    const pendingCount = await this.#database.count("pendingOperations");
+    const pendingCount =
+      (await this.#database.count("pendingOperations")) +
+      (await this.#database.getAll("moveIntents")).filter(
+        (intent) => intent.offline,
+      ).length;
     this.#update({
       conflicts,
       pendingCount,
@@ -2265,8 +2343,8 @@ export class SyncEngine {
         ? await moveIntents.get(claim.moveIntentId)
         : undefined;
       if (
-        intent?.status === "moving" ||
-        intent?.status === "conflict" ||
+        (intent?.status === "moving" && !intent.offline?.applied) ||
+        (intent?.status === "conflict" && !intent.offline?.applied) ||
         claim.errorCode === "stale_mutation_path"
       ) {
         continue;

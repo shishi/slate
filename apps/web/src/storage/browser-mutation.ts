@@ -92,11 +92,15 @@ function resolveActiveMove(
   if (!move) return undefined;
   return {
     path: movedPath(path, move.sourcePath, move.destinationPath),
-    error: new MutationPathError(
-      intent.status === "moving"
-        ? "move_reconciliation_pending"
-        : "move_reconciliation_conflict",
-    ),
+    ...(intent.offline?.applied
+      ? {}
+      : {
+          error: new MutationPathError(
+            intent.status === "moving"
+              ? "move_reconciliation_pending"
+              : "move_reconciliation_conflict",
+          ),
+        }),
     moveIntentId: intent.operationId,
   };
 }

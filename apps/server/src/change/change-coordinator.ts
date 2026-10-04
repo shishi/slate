@@ -259,7 +259,10 @@ export type MoveEntryInput = AuditInput & {
 export type MovePreviewInput = Omit<
   MoveEntryInput,
   "operationId" | "confirmationId"
->;
+> & {
+  referenceRevisions?: Record<string, string>;
+  autoUpdateLinks?: boolean;
+};
 
 export type MovePreview = {
   confirmationId: string;
@@ -288,7 +291,8 @@ export type BatchMoveInput = AuditInput & {
 export type BatchMovePreviewInput = Omit<
   BatchMoveInput,
   "operationId" | "confirmationId"
->;
+> &
+  Pick<MovePreviewInput, "referenceRevisions" | "autoUpdateLinks">;
 
 export type BatchMovePreview = {
   confirmationId: string;
@@ -769,6 +773,29 @@ function validateCopySnapshot(snapshot: readonly CopySnapshotEntry[]): number {
     if (size > MAX_READ_BYTES) throw new ChangeError("file_too_large");
   }
   return size;
+}
+
+function assertOfflineMoveReferences(
+  input: Pick<MovePreviewInput, "referenceRevisions" | "autoUpdateLinks">,
+  autoUpdateLinks: boolean,
+  revisions: Array<readonly [string, string]>,
+): void {
+  if (
+    input.autoUpdateLinks !== undefined &&
+    input.autoUpdateLinks !== autoUpdateLinks
+  )
+    throw new ChangeError("confirmation_stale");
+  if (input.referenceRevisions !== undefined) {
+    const byPath = (
+      left: readonly [string, string],
+      right: readonly [string, string],
+    ) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
+    if (
+      JSON.stringify(Object.entries(input.referenceRevisions).sort(byPath)) !==
+      JSON.stringify([...revisions].sort(byPath))
+    )
+      throw new ChangeError("confirmation_stale");
+  }
 }
 
 function validateTrashId(trashId: string): string {
@@ -4281,9 +4308,13 @@ export class ChangeCoordinator {
         const snapshot = await directoryTreeSnapshot(source, true);
         sourceRevision = snapshot.revision;
         sourceTreeEntries.push(snapshot.entries);
-        if (move.baseRevision && move.baseRevision !== sourceRevision) {
+        const requestRevision = move.baseRevision?.startsWith(
+          DIRECTORY_CONTENT_REVISION_PREFIX,
+        )
+          ? `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`
+          : sourceRevision;
+        if (move.baseRevision && move.baseRevision !== requestRevision)
           throw new ChangeError("revision_conflict");
-        }
       } else {
         throw new ChangeError("unsupported_entry_type");
       }
@@ -4335,6 +4366,7 @@ export class ChangeCoordinator {
         },
       });
     }
+    assertOfflineMoveReferences(input, autoUpdateLinks, markdownSnapshot);
     let linkPlan: DocumentLinkMovesPlan;
     try {
       linkPlan = planDocumentLinkMoves({ moves, existingPaths, sources });
@@ -4393,7 +4425,15 @@ export class ChangeCoordinator {
       }
     } else if (sourceStatus.isDirectory()) {
       try {
-        sourceRevision = await directoryTreeRevision(source, true);
+        const snapshot = await directoryTreeSnapshot(source, true);
+        sourceRevision = snapshot.revision;
+        const requestRevision = input.baseRevision?.startsWith(
+          DIRECTORY_CONTENT_REVISION_PREFIX,
+        )
+          ? `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`
+          : sourceRevision;
+        if (input.baseRevision && input.baseRevision !== requestRevision)
+          throw new ChangeError("revision_conflict");
       } catch (error) {
         return toChangeError(error);
       }
@@ -4445,6 +4485,11 @@ export class ChangeCoordinator {
         },
       });
     }
+    assertOfflineMoveReferences(
+      input,
+      autoUpdateLinks,
+      [...metadata].map(([path, details]) => [path, details.revision]),
+    );
     let linkPlan: DocumentLinkMovePlan;
     try {
       linkPlan = planDocumentLinkMove({

@@ -112,6 +112,8 @@ const movePreviewRequest = z
     sourcePath: z.string().min(1),
     destinationPath: z.string().min(1),
     baseRevision: z.string().min(1).optional(),
+    referenceRevisions: z.record(z.string(), z.string().min(1)).optional(),
+    autoUpdateLinks: z.boolean().optional(),
   })
   .openapi("MovePreviewRequest");
 const batchMoveItem = z.object({
@@ -131,6 +133,8 @@ const batchMovePreviewRequest = z
     actor: z.string().min(1),
     client: z.string().min(1),
     moves: z.array(batchMoveItem).min(1),
+    referenceRevisions: z.record(z.string(), z.string().min(1)).optional(),
+    autoUpdateLinks: z.boolean().optional(),
   })
   .openapi("BatchMovePreviewRequest");
 const linkRewrite = z.object({

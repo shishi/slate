@@ -1357,6 +1357,16 @@
           "baseRevision": {
             "type": "string",
             "minLength": 1
+          },
+          "referenceRevisions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "autoUpdateLinks": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -1553,6 +1563,16 @@
               ]
             },
             "minItems": 1
+          },
+          "referenceRevisions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "autoUpdateLinks": {
+            "type": "boolean"
           }
         },
         "required": [

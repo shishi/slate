@@ -618,6 +618,8 @@ export interface MovePreviewResponse {
   totalOccurrences: number;
 }
 
+export type MovePreviewRequestReferenceRevisions = { [key: string]: string };
+
 export interface MovePreviewRequest {
   /** @minLength 1 */
   actor: string;
@@ -629,6 +631,8 @@ export interface MovePreviewRequest {
   destinationPath: string;
   /** @minLength 1 */
   baseRevision?: string;
+  referenceRevisions?: MovePreviewRequestReferenceRevisions;
+  autoUpdateLinks?: boolean;
 }
 
 export type BatchMoveRequestMovesItem = {
@@ -703,6 +707,10 @@ export type BatchMovePreviewRequestMovesItem = {
   baseRevision?: string;
 };
 
+export type BatchMovePreviewRequestReferenceRevisions = {
+  [key: string]: string;
+};
+
 export interface BatchMovePreviewRequest {
   /** @minLength 1 */
   actor: string;
@@ -710,6 +718,8 @@ export interface BatchMovePreviewRequest {
   client: string;
   /** @minItems 1 */
   moves: BatchMovePreviewRequestMovesItem[];
+  referenceRevisions?: BatchMovePreviewRequestReferenceRevisions;
+  autoUpdateLinks?: boolean;
 }
 
 export type DuplicateEntryRequestSnapshotItem =

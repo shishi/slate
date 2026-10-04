@@ -113,6 +113,7 @@ class MemoryVault implements LocalVault {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   database?.close();
   secondDatabase?.close();
@@ -122,6 +123,338 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each([
+    { batch: false, changed: false, edit: true },
+    { batch: true, changed: false, edit: false },
+    { batch: false, changed: true, edit: false },
+  ])(
+    "moves cached folders offline through reload: %j",
+    async ({ batch, changed, edit }) => {
+      vi.stubGlobal("navigator", { onLine: false });
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const format = {
+        encoding: "utf-16be",
+        bom: true,
+        newline: "crlf",
+      } as const;
+      const reference = "[note](folder/note.md)\r\n";
+      const rewritten = "[note](moved/note.md)\r\n";
+      const revision = (text: string) =>
+        createHash("sha256")
+          .update(encodeEditableText(text, format))
+          .digest("hex");
+      for (const [path, type] of [
+        ["folder", "directory"],
+        ["folder/empty", "directory"],
+        ["folder/note.md", "file"],
+        ["folder/data.bin", "file"],
+        ["folder/link", "symlink"],
+        ["root-link", "symlink"],
+        ["reference.md", "file"],
+      ] as const) {
+        const text = path === "reference.md" ? reference : "note\r\n";
+        const binary = path.endsWith(".bin");
+        await database.put("replica", {
+          path,
+          entryType: type,
+          kind: type !== "file" ? "metadata" : binary ? "binary" : "text",
+          revision:
+            type === "file"
+              ? binary
+                ? "binary-version"
+                : revision(text)
+              : type === "symlink"
+                ? "link-version"
+                : "directory",
+          size:
+            type === "file"
+              ? binary
+                ? 3
+                : encodeEditableText(text, format).length
+              : 0,
+          synced: true,
+          lastAccessed: 1,
+          onlineOnly: false,
+          ...(type === "symlink"
+            ? {
+                linkTarget: "../../outside",
+                linkTargetBytes: new Uint8Array([128, 47, 120]),
+              }
+            : {}),
+          ...(type === "file" && !binary ? { textFormat: format } : {}),
+        });
+        if (type === "file")
+          await vault.write(
+            path,
+            binary
+              ? new Uint8Array([0, 255, 12])
+              : new TextEncoder().encode(text),
+          );
+      }
+      let online = false;
+      let moved = false;
+      let autoUpdateLinks = false;
+      const files = [
+        {
+          path: "reference.md",
+          movedPath: "reference.md",
+          rewrites: [
+            {
+              kind: "markdown" as const,
+              oldTarget: "folder/note.md",
+              newTarget: "moved/note.md",
+              occurrences: 1,
+            },
+          ],
+        },
+      ];
+      const preview = vi.fn(
+        async (request: Parameters<BrowserApi["previewMoveEntries"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(request.referenceRevisions).toEqual({
+            "folder/note.md": revision("note\r\n"),
+            "reference.md": revision(reference),
+          });
+          expect(request.moves[0].baseRevision).toMatch(/^tree-v1:/);
+          expect(request.autoUpdateLinks).toBe(true);
+          if (changed) throw new ApiError(409, "confirmation_stale");
+          return {
+            confirmationId: "server-preview",
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            moves: request.moves,
+            files,
+            totalOccurrences: 1,
+          };
+        },
+      );
+      const move = vi.fn(
+        async (request: Parameters<BrowserApi["moveEntries"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(request.confirmationId).toBe("server-preview");
+          moved = true;
+          return {
+            operationId: request.operationId,
+            kind: batch ? "batch_move" : "move",
+            path: "moved",
+            updatedLinks: [
+              { path: "reference.md", revision: revision(rewritten) },
+            ],
+            warnings: [],
+            replayed: false,
+          } as const;
+        },
+      );
+      const save = vi.fn(
+        async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          expect(moved).toBe(true);
+          expect(request.baseRevision).toBe(
+            revision(request.path === "reference.md" ? rewritten : "note\r\n"),
+          );
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            revision: revision(request.content),
+            content: request.content,
+            warnings: [],
+            replayed: false,
+          } as const;
+        },
+      );
+      const remote = {
+        getSettings: async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return { assetDirectory: "assets", autoUpdateLinks };
+        },
+        getTree: async () => {
+          throw new NetworkError(new TypeError("offline"));
+        },
+        readFile: async (path: string) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          if (path !== "reference.md")
+            throw new ApiError(404, "entry_not_found");
+          return {
+            kind: "text",
+            content: rewritten,
+            revision: revision(rewritten),
+            size: encodeEditableText(rewritten, format).length,
+            ...format,
+          } as const;
+        },
+        previewMoveEntries: preview,
+        previewMove: async (
+          request: Parameters<BrowserApi["previewMove"]>[0],
+        ) => ({
+          ...(await preview({ ...request, moves: [request] })),
+          sourcePath: request.sourcePath,
+          destinationPath: request.destinationPath,
+        }),
+        moveEntries: move,
+        moveEntry: async (request: Parameters<BrowserApi["moveEntry"]>[0]) =>
+          move({ ...request, moves: [request] }),
+        saveText: save,
+      } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      online = true;
+      await api.getSettings?.();
+      online = false;
+      expect(await api.getSettings?.()).toMatchObject({
+        autoUpdateLinks: false,
+      });
+      online = true;
+      autoUpdateLinks = true;
+      await api.getSettings?.();
+      online = false;
+      expect(await api.getSettings?.()).toMatchObject({
+        autoUpdateLinks: true,
+      });
+      const moves = [
+        { sourcePath: "folder", destinationPath: "moved" },
+        ...(batch
+          ? [{ sourcePath: "root-link", destinationPath: "moved-link" }]
+          : []),
+      ];
+      const queueMove = async () => {
+        const request = { actor: "user", client: "web", ...moves[0] };
+        const local = batch
+          ? await api.previewMoveEntries({
+              actor: "user",
+              client: "web",
+              moves,
+            })
+          : await api.previewMove(request);
+        return batch
+          ? api.moveEntries({
+              operationId: "offline-move",
+              actor: "user",
+              client: "web",
+              moves,
+              confirmationId: local.confirmationId,
+            })
+          : api.moveEntry({
+              ...request,
+              operationId: "offline-move",
+              confirmationId: local.confirmationId,
+            });
+      };
+      expect(await queueMove()).toMatchObject({ queued: true });
+      expect(await api.readFile("reference.md")).toMatchObject({
+        content: rewritten,
+        ...format,
+      });
+      await api.undoOperation({
+        operationId: "cancel-first",
+        actor: "user",
+        client: "web",
+        targetOperationId: "offline-move",
+      });
+      expect(await vault.read("reference.md")).toEqual(
+        new TextEncoder().encode(reference),
+      );
+      expect(await database.get("replica", "folder/empty")).toBeDefined();
+      await queueMove();
+      if (edit) {
+        const file = await api.readEditingFile?.("reference.md");
+        if (file?.kind !== "text") throw new Error("missing local reference");
+        expect(
+          await api.saveText({
+            operationId: "edit-reference",
+            actor: "user",
+            client: "web",
+            path: "reference.md",
+            baseRevision: file.revision,
+            content: `${rewritten}offline edit\r\n`,
+          }),
+        ).toMatchObject({ queued: true });
+        expect(
+          await api.saveText({
+            operationId: "edit-moved-note",
+            actor: "user",
+            client: "web",
+            path: "folder/note.md",
+            baseRevision: revision("note\r\n"),
+            content: "moved note edit\r\n",
+          }),
+        ).toMatchObject({ queued: true, path: "moved/note.md" });
+      }
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      vault.files.delete("moved/data.bin");
+      vault.files.delete("moved/note.md");
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await engine.initialize();
+      expect(await vault.read("moved/data.bin")).toEqual(
+        new Uint8Array([0, 255, 12]),
+      );
+      expect(await database.get("replica", "moved/empty")).toBeDefined();
+      expect(await database.get("replica", "moved/link")).toMatchObject({
+        linkTargetBytes: new Uint8Array([128, 47, 120]),
+      });
+      expect(
+        (await api.getTree()).entries.map((entry) => entry.path),
+      ).toContain("moved/note.md");
+      online = true;
+      await engine.synchronize();
+      if (changed) {
+        expect(move).not.toHaveBeenCalled();
+        expect(engine.state.status).toBe("save_error");
+        expect(await api.readFile("reference.md")).toMatchObject({
+          content: rewritten,
+        });
+        await api.undoOperation({
+          operationId: "cancel-rejected",
+          actor: "user",
+          client: "web",
+          targetOperationId: "offline-move",
+        });
+        expect(await vault.read("reference.md")).toEqual(
+          new TextEncoder().encode(reference),
+        );
+        expect(await database.get("replica", "moved")).toBeUndefined();
+      } else {
+        expect(move).toHaveBeenCalledOnce();
+        expect(await database.count("pendingOperations")).toBe(0);
+        expect(await vault.read("reference.md")).toEqual(
+          new TextEncoder().encode(
+            edit ? `${rewritten}offline edit\r\n` : rewritten,
+          ),
+        );
+        expect(save).toHaveBeenCalledTimes(edit ? 2 : 0);
+        if (edit)
+          expect(await vault.read("moved/note.md")).toEqual(
+            new TextEncoder().encode("moved note edit\r\n"),
+          );
+      }
+      expect(await database.count("moveIntents")).toBe(0);
+    },
+  );
   test.each([false, true])(
     "copies offline folders with files and links through reload, collision=%s",
     async (collision) => {
@@ -1699,6 +2032,7 @@ describe("createOfflineApi", () => {
   });
 
   test("keeps a new offline file and its edits through reload, then creates before saving on reconnect", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1);
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
     let online = false;
