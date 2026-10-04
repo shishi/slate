@@ -1,5 +1,12 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
 import { createHash } from "node:crypto";
 import {
   mkdir,
@@ -15,6 +22,7 @@ import { join } from "node:path";
 import { createApp } from "../src/app";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { Ledger } from "../src/storage/ledger";
+import { MAX_READ_BYTES, VaultReader } from "../src/vault/vault-reader";
 
 let root: string;
 let vaultRoot: string;
@@ -591,6 +599,51 @@ test("serves published Vault resources and tools, exact binary reads and idempot
     ),
   ).toBe(true);
   expect(JSON.stringify(audit)).not.toContain(edit.content);
+});
+
+test("replays a successful text save after the file moves without recreating its old path", async () => {
+  const initial = (await call("read_file", { path: "note.html" }))
+    .structuredContent;
+  const edit = {
+    path: "note.html",
+    baseRevision: initial.revision,
+    operationId: "mcp-save-before-move",
+    client: "test-agent",
+    content: "<p>saved before move</p>\n",
+  };
+  const saved = (await call("save_text", edit)).structuredContent;
+  await rename(join(vaultRoot, "note.html"), join(vaultRoot, "moved.html"));
+  const replay = await call("save_text", edit);
+  expect(replay.isError).not.toBe(true);
+  expect(replay.structuredContent.replayed).toBe(true);
+  expect(replay.structuredContent.revision).toBe(saved.revision);
+  expect(await Bun.file(join(vaultRoot, "note.html")).exists()).toBe(false);
+  expect(await readFile(join(vaultRoot, "moved.html"), "utf8")).toBe(
+    edit.content,
+  );
+});
+
+test("returns metadata when external growth crosses the binary limit after opening", async () => {
+  const openContent = VaultReader.prototype.openContent;
+  const growing = spyOn(
+    VaultReader.prototype,
+    "openContent",
+  ).mockImplementation(async function (this: VaultReader, path) {
+    const opened = await openContent.call(this, path);
+    await truncate(join(vaultRoot, path), MAX_READ_BYTES + 1);
+    return opened;
+  });
+  try {
+    const read = await call("read_file", {
+      path: "image.bin",
+      includeBinary: true,
+    });
+    expect(read.isError).not.toBe(true);
+    expect("contentBase64" in read.structuredContent).toBe(false);
+    expect(read.structuredContent.size).toBe(MAX_READ_BYTES + 1);
+  } finally {
+    growing.mockRestore();
+  }
 });
 
 test("accepts the private reverse proxy and rejects foreign Origins and Hosts before dispatch", async () => {

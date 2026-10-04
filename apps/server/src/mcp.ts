@@ -18,7 +18,11 @@ import type { ServerConfig } from "./config";
 import { VaultError } from "./domain/errors";
 import { validateVaultPath } from "./domain/path-policy";
 import type { Ledger } from "./storage/ledger";
-import { isExcludedVaultEntry, type VaultReader } from "./vault/vault-reader";
+import {
+  isExcludedVaultEntry,
+  MAX_READ_BYTES,
+  type VaultReader,
+} from "./vault/vault-reader";
 import type { VaultScanner } from "./vault/vault-scanner";
 
 function errorCode(error: unknown): string {
@@ -74,17 +78,16 @@ export function registerMcpRoutes(
   const read = async (path: string, includeBinary = false) => {
     await published(path);
     const file = await reader.read(path);
-    if (
-      !includeBinary ||
-      file.kind !== "binary" ||
-      file.size > 50 * 1024 * 1024
-    )
+    if (!includeBinary || file.kind !== "binary" || file.size > MAX_READ_BYTES)
       return file;
     const opened = await reader.openContent(path);
     try {
-      if (opened.size > 50 * 1024 * 1024)
+      if (opened.size > MAX_READ_BYTES)
         return { ...file, size: opened.size, revision: opened.revision };
-      const bytes = await new Response(opened.stream()).arrayBuffer();
+      const bytes = await new Response(
+        opened.stream([0, MAX_READ_BYTES]),
+      ).arrayBuffer();
+      if (bytes.byteLength > MAX_READ_BYTES) return reader.read(path);
       return {
         ...file,
         revision: opened.revision,
@@ -362,7 +365,7 @@ export function registerMcpRoutes(
         content: z.string(),
       },
       async (args) => {
-        await published(args.path);
+        publishedPath(args.path);
         return coordinator.saveText({ ...args, actor: "mcp" });
       },
       true,
