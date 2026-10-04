@@ -337,6 +337,7 @@ const operationResponse = z
       "restore",
       "purge",
       "external",
+      "discard_conflict",
     ]),
     path: z.string(),
     replayed: z.boolean(),

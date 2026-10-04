@@ -46,7 +46,6 @@ const available = [
 const planned = [
   "full offline mutations",
   "multi-device merge",
-  "MCP conflict discard",
   "cross-browser release tests",
 ] as const;
 

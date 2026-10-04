@@ -502,7 +502,8 @@
               "trash",
               "restore",
               "purge",
-              "external"
+              "external",
+              "discard_conflict"
             ]
           },
           "path": {

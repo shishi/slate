@@ -314,7 +314,11 @@ export function registerMcpRoutes(
       async () => ({
         conflicts: ledger
           .listOperations()
-          .filter((operation) => operation.state === "conflict")
+          .filter(
+            (operation) =>
+              operation.state === "conflict" &&
+              !operation.payload.conflictDiscardedBy,
+          )
           .map(
             ({
               operationId,
@@ -486,6 +490,23 @@ export function registerMcpRoutes(
         for (const item of args.items) publishedPath(item.path);
         return coordinator.trashEntries({ ...args, actor: "mcp" });
       },
+      true,
+    );
+    tool(
+      "preview_discard_conflicts",
+      "Preview removal of server operation conflicts from the conflict list. Preserve Vault files, retained history and recovery content. Confirmation expires in five minutes.",
+      { operationIds: z.array(z.string().min(1)).min(1), client: clientSchema },
+      (args) => coordinator.previewDiscardConflicts({ ...args, actor: "mcp" }),
+    );
+    tool(
+      "confirm_discard_conflicts",
+      "Discard the previewed operation conflicts once if their records and affected Vault targets still match. Preserve all Vault and recovery bytes; browser drafts are not affected.",
+      {
+        confirmationId: confirmationSchema,
+        operationId: z.string().min(1),
+        client: clientSchema,
+      },
+      (args) => coordinator.discardConflicts({ ...args, actor: "mcp" }),
       true,
     );
     server.registerResource(

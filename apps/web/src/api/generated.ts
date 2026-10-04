@@ -282,6 +282,7 @@ export const OperationResultKind = {
   restore: "restore",
   purge: "purge",
   external: "external",
+  discard_conflict: "discard_conflict",
 } as const;
 
 export type OperationResultUpdatedLinksItem = {

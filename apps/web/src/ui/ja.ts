@@ -741,10 +741,6 @@ export const ja = {
           "添付・アップロード・バイナリー複製の同名衝突とTrash対象の外部変更以外のバイナリー競合の両版保持",
       },
       {
-        label: "MCP conflict discard",
-        description: "競合破棄のプレビューと一回限りの確定",
-      },
-      {
         label: "cross-browser release tests",
         description: "Desktop、Android、WebKit、iPhone、iPad のリリース検査",
       },

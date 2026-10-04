@@ -378,6 +378,105 @@ test("uploads exact bytes through a single-use HTTPS URL with expiry and idempot
   ).toBe(true);
 });
 
+test("discards a confirmed operation conflict without deleting Vault or recovery bytes and keeps the decision and replay across restart", async () => {
+  ledger.recordPending({
+    operationId: "failed-save",
+    kind: "save",
+    sourcePath: "note.html",
+    actor: "test",
+    client: "test-agent",
+    observedAt: now.toISOString(),
+    payload: { intendedContent: "retained conflict content" },
+  });
+  ledger.markConflict("failed-save");
+  ledger.recordPending({
+    operationId: "failed-upload",
+    kind: "upload",
+    sourcePath: "image.bin",
+    actor: "test",
+    client: "test-agent",
+    observedAt: now.toISOString(),
+  });
+  ledger.markConflict("failed-upload");
+  const args = {
+    operationIds: ["failed-save", "failed-upload"],
+    client: "test-agent",
+  };
+  const preview = (await call("preview_discard_conflicts", args))
+    .structuredContent;
+  await writeFile(join(vaultRoot, "note.html"), "changed after preview\n");
+  expect(
+    (
+      await call("confirm_discard_conflicts", {
+        confirmationId: preview.confirmationId,
+        client: args.client,
+        operationId: "stale-discard",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(
+    (await call("list_conflicts")).structuredContent.conflicts,
+  ).toHaveLength(2);
+  const expired = (await call("preview_discard_conflicts", args))
+    .structuredContent;
+  now = new Date(now.getTime() + 5 * 60000);
+  expect(
+    (
+      await call("confirm_discard_conflicts", {
+        confirmationId: expired.confirmationId,
+        client: args.client,
+        operationId: "expired-discard",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(
+    (await call("list_conflicts")).structuredContent.conflicts,
+  ).toHaveLength(2);
+  const fresh = (await call("preview_discard_conflicts", args))
+    .structuredContent;
+  const input = {
+    confirmationId: fresh.confirmationId,
+    client: args.client,
+    operationId: "discard-failed-save",
+  };
+  expect(
+    (await call("confirm_discard_conflicts", input)).structuredContent
+      .discardedOperationIds,
+  ).toEqual(args.operationIds);
+  expect(
+    (
+      await call("confirm_discard_conflicts", {
+        ...input,
+        operationId: "reuse-discard",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, "note.html"), "utf8")).toBe(
+    "changed after preview\n",
+  );
+  expect(new Uint8Array(await readFile(join(vaultRoot, "image.bin")))).toEqual(
+    new Uint8Array([0, 128, 255]),
+  );
+  expect(ledger.getOperation("failed-save")?.payload.intendedContent).toBe(
+    "retained conflict content",
+  );
+  ledger.close();
+  ledger = Ledger.open(join(root, "state/ledger.sqlite"));
+  coordinator = new ChangeCoordinator({
+    vaultRoot,
+    stateRoot: config().stateRoot,
+    ledger,
+    now: () => now,
+  });
+  app = createApp(config(), { ledger, coordinator });
+  expect((await call("list_conflicts")).structuredContent.conflicts).toEqual(
+    [],
+  );
+  expect(
+    (await call("confirm_discard_conflicts", input)).structuredContent.replayed,
+  ).toBe(true);
+});
+
 test("serves published Vault resources and tools, exact binary reads and idempotent revision-checked editing", async () => {
   const discovered = await rpc(
     "server/discover",

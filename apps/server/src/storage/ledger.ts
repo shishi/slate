@@ -25,7 +25,8 @@ export type OperationKind =
   | "trash"
   | "restore"
   | "purge"
-  | "external";
+  | "external"
+  | "discard_conflict";
 
 export type OperationState =
   | "pending"
@@ -384,6 +385,29 @@ export class Ledger {
       }
       throw error;
     }
+  }
+
+  discardConflicts(
+    intent: PendingIntent,
+    operationIds: string[],
+    result: Record<string, unknown>,
+  ): void {
+    this.transaction(() => {
+      this.recordPending(intent);
+      for (const operationId of operationIds) {
+        const update = this.database
+          .query(
+            "UPDATE operations SET payload_json = json_set(payload_json, '$.conflictDiscardedBy', ?) WHERE operation_id = ? AND state = 'conflict' AND json_extract(payload_json, '$.conflictDiscardedBy') IS NULL",
+          )
+          .run(intent.operationId, operationId);
+        if (update.changes !== 1) throw new Error("confirmation_stale");
+      }
+      this.database
+        .query(
+          "UPDATE operations SET state = 'completed', result_json = ?, completed_at = ? WHERE operation_id = ? AND state = 'pending'",
+        )
+        .run(JSON.stringify(result), intent.observedAt, intent.operationId);
+    });
   }
 
   getOperation(operationId: string): StoredOperation | undefined {

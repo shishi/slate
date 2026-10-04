@@ -363,6 +363,7 @@ type MutationRequest =
   | { kind: "save"; input: SaveTextInput }
   | { kind: "batch_save"; input: BatchSaveTextInput }
   | { kind: "link_repair"; input: LinkRepairInput }
+  | { kind: "discard_conflict"; input: AuditInput & { confirmationId: string } }
   | { kind: "timestamp_repair"; input: TimestampRepairInput }
   | { kind: "restore_revision"; input: RestoreRevisionInput }
   | { kind: "create_file"; input: CreateFileInput }
@@ -405,6 +406,7 @@ export type ChangeResult = Record<string, unknown> & {
   uploadedEntries?: Array<{ path: string; revision: string }>;
   duplicatedEntries?: Array<Omit<BatchDuplicateItem, "snapshot">>;
   savedEntries?: Array<{ path: string; revision: string }>;
+  discardedOperationIds?: string[];
 };
 
 type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
@@ -596,6 +598,7 @@ function requestFingerprint(request: MutationRequest): string {
         ),
       ]);
       break;
+    case "discard_conflict":
     case "link_repair":
       fields.push(["confirmationId", "string", input.confirmationId]);
       break;
@@ -967,6 +970,16 @@ export class ChangeCoordinator {
     BatchMoveConfirmation
   >();
   private mutationTail: Promise<void> = Promise.resolve();
+  private readonly discardConfirmations = new Map<
+    string,
+    {
+      actor: string;
+      client: string;
+      operationIds: string[];
+      fingerprint: string;
+      expiresAtMs: number;
+    }
+  >();
   private readonly trashConfirmations = new Map<
     string,
     {
@@ -2080,6 +2093,158 @@ export class ChangeCoordinator {
         expiresAt: new Date(expiresAtMs).toISOString(),
         items,
       };
+    });
+  }
+
+  private async conflictDiscardSnapshot(operationIds: string[]) {
+    if (
+      !operationIds.length ||
+      new Set(operationIds).size !== operationIds.length
+    )
+      throw new ChangeError("confirmation_invalid");
+    const all = this.ledger.listOperations();
+    for (const id of operationIds) {
+      const operation = all.find((item) => item.operationId === id);
+      if (
+        operation?.state !== "conflict" ||
+        operation.payload.conflictDiscardedBy
+      )
+        throw new ChangeError("confirmation_stale");
+    }
+    const records = all.filter((operation) =>
+      operationIds.some(
+        (id) =>
+          operation.operationId === id ||
+          operation.operationId.startsWith(`${id}:`),
+      ),
+    );
+    const paths = new Set<string>();
+    const collect = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) collect(item);
+      } else if (value && typeof value === "object") {
+        for (const [key, child] of Object.entries(value)) {
+          if (
+            [
+              "path",
+              "sourcePath",
+              "destinationPath",
+              "movedPath",
+              "originalPath",
+            ].includes(key) &&
+            typeof child === "string"
+          )
+            paths.add(validateMutationPath(child));
+          else if (typeof child === "object") collect(child);
+        }
+      }
+    };
+    for (const operation of records) collect(operation);
+    const targets = [];
+    for (const path of [...paths].sort()) {
+      try {
+        const absolute = await this.resolveExistingEntry(path);
+        const status = await lstat(absolute);
+        targets.push({
+          path,
+          revision: status.isDirectory()
+            ? await directoryTreeRevision(absolute, true)
+            : await hashFileOrSymlink(absolute),
+        });
+      } catch (error) {
+        if (
+          (error as NodeJS.ErrnoException).code !== "ENOENT" &&
+          !(
+            error instanceof VaultError && error.code === "vault_path_not_found"
+          ) &&
+          !(
+            error instanceof ChangeError &&
+            error.code === "vault_path_not_found"
+          )
+        )
+          throw error;
+        targets.push({ path, revision: null });
+      }
+    }
+    return {
+      targets,
+      fingerprint: hashBytes(Buffer.from(JSON.stringify({ records, targets }))),
+    };
+  }
+
+  async previewDiscardConflicts(input: {
+    actor: string;
+    client: string;
+    operationIds: string[];
+  }) {
+    return this.runMutation(async () => {
+      const snapshot = await this.conflictDiscardSnapshot(input.operationIds);
+      const now = this.now().getTime();
+      for (const [id, confirmation] of this.discardConfirmations)
+        if (confirmation.expiresAtMs <= now)
+          this.discardConfirmations.delete(id);
+      const confirmationId = randomUUID();
+      const expiresAtMs = now + 5 * 60_000;
+      this.discardConfirmations.set(confirmationId, {
+        ...input,
+        fingerprint: snapshot.fingerprint,
+        expiresAtMs,
+      });
+      return {
+        confirmationId,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        operationIds: input.operationIds,
+        targets: snapshot.targets,
+        preservesVaultAndRecoveryContent: true,
+      };
+    });
+  }
+
+  async discardConflicts(
+    input: AuditInput & { confirmationId: string },
+  ): Promise<ChangeResult> {
+    return this.runMutation(async () => {
+      const fingerprint = requestFingerprint({
+        kind: "discard_conflict",
+        input,
+      });
+      const replay = this.replay(input.operationId, fingerprint);
+      if (replay) return replay;
+      this.assertNewOperation(input.operationId);
+      const confirmation = this.discardConfirmations.get(input.confirmationId);
+      this.discardConfirmations.delete(input.confirmationId);
+      if (
+        !confirmation ||
+        confirmation.actor !== input.actor ||
+        confirmation.client !== input.client
+      )
+        throw new ChangeError("confirmation_invalid");
+      if (confirmation.expiresAtMs <= this.now().getTime())
+        throw new ChangeError("confirmation_expired");
+      const snapshot = await this.conflictDiscardSnapshot(
+        confirmation.operationIds,
+      );
+      if (snapshot.fingerprint !== confirmation.fingerprint)
+        throw new ChangeError("confirmation_stale");
+      const result: ChangeResult = {
+        operationId: input.operationId,
+        kind: "discard_conflict",
+        path: snapshot.targets[0]?.path ?? "",
+        replayed: false,
+        warnings: [],
+        discardedOperationIds: confirmation.operationIds,
+      };
+      this.ledger.discardConflicts(
+        {
+          ...input,
+          kind: "discard_conflict",
+          observedAt: this.now().toISOString(),
+          requestFingerprint: fingerprint,
+        },
+        confirmation.operationIds,
+        result,
+      );
+      return result;
     });
   }
 
