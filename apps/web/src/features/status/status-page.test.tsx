@@ -43,7 +43,7 @@ const available = [
   "MCP audit activity",
 ] as const;
 
-const planned = ["physical-device release tests"] as const;
+const planned = [] as const;
 
 const unsupported = [
   "multiple Vaults",

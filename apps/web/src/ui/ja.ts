@@ -740,16 +740,11 @@ export const ja = {
       {
         label: "cross-browser release tests",
         description:
-          "Desktop Chrome・Edge、Android Chrome とモバイル画面の自動検査、Playwright WebKit のオフライン起動と下書き保存の検査。実機検査は別途必要",
+          "Desktop Chrome・Edge、Pixel 7・iPhone 13・iPad Pro 11 の端末エミュレーションで操作・オフライン起動・編集保持・再同期・競合を検査。実機は必須にせず、OS 統合機能は検証範囲外",
       },
     ],
 
-    planned: [
-      {
-        label: "physical-device release tests",
-        description: "iPhone、iPad、Android の実機リリース検査",
-      },
-    ],
+    planned: [],
 
     unsupported: [
       { label: "multiple Vaults", description: "複数 Vault の同時利用" },

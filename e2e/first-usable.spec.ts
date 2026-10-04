@@ -7,7 +7,22 @@ const stateRoot = resolve(process.cwd(), "data/e2e-state");
 const outageMarker = process.env.SLATE_E2E_OUTAGE_MARKER;
 if (!outageMarker) throw new Error("SLATE_E2E_OUTAGE_MARKER is required");
 
+async function openExplorer(page) {
+  const button = page.getByRole("button", {
+    name: "Explorerを開く",
+    exact: true,
+  });
+  if (
+    (await button.isVisible()) &&
+    !(await page.locator(".explorer-panel").getAttribute("class"))?.includes(
+      "drawer-open",
+    )
+  )
+    await button.click();
+}
+
 async function createMarkdown(page, path) {
+  await openExplorer(page);
   const explorer = page.getByRole("region", { name: "Explorer" });
   await explorer.focus();
   await explorer.press("Shift+F10");
@@ -24,6 +39,7 @@ async function createMarkdown(page, path) {
 }
 
 async function openFile(page, path) {
+  await openExplorer(page);
   await page.getByRole("treeitem", { name: path }).press("Enter");
   const sourceEditor = page.getByRole("textbox", { name: "ソースエディター" });
   if (!(await sourceEditor.isVisible())) {
@@ -33,6 +49,7 @@ async function openFile(page, path) {
 }
 
 async function expectEntryMenuKeyboard(page) {
+  await openExplorer(page);
   const entry = page.getByRole("treeitem", { name: "note.md" });
   await entry.focus();
   await page.keyboard.press("Shift+F10");
@@ -98,7 +115,8 @@ async function expectOfflineShellReady(page) {
     .toBe(true);
 }
 
-test("@chromium completes the first usable Vault journey", async ({
+test("completes the first usable Vault journey", async ({
+  browserName,
   context,
   page,
 }) => {
@@ -141,6 +159,7 @@ test("@chromium completes the first usable Vault journey", async ({
     page.getByRole("textbox", { name: "ソースエディター" }),
   ).toContainText("online edit");
 
+  await openExplorer(page);
   await page
     .getByRole("treeitem", { name: "journey.md" })
     .click({ button: "right" });
@@ -157,6 +176,7 @@ test("@chromium completes the first usable Vault journey", async ({
     0,
   );
 
+  await openExplorer(page);
   await page
     .getByRole("treeitem", { name: "renamed.md" })
     .click({ button: "right" });
@@ -172,6 +192,7 @@ test("@chromium completes the first usable Vault journey", async ({
   expect(duplicated.content).toMatch(/^created_at: .*Z$/m);
   expect(duplicated.content).toMatch(/^updated_at: .*Z$/m);
 
+  await openExplorer(page);
   await page
     .getByRole("treeitem", { name: "copy.md" })
     .click({ button: "right" });
@@ -197,6 +218,7 @@ test("@chromium completes the first usable Vault journey", async ({
   await expect(page.getByRole("heading", { name: "Explorer" })).toBeVisible();
   await expect(page.getByRole("treeitem", { name: "copy.md" })).toBeVisible();
 
+  await openExplorer(page);
   await page
     .getByRole("treeitem", { name: "copy.md" })
     .click({ button: "right" });
@@ -218,6 +240,7 @@ test("@chromium completes the first usable Vault journey", async ({
     .poll(async () => (await readdir(resolve(stateRoot, "trash"))).sort())
     .toEqual(previousTrash);
   await page.getByRole("button", { name: "ファイルを表示" }).click();
+  await openFile(page, "renamed.md");
 
   await page.getByRole("button", { name: "プレビュー" }).click();
   await expect(
@@ -225,6 +248,7 @@ test("@chromium completes the first usable Vault journey", async ({
   ).toBeVisible();
   await expect(page.getByRole("heading", { name: "Journey" })).toBeVisible();
 
+  await openExplorer(page);
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
   const htmlFrame = page.getByTitle("HTML Safeプレビュー");
   await expect(htmlFrame).toHaveAttribute("sandbox", "allow-same-origin");
@@ -233,16 +257,36 @@ test("@chromium completes the first usable Vault journey", async ({
   expect(htmlSource).not.toContain("<script");
 
   await expectOfflineShellReady(page);
-  await context.setOffline(true);
-  await page.reload();
-  await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
-  await openFile(page, "renamed.md");
-  await page
-    .getByRole("textbox", { name: "ソースエディター" })
-    .fill("# Journey\n\noffline queued edit");
-  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
-
-  await context.setOffline(false);
+  const webkit = browserName === "webkit";
+  if (webkit) await writeFile(outageMarker, "offline\n", "utf8");
+  try {
+    if (webkit) {
+      await page.goto("about:blank");
+      await page.goto("/");
+    } else {
+      await context.setOffline(true);
+      await page.reload();
+    }
+    await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
+    await openFile(page, "renamed.md");
+    await page
+      .getByRole("textbox", { name: "ソースエディター" })
+      .fill("# Journey\n\noffline queued edit");
+    await expect(
+      page.getByText(webkit ? "下書き保存済み" : "ローカル保留", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page.reload();
+    await openFile(page, "renamed.md");
+    await expect(
+      page.getByRole("textbox", { name: "ソースエディター" }),
+    ).toContainText("offline queued edit");
+  } finally {
+    await context.setOffline(false);
+    if (webkit) await removeOutageMarker(outageMarker);
+  }
+  if (webkit) await page.reload();
   await waitForRemoteContent(page, "renamed.md", "offline queued edit");
   await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
 

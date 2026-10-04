@@ -25,4 +25,8 @@ if [[ -z "$endpoint" ]]; then
   echo 'WebKit test server did not start within 30 seconds' >&2
   exit 1
 fi
-PW_TEST_CONNECT_WS_ENDPOINT="$endpoint" node node_modules/@playwright/test/cli.js test --project=webkit "$@"
+project_args=(--project=webkit)
+for arg in "$@"; do
+  if [[ $arg == --project || $arg == --project=* ]]; then project_args=(); fi
+done
+PW_TEST_CONNECT_WS_ENDPOINT="$endpoint" node node_modules/@playwright/test/cli.js test "${project_args[@]}" "$@"

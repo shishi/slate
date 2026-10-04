@@ -61,7 +61,8 @@ bun run build
 bun run test:e2e
 bun run test:e2e:edge
 bun run test:e2e:android:emulated
-bun run test:e2e:android
+bun run test:e2e:iphone
+bun run test:e2e:ipad
 bun run test:e2e:webkit:container
 ```
 
@@ -75,9 +76,12 @@ Desktop Chrome は `google-chrome`、Edge は `microsoft-edge` を PATH から�
 Playwright の Chromium と Microsoft Edge channel を使います。
 Chromium は `bun x playwright install chromium`、Edge は
 `bun x playwright install msedge` で導入できます。
-`android:emulated` は Pixel 7 の画面とタッチ入力を模擬し、Explorer と目次を検査します。
+`android:emulated` は Chrome で Pixel 7、`iphone` と `ipad` は WebKit で
+iPhone 13 と iPad Pro 11 の画面、タッチ入力、User-Agent を模擬します。
+ファイル作成・編集・移動・Trash と復元、オフライン起動、編集の再読込後の保持、
+再接続後の同期、競合時の両版保持、Explorer と目次を検査します。
 
-`android` は Android 上の実際の Chrome を操作します。ADB と Chrome を備えた、
+任意の追加検査として、`bun run test:e2e:android` は Android 上の実際の Chrome を操作します。ADB と Chrome を備えた、
 ロック解除済みの専用テスト端末または Android エミュレーターを接続し、
 `bun x playwright install android` で Playwright の Android driver を用意します。
 接続が複数ある場合は `SLATE_ANDROID_SERIAL` で選びます。
@@ -94,9 +98,8 @@ Nix のホストライブラリーと配布版 WebKit を混在させず、オ�
 
 `bun run test:e2e:release` は上のブラウザー検査を順番に実行します。
 各検査が同じ Vault fixture とポートを使用するため、別の E2E コマンドを同時に実行しません。
-Android エミュレーターと Playwright WebKit の成功は、iPhone、iPad、Android の実機検査を代替しません。
-実機では専用のテスト Vault を使い、ファイル作成・編集・移動・Trash と復元、
-PWA 起動、オフライン編集と再起動後の保持、再接続後の同期、競合時の両版保持を確認します。
+リリース検査には iPhone、iPad、Android の端末エミュレーションを使用し、実機を必須にしません。
+OS のホーム画面への追加、ソフトウェアキーボード、端末固有の codec と保存データの削除は検証範囲外です。
 
 `bun run build` は OpenAPI 3.1 文書とブラウザークライアントも更新します。
 ビルド済みサーバーは次のコマンドで起動します。

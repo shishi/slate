@@ -72,11 +72,12 @@ export default defineConfig({
     {
       name: "android-chrome-emulated",
       testMatch: [
+        "first-usable.spec.ts",
         "explorer-preferences.spec.ts",
         "viewers.spec.ts",
         "workspace-toc.spec.ts",
       ],
-      grep: /touch Explorer|mobile|800px boundary/,
+      grep: /first usable Vault journey|touch Explorer|mobile|800px boundary/,
       use: {
         ...devices["Pixel 7"],
         launchOptions: chromiumExecutable
@@ -84,6 +85,22 @@ export default defineConfig({
           : undefined,
       },
     },
+    ...(
+      [
+        ["iphone-safari-emulated", "iPhone 13"],
+        ["ipad-safari-emulated", "iPad Pro 11"],
+      ] as const
+    ).map(([name, device]) => ({
+      name,
+      testMatch: [
+        "first-usable.spec.ts",
+        "explorer-preferences.spec.ts",
+        "viewers.spec.ts",
+        "workspace-toc.spec.ts",
+      ],
+      grep: /first usable Vault journey|@webkit-only|touch Explorer|mobile|800px boundary/,
+      use: { ...devices[device] },
+    })),
     {
       name: "webkit",
       grep: /@webkit-only/,
