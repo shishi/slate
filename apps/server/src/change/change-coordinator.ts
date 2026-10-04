@@ -65,11 +65,7 @@ import {
   UnsafeWikiTargetError,
 } from "../vault/link-maintenance";
 import { isMarkdownPath } from "../vault/markdown-path";
-import {
-  LARGE_FILE_BYTES,
-  MAX_READ_BYTES,
-  VaultReader,
-} from "../vault/vault-reader";
+import { VaultReader } from "../vault/vault-reader";
 import { VaultScanner } from "../vault/vault-scanner";
 import {
   AtomicPathChangedError,
@@ -155,6 +151,7 @@ export type SaveTextInput = AuditInput & {
 
 export type BatchSaveTextInput = AuditInput & {
   items: Array<{ path: string; baseRevision: string; content: string }>;
+  confirmationId?: string;
 };
 
 export type LinkRepairCandidates = {
@@ -187,6 +184,8 @@ export type LinkRepairPreview = {
     revision: string;
     before: string;
     after: string;
+    beforeSize: number;
+    afterSize: number;
     rewrites: LinkRewrite[];
   }>;
 };
@@ -320,6 +319,7 @@ export type BatchDuplicateItem = {
 
 export type BatchDuplicateInput = AuditInput & {
   items: BatchDuplicateItem[];
+  confirmationId?: string;
 };
 
 export type TrashEntryInput = AuditInput & {
@@ -597,6 +597,8 @@ function requestFingerprint(request: MutationRequest): string {
           ]),
         ),
       ]);
+      if (input.confirmationId)
+        fields.push(["confirmationId", "string", input.confirmationId]);
       break;
     case "discard_conflict":
     case "link_repair":
@@ -654,6 +656,8 @@ function requestFingerprint(request: MutationRequest): string {
       break;
     case "batch_duplicate":
       fields.push(["items", "string", JSON.stringify(input.items)]);
+      if (input.confirmationId)
+        fields.push(["confirmationId", "string", input.confirmationId]);
       break;
     case "trash":
       fields.push(
@@ -738,15 +742,14 @@ function validateMutationPath(path: string): string {
   return safePath;
 }
 
-function validateCopySnapshot(snapshot: readonly CopySnapshotEntry[]): number {
+function validateCopySnapshot(snapshot: readonly CopySnapshotEntry[]): void {
   if (snapshot[0]?.path !== "") throw new ChangeError("invalid_vault_path");
   const entries = new Map(snapshot.map((entry) => [entry.path, entry]));
   const paths = new Set<string>();
-  let size = 0;
   for (const entry of snapshot) {
     if (entry.path && validateMutationPath(entry.path) !== entry.path)
       throw new ChangeError("invalid_vault_path");
-    const key = entry.path.toLocaleLowerCase("en-US");
+    const key = entry.path.normalize("NFC").toLocaleLowerCase("en-US");
     const parent = dirname(entry.path) === "." ? "" : dirname(entry.path);
     if (
       paths.has(key) ||
@@ -758,7 +761,6 @@ function validateCopySnapshot(snapshot: readonly CopySnapshotEntry[]): number {
       const content = Buffer.from(entry.contentBase64, "base64");
       if (content.toString("base64") !== entry.contentBase64)
         throw new ChangeError("invalid_vault_path");
-      size += content.byteLength;
     } else if (entry.kind === "symlink") {
       const target =
         entry.targetBase64 !== undefined
@@ -772,11 +774,8 @@ function validateCopySnapshot(snapshot: readonly CopySnapshotEntry[]): number {
           target.toString("base64") !== entry.targetBase64)
       )
         throw new ChangeError("invalid_vault_path");
-      size += target.byteLength;
     }
-    if (size > MAX_READ_BYTES) throw new ChangeError("file_too_large");
   }
-  return size;
 }
 
 function assertOfflineMoveReferences(
@@ -989,6 +988,26 @@ export class ChangeCoordinator {
       expiresAtMs: number;
     }
   >();
+  private readonly saveConfirmations = new Map<
+    string,
+    {
+      actor: string;
+      client: string;
+      items: BatchSaveTextInput["items"];
+      expiresAtMs: number;
+      prepared: Awaited<ReturnType<ChangeCoordinator["prepareBatchSave"]>>;
+    }
+  >();
+  private readonly duplicateConfirmations = new Map<
+    string,
+    {
+      actor: string;
+      client: string;
+      items: BatchDuplicateItem[];
+      expiresAtMs: number;
+      revisions: string[];
+    }
+  >();
 
   constructor(options: ChangeCoordinatorOptions) {
     assertStateRootOutsideVault(options.vaultRoot, options.stateRoot);
@@ -996,7 +1015,9 @@ export class ChangeCoordinator {
     this.stateRoot = resolve(options.stateRoot);
     this.ledger = options.ledger;
     this.revisionStore = new RevisionStore(this.stateRoot);
-    this.reader = new VaultReader(this.vaultRoot);
+    this.reader = new VaultReader(this.vaultRoot, () =>
+      this.ledger.getTextReadSettings(),
+    );
     this.now = options.now ?? (() => new Date());
     this.mutationBarrier = options.mutationBarrier;
     this.createDirectoryCommitBarrier = options.createDirectoryCommitBarrier;
@@ -1267,6 +1288,9 @@ export class ChangeCoordinator {
           revision: file.revision,
           before: file.source,
           after: file.rewrittenSource,
+          beforeSize: encodeEditableText(file.source, file.format).byteLength,
+          afterSize: encodeEditableText(file.rewrittenSource, file.format)
+            .byteLength,
           rewrites: file.rewrites,
         })),
       };
@@ -1357,49 +1381,128 @@ export class ChangeCoordinator {
       const replay = this.replay(input.operationId, fingerprint);
       if (replay) return replay;
       this.assertNewOperation(input.operationId);
-      const observedAt = this.now();
-      const files: StoredBatchSave["files"] = [];
-      const warnings = new Set<string>();
-      const paths = new Set<string>();
-      if (input.items.length === 0) throw new ChangeError("invalid_vault_path");
-      for (const item of input.items) {
-        const path = validateMutationPath(item.path);
-        if (paths.has(path)) throw new ChangeError("invalid_vault_path");
-        paths.add(path);
-        const current = await this.readEditable(path);
-        if (current.revision !== item.baseRevision)
-          throw new ChangeError("revision_conflict");
-        const normalized = normalizeNewlines(
-          item.content,
-          current.format.newline,
+      let prepared: Awaited<ReturnType<ChangeCoordinator["prepareBatchSave"]>>;
+      if (input.confirmationId) {
+        const confirmation = this.saveConfirmations.get(input.confirmationId);
+        this.saveConfirmations.delete(input.confirmationId);
+        if (
+          !confirmation ||
+          confirmation.actor !== input.actor ||
+          confirmation.client !== input.client ||
+          JSON.stringify(confirmation.items) !== JSON.stringify(input.items)
+        )
+          throw new ChangeError("confirmation_invalid");
+        if (confirmation.expiresAtMs <= this.now().getTime())
+          throw new ChangeError("confirmation_expired");
+        prepared = confirmation.prepared;
+      } else prepared = await this.prepareBatchSave(input.items);
+      for (const [index, change] of prepared.changes.entries()) {
+        const format = prepared.formats[index];
+        if (!format) throw new ChangeError("unsupported_encoding");
+        await this.revisionStore.captureBytes(
+          encodeEditableText(change.before, format),
         );
-        const managed = isMarkdownPath(path)
-          ? saveMarkdown(
-              normalized,
-              current.content,
-              observedAt,
-              current.format.newline,
-            )
-          : { content: normalized };
-        if (managed.warning) warnings.add(managed.warning);
-        const beforeBytes = encodeEditableText(current.content, current.format);
-        const afterBytes = encodeEditableText(managed.content, current.format);
-        await this.revisionStore.captureBytes(beforeBytes);
-        await this.revisionStore.captureBytes(afterBytes);
-        files.push({
-          path,
-          beforeRevision: current.revision,
-          afterRevision: hashBytes(afterBytes),
-        });
+        await this.revisionStore.captureBytes(
+          encodeEditableText(change.after, format),
+        );
       }
       return this.startBatchSave(
         input,
-        files,
-        observedAt.toISOString(),
+        prepared.files,
+        prepared.observedAt,
         fingerprint,
-        [...warnings],
+        prepared.warnings,
       );
     });
+  }
+
+  async previewSaveTexts(
+    input: Omit<BatchSaveTextInput, "operationId" | "confirmationId">,
+  ) {
+    return this.runMutation(async () => {
+      const prepared = await this.prepareBatchSave(input.items);
+      const now = this.now().getTime();
+      for (const [id, value] of this.saveConfirmations)
+        if (value.expiresAtMs <= now) this.saveConfirmations.delete(id);
+      const confirmationId = randomUUID();
+      const expiresAtMs = now + 5 * 60_000;
+      this.saveConfirmations.set(confirmationId, {
+        actor: input.actor,
+        client: input.client,
+        items: input.items.map((item) => ({ ...item })),
+        prepared,
+        expiresAtMs,
+      });
+      return {
+        confirmationId,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        files: prepared.changes,
+        warnings: prepared.warnings,
+      };
+    });
+  }
+
+  private async prepareBatchSave(items: BatchSaveTextInput["items"]) {
+    const observedAt = this.now();
+    const files: StoredBatchSave["files"] = [];
+    const formats: TextFormat[] = [];
+    const changes: Array<{
+      path: string;
+      baseRevision: string;
+      revision: string;
+      before: string;
+      after: string;
+      beforeSize: number;
+      afterSize: number;
+    }> = [];
+    const warnings = new Set<string>();
+    const paths = new Set<string>();
+    if (items.length === 0) throw new ChangeError("invalid_vault_path");
+    for (const item of items) {
+      const path = validateMutationPath(item.path);
+      if (paths.has(path)) throw new ChangeError("invalid_vault_path");
+      paths.add(path);
+      const current = await this.readEditable(path);
+      if (current.revision !== item.baseRevision)
+        throw new ChangeError("revision_conflict");
+      const normalized = normalizeNewlines(
+        item.content,
+        current.format.newline,
+      );
+      const managed = isMarkdownPath(path)
+        ? saveMarkdown(
+            normalized,
+            current.content,
+            observedAt,
+            current.format.newline,
+          )
+        : { content: normalized };
+      if (managed.warning) warnings.add(managed.warning);
+      const afterBytes = encodeEditableText(managed.content, current.format);
+      formats.push(current.format);
+      files.push({
+        path,
+        beforeRevision: current.revision,
+        afterRevision: hashBytes(afterBytes),
+      });
+      changes.push({
+        path,
+        baseRevision: current.revision,
+        revision: hashBytes(afterBytes),
+        before: current.content,
+        after: managed.content,
+        beforeSize: encodeEditableText(current.content, current.format)
+          .byteLength,
+        afterSize: afterBytes.byteLength,
+      });
+    }
+    return {
+      files,
+      formats,
+      changes,
+      observedAt: observedAt.toISOString(),
+      warnings: [...warnings],
+    };
   }
 
   private async startBatchSave(
@@ -1868,7 +1971,11 @@ export class ChangeCoordinator {
     return this.revisionStore.openContent(revision);
   }
 
-  async readRevision(path: string, revision: string) {
+  async readRevision(
+    path: string,
+    revision: string,
+    maxReadBytes = this.reader.maxReadBytes,
+  ) {
     const content = await this.openRevisionContent(path, revision);
     const record = this.ledger
       .listRevisions(path)
@@ -1880,7 +1987,7 @@ export class ChangeCoordinator {
     };
     const mediaType = Bun.file(path).type || "application/octet-stream";
     try {
-      if (content.size > MAX_READ_BYTES)
+      if (content.size > Math.min(this.reader.maxReadBytes, maxReadBytes))
         return {
           ...metadata,
           kind: "binary" as const,
@@ -1908,7 +2015,9 @@ export class ChangeCoordinator {
         kind: "text" as const,
         content: decoded.text,
         warning:
-          content.size > LARGE_FILE_BYTES ? ("large_file" as const) : undefined,
+          content.size > this.reader.largeFileBytes
+            ? ("large_file" as const)
+            : undefined,
       };
     } finally {
       await content.close();
@@ -2053,6 +2162,43 @@ export class ChangeCoordinator {
 
   async duplicateEntries(input: BatchDuplicateInput): Promise<ChangeResult> {
     return this.runMutation(() => this.duplicateEntriesLocked(input));
+  }
+
+  async previewDuplicateEntries(
+    input: Omit<BatchDuplicateInput, "operationId" | "confirmationId">,
+  ) {
+    return this.runMutation(async () => {
+      const items = await this.prepareDuplicateItems(input.items);
+      const revisions: string[] = [];
+      for (const item of items) {
+        const source = await this.resolveExistingEntry(item.sourcePath);
+        revisions.push(
+          (await lstat(source)).isDirectory()
+            ? await directoryTreeRevision(source, true)
+            : await hashFileOrSymlink(source),
+        );
+      }
+      const now = this.now().getTime();
+      for (const [id, value] of this.duplicateConfirmations)
+        if (value.expiresAtMs <= now) this.duplicateConfirmations.delete(id);
+      const confirmationId = randomUUID();
+      const expiresAtMs = now + 5 * 60_000;
+      this.duplicateConfirmations.set(confirmationId, {
+        actor: input.actor,
+        client: input.client,
+        items,
+        revisions,
+        expiresAtMs,
+      });
+      return {
+        confirmationId,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        items: items.map((item, index) => ({
+          ...item,
+          baseRevision: revisions[index],
+        })),
+      };
+    });
   }
 
   async trashEntry(input: TrashEntryInput): Promise<ChangeResult> {
@@ -2553,17 +2699,19 @@ export class ChangeCoordinator {
     const extension = extname(requestedName);
     const stem = basename(requestedName, extension);
     const occupied = new Set(
-      entries.map((entry) => entry.name.toLocaleLowerCase("en-US")),
+      entries.map((entry) =>
+        entry.name.normalize("NFC").toLocaleLowerCase("en-US"),
+      ),
     );
     let destinationName = requestedName;
     if (
       input.exactPath &&
-      occupied.has(requestedName.toLocaleLowerCase("en-US"))
+      occupied.has(requestedName.normalize("NFC").toLocaleLowerCase("en-US"))
     )
       throw new ChangeError("destination_exists");
     for (
       let suffix = 2;
-      occupied.has(destinationName.toLocaleLowerCase("en-US"));
+      occupied.has(destinationName.normalize("NFC").toLocaleLowerCase("en-US"));
       suffix += 1
     ) {
       destinationName = `${stem}-${suffix}${extension}`;
@@ -2605,12 +2753,13 @@ export class ChangeCoordinator {
         const parent = parentPath
           ? await this.resolveExisting(parentPath)
           : await this.resolveVaultRoot();
-        const name = basename(path).toLocaleLowerCase("en-US");
-        const foldedPath = path.toLocaleLowerCase("en-US");
+        const name = basename(path).normalize("NFC").toLocaleLowerCase("en-US");
+        const foldedPath = path.normalize("NFC").toLocaleLowerCase("en-US");
         if (
           requested.has(foldedPath) ||
           (await readdir(parent)).some(
-            (entry) => entry.toLocaleLowerCase("en-US") === name,
+            (entry) =>
+              entry.normalize("NFC").toLocaleLowerCase("en-US") === name,
           )
         )
           throw new ChangeError("destination_exists");
@@ -4461,16 +4610,23 @@ export class ChangeCoordinator {
       ...(move.baseRevision ? { baseRevision: move.baseRevision } : {}),
     }));
     for (const [index, move] of moves.entries()) {
-      const sourceKey = move.sourcePath.toLocaleLowerCase("en-US");
-      const destinationKey = move.destinationPath.toLocaleLowerCase("en-US");
+      const sourceKey = move.sourcePath
+        .normalize("NFC")
+        .toLocaleLowerCase("en-US");
+      const destinationKey = move.destinationPath
+        .normalize("NFC")
+        .toLocaleLowerCase("en-US");
       if (sourceKey === destinationKey) {
         throw new ChangeError("invalid_vault_path");
       }
       for (const [otherIndex, other] of moves.entries()) {
         if (index === otherIndex) continue;
-        const otherSourceKey = other.sourcePath.toLocaleLowerCase("en-US");
-        const otherDestinationKey =
-          other.destinationPath.toLocaleLowerCase("en-US");
+        const otherSourceKey = other.sourcePath
+          .normalize("NFC")
+          .toLocaleLowerCase("en-US");
+        const otherDestinationKey = other.destinationPath
+          .normalize("NFC")
+          .toLocaleLowerCase("en-US");
         if (
           sourceKey === otherSourceKey ||
           destinationKey === otherDestinationKey ||
@@ -4991,28 +5147,21 @@ export class ChangeCoordinator {
     }
   }
 
-  private async duplicateEntriesLocked(
-    input: BatchDuplicateInput,
-  ): Promise<ChangeResult> {
-    const fingerprint = requestFingerprint({ kind: "batch_duplicate", input });
-    const replay = this.replay(input.operationId, fingerprint);
-    if (replay) return replay;
-    this.assertNewOperation(input.operationId);
-    if (input.items.length === 0) {
+  private async prepareDuplicateItems(requested: BatchDuplicateItem[]) {
+    if (requested.length === 0) {
       throw new ChangeError("invalid_vault_path");
     }
-    const items = input.items.map((item) => ({
+    const items = requested.map((item) => ({
       sourcePath: validateMutationPath(item.sourcePath),
       destinationPath: validateMutationPath(item.destinationPath),
     }));
-    let snapshotSize = 0;
     for (const [index, item] of items.entries()) {
       for (const [otherIndex, other] of items.entries()) {
         if (index === otherIndex) continue;
         if (
           item.sourcePath === other.sourcePath ||
-          item.destinationPath.toLocaleLowerCase("en-US") ===
-            other.destinationPath.toLocaleLowerCase("en-US") ||
+          item.destinationPath.normalize("NFC").toLocaleLowerCase("en-US") ===
+            other.destinationPath.normalize("NFC").toLocaleLowerCase("en-US") ||
           isStrictDescendant(item.sourcePath, other.sourcePath) ||
           isStrictDescendant(other.sourcePath, item.sourcePath) ||
           isStrictDescendant(item.destinationPath, other.destinationPath) ||
@@ -5021,10 +5170,8 @@ export class ChangeCoordinator {
           throw new ChangeError("invalid_vault_path");
         }
       }
-      const snapshot = input.items[index]?.snapshot;
-      if (snapshot) snapshotSize += validateCopySnapshot(snapshot);
-      if (snapshotSize > MAX_READ_BYTES)
-        throw new ChangeError("file_too_large");
+      const snapshot = requested[index]?.snapshot;
+      if (snapshot) validateCopySnapshot(snapshot);
       const source = snapshot
         ? undefined
         : await this.resolveExistingEntry(item.sourcePath);
@@ -5045,6 +5192,41 @@ export class ChangeCoordinator {
       }
       await this.resolveNewDestination(item.destinationPath);
     }
+    return items;
+  }
+
+  private async duplicateEntriesLocked(
+    input: BatchDuplicateInput,
+  ): Promise<ChangeResult> {
+    const fingerprint = requestFingerprint({ kind: "batch_duplicate", input });
+    const replay = this.replay(input.operationId, fingerprint);
+    if (replay) return replay;
+    this.assertNewOperation(input.operationId);
+    const confirmation = input.confirmationId
+      ? this.duplicateConfirmations.get(input.confirmationId)
+      : undefined;
+    if (input.confirmationId) {
+      this.duplicateConfirmations.delete(input.confirmationId);
+      if (
+        !confirmation ||
+        confirmation.actor !== input.actor ||
+        confirmation.client !== input.client ||
+        JSON.stringify(confirmation.items) !== JSON.stringify(input.items)
+      )
+        throw new ChangeError("confirmation_invalid");
+      if (confirmation.expiresAtMs <= this.now().getTime())
+        throw new ChangeError("confirmation_expired");
+    }
+    const items = await this.prepareDuplicateItems(input.items);
+    if (confirmation)
+      for (const [index, item] of items.entries()) {
+        const source = await this.resolveExistingEntry(item.sourcePath);
+        const revision = (await lstat(source)).isDirectory()
+          ? await directoryTreeRevision(source, true)
+          : await hashFileOrSymlink(source);
+        if (revision !== confirmation.revisions[index])
+          throw new ChangeError("confirmation_stale");
+      }
     const childOperationIds = items.map(
       (_, index) => `${input.operationId}:duplicate:${index}`,
     );
@@ -5089,6 +5271,7 @@ export class ChangeCoordinator {
             snapshot: input.items[index]?.snapshot,
           },
           input.operationId,
+          confirmation?.revisions[index],
         );
         completed.push(child.operationId);
         for (const warning of child.warnings) warnings.add(warning);
@@ -5145,6 +5328,7 @@ export class ChangeCoordinator {
   private async duplicateEntryLocked(
     input: DuplicateEntryInput,
     batchParentOperationId?: string,
+    expectedSourceRevision?: string,
   ): Promise<ChangeResult> {
     const fingerprint = requestFingerprint({ kind: "duplicate", input });
     const replay = this.replay(input.operationId, fingerprint);
@@ -5176,6 +5360,7 @@ export class ChangeCoordinator {
         destinationPath,
         requestFingerprint: fingerprint,
         batchParentOperationId,
+        expectedSourceRevision,
       });
     }
     if (!sourceStatus?.isFile()) {
@@ -5210,6 +5395,8 @@ export class ChangeCoordinator {
       await sourceHandle?.close().catch(() => {});
     }
     const observedAt = this.now();
+    if (expectedSourceRevision && hashBytes(raw) !== expectedSourceRevision)
+      throw new ChangeError("confirmation_stale");
     let bytes: Uint8Array<ArrayBufferLike> = raw;
     let content: string | undefined;
     let warnings: string[] = [];
@@ -5247,6 +5434,7 @@ export class ChangeCoordinator {
     destinationPath: string;
     requestFingerprint: string;
     batchParentOperationId?: string;
+    expectedSourceRevision?: string;
   }): Promise<ChangeResult> {
     const destination = await this.resolveNewDestination(
       options.destinationPath,
@@ -5280,6 +5468,7 @@ export class ChangeCoordinator {
     });
 
     let destinationOwned = false;
+    let confirmationStale = false;
     try {
       for (const entry of options.input.snapshot ?? [])
         if (entry.kind === "file")
@@ -5305,6 +5494,7 @@ export class ChangeCoordinator {
         },
         {
           snapshot: options.input.snapshot,
+          captureSourceRevision: options.expectedSourceRevision !== undefined,
           transformFile: async ({ read, relativePath: copiedPath }) => {
             if (!isMarkdownPath(copiedPath)) return undefined;
             const raw = await read();
@@ -5332,6 +5522,9 @@ export class ChangeCoordinator {
       if (actualRevision !== treeRevision) {
         throw new ChangeError("revision_conflict");
       }
+      confirmationStale =
+        options.expectedSourceRevision !== undefined &&
+        copied.sourceRevision !== options.expectedSourceRevision;
       result.revision = treeRevision;
       this.ledger.updatePendingPayload(options.input.operationId, {
         duplicateByCopy: true,
@@ -5360,7 +5553,17 @@ export class ChangeCoordinator {
       }
       return toChangeError(error);
     }
+    if (confirmationStale && options.batchParentOperationId) {
+      const parent = this.ledger.getOperation(options.batchParentOperationId);
+      const batch = parseStoredBatchDuplicate(parent?.payload.batchDuplicate);
+      if (!parent || !batch) throw new ChangeError("vault_unavailable");
+      this.ledger.updatePendingPayload(parent.operationId, {
+        ...parent.payload,
+        batchDuplicate: { ...batch, version: 1, phase: "rollback_pending" },
+      });
+    }
     this.ledger.complete(options.input.operationId, result);
+    if (confirmationStale) throw new ChangeError("confirmation_stale");
     return result;
   }
 
@@ -6323,7 +6526,8 @@ export class ChangeCoordinator {
     for (const entry of await readdir(parent)) {
       const candidate = join(parent, entry);
       if (
-        entry.toLocaleLowerCase("en-US") === name.toLocaleLowerCase("en-US") &&
+        entry.normalize("NFC").toLocaleLowerCase("en-US") ===
+          name.normalize("NFC").toLocaleLowerCase("en-US") &&
         resolve(candidate) !== resolve(allowedCollision ?? "")
       ) {
         throw new ChangeError("destination_exists");

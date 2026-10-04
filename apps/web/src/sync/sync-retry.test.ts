@@ -249,7 +249,7 @@ describe("startAutomaticSync", () => {
     await vi.advanceTimersByTimeAsync(3_000);
 
     expect(attempts).toBe(0);
-    expect(engine.state.pendingCount).toBe(1);
+    expect(engine.state.pendingCount).toBe(2);
     expect(engine.state.status).toBe("save_error");
   });
 

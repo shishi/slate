@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ja } from "../../ui/ja";
 import {
   assignHtmlHeadingIds,
+  currentPreviewHeading,
   prepareHtmlPreviewDocument,
   sanitizeHtmlPreviewDocument,
 } from "./document-outline";
@@ -111,6 +112,7 @@ export function HtmlSafePreview({
   initialScrollTop = 0,
   initialHeadingId,
   onScroll,
+  onHeadingChange,
   onOpenVaultFile,
   readText,
 }: {
@@ -119,6 +121,7 @@ export function HtmlSafePreview({
   initialScrollTop?: number;
   initialHeadingId?: string;
   onScroll?: (scrollTop: number) => void;
+  onHeadingChange?: (headingId: string | null) => void;
   onOpenVaultFile?: (path: string, headingId?: string) => void;
   readText?: (path: string) => Promise<string>;
 }) {
@@ -151,6 +154,7 @@ export function HtmlSafePreview({
   const detachScrollRef = useRef<(() => void) | null>(null);
   const initialScrollTopRef = useRef(initialScrollTop);
   const onScrollRef = useRef(onScroll);
+  const onHeadingChangeRef = useRef(onHeadingChange);
   const onOpenVaultFileRef = useRef(onOpenVaultFile);
   const initialHeadingRef = useRef({
     path,
@@ -160,6 +164,7 @@ export function HtmlSafePreview({
   const stylesReadyRef = useRef(false);
   initialScrollTopRef.current = initialScrollTop;
   onScrollRef.current = onScroll;
+  onHeadingChangeRef.current = onHeadingChange;
   onOpenVaultFileRef.current = onOpenVaultFile;
   if (
     initialHeadingRef.current.path !== path ||
@@ -248,7 +253,18 @@ export function HtmlSafePreview({
           ?.scrollIntoView({ block: "start" });
         heading.applied = true;
       }
-      const reportScroll = () => onScrollRef.current?.(frameWindow.scrollY);
+      const reportScroll = () => {
+        onScrollRef.current?.(frameWindow.scrollY);
+        onHeadingChangeRef.current?.(
+          currentPreviewHeading(
+            frameDocument.documentElement,
+            0,
+            frameWindow.scrollY > 0 &&
+              frameWindow.scrollY + frameWindow.innerHeight >=
+                frameDocument.documentElement.scrollHeight - 1,
+          ),
+        );
+      };
       frameWindow.addEventListener("scroll", reportScroll, { passive: true });
       const openLink = (event: MouseEvent) => {
         const target = event.target;

@@ -2,7 +2,7 @@
 
 import { undo } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { EditorSelection } from "@codemirror/state";
+import { EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
@@ -361,6 +361,69 @@ test("inserts a Markdown table with its dedicated shortcut", () => {
   }
 });
 
+test("navigates table cells with Tab and Shift-Tab and creates a row after its last cell", () => {
+  const source = "| A | B |\n| --- | --- |\n| first | last |";
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={source}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: EditorSelection.cursor(source.indexOf("A")) });
+  const selected = () =>
+    view.state.sliceDoc(
+      view.state.selection.main.from,
+      view.state.selection.main.to,
+    );
+
+  fireEvent.keyDown(editor, { key: "Tab" });
+  expect(selected()).toBe("B");
+  fireEvent.keyDown(editor, { key: "Tab" });
+  expect(selected()).toBe("first");
+  fireEvent.keyDown(editor, { key: "Tab", shiftKey: true });
+  expect(selected()).toBe("B");
+  expect(view.state.doc.toString()).toBe(source);
+  view.dispatch({ selection: EditorSelection.cursor(source.indexOf("last")) });
+  fireEvent.keyDown(editor, { key: "Tab" });
+  expect(view.state.doc.lines).toBe(4);
+  expect(view.state.doc.lineAt(view.state.selection.main.from).number).toBe(4);
+  expect(selected()).toBe("");
+});
+
+test("adds an undoable table row with Enter and preserves normal Enter outside the table", () => {
+  const source = "| A | B |\n| --- | --- |\n| first | last |\n\nparagraph";
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={source}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: EditorSelection.cursor(source.indexOf("first")) });
+
+  fireEvent.keyDown(editor, { key: "Enter" });
+  expect(view.state.doc.lines).toBe(6);
+  expect(view.state.doc.line(3).text).toMatch(/^\| first\s*\| last\s*\|$/);
+  expect(view.state.doc.line(4).text).toMatch(/^\|\s*\|\s*\|$/);
+  expect(view.state.doc.lineAt(view.state.selection.main.from).number).toBe(4);
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe(source);
+  view.dispatch({ selection: EditorSelection.cursor(view.state.doc.length) });
+  fireEvent.keyDown(editor, { key: "Enter" });
+  expect(view.state.doc.toString()).toBe(`${source}\n`);
+});
+
 test("inserts a completed wiki link through the dedicated shortcut", () => {
   render(
     <SourceEditor
@@ -402,6 +465,127 @@ test("inserts a completed wiki link through the dedicated shortcut", () => {
   expect(undo(view)).toBe(true);
   expect(view.state.doc.toString()).toBe("Alias");
 });
+
+test("completes cached hierarchical tags on typing without treating a heading marker as a tag", async () => {
+  const readTags = vi.fn(async () => ["project/設計"]);
+  const source = "# Heading\n\n";
+  render(
+    <SourceEditor
+      documentPath="current.md"
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={source}
+      onReadTagCandidates={readTags}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.focus();
+  view.dispatch({
+    changes: { from: source.length, insert: "#pro" },
+    selection: { anchor: source.length + 4 },
+    annotations: Transaction.userEvent.of("input.type"),
+  });
+  const option = await screen.findByRole("option", { name: "project/設計" });
+  fireEvent.mouseDown(option);
+  await waitFor(() =>
+    expect(view.state.doc.toString()).toBe(`${source}#project/設計`),
+  );
+  expect(readTags).toHaveBeenCalledOnce();
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length, insert: "# " },
+    selection: { anchor: 2 },
+    annotations: Transaction.userEvent.of("input.type"),
+  });
+  await waitFor(() =>
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument(),
+  );
+  expect(readTags).toHaveBeenCalledOnce();
+});
+
+test("completes a current unsaved heading after typing [[ and replaces the opener", async () => {
+  const source = "# Unsaved heading\n\n";
+  render(
+    <SourceEditor
+      documentPath="notes/current.md"
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={source}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "ソースエディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({
+    changes: { from: source.length, insert: "[[" },
+    selection: { anchor: source.length + 2 },
+    annotations: Transaction.userEvent.of("input.type"),
+  });
+
+  const dialog = await screen.findByRole("dialog", { name: "リンクを挿入" });
+  const target = screen.getByRole("combobox", { name: "リンク先" });
+  expect(
+    document
+      .getElementById(target.getAttribute("list") ?? "")
+      ?.querySelector('option[value="#unsaved-heading"]'),
+  ).toBeInTheDocument();
+  fireEvent.change(target, { target: { value: "#unsaved-heading" } });
+  fireEvent.submit(dialog);
+
+  expect(view.state.doc.toString()).toBe(`${source}[[#unsaved-heading]]`);
+});
+
+test.each([
+  ["notes/Target.md", "wiki", "[[notes/Target#overview]]"],
+  ["notes/Target.md", "markdown", "[Target](Target.md#overview)"],
+  ["notes/A#B.md", "wiki", "[A#B](A%23B.md#overview)"],
+] as const)(
+  "completes a %s heading through the link shortcut in %s style",
+  async (path, style, expected) => {
+    const onReadLinkSource = vi.fn().mockResolvedValue("# Overview\n");
+    render(
+      <SourceEditor
+        documentPath="notes/current.md"
+        language="markdown"
+        linkTargets={[path]}
+        onReadLinkSource={onReadLinkSource}
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        readOnly={false}
+        value=""
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    fireEvent.keyDown(editor, { ctrlKey: true, key: "k" });
+    const target = screen.getByRole("combobox", { name: "リンク先" });
+    fireEvent.change(target, { target: { value: `${path}#` } });
+    const targetList = document.getElementById(
+      target.getAttribute("list") ?? "",
+    );
+
+    await waitFor(() =>
+      expect(
+        targetList?.querySelector(`option[value="${path}#overview"]`),
+      ).toBeInTheDocument(),
+    );
+    expect(onReadLinkSource).toHaveBeenCalledWith(path);
+    fireEvent.change(target, { target: { value: `${path}#overview` } });
+    fireEvent.change(screen.getByRole("combobox", { name: "リンク形式" }), {
+      target: { value: style },
+    });
+    fireEvent.submit(screen.getByRole("dialog", { name: "リンクを挿入" }));
+
+    expect(view.state.doc.toString()).toBe(expected);
+  },
+);
 
 test("opens the link helper from the mobile editing toolbar", () => {
   render(

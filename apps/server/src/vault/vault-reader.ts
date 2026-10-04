@@ -217,7 +217,25 @@ async function readBytesForHandle(
 }
 
 export class VaultReader {
-  constructor(readonly root: string) {}
+  constructor(
+    readonly root: string,
+    private readonly textReadSettings?: () => {
+      textWarningMiB: number;
+      textMaxMiB: number;
+    },
+  ) {}
+
+  get largeFileBytes(): number {
+    return this.textReadSettings
+      ? this.textReadSettings().textWarningMiB * 1024 * 1024
+      : LARGE_FILE_BYTES;
+  }
+
+  get maxReadBytes(): number {
+    return this.textReadSettings
+      ? this.textReadSettings().textMaxMiB * 1024 * 1024
+      : MAX_READ_BYTES;
+  }
 
   async listTree(): Promise<VaultEntry[]> {
     const root = resolve(this.root);
@@ -291,7 +309,10 @@ export class VaultReader {
     return [...directories, ...files];
   }
 
-  async read(path: string): Promise<TextRead | BinaryRead | SymlinkRead> {
+  async read(
+    path: string,
+    maxReadBytes = this.maxReadBytes,
+  ): Promise<TextRead | BinaryRead | SymlinkRead> {
     const entry = await resolveVaultEntryPath(this.root, path);
     const status = await lstat(entry).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
@@ -313,7 +334,7 @@ export class VaultReader {
     }
     const file = await this.openFile(path);
     try {
-      if (file.size > MAX_READ_BYTES) {
+      if (file.size > Math.min(this.maxReadBytes, maxReadBytes)) {
         return {
           kind: "binary",
           revision: file.revision,
@@ -357,7 +378,7 @@ export class VaultReader {
         updatedAt: file.updatedAt,
         size: file.size,
         ...decoded,
-        warning: file.size > LARGE_FILE_BYTES ? "large_file" : undefined,
+        warning: file.size > this.largeFileBytes ? "large_file" : undefined,
       };
     } finally {
       await file.handle.close();

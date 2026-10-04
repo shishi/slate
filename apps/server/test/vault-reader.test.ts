@@ -139,6 +139,24 @@ describe("VaultReader", () => {
         kind: "binary",
         reason: "file_too_large",
       });
+      const configured = new VaultReader(root, () => ({
+        textWarningMiB: 20,
+        textMaxMiB: 60,
+      }));
+      const configuredLarge = await configured.read("large.txt");
+      expect({
+        kind: configuredLarge.kind,
+        warning:
+          configuredLarge.kind === "text" ? configuredLarge.warning : undefined,
+      }).toEqual({ kind: "text", warning: undefined });
+      const configuredTooLarge = await configured.read("too-large.txt");
+      expect({
+        kind: configuredTooLarge.kind,
+        warning:
+          configuredTooLarge.kind === "text"
+            ? configuredTooLarge.warning
+            : undefined,
+      }).toEqual({ kind: "text", warning: "large_file" });
     });
   });
 

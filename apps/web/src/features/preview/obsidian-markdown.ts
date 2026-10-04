@@ -710,6 +710,16 @@ function transformInlineSyntax(
     }
   }
   node.children = children;
+  if (
+    node.type === "paragraph" &&
+    children.some((child) =>
+      (child.data?.hProperties?.className as string[] | undefined)?.includes(
+        "obsidian-embed",
+      ),
+    )
+  ) {
+    node.data = { hName: "div" };
+  }
 }
 
 export function remarkObsidian(options: ObsidianMarkdownOptions) {

@@ -10,6 +10,8 @@ const serverSettings = z
   .object({
     assetDirectory: z.string().min(1),
     autoUpdateLinks: z.boolean().optional(),
+    textWarningMiB: z.number().positive().optional(),
+    textMaxMiB: z.number().positive().optional(),
   })
   .openapi("ServerSettings");
 const settingsError = z.object({ code: z.string() }).openapi("SettingsError");
@@ -127,6 +129,7 @@ export function registerSettingsRoutes(
         {
           assetDirectory: ledger.getAssetDirectory(),
           autoUpdateLinks: ledger.getAutoUpdateLinks(),
+          ...ledger.getTextReadSettings(),
         },
         200,
       );
@@ -136,8 +139,15 @@ export function registerSettingsRoutes(
   });
   app.openapi(putSettingsRoute, async (context) => {
     if (!ledger) return context.json({ code: "settings_unavailable" }, 503);
-    const { assetDirectory, autoUpdateLinks } = context.req.valid("json");
+    const { assetDirectory, autoUpdateLinks, textWarningMiB, textMaxMiB } =
+      context.req.valid("json");
     try {
+      const current = ledger.getTextReadSettings();
+      if (
+        (textWarningMiB ?? current.textWarningMiB) >
+        (textMaxMiB ?? current.textMaxMiB)
+      )
+        return context.json({ code: "invalid_text_size_limits" }, 400);
       const absolute = await resolveWriteSafePath(vaultRoot, assetDirectory);
       if (
         assetDirectory
@@ -161,11 +171,17 @@ export function registerSettingsRoutes(
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
-      ledger.setServerSettings({ assetDirectory, autoUpdateLinks });
+      ledger.setServerSettings({
+        assetDirectory,
+        autoUpdateLinks,
+        textWarningMiB,
+        textMaxMiB,
+      });
       return context.json(
         {
           assetDirectory,
           autoUpdateLinks: ledger.getAutoUpdateLinks(),
+          ...ledger.getTextReadSettings(),
         },
         200,
       );

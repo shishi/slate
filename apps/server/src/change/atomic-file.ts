@@ -590,13 +590,19 @@ export async function copyEntryDurable(
   onRootOwned: () => Promise<void> | void = () => {},
   options: {
     snapshot?: readonly CopySnapshotEntry[];
+    captureSourceRevision?: boolean;
     transformFile?: (input: {
       read: () => Promise<Uint8Array>;
       relativePath: string;
     }) => Promise<Uint8Array | undefined>;
   } = {},
-): Promise<{ treeRevision?: string; revision?: string }> {
+): Promise<{
+  treeRevision?: string;
+  revision?: string;
+  sourceRevision?: string;
+}> {
   const copiedEntries: DirectoryTreeSnapshotEntry[] = [];
+  const sourceEntries: DirectoryTreeSnapshotEntry[] = [];
   const snapshot = options.snapshot
     ? new Map(options.snapshot.map((entry) => [entry.path, entry]))
     : undefined;
@@ -612,6 +618,7 @@ export async function copyEntryDurable(
     ? snapshot.get("")?.kind === "directory"
     : (await lstat(source)).isDirectory();
   let rootRevision: string | undefined;
+  let rootSourceRevision: string | undefined;
   const copy = async (
     currentSource: string,
     currentDestination: string,
@@ -643,6 +650,11 @@ export async function copyEntryDurable(
       if (root) await onRootOwned();
       if (relativePath) copiedEntries.push([relativePath, "symlink", revision]);
       else rootRevision = revision;
+      if (options.captureSourceRevision) {
+        if (relativePath)
+          sourceEntries.push([relativePath, "symlink", revision]);
+        else rootSourceRevision = revision;
+      }
       await syncDirectory(dirname(currentDestination));
       return;
     }
@@ -652,14 +664,21 @@ export async function copyEntryDurable(
         ? undefined
         : await open(currentSource, constants.O_RDONLY | constants.O_NOFOLLOW);
       let destinationHandle: Awaited<ReturnType<typeof open>> | undefined;
+      let sourceRevision: string | undefined;
       try {
         const transformed =
           frozen?.kind === "file"
             ? Buffer.from(frozen.contentBase64, "base64")
             : sourceHandle
               ? await options.transformFile?.({
-                  read: async () =>
-                    new Uint8Array(await sourceHandle.readFile()),
+                  read: async () => {
+                    const raw = new Uint8Array(await sourceHandle.readFile());
+                    if (options.captureSourceRevision)
+                      sourceRevision = createHash("sha256")
+                        .update(raw)
+                        .digest("hex");
+                    return raw;
+                  },
                   relativePath,
                 })
               : undefined;
@@ -698,9 +717,18 @@ export async function copyEntryDurable(
           }
         }
         await destinationHandle.sync();
-        if (relativePath) {
-          copiedEntries.push([relativePath, "file", contentHash.digest("hex")]);
-        } else rootRevision = contentHash.digest("hex");
+        const revision = contentHash.digest("hex");
+        if (relativePath) copiedEntries.push([relativePath, "file", revision]);
+        else rootRevision = revision;
+        if (options.captureSourceRevision) {
+          if (relativePath)
+            sourceEntries.push([
+              relativePath,
+              "file",
+              sourceRevision ?? revision,
+            ]);
+          else rootSourceRevision = sourceRevision ?? revision;
+        }
       } finally {
         await destinationHandle?.close().catch(() => {});
         await sourceHandle?.close().catch(() => {});
@@ -712,6 +740,8 @@ export async function copyEntryDurable(
       throw new CopyEntryError();
     }
     if (relativePath) copiedEntries.push([relativePath, "directory"]);
+    if (relativePath && options.captureSourceRevision)
+      sourceEntries.push([relativePath, "directory"]);
     const stableSource = snapshot
       ? undefined
       : await openStableDirectory(currentSource);
@@ -794,8 +824,20 @@ export async function copyEntryDurable(
         treeRevision: createHash("sha256")
           .update(JSON.stringify(copiedEntries))
           .digest("hex"),
+        ...(options.captureSourceRevision
+          ? {
+              sourceRevision: createHash("sha256")
+                .update(JSON.stringify(sourceEntries))
+                .digest("hex"),
+            }
+          : {}),
       }
-    : { revision: rootRevision };
+    : {
+        revision: rootRevision,
+        ...(options.captureSourceRevision
+          ? { sourceRevision: rootSourceRevision }
+          : {}),
+      };
 }
 
 export type DirectoryTreeSnapshotEntry = readonly [

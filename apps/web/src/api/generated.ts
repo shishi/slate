@@ -444,6 +444,10 @@ export type LinkRepairPreviewResponseFilesItem = {
   revision: string;
   before: string;
   after: string;
+  /** @minimum 0 */
+  beforeSize: number;
+  /** @minimum 0 */
+  afterSize: number;
   rewrites: LinkRepairPreviewResponseFilesItemRewritesItem[];
 };
 
@@ -1005,6 +1009,10 @@ export interface ServerSettings {
   /** @minLength 1 */
   assetDirectory: string;
   autoUpdateLinks?: boolean;
+  /** @exclusiveMinimum 0 */
+  textWarningMiB?: number;
+  /** @exclusiveMinimum 0 */
+  textMaxMiB?: number;
 }
 
 export type LivenessResponseStatus =

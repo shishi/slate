@@ -25,6 +25,7 @@ import {
 } from "../../../../shared/text-codec";
 import {
   compareSearchResults,
+  extractMarkdownTags,
   MAX_SEARCH_RESULTS,
   type SearchDocument,
   type SearchResponse,
@@ -2152,7 +2153,9 @@ export function createOfflineApi(
     const snapshot = await mutationGate.runExclusive(async () => {
       const replicas = await database.getAll("replica");
       const occupied = new Set(
-        replicas.map((entry) => entry.path.toLocaleLowerCase("en-US")),
+        replicas.map((entry) =>
+          entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
+        ),
       );
       const files: NonNullable<
         NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>["files"]
@@ -2165,7 +2168,6 @@ export function createOfflineApi(
         .split("/")
         .slice(0, -1)
         .join("/");
-      let size = 0;
       for (const item of items) {
         const root = replicas.find((entry) => entry.path === item.sourcePath);
         if (
@@ -2199,11 +2201,11 @@ export function createOfflineApi(
                 !["text", "html", "binary", "other"].includes(replica.kind)))
           )
             throw new Error("offline_copy_unavailable");
-          const key = destinationPath.toLocaleLowerCase("en-US");
+          const key = destinationPath
+            .normalize("NFC")
+            .toLocaleLowerCase("en-US");
           if (occupied.has(key)) throw new Error("vault_path_already_exists");
           occupied.add(key);
-          if (size + replica.size > 50 * 1024 * 1024)
-            throw new Error("file_too_large");
           let content = metadata
             ? new Uint8Array()
             : symlink
@@ -2254,8 +2256,6 @@ export function createOfflineApi(
             }
             content = encodeEditableText(value, replica.textFormat);
           }
-          size += content.byteLength;
-          if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
           files.push({
             path: destinationPath,
             content,
@@ -2310,11 +2310,11 @@ export function createOfflineApi(
     let path = requested;
     for (
       let suffix = 2;
-      occupied.has(path.toLocaleLowerCase("en-US"));
+      occupied.has(path.normalize("NFC").toLocaleLowerCase("en-US"));
       suffix += 1
     )
       path = `${stem}-${suffix}${extension}`;
-    occupied.add(path.toLocaleLowerCase("en-US"));
+    occupied.add(path.normalize("NFC").toLocaleLowerCase("en-US"));
     return path;
   };
   const queueOfflineTrash = async (
@@ -2333,7 +2333,6 @@ export function createOfflineApi(
       .filter((intent) => intent.offline?.applied)
       .sort((left, right) => left.createdAt - right.createdAt);
     const roots: Array<{ path: string; baseRevision: string }> = [];
-    let size = 0;
     for (const root of requested) {
       const replica = replicas.find((entry) => entry.path === root.path);
       if (!replica) throw new Error("offline_trash_unavailable");
@@ -2393,16 +2392,12 @@ export function createOfflineApi(
               !["text", "html", "binary"].includes(entry.kind)))
         )
           throw new Error("offline_trash_unavailable");
-        if (size + entry.size > 50 * 1024 * 1024)
-          throw new Error("file_too_large");
         const content = symlink
           ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
           : metadata
             ? new Uint8Array()
             : await vault.read(entry.path);
         if (!content) throw new Error("offline_file_unavailable");
-        size += content.byteLength;
-        if (size > 50 * 1024 * 1024) throw new Error("file_too_large");
         items.push({
           path: entry.path,
           baseRevision: entry.path === root.path ? revision : entry.revision,
@@ -2452,6 +2447,65 @@ export function createOfflineApi(
       entries: tree.entries.filter((entry) => !paths.has(entry.path)),
     };
   };
+  // Read one durable snapshot so local drafts cannot be replaced by a remote match.
+  const readSearchDocuments = () =>
+    mutationGate.runExclusive(async () => {
+      const drafts = new Map(
+        (await database.getAll("drafts")).map((draft) => [draft.path, draft]),
+      );
+      const pending = new Map(
+        (await database.getAll("pendingOperations"))
+          .sort((a, b) => a.createdAt - b.createdAt)
+          .map((operation) => [operation.path, operation]),
+      );
+      const conflicts = new Map(
+        (await database.getAll("conflicts"))
+          .sort((a, b) => a.createdAt - b.createdAt)
+          .map((conflict) => [conflict.path, conflict]),
+      );
+      const replica = new Map(
+        (await database.getAll("replica"))
+          .filter((entry) => entry.entryType === "file")
+          .map((entry) => [entry.path, entry]),
+      );
+      const documents: SearchDocument[] = [];
+      for (const path of new Set([
+        ...replica.keys(),
+        ...drafts.keys(),
+        ...pending.keys(),
+        ...conflicts.keys(),
+      ])) {
+        const entry = replica.get(path);
+        const draft = drafts.get(path);
+        const operation = pending.get(path);
+        const conflict = conflicts.get(path);
+        const cached =
+          entry &&
+          !entry.onlineOnly &&
+          (entry.kind === "text" || entry.kind === "html")
+            ? await vault.read(path)
+            : undefined;
+        const content =
+          draft && (!operation || draft.updatedAt >= operation.createdAt)
+            ? draft.content
+            : (operation?.content ??
+              conflict?.localValue ??
+              (cached ? decoder.decode(cached) : undefined));
+        documents.push({
+          path,
+          content,
+          updatedAt: entry?.updatedAt,
+          ...(conflict
+            ? { local: "conflict" as const }
+            : draft
+              ? { local: "draft" as const }
+              : operation
+                ? { local: "pending" as const }
+                : {}),
+        });
+      }
+      return documents;
+    });
   return {
     ...remote,
     recoverOfflineMoves: async (destinationPath) => {
@@ -2514,6 +2568,14 @@ export function createOfflineApi(
                 key: "autoUpdateLinks",
                 value: settings.autoUpdateLinks ?? true,
               });
+              await transaction.store.put({
+                key: "textWarningMiB",
+                value: settings.textWarningMiB ?? 10,
+              });
+              await transaction.store.put({
+                key: "textMaxMiB",
+                value: settings.textMaxMiB ?? 50,
+              });
               await transaction.done;
               return settings;
             });
@@ -2522,10 +2584,15 @@ export function createOfflineApi(
             const cached = await database.get("settings", "assetDirectory");
             if (cached?.key === "assetDirectory") {
               const mode = await database.get("settings", "autoUpdateLinks");
+              const warning = await database.get("settings", "textWarningMiB");
+              const maximum = await database.get("settings", "textMaxMiB");
               return {
                 assetDirectory: cached.value,
                 autoUpdateLinks:
                   mode?.key === "autoUpdateLinks" ? mode.value : true,
+                textWarningMiB:
+                  warning?.key === "textWarningMiB" ? warning.value : 10,
+                textMaxMiB: maximum?.key === "textMaxMiB" ? maximum.value : 50,
               };
             }
             throw error;
@@ -2545,6 +2612,14 @@ export function createOfflineApi(
             await transaction.store.put({
               key: "autoUpdateLinks",
               value: settings.autoUpdateLinks ?? true,
+            });
+            await transaction.store.put({
+              key: "textWarningMiB",
+              value: settings.textWarningMiB ?? 10,
+            });
+            await transaction.store.put({
+              key: "textMaxMiB",
+              value: settings.textMaxMiB ?? 50,
             });
             await transaction.done;
             return settings;
@@ -2623,65 +2698,16 @@ export function createOfflineApi(
           });
         }
       : undefined,
+    listTags: async () =>
+      [
+        ...new Set(
+          (await readSearchDocuments()).flatMap((document) =>
+            extractMarkdownTags(document.path, document.content ?? ""),
+          ),
+        ),
+      ].sort(),
     search: async (query, options): Promise<SearchResponse> => {
-      // Read one durable snapshot so local drafts cannot be replaced by a remote match.
-      const documents = await mutationGate.runExclusive(async () => {
-        const drafts = new Map(
-          (await database.getAll("drafts")).map((draft) => [draft.path, draft]),
-        );
-        const pending = new Map(
-          (await database.getAll("pendingOperations"))
-            .sort((a, b) => a.createdAt - b.createdAt)
-            .map((operation) => [operation.path, operation]),
-        );
-        const conflicts = new Map(
-          (await database.getAll("conflicts"))
-            .sort((a, b) => a.createdAt - b.createdAt)
-            .map((conflict) => [conflict.path, conflict]),
-        );
-        const replica = new Map(
-          (await database.getAll("replica"))
-            .filter((entry) => entry.entryType === "file")
-            .map((entry) => [entry.path, entry]),
-        );
-        const documents: SearchDocument[] = [];
-        for (const path of new Set([
-          ...replica.keys(),
-          ...drafts.keys(),
-          ...pending.keys(),
-          ...conflicts.keys(),
-        ])) {
-          const entry = replica.get(path);
-          const draft = drafts.get(path);
-          const operation = pending.get(path);
-          const conflict = conflicts.get(path);
-          const cached =
-            entry &&
-            !entry.onlineOnly &&
-            (entry.kind === "text" || entry.kind === "html")
-              ? await vault.read(path)
-              : undefined;
-          const content =
-            draft && (!operation || draft.updatedAt >= operation.createdAt)
-              ? draft.content
-              : (operation?.content ??
-                conflict?.localValue ??
-                (cached ? decoder.decode(cached) : undefined));
-          documents.push({
-            path,
-            content,
-            updatedAt: entry?.updatedAt,
-            ...(conflict
-              ? { local: "conflict" as const }
-              : draft
-                ? { local: "draft" as const }
-                : operation
-                  ? { local: "pending" as const }
-                  : {}),
-          });
-        }
-        return documents;
-      });
+      const documents = await readSearchDocuments();
       const local = searchVault(documents, query, options);
       let result: SearchResponse;
       try {
@@ -2864,12 +2890,10 @@ export function createOfflineApi(
       ? async (request) => {
           await reconcileMutationIntents();
           if (typeof navigator !== "undefined" && navigator.onLine === false) {
-            if (request.content.size > 50 * 1024 * 1024)
-              throw new Error("file_too_large");
             const content = new Uint8Array(await request.content.arrayBuffer());
             const occupied = new Set(
               (await database.getAll("replica")).map((entry) =>
-                entry.path.toLocaleLowerCase("en-US"),
+                entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
               ),
             );
             const path = availableUploadPath(request.path, occupied);
@@ -2896,14 +2920,9 @@ export function createOfflineApi(
       ? async (request) => {
           await reconcileMutationIntents();
           if (typeof navigator !== "undefined" && navigator.onLine === false) {
-            if (
-              request.files.reduce((size, file) => size + file.size, 0) >
-              50 * 1024 * 1024
-            )
-              throw new Error("file_too_large");
             const occupied = new Set(
               (await database.getAll("replica")).map((entry) =>
-                entry.path.toLocaleLowerCase("en-US"),
+                entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
               ),
             );
             const files = await Promise.all(

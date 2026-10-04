@@ -305,6 +305,18 @@ export class Ledger {
                 "ALTER TABLE operations ADD COLUMN request_fingerprint TEXT",
               );
             }
+            const settingsColumns = database
+              .query<{ name: string }, []>("PRAGMA table_info(asset_settings)")
+              .all();
+            for (const [name, defaultValue] of [
+              ["text_warning_mib", 10],
+              ["text_max_mib", 50],
+            ] as const) {
+              if (!settingsColumns.some((column) => column.name === name))
+                database.exec(
+                  `ALTER TABLE asset_settings ADD COLUMN ${name} REAL NOT NULL DEFAULT ${defaultValue}`,
+                );
+            }
             database.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION}`);
           })
           .immediate();
@@ -656,12 +668,26 @@ export class Ledger {
     return settings.auto_update_links === 1;
   }
 
+  getTextReadSettings(): { textWarningMiB: number; textMaxMiB: number } {
+    const settings = this.database
+      .query<{ textWarningMiB: number; textMaxMiB: number }, []>(
+        "SELECT text_warning_mib AS textWarningMiB, text_max_mib AS textMaxMiB FROM asset_settings WHERE id = 1",
+      )
+      .get();
+    if (!settings) throw new Error("asset_settings_unavailable");
+    return settings;
+  }
+
   setServerSettings({
     assetDirectory,
     autoUpdateLinks,
+    textWarningMiB,
+    textMaxMiB,
   }: {
     assetDirectory: string;
     autoUpdateLinks?: boolean;
+    textWarningMiB?: number;
+    textMaxMiB?: number;
   }): void {
     this.transaction(() => {
       this.database
@@ -674,6 +700,14 @@ export class Ledger {
         this.database
           .query("UPDATE link_settings SET auto_update_links = ? WHERE id = 1")
           .run(autoUpdateLinks ? 1 : 0);
+      if (textWarningMiB !== undefined)
+        this.database
+          .query("UPDATE asset_settings SET text_warning_mib = ? WHERE id = 1")
+          .run(textWarningMiB);
+      if (textMaxMiB !== undefined)
+        this.database
+          .query("UPDATE asset_settings SET text_max_mib = ? WHERE id = 1")
+          .run(textMaxMiB);
     });
   }
 

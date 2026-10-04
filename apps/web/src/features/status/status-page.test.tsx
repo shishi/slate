@@ -194,7 +194,7 @@ describe("StatusPage", () => {
     )
       .getByText("attachments")
       .closest("li");
-    expect(attachments).toHaveTextContent("オフラインでも1ファイル最大50 MiB");
+    expect(attachments).toHaveTextContent("オフラインでも端末の保存容量内");
 
     const fileUndo = within(
       screen.getByRole("region", { name: /Available with limitations$/ }),

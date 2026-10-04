@@ -17,6 +17,25 @@ export type DocumentHeading = {
   label: string;
 };
 
+export function currentPreviewHeading(
+  container: Element,
+  viewportTop: number,
+  atEnd = false,
+): string | null {
+  const headings = [
+    ...container.querySelectorAll<HTMLElement>(
+      "h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]",
+    ),
+  ].filter((heading) => !heading.closest(".obsidian-embed"));
+  let current = headings[0]?.id ?? null;
+  if (atEnd) return headings.at(-1)?.id ?? null;
+  for (const heading of headings) {
+    if (heading.getBoundingClientRect().top > viewportTop + 1) break;
+    current = heading.id;
+  }
+  return current;
+}
+
 export const htmlPreviewForbiddenTags = [
   "script",
   "style",

@@ -112,6 +112,8 @@ describe("Ledger", () => {
           created_at TEXT NOT NULL,
           completed_at TEXT
         );
+        CREATE TABLE asset_settings (id INTEGER PRIMARY KEY, asset_directory TEXT NOT NULL);
+        INSERT INTO asset_settings VALUES (1, 'existing-assets');
       `);
       legacy
         .query(`INSERT INTO operations (
@@ -134,6 +136,11 @@ describe("Ledger", () => {
     let ledger: Ledger | undefined;
     try {
       ledger = Ledger.open(databasePath);
+      expect(ledger.getAssetDirectory()).toBe("existing-assets");
+      expect(ledger.getTextReadSettings()).toEqual({
+        textWarningMiB: 10,
+        textMaxMiB: 50,
+      });
       expect(ledger.getOperation("legacy-completed")).toMatchObject({
         state: "completed",
         requestFingerprint: undefined,

@@ -71,7 +71,9 @@ import {
   RevisionHistoryPane,
 } from "./features/history/revision-history-pane";
 import {
+  currentPreviewHeading,
   htmlOutline,
+  markdownHeadingIdsByOffset,
   markdownOutline,
 } from "./features/preview/document-outline";
 import { HtmlRunDialog } from "./features/preview/html-run-dialog";
@@ -158,6 +160,7 @@ export type BrowserApi = {
     paths: string[],
   ) => Promise<OperationResult>;
   search?: (query: string, options?: SearchOptions) => Promise<SearchResponse>;
+  listTags?: () => Promise<readonly string[]>;
   previewTimestampRepair?: (
     request: TimestampRepairPreviewRequest,
   ) => Promise<TimestampRepairPreviewResponse>;
@@ -252,6 +255,7 @@ type OpenDocument = {
   value: string;
   revision: string;
   readOnly: boolean;
+  largeFileWarning?: boolean;
   mediaType?: string;
   size?: number;
   updatedAt?: string;
@@ -437,13 +441,16 @@ function copyDestinationPath(
 ): string {
   const name = pathBasename(sourcePath);
   const occupied = new Set(
-    entries.map((entry) => entry.path.toLocaleLowerCase("en-US")),
+    entries.map((entry) =>
+      entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
+    ),
   );
   for (const path of reservedPaths) {
-    occupied.add(path.toLocaleLowerCase("en-US"));
+    occupied.add(path.normalize("NFC").toLocaleLowerCase("en-US"));
   }
   const direct = inDirectory(parentPath, name);
-  if (!occupied.has(direct.toLocaleLowerCase("en-US"))) return direct;
+  if (!occupied.has(direct.normalize("NFC").toLocaleLowerCase("en-US")))
+    return direct;
 
   const source = entries.find((entry) => entry.path === sourcePath);
   const dot = source?.type === "file" ? name.lastIndexOf(".") : -1;
@@ -455,7 +462,8 @@ function copyDestinationPath(
       parentPath,
       `${stem}${copySuffix}${extension}`,
     );
-    if (!occupied.has(candidate.toLocaleLowerCase("en-US"))) return candidate;
+    if (!occupied.has(candidate.normalize("NFC").toLocaleLowerCase("en-US")))
+      return candidate;
   }
 }
 
@@ -604,9 +612,10 @@ function toOpenDocument(
       value: file.content,
       revision: file.revision,
       readOnly: false,
+      size: file.size,
+      largeFileWarning: file.warning === "large_file",
       queuedOperationId: file.queuedOperationId,
       baselineValue: file.baselineValue,
-      warning: file.warning === "large_file" ? ja.app.largeFile : undefined,
     };
   }
   return {
@@ -694,6 +703,29 @@ export function App({
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [textSizeLimits, setTextSizeLimits] = useState({
+    textWarningMiB: 10,
+    textMaxMiB: 50,
+  });
+  const [textSizeLimitsKnown, setTextSizeLimitsKnown] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void api
+      .getSettings?.()
+      .then((settings) => {
+        if (active) {
+          setTextSizeLimits({
+            textWarningMiB: settings.textWarningMiB ?? 10,
+            textMaxMiB: settings.textMaxMiB ?? 50,
+          });
+          setTextSizeLimitsKnown(true);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [api]);
   const [activityOpen, setActivityOpen] = useState(false);
   const [htmlRun, setHtmlRun] = useState<{
     path: string;
@@ -768,6 +800,13 @@ export function App({
   const selectionRequestRef = useRef(0);
   const documentGenerationRef = useRef(0);
   const currentDocumentRef = useRef<OpenDocument | null>(null);
+  const [confirmedLargeTextPath, setConfirmedLargeTextPath] = useState<
+    string | null
+  >(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: switching files requires a fresh large-text confirmation.
+  useEffect(() => {
+    setConfirmedLargeTextPath(null);
+  }, [document?.path]);
   const ownershipRef = useRef<DocumentOwnership | null>(null);
   const protectionAvailable = editingProtectionAvailable();
   const [ownershipState, setOwnershipState] = useState<{
@@ -780,18 +819,27 @@ export function App({
       ownershipRef.current?.path === currentDocumentRef.current?.path &&
         ownershipRef.current?.canSave,
     );
+  const canEditText = (current: OpenDocument | null) =>
+    !current ||
+    current.readOnly ||
+    ((current.size ?? 0) <= textSizeLimits.textMaxMiB * 1024 * 1024 &&
+      (((current.size ?? 0) <= textSizeLimits.textWarningMiB * 1024 * 1024 &&
+        (textSizeLimitsKnown || !current.largeFileWarning)) ||
+        current.path === confirmedLargeTextPath));
   const canEditDocument = () =>
-    !protectionAvailable ||
-    Boolean(
-      ownershipRef.current?.path === currentDocumentRef.current?.path &&
-        ownershipRef.current?.canEdit,
-    );
+    canEditText(currentDocumentRef.current) &&
+    (!protectionAvailable ||
+      Boolean(
+        ownershipRef.current?.path === currentDocumentRef.current?.path &&
+          ownershipRef.current?.canEdit,
+      ));
   const ownsDocumentRef = useRef(ownsDocument);
   const canEditDocumentRef = useRef(canEditDocument);
   ownsDocumentRef.current = ownsDocument;
   canEditDocumentRef.current = canEditDocument;
   const documentEditable =
     !deletedRecoveryBusy &&
+    canEditText(document) &&
     (!protectionAvailable ||
       Boolean(
         ownershipRef.current?.path === document?.path &&
@@ -892,10 +940,16 @@ export function App({
 
   useEffect(() => {
     const visiblePaths = new Set(
-      tree.entries.map((entry) => entry.path.toLocaleLowerCase("en-US")),
+      tree.entries.map((entry) =>
+        entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
+      ),
     );
     for (const reservedPath of copyReservationsRef.current) {
-      if (visiblePaths.has(reservedPath.toLocaleLowerCase("en-US"))) {
+      if (
+        visiblePaths.has(
+          reservedPath.normalize("NFC").toLocaleLowerCase("en-US"),
+        )
+      ) {
         copyReservationsRef.current.delete(reservedPath);
       }
     }
@@ -1200,6 +1254,7 @@ export function App({
     enabled: Boolean(
       document &&
         !document.readOnly &&
+        canEditText(document) &&
         ownsDocument() &&
         !fileLoading &&
         !deletedRecoveryBusy &&
@@ -2819,8 +2874,8 @@ export function App({
       items.some(({ destinationPath }) =>
         tree.entries.some(
           (entry) =>
-            entry.path.toLocaleLowerCase("en-US") ===
-            destinationPath.toLocaleLowerCase("en-US"),
+            entry.path.normalize("NFC").toLocaleLowerCase("en-US") ===
+            destinationPath.normalize("NFC").toLocaleLowerCase("en-US"),
         ),
       )
     ) {
@@ -3140,7 +3195,7 @@ export function App({
               );
             const normalizedDestinations = new Set(
               destinations.map(({ destinationPath }) =>
-                destinationPath.toLocaleLowerCase("en-US"),
+                destinationPath.normalize("NFC").toLocaleLowerCase("en-US"),
               ),
             );
             if (normalizedDestinations.size !== destinations.length) {
@@ -3148,11 +3203,15 @@ export function App({
               return;
             }
             const occupiedPaths = new Set(
-              tree.entries.map(({ path }) => path.toLocaleLowerCase("en-US")),
+              tree.entries.map(({ path }) =>
+                path.normalize("NFC").toLocaleLowerCase("en-US"),
+              ),
             );
             const occupiedDestination = destinations.find(
               ({ destinationPath }) =>
-                occupiedPaths.has(destinationPath.toLocaleLowerCase("en-US")),
+                occupiedPaths.has(
+                  destinationPath.normalize("NFC").toLocaleLowerCase("en-US"),
+                ),
             );
             if (occupiedDestination) {
               setError(
@@ -3467,6 +3526,26 @@ export function App({
       const operationMessage =
         operationCode ??
         (operationError instanceof Error ? operationError.message : undefined);
+      if (
+        operationMessage === "invalid_vault_path" ||
+        operationMessage === "destination_exists"
+      ) {
+        const portablePath = operationPath
+          .split("/")
+          .map(safeAttachmentName)
+          .join("/");
+        const suggestion = copyDestinationPath(
+          portablePath,
+          pathParent(portablePath),
+          tree.entries,
+        );
+        setError(
+          operationMessage === "destination_exists"
+            ? ja.app.occupiedPathSuggestion(suggestion)
+            : ja.app.invalidPathSuggestion(suggestion),
+        );
+        return;
+      }
       if (
         (operation.kind === "move" || operation.kind === "batch_move") &&
         (operationCode === "confirmation_expired" ||
@@ -3789,7 +3868,11 @@ export function App({
     if (documentViewMode === "source") return;
     const target = [
       ...(markdownPreviewRef.current?.querySelectorAll("[id]") ?? []),
-    ].find((element) => element.id === pendingTocNavigation.id);
+    ].find(
+      (element) =>
+        element.id === pendingTocNavigation.id &&
+        !element.closest(".obsidian-embed"),
+    );
     target?.scrollIntoView({ block: "start" });
     setPendingTocNavigation(null);
   }, [
@@ -4344,6 +4427,10 @@ export function App({
       linkTargets={tree.entries
         .filter((entry) => entry.type === "file")
         .map((entry) => entry.path)}
+      onReadTagCandidates={api.listTags}
+      onReadLinkSource={async (path) =>
+        (await api.readFile(path)).content ?? ""
+      }
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
       onAttachmentError={() => setError(ja.app.attachmentFailed)}
@@ -4353,6 +4440,16 @@ export function App({
           setWorkspaceScroll(current, document.path, "source", scrollTop),
         );
         if (origin === "restore") return;
+        if (documentLanguage === "markdown") {
+          let id: string | null = null;
+          for (const [offset, headingId] of markdownHeadingIdsByOffset(
+            document.value,
+          )) {
+            if (offset > sourceOffset) break;
+            id = headingId;
+          }
+          setActiveHeading(id ? { id, sessionId: document.sessionId } : null);
+        }
         if (
           documentLanguage !== "markdown" ||
           documentViewMode !== "split" ||
@@ -4526,6 +4623,10 @@ export function App({
       {settingsOpen ? (
         <AssetSettings
           api={api}
+          onTextSizeChange={(limits) => {
+            setTextSizeLimits(limits);
+            setTextSizeLimitsKnown(true);
+          }}
           layout={layoutState}
           onLayoutChange={(next) => {
             setLayoutState(next);
@@ -5152,7 +5253,7 @@ export function App({
           {document && !document.readOnly ? (
             protectionAvailable ? (
               <div role="status">
-                {!documentEditable ? (
+                {ownershipState.state !== "editing" ? (
                   <p>
                     {ownershipState.state === "transferring"
                       ? ja.app.ownershipHandingOver
@@ -5176,6 +5277,27 @@ export function App({
             )
           ) : null}
           {document?.warning ? <p role="status">{document.warning}</p> : null}
+          {document &&
+          !document.readOnly &&
+          (document.size ?? 0) > textSizeLimits.textMaxMiB * 1024 * 1024 ? (
+            <p role="status">{ja.app.readOnlyLarge}</p>
+          ) : document &&
+            !document.readOnly &&
+            ((document.size ?? 0) >
+              textSizeLimits.textWarningMiB * 1024 * 1024 ||
+              (!textSizeLimitsKnown && document.largeFileWarning)) ? (
+            <>
+              <p role="status">{ja.app.largeFile}</p>
+              {document.path !== confirmedLargeTextPath ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmedLargeTextPath(document.path)}
+                >
+                  {ja.app.editLargeText}
+                </button>
+              ) : null}
+            </>
+          ) : null}
           {(autosave.status === "conflict" || syncConflict) && document ? (
             <section
               aria-labelledby="conflict-resolution-title"
@@ -5385,6 +5507,17 @@ export function App({
                   className="document-preview-pane"
                   onScroll={(event) => {
                     if (documentLanguage !== "markdown") return;
+                    const id = currentPreviewHeading(
+                      event.currentTarget,
+                      event.currentTarget.getBoundingClientRect().top,
+                      event.currentTarget.scrollTop > 0 &&
+                        event.currentTarget.scrollTop +
+                          event.currentTarget.clientHeight >=
+                          event.currentTarget.scrollHeight - 1,
+                    );
+                    setActiveHeading(
+                      id ? { id, sessionId: document.sessionId } : null,
+                    );
                     const scrollTop = event.currentTarget.scrollTop;
                     setWorkspace((current) =>
                       setWorkspaceScroll(
@@ -5429,6 +5562,7 @@ export function App({
                 >
                   {documentLanguage === "markdown" ? (
                     <MarkdownPreview
+                      readText={readPreviewText}
                       availablePaths={tree.entries
                         .filter((entry) => entry.type === "file")
                         .map((entry) => entry.path)}
@@ -5444,6 +5578,11 @@ export function App({
                     />
                   ) : (
                     <HtmlSafePreview
+                      onHeadingChange={(id) =>
+                        setActiveHeading(
+                          id ? { id, sessionId: document.sessionId } : null,
+                        )
+                      }
                       initialHeadingId={
                         pendingTocNavigation?.sessionId === document.sessionId
                           ? pendingTocNavigation.id

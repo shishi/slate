@@ -1,10 +1,15 @@
+import { autocompletion } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { css } from "@codemirror/lang-css";
 import { html } from "@codemirror/lang-html";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { markdown } from "@codemirror/lang-markdown";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import {
+  HighlightStyle,
+  syntaxHighlighting,
+  syntaxTree,
+} from "@codemirror/language";
 import { diff } from "@codemirror/merge";
 import {
   Compartment,
@@ -19,8 +24,23 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  extractMarkdownTags,
+  MAX_SEARCH_RESULTS,
+} from "../../../../../shared/vault-search";
 import { ja } from "../../ui/ja";
+import {
+  type DocumentHeading,
+  markdownOutline,
+} from "../preview/document-outline";
 import {
   applyMarkdownEdit,
   type MarkdownEditCommand,
@@ -80,6 +100,8 @@ export type SourceEditorProps = {
   onAttachFiles?: (files: File[]) => Promise<string>;
   onAttachmentError?: () => void;
   linkTargets?: readonly string[];
+  onReadLinkSource?: (path: string) => Promise<string>;
+  onReadTagCandidates?: () => Promise<readonly string[]>;
 };
 
 type MarkdownLinkDraft = {
@@ -208,11 +230,17 @@ export function SourceEditor({
   onAttachFiles,
   onAttachmentError,
   linkTargets = [],
+  onReadLinkSource,
+  onReadTagCandidates,
 }: SourceEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const linkTargetListId = useId();
   const [linkDraft, setLinkDraft] = useState<MarkdownLinkDraft | null>(null);
+  const [fileLinkHeadings, setFileLinkHeadings] = useState<{
+    path: string;
+    headings: DocumentHeading[];
+  } | null>(null);
   const linkSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const focusLinkTarget = useCallback((input: HTMLInputElement | null) => {
     input?.focus();
@@ -239,9 +267,13 @@ export function SourceEditor({
   const onUserScrollIntentRef = useRef(onUserScrollIntent);
   const onAttachFilesRef = useRef(onAttachFiles);
   const onAttachmentErrorRef = useRef(onAttachmentError);
+  const onReadLinkSourceRef = useRef(onReadLinkSource);
+  const onReadTagCandidatesRef = useRef(onReadTagCandidates);
+  const tagCandidatesRef = useRef<Promise<readonly string[]> | null>(null);
   const cancelInitialScrollRef = useRef<() => void>(() => undefined);
   const applyingExternalRef = useRef(false);
   const documentKeyRef = useRef(documentKey);
+  const documentPathRef = useRef(documentPath);
   const languageCompartmentRef = useRef(new Compartment());
   const readOnlyCompartmentRef = useRef(new Compartment());
   const displayCompartmentRef = useRef(new Compartment());
@@ -254,6 +286,9 @@ export function SourceEditor({
   onUserScrollIntentRef.current = onUserScrollIntent;
   onAttachFilesRef.current = onAttachFiles;
   onAttachmentErrorRef.current = onAttachmentError;
+  onReadLinkSourceRef.current = onReadLinkSource;
+  onReadTagCandidatesRef.current = onReadTagCandidates;
+  documentPathRef.current = documentPath;
 
   openLinkDialogRef.current = () => {
     const view = viewRef.current;
@@ -272,10 +307,67 @@ export function SourceEditor({
     });
     return true;
   };
+  const linkDialogOpen = linkDraft !== null;
+  const currentLinkHeadings = useMemo(
+    () =>
+      linkDialogOpen
+        ? markdownOutline(viewRef.current?.state.doc.toString() ?? value)
+        : [],
+    [linkDialogOpen, value],
+  );
+  // Match a complete filename first: a literal # in a filename is not a heading.
+  const linkHeadingPath =
+    linkDraft && !linkTargets.includes(linkDraft.target)
+      ? (linkTargets.find(
+          (path) =>
+            /\.(?:md|markdown)$/i.test(path) &&
+            linkDraft.target.startsWith(`${path}#`),
+        ) ?? null)
+      : null;
+  useEffect(() => {
+    const readSource = onReadLinkSourceRef.current;
+    if (!linkHeadingPath || linkHeadingPath === documentPath || !readSource) {
+      setFileLinkHeadings(null);
+      return;
+    }
+    let active = true;
+    setFileLinkHeadings(null);
+    void readSource(linkHeadingPath)
+      .then((source) => {
+        if (active)
+          setFileLinkHeadings({
+            path: linkHeadingPath,
+            headings: markdownOutline(source),
+          });
+      })
+      .catch(() => {
+        if (active) setFileLinkHeadings(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [linkHeadingPath, documentPath]);
+  const headingSuggestions = linkHeadingPath
+    ? (linkHeadingPath === documentPath
+        ? currentLinkHeadings
+        : fileLinkHeadings?.path === linkHeadingPath
+          ? fileLinkHeadings.headings
+          : []
+      ).map((heading) => ({
+        target: `${linkHeadingPath}#${heading.id}`,
+        label: heading.label,
+      }))
+    : currentLinkHeadings.map((heading) => ({
+        target: `#${heading.id}`,
+        label: heading.label,
+      }));
   const linkSuggestions = linkDraft
-    ? linkTargets
-        .filter((target) =>
-          target
+    ? [
+        ...headingSuggestions,
+        ...linkTargets.map((target) => ({ target, label: target })),
+      ]
+        .filter(({ target, label }) =>
+          `${target} ${label}`
             .toLocaleLowerCase("en-US")
             .includes(linkDraft.target.toLocaleLowerCase("en-US")),
         )
@@ -332,6 +424,67 @@ export function SourceEditor({
         highlightActiveLine(),
         syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
+        EditorView.theme({}, { dark: true }),
+        autocompletion({
+          override: [
+            async (context) => {
+              if (languageRef.current !== "markdown" || context.state.readOnly)
+                return null;
+              const token = context.matchBefore(/#[\p{Letter}\p{Number}_/-]+/u);
+              if (
+                !token ||
+                /[\p{Letter}\p{Number}_/\\-]/u.test(
+                  context.state.sliceDoc(
+                    Math.max(0, token.from - 1),
+                    token.from,
+                  ),
+                )
+              )
+                return null;
+              for (
+                let node: ReturnType<typeof syntaxTree>["topNode"] | null =
+                  syntaxTree(context.state).resolveInner(context.pos - 1, -1);
+                node;
+                node = node.parent
+              ) {
+                if (
+                  /^(?:FencedCode|CodeBlock|InlineCode|Link|Image|URL|HTMLBlock|HTMLTag)$/.test(
+                    node.name,
+                  )
+                )
+                  return null;
+              }
+              tagCandidatesRef.current ??= Promise.resolve(
+                onReadTagCandidatesRef.current?.() ?? [],
+              ).catch(() => []);
+              const known = await tagCandidatesRef.current;
+              const local = extractMarkdownTags(
+                documentPathRef.current ?? "current.md",
+                context.state.doc.toString(),
+              );
+              const prefix = token.text
+                .slice(1)
+                .normalize("NFC")
+                .toLocaleLowerCase("en-US");
+              const candidates = [...new Set([...known, ...local])]
+                .filter((tag) =>
+                  tag
+                    .normalize("NFC")
+                    .toLocaleLowerCase("en-US")
+                    .startsWith(prefix),
+                )
+                .sort()
+                .slice(0, MAX_SEARCH_RESULTS);
+              return {
+                from: token.from + 1,
+                options: candidates.map((label) => ({
+                  label,
+                  type: "keyword",
+                })),
+              };
+            },
+          ],
+        }),
         keymap.of([
           {
             key: "Mod-b",
@@ -366,6 +519,24 @@ export function SourceEditor({
           {
             key: "Mod-k",
             run: () => openLinkDialogRef.current(),
+          },
+          {
+            key: "Tab",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownTableCommand(view, "table-cell-next"),
+          },
+          {
+            key: "Shift-Tab",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownTableCommand(view, "table-cell-previous"),
+          },
+          {
+            key: "Enter",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              applyMarkdownTableCommand(view, "table-row-after"),
           },
           ...defaultKeymap,
           ...historyKeymap,
@@ -446,6 +617,24 @@ export function SourceEditor({
           }
           if (update.docChanged && !applyingExternalRef.current) {
             onChangeRef.current(update.state.doc.toString());
+            const cursor = update.state.selection.main;
+            if (
+              languageRef.current === "markdown" &&
+              !update.state.readOnly &&
+              cursor.empty &&
+              cursor.from >= 2 &&
+              update.transactions.some((transaction) =>
+                transaction.isUserEvent("input.type"),
+              ) &&
+              update.state.doc.sliceString(cursor.from - 2, cursor.from) ===
+                "[["
+            ) {
+              linkSelectionRef.current = {
+                from: cursor.from - 2,
+                to: cursor.from,
+              };
+              setLinkDraft({ style: "wiki", target: "", label: "" });
+            }
           }
         }),
         EditorView.domEventHandlers({
@@ -790,7 +979,13 @@ export function SourceEditor({
               {
                 ...linkDraft,
                 documentPath,
-                vaultTarget: linkTargets.includes(linkDraft.target),
+                target: linkHeadingPath ?? linkDraft.target,
+                heading: linkHeadingPath
+                  ? linkDraft.target.slice(linkHeadingPath.length + 1)
+                  : undefined,
+                vaultTarget:
+                  Boolean(linkHeadingPath) ||
+                  linkTargets.includes(linkDraft.target),
               },
             );
             if (!edit) return;
@@ -838,8 +1033,8 @@ export function SourceEditor({
             value={linkDraft.target}
           />
           <datalist id={linkTargetListId}>
-            {linkSuggestions.map((target) => (
-              <option key={target} value={target} />
+            {linkSuggestions.map(({ target, label }) => (
+              <option key={target} label={label} value={target} />
             ))}
           </datalist>
           <input

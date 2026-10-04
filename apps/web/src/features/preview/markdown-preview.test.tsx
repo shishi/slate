@@ -1,12 +1,20 @@
 // @vitest-environment jsdom
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import { applyMarkdownEdit } from "../workspace/markdown-editing";
 import { markdownOutline } from "./document-outline";
 import { resizeMarkdownImage } from "./markdown-image-size";
 import { MarkdownPreview, markdownSanitizeSchema } from "./markdown-preview";
+
+vi.mock("../viewers/pdf-viewer", () => ({
+  PdfViewer: ({ contentUrl, path }: { contentUrl: string; path: string }) => (
+    <section aria-label="PDFビューアー" data-content-url={contentUrl}>
+      {path}
+    </section>
+  ),
+}));
 
 type ResourceLoader = {
   tagName: string;
@@ -151,6 +159,76 @@ function schemaAllowsResourceLoader(
 }
 
 describe("MarkdownPreview", () => {
+  test("embeds a heading from the current unsaved note", async () => {
+    const { container } = render(
+      <MarkdownPreview
+        path="day.md"
+        source={
+          "![[#Details]]\n\n## Details\nUnsaved section\n\n## Later\nOutside section"
+        }
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText("Unsaved section")).toHaveLength(2),
+    );
+    expect(container.querySelector(".obsidian-embed")).toHaveTextContent(
+      "Unsaved section",
+    );
+    expect(container.querySelector(".obsidian-embed")).not.toHaveTextContent(
+      "Outside section",
+    );
+  });
+  test("embeds Vault PDFs, audio, and video without allowing raw HTML resource loaders", () => {
+    const { container } = render(
+      <MarkdownPreview
+        path="notes/day.md"
+        source={
+          '![[../_assets/document.pdf]]\n\n![[../_assets/voice.mp3]]\n\n![[../_assets/movie.mp4]]\n\n<audio src="https://example.com/raw.mp3"></audio>'
+        }
+      />,
+    );
+    expect(
+      screen.getByRole("region", { name: "PDFビューアー" }),
+    ).toHaveAttribute(
+      "data-content-url",
+      "/api/v1/content?path=_assets%2Fdocument.pdf",
+    );
+    expect(container.querySelector("audio")).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=_assets%2Fvoice.mp3",
+    );
+    expect(container.querySelector("audio")).toHaveAttribute("controls");
+    expect(container.querySelector("video")).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=_assets%2Fmovie.mp4",
+    );
+    expect(container.querySelector("video")).toHaveAttribute("controls");
+    expect(container.querySelectorAll("audio")).toHaveLength(1);
+  });
+
+  test("embeds a note heading section and leaves a cyclic note reference as a link", async () => {
+    const readText = vi
+      .fn()
+      .mockResolvedValue(
+        "# Earlier\nBefore section\n\n## Details\nEmbedded body\n![[day]]\n\n## Later\nAfter section",
+      );
+    render(
+      <MarkdownPreview
+        path="notes/day.md"
+        source="![[target#Details|Details note]]"
+        readText={readText}
+      />,
+    );
+    expect(await screen.findByText("Embedded body")).toBeVisible();
+    expect(screen.queryByText("Before section")).not.toBeInTheDocument();
+    expect(screen.queryByText("After section")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "day" })).toHaveAttribute(
+      "href",
+      "day.md",
+    );
+    expect(readText).toHaveBeenCalledExactlyOnceWith("notes/target.md");
+  });
+
   test("renders inline emphasis and code produced by editing helpers", () => {
     const italicEdit = applyMarkdownEdit(
       "foobar",

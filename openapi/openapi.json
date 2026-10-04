@@ -888,6 +888,14 @@
                 "after": {
                   "type": "string"
                 },
+                "beforeSize": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "afterSize": {
+                  "type": "integer",
+                  "minimum": 0
+                },
                 "rewrites": {
                   "type": "array",
                   "items": {
@@ -927,6 +935,8 @@
                 "revision",
                 "before",
                 "after",
+                "beforeSize",
+                "afterSize",
                 "rewrites"
               ]
             }
@@ -2201,6 +2211,14 @@
           },
           "autoUpdateLinks": {
             "type": "boolean"
+          },
+          "textWarningMiB": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "textMaxMiB": {
+            "type": "number",
+            "exclusiveMinimum": 0
           }
         },
         "required": [

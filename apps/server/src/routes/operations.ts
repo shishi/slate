@@ -187,6 +187,8 @@ const linkRepairPreviewResponse = z
         revision: z.string(),
         before: z.string(),
         after: z.string(),
+        beforeSize: z.number().int().nonnegative(),
+        afterSize: z.number().int().nonnegative(),
         rewrites: z.array(linkRewrite),
       }),
     ),

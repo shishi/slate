@@ -5,11 +5,18 @@ import {
   McpServer,
   ResourceTemplate,
 } from "@modelcontextprotocol/server";
+import { init as initModules, parse as parseModules } from "es-module-lexer";
 import type { MiddlewareHandler } from "hono";
+import { type DefaultTreeAdapterTypes, parse as parseHtml } from "parse5";
 import { parseDocument } from "yaml";
 import { z } from "zod";
+import {
+  indexDocumentLinks,
+  standardTarget,
+} from "../../../shared/document-references";
 import { splitFrontmatter } from "../../../shared/frontmatter";
 import { hasMarkdownExtension } from "../../../shared/markdown-path";
+import { extractDisplayText } from "../../../shared/vault-search";
 import {
   type ChangeCoordinator,
   ChangeError,
@@ -61,6 +68,32 @@ export function registerMcpRoutes(
       expiresAtMs: number;
     }
   >();
+  const restoreConfirmations = new Map<
+    string,
+    { fingerprint: string; expiresAtMs: number }
+  >();
+  const previewRestore = (fingerprint: string) => {
+    const now = Date.now();
+    for (const [id, value] of restoreConfirmations)
+      if (value.expiresAtMs <= now) restoreConfirmations.delete(id);
+    const confirmationId = randomUUID();
+    const expiresAtMs = now + 5 * 60_000;
+    restoreConfirmations.set(confirmationId, { fingerprint, expiresAtMs });
+    return { confirmationId, expiresAt: new Date(expiresAtMs).toISOString() };
+  };
+  const confirmRestore = (
+    confirmationId: string,
+    fingerprint: string,
+    operationId: string,
+  ) => {
+    if (ledger.getOperation(operationId)?.state === "completed") return;
+    const confirmation = restoreConfirmations.get(confirmationId);
+    restoreConfirmations.delete(confirmationId);
+    if (!confirmation || confirmation.fingerprint !== fingerprint)
+      throw new ChangeError("confirmation_invalid");
+    if (confirmation.expiresAtMs <= Date.now())
+      throw new ChangeError("confirmation_expired");
+  };
   const publishedPath = (path: string) => {
     validateVaultPath(path);
     if (path.split("/").some(isExcludedVaultEntry))
@@ -77,7 +110,7 @@ export function registerMcpRoutes(
   };
   const read = async (path: string, includeBinary = false) => {
     await published(path);
-    const file = await reader.read(path);
+    const file = await reader.read(path, MAX_READ_BYTES);
     if (!includeBinary || file.kind !== "binary" || file.size > MAX_READ_BYTES)
       return file;
     const opened = await reader.openContent(path);
@@ -87,7 +120,8 @@ export function registerMcpRoutes(
       const bytes = await new Response(
         opened.stream([0, MAX_READ_BYTES]),
       ).arrayBuffer();
-      if (bytes.byteLength > MAX_READ_BYTES) return reader.read(path);
+      if (bytes.byteLength > MAX_READ_BYTES)
+        return reader.read(path, MAX_READ_BYTES);
       return {
         ...file,
         revision: opened.revision,
@@ -108,6 +142,120 @@ export function registerMcpRoutes(
         typeof body.code === "string" ? body.code : "mcp_request_failed",
       );
     return body;
+  };
+  const displayText = async (path: string) => {
+    const file = await read(path);
+    if (file.size > MAX_READ_BYTES) return { path, ...file };
+    if (file.kind !== "text") throw new Error("unsupported_file_type");
+    return {
+      path,
+      kind: "text" as const,
+      revision: file.revision,
+      content: extractDisplayText(path, file.content),
+    };
+  };
+  const htmlDependencies = async (path: string) => {
+    await published(path);
+    if (!/\.html?$/i.test(path)) throw new Error("unsupported_file_type");
+    const existing = new Set(
+      (await reader.listTree())
+        .filter((entry) => entry.type !== "directory")
+        .map((entry) => entry.path),
+    );
+    const visited = new Set<string>();
+    const dependencies: Array<{
+      path: string;
+      revision: string;
+      size: number;
+      kind: string;
+    }> = [];
+    const missing: Array<{ sourcePath: string; rawTarget: string }> = [];
+    let analysisComplete = true;
+    await initModules;
+    const visit = async (current: string): Promise<void> => {
+      if (visited.has(current)) return;
+      visited.add(current);
+      const file = await read(current);
+      if (current !== path)
+        dependencies.push({
+          path: current,
+          revision: file.revision,
+          size: file.size,
+          kind: file.kind,
+        });
+      if (!/\.(?:html?|css|[cm]?js)$/i.test(current)) return;
+      if (file.kind !== "text") {
+        analysisComplete = false;
+        return;
+      }
+      const targets = new Set<string>();
+      const imports = (source: string) => {
+        let references: ReturnType<typeof parseModules>[0];
+        try {
+          references = parseModules(source)[0];
+        } catch {
+          analysisComplete = false;
+          return;
+        }
+        for (const reference of references) {
+          if (reference.d === -2) continue;
+          if (reference.n === undefined) {
+            analysisComplete = false;
+            continue;
+          }
+          const target = standardTarget(current, reference.n, existing);
+          if (target) targets.add(target);
+          else if (target === "")
+            missing.push({ sourcePath: current, rawTarget: reference.n });
+        }
+      };
+      if (/\.[cm]?js$/i.test(current)) imports(file.content);
+      else {
+        const kind = /\.css$/i.test(current) ? "css" : "html";
+        for (const reference of indexDocumentLinks(
+          [{ path: current, kind, source: file.content }],
+          existing,
+        )) {
+          if (reference.targetPath) targets.add(reference.targetPath);
+          else
+            missing.push({
+              sourcePath: current,
+              rawTarget: reference.rawTarget,
+            });
+        }
+        if (kind === "html") {
+          const scripts = (node: DefaultTreeAdapterTypes.Node) => {
+            if (
+              node.nodeName === "script" &&
+              "childNodes" in node &&
+              "attrs" in node &&
+              [
+                undefined,
+                "",
+                "module",
+                "text/javascript",
+                "application/javascript",
+              ].includes(node.attrs.find((attr) => attr.name === "type")?.value)
+            )
+              imports(
+                node.childNodes
+                  .map((child) => ("value" in child ? child.value : ""))
+                  .join(""),
+              );
+            else if ("childNodes" in node) node.childNodes.forEach(scripts);
+          };
+          scripts(parseHtml(file.content));
+        }
+      }
+      for (const target of [...targets].sort()) await visit(target);
+    };
+    await visit(path);
+    return {
+      path,
+      dependencies,
+      missing,
+      analysisComplete: analysisComplete && missing.length === 0,
+    };
   };
   const handler = createMcpHandler(({ requestInfo }) => {
     const server = new McpServer({ name: "slate", version: config.version });
@@ -137,7 +285,14 @@ export function registerMcpRoutes(
             "revision" in result &&
             typeof result.revision === "string"
               ? result.revision
-              : undefined,
+              : typeof result === "object" &&
+                  result &&
+                  "savedEntries" in result &&
+                  Array.isArray(result.savedEntries)
+                ? JSON.stringify(
+                    result.savedEntries.map((entry) => entry.revision),
+                  )
+                : undefined,
         });
         return result;
       } catch (error) {
@@ -177,16 +332,28 @@ export function registerMcpRoutes(
               name,
               "path" in args && typeof args.path === "string"
                 ? args.path
-                : "moves" in args && Array.isArray(args.moves)
-                  ? JSON.stringify(
-                      args.moves.map((move) => ({
-                        sourcePath: move.sourcePath,
-                        destinationPath: move.destinationPath,
-                      })),
-                    )
-                  : "items" in args && Array.isArray(args.items)
-                    ? JSON.stringify(args.items.map((item) => item.path))
-                    : "vault",
+                : "destinationPath" in args &&
+                    typeof args.destinationPath === "string"
+                  ? args.destinationPath
+                  : "moves" in args && Array.isArray(args.moves)
+                    ? JSON.stringify(
+                        args.moves.map((move) => ({
+                          sourcePath: move.sourcePath,
+                          destinationPath: move.destinationPath,
+                        })),
+                      )
+                    : "items" in args && Array.isArray(args.items)
+                      ? JSON.stringify(
+                          args.items.map((item) =>
+                            "path" in item
+                              ? item.path
+                              : {
+                                  sourcePath: item.sourcePath,
+                                  destinationPath: item.destinationPath,
+                                },
+                          ),
+                        )
+                      : "vault",
               () => run(args),
               "operationId" in args && typeof args.operationId === "string"
                 ? args.operationId
@@ -220,9 +387,27 @@ export function registerMcpRoutes(
     );
     tool(
       "read_file",
-      "Read text or metadata. Binary bytes require includeBinary and are limited to 50 MiB.",
+      "Explicitly read text or metadata, with original content limited to 50 MiB. Binary bytes require includeBinary.",
       { path: pathSchema, includeBinary: z.boolean().optional() },
       ({ path, includeBinary }) => read(path, includeBinary),
+    );
+    tool(
+      "read_display_text",
+      "Explicitly read extracted display text, excluding Markdown frontmatter and HTML scripts/styles, with original content limited to 50 MiB.",
+      { path: pathSchema },
+      ({ path }) => displayText(path),
+    );
+    tool(
+      "get_html_dependencies",
+      "List Vault-local HTML, CSS and JavaScript dependencies as metadata without embedding attachment bytes. Report missing or unanalyzable dependencies.",
+      { path: pathSchema },
+      ({ path }) => htmlDependencies(path),
+    );
+    tool(
+      "find_link_repairs",
+      "Discover possible repairs for externally moved files using retained revision evidence.",
+      {},
+      () => coordinator.findLinkRepairs(),
     );
     tool(
       "search",
@@ -283,7 +468,11 @@ export function registerMcpRoutes(
       },
       async ({ path, revision, includeBinary }) => {
         publishedPath(path);
-        const file = await coordinator.readRevision(path, revision);
+        const file = await coordinator.readRevision(
+          path,
+          revision,
+          MAX_READ_BYTES,
+        );
         if (
           !includeBinary ||
           file.kind !== "binary" ||
@@ -378,16 +567,238 @@ export function registerMcpRoutes(
     const movesSchema = z.array(moveSchema).min(1);
     const clientSchema = z.string().min(1);
     const confirmationSchema = z.string().uuid();
+    const saveItemSchema = z.object({
+      path: pathSchema,
+      baseRevision: z.string().min(1),
+      content: z.string(),
+    });
+    const duplicateItemSchema = z.object({
+      sourcePath: pathSchema,
+      destinationPath: pathSchema,
+    });
     tool(
-      "create_upload_url",
-      "Create a single-use HTTPS PUT URL for raw attachment bytes, valid for five minutes and up to 50 MiB. Declare byteLength and SHA-256 revision. A fresh URL with the same operation ID and identical bytes can recover a lost response.",
+      "create_file",
+      "Create a new text file immediately without overwriting an existing path. Reuse operationId only for identical retries.",
       {
         path: pathSchema,
-        byteLength: z
-          .number()
-          .int()
-          .min(0)
-          .max(50 * 1024 * 1024),
+        content: z.string().optional(),
+        client: clientSchema,
+        operationId: z.string().min(1),
+      },
+      async (args) => {
+        publishedPath(args.path);
+        return coordinator.createFile({ ...args, actor: "mcp" });
+      },
+      true,
+    );
+    tool(
+      "create_directory",
+      "Create a Vault directory immediately without replacing an existing entry.",
+      {
+        path: pathSchema,
+        client: clientSchema,
+        operationId: z.string().min(1),
+      },
+      async (args) => {
+        publishedPath(args.path);
+        return coordinator.createDirectory({ ...args, actor: "mcp" });
+      },
+      true,
+    );
+    tool(
+      "preview_save_batch",
+      "Preview the exact final text changes across files. All base revisions must match; confirmation expires in five minutes.",
+      { items: z.array(saveItemSchema).min(1), client: clientSchema },
+      async (args) => {
+        for (const item of args.items) publishedPath(item.path);
+        const preview = await coordinator.previewSaveTexts({
+          ...args,
+          actor: "mcp",
+        });
+        return {
+          ...preview,
+          files: preview.files.map((file) => {
+            const { before, after, ...metadata } = file;
+            return {
+              ...metadata,
+              ...(file.beforeSize <= MAX_READ_BYTES ? { before } : {}),
+              ...(file.afterSize <= MAX_READ_BYTES ? { after } : {}),
+            };
+          }),
+        };
+      },
+    );
+    tool(
+      "confirm_save_batch",
+      "Apply the previewed text batch once, rejecting every target if any base revision changed.",
+      {
+        items: z.array(saveItemSchema).min(1),
+        client: clientSchema,
+        confirmationId: confirmationSchema,
+        operationId: z.string().min(1),
+      },
+      (args) => {
+        for (const item of args.items) publishedPath(item.path);
+        return coordinator.saveTexts({ ...args, actor: "mcp" });
+      },
+      true,
+    );
+    tool(
+      "preview_duplicate",
+      "Preview copies of files or directories, binding source revisions and destination paths for five minutes.",
+      { items: z.array(duplicateItemSchema).min(1), client: clientSchema },
+      (args) => {
+        for (const item of args.items) {
+          publishedPath(item.sourcePath);
+          publishedPath(item.destinationPath);
+        }
+        return coordinator.previewDuplicateEntries({ ...args, actor: "mcp" });
+      },
+    );
+    tool(
+      "confirm_duplicate",
+      "Copy the previewed entries once without overwriting destinations. Reject all if a source changed or destination became occupied.",
+      {
+        items: z.array(duplicateItemSchema).min(1),
+        client: clientSchema,
+        confirmationId: confirmationSchema,
+        operationId: z.string().min(1),
+      },
+      (args) => {
+        for (const item of args.items) {
+          publishedPath(item.sourcePath);
+          publishedPath(item.destinationPath);
+        }
+        return coordinator.duplicateEntries({ ...args, actor: "mcp" });
+      },
+      true,
+    );
+    tool(
+      "preview_restore_trash",
+      "Preview restoring a Trash entry to its original or a new path without overwriting. Confirmation expires in five minutes.",
+      {
+        trashId: z.string().min(1),
+        destinationPath: pathSchema.optional(),
+        client: clientSchema,
+      },
+      async (args) => {
+        const entry = (await coordinator.listTrash()).items.find(
+          (item) => item.trashId === args.trashId,
+        );
+        if (!entry?.revision) throw new ChangeError("vault_path_not_found");
+        const destinationPath = args.destinationPath ?? entry.originalPath;
+        if (!destinationPath) throw new ChangeError("invalid_vault_path");
+        publishedPath(destinationPath);
+        const request = {
+          trashId: args.trashId,
+          destinationPath,
+          baseRevision: entry.revision,
+          client: args.client,
+        };
+        return {
+          ...request,
+          ...previewRestore(JSON.stringify(["trash", request])),
+        };
+      },
+    );
+    tool(
+      "confirm_restore_trash",
+      "Restore a previewed Trash entry once, only while its revision matches and destination is free.",
+      {
+        trashId: z.string().min(1),
+        destinationPath: pathSchema,
+        baseRevision: z.string().min(1),
+        client: clientSchema,
+        confirmationId: confirmationSchema,
+        operationId: z.string().min(1),
+      },
+      async (args) => {
+        publishedPath(args.destinationPath);
+        const { confirmationId, operationId, ...request } = args;
+        confirmRestore(
+          confirmationId,
+          JSON.stringify(["trash", request]),
+          operationId,
+        );
+        return coordinator.restoreTrash({
+          ...request,
+          operationId,
+          actor: "mcp",
+        });
+      },
+      true,
+    );
+    tool(
+      "preview_restore_revision",
+      "Preview replacing a current file with retained historical bytes. Binary preview is metadata only. Confirmation expires in five minutes.",
+      {
+        path: pathSchema,
+        revision: z.string().regex(/^[0-9a-f]{64}$/),
+        client: clientSchema,
+      },
+      async (args) => {
+        const current = await read(args.path);
+        const restored = await coordinator.readRevision(
+          args.path,
+          args.revision,
+          MAX_READ_BYTES,
+        );
+        const request = { ...args, baseRevision: current.revision };
+        return {
+          ...request,
+          ...previewRestore(
+            JSON.stringify([
+              "revision",
+              request.path,
+              request.revision,
+              request.baseRevision,
+              request.client,
+            ]),
+          ),
+          before: current,
+          after: restored,
+        };
+      },
+    );
+    tool(
+      "confirm_restore_revision",
+      "Restore a previewed historical revision once, rejecting if the current file changed. Same operationId and parameters return the original result after restart.",
+      {
+        path: pathSchema,
+        revision: z.string().regex(/^[0-9a-f]{64}$/),
+        baseRevision: z.string().min(1),
+        client: clientSchema,
+        confirmationId: confirmationSchema,
+        operationId: z.string().min(1),
+      },
+      async (args) => {
+        publishedPath(args.path);
+        const { confirmationId, operationId, ...request } = args;
+        confirmRestore(
+          confirmationId,
+          JSON.stringify([
+            "revision",
+            request.path,
+            request.revision,
+            request.baseRevision,
+            request.client,
+          ]),
+          operationId,
+        );
+        return coordinator.restoreRevision({
+          ...request,
+          operationId,
+          actor: "mcp",
+        });
+      },
+      true,
+    );
+    tool(
+      "create_upload_url",
+      "Create a single-use HTTPS PUT URL for raw attachment bytes, valid for five minutes. Declare byteLength and SHA-256 revision. A fresh URL with the same operation ID and identical bytes can recover a lost response.",
+      {
+        path: pathSchema,
+        byteLength: z.number().int().min(0),
         revision: z.string().regex(/^[0-9a-f]{64}$/),
         client: clientSchema,
         operationId: z.string().min(1),
@@ -451,7 +862,21 @@ export function registerMcpRoutes(
       { moves: movesSchema, client: clientSchema },
       async (args) => {
         validateMoves(args.moves);
-        return coordinator.previewLinkRepair({ ...args, actor: "mcp" });
+        const preview = await coordinator.previewLinkRepair({
+          ...args,
+          actor: "mcp",
+        });
+        return {
+          ...preview,
+          files: preview.files.map((file) => {
+            const { before, after, ...metadata } = file;
+            return {
+              ...metadata,
+              ...(file.beforeSize <= MAX_READ_BYTES ? { before } : {}),
+              ...(file.afterSize <= MAX_READ_BYTES ? { after } : {}),
+            };
+          }),
+        };
       },
     );
     tool(
@@ -564,6 +989,55 @@ export function registerMcpRoutes(
                   : "application/json",
               text: file.kind === "text" ? file.content : JSON.stringify(file),
               _meta: { revision: file.revision },
+            },
+          ],
+        };
+      },
+    );
+    server.registerResource(
+      "display_text",
+      new ResourceTemplate("slate://display-text/{path}", { list: undefined }),
+      {
+        description: "Explicit extracted display text",
+        mimeType: "text/plain",
+      },
+      async (uri, variables) => {
+        const path = decodeURIComponent(String(variables.path));
+        const value = await audit("resources/read", path, () =>
+          displayText(path),
+        );
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType:
+                value.kind === "text" ? "text/plain" : "application/json",
+              text:
+                value.kind === "text" ? value.content : JSON.stringify(value),
+              _meta: { revision: value.revision },
+            },
+          ],
+        };
+      },
+    );
+    server.registerResource(
+      "html_dependencies",
+      new ResourceTemplate("slate://dependencies/{path}", { list: undefined }),
+      {
+        description: "Vault-local HTML dependency metadata",
+        mimeType: "application/json",
+      },
+      async (uri, variables) => {
+        const path = decodeURIComponent(String(variables.path));
+        const value = await audit("resources/read", path, () =>
+          htmlDependencies(path),
+        );
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: "application/json",
+              text: JSON.stringify(value),
             },
           ],
         };

@@ -52,6 +52,10 @@ test("restores HTML Safe Preview scrolling after switching tabs", async ({
   const frame = await element?.contentFrame();
   if (!frame) throw new Error("HTML Safe Preview frame was not available");
   await frame.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await expect(page.getByRole("link", { name: "末尾の章" })).toHaveAttribute(
+    "aria-current",
+    "location",
+  );
   const savedScrollTop = await frame.evaluate(() => window.scrollY);
   expect(savedScrollTop).toBeGreaterThan(0);
   await expect
@@ -97,6 +101,9 @@ test("synchronizes Markdown source and preview scrolling and opens preview sourc
   await expect
     .poll(() => preview.evaluate((element) => element.scrollTop))
     .toBeGreaterThan(0);
+  await expect(
+    page.getByRole("button", { name: "Markdown final section", exact: true }),
+  ).toHaveAttribute("aria-current", "location");
 
   await preview.evaluate((element) => {
     element.dispatchEvent(new WheelEvent("wheel", { bubbles: true }));

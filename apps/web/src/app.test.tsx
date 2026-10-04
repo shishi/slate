@@ -219,6 +219,27 @@ function openEntryActions(label: string) {
 }
 
 describe("App", () => {
+  test("explains rejected filenames and suggests a portable replacement", async () => {
+    const createFile = vi
+      .fn()
+      .mockRejectedValue(new Error("invalid_vault_path"));
+    render(<App api={createApi({ createFile })} />);
+    await settleEffects();
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "notes" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "ファイルを作成" }));
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+      { target: { value: "CON.md" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    expect(
+      await screen.findByText(
+        "使用できない文字、末尾の空白・ピリオド、予約名を変更してください。候補: _CON.md",
+      ),
+    ).toBeVisible();
+    expect(createFile).toHaveBeenCalledOnce();
+  });
+
   test("follows the owner's canonical baseline without saving or enqueuing drafts", async () => {
     let receive: ((event: MessageEvent) => void) | null = null;
     vi.stubGlobal(
@@ -880,6 +901,86 @@ describe("App", () => {
     );
   });
 
+  test("requires an explicit action before editing text larger than the warning threshold", async () => {
+    const api = createApi({
+      readFile: async () => ({
+        kind: "text",
+        content: "large body",
+        revision: "large-revision",
+        size: 11 * 1024 * 1024,
+      }),
+    });
+    render(<App api={api} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const view = EditorView.findFromDOM(editor);
+    expect(view?.state.readOnly).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", { name: "大容量テキストを編集" }),
+    );
+    await waitFor(() =>
+      expect(EditorView.findFromDOM(editor)?.state.readOnly).toBe(false),
+    );
+  });
+
+  test.each(["resolved", "failed"])(
+    "keeps a server large-file warning until shared size settings are %s",
+    async (result) => {
+      const settings = Promise.withResolvers<{
+        assetDirectory: string;
+        textWarningMiB: number;
+        textMaxMiB: number;
+      }>();
+      const api = createApi({
+        getSettings: () => settings.promise,
+        readFile: async () => ({
+          kind: "text",
+          content: "server warned body",
+          revision: "warned-revision",
+          size: 2 * 1024 * 1024,
+          warning: "large_file",
+        }),
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+      expect(EditorView.findFromDOM(editor)?.state.readOnly).toBe(true);
+      expect(
+        screen.getByRole("button", { name: "大容量テキストを編集" }),
+      ).toBeVisible();
+
+      await act(async () => {
+        if (result === "resolved")
+          settings.resolve({
+            assetDirectory: "_assets",
+            textWarningMiB: 20,
+            textMaxMiB: 50,
+          });
+        else settings.reject(new Error("settings unavailable"));
+      });
+      if (result === "resolved") {
+        await waitFor(() =>
+          expect(EditorView.findFromDOM(editor)?.state.readOnly).toBe(false),
+        );
+        expect(
+          screen.queryByRole("button", { name: "大容量テキストを編集" }),
+        ).toBeNull();
+      } else {
+        expect(EditorView.findFromDOM(editor)?.state.readOnly).toBe(true);
+        fireEvent.click(
+          screen.getByRole("button", { name: "大容量テキストを編集" }),
+        );
+        await waitFor(() =>
+          expect(EditorView.findFromDOM(editor)?.state.readOnly).toBe(false),
+        );
+      }
+    },
+  );
+
   test("loads shared asset settings and only reports a successful save after the server accepts it", async () => {
     const updateSettings = vi
       .fn()
@@ -887,6 +988,8 @@ describe("App", () => {
       .mockResolvedValueOnce({
         assetDirectory: "media/images",
         autoUpdateLinks: true,
+        textWarningMiB: 20,
+        textMaxMiB: 80,
       });
     render(
       <App
@@ -916,6 +1019,14 @@ describe("App", () => {
     fireEvent.change(within(dialog).getByLabelText("添付先ディレクトリー"), {
       target: { value: "media/images" },
     });
+    fireEvent.change(
+      within(dialog).getByLabelText("大容量テキストの警告閾値 (MiB)"),
+      { target: { value: "20" } },
+    );
+    fireEvent.change(
+      within(dialog).getByLabelText("テキスト編集の上限 (MiB)"),
+      { target: { value: "80" } },
+    );
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
     await waitFor(() =>
       expect(within(dialog).getByRole("alert")).toHaveTextContent(
@@ -930,6 +1041,8 @@ describe("App", () => {
     expect(updateSettings).toHaveBeenLastCalledWith({
       assetDirectory: "media/images",
       autoUpdateLinks: true,
+      textWarningMiB: 20,
+      textMaxMiB: 80,
     });
   });
 
@@ -1046,6 +1159,11 @@ describe("App", () => {
   test("fetches fresh attachment settings for each batch, creates ancestors, and stops on a settings failure", async () => {
     const getSettings = vi
       .fn()
+      .mockResolvedValueOnce({
+        assetDirectory: "_assets",
+        textWarningMiB: 10,
+        textMaxMiB: 50,
+      })
       .mockResolvedValueOnce({ assetDirectory: "media/images" })
       .mockResolvedValueOnce({ assetDirectory: "archive/assets" })
       .mockRejectedValueOnce(new Error("offline"));
@@ -1107,7 +1225,7 @@ describe("App", () => {
         screen.getByText("ファイルを添付できませんでした。"),
       ).toBeVisible(),
     );
-    expect(getSettings).toHaveBeenCalledTimes(3);
+    expect(getSettings).toHaveBeenCalledTimes(4);
     expect(uploadFile).toHaveBeenCalledTimes(2);
     expect(view.state.doc.toString()).not.toContain("third.txt");
   });

@@ -252,7 +252,6 @@ export class OfflineMoves {
       sources,
     });
     const entries: NonNullable<MoveIntentRecord["offline"]>["entries"] = [];
-    let byteLength = 0;
     for (const replica of replicas) {
       const destinationPath = mappedPath(replica.path, canonicalMoves);
       const rewrite = plan.files.find((file) => file.path === replica.path);
@@ -275,10 +274,6 @@ export class OfflineMoves {
         replica.onlineOnly ||
         (replica.entryType === "file" && !content)
       )
-        throw new Error("offline_move_unavailable");
-      byteLength +=
-        content?.byteLength ?? replica.linkTargetBytes?.byteLength ?? 0;
-      if (byteLength > 50 * 1024 * 1024)
         throw new Error("offline_move_unavailable");
       entries.push({
         replica,
@@ -393,11 +388,29 @@ export class OfflineMoves {
         intent.client,
         moveIntentMoves(intent),
       );
-      const snapshot = (offline: MoveIntentRecord["offline"]) =>
-        JSON.stringify(offline, (key, value) =>
-          key === "lastAccessed" ? undefined : value,
+      const snapshot = async (offline: MoveIntentRecord["offline"]) =>
+        JSON.stringify(
+          offline && {
+            ...offline,
+            entries: await Promise.all(
+              offline.entries.map(async (entry) => ({
+                ...entry,
+                content: entry.content
+                  ? Array.from(
+                      new Uint8Array(
+                        await crypto.subtle.digest(
+                          "SHA-256",
+                          entry.content.slice().buffer,
+                        ),
+                      ),
+                    )
+                  : undefined,
+              })),
+            ),
+          },
+          (key, value) => (key === "lastAccessed" ? undefined : value),
         );
-      if (snapshot(fresh.offline) !== snapshot(intent.offline))
+      if ((await snapshot(fresh.offline)) !== (await snapshot(intent.offline)))
         throw new ApiError(409, "confirmation_stale");
       intent.operationId = request.operationId;
       await this.database.put("moveIntents", intent);

@@ -12,6 +12,7 @@
     "@hono/zod-openapi": "1.6.1",
     "@modelcontextprotocol/server": "2.3.0",
     "chokidar": "5.0.0",
+    "es-module-lexer": "2.3.2",
     "hono": "4.13.5",
     "parse5": "8.0.1",
     "remark-frontmatter": "5.0.0",

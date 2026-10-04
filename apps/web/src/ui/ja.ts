@@ -34,6 +34,8 @@ export const ja = {
     closeLabel: (label: string) => `${label}を閉じる`,
   },
   settings: {
+    textWarningMiB: "大容量テキストの警告閾値 (MiB)",
+    textMaxMiB: "テキスト編集の上限 (MiB)",
     title: "設定",
     eraseTitle: "端末内データの消去",
     eraseLocal:
@@ -93,6 +95,11 @@ export const ja = {
     saveFailed: "設定を保存できませんでした。接続と添付先を確認してください。",
   },
   app: {
+    editLargeText: "大容量テキストを編集",
+    invalidPathSuggestion: (path: string) =>
+      `使用できない文字、末尾の空白・ピリオド、予約名を変更してください。候補: ${path}`,
+    occupiedPathSuggestion: (path: string) =>
+      `同じ名前の項目があります。候補: ${path}`,
     copyQueued: "複製を端末に保持しました。再接続後に同期します。",
     moveQueued: "移動を端末に保持しました。再接続後に同期します。",
     moveRejected:
@@ -542,7 +549,7 @@ export const ja = {
       {
         label: "basic offline replica/sync",
         description:
-          "基本的なオフライン複製と同期。初期複製はメタデータ、テキストとHTML、画像とPDF、その他バイナリーの順。保持した共通旧版でテキストを自動統合。ディレクトリーとMarkdown・HTMLの作成、編集、再読込、再接続同期に対応。同名テキストとの競合は両版を保持する。添付とExplorerの一括アップロード、保持した通常ファイル・ディレクトリー・リンクの合計50 MiBまでの単一・一括コピー、未同期も含む通常ファイル・ディレクトリーと同期済みリンクのTrashもオフラインで保留できる",
+          "基本的なオフライン複製と同期。初期複製はメタデータ、テキストとHTML、画像とPDF、その他バイナリーの順。保持した共通旧版でテキストを自動統合。ディレクトリーとMarkdown・HTMLの作成、編集、再読込、再接続同期に対応。同名テキストとの競合は両版を保持する。添付とExplorerの一括アップロード、保持した通常ファイル・ディレクトリー・リンクの単一・一括コピー、未同期も含む通常ファイル・ディレクトリーと同期済みリンクのTrashもオフラインで保留できる",
       },
       {
         label: "conflict preservation",
@@ -556,7 +563,7 @@ export const ja = {
       {
         label: "Obsidian syntax rendering",
         description:
-          "wikiリンク、alias、見出しリンク、画像埋め込み、リンクカード、タグ、callout、脚注、ハイライト、コメント",
+          "wikiリンク、alias、見出しリンク、ノート・見出し・画像・PDF・音声・動画の埋め込み、タグ、callout、脚注、ハイライト、コメント",
       },
       {
         label: "math and Mermaid rendering",
@@ -580,17 +587,17 @@ export const ja = {
       {
         label: "Markdown editing helpers",
         description:
-          "主要な Markdown 構文の挿入支援、固定ショートカット、モバイル編集ツールバー",
+          "主要な Markdown 構文の挿入支援、本文・frontmatter由来のタグ候補補完、固定ショートカット、モバイル編集ツールバー",
       },
       {
         label: "Markdown table helpers",
         description:
-          "GFM表の挿入、整形、行列操作、配置変更、固定ショートカット、モバイル編集ツールバー",
+          "GFM表の挿入、整形、行列操作、配置変更、Tab・Shift-Tabのセル移動、Enterの行追加、モバイル編集ツールバー",
       },
       {
         label: "Markdown link helpers",
         description:
-          "Vault候補補完、Wiki・標準Markdownリンク、選択alias、固定ショートカット、モバイル編集ツールバー",
+          "[[・Mod-Kからのファイル・現文書と別文書の見出し補完、Wiki・標準Markdownリンク、選択alias、モバイル編集ツールバー",
       },
       {
         label: "image/audio/video/file viewers",
@@ -658,7 +665,7 @@ export const ja = {
       {
         label: "large text editing",
         description:
-          "10 MiB を超えると警告し、50 MiB を超えると読み取り専用になる",
+          "既定10 MiB超は明示操作で編集を開始し、既定50 MiB超は読み取り専用。両値は全端末共有の設定から変更でき、取得済みの値はオフラインでも使用する",
       },
       {
         label: "UTF-16 editing",
@@ -695,7 +702,7 @@ export const ja = {
       {
         label: "attachments",
         description:
-          "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、OS共有から添付。オフラインでも1ファイル最大50 MiBの原データと本文を保持して再接続後に同期。同名衝突は両版を保持し、オンライン添付は重複排除に対応",
+          "設定した添付先へ、添付ボタン、ファイルドロップ、貼り付け、OS共有から添付。オフラインでも端末の保存容量内で原データと本文を保持して再接続後に同期。同名衝突は両版を保持し、オンライン添付は重複排除に対応",
       },
       {
         label: "orphan asset detection",
@@ -735,7 +742,7 @@ export const ja = {
       {
         label: "Remote MCP",
         description:
-          "tailnet内のStreamable HTTP。Vault参照、検索、通常編集、確認付き移動・Trash・リンク修復、最大50 MiBの明示バイナリー取得と期限付き添付URL。端末内ドラフトは参照できない",
+          "tailnet内のStreamable HTTP。Vault参照、検索、通常編集・作成、確認付き一括保存・複製・移動・Trash・復元・リンク修復、表示テキストとHTML依存一覧、最大50 MiBの内容取得と期限付き添付URL。端末内ドラフトは参照できない",
       },
       {
         label: "full offline mutations",
@@ -1129,7 +1136,7 @@ export const ja = {
     wikiStyle: "Wiki",
     markdownStyle: "Markdown",
     linkTarget: "リンク先",
-    targetPlaceholder: "VaultパスまたはURL",
+    targetPlaceholder: "Vaultパス、#見出し、ファイル名#見出し、URL",
     linkLabel: "リンク表示名",
     labelPlaceholder: "表示名（省略可）",
     insert: "挿入",
@@ -1170,6 +1177,9 @@ export const ja = {
     sharesAppend: "この文書の末尾に添付",
   },
   preview: {
+    embedLoading: "埋め込みを読み込み中…",
+    embedFailed:
+      "埋め込みを読み込めませんでした。リンクからファイルを確認してください。",
     markdownTitle: "Markdown Safeプレビュー",
     htmlTitle: "HTML Safeプレビュー",
     resizeImage: "画像幅を変更",

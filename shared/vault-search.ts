@@ -159,7 +159,10 @@ function markdownText(node: MarkdownNode): string {
   return node.children?.map(markdownText).join(block ? "\n" : "") ?? "";
 }
 
-function documentFields(document: SearchDocument) {
+function documentFields(
+  document: SearchDocument,
+  maxStructuredBytes = MAX_STRUCTURED_SEARCH_BYTES,
+) {
   const path = document.path;
   const content = document.content ?? "";
   const extension = path.split("/").at(-1)?.split(".").slice(1).at(-1) ?? "";
@@ -174,7 +177,7 @@ function documentFields(document: SearchDocument) {
   // Large-file mode already begins at 10 MiB; retain source search without constructing a syntax tree.
   if (
     (!markdown && !html) ||
-    new TextEncoder().encode(content).length > MAX_STRUCTURED_SEARCH_BYTES
+    new TextEncoder().encode(content).length > maxStructuredBytes
   ) {
     fields.push(
       field(
@@ -286,6 +289,28 @@ function searchTerms(query: string): SearchTerm[] {
     if (kind === "ext") needle = needle.replace(/^\./, "");
     return { kind, value: needle };
   });
+}
+
+export function extractMarkdownTags(path: string, content: string): string[] {
+  if (!/\.(?:md|markdown)$/i.test(path)) return [];
+  return documentFields({ path, content })
+    .fields.filter((item) => item.kind === "tag")
+    .map((item) => item.value)
+    .filter(
+      (tag) =>
+        /^[\p{Letter}\p{Number}_-]+(?:\/[\p{Letter}\p{Number}_-]+)*$/u.test(
+          tag,
+        ) && /[\p{Letter}_]/u.test(tag),
+    );
+}
+
+export function extractDisplayText(path: string, content: string): string {
+  const body = documentFields(
+    { path, content },
+    Number.POSITIVE_INFINITY,
+  ).fields.find((field) => field.kind === "body");
+  if (!body) throw new Error("display_text_unavailable");
+  return body.value.trim();
 }
 
 function fieldMatch(candidate: SearchField, term: SearchTerm): number {

@@ -5,6 +5,8 @@ import type { MarkdownEdit, MarkdownSelection } from "./markdown-editing";
 export type MarkdownTableCommand =
   | "insert-table"
   | "format-table"
+  | "table-cell-next"
+  | "table-cell-previous"
   | "table-row-before"
   | "table-row-after"
   | "table-row-delete"
@@ -52,6 +54,7 @@ type LocatedTable = {
   model: TableModel;
   activeRow: number;
   activeColumn: number;
+  cells: MarkdownSelection[][];
 };
 
 function sourceLines(source: string): SourceLine[] {
@@ -205,6 +208,13 @@ function locateTable(source: string, cursor: number): LocatedTable | null {
     ({ node }) => lineStart(source, node.from) === cursorLineStart,
   );
   const onSeparator = lineStart(source, separatorNode.from) === cursorLineStart;
+  if (
+    activeBodyIndex < 0 &&
+    !onSeparator &&
+    lineStart(source, headerNode.from) !== cursorLineStart
+  ) {
+    return null;
+  }
   const activeNode =
     activeBodyIndex >= 0
       ? parsedRows[activeBodyIndex].node
@@ -225,6 +235,18 @@ function locateTable(source: string, cursor: number): LocatedTable | null {
   return {
     from: lineStart(source, headerNode.from),
     to: lastNode.to,
+    cells: [
+      header.cells.map((cell) => ({
+        from: headerNode.from + cell.from,
+        to: headerNode.from + cell.to,
+      })),
+      ...parsedRows.map(({ node, row }) =>
+        (row as ParsedRow).cells.map((cell) => ({
+          from: node.from + cell.from,
+          to: node.from + cell.to,
+        })),
+      ),
+    ],
     model: {
       header: normalizeCells(
         header.cells.map((cell) => cell.value),
@@ -448,7 +470,24 @@ export function applyMarkdownTableEdit(
   let activeColumn = table.activeColumn;
   const bodyIndex = activeRow - 1;
 
-  if (command === "table-row-before" || command === "table-row-after") {
+  if (command === "table-cell-next" || command === "table-cell-previous") {
+    const columnCount = model.header.length;
+    const index =
+      activeRow * columnCount +
+      activeColumn +
+      (command === "table-cell-next" ? 1 : -1);
+    if (index < 0) return null;
+    activeRow = Math.floor(index / columnCount);
+    activeColumn = index % columnCount;
+    const cell = table.cells[activeRow]?.[activeColumn];
+    if (cell) {
+      return { changes: [], selection: { anchor: cell.from, head: cell.to } };
+    }
+    if (activeRow > model.rows.length) {
+      model.rows.push(model.header.map(() => ""));
+      model.rowPrefixes.push(model.rowPrefixes.at(-1) ?? model.separatorPrefix);
+    }
+  } else if (command === "table-row-before" || command === "table-row-after") {
     const insertionIndex =
       activeRow === 0 ? 0 : bodyIndex + (command === "table-row-after" ? 1 : 0);
     model.rows.splice(

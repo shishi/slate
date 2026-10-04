@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
+import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { Ledger } from "../src/storage/ledger";
 import { VaultReader } from "../src/vault/vault-reader";
 import { VaultScanner } from "../src/vault/vault-scanner";
@@ -53,6 +54,8 @@ describe("server asset directory settings", () => {
     expect(await initial.json()).toEqual({
       assetDirectory: "_assets",
       autoUpdateLinks: true,
+      textWarningMiB: 10,
+      textMaxMiB: 50,
     });
 
     const updated = await app.request("/api/v1/settings", {
@@ -66,6 +69,8 @@ describe("server asset directory settings", () => {
     expect(await updated.json()).toEqual({
       assetDirectory: "notes/添付/images",
       autoUpdateLinks: false,
+      textWarningMiB: 10,
+      textMaxMiB: 50,
     });
     ledger.close();
     ledger = Ledger.open(join(sandbox, "state", "ledger.sqlite"));
@@ -73,6 +78,8 @@ describe("server asset directory settings", () => {
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "notes/添付/images",
       autoUpdateLinks: false,
+      textWarningMiB: 10,
+      textMaxMiB: 50,
     });
     const legacyUpdate = await app.request(
       "/api/v1/settings",
@@ -81,7 +88,77 @@ describe("server asset directory settings", () => {
     expect(await legacyUpdate.json()).toEqual({
       assetDirectory: "attachments",
       autoUpdateLinks: false,
+      textWarningMiB: 10,
+      textMaxMiB: 50,
     });
+  });
+
+  test("persists configurable text warning and maximum sizes and applies them to file reads", async () => {
+    const update = (textWarningMiB: number, textMaxMiB: number) =>
+      app.request("/api/v1/settings", {
+        ...settingsRequest("_assets"),
+        body: JSON.stringify({
+          assetDirectory: "_assets",
+          textWarningMiB,
+          textMaxMiB,
+        }),
+      });
+    expect((await update(20, 60)).status).toBe(200);
+    ledger.close();
+    ledger = Ledger.open(join(sandbox, "state", "ledger.sqlite"));
+    app = createApp(config(), { ledger });
+    expect(await (await app.request("/api/v1/settings")).json()).toMatchObject({
+      textWarningMiB: 20,
+      textMaxMiB: 60,
+    });
+    await writeFile(join(root, "text.txt"), "a".repeat(2 * 1024 * 1024));
+    expect((await update(1, 3)).status).toBe(200);
+    const file = await (
+      await app.request("/api/v1/files?path=text.txt")
+    ).json();
+    expect({ kind: file.kind, warning: file.warning }).toEqual({
+      kind: "text",
+      warning: "large_file",
+    });
+    const coordinator = new ChangeCoordinator({
+      vaultRoot: root,
+      stateRoot: join(sandbox, "state"),
+      ledger,
+    });
+    const saved = await coordinator.saveText({
+      operationId: "text-limit-save",
+      actor: "test",
+      client: "test",
+      path: "text.txt",
+      baseRevision: file.revision,
+      content: `${file.content}b`,
+    });
+    const revision = await coordinator.readRevision(
+      "text.txt",
+      saved.revision!,
+    );
+    expect({
+      kind: revision.kind,
+      warning: revision.kind === "text" ? revision.warning : undefined,
+    }).toEqual({ kind: "text", warning: "large_file" });
+    expect((await update(1, 1)).status).toBe(200);
+    expect(
+      await (await app.request("/api/v1/files?path=text.txt")).json(),
+    ).toMatchObject({ kind: "binary", reason: "file_too_large" });
+    expect(
+      await coordinator.readRevision("text.txt", saved.revision!),
+    ).toMatchObject({ kind: "binary", reason: "file_too_large" });
+    await expect(
+      coordinator.saveText({
+        operationId: "text-limit-reject",
+        actor: "test",
+        client: "test",
+        path: "text.txt",
+        baseRevision: saved.revision!,
+        content: "replacement",
+      }),
+    ).rejects.toMatchObject({ code: "unsupported_encoding" });
+    expect((await update(3, 1)).status).toBe(400);
   });
 
   test("shares property display types across restart without changing Vault values", async () => {
@@ -227,6 +304,8 @@ describe("server asset directory settings", () => {
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
       autoUpdateLinks: true,
+      textWarningMiB: 10,
+      textMaxMiB: 50,
     });
   });
 
@@ -249,6 +328,8 @@ describe("server asset directory settings", () => {
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
       autoUpdateLinks: true,
+      textWarningMiB: 10,
+      textMaxMiB: 50,
     });
   });
 
@@ -267,6 +348,8 @@ describe("server asset directory settings", () => {
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
       autoUpdateLinks: true,
+      textWarningMiB: 10,
+      textMaxMiB: 50,
     });
     expect(
       (await app.request("/api/v1/settings", settingsRequest("attachments")))

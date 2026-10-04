@@ -2252,6 +2252,80 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("rejects canonically equivalent names and numbers uploaded collisions without changing authored names", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await coordinator.createFile({
+        ...audit,
+        operationId: "unicode-created",
+        path: "café.md",
+        content: "original",
+      });
+      await expect(
+        coordinator.createFile({
+          ...audit,
+          operationId: "unicode-create-collision",
+          path: "cafe\u0301.md",
+          content: "replacement",
+        }),
+      ).rejects.toMatchObject({ code: "destination_exists" });
+      const bytes = new Uint8Array([0, 1]);
+      await coordinator.uploadFile({
+        ...audit,
+        operationId: "unicode-upload",
+        path: "café.bin",
+        content: bytes,
+      });
+      await expect(
+        coordinator.uploadFile({
+          ...audit,
+          operationId: "unicode-upload-exact",
+          path: "cafe\u0301.bin",
+          content: bytes,
+          exactPath: true,
+        }),
+      ).rejects.toMatchObject({ code: "destination_exists" });
+      const numbered = await coordinator.uploadFile({
+        ...audit,
+        operationId: "unicode-upload-numbered",
+        path: "cafe\u0301.bin",
+        content: new Uint8Array([0, 2]),
+      });
+      expect(numbered.path).toBe("cafe\u0301-2.bin");
+      await expect(
+        coordinator.uploadFiles({
+          ...audit,
+          operationId: "unicode-batch",
+          exactPath: true,
+          items: [
+            { path: "résumé.bin", content: bytes },
+            { path: "re\u0301sume\u0301.bin", content: bytes },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: "destination_exists" });
+      expect(await readdir(vaultRoot)).not.toContain("cafe\u0301.md");
+    });
+  });
+
+  test("duplicates an offline snapshot larger than 50 MiB without a fixed attachment cap", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      const bytes = Buffer.alloc(50 * 1024 * 1024 + 1);
+      bytes[bytes.length - 1] = 255;
+      const result = await coordinator.duplicateEntry({
+        ...audit,
+        operationId: "large-snapshot-copy",
+        sourcePath: "source.bin",
+        destinationPath: "copy.bin",
+        snapshot: [
+          { path: "", kind: "file", contentBase64: bytes.toString("base64") },
+        ],
+      });
+      expect(result.path).toBe("copy.bin");
+      const copied = await readFile(join(vaultRoot, "copy.bin"));
+      expect(copied.length).toBe(bytes.length);
+      expect(copied.at(-1)).toBe(255);
+    });
+  });
+
   test("uploads arbitrary bytes, reuses matching assets, and numbers name collisions", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
       await mkdir(join(vaultRoot, "_assets"));
@@ -4493,6 +4567,127 @@ describe("ChangeCoordinator", () => {
         (await stat(join(vaultRoot, "source", "child"))).isDirectory(),
       ).toBe(true);
     });
+  });
+
+  for (const directory of [false, true]) {
+    test(`rejects a confirmed ${directory ? "directory" : "file"} duplicate changed during the child read and compensates all copies`, async () => {
+      let editedPath = "";
+      await withCoordinator(
+        async ({ coordinator, ledger, vaultRoot }) => {
+          await writeFile(join(vaultRoot, "first.txt"), "first");
+          const sourcePath = directory ? "source" : "source.txt";
+          if (directory) await mkdir(join(vaultRoot, sourcePath));
+          editedPath = join(
+            vaultRoot,
+            directory ? "source/note.md" : sourcePath,
+          );
+          await writeFile(editedPath, "previewed-original");
+          const items = [
+            { sourcePath: "first.txt", destinationPath: "first-copy.txt" },
+            { sourcePath, destinationPath: "copy" },
+          ];
+          const preview = await coordinator.previewDuplicateEntries({
+            items,
+            ...audit,
+          });
+          await expect(
+            coordinator.duplicateEntries({
+              items,
+              ...audit,
+              confirmationId: preview.confirmationId,
+              operationId: "confirmed-racing-copy",
+            }),
+          ).rejects.toMatchObject({ code: "confirmation_stale" });
+          expect(await readFile(editedPath, "utf8")).toBe(
+            "external-after-preview",
+          );
+          expect(
+            await Bun.file(join(vaultRoot, "first-copy.txt")).exists(),
+          ).toBe(false);
+          await expect(stat(join(vaultRoot, "copy"))).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+          expect(ledger.getOperation("confirmed-racing-copy")?.state).toBe(
+            "rolled_back",
+          );
+        },
+        {
+          duplicateFileReadBarrier: async () => {
+            if (!directory && editedPath)
+              await writeFile(editedPath, "external-after-preview");
+          },
+          duplicateCommitBarrier: async () => {
+            if (directory && editedPath)
+              await writeFile(editedPath, "external-after-preview");
+          },
+        },
+      );
+    });
+  }
+
+  test("recovers a confirmed copy crash immediately after the stale last child commits by compensating the batch", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        await writeFile(join(vaultRoot, "first.txt"), "first");
+        await mkdir(join(vaultRoot, "source"));
+        await writeFile(
+          join(vaultRoot, "source/note.md"),
+          "previewed-original",
+        );
+        const script = join(dirname(vaultRoot), "crash-copy.ts");
+        await writeFile(
+          script,
+          `
+        import { writeFile } from "node:fs/promises";
+        import { ChangeCoordinator } from ${JSON.stringify(new URL("../src/change/change-coordinator.ts", import.meta.url).href)};
+        import { Ledger } from ${JSON.stringify(new URL("../src/storage/ledger.ts", import.meta.url).href)};
+        const ledger = Ledger.open(${JSON.stringify(join(stateRoot, "ledger.sqlite"))});
+        const complete = ledger.complete.bind(ledger);
+        ledger.complete = (...args) => {
+          complete(...args);
+          if (args[0] === "crash-confirmed:duplicate:1") process.exit(87);
+        };
+        const coordinator = new ChangeCoordinator({
+          vaultRoot: ${JSON.stringify(vaultRoot)}, stateRoot: ${JSON.stringify(stateRoot)}, ledger,
+          duplicateCommitBarrier: () => writeFile(${JSON.stringify(join(vaultRoot, "source/note.md"))}, "external-after-preview"),
+        });
+        const items = [
+          { sourcePath: "first.txt", destinationPath: "first-copy.txt" },
+          { sourcePath: "source", destinationPath: "copy" },
+        ];
+        const audit = { actor: "alice", client: "browser" };
+        const preview = await coordinator.previewDuplicateEntries({ items, ...audit });
+        await coordinator.duplicateEntries({ items, ...audit, operationId: "crash-confirmed", confirmationId: preview.confirmationId });
+        process.exit(88);
+      `,
+        );
+        const crashed = Bun.spawn([process.execPath, script], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const stderr = await new Response(crashed.stderr).text();
+        expect(stderr).toBe("");
+        expect(await crashed.exited).toBe(87);
+        expect(ledger.getOperation("crash-confirmed:duplicate:1")?.state).toBe(
+          "completed",
+        );
+        const report = await recoverPendingChanges(coordinator);
+        expect(report.rolledBack).toContain("crash-confirmed");
+        expect(report.finalized).not.toContain("crash-confirmed");
+        expect(ledger.getOperation("crash-confirmed")?.state).toBe(
+          "rolled_back",
+        );
+        expect(await readFile(join(vaultRoot, "source/note.md"), "utf8")).toBe(
+          "external-after-preview",
+        );
+        expect(await Bun.file(join(vaultRoot, "first-copy.txt")).exists()).toBe(
+          false,
+        );
+        await expect(stat(join(vaultRoot, "copy"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      },
+    );
   });
 
   test("does not follow a file duplicate source replaced by an external symlink", async () => {

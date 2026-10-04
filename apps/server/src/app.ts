@@ -62,7 +62,10 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
       200,
     ),
   );
-  const reader = new VaultReader(config.vaultRoot);
+  const reader = new VaultReader(
+    config.vaultRoot,
+    services.ledger ? () => services.ledger!.getTextReadSettings() : undefined,
+  );
   const scanner = new VaultScanner(reader, { ledger: services.ledger });
   registerVaultReadRoutes(app, reader);
   registerVaultScanRoutes(app, scanner);

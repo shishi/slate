@@ -1,4 +1,79 @@
 import { expect, test } from "@playwright/test";
+import { pdfFixture } from "./pdf-fixture";
+
+test("embeds a note section, PDF and media in Markdown and keeps them offline", async ({
+  page,
+  request,
+  context,
+}) => {
+  const uploaded = await request.post("/api/v1/operations/upload", {
+    params: {
+      path: "embedded.pdf",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "markdown-embeds",
+    },
+    headers: { "Content-Type": "application/octet-stream" },
+    data: pdfFixture(["Embedded PDF content"]),
+  });
+  expect(uploaded.ok()).toBe(true);
+  const created = await request.post("/api/v1/operations/create-file", {
+    headers: { Origin: "http://127.0.0.1:8787" },
+    data: {
+      path: "embedded.md",
+      content:
+        "![[wiki-target#Destination heading|Note excerpt]]\n\n![[embedded.pdf]]\n\n![[recording.mp3]]\n\n![[clip.mp4]]",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "markdown-embeds",
+    },
+  });
+  expect(created.ok()).toBe(true);
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "embedded.md", exact: true })
+    .press("Enter");
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
+  const preview = page.locator(".document-preview-pane");
+  await expect(
+    preview.getByRole("heading", { name: "Destination heading", exact: true }),
+  ).toBeVisible();
+  await expect(preview.locator(".textLayer")).toContainText(
+    "Embedded PDF content",
+  );
+  await expect(preview.locator("audio")).toHaveAttribute("controls", "");
+  await expect(preview.locator("video")).toHaveAttribute("controls", "");
+  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const registration = await navigator.serviceWorker.ready;
+        return Boolean(
+          registration.active && navigator.serviceWorker.controller,
+        );
+      }),
+    )
+    .toBe(true);
+  await context.setOffline(true);
+  try {
+    await page.reload();
+    await expect(
+      preview.getByRole("heading", {
+        name: "Destination heading",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(preview.locator(".textLayer")).toContainText(
+      "Embedded PDF content",
+    );
+    await expect(preview.locator("audio")).toHaveAttribute(
+      "src",
+      "/api/v1/content?path=recording.mp3",
+    );
+  } finally {
+    await context.setOffline(false);
+  }
+});
 
 test("renders Obsidian Markdown and follows a wiki heading link", async ({
   page,

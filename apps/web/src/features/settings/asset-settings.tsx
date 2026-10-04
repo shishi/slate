@@ -14,6 +14,7 @@ export function AssetSettings({
   eraseLocalData,
   layout,
   onLayoutChange,
+  onTextSizeChange,
 }: {
   api: BrowserApi;
   onClose: () => void;
@@ -21,10 +22,16 @@ export function AssetSettings({
   eraseLocalData?: () => Promise<void>;
   layout: LayoutState;
   onLayoutChange: (layout: LayoutState) => void;
+  onTextSizeChange?: (limits: {
+    textWarningMiB: number;
+    textMaxMiB: number;
+  }) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
   const [autoUpdateLinks, setAutoUpdateLinks] = useState(true);
+  const [textWarningMiB, setTextWarningMiB] = useState(10);
+  const [textMaxMiB, setTextMaxMiB] = useState(50);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -77,6 +84,8 @@ export function AssetSettings({
         if (active) {
           setAssetDirectory(settings.assetDirectory);
           setAutoUpdateLinks(settings.autoUpdateLinks ?? true);
+          setTextWarningMiB(settings.textWarningMiB ?? 10);
+          setTextMaxMiB(settings.textMaxMiB ?? 50);
           setLoaded(true);
         }
       } catch {
@@ -106,9 +115,17 @@ export function AssetSettings({
       const settings = await api.updateSettings({
         assetDirectory,
         autoUpdateLinks,
+        textWarningMiB,
+        textMaxMiB,
       });
       setAssetDirectory(settings.assetDirectory);
       setAutoUpdateLinks(settings.autoUpdateLinks ?? true);
+      setTextWarningMiB(settings.textWarningMiB ?? 10);
+      setTextMaxMiB(settings.textMaxMiB ?? 50);
+      onTextSizeChange?.({
+        textWarningMiB: settings.textWarningMiB ?? 10,
+        textMaxMiB: settings.textMaxMiB ?? 50,
+      });
       setNotice(ja.settings.saved);
     } catch {
       setError(ja.settings.saveFailed);
@@ -321,6 +338,36 @@ export function AssetSettings({
               {ja.settings.autoUpdateLinks}
             </label>
             <p>{ja.settings.linkUpdateDescription}</p>
+            <label>
+              {ja.settings.textWarningMiB}
+              <input
+                type="number"
+                min="0"
+                step="any"
+                required
+                disabled={!loaded || saving}
+                value={textWarningMiB}
+                onChange={(event) => {
+                  setTextWarningMiB(event.currentTarget.valueAsNumber);
+                  setNotice(null);
+                }}
+              />
+            </label>
+            <label>
+              {ja.settings.textMaxMiB}
+              <input
+                type="number"
+                min={textWarningMiB}
+                step="any"
+                required
+                disabled={!loaded || saving}
+                value={textMaxMiB}
+                onChange={(event) => {
+                  setTextMaxMiB(event.currentTarget.valueAsNumber);
+                  setNotice(null);
+                }}
+              />
+            </label>
             {loading ? <p role="status">{ja.settings.loading}</p> : null}
             {error ? <p role="alert">{error}</p> : null}
             {notice ? <p role="status">{notice}</p> : null}

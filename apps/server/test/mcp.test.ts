@@ -113,6 +113,340 @@ async function result(method: string, params: Record<string, unknown> = {}) {
 const call = (name: string, args: Record<string, unknown> = {}) =>
   result("tools/call", { name, arguments: args });
 
+test("creates files and directories, confirms batched edits and copies, and restores Trash and history through MCP", async () => {
+  const client = "test-agent";
+  const directory = {
+    path: "created",
+    client,
+    operationId: "create-directory",
+  };
+  expect(
+    (await call("create_directory", directory)).structuredContent.path,
+  ).toBe("created");
+  expect(
+    (await call("create_directory", directory)).structuredContent.replayed,
+  ).toBe(true);
+  const file = {
+    path: "created/new.html",
+    content: "<p>new</p>\n",
+    client,
+    operationId: "create-file",
+  };
+  const created = (await call("create_file", file)).structuredContent;
+  expect(created.path).toBe(file.path);
+  const original = (await call("read_file", { path: "note.html" }))
+    .structuredContent;
+  const items = [
+    {
+      path: file.path,
+      baseRevision: created.revision,
+      content: "<p>changed new</p>\n",
+    },
+    {
+      path: "note.html",
+      baseRevision: original.revision,
+      content: "<p>changed original</p>\n",
+    },
+  ];
+  const preview = (await call("preview_save_batch", { items, client }))
+    .structuredContent;
+  expect(preview.files).toHaveLength(2);
+  const batch = {
+    items,
+    client,
+    confirmationId: preview.confirmationId,
+    operationId: "batch-save",
+  };
+  expect(
+    (await call("confirm_save_batch", batch)).structuredContent.savedEntries,
+  ).toHaveLength(2);
+  expect(
+    (await call("confirm_save_batch", batch)).structuredContent.replayed,
+  ).toBe(true);
+  expect(
+    (
+      await call("confirm_save_batch", {
+        ...batch,
+        operationId: "reused-batch-confirmation",
+      })
+    ).isError,
+  ).toBe(true);
+  const copies = [
+    { sourcePath: "created", destinationPath: "copy" },
+    { sourcePath: "image.bin", destinationPath: "copy.bin" },
+  ];
+  const copyPreview = (
+    await call("preview_duplicate", { items: copies, client })
+  ).structuredContent;
+  await writeFile(join(vaultRoot, "image.bin"), new Uint8Array([0, 128, 254]));
+  expect(
+    (
+      await call("confirm_duplicate", {
+        items: copies,
+        client,
+        confirmationId: copyPreview.confirmationId,
+        operationId: "stale-copy",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(
+    (await call("list_files")).structuredContent.entries.some(
+      (entry: { path: string }) => entry.path === "copy",
+    ),
+  ).toBe(false);
+  const freshCopies = (
+    await call("preview_duplicate", { items: copies, client })
+  ).structuredContent;
+  const copying = {
+    items: copies,
+    client,
+    confirmationId: freshCopies.confirmationId,
+    operationId: "copy-entries",
+  };
+  expect(
+    (await call("confirm_duplicate", copying)).structuredContent
+      .duplicatedEntries,
+  ).toHaveLength(2);
+  expect(
+    (await call("confirm_duplicate", copying)).structuredContent.replayed,
+  ).toBe(true);
+  expect(
+    (
+      await call("confirm_duplicate", {
+        ...copying,
+        operationId: "reused-copy-confirmation",
+      })
+    ).isError,
+  ).toBe(true);
+  const trash = (
+    await call("preview_trash", { items: [{ path: file.path }], client })
+  ).structuredContent;
+  const trashed = (
+    await call("confirm_trash", {
+      items: trash.items,
+      confirmationId: trash.confirmationId,
+      client,
+      operationId: "trash-created",
+    })
+  ).structuredContent;
+  const restoring = (
+    await call("preview_restore_trash", {
+      trashId: trashed.trashedEntries[0].trashId,
+      client,
+    })
+  ).structuredContent;
+  const restore = { ...restoring, client, operationId: "restore-created" };
+  expect(
+    (await call("confirm_restore_trash", restore)).structuredContent.path,
+  ).toBe(file.path);
+  expect(
+    (
+      await call("confirm_restore_trash", {
+        ...restore,
+        operationId: "reused-restore-confirmation",
+      })
+    ).isError,
+  ).toBe(true);
+  const history = (
+    await call("preview_restore_revision", {
+      path: file.path,
+      revision: created.revision,
+      client,
+    })
+  ).structuredContent;
+  const restoringHistory = {
+    path: file.path,
+    revision: created.revision,
+    baseRevision: history.baseRevision,
+    confirmationId: history.confirmationId,
+    client,
+    operationId: "restore-history",
+  };
+  expect(
+    (await call("confirm_restore_revision", restoringHistory)).structuredContent
+      .revision,
+  ).toBe(created.revision);
+  expect(
+    (
+      await call("confirm_restore_revision", {
+        ...restoringHistory,
+        operationId: "reused-history-confirmation",
+      })
+    ).isError,
+  ).toBe(true);
+  ledger.close();
+  ledger = Ledger.open(join(root, "state/ledger.sqlite"));
+  coordinator = new ChangeCoordinator({
+    vaultRoot,
+    stateRoot: config().stateRoot,
+    ledger,
+    now: () => now,
+  });
+  app = createApp(config(), { ledger, coordinator });
+  expect(
+    (await call("confirm_restore_trash", restore)).structuredContent.replayed,
+  ).toBe(true);
+  expect(
+    (await call("confirm_restore_revision", restoringHistory)).structuredContent
+      .replayed,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, file.path), "utf8")).toBe(file.content);
+});
+
+test("rejects expired or changed MCP batch and restore previews before changing any target", async () => {
+  const client = "test-agent";
+  const read = (await call("read_file", { path: "note.html" }))
+    .structuredContent;
+  const items = [
+    { path: "note.html", baseRevision: read.revision, content: "updated" },
+  ];
+  const batch = (await call("preview_save_batch", { items, client }))
+    .structuredContent;
+  const copies = [
+    { sourcePath: "note.html", destinationPath: "expired-copy.html" },
+  ];
+  const copy = (await call("preview_duplicate", { items: copies, client }))
+    .structuredContent;
+  now = new Date(now.getTime() + 5 * 60000);
+  expect(
+    (
+      await call("confirm_save_batch", {
+        items,
+        client,
+        confirmationId: batch.confirmationId,
+        operationId: "expired-batch",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(
+    (
+      await call("confirm_duplicate", {
+        items: copies,
+        client,
+        confirmationId: copy.confirmationId,
+        operationId: "expired-copy",
+      })
+    ).isError,
+  ).toBe(true);
+  await call("save_text", {
+    ...items[0],
+    client,
+    operationId: "retain-history",
+  });
+  const expiring = (
+    await call("preview_restore_revision", {
+      path: "note.html",
+      revision: read.revision,
+      client,
+    })
+  ).structuredContent;
+  setSystemTime(new Date(Date.now() + 5 * 60000));
+  expect(
+    (
+      await call("confirm_restore_revision", {
+        path: "note.html",
+        revision: read.revision,
+        baseRevision: expiring.baseRevision,
+        confirmationId: expiring.confirmationId,
+        client,
+        operationId: "expired-history",
+      })
+    ).isError,
+  ).toBe(true);
+  setSystemTime();
+  const history = (
+    await call("preview_restore_revision", {
+      path: "note.html",
+      revision: read.revision,
+      client,
+    })
+  ).structuredContent;
+  await writeFile(join(vaultRoot, "note.html"), "external");
+  expect(
+    (
+      await call("confirm_restore_revision", {
+        path: "note.html",
+        revision: read.revision,
+        baseRevision: history.baseRevision,
+        confirmationId: history.confirmationId,
+        client,
+        operationId: "stale-history",
+      })
+    ).isError,
+  ).toBe(true);
+  expect(await readFile(join(vaultRoot, "note.html"), "utf8")).toBe("external");
+});
+
+test("reads source and display text, discovers link repair candidates and lists HTML dependencies without embedding attachments", async () => {
+  await mkdir(join(vaultRoot, "site"));
+  await writeFile(
+    join(vaultRoot, "site/index.html"),
+    '<h1>Hello <em>world</em></h1><link rel="stylesheet" href="theme.css"><script type="application/ld+json">{"name":"site"}</script><script type="module" src="main.js"></script><img src="../image.bin">',
+  );
+  await writeFile(
+    join(vaultRoot, "site/theme.css"),
+    '@import "base.css"; .a {background:url(../image.bin)}',
+  );
+  await writeFile(join(vaultRoot, "site/base.css"), "body {color: red}");
+  await writeFile(join(vaultRoot, "site/main.js"), 'import "./child.js";');
+  await writeFile(join(vaultRoot, "site/child.js"), "export const value = 1;");
+  const source = (await call("read_file", { path: "site/index.html" }))
+    .structuredContent;
+  expect(source.content).toContain("<h1>");
+  const displayed = (
+    await call("read_display_text", { path: "site/index.html" })
+  ).structuredContent;
+  expect(displayed.content).toBe("Hello world");
+  expect(
+    (
+      await result("resources/read", {
+        uri: `slate://display-text/${encodeURIComponent("site/index.html")}`,
+      })
+    ).contents[0].text,
+  ).toBe("Hello world");
+  expect(
+    (await call("read_display_text", { path: "folder/é%20.md" }))
+      .structuredContent.content,
+  ).toBe("original");
+  const dependencies = (
+    await call("get_html_dependencies", { path: "site/index.html" })
+  ).structuredContent;
+  expect(
+    dependencies.dependencies
+      .map((entry: { path: string }) => entry.path)
+      .sort(),
+  ).toEqual([
+    "image.bin",
+    "site/base.css",
+    "site/child.js",
+    "site/main.js",
+    "site/theme.css",
+  ]);
+  expect(JSON.stringify(dependencies)).not.toContain("contentBase64");
+  expect(dependencies.analysisComplete).toBe(true);
+  expect(
+    (
+      await result("resources/read", {
+        uri: `slate://dependencies/${encodeURIComponent("site/index.html")}`,
+      })
+    ).contents[0].text,
+  ).toContain("site/child.js");
+  expect(
+    (await call("find_link_repairs")).structuredContent.targets,
+  ).toBeArray();
+  await writeFile(join(vaultRoot, "site/child.js"), "export {");
+  const incomplete = await call("get_html_dependencies", {
+    path: "site/index.html",
+  });
+  expect(incomplete.isError).not.toBe(true);
+  expect(incomplete.structuredContent.analysisComplete).toBe(false);
+  expect(
+    incomplete.structuredContent.dependencies.map(
+      (entry: { path: string }) => entry.path,
+    ),
+  ).toContain("site/child.js");
+});
+
 test("previews and confirms moves and link repairs once, rejects changed references and expiry, and explicitly reads binary history", async () => {
   const client = "test-agent";
   const original = (await call("read_file", { path: "note.html" }))
@@ -303,6 +637,15 @@ test("uploads exact bytes through a single-use HTTPS URL with expiry and idempot
   };
   const issue = async (input = args) =>
     (await call("create_upload_url", input)).structuredContent;
+  expect(
+    (
+      await issue({
+        ...args,
+        byteLength: MAX_READ_BYTES + 1,
+        operationId: "large-upload-url",
+      })
+    ).byteLength,
+  ).toBe(MAX_READ_BYTES + 1);
   const ticket = await issue();
   expect(ticket.url).toStartWith(`${origin}/mcp/uploads/`);
   expect(
@@ -644,6 +987,80 @@ test("returns metadata when external growth crosses the binary limit after openi
   } finally {
     growing.mockRestore();
   }
+});
+
+test("extracts display text from HTML above the search parsing limit within the MCP read limit", async () => {
+  await writeFile(
+    join(vaultRoot, "display-large.html"),
+    `<style>${" ".repeat(11 * 1024 * 1024)}</style><p>visible text</p>`,
+  );
+  const displayed = await call("read_display_text", {
+    path: "display-large.html",
+  });
+  expect(displayed.isError).not.toBe(true);
+  expect(displayed.structuredContent.content).toBe("visible text");
+});
+
+test("keeps MCP current, historical and preview text reads within 50 MiB when normal text settings allow larger files", async () => {
+  ledger.setServerSettings({
+    assetDirectory: ledger.getAssetDirectory(),
+    textWarningMiB: 10,
+    textMaxMiB: 60,
+  });
+  const uploaded = await coordinator.uploadFile({
+    path: "large-text.txt",
+    content: new Uint8Array(MAX_READ_BYTES + 1).fill(97),
+    exactPath: true,
+    deduplicate: false,
+    actor: "test",
+    client: "test-agent",
+    operationId: "large-text-upload",
+  });
+  expect(
+    (
+      await new VaultReader(vaultRoot, () => ledger.getTextReadSettings()).read(
+        "large-text.txt",
+      )
+    ).kind,
+  ).toBe("text");
+  const current = (await call("read_file", { path: "large-text.txt" }))
+    .structuredContent;
+  expect("content" in current).toBe(false);
+  expect(current.size).toBe(MAX_READ_BYTES + 1);
+  const display = (await call("read_display_text", { path: "large-text.txt" }))
+    .structuredContent;
+  expect(display.size).toBe(MAX_READ_BYTES + 1);
+  expect("content" in display).toBe(false);
+  const historical = (
+    await call("read_revision", {
+      path: "large-text.txt",
+      revision: uploaded.revision,
+    })
+  ).structuredContent;
+  expect("content" in historical).toBe(false);
+  const preview = (
+    await call("preview_restore_revision", {
+      path: "large-text.txt",
+      revision: uploaded.revision,
+      client: "test-agent",
+    })
+  ).structuredContent;
+  expect("content" in preview.before).toBe(false);
+  expect("content" in preview.after).toBe(false);
+  const batch = (
+    await call("preview_save_batch", {
+      items: [
+        {
+          path: "large-text.txt",
+          baseRevision: uploaded.revision,
+          content: "small replacement",
+        },
+      ],
+      client: "test-agent",
+    })
+  ).structuredContent;
+  expect("before" in batch.files[0]).toBe(false);
+  expect(batch.files[0].after).toBe("small replacement");
 });
 
 test("accepts the private reverse proxy and rejects foreign Origins and Hosts before dispatch", async () => {

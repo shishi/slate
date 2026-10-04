@@ -8,6 +8,7 @@ export type MarkdownLinkOptions = {
   label?: string;
   documentPath?: string;
   vaultTarget?: boolean;
+  heading?: string;
 };
 
 function hasUriScheme(value: string): boolean {
@@ -138,9 +139,11 @@ export function applyMarkdownLinkEdit(
   const canUseWiki =
     options.style === "wiki" &&
     wikiTargetIsSafe(target, options.vaultTarget ?? false) &&
-    wikiSafe(label);
+    wikiSafe(label) &&
+    (options.heading === undefined ||
+      (wikiSafe(options.heading) && !/[#|]/.test(options.heading)));
   const insert = canUseWiki
-    ? `[[${withoutMarkdownExtension(target)}${label ? `|${label}` : ""}]]`
+    ? `[[${withoutMarkdownExtension(target)}${options.heading ? `#${options.heading}` : ""}${label ? `|${label}` : ""}]]`
     : `[${markdownLabel(
         label || basenameLabel(target, options.vaultTarget ?? false),
       )}](${markdownDestination(
@@ -152,7 +155,7 @@ export function applyMarkdownLinkEdit(
             )
           : target,
         options.vaultTarget ?? false,
-      )})`;
+      )}${options.heading ? `#${encodePathSegment(options.heading)}` : ""})`;
   const cursor = selection.from + insert.length;
 
   return {

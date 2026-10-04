@@ -92,10 +92,7 @@ export const browserApi: BrowserApi = {
     );
     if (!response.ok)
       throw new ApiError(response.status, "content_unavailable");
-    if (Number(response.headers.get("Content-Length")) > 50 * 1024 * 1024)
-      throw new Error("file_too_large");
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > 50 * 1024 * 1024) throw new Error("file_too_large");
     return bytes;
   },
   findLinkRepairs: async () =>

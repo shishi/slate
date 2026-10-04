@@ -1,4 +1,4 @@
-export const LEDGER_SCHEMA_VERSION = 4;
+export const LEDGER_SCHEMA_VERSION = 5;
 
 export const LEDGER_SCHEMA = `
 CREATE TABLE IF NOT EXISTS operations (
@@ -50,7 +50,9 @@ ON asset_reference_history(asset_path, last_seen_at DESC, source_path);
 
 CREATE TABLE IF NOT EXISTS asset_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  asset_directory TEXT NOT NULL
+  asset_directory TEXT NOT NULL,
+  text_warning_mib REAL NOT NULL DEFAULT 10,
+  text_max_mib REAL NOT NULL DEFAULT 50
 );
 
 INSERT OR IGNORE INTO asset_settings (id, asset_directory) VALUES (1, '_assets');

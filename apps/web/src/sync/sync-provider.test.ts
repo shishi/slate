@@ -123,6 +123,105 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("returns an offline 11 MiB cached text without a server warning and retains shared size settings", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const bytes = new Uint8Array(11 * 1024 * 1024).fill(97);
+    await vault.write("large.md", bytes);
+    await database.put("replica", {
+      path: "large.md",
+      kind: "text",
+      entryType: "file",
+      revision: "cached-large",
+      size: bytes.length,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    await database.put("settings", { key: "assetDirectory", value: "_assets" });
+    await database.put("settings", { key: "textWarningMiB", value: 10 });
+    await database.put("settings", { key: "textMaxMiB", value: 50 });
+    const remote = {
+      readFile: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+      getSettings: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const file = await api.readFile("large.md");
+    expect(file.kind).toBe("text");
+    expect(file.size).toBe(bytes.length);
+    expect(file.content?.length).toBe(bytes.length);
+    expect(file.warning).toBeUndefined();
+    expect(await api.getSettings?.()).toMatchObject({
+      textWarningMiB: 10,
+      textMaxMiB: 50,
+    });
+  });
+
+  test("offers tags from cached Markdown and its latest draft while offline", async () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    await database.put("replica", {
+      path: "cached.md",
+      kind: "text",
+      entryType: "file",
+      revision: "cached",
+      size: 30,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    await vault.write(
+      "cached.md",
+      new TextEncoder().encode(
+        "---\ntags: [project/設計]\n---\n#cached-tag `#code-tag`",
+      ),
+    );
+    await database.put("drafts", {
+      path: "draft.md",
+      revision: 1,
+      content: "---\ntags: [private]\n---\n#計画/設計",
+      updatedAt: 2,
+    });
+    const remote = {} as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    expect(await api.listTags?.()).toEqual([
+      "cached-tag",
+      "private",
+      "project/設計",
+      "計画/設計",
+    ]);
+    await engine.stop();
+  });
+
   test("retains edits and a binary replacement through reload until explicit adoption", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
@@ -1157,7 +1256,12 @@ describe("createOfflineApi", () => {
         },
         getSettings: async () => {
           if (!online) throw new NetworkError(new TypeError("offline"));
-          return { assetDirectory: "assets", autoUpdateLinks };
+          return {
+            assetDirectory: "assets",
+            autoUpdateLinks,
+            textWarningMiB: 20,
+            textMaxMiB: 80,
+          };
         },
         getTree: async () => {
           if (partial && online)
@@ -1269,6 +1373,8 @@ describe("createOfflineApi", () => {
       online = false;
       expect(await api.getSettings?.()).toMatchObject({
         autoUpdateLinks: false,
+        textWarningMiB: 20,
+        textMaxMiB: 80,
       });
       online = true;
       autoUpdateLinks = true;
@@ -2468,6 +2574,280 @@ describe("createOfflineApi", () => {
       expect(await database.count("pendingOperations")).toBe(0);
     },
   );
+
+  test("copies, trashes and moves a cached file larger than 50 MiB through restart and reconnect", async () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const vault = new MemoryVault();
+    const bytes = new Uint8Array(50 * 1024 * 1024 + 1);
+    bytes[bytes.length - 1] = 255;
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const server = new Map([["source.bin", bytes]]);
+    await vault.write("source.bin", bytes);
+    await database.put("replica", {
+      path: "source.bin",
+      kind: "binary",
+      entryType: "file",
+      revision: hash,
+      size: bytes.length,
+      mediaType: "application/octet-stream",
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    let online = false;
+    const connected = () => {
+      if (!online) throw new NetworkError(new TypeError("offline"));
+    };
+    const audit = { actor: "user", client: "web" };
+    const remote = {
+      getTree: async () => {
+        connected();
+        return {
+          entries: [...server].map(([path, content]) => ({
+            path,
+            name: path,
+            type: "file",
+            size: content.length,
+            hidden: false,
+          })),
+        };
+      },
+      readFile: async (path: string) => {
+        connected();
+        const content = server.get(path);
+        if (!content) throw new ApiError(404, "entry_not_found");
+        return {
+          kind: "binary",
+          revision: hash,
+          size: content.length,
+          mediaType: "application/octet-stream",
+        };
+      },
+      duplicateEntry: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+      uploadFiles: vi.fn(
+        async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          connected();
+          for (const file of request.files)
+            server.set(file.name, new Uint8Array(await file.arrayBuffer()));
+          return {
+            operationId: request.operationId,
+            kind: "batch_upload",
+            path: "copy.bin",
+            uploadedEntries: [{ path: "copy.bin", revision: hash }],
+            replayed: false,
+            warnings: [],
+          };
+        },
+      ),
+      trashEntry: vi.fn(
+        async (request: Parameters<BrowserApi["trashEntry"]>[0]) => {
+          connected();
+          expect(request.baseRevision).toBe(hash);
+          server.delete(request.path);
+          return {
+            operationId: request.operationId,
+            kind: "trash",
+            path: request.path,
+            revision: hash,
+            trashId: "large-trash-item",
+            replayed: false,
+            warnings: [],
+          };
+        },
+      ),
+      previewMove: async (
+        request: Parameters<BrowserApi["previewMove"]>[0],
+      ) => {
+        connected();
+        return {
+          confirmationId: "remote-move",
+          expiresAt: new Date(Date.now() + 300000).toISOString(),
+          sourcePath: request.sourcePath,
+          destinationPath: request.destinationPath,
+          files: [],
+          totalOccurrences: 0,
+        };
+      },
+      moveEntry: vi.fn(
+        async (request: Parameters<BrowserApi["moveEntry"]>[0]) => {
+          connected();
+          const source = server.get(request.sourcePath);
+          if (!source) throw new ApiError(404, "entry_not_found");
+          server.set(request.destinationPath, source);
+          server.delete(request.sourcePath);
+          return {
+            operationId: request.operationId,
+            kind: "move",
+            path: request.destinationPath,
+            revision: hash,
+            replayed: false,
+            warnings: [],
+          };
+        },
+      ),
+    } as unknown as BrowserApi;
+    const makeEngine = () =>
+      new SyncEngine({
+        database: database as SlateDatabase,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+    let engine = makeEngine();
+    let api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    expect(
+      await api.duplicateEntry({
+        ...audit,
+        operationId: "large-copy",
+        sourcePath: "source.bin",
+        destinationPath: "copy.bin",
+      }),
+    ).toMatchObject({ queued: true });
+    expect(
+      await api.trashEntry({
+        ...audit,
+        operationId: "large-trash",
+        path: "copy.bin",
+      }),
+    ).toMatchObject({ queued: true });
+    const preview = await api.previewMove({
+      ...audit,
+      sourcePath: "source.bin",
+      destinationPath: "moved.bin",
+    });
+    expect(
+      await api.moveEntry({
+        ...audit,
+        operationId: "large-move",
+        sourcePath: "source.bin",
+        destinationPath: "moved.bin",
+        confirmationId: preview.confirmationId,
+      }),
+    ).toMatchObject({ queued: true });
+    await engine.stop();
+    database.close();
+    database = await openSlateDatabase(databaseName);
+    engine = makeEngine();
+    api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await engine.initialize();
+    expect(
+      (
+        await database.get("pendingOperations", "large-trash")
+      )?.trash?.items[0]?.content.at(-1),
+    ).toBe(255);
+    expect(
+      (await database.get("moveIntents", "large-move"))?.offline?.entries[0]
+        ?.content?.byteLength,
+    ).toBe(bytes.length);
+    online = true;
+    vi.stubGlobal("navigator", { onLine: true });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(bytes)),
+    );
+    await engine.synchronize();
+    expect(remote.uploadFiles).toHaveBeenCalledOnce();
+    expect(remote.trashEntry).toHaveBeenCalledOnce();
+    expect(remote.moveEntry).toHaveBeenCalledOnce();
+    expect(
+      (await database.getAll("pendingOperations")).map((operation) => ({
+        operationId: operation.operationId,
+        path: operation.path,
+        baseRevision: operation.baseRevision,
+      })),
+    ).toEqual([]);
+    expect(server.has("copy.bin")).toBe(false);
+    expect(server.has("source.bin")).toBe(false);
+    expect(server.get("moved.bin")?.length).toBe(bytes.length);
+    expect(vault.files.get("moved.bin")?.at(-1)).toBe(255);
+    await engine.stop();
+  }, 20_000);
+
+  test("persists offline uploads larger than 50 MiB and avoids Unicode-equivalent names", async () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const bytes = new Uint8Array(50 * 1024 * 1024 + 1);
+    bytes[bytes.length - 1] = 255;
+    const remote = {
+      uploadFile: vi.fn(),
+      uploadFiles: vi.fn(),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      requestPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    expect(
+      await api.uploadFile?.({
+        operationId: "large-single",
+        actor: "user",
+        client: "slate-web",
+        path: "café.bin",
+        content: new Blob([bytes]),
+      }),
+    ).toMatchObject({ path: "café.bin", queued: true });
+    expect(
+      await api.uploadFiles?.({
+        operationId: "large-batch",
+        actor: "user",
+        client: "slate-web",
+        parentPath: "",
+        files: [new File([bytes], "cafe\u0301.bin")],
+      }),
+    ).toMatchObject({ queued: true });
+    await engine.stop();
+    database.close();
+    database = await openSlateDatabase(databaseName);
+    const single = await database.get("pendingOperations", "large-single");
+    const batch = await database.get("pendingOperations", "large-batch");
+    expect(single?.upload?.content.byteLength).toBe(bytes.byteLength);
+    expect(single?.upload?.content.at(-1)).toBe(255);
+    expect(batch?.upload?.files?.[0]?.path).toBe("cafe\u0301-2.bin");
+    expect(batch?.upload?.files?.[0]?.content.byteLength).toBe(
+      bytes.byteLength,
+    );
+    expect(batch?.upload?.files?.[0]?.content.at(-1)).toBe(255);
+    expect(vault.files.get("cafe\u0301-2.bin")?.at(-1)).toBe(255);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(bytes, {
+            headers: { "Content-Length": String(bytes.byteLength) },
+          }),
+      ),
+    );
+    const downloaded = await browserApi.readFileBytes?.("café.bin");
+    expect(downloaded?.byteLength).toBe(bytes.byteLength);
+    expect(downloaded?.at(-1)).toBe(255);
+  });
 
   test.each([false, true])(
     "keeps offline attachment bytes through reload and retains both versions on collision=%s",

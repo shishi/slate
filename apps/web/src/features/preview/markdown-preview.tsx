@@ -20,7 +20,12 @@ import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { ja } from "../../ui/ja";
-import { markdownHeadingIdsByOffset } from "./document-outline";
+import { MediaViewer } from "../viewers/media-viewer";
+import { PdfViewer } from "../viewers/pdf-viewer";
+import {
+  markdownHeadingIdsByOffset,
+  markdownOutline,
+} from "./document-outline";
 import {
   MAX_MARKDOWN_IMAGE_WIDTH,
   MIN_MARKDOWN_IMAGE_WIDTH,
@@ -236,6 +241,7 @@ function sourcePositionedComponent(tagName: string) {
 }
 
 const sourcePositionedComponents = {
+  div: sourcePositionedComponent("div"),
   p: sourcePositionedComponent("p"),
   h1: sourcePositionedComponent("h1"),
   h2: sourcePositionedComponent("h2"),
@@ -457,6 +463,79 @@ function isolateGeneratedFootnoteIds(source: string) {
   };
 }
 
+function EmbeddedNote({
+  path,
+  heading,
+  readText,
+  localSource,
+  availablePaths,
+  ancestors,
+  onOpenVaultFile,
+}: {
+  path: string;
+  heading?: string;
+  readText?: (path: string) => Promise<string>;
+  localSource?: string;
+  availablePaths?: readonly string[];
+  ancestors: readonly string[];
+  onOpenVaultFile?: (path: string, headingId?: string) => void;
+}) {
+  const [content, setContent] = useState<{
+    path: string;
+    source: string;
+  } | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setFailed(false);
+    void (
+      localSource !== undefined
+        ? Promise.resolve(localSource)
+        : (readText?.(path) ?? Promise.reject(new Error("embed_unavailable")))
+    )
+      .then((source) => {
+        if (active) setContent({ path, source });
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [path, readText, localSource]);
+  if (failed) return <p role="alert">{ja.preview.embedFailed}</p>;
+  if (!content || content.path !== path)
+    return <p role="status">{ja.preview.embedLoading}</p>;
+  let source = content.source;
+  if (heading) {
+    const ids = markdownHeadingIdsByOffset(source);
+    const headings = markdownOutline(source);
+    const offsets = [...ids.entries()];
+    const index = offsets.findIndex(([, id]) => id === heading);
+    const selected = headings[index];
+    const start = offsets[index]?.[0];
+    if (selected && start !== undefined) {
+      const next = headings.findIndex(
+        (item, i) => i > index && item.level <= selected.level,
+      );
+      source = source.slice(
+        start,
+        next === -1 ? undefined : offsets[next]?.[0],
+      );
+    } else return <p role="alert">{ja.preview.embedFailed}</p>;
+  }
+  return (
+    <MarkdownPreview
+      path={path}
+      source={source}
+      readText={readText}
+      availablePaths={availablePaths}
+      embedAncestors={ancestors}
+      onOpenVaultFile={onOpenVaultFile}
+    />
+  );
+}
+
 export function MarkdownPreview({
   source,
   path,
@@ -464,6 +543,8 @@ export function MarkdownPreview({
   onEditSource,
   onChangeSource,
   availablePaths,
+  readText,
+  embedAncestors = [],
 }: {
   source: string;
   path: string;
@@ -471,15 +552,82 @@ export function MarkdownPreview({
   onOpenVaultFile?: (path: string, headingId?: string) => void;
   onEditSource?: (offset: number) => void;
   onChangeSource?: (source: string) => void;
+  readText?: (path: string) => Promise<string>;
+  embedAncestors?: readonly string[];
 }) {
   const components: Components = {
-    ...sourcePositionedComponents,
+    ...(embedAncestors.length ? {} : sourcePositionedComponents),
     a: ({ node: _node, href, children, ...properties }) => {
       const link = href ? safeLink(href) : null;
-      const vaultPath = href ? vaultContentPath(path, href) : null;
+      const vaultPath = href
+        ? (vaultContentPath(path, href) ??
+          (href.startsWith("#") &&
+          properties.className?.split(/\s+/u).includes("obsidian-embed")
+            ? path
+            : null))
+        : null;
       const fragment = href?.includes("#")
         ? decodeURIComponent(href.slice(href.indexOf("#") + 1))
         : undefined;
+      const isEmbed = properties.className
+        ?.split(/\s+/u)
+        .includes("obsidian-embed");
+      const embeddedUrl = vaultPath
+        ? (vaultContentUrl(path, href ?? "") ??
+          (vaultPath === path
+            ? `/api/v1/content?path=${encodeURIComponent(path)}`
+            : null))
+        : null;
+      const media = vaultPath
+        ?.match(/\.(mp3|wav|ogg|m4a|flac|aac|mp4|webm|ogv|mov)$/iu)?.[1]
+        ?.toLowerCase();
+      const embedContent =
+        isEmbed && vaultPath && embeddedUrl ? (
+          /\.pdf$/iu.test(vaultPath) ? (
+            <PdfViewer path={vaultPath} contentUrl={embeddedUrl} />
+          ) : media ? (
+            <MediaViewer
+              path={vaultPath}
+              contentUrl={embeddedUrl}
+              kind={
+                ["mp4", "webm", "ogv", "mov"].includes(media)
+                  ? "video"
+                  : "audio"
+              }
+            />
+          ) : /\.(md|markdown)$/iu.test(vaultPath) &&
+            (readText || (vaultPath === path && fragment)) &&
+            (vaultPath !== path || fragment) &&
+            !embedAncestors.includes(vaultPath) ? (
+            <EmbeddedNote
+              path={vaultPath}
+              heading={fragment}
+              readText={readText}
+              localSource={vaultPath === path ? source : undefined}
+              availablePaths={availablePaths}
+              ancestors={[...embedAncestors, path]}
+              onOpenVaultFile={onOpenVaultFile}
+            />
+          ) : null
+        ) : null;
+      if (embedContent)
+        return (
+          <div className="obsidian-embed">
+            <a
+              href={markdownLinkHref(path, href ?? "") ?? undefined}
+              onClick={(event) => {
+                if (onOpenVaultFile && vaultPath) {
+                  event.preventDefault();
+                  if (fragment) onOpenVaultFile(vaultPath, fragment);
+                  else onOpenVaultFile(vaultPath);
+                }
+              }}
+            >
+              {children}
+            </a>
+            {embedContent}
+          </div>
+        );
       return (
         <a
           {...properties}
@@ -548,7 +696,7 @@ export function MarkdownPreview({
     if (!onEditSource || !(event.target instanceof Element)) return;
     if (
       event.target.closest(
-        "a,button,input,select,textarea,summary,[contenteditable=true]",
+        ".obsidian-embed,a,button,input,select,textarea,summary,[contenteditable=true]",
       )
     ) {
       return;
