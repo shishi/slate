@@ -2054,12 +2054,21 @@ export function App({
         syncConflict.operationId,
         choice,
       );
-      const nextDocument = {
-        ...document,
-        value: resolved.value,
-        revision: resolved.revision,
-        queuedOperationId: resolved.queuedOperationId,
-      };
+      const nextDocument =
+        choice === "server" && syncConflict.serverBytes
+          ? toOpenDocument(document.path, {
+              kind: "binary",
+              revision: resolved.revision,
+              size: syncConflict.serverBytes.byteLength,
+              mediaType:
+                syncConflict.serverMediaType ?? "application/octet-stream",
+            })
+          : {
+              ...document,
+              value: resolved.value,
+              revision: resolved.revision,
+              queuedOperationId: resolved.queuedOperationId,
+            };
       setDocument(nextDocument);
       autosave.resolveConflict(resolved);
       setConflictPanelClosed(true);
@@ -5062,7 +5071,9 @@ export function App({
                           ? ja.app.createConflictHelp
                           : syncConflict?.upload
                             ? ja.app.attachmentConflictHelp
-                            : ja.app.textConflictHelp}
+                            : syncConflict?.serverBytes
+                              ? ja.app.binaryReplacementConflictHelp
+                              : ja.app.textConflictHelp}
               </p>
               {conflictLoading ? <p>{ja.app.loadingServer}</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}
@@ -5096,7 +5107,7 @@ export function App({
                         downloadFile(conflict.path, conflict.serverBytes);
                     }}
                     onKeepLocal={() => {
-                      if (syncConflict?.trash) {
+                      if (syncConflict?.trash || syncConflict?.localBytes) {
                         downloadFile(
                           document.path,
                           syncConflict.localBytes ?? syncConflict.localValue,

@@ -3,6 +3,7 @@ import {
   type DirectoryContentEntry,
   serializeDirectoryContent,
 } from "../../../../shared/directory-content";
+import { normalizeNewlines } from "../../../../shared/frontmatter";
 import { hasMarkdownExtension } from "../../../../shared/markdown-path";
 import {
   encodeEditableText,
@@ -1766,6 +1767,22 @@ export class SyncEngine {
             : {}),
         };
         await this.#mutationGate.runExclusive(async () => {
+          if (
+            result.status === "conflict" &&
+            result.serverBytes &&
+            !operation.upload
+          ) {
+            const replica = await this.#database.get("replica", operation.path);
+            conflict.localBytes = replica?.textFormat
+              ? encodeEditableText(
+                  normalizeNewlines(
+                    conflict.localValue,
+                    replica.textFormat.newline,
+                  ),
+                  replica.textFormat,
+                )
+              : encoder.encode(conflict.localValue);
+          }
           const transaction = this.#database.transaction(
             ["pendingOperations", "conflicts", "drafts"],
             "readwrite",
@@ -2299,6 +2316,8 @@ export class SyncEngine {
         choice === "local"
       )
         throw new Error("creation_conflict_requires_copy");
+      if (conflict.serverBytes && choice === "local")
+        throw new Error("binary_conflict_requires_copy");
 
       let replacement: SyncOperation | undefined;
       if (choice === "server") {
@@ -2316,7 +2335,7 @@ export class SyncEngine {
           kind:
             conflict.serverLinkTarget !== undefined
               ? "metadata"
-              : conflict.trash && conflict.serverBytes
+              : conflict.serverBytes
                 ? "binary"
                 : conflict.upload
                   ? "binary"
@@ -2335,12 +2354,16 @@ export class SyncEngine {
             : {}),
           hidden: current?.hidden,
           updatedAt: conflict.serverUpdatedAt ?? current?.updatedAt,
-          ...(conflict.upload || conflict.trash
+          ...(conflict.serverBytes || conflict.upload || conflict.trash
             ? { mediaType: conflict.serverMediaType ?? current?.mediaType }
             : {}),
         });
         await transaction.objectStore("conflicts").delete(operationId);
-        if (conflict.createFile || conflict.upload?.copy)
+        if (
+          conflict.serverBytes ||
+          conflict.createFile ||
+          conflict.upload?.copy
+        )
           await transaction.objectStore("drafts").delete(conflict.path);
         await transaction.done;
       } else {

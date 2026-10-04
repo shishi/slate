@@ -123,6 +123,109 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("retains edits and a binary replacement through reload until explicit adoption", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const format = {
+      encoding: "utf-16le",
+      bom: true,
+      newline: "crlf",
+    } as const;
+    const content = "<p>unsent edit</p>\r\n";
+    const serverBytes = new Uint8Array([128, 0, 255]);
+    const revision = createHash("sha256").update(serverBytes).digest("hex");
+    await database.put("replica", {
+      path: "replaced.html",
+      kind: "html",
+      entryType: "file",
+      revision: "original",
+      size: 20,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+      textFormat: format,
+    });
+    await vault.write(
+      "replaced.html",
+      new TextEncoder().encode("<p>original</p>\r\n"),
+    );
+    const save = vi.fn(async () => {
+      throw new ApiError(400, "unsupported_encoding");
+    });
+    const remote = {
+      getTree: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+      saveText: save,
+      readFile: async () => ({
+        kind: "binary",
+        revision,
+        size: serverBytes.byteLength,
+        mediaType: "text/html",
+      }),
+      readFileBytes: async () => serverBytes,
+    } as unknown as BrowserApi;
+    const makeEngine = () =>
+      new SyncEngine({
+        database: database as SlateDatabase,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        requestPersistence: async () => true,
+      });
+    let engine = makeEngine();
+    await engine.enqueue({
+      operationId: "binary-replacement",
+      path: "replaced.html",
+      baseRevision: "original",
+      content,
+      createdAt: 1,
+    });
+    await engine.synchronize();
+    expect(engine.state.status).toBe("conflict");
+    const conflict = await database.get("conflicts", "binary-replacement");
+    expect(conflict).toMatchObject({
+      localValue: content,
+      localBytes: encodeEditableText(content, format),
+      serverBytes,
+      serverRevision: revision,
+    });
+    await engine.stop();
+    database.close();
+    database = await openSlateDatabase(databaseName);
+    engine = makeEngine();
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await engine.initialize();
+    expect(engine.state.conflicts).toEqual([conflict]);
+    expect(await api.readFile("replaced.html")).toMatchObject({
+      kind: "text",
+      content,
+      ...format,
+    });
+    expect(await api.readEditingFile?.("replaced.html")).toMatchObject({
+      kind: "text",
+      content,
+      ...format,
+    });
+    await expect(
+      engine.resolveConflict("binary-replacement", "local"),
+    ).rejects.toThrow("binary_conflict_requires_copy");
+    await engine.resolveConflict("binary-replacement", "server");
+    expect(await vault.read("replaced.html")).toEqual(serverBytes);
+    expect(await database.get("replica", "replaced.html")).toMatchObject({
+      kind: "binary",
+      revision,
+      mediaType: "text/html",
+    });
+    expect(await database.count("conflicts")).toBe(0);
+    expect(save).toHaveBeenCalledTimes(1);
+    await engine.stop();
+  });
   test.each([
     { kind: "save", failed: false, single: false },
     { kind: "create", failed: false, single: false },
@@ -1412,7 +1515,7 @@ describe("createOfflineApi", () => {
           client: "web",
           path: "moved/note.md",
           baseRevision: revision("note\r\n"),
-          content: "late input\r\n",
+          content: "late input\n",
         });
         await engine.stop();
         database.close();

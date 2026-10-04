@@ -875,7 +875,11 @@ export class BrowserSyncTransport implements SyncTransport {
           return transportFailure(readError);
         }
       }
-      if (!isConflict(error)) return transportFailure(error);
+      if (
+        !isConflict(error) &&
+        !(error instanceof ApiError && error.code === "unsupported_encoding")
+      )
+        return transportFailure(error);
       if (operation.upload?.files) {
         const files: Extract<
           SaveResult,
@@ -939,6 +943,18 @@ export class BrowserSyncTransport implements SyncTransport {
       }
       try {
         const server = await this.api.readFile(operation.path);
+        if (server.kind === "binary") {
+          const serverBytes = await this.api.readFileBytes?.(operation.path);
+          if (!serverBytes) return { status: "failed", kind: "protocol" };
+          return {
+            status: "conflict",
+            serverValue: "",
+            serverRevision: await sha256Digest(serverBytes),
+            serverBytes,
+            serverMediaType: server.mediaType,
+            serverUpdatedAt: server.updatedAt,
+          };
+        }
         if (
           server.kind !== "text" ||
           typeof server.content !== "string" ||
@@ -1953,7 +1969,8 @@ export function createOfflineApi(
     }
     const binaryConflict = conflicts.find(
       (conflict) =>
-        conflict.path === path && (conflict.upload || conflict.localBytes),
+        conflict.path === path &&
+        (conflict.upload || (conflict.trash && conflict.localBytes)),
     );
     if (binaryConflict && (binaryConflict.upload || binaryConflict.localBytes))
       return {
@@ -1971,7 +1988,10 @@ export function createOfflineApi(
       .filter(
         (conflict) =>
           conflict.path === path &&
-          (conflict.serverDeleted || conflict.createFile || conflict.trash),
+          (conflict.serverDeleted ||
+            conflict.createFile ||
+            conflict.trash ||
+            conflict.serverBytes),
       )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
     if (pending && !pending.upload) {
@@ -3158,7 +3178,22 @@ export function createOfflineApi(
     readFile: async (path) => {
       const moved = await offlineMoves.readFile(path);
       if (moved) return moved;
-      const linkConflict = (await database.getAll("conflicts")).find(
+      const conflicts = await database.getAll("conflicts");
+      if (
+        conflicts.some(
+          (conflict) =>
+            conflict.path === path &&
+            conflict.serverBytes &&
+            !conflict.upload &&
+            !conflict.trash,
+        )
+      )
+        return mutationGate.runExclusive(async () => {
+          const durable = await readDurableEditingFile(path);
+          if (!durable) throw new Error("offline_file_unavailable");
+          return durable;
+        });
+      const linkConflict = conflicts.find(
         (conflict) =>
           conflict.path === path &&
           conflict.trash?.items[0]?.replica.entryType === "symlink",

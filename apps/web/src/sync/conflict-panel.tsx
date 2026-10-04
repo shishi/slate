@@ -56,9 +56,11 @@ export function ConflictPanel({
       </div>
       <div className="conflict-actions">
         <button onClick={() => onKeepLocal(conflict)} type="button">
-          {conflict.upload || conflict.trash
+          {conflict.upload || conflict.trash || conflict.localBytes
             ? ja.sync.downloadLocal
-            : conflict.serverDeleted || conflict.createFile
+            : conflict.serverDeleted ||
+                conflict.createFile ||
+                conflict.serverBytes
               ? ja.sync.downloadEdits
               : ja.sync.keepLocal}
         </button>

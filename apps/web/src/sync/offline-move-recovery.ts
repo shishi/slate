@@ -1,3 +1,4 @@
+import { normalizeNewlines } from "../../../../shared/frontmatter";
 import { encodeEditableText } from "../../../../shared/text-codec";
 import type { BrowserApi } from "../app";
 import type { BrowserMutationGate } from "../storage/browser-mutation";
@@ -100,7 +101,10 @@ export async function recoverOfflineMoves(
     const bytes = (path: string, content: Uint8Array) => {
       const format = metadata.get(path)?.textFormat;
       return format
-        ? encodeEditableText(decoder.decode(content), format)
+        ? encodeEditableText(
+            normalizeNewlines(decoder.decode(content), format.newline),
+            format,
+          )
         : content;
     };
     const addReplica = (
@@ -122,7 +126,13 @@ export async function recoverOfflineMoves(
           path,
           "file",
           replica.textFormat
-            ? encodeEditableText(decoder.decode(content), replica.textFormat)
+            ? encodeEditableText(
+                normalizeNewlines(
+                  decoder.decode(content),
+                  replica.textFormat.newline,
+                ),
+                replica.textFormat,
+              )
             : content,
         );
       else throw new Error("offline_file_unavailable");

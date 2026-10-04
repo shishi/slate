@@ -2,6 +2,97 @@ import { readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("preserves an offline edit and a binary replacement through reload and adoption", async ({
+  page,
+  context,
+}) => {
+  const path = "binary-replacement.html";
+  const file = resolve(process.cwd(), "data/e2e-vault", path);
+  const localContent = "<p>offline edit</p>\r\n";
+  const localBytes = Buffer.concat([
+    Buffer.from([255, 254]),
+    Buffer.from(localContent, "utf16le"),
+  ]);
+  const serverBytes = Buffer.from([128, 0, 255]);
+  try {
+    await writeFile(
+      file,
+      Buffer.concat([
+        Buffer.from([255, 254]),
+        Buffer.from("<p>original</p>\r\n", "utf16le"),
+      ]),
+    );
+    await page.goto("/");
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await page.getByRole("button", { name: "編集", exact: true }).click();
+    await expect(
+      page.getByRole("textbox", { name: "ソースエディター" }),
+    ).toBeVisible();
+    await context.setOffline(true);
+    await page
+      .getByRole("textbox", { name: "ソースエディター" })
+      .fill(localContent);
+    await page.waitForFunction(async () => {
+      const database = await new Promise<IDBDatabase>((resolve) => {
+        const opening = indexedDB.open("slate");
+        opening.onsuccess = () => resolve(opening.result);
+      });
+      try {
+        return await new Promise<boolean>((resolve) => {
+          const reading = database
+            .transaction("pendingOperations")
+            .objectStore("pendingOperations")
+            .getAll();
+          reading.onsuccess = () =>
+            resolve(
+              reading.result.some(
+                (operation) => operation.path === "binary-replacement.html",
+              ),
+            );
+        });
+      } finally {
+        database.close();
+      }
+    });
+    await writeFile(file, serverBytes);
+    await context.setOffline(false);
+    await expect(
+      page.getByText(
+        "サーバーのファイルが編集できない形式へ変更されました。端末の編集とサーバー版を保持しています。両版をダウンロードでき、サーバー版を採用すると閲覧へ切り替わります。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByRole("textbox", { name: "ソースエディター" }),
+    ).toBeVisible();
+    for (const [label, bytes] of [
+      ["ローカル版をダウンロード", localBytes],
+      ["サーバー版をダウンロード", serverBytes],
+    ] as const) {
+      const downloading = page.waitForEvent("download");
+      await page.getByRole("button", { name: label, exact: true }).click();
+      const download = await downloading;
+      expect(await readFile((await download.path()) as string)).toEqual(bytes);
+    }
+    await page
+      .getByRole("button", { name: "サーバー版を使用", exact: true })
+      .click();
+    await expect(
+      page.getByRole("textbox", { name: "ソースエディター" }),
+    ).toHaveCount(0);
+    expect(await readFile(file)).toEqual(serverBytes);
+  } finally {
+    await context.setOffline(false);
+    await rm(file, { force: true });
+  }
+});
+
 for (const changed of [false, true]) {
   test(`queues directories and files Trash offline and ${changed ? "preserves both versions when the second directory changes" : "cancels and undoes synchronization"}`, async ({
     page,
