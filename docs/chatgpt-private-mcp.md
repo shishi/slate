@@ -52,15 +52,41 @@ tunnel-client run --profile slate
 Tunnel で作成した個人用接続のモバイル利用は、この組み合わせを明記した保証がないため、手順7を導入時の受け入れ条件にします。
 ローカル MCP テストの成功を、ChatGPT モバイルでの接続成功とは扱いません。
 
+## 操作スキルを含むパッケージ
+
+プラグインのソースは `plugins/slate/` に置き、MCP と同じリポジトリで管理します。
+ツール名と編集・確認手順を一緒に更新するためです。別リポジトリは不要です。
+`scripts/build-chatgpt-plugin.ts` が、登録済み MCP 接続を必須とする `.app.json`、
+マニフェスト、Vault 操作スキルとローカル導入用カタログを生成します。
+
+手順5で作成した接続のブラウザー URL から、`plugin_asdk_app` で始まる技術 ID を取得します。
+これはトンネル ID とは別です。実際の接続 ID を `SLATE_PLUGIN_APP_ID` に設定して生成します。
+
+```sh
+bun run plugin:build "$SLATE_PLUGIN_APP_ID"
+codex plugin marketplace add ./dist
+```
+
+生成物は `dist/chatgpt-plugin/`、カタログは `dist/.agents/plugins/marketplace.json` です。
+ChatGPT desktop の Plugins Directory で `Slate` ソースからインストールし、新規チャットで使います。
+接続 ID は生成物にだけ保存し、ソースへ固定しません。再生成後は導入したローカルプラグインを更新します。
+このパッケージは Slate の認証を追加せず、既に登録された接続を参照します。
+
+ローカルカタログは desktop 向けの導入経路です。これを Web・モバイルへの配布経路とは扱いません。
+Web・モバイルでは手順5–7の個人用 MCP 接続を使い、操作指示はサーバーの初期化応答から受け取ります。
+スキルを含むパッケージの形式と接続 ID の取得方法は
+[公式のパッケージ手順](https://developers.openai.com/plugins/build/plugins)に従います。
+
+## ローカル検証
+
 外部サービスなしで MCP の初期化、操作指示、読み書き、Host／Origin 拒否を検証できます。
 次のテストは一時 Vault と localhost の HTTP 待受を使い、Tailscale、OpenAI アカウント、API キーを必要としません。
 
 ```sh
-bun test apps/server/test/mcp.test.ts
+bun test apps/server/test/mcp.test.ts tests/chatgpt-plugin.test.ts
 ```
 
 MCP は初期化応答の `instructions` で、読み取り後の版付き更新、操作 ID の再利用条件、
 プレビュー後のユーザー確認を接続先モデルに伝えます。
 添付アップロードの URL への PUT は MCP とは別の HTTP 通信です。
 トンネルの登録だけでは添付の転送経路にならないため、README の添付アップロード手順には tailnet 内から到達できる実行環境が必要です。
-

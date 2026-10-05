@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "slate",
+  "version": "0.1.0",
+  "description": "Search, read, and edit notes in your Slate Vault through its private MCP connection.",
+  "extensions": {
+    "com.openai": {
+      "apps": "./.app.json",
+      "interface": {
+        "displayName": "Slate",
+        "shortDescription": "Read and edit your Slate notes",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "defaultPrompt": [
+          "Find my notes about this topic in Slate and summarize them.",
+          "Create a note in Slate from this conversation."
+        ]
+      }
+    }
+  }
+}

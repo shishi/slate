@@ -265,6 +265,7 @@ export function registerMcpRoutes(
         instructions: [
           "Slate operates on the server's published Vault, not unsynced device drafts.",
           "Read a file before editing and pass its revision as baseRevision to save_text; never force an overwrite after a conflict.",
+          "After creating, editing, or restoring a file, read it back and verify the requested content before reporting success.",
           "Use a stable client label and a new operationId per change; reuse that ID only when retrying the identical change.",
           "For preview_/confirm_ pairs, show the preview and obtain user approval before confirming the same targets with the returned confirmationId and the same client.",
           "If a preview expires or its targets change, request a fresh preview and approval.",
