@@ -853,6 +853,8 @@ test("serves published Vault resources and tools, exact binary reads and idempot
     clientInfo: { name: "slate-test", version: "1" },
   });
   expect(initialized.serverInfo.name).toBe("slate");
+  expect(initialized.instructions).toContain("baseRevision");
+  expect(initialized.instructions).toContain("preview_");
   expect(
     (await result("tools/list")).tools.map(
       (tool: { name: string }) => tool.name,
@@ -1084,25 +1086,97 @@ test("accepts the private reverse proxy and rejects foreign Origins and Hosts be
   expect(
     (await rpc("tools/list", {}, { address: "172.18.0.1", origin })).status,
   ).toBe(200);
+  expect(ledger.listMcpAudit()).toEqual([]);
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch: (request) => app.fetch(request),
   });
   try {
-    const response = await fetch(`${server.url}mcp`, {
-      method: "POST",
-      headers: {
-        Host: new URL(origin).host,
-        Origin: origin,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2025-11-25",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    let id = 0;
+    const request = async (method: string, params = {}) => {
+      const response = await fetch(`${server.url}mcp`, {
+        method: "POST",
+        headers: {
+          Host: new URL(origin).host,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": "2025-11-25",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+      });
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      const message = JSON.parse(
+        response.headers.get("content-type")?.includes("text/event-stream")
+          ? (text
+              .split("\n")
+              .find((line) => line.startsWith("data: "))
+              ?.slice(6) ?? "null")
+          : text,
+      );
+      expect(message.error).toBeUndefined();
+      return message.result;
+    };
+    const initialized = await request("initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "slate-plugin-test", version: "1" },
     });
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain("save_text");
+    expect(initialized.instructions).toContain("baseRevision");
+    const tools = (await request("tools/list")).tools;
+    expect(
+      tools.find((tool: { name: string }) => tool.name === "read_file")
+        .annotations.readOnlyHint,
+    ).toBe(true);
+    expect(
+      tools.find((tool: { name: string }) => tool.name === "save_text")
+        .annotations.readOnlyHint,
+    ).toBe(false);
+    const path = "plugin-check.md";
+    const client = "slate-plugin-test";
+    expect(
+      (
+        await request("tools/call", {
+          name: "create_file",
+          arguments: {
+            path,
+            content: "created\n",
+            client,
+            operationId: "plugin-create",
+          },
+        })
+      ).isError,
+    ).not.toBe(true);
+    const original = (
+      await request("tools/call", {
+        name: "read_file",
+        arguments: { path },
+      })
+    ).structuredContent;
+    expect(original.content).toEndWith("created\n");
+    expect(
+      (
+        await request("tools/call", {
+          name: "save_text",
+          arguments: {
+            path,
+            content: original.content.replace("created\n", "updated\n"),
+            baseRevision: original.revision,
+            client,
+            operationId: "plugin-update",
+          },
+        })
+      ).isError,
+    ).not.toBe(true);
+    const updated = (
+      await request("tools/call", {
+        name: "read_file",
+        arguments: { path },
+      })
+    ).structuredContent;
+    expect(updated.content).toEndWith("updated\n");
+    expect(await readFile(join(vaultRoot, path), "utf8")).toBe(updated.content);
   } finally {
     server.stop(true);
   }
@@ -1111,7 +1185,9 @@ test("accepts the private reverse proxy and rejects foreign Origins and Hosts be
     { ledger },
   );
   expect((await localApp.request("/mcp", { method: "POST" })).status).toBe(404);
-  expect(ledger.listMcpAudit()).toEqual([]);
+  expect(ledger.listMcpAudit().map((entry) => entry.tool)).toContain(
+    "save_text",
+  );
 });
 
 test("bounds audit metadata to 90 days and 10000 records across restart with activity pagination", async () => {
