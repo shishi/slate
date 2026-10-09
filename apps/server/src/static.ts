@@ -134,7 +134,11 @@ export async function registerStaticWeb(
     let file = fallback ? index : await lookupFile(root, requestedPath);
     if (file.kind === "blocked") return context.notFound();
     if (file.kind === "missing") {
-      if (requestedPath === "assets" || requestedPath.startsWith("assets/")) {
+      if (
+        requestedPath === "assets" ||
+        requestedPath.startsWith("assets/") ||
+        requestedPath.startsWith(".well-known/")
+      ) {
         return context.notFound();
       }
       if (extname(requestedPath) !== "") return context.notFound();

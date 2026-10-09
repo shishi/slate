@@ -62,6 +62,9 @@ describe("registerStaticWeb", () => {
     const missingExtensionlessAsset = await server.request("/assets/missing");
     const unknownApi = await server.request("/api/not-a-route");
     const encodedApi = await server.request("/api%2Fv1%2Ftree");
+    const oauthMetadata = await server.request(
+      "/.well-known/oauth-protected-resource/mcp",
+    );
 
     expect(index.status).toBe(200);
     expect(await index.text()).toContain("<h1>Slate</h1>");
@@ -84,7 +87,13 @@ describe("registerStaticWeb", () => {
     expect(post.headers.get("allow")).toBe("GET, HEAD");
     expect(encodedApi.status).toBe(404);
     expect(missingExtensionlessAsset.status).toBe(404);
-    for (const response of [directory, symlinked, missingAsset, unknownApi]) {
+    for (const response of [
+      directory,
+      symlinked,
+      missingAsset,
+      unknownApi,
+      oauthMetadata,
+    ]) {
       const body = await response.text();
       expect(response.status).toBe(404);
       expect(body).not.toContain("do not expose");
