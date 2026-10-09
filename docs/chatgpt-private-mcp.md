@@ -166,7 +166,17 @@ Main、Run、Tailscale 自体の自動起動もホスト管理側で設定しま
 停止は `systemctl --user stop slate-tunnel.service`、再開は `systemctl --user start slate-tunnel.service` です。
 キー交換は同じ権限の新キーを秘密ファイルへ保存し、サービス再起動と実際の読み取りに成功してから旧キーを失効させます。
 
-## 5. ChatGPT Web に登録する
+## 5. Tunnel 接続を ChatGPT に登録する
+
+以下は公式資料に記載された、カスタム MCP 接続の新規登録手順です。
+既存のパッケージ型 plugin に Tunnel の設定欄があることを意味しません。
+対象アカウントでこの登録機能を利用できることが必要です。
+ホストの構築前に登録機能の有無を確認し、構築後に接続とツール検出を確認します。
+
+`mcp.json` に `.ts.net/mcp` を指定した plugin は、その URL に直接接続します。
+同じ名前の Tunnel を作成しても、自動的に Tunnel 経由には切り替わりません。
+この直接接続には MCP を実行する環境から tailnet への到達性が必要です。
+端末の Tailscale 接続を、ChatGPT のクラウド実行環境の到達性と混同しないでください。
 
 1. `tunnel-client` を稼働させたまま、利用する個人アカウントで [ChatGPT Plugins](https://chatgpt.com/plugins) を開きます。
 2. **＋ → Add custom MCP server** を選びます。
@@ -175,8 +185,9 @@ Main、Run、Tailscale 自体の自動起動もホスト管理側で設定しま
 5. リスク説明を確認して **I understand and want to continue**、**Create as a plugin** を選びます。
 6. 個人用 plugin の Slate を開いてインストールし、新規 Chat または Work の会話で `@` から選びます。
 
-Developer mode の旧設定画面を前提にしません。登録項目がない場合は、表示中のアカウント・
-ワークスペースとカスタム MCP の提供条件を確認します。Tunnel が一覧にない場合は、
+登録項目自体がない場合と、登録画面の Tunnel 一覧に対象がない場合は別の問題です。
+前者は、この手順による登録を実行できない状態です。既存 plugin のファイル編集で
+登録機能を追加することはできません。後者では、
 ChatGPT ワークスペースの関連付けと利用者の Read／Use を確認します。
 ツールを更新したら接続の設定で Refresh を行い、ツール一覧を取り直します。
 
@@ -194,7 +205,7 @@ ChatGPT ワークスペースの関連付けと利用者の Read／Use を確認
 モバイルで plugin が選べない、または書き込みが拒否される場合は、Web の成功をもって
 元の要件が成立したと扱いません。端末別の結果が揃って初めて導入完了です。
 
-添付アップロードの `begin_upload` が返す URL への PUT は、MCP 呼び出しとは別の通信です。
+添付アップロードの `create_upload_url` が返す URL への PUT は、MCP 呼び出しとは別の通信です。
 トンネル登録だけでは ChatGPT からその私設 URL に到達できません。
 添付アップロードには tailnet 内で PUT を実行する環境が必要です。
 ノートの読み書きと、添付転送の可否を区別してください。
