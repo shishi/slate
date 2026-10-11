@@ -6820,11 +6820,9 @@ export function App({
             {error ? <p role="alert">{error}</p> : null}
             {operation.kind === "trash" || operation.kind === "batch_trash" ? (
               <p>
-                {ja.app.trashWarning(
-                  operation.kind === "trash"
-                    ? operation.path
-                    : ja.explorer.selectedItems(operation.paths.length),
-                )}
+                {operation.kind === "trash"
+                  ? operation.path
+                  : ja.explorer.selectedItems(operation.paths.length)}
               </p>
             ) : (
               <label>

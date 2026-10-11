@@ -1,3 +1,4 @@
+import { statfs } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
 import { VaultError } from "../domain/errors";
@@ -205,7 +206,14 @@ export async function startVaultWatcher(
   options: VaultWatcherOptions,
 ): Promise<VaultWatcher> {
   const vaultRoot = resolve(options.vaultRoot);
+  // SMB2 directory watches retain child handles that block folder renames.
+  const usePolling =
+    process.platform === "linux" &&
+    (await statfs(vaultRoot)).type >>> 0 === 0xfe534d42;
   const watcher = (options.watchFactory ?? watch)(vaultRoot, {
+    usePolling,
+    interval: 1_000,
+    binaryInterval: 1_000,
     ignoreInitial: true,
     followSymlinks: false,
     ignored: (candidate) => ignored(vaultRoot, candidate),

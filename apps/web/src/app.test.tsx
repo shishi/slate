@@ -7844,9 +7844,9 @@ describe("App", () => {
     expect(trashEntry).not.toHaveBeenCalled();
     await waitFor(() =>
       expect(
-        screen.getByText(
-          "_assets/old.png を物理削除せず ごみ箱 へ移動します。",
-        ),
+        within(screen.getByRole("dialog")).getByText("_assets/old.png", {
+          exact: true,
+        }),
       ).toBeVisible(),
     );
     fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
@@ -7970,9 +7970,12 @@ describe("App", () => {
         name: "_assets/confirmed-late.png をごみ箱へ移動",
       }),
     );
-    await screen.findByText(
-      "_assets/confirmed-late.png を物理削除せず ごみ箱 へ移動します。",
-    );
+    expect(
+      within(await screen.findByRole("dialog")).getByText(
+        "_assets/confirmed-late.png",
+        { exact: true },
+      ),
+    ).toBeVisible();
 
     fireEvent.click(
       await screen.findByRole("button", { name: "ごみ箱へ移動する" }),
@@ -8043,9 +8046,7 @@ describe("App", () => {
 
     const dialog = await screen.findByRole("dialog");
     expect(
-      within(dialog).getByText(
-        "_assets/wait.png を物理削除せず ごみ箱 へ移動します。",
-      ),
+      within(dialog).getByText("_assets/wait.png", { exact: true }),
     ).toBeVisible();
     expect(statusReads).toBeGreaterThanOrEqual(3);
     expect(scanStarts).toBe(2);

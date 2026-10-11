@@ -256,8 +256,6 @@ export const ja = {
     closeFile: (label: string) => `${label} を閉じる`,
     orphanLabel: (count: number) => `未参照ファイル ${count}`,
     orphanCount: (count: number) => `未参照ファイル ${count}`,
-    trashWarning: (target: string) =>
-      `${target} を物理削除せず ごみ箱 へ移動します。`,
     updateLinks: (count: number) => `${count}件のリンクを更新します`,
     linkOccurrences: (count: number) => `（${count}件）`,
     executeTrashItems: (count: number) => `${count}項目をごみ箱へ移動する`,

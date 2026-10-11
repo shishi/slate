@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   chmod,
+  mkdir,
   mkdtemp,
   open,
   readdir,
@@ -18,6 +19,7 @@ import {
 } from "../src/change/atomic-file";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { recoverPendingChanges } from "../src/change/recovery";
+import { startVaultWatcher, type VaultWatcher } from "../src/change/watcher";
 import { Ledger } from "../src/storage/ledger";
 
 const audit = { actor: "nas-test", client: "test" };
@@ -219,11 +221,64 @@ async function fixture() {
     coordinator,
     async close() {
       ledger.close();
-      await rm(vaultRoot, { recursive: true });
+      await rm(vaultRoot, { recursive: true, force: true });
       await rm(stateRoot, { recursive: true });
     },
   };
 }
+
+test("trashes and restores a watched folder while continuing to capture external edits", async () => {
+  const f = await fixture();
+  let watcher: VaultWatcher | undefined;
+  try {
+    await mkdir(join(f.vaultRoot, "folder/child/empty"), { recursive: true });
+    const path = "folder/child/note.md";
+    await writeFile(join(f.vaultRoot, path), "before\n");
+    watcher = await startVaultWatcher({
+      vaultRoot: f.vaultRoot,
+      ledger: f.ledger,
+      revisionStore: f.coordinator.revisionStore,
+      readAccess: (operation) => f.coordinator.readVault(operation),
+    });
+    await writeFile(join(f.vaultRoot, path), "external edit\n");
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (
+        f.ledger.latestRevision(path)?.revision === revision("external edit\n")
+      )
+        break;
+      await Bun.sleep(100);
+    }
+    expect(f.ledger.latestRevision(path)?.revision).toBe(
+      revision("external edit\n"),
+    );
+    const trashed = await f.coordinator.trashEntry({
+      ...audit,
+      operationId: "trash-watched-folder",
+      path: "folder",
+    });
+    if (!trashed.trashId || !trashed.revision)
+      throw new Error("missing_trash_result");
+    expect(await readdir(f.vaultRoot)).toEqual([]);
+    expect(
+      await Bun.file(
+        join(f.stateRoot, "trash", trashed.trashId, "child/note.md"),
+      ).text(),
+    ).toBe("external edit\n");
+    await f.coordinator.restoreTrash({
+      ...audit,
+      operationId: "restore-watched-folder",
+      trashId: trashed.trashId,
+      baseRevision: trashed.revision,
+    });
+    expect(await Bun.file(join(f.vaultRoot, path)).text()).toBe(
+      "external edit\n",
+    );
+    expect(await readdir(join(f.vaultRoot, "folder/child/empty"))).toEqual([]);
+  } finally {
+    await watcher?.close();
+    await f.close();
+  }
+});
 
 test("saves, replays, restores history, moves, duplicates and restores trash with a local ledger", async () => {
   const f = await fixture();

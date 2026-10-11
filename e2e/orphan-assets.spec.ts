@@ -34,7 +34,7 @@ test("reviews a full-size orphan image before moving it to Trash", async ({
     .getByRole("button", { name: "_assets/orphan.png をごみ箱へ移動" })
     .click();
   await expect(
-    page.getByText("_assets/orphan.png を物理削除せず ごみ箱 へ移動します。"),
+    page.getByRole("dialog").getByText("_assets/orphan.png", { exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "ごみ箱へ移動する" }).click();
 
