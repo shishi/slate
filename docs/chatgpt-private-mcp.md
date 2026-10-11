@@ -63,7 +63,7 @@ ChatGPT ワークスペースに関連付けます。Funnel や認証なしの�
 
 ## 1. Slate と Tailscale の準備
 
-Slate を動かすホストで [README の公開範囲とホスト管理](../README.md#公開範囲とホスト管理)
+Slate を動かすホストで [サーバーの公開範囲とホスト管理](server-operations.md#公開範囲とホスト管理)
 に従い、Main と Run を用意します。Vault と SQLite 状態ディレクトリは永続化します。
 MCP が使うのは Main の `/mcp` です。Run は Slate の HTML 実行用で、MCP 接続先ではありません。
 
