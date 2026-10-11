@@ -1,3 +1,5 @@
+import { mediaKind, mediaTypeForPath } from "../../../../../shared/media-kind";
+
 export type AttachmentLanguage = "markdown" | "html" | "plain";
 
 export type UploadedAttachment = {
@@ -5,6 +7,23 @@ export type UploadedAttachment = {
   type: string;
   path: string;
 };
+
+export function availableFilePath(
+  requested: string,
+  occupied: Set<string>,
+): string {
+  const extension = /\.[^./]+$/.exec(requested)?.[0] ?? "";
+  const stem = extension ? requested.slice(0, -extension.length) : requested;
+  let path = requested;
+  for (
+    let suffix = 2;
+    occupied.has(path.normalize("NFC").toLocaleLowerCase("en-US"));
+    suffix += 1
+  )
+    path = `${stem}-${suffix}${extension}`;
+  occupied.add(path.normalize("NFC").toLocaleLowerCase("en-US"));
+  return path;
+}
 
 const unsafePortableCharacter = /[<>:"/\\|?*]/;
 const reservedDeviceName = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -85,11 +104,6 @@ function htmlText(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
-function isImage(attachment: UploadedAttachment): boolean {
-  if (attachment.type.toLowerCase().startsWith("image/")) return true;
-  return /\.(?:avif|gif|jpe?g|png|svg|webp)$/i.test(attachment.name);
-}
-
 export function attachmentMarkup(
   documentPath: string,
   language: AttachmentLanguage,
@@ -99,14 +113,17 @@ export function attachmentMarkup(
     .map((attachment) => {
       const url = vaultRelativeUrl(documentPath, attachment.path);
       if (language === "plain") return url;
+      const image =
+        mediaKind(attachment.type) === "image" ||
+        mediaKind(mediaTypeForPath(attachment.path)) === "image";
       if (language === "html") {
         const label = htmlText(attachment.name);
-        return isImage(attachment)
+        return image
           ? `<img alt="${label}" src="${url}">`
           : `<a href="${url}">${label}</a>`;
       }
       const label = markdownLabel(attachment.name);
-      return isImage(attachment) ? `![${label}](${url})` : `[${label}](${url})`;
+      return image ? `![${label}](${url})` : `[${label}](${url})`;
     })
     .join("\n");
 }

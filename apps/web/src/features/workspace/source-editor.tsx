@@ -2,12 +2,24 @@ import {
   autocompletion,
   type CompletionContext,
 } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  redo,
+  undo,
+} from "@codemirror/commands";
 import { css } from "@codemirror/lang-css";
 import { html } from "@codemirror/lang-html";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
-import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import {
+  deleteMarkupBackward,
+  insertNewlineContinueMarkupCommand,
+  markdown,
+  markdownLanguage,
+} from "@codemirror/lang-markdown";
 import {
   HighlightStyle,
   syntaxHighlighting,
@@ -18,6 +30,7 @@ import {
   Compartment,
   EditorState,
   type Extension,
+  Prec,
   Transaction,
 } from "@codemirror/state";
 import {
@@ -39,11 +52,14 @@ import {
   extractMarkdownTags,
   MAX_SEARCH_RESULTS,
 } from "../../../../../shared/vault-search";
+import type { LinkMetadata } from "../../api/generated";
 import { ja } from "../../ui/ja";
 import {
   type DocumentHeading,
   markdownOutline,
 } from "../preview/document-outline";
+import { codeHighlighting } from "./code-highlighting";
+import type { WorkspaceCommand } from "./command-switcher";
 import {
   applyMarkdownEdit,
   type MarkdownEditCommand,
@@ -51,8 +67,10 @@ import {
 import { applyMarkdownLinkEdit, type MarkdownLinkStyle } from "./markdown-link";
 import {
   applyMarkdownTableEdit,
+  autoFormatMarkdownTable,
   type MarkdownTableCommand,
 } from "./markdown-table";
+import { pastedLinkMarkup, pastedWebUrl } from "./pasted-link";
 import type { SourceLanguage } from "./source-language";
 
 export type { SourceLanguage } from "./source-language";
@@ -64,7 +82,6 @@ export type SourceNavigation = {
 };
 
 export type SourceScrollOrigin = "restore" | "user";
-export type SourceEditorCommand = MarkdownTableCommand | "insert-link";
 
 const slateDarkHighlightStyle = HighlightStyle.define([
   { tag: tags.keyword, color: "#cba6f7" },
@@ -105,10 +122,9 @@ export type SourceEditorProps = {
   onAttachmentError?: () => void;
   linkTargets?: readonly string[];
   onReadLinkSource?: (path: string) => Promise<string>;
+  onReadLinkMetadata?: (url: string) => Promise<LinkMetadata>;
   onReadTagCandidates?: () => Promise<readonly string[]>;
-  onCommandReady?: (
-    run: ((command: SourceEditorCommand) => boolean) | null,
-  ) => void;
+  onCommandsChange?: (commands: WorkspaceCommand[]) => void;
 };
 
 type MarkdownLinkDraft = {
@@ -118,7 +134,11 @@ type MarkdownLinkDraft = {
 };
 
 function languageExtension(language: SourceLanguage): Extension {
-  if (language === "markdown") return markdown();
+  return [nativeLanguageExtension(language), codeHighlighting(language)];
+}
+
+function nativeLanguageExtension(language: SourceLanguage): Extension {
+  if (language === "markdown") return markdown({ addKeymap: false });
   if (language === "html") return html();
   if (language === "css") return css();
   if (language === "json") return json();
@@ -130,6 +150,10 @@ function languageExtension(language: SourceLanguage): Extension {
   }
   return [];
 }
+
+const continueMarkdown = insertNewlineContinueMarkupCommand({
+  nonTightLists: false,
+});
 
 function applyMarkdownCommand(
   view: EditorView,
@@ -199,25 +223,86 @@ const markdownInsertCommands: readonly {
   { command: "mermaid", label: ja.editor.mermaid },
 ];
 
-export const markdownTableCommands: readonly {
+const markdownTableCommands: readonly {
   command: MarkdownTableCommand;
   label: string;
+  searchText: string;
 }[] = [
-  { command: "insert-table", label: ja.editor.insertTable },
-  { command: "format-table", label: ja.editor.formatTable },
-  { command: "table-row-before", label: ja.editor.rowBefore },
-  { command: "table-row-after", label: ja.editor.rowAfter },
-  { command: "table-row-delete", label: ja.editor.deleteRow },
-  { command: "table-row-up", label: ja.editor.rowUp },
-  { command: "table-row-down", label: ja.editor.rowDown },
-  { command: "table-column-before", label: ja.editor.columnBefore },
-  { command: "table-column-after", label: ja.editor.columnAfter },
-  { command: "table-column-delete", label: ja.editor.deleteColumn },
-  { command: "table-column-left", label: ja.editor.columnLeft },
-  { command: "table-column-right", label: ja.editor.columnRight },
-  { command: "table-align-left", label: ja.editor.alignLeft },
-  { command: "table-align-center", label: ja.editor.alignCenter },
-  { command: "table-align-right", label: ja.editor.alignRight },
+  {
+    command: "insert-table",
+    label: ja.editor.insertTable,
+    searchText: "insert table",
+  },
+  {
+    command: "format-table",
+    label: ja.editor.formatTable,
+    searchText: "format table",
+  },
+  {
+    command: "table-row-before",
+    label: ja.editor.rowBefore,
+    searchText: "add row above",
+  },
+  {
+    command: "table-row-after",
+    label: ja.editor.rowAfter,
+    searchText: "add row below",
+  },
+  {
+    command: "table-row-delete",
+    label: ja.editor.deleteRow,
+    searchText: "delete row",
+  },
+  {
+    command: "table-row-up",
+    label: ja.editor.rowUp,
+    searchText: "move row up",
+  },
+  {
+    command: "table-row-down",
+    label: ja.editor.rowDown,
+    searchText: "move row down",
+  },
+  {
+    command: "table-column-before",
+    label: ja.editor.columnBefore,
+    searchText: "add column left",
+  },
+  {
+    command: "table-column-after",
+    label: ja.editor.columnAfter,
+    searchText: "add column right",
+  },
+  {
+    command: "table-column-delete",
+    label: ja.editor.deleteColumn,
+    searchText: "delete column",
+  },
+  {
+    command: "table-column-left",
+    label: ja.editor.columnLeft,
+    searchText: "move column left",
+  },
+  {
+    command: "table-column-right",
+    label: ja.editor.columnRight,
+    searchText: "move column right",
+  },
+  {
+    command: "table-align-left",
+    label: ja.editor.alignLeft,
+    searchText: "align left",
+  },
+  {
+    command: "table-align-center",
+    label: ja.editor.alignCenter,
+    searchText: "align center",
+  },
+  {
+    command: "table-align-right",
+    label: ja.editor.alignRight,
+    searchText: "align right",
+  },
 ];
 
 export function SourceEditor({
@@ -240,10 +325,14 @@ export function SourceEditor({
   onAttachmentError,
   linkTargets = [],
   onReadLinkSource,
+  onReadLinkMetadata,
   onReadTagCandidates,
-  onCommandReady,
+  onCommandsChange,
 }: SourceEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const [linkPasteNotice, setLinkPasteNotice] = useState("");
+  const onReadLinkMetadataRef = useRef(onReadLinkMetadata);
+  onReadLinkMetadataRef.current = onReadLinkMetadata;
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const linkTargetListId = useId();
   const [linkDraft, setLinkDraft] = useState<MarkdownLinkDraft | null>(null);
@@ -269,6 +358,9 @@ export function SourceEditor({
   >(undefined);
   const openLinkDialogRef = useRef<() => boolean>(() => false);
   const openTableDialogRef = useRef<() => boolean>(() => false);
+  const pasteClipboardLinkRef = useRef<(kind: "title" | "card") => void>(
+    () => undefined,
+  );
   const viewRef = useRef<EditorView | null>(null);
   const initialValueRef = useRef(value);
   const initialLanguageRef = useRef(language);
@@ -284,7 +376,6 @@ export function SourceEditor({
   const onAttachmentErrorRef = useRef(onAttachmentError);
   const onReadLinkSourceRef = useRef(onReadLinkSource);
   const onReadTagCandidatesRef = useRef(onReadTagCandidates);
-  const onCommandReadyRef = useRef(onCommandReady);
   const tagCandidatesRef = useRef<Promise<readonly string[]> | null>(null);
   const cancelInitialScrollRef = useRef<() => void>(() => undefined);
   const applyingExternalRef = useRef(false);
@@ -304,7 +395,6 @@ export function SourceEditor({
   onAttachmentErrorRef.current = onAttachmentError;
   onReadLinkSourceRef.current = onReadLinkSource;
   onReadTagCandidatesRef.current = onReadTagCandidates;
-  onCommandReadyRef.current = onCommandReady;
   documentPathRef.current = documentPath;
 
   openLinkDialogRef.current = () => {
@@ -407,6 +497,107 @@ export function SourceEditor({
     const parent = containerRef.current;
     if (!parent) return;
     let active = true;
+    let titlePaste = false;
+    const pendingLinks = new Set<{
+      from: number;
+      to: number;
+      documentKey: string | null;
+    }>();
+    const pasteLink = (
+      view: EditorView,
+      text: string,
+      kind: "title" | "card",
+      range: { from: number; to: number } = view.state.selection.main,
+    ) => {
+      if (!active || view.state.readOnly || languageRef.current !== "markdown")
+        return;
+      setLinkPasteNotice("");
+      text = text.replace(/\r\n?/gu, "\n");
+      const url = pastedWebUrl(text);
+      if (url) text = url;
+      const from = range.from;
+      view.dispatch({
+        changes: { from, to: range.to, insert: text },
+        selection: { anchor: from + text.length },
+        userEvent: "input.paste",
+      });
+      const readMetadata = onReadLinkMetadataRef.current;
+      if (!url || !readMetadata) return;
+      // Table formatting can move the inserted URL during the paste transaction.
+      const pastedTo = view.state.selection.main.head;
+      const pastedFrom = pastedTo - text.length;
+      if (
+        pastedFrom < 0 ||
+        view.state.doc.sliceString(pastedFrom, pastedTo) !== text
+      )
+        return;
+      const pending = {
+        from: pastedFrom,
+        to: pastedTo,
+        documentKey: documentKeyRef.current,
+      };
+      pendingLinks.add(pending);
+      setLinkPasteNotice(ja.editor.linkMetadataLoading);
+      void readMetadata(url)
+        .then((metadata) => {
+          if (
+            !active ||
+            !pendingLinks.delete(pending) ||
+            pending.documentKey !== documentKeyRef.current ||
+            view.state.readOnly
+          )
+            return;
+          let insert = pastedLinkMarkup(url, metadata, kind);
+          if (kind === "card") {
+            const before = view.state.doc.sliceString(0, pending.from);
+            const after = view.state.doc.sliceString(pending.to);
+            insert = `${before && !before.endsWith("\n\n") ? (before.endsWith("\n") ? "\n" : "\n\n") : ""}${insert}${after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n"}`;
+          }
+          view.dispatch({
+            changes: { from: pending.from, to: pending.to, insert },
+            userEvent: "input.paste",
+          });
+          setLinkPasteNotice("");
+        })
+        .catch(() => {
+          if (
+            active &&
+            pendingLinks.delete(pending) &&
+            pending.documentKey === documentKeyRef.current
+          )
+            setLinkPasteNotice(ja.editor.linkMetadataFailed);
+        });
+    };
+    pasteClipboardLinkRef.current = (kind) => {
+      const view = viewRef.current;
+      if (!view || view.state.readOnly || languageRef.current !== "markdown")
+        return;
+      const selection = view.state.selection.main;
+      const pending = {
+        from: selection.from,
+        to: selection.to,
+        documentKey: documentKeyRef.current,
+      };
+      pendingLinks.add(pending);
+      void (
+        navigator.clipboard?.readText() ??
+        Promise.reject(new Error("clipboard_unavailable"))
+      )
+        .then((text) => {
+          if (
+            active &&
+            pendingLinks.delete(pending) &&
+            pending.documentKey === documentKeyRef.current
+          ) {
+            pasteLink(view, text, kind, pending);
+            view.focus();
+          }
+        })
+        .catch(() => {
+          pendingLinks.delete(pending);
+          if (active) setLinkPasteNotice(ja.editor.linkClipboardFailed);
+        });
+    };
     let attachmentSequence = 0;
     const pendingAttachments = new Map<number, { from: number; to: number }>();
     const attachFiles = (
@@ -453,6 +644,51 @@ export function SourceEditor({
         highlightActiveLine(),
         syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
+        EditorState.transactionFilter.of((transaction) => {
+          if (
+            languageRef.current !== "markdown" ||
+            transaction.startState.readOnly ||
+            viewRef.current?.compositionStarted ||
+            (!transaction.docChanged &&
+              !transaction.isUserEvent("input.type.compose")) ||
+            !(
+              transaction.isUserEvent("input") ||
+              transaction.isUserEvent("delete")
+            )
+          )
+            return transaction;
+          const source = transaction.newDoc.toString();
+          let tableCursor = transaction.newSelection.main.head;
+          let edit = autoFormatMarkdownTable(source, tableCursor);
+          transaction.changes.iterChangedRanges((_from, _to, from) => {
+            if (edit) return;
+            tableCursor = from;
+            edit = autoFormatMarkdownTable(source, tableCursor);
+          });
+          if (!edit) return transaction;
+          const { from, to, insert, cursor } = edit;
+          const changes = diff(source.slice(from, to), insert).map(
+            (change) => ({
+              from: from + change.fromA,
+              to: from + change.toA,
+              insert: insert.slice(change.fromB, change.toB),
+            }),
+          );
+          return [
+            transaction,
+            {
+              changes,
+              selection:
+                transaction.newSelection.ranges.length === 1 &&
+                transaction.newSelection.main.empty &&
+                tableCursor === transaction.newSelection.main.head &&
+                cursor !== undefined
+                  ? { anchor: cursor }
+                  : undefined,
+              sequential: true,
+            },
+          ];
+        }),
         EditorView.theme({}, { dark: true }),
         autocompletion(),
         markdownLanguage.data.of({
@@ -524,26 +760,6 @@ export function SourceEditor({
               applyMarkdownCommand(view, "italic"),
           },
           {
-            key: "Mod-Shift-x",
-            run: (view) =>
-              languageRef.current === "markdown" &&
-              applyMarkdownCommand(view, "strikethrough"),
-          },
-          {
-            key: "Mod-Shift-h",
-            run: (view) =>
-              languageRef.current === "markdown" &&
-              applyMarkdownCommand(view, "highlight"),
-          },
-          {
-            key: "Mod-Shift-t",
-            run: () => openTableDialogRef.current(),
-          },
-          {
-            key: "Mod-k",
-            run: () => openLinkDialogRef.current(),
-          },
-          {
             key: "Tab",
             run: (view) =>
               languageRef.current === "markdown" &&
@@ -559,8 +775,18 @@ export function SourceEditor({
             key: "Enter",
             run: (view) =>
               languageRef.current === "markdown" &&
-              applyMarkdownTableCommand(view, "table-row-after"),
+              !view.state.readOnly &&
+              (applyMarkdownTableCommand(view, "table-row-after") ||
+                continueMarkdown(view)),
           },
+          {
+            key: "Backspace",
+            run: (view) =>
+              languageRef.current === "markdown" &&
+              !view.state.readOnly &&
+              deleteMarkupBackward(view),
+          },
+          indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -577,6 +803,25 @@ export function SourceEditor({
         }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
+            for (const pending of pendingLinks) {
+              let touched = false;
+              update.changes.iterChangedRanges((from, to) => {
+                if (
+                  pending.from === pending.to
+                    ? from <= pending.from && to >= pending.to
+                    : (from < pending.to && to > pending.from) ||
+                      (from === to && from > pending.from && from < pending.to)
+                )
+                  touched = true;
+              });
+              if (touched) {
+                pendingLinks.delete(pending);
+                setLinkPasteNotice("");
+              } else {
+                pending.from = update.changes.mapPos(pending.from, 1);
+                pending.to = update.changes.mapPos(pending.to, -1);
+              }
+            }
             const pendingLink = linkSelectionRef.current;
             if (pendingLink) {
               let selectionEdited = false;
@@ -660,47 +905,112 @@ export function SourceEditor({
             }
           }
         }),
-        EditorView.domEventHandlers({
-          blur: () => {
-            onBlurRef.current();
-            return false;
-          },
-          dragover: (event) => {
-            if (!event.dataTransfer?.types.includes("Files")) return false;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = "copy";
-            return true;
-          },
-          drop: (event, view) => {
-            const files = Array.from(event.dataTransfer?.files ?? []);
-            if (files.length === 0) return false;
-            event.preventDefault();
-            let position: number | null = null;
-            try {
-              position = view.posAtCoords({
-                x: event.clientX,
-                y: event.clientY,
-              });
-            } catch {
-              // Synthetic DOMs and incomplete mobile drag implementations may
-              // not expose text range geometry. The active cursor is safe.
-            }
-            attachFiles(
-              view,
-              files,
-              position ?? view.state.selection.main.from,
-            );
-            return true;
-          },
-          paste: (event, view) => {
-            const files = Array.from(event.clipboardData?.files ?? []);
-            if (files.length === 0) return false;
-            event.preventDefault();
-            const selection = view.state.selection.main;
-            attachFiles(view, files, selection.from, selection.to);
-            return true;
-          },
-        }),
+        Prec.high(
+          EditorView.domEventHandlers({
+            keydown: (event, view) => {
+              if (
+                event.isComposing ||
+                view.composing ||
+                view.state.readOnly ||
+                languageRef.current !== "markdown"
+              )
+                return false;
+              const key = (
+                event.code.startsWith("Key") ? event.code.slice(3) : event.key
+              ).toLowerCase();
+              const appShortcut =
+                event.altKey &&
+                event.shiftKey &&
+                !event.ctrlKey &&
+                !event.metaKey;
+              titlePaste =
+                key === "v" &&
+                (event.ctrlKey || event.metaKey) &&
+                event.shiftKey &&
+                !event.altKey;
+              if (
+                key === "v" &&
+                (event.ctrlKey || event.metaKey) &&
+                event.altKey &&
+                !event.shiftKey
+              ) {
+                if (event.repeat) return true;
+                pasteClipboardLinkRef.current("card");
+                return true;
+              }
+              if (!appShortcut) return false;
+              if (!["m", "k", "h", "x"].includes(key)) return false;
+              if (event.repeat) return true;
+              if (key === "m") return openTableDialogRef.current();
+              if (key === "k") return openLinkDialogRef.current();
+              return applyMarkdownCommand(
+                view,
+                key === "h" ? "highlight" : "strikethrough",
+              );
+            },
+            blur: () => {
+              titlePaste = false;
+              onBlurRef.current();
+              return false;
+            },
+            dragover: (event) => {
+              if (!event.dataTransfer?.types.includes("Files")) return false;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "copy";
+              return true;
+            },
+            drop: (event, view) => {
+              const files = Array.from(event.dataTransfer?.files ?? []);
+              if (files.length === 0) return false;
+              event.preventDefault();
+              let position: number | null = null;
+              try {
+                position = view.posAtCoords({
+                  x: event.clientX,
+                  y: event.clientY,
+                });
+              } catch {
+                // Synthetic DOMs and incomplete mobile drag implementations may
+                // not expose text range geometry. The active cursor is safe.
+              }
+              attachFiles(
+                view,
+                files,
+                position ?? view.state.selection.main.from,
+              );
+              return true;
+            },
+            paste: (event, view) => {
+              const enrichTitle = titlePaste;
+              titlePaste = false;
+              const files = Array.from(event.clipboardData?.files ?? []);
+              if (
+                files.length === 0 &&
+                enrichTitle &&
+                event.clipboardData &&
+                languageRef.current === "markdown" &&
+                !view.state.readOnly
+              ) {
+                event.preventDefault();
+                pasteLink(
+                  view,
+                  event.clipboardData.getData("text/plain"),
+                  "title",
+                );
+                return true;
+              }
+              if (files.length === 0) return false;
+              event.preventDefault();
+              const selection = view.state.selection.main;
+              attachFiles(view, files, selection.from, selection.to);
+              return true;
+            },
+            keyup: () => {
+              titlePaste = false;
+              return false;
+            },
+          }),
+        ),
       ],
     });
     const view = new EditorView({ state, parent });
@@ -750,7 +1060,11 @@ export function SourceEditor({
       const restoring = initialScrollPending;
       onScrollRef.current?.(
         view.scrollDOM.scrollTop,
-        view.lineBlockAtHeight(viewportTop).from,
+        view.scrollDOM.scrollHeight > view.scrollDOM.clientHeight &&
+          view.scrollDOM.scrollTop + view.scrollDOM.clientHeight >=
+            view.scrollDOM.scrollHeight - 1
+          ? view.state.doc.length
+          : view.lineBlockAtHeight(viewportTop).from,
         restoring ? "restore" : "user",
       );
       if (!restoring) initialScrollPending = false;
@@ -767,20 +1081,14 @@ export function SourceEditor({
       passive: true,
     });
     viewRef.current = view;
-    onCommandReadyRef.current?.((command) => {
-      if (view.state.readOnly || languageRef.current !== "markdown")
-        return false;
-      if (command === "insert-link") return openLinkDialogRef.current();
-      if (command === "insert-table") return openTableDialogRef.current();
-      return applyMarkdownTableCommand(view, command);
-    });
     return () => {
       active = false;
       pendingAttachments.clear();
+      pendingLinks.clear();
       attachFilesAtRef.current = undefined;
+      pasteClipboardLinkRef.current = () => undefined;
       cancelInitialScrollRef.current = () => undefined;
       viewRef.current = null;
-      onCommandReadyRef.current?.(null);
       if (restoreFrame !== null) {
         editorWindow?.cancelAnimationFrame(restoreFrame);
       }
@@ -808,6 +1116,23 @@ export function SourceEditor({
         ]),
       ],
     });
+    const inputTarget =
+      (view.contentDOM as HTMLElement & { editContext?: EventTarget | null })
+        .editContext ?? view.contentDOM;
+    let active = true;
+    const finishComposition = () => {
+      // CodeMirror flushes Android DOM composition changes on the next frame.
+      view.dom.ownerDocument.defaultView?.requestAnimationFrame(() => {
+        if (active && !view.compositionStarted) {
+          view.dispatch({ userEvent: "input.type.compose" });
+        }
+      });
+    };
+    inputTarget.addEventListener("compositionend", finishComposition);
+    return () => {
+      active = false;
+      inputTarget.removeEventListener("compositionend", finishComposition);
+    };
   }, [language, readOnly]);
 
   useEffect(() => {
@@ -871,8 +1196,97 @@ export function SourceEditor({
     onSourceNavigationHandledRef.current?.(sourceNavigation.requestId);
   }, [sourceNavigation]);
 
+  const canAttachFiles = Boolean(onAttachFiles);
+  useEffect(() => {
+    const commands: WorkspaceCommand[] = [];
+    if (!readOnly) {
+      commands.push(
+        ...(
+          [
+            { id: "undo", label: ja.editor.undo, run: undo },
+            { id: "redo", label: ja.editor.redo, run: redo },
+          ] as const
+        ).map(({ id, label, run }) => ({
+          id: `editor:${id}`,
+          label,
+          searchText: id,
+          run: () => {
+            const view = viewRef.current;
+            if (!view || view.state.readOnly) return;
+            run(view);
+            view.focus();
+          },
+        })),
+      );
+      if (canAttachFiles) {
+        commands.push({
+          id: "editor:attach-files",
+          label: ja.editor.selectAttachment,
+          searchText: "attach files upload",
+          run: () => attachmentInputRef.current?.click(),
+        });
+      }
+      if (language === "markdown") {
+        commands.push(
+          ...[
+            { command: "bold" as const, label: ja.editor.bold },
+            { command: "italic" as const, label: ja.editor.italic },
+            ...markdownInsertCommands,
+          ].map(({ command, label }) => ({
+            id: `editor:${command}`,
+            label,
+            searchText: `markdown ${command.replaceAll("-", " ")}`,
+            run: () => {
+              const view = viewRef.current;
+              if (view && languageRef.current === "markdown")
+                applyMarkdownCommand(view, command);
+            },
+          })),
+          ...markdownTableCommands.map(({ command, label, searchText }) => ({
+            id: `editor:${command}`,
+            label,
+            searchText: `table ${searchText}`,
+            run: () => {
+              const view = viewRef.current;
+              if (!view || languageRef.current !== "markdown") return;
+              if (command === "insert-table") openTableDialogRef.current();
+              else applyMarkdownTableCommand(view, command);
+            },
+          })),
+          {
+            id: "editor:insert-link",
+            label: ja.editor.insertLink,
+            searchText: "insert link wiki markdown",
+            run: () => {
+              openLinkDialogRef.current();
+            },
+          },
+          {
+            id: "editor:paste-title-link",
+            label: ja.editor.pasteTitleLink,
+            searchText: "paste title link url",
+            run: () => pasteClipboardLinkRef.current("title"),
+          },
+          {
+            id: "editor:paste-link-card",
+            label: ja.editor.pasteLinkCard,
+            searchText: "paste link card url",
+            run: () => pasteClipboardLinkRef.current("card"),
+          },
+        );
+      }
+    }
+    onCommandsChange?.(commands);
+    return () => onCommandsChange?.([]);
+  }, [language, readOnly, canAttachFiles, onCommandsChange]);
+
   return (
     <div className="source-editor-frame">
+      {linkPasteNotice ? (
+        <p className="link-paste-notice" role="status">
+          {linkPasteNotice}
+        </p>
+      ) : null}
       {!readOnly && (language === "markdown" || onAttachFiles) ? (
         <div className="source-editor-toolbar">
           {language === "markdown" ? (

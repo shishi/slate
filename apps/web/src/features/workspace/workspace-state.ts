@@ -212,7 +212,7 @@ export function closeWorkspacePath(
   path: string,
 ): WorkspaceState {
   const index = state.tabs.findIndex((tab) => tab.path === path);
-  if (index === -1) return state;
+  if (index === -1 || state.tabs[index]?.pinned) return state;
   const tabs = state.tabs.filter((tab) => tab.path !== path);
   const activePath =
     state.activePath === path

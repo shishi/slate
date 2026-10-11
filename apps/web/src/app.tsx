@@ -9,6 +9,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
+import { mediaKind } from "../../../shared/media-kind";
 import type {
   PropertyType,
   PropertyTypes,
@@ -33,7 +35,6 @@ import type {
   LinkRepairPreviewRequest,
   LinkRepairPreviewResponse,
   LinkRepairRequest,
-  McpActivityResponse,
   MoveEntryRequest,
   MovePreviewRequest,
   MovePreviewResponse,
@@ -60,12 +61,14 @@ import { ActivityPanel } from "./features/activity/activity-panel";
 import { OrphanAssetsPane } from "./features/assets/orphan-assets-pane";
 import {
   attachmentMarkup,
+  availableFilePath,
   safeAttachmentName,
 } from "./features/attachments/attachment-markup";
 import {
   FileTree,
   type FileTreeOperation,
 } from "./features/explorer/file-tree";
+import { downloadSelection } from "./features/explorer/selection-download";
 import { TrashPane } from "./features/explorer/trash-pane";
 import {
   type HistoryDocument,
@@ -85,13 +88,22 @@ import { PropertyConversionDialog } from "./features/properties/property-convers
 import { DocumentReferencesPane } from "./features/references/document-references-pane";
 import { LinkRepairDialog } from "./features/references/link-repair-dialog";
 import { AssetSettings } from "./features/settings/asset-settings";
+import {
+  flushScanDiagnostics,
+  recordScanFailure,
+} from "./features/status/scan-diagnostics";
 import { StatusPage } from "./features/status/status-page";
 import { ImageViewer } from "./features/viewers/image-viewer";
-import { FileInfoViewer, MediaViewer } from "./features/viewers/media-viewer";
+import {
+  downloadFile,
+  FileInfoViewer,
+  MediaViewer,
+} from "./features/viewers/media-viewer";
 import { PdfViewer } from "./features/viewers/pdf-viewer";
 import {
   CommandSwitcher,
   type SwitcherItem,
+  type WorkspaceCommand,
 } from "./features/workspace/command-switcher";
 import {
   DocumentOwnership,
@@ -111,16 +123,16 @@ import {
   togglePanel,
   type WorkspacePanel,
 } from "./features/workspace/layout-state";
+import { applyMarkdownLinkEdit } from "./features/workspace/markdown-link";
 import {
   previewOffsetForSource,
   sourceOffsetAtPreviewTop,
 } from "./features/workspace/markdown-scroll-sync";
 import { SaveState } from "./features/workspace/save-state";
 import { SharedAttachments } from "./features/workspace/shared-attachments";
+import { ShortcutHelp } from "./features/workspace/shortcut-help";
 import {
-  markdownTableCommands,
   SourceEditor,
-  type SourceEditorCommand,
   type SourceNavigation,
 } from "./features/workspace/source-editor";
 import { sourceLanguageForPath } from "./features/workspace/source-language";
@@ -143,9 +155,13 @@ import type {
   RecoveredStaleDocument,
   SyncServices,
 } from "./sync/sync-provider";
+import { Icon } from "./ui/icon";
 import { ja } from "./ui/ja";
 
 export type BrowserApi = {
+  readLinkMetadata?: (
+    url: string,
+  ) => Promise<import("./api/generated").LinkMetadata>;
   getRunOrigin?: () => Promise<string | null>;
   readRunDependency?: (path: string) => Promise<Uint8Array>;
   readFileBytes?: (path: string) => Promise<Uint8Array>;
@@ -171,7 +187,6 @@ export type BrowserApi = {
     request: TimestampRepairRequest,
   ) => Promise<OperationResult>;
   getSettings?: () => Promise<ServerSettings>;
-  getActivity?: (beforeId?: number) => Promise<McpActivityResponse>;
   recoverOfflineMoves?: (destinationPath: string) => Promise<{ path: string }>;
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
   getTree: () => Promise<VaultTreeResponse>;
@@ -244,6 +259,8 @@ export type BrowserApi = {
     request: BatchTrashRequest,
   ) => Promise<OperationResult & { queued?: boolean }>;
   listTrash: () => Promise<TrashListResponse>;
+  readTrashFile?: (path: string) => Promise<VaultFileResponse>;
+  listTrashTree?: () => Promise<VaultTreeResponse>;
   restoreTrash: (request: RestoreTrashRequest) => Promise<OperationResult>;
   purgeTrash: (request: PurgeTrashRequest) => Promise<OperationResult>;
   undoOperation: (
@@ -398,13 +415,7 @@ function initialDocumentViewMode(path: string): DocumentViewMode {
 function viewerFor(
   mediaType: string | undefined,
 ): "image" | "pdf" | "audio" | "video" | "file" | null {
-  const normalized = mediaType?.split(";", 1)[0]?.trim().toLowerCase();
-  if (!normalized) return null;
-  if (normalized?.startsWith("image/")) return "image";
-  if (normalized === "application/pdf") return "pdf";
-  if (normalized.startsWith("audio/")) return "audio";
-  if (normalized.startsWith("video/")) return "video";
-  return "file";
+  return mediaType ? (mediaKind(mediaType) ?? "file") : null;
 }
 
 function contentUrl(path: string): string {
@@ -412,7 +423,16 @@ function contentUrl(path: string): string {
 }
 
 function internalLink(path: string): string {
-  return `[[${path.replace(/\.(?:md|markdown)$/i, "")}]]`;
+  const edit = applyMarkdownLinkEdit(
+    "",
+    { from: 0, to: 0 },
+    {
+      style: "markdown",
+      target: `/${path}`,
+      vaultTarget: true,
+    },
+  );
+  return edit?.changes[0]?.insert ?? "";
 }
 
 function pathParent(path: string): string {
@@ -493,34 +513,6 @@ async function copyText(text: string): Promise<void> {
   } finally {
     textarea.remove();
   }
-}
-
-function downloadFile(path: string, content?: string | Uint8Array): void {
-  const objectUrl =
-    content !== undefined
-      ? URL.createObjectURL(
-          new Blob(
-            [
-              typeof content === "string"
-                ? content
-                : Uint8Array.from(content).buffer,
-            ],
-            {
-              type:
-                typeof content === "string"
-                  ? "text/plain;charset=utf-8"
-                  : "application/octet-stream",
-            },
-          ),
-        )
-      : undefined;
-  const anchor = globalThis.document.createElement("a");
-  anchor.href = objectUrl ?? contentUrl(path);
-  anchor.download = path.split("/").at(-1) ?? path;
-  globalThis.document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  if (objectUrl) URL.revokeObjectURL(objectUrl);
 }
 
 function operationTitle(operation: FileTreeOperation): string {
@@ -694,6 +686,8 @@ export function App({
             | "discardDeletedConflict"
             | "staleRecoveries"
             | "state"
+            | "synchronize"
+            | "synchronizing"
           >
         >)
     | null;
@@ -713,16 +707,56 @@ export function App({
       ? "source"
       : documentViewMode;
   const [treeLoading, setTreeLoading] = useState(true);
+  const [manualSyncBusy, setManualSyncBusy] = useState(false);
+  const vaultSyncBusy =
+    manualSyncBusy ||
+    Boolean(sync?.synchronizing) ||
+    sync?.state?.status === "syncing";
+  const [manualSyncError, setManualSyncError] = useState<string | null>(null);
+  const [syncDetailsOpen, setSyncDetailsOpen] = useState(false);
+  const syncButtonRef = useRef<HTMLButtonElement>(null);
+  const syncDetailsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!syncDetailsOpen) return;
+    syncDetailsRef.current?.focus();
+    const closeOnOutside = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node &&
+        !syncDetailsRef.current?.contains(event.target) &&
+        !syncButtonRef.current?.contains(event.target)
+      )
+        setSyncDetailsOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setSyncDetailsOpen(false);
+      syncButtonRef.current?.focus();
+    };
+    window.addEventListener("pointerdown", closeOnOutside);
+    window.addEventListener("keydown", closeOnEscape);
+    return () => {
+      window.removeEventListener("pointerdown", closeOnOutside);
+      window.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [syncDetailsOpen]);
   const [treeLoaded, setTreeLoaded] = useState(false);
   const [fileLoading, setFileLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanStatusAttempt, setScanStatusAttempt] = useState(0);
+  const [scanStatusLoading, setScanStatusLoading] = useState(true);
   const [documentReferences, setDocumentReferences] =
     useState<DocumentReferencesResponse | null>(null);
   const [referencesLoading, setReferencesLoading] = useState(false);
   const [referencesError, setReferencesError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<
+    "persistence" | "erase" | undefined
+  >();
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
   const [textSizeLimits, setTextSizeLimits] = useState({
     textWarningMiB: 10,
     textMaxMiB: 50,
@@ -746,7 +780,6 @@ export function App({
       active = false;
     };
   }, [api]);
-  const [activityOpen, setActivityOpen] = useState(false);
   const [htmlRun, setHtmlRun] = useState<{
     path: string;
     source: string;
@@ -778,9 +811,10 @@ export function App({
   const [tocOpen, setTocOpen] = useState(false);
   const [rightPaneView, setRightPaneView] = useState<RightPaneView>("toc");
   const propertiesPanelRef = useRef<HTMLFieldSetElement>(null);
-  const editorCommandRef = useRef<
-    ((command: SourceEditorCommand) => boolean) | null
-  >(null);
+  const [editorCommands, setEditorCommands] = useState<WorkspaceCommand[]>([]);
+  const [fileCommands, setFileCommands] = useState<WorkspaceCommand[]>([]);
+  const [viewerCommands, setViewerCommands] = useState<WorkspaceCommand[]>([]);
+  const [sharedCommands, setSharedCommands] = useState<WorkspaceCommand[]>([]);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const historyBusyRef = useRef(false);
@@ -875,6 +909,7 @@ export function App({
   const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
   const switcherTriggerRef = useRef<HTMLElement | null>(null);
+  const shortcutHelpTriggerRef = useRef<HTMLElement | null>(null);
   const attachmentBusyRef = useRef(0);
   const fileMutationBusyRef = useRef(0);
   const operationSubmittingRef = useRef(false);
@@ -922,6 +957,27 @@ export function App({
   useEffect(() => {
     saveLayoutState(layoutState);
   }, [layoutState]);
+
+  useLayoutEffect(() => {
+    const root = globalThis.document.documentElement;
+    const fonts = [
+      ["--ui-font-family", layoutState.uiFontFamily],
+      ["--text-font-family", layoutState.textFontFamily],
+      ["--code-font-family", layoutState.codeFontFamily],
+    ] as const;
+    for (const [property, family] of fonts) {
+      if (family?.trim())
+        root.style.setProperty(property, JSON.stringify(family.trim()));
+      else root.style.removeProperty(property);
+    }
+    return () => {
+      for (const [property] of fonts) root.style.removeProperty(property);
+    };
+  }, [
+    layoutState.uiFontFamily,
+    layoutState.textFontFamily,
+    layoutState.codeFontFamily,
+  ]);
 
   useEffect(() => {
     const resize = (event: PointerEvent) => {
@@ -1139,33 +1195,59 @@ export function App({
       .finally(() => {
         if (active) setTreeLoading(false);
       });
-    void api
-      .getScanStatus()
-      .then((nextScan) => {
-        if (active) {
-          setScan(nextScan);
-          setScanError(null);
-        }
-      })
-      .catch(() => {
-        if (active) setScanError(ja.app.scanStatusFailed);
-      });
     return () => {
       active = false;
     };
   }, [api]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: an explicit retry starts a new status request
+  useEffect(() => {
+    let active = true;
+    let checking = false;
+    const checkStatus = async () => {
+      if (checking) return;
+      checking = true;
+      setScanStatusLoading(true);
+      void flushScanDiagnostics();
+      try {
+        const nextScan = await api.getScanStatus();
+        if (active) {
+          setScan(nextScan);
+          setScanError(null);
+        }
+      } catch (error) {
+        if (active) {
+          recordScanFailure(error, "status");
+          setScanError(ja.app.scanStatusFailed);
+        }
+      } finally {
+        checking = false;
+        if (active) setScanStatusLoading(false);
+      }
+    };
+    void checkStatus();
+    window.addEventListener("online", checkStatus);
+    return () => {
+      active = false;
+      window.removeEventListener("online", checkStatus);
+    };
+  }, [api, scanStatusAttempt]);
+
   const scanStatus = scan?.status;
 
   useEffect(() => {
-    if (!scanStatus || initialScanRequestedRef.current) return;
-    initialScanRequestedRef.current = true;
-    if (scanStatus !== "running") {
-      void refreshScan().catch(() => {
-        setScanError(ja.app.refreshScanFailed);
-      });
-      return;
+    if (!scanStatus) return;
+    if (!initialScanRequestedRef.current) {
+      initialScanRequestedRef.current = true;
+      if (scanStatus !== "running") {
+        void refreshScan().catch((error) => {
+          recordScanFailure(error, "refresh");
+          setScanError(ja.app.refreshScanFailed);
+        });
+        return;
+      }
     }
+    if (scanStatus !== "running") return;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
@@ -1178,8 +1260,9 @@ export function App({
             setScanError(null);
             if (next.status === "running") schedule();
           })
-          .catch(() => {
+          .catch((error) => {
             if (!active) return;
+            recordScanFailure(error, "refresh");
             setScanError(ja.app.refreshScanFailed);
             schedule();
           });
@@ -2285,13 +2368,20 @@ export function App({
       return;
     }
     if (nextOperation.kind === "download") {
-      downloadFile(nextOperation.path);
-      setNotice(ja.app.downloadStarted(nextOperation.path));
+      setError(null);
+      setNotice(null);
+      void downloadFile(nextOperation.path)
+        .then(() => setNotice(ja.app.downloadStarted(nextOperation.path)))
+        .catch(() => setError(ja.common.downloadFailed));
       return;
     }
     if (nextOperation.kind === "batch_download") {
-      for (const path of nextOperation.paths) downloadFile(path);
-      setNotice(ja.app.downloadsStarted(nextOperation.paths.length));
+      setError(null);
+      setNotice(null);
+      void (async () => {
+        await downloadSelection(nextOperation.paths, tree.entries);
+        setNotice(ja.app.downloadsStarted(nextOperation.paths.length));
+      })().catch(() => setError(ja.common.downloadFailed));
       return;
     }
     orphanTrashPathRef.current = null;
@@ -3120,16 +3210,41 @@ export function App({
     if (!operation || operationSubmittingRef.current) return;
     operationSubmittingRef.current = true;
     setOperationSubmitting(true);
+    setError(null);
     const requestAudit = { ...audit, operationId: operationId() };
+    let destinationPath =
+      operation.kind === "create_file" &&
+      pathBasename(operationPath) &&
+      !/[. ]$/.test(operationPath) &&
+      !/\.(md|markdown|html|htm)$/i.test(operationPath)
+        ? `${operationPath}.md`
+        : operationPath;
     try {
       switch (operation.kind) {
         case "create_file":
           {
+            const currentTree = await refreshTree().catch((error) => {
+              if (
+                error instanceof Error &&
+                error.message === "offline_tree_unavailable"
+              )
+                return tree;
+              throw error;
+            });
+            destinationPath = availableFilePath(
+              destinationPath,
+              new Set(
+                currentTree.entries.map((entry) =>
+                  entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
+                ),
+              ),
+            );
             const result = await api.createFile({
               ...requestAudit,
-              path: operationPath,
+              path: destinationPath,
               content: "",
             });
+            destinationPath = result.path;
             if (result.queued) {
               setNotice(ja.app.fileCreatedOffline);
               setUndoableOperation(null);
@@ -3540,6 +3655,7 @@ export function App({
       }
       closeOperation();
       await refreshTree();
+      if (operation.kind === "create_file") await openFile(destinationPath);
     } catch (operationError) {
       const operationCode =
         operationError &&
@@ -3554,15 +3670,25 @@ export function App({
         operationMessage === "invalid_vault_path" ||
         operationMessage === "destination_exists"
       ) {
-        const portablePath = operationPath
+        const portablePath = destinationPath
           .split("/")
           .map(safeAttachmentName)
           .join("/");
-        const suggestion = copyDestinationPath(
-          portablePath,
-          pathParent(portablePath),
-          tree.entries,
-        );
+        const suggestion =
+          operation.kind === "create_file"
+            ? availableFilePath(
+                portablePath,
+                new Set(
+                  tree.entries.map((entry) =>
+                    entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
+                  ),
+                ),
+              )
+            : copyDestinationPath(
+                portablePath,
+                pathParent(portablePath),
+                tree.entries,
+              );
         setError(
           operationMessage === "destination_exists"
             ? ja.app.occupiedPathSuggestion(suggestion)
@@ -4146,6 +4272,10 @@ export function App({
   );
   const closeOpenTab = useCallback(
     async (path: string) => {
+      if (workspace.tabs.some((tab) => tab.path === path && tab.pinned)) {
+        setNotice(ja.app.unpinBeforeClose);
+        return;
+      }
       const nextWorkspace = closeWorkspacePath(workspace, path);
       if (workspace.activePath !== path) {
         setWorkspace(nextWorkspace);
@@ -4199,6 +4329,23 @@ export function App({
       });
     }
   }, []);
+  const openShortcutHelp = useCallback((returnFocus?: HTMLElement | null) => {
+    shortcutHelpTriggerRef.current =
+      returnFocus === undefined
+        ? globalThis.document.activeElement instanceof HTMLElement
+          ? globalThis.document.activeElement
+          : null
+        : returnFocus;
+    setShortcutHelpOpen(true);
+  }, []);
+  const closeShortcutHelp = useCallback(() => {
+    const returnFocus = shortcutHelpTriggerRef.current;
+    shortcutHelpTriggerRef.current = null;
+    setShortcutHelpOpen(false);
+    queueMicrotask(() => {
+      if (returnFocus?.isConnected) returnFocus.focus();
+    });
+  }, []);
   const toggleSourcePreview = useCallback(() => {
     if (!safePreviewAvailable) return;
     chooseDocumentViewMode(
@@ -4229,106 +4376,435 @@ export function App({
         })),
     [tree.entries],
   );
-  const commandItems: SwitcherItem[] = useMemo(
-    () => [
-      ...markdownTableCommands.map(({ command, label }) => ({
-        id: `editor:${command}`,
-        label,
-        searchText: `table ${command}`,
-        disabled: documentLanguage !== "markdown" || !documentEditable,
-      })),
-      {
-        id: "editor:insert-link",
-        label: ja.editor.insertLink,
-        detail: "Ctrl/Cmd+K",
-        searchText: "insert wiki markdown link",
-        disabled: documentLanguage !== "markdown" || !documentEditable,
-      },
-      {
-        id: "quick-open",
-        label: ja.app.quickOpen,
-        detail: "Ctrl/Cmd+O",
-        searchText: "file switcher open",
-      },
-      {
-        id: "new-note",
-        label: ja.app.newNote,
-        detail: "Ctrl/Cmd+N",
-        searchText: "create file note",
-      },
-      {
-        id: "save",
-        label: ja.app.saveFile,
-        detail: "Ctrl/Cmd+S",
-        searchText: "save write",
-        disabled: !document || document.readOnly,
-      },
-      {
-        id: "toggle-preview",
-        label: ja.app.togglePreview,
-        detail: "Ctrl/Cmd+E",
-        searchText: "source safe preview",
-        disabled: !safePreviewAvailable,
-      },
-      {
-        id: "split-view",
-        label: ja.app.splitView,
-        searchText: "split source preview",
-        disabled: !safePreviewAvailable,
-      },
-      {
-        id: "close-tab",
-        label: ja.app.closeTab,
-        detail: "Ctrl/Cmd+W",
-        searchText: "close file tab",
-        disabled: !document,
-      },
-      {
-        id: "toggle-pin",
-        label: activeWorkspaceTab?.pinned ? ja.app.unpinTab : ja.app.pinTab,
-        searchText: "pin tab",
-        disabled: !document,
-      },
-      {
-        id: "toggle-explorer",
-        label: layoutState.explorerCollapsed
+  const synchronizeVault = async () => {
+    if (!sync) return;
+    setSyncDetailsOpen(true);
+    if (manualSyncBusy || !sync.synchronize) return;
+    setManualSyncBusy(true);
+    setManualSyncError(null);
+    try {
+      const saved = await flushDocument();
+      const identity = documentIdentity(currentDocumentRef.current);
+      const generation = documentGenerationRef.current;
+      await sync.synchronize?.();
+      await refreshTree();
+      if (
+        identity &&
+        saved.status !== "error" &&
+        saved.status !== "conflict" &&
+        generation === documentGenerationRef.current &&
+        isSameDocumentIdentity(currentDocumentRef.current, identity)
+      ) {
+        const file = await (api.readEditingFile ?? api.readFile)(identity.path);
+        if (
+          generation === documentGenerationRef.current &&
+          isSameDocumentIdentity(currentDocumentRef.current, identity)
+        ) {
+          const next = toOpenDocument(identity.path, file);
+          currentDocumentRef.current = next;
+          setDocument(next);
+        }
+      }
+    } catch {
+      setManualSyncError(ja.sync.failed);
+    } finally {
+      setManualSyncBusy(false);
+    }
+  };
+  const focusRegion = (selector: string) => {
+    requestAnimationFrame(() => {
+      const target = globalThis.document.querySelector<HTMLElement>(selector);
+      if (!target) return;
+      const details = target.closest("details");
+      if (details) details.open = true;
+      target.scrollIntoView?.({ block: "nearest" });
+      if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+      target.focus();
+    });
+  };
+  const showExplorer = (view: "files" | "trash") => {
+    setExplorerView(view);
+    setLayoutState((current) => ({ ...current, explorerCollapsed: false }));
+    if (compactViewport) {
+      setExplorerOpen(true);
+      setTocOpen(false);
+    }
+  };
+  const showRightPane = (view: RightPaneView) => {
+    setRightPaneView(view);
+    setLayoutState((current) => ({ ...current, tocCollapsed: false }));
+    if (compactViewport) {
+      setTocOpen(true);
+      setExplorerOpen(false);
+    }
+    focusRegion(
+      view === "properties"
+        ? ".document-properties summary"
+        : `#right-pane-tab-${view}`,
+    );
+  };
+  const commandItems: SwitcherItem[] = [
+    {
+      id: "shortcut-help",
+      label: ja.shortcuts.title,
+      detail: "?",
+      searchText: "keyboard shortcuts help",
+    },
+    {
+      id: "quick-open",
+      label: ja.app.quickOpen,
+      detail: "Alt+Shift+O",
+      searchText: "quick open file switcher",
+    },
+    {
+      id: "vault-search",
+      label: ja.search.title,
+      detail: "Alt+Shift+F",
+      searchText: "full text search vault",
+      disabled: !api.search,
+    },
+    {
+      id: "new-note",
+      label: ja.app.newNote,
+      detail: "Alt+Shift+N",
+      searchText: "new note create file",
+    },
+    {
+      id: "save",
+      label: ja.app.saveFile,
+      detail: "Ctrl/Cmd+S",
+      searchText: "save file write",
+      disabled: !document || document.readOnly,
+    },
+    {
+      id: "toggle-preview",
+      label: ja.app.togglePreview,
+      detail: "Alt+Shift+E",
+      searchText: "toggle preview edit source safe",
+      disabled: !safePreviewAvailable,
+    },
+    {
+      id: "split-view",
+      label: ja.app.splitView,
+      searchText: "split view source preview",
+      disabled: !safePreviewAvailable || compactViewport,
+    },
+    {
+      id: "close-tab",
+      label: ja.app.closeTab,
+      detail: "Alt+Shift+W",
+      searchText: "close tab file",
+      disabled: !document,
+    },
+    {
+      id: "toggle-pin",
+      label: activeWorkspaceTab?.pinned ? ja.app.unpinTab : ja.app.pinTab,
+      searchText: activeWorkspaceTab?.pinned ? "unpin tab" : "pin tab",
+      disabled: !document,
+    },
+    {
+      id: "toggle-explorer",
+      label: compactViewport
+        ? explorerOpen
+          ? ja.settings.collapseExplorer
+          : ja.app.openExplorer
+        : layoutState.explorerCollapsed
           ? ja.app.expandExplorer
           : ja.settings.collapseExplorer,
-        searchText: "files panel sidebar",
-      },
-      {
-        id: "toggle-toc",
-        label: layoutState.tocCollapsed
+      searchText: `${layoutState.explorerCollapsed ? "expand" : "collapse"} explorer files panel sidebar`,
+    },
+    {
+      id: "toggle-toc",
+      label: compactViewport
+        ? tocOpen
+          ? ja.app.closeRightPane
+          : ja.app.openRightPane
+        : layoutState.tocCollapsed
           ? ja.app.expandRightPane
           : ja.settings.collapseRightPane,
-        searchText: "right panel toc outline properties assets sidebar",
-      },
-    ],
-    [
-      activeWorkspaceTab?.pinned,
-      document,
-      documentEditable,
-      documentLanguage,
-      layoutState.explorerCollapsed,
-      layoutState.tocCollapsed,
-      safePreviewAvailable,
-    ],
-  );
+      searchText: `${layoutState.tocCollapsed ? "expand" : "collapse"} right pane panel toc outline properties assets sidebar`,
+    },
+    {
+      id: "open-settings",
+      label: ja.commands.openSettings,
+      searchText: "settings preferences font フォント 書体 設定",
+    },
+    {
+      id: "open-activity",
+      label: ja.commands.openActivity,
+      searchText: "activity audit アクティビティ 監査",
+    },
+    {
+      id: "synchronize",
+      label: vaultSyncBusy ? ja.commands.syncStatus : ja.sync.synchronize,
+      searchText: "sync synchronize 同期",
+      disabled: !sync,
+    },
+    {
+      id: "open-trash",
+      label: ja.app.openTrash,
+      searchText: "trash restore purge ごみ箱 復元 完全削除",
+    },
+    {
+      id: "show-files",
+      label: ja.app.showFiles,
+      searchText: "files explorer ファイル一覧",
+    },
+    {
+      id: "diagnostics",
+      label: ja.commands.diagnostics,
+      searchText: "diagnostics status 診断 状態",
+    },
+    {
+      id: "pane:toc",
+      label: ja.commands.showToc,
+      searchText: "outline toc 目次",
+    },
+    {
+      id: "pane:orphan-assets",
+      label: ja.commands.showOrphans,
+      searchText: "orphan assets 未参照 添付 再解析",
+    },
+    {
+      id: "pane:history",
+      label: ja.commands.showHistory,
+      searchText: "history revision restore undo 履歴 復元 保存取り消し",
+      disabled: !document,
+    },
+    {
+      id: "pane:properties",
+      label: ja.commands.showProperties,
+      searchText: "properties frontmatter timestamps 属性 日時補完 型変換",
+      disabled:
+        documentLanguage !== "markdown" || !document || document.readOnly,
+    },
+    {
+      id: "pane:links",
+      label: ja.commands.showLinks,
+      searchText:
+        "links backlinks broken 外向き バックリンク リンク切れ 再解析",
+      disabled: !document,
+    },
+    {
+      id: "run-html",
+      label: ja.commands.runHtml,
+      searchText: "html run execute 実行",
+      disabled:
+        documentLanguage !== "html" ||
+        !safePreviewAvailable ||
+        !api.getRunOrigin ||
+        !api.readRunDependency,
+    },
+    {
+      id: "toggle-scroll-sync",
+      label: ja.commands.scrollSync,
+      searchText: "scroll sync スクロール連動",
+      disabled: documentLanguage !== "markdown",
+    },
+    {
+      id: "toggle-line-wrapping",
+      label: ja.commands.lineWrapping,
+      searchText: "line wrap wrapping 折り返し",
+    },
+    {
+      id: "toggle-line-numbers",
+      label: ja.commands.lineNumbers,
+      searchText: "line numbers 行番号",
+    },
+    {
+      id: "undo-file-operation",
+      label: ja.app.undoFile,
+      searchText: "undo file operation ファイル操作 移動 取り消し",
+      disabled: !undoableOperation || undoBusy,
+    },
+    {
+      id: "repair-links",
+      label: ja.commands.repairLinks,
+      searchText: "repair broken links リンク修復",
+      disabled:
+        !api.findLinkRepairs || !api.previewLinkRepair || !api.repairLinks,
+    },
+    {
+      id: "storage-persistence",
+      label: ja.commands.persistence,
+      searchText: "storage persistence 保存の保護 永続化",
+    },
+    {
+      id: "storage-erase",
+      label: ja.commands.eraseLocal,
+      searchText: "clear erase local storage 端末内データ 消去",
+      disabled: !sync?.eraseLocalData,
+    },
+    ...(documentViewer && document
+      ? [
+          {
+            id: "download-current",
+            label: ja.commands.downloadDocument,
+            detail: document.path,
+            searchText: "download current file 現在 ダウンロード",
+          },
+        ]
+      : []),
+    ...(syncConflict || autosave.status === "conflict"
+      ? [
+          {
+            id: "resolve-conflict",
+            label: ja.commands.conflict,
+            searchText: "conflict resolve 競合 解決",
+          },
+        ]
+      : []),
+    ...(sync?.staleRecoveries?.length ||
+    (pendingMove?.status === "conflict" && pendingMove.offline)
+      ? [
+          {
+            id: "show-recoveries",
+            label: ja.commands.recovery,
+            searchText: "recovery drafts restore 復旧 再適用",
+          },
+        ]
+      : []),
+    ...sharedCommands,
+    ...(explorerView === "files"
+      ? fileCommands.map((command) => ({
+          ...command,
+          label: ja.commands.files(command.label),
+        }))
+      : []),
+    ...(!documentViewer
+      ? editorCommands.map((command) => ({
+          ...command,
+          label: ja.commands.editor(command.label),
+        }))
+      : []),
+    ...viewerCommands.map((command) => ({
+      ...command,
+      label: ja.commands.viewer(command.label),
+    })),
+  ];
   const runCommand = (item: SwitcherItem) => {
-    const editorCommand =
-      markdownTableCommands.find(
-        ({ command }) => item.id === `editor:${command}`,
-      )?.command ?? (item.id === "editor:insert-link" ? "insert-link" : null);
-    if (editorCommand) {
+    if (item.disabled) return;
+    if (item.id.startsWith("pane:")) {
       closeSwitcher(false);
-      if (effectiveDocumentViewMode === "safe")
-        chooseDocumentViewMode("source");
-      editorCommandRef.current?.(editorCommand);
+      showRightPane(item.id.slice(5) as RightPaneView);
+      return;
+    }
+    const delegated = [
+      ...editorCommands,
+      ...fileCommands,
+      ...viewerCommands,
+      ...sharedCommands,
+    ].find((command) => command.id === item.id);
+    if (delegated) {
+      // Release the modal before focus, clipboard, file-picker or fullscreen actions.
+      flushSync(() => {
+        closeSwitcher(false);
+        if (
+          item.id.startsWith("editor:") &&
+          effectiveDocumentViewMode === "safe"
+        )
+          chooseDocumentViewMode("source");
+        if (item.id.startsWith("files:")) showExplorer("files");
+      });
+      delegated.run();
       return;
     }
     switch (item.id) {
+      case "open-settings":
+      case "storage-persistence":
+      case "storage-erase":
+        closeSwitcher(false);
+        setSettingsSection(
+          item.id === "storage-persistence"
+            ? "persistence"
+            : item.id === "storage-erase"
+              ? "erase"
+              : undefined,
+        );
+        setSettingsOpen(true);
+        return;
+      case "open-activity":
+        closeSwitcher(false);
+        setActivityOpen(true);
+        return;
+      case "synchronize":
+        closeSwitcher(false);
+        showExplorer(explorerView);
+        void synchronizeVault();
+        return;
+      case "open-trash":
+      case "show-files":
+        closeSwitcher(false);
+        showExplorer(item.id === "open-trash" ? "trash" : "files");
+        return;
+      case "diagnostics":
+        closeSwitcher(false);
+        showRightPane(rightPaneView);
+        focusRegion(".diagnostics-disclosure summary");
+        return;
+      case "run-html":
+        closeSwitcher(false);
+        if (document)
+          setHtmlRun({ path: document.path, source: document.value });
+        return;
+      case "toggle-scroll-sync":
+        closeSwitcher();
+        setLayoutState((current) => ({
+          ...current,
+          scrollSyncEnabled: !current.scrollSyncEnabled,
+        }));
+        return;
+      case "toggle-line-wrapping":
+        closeSwitcher();
+        setLayoutState((current) => ({
+          ...current,
+          editorLineWrapping: !current.editorLineWrapping,
+        }));
+        return;
+      case "toggle-line-numbers":
+        closeSwitcher();
+        setLayoutState((current) => ({
+          ...current,
+          editorLineNumbers: !current.editorLineNumbers,
+        }));
+        return;
+      case "undo-file-operation":
+        closeSwitcher();
+        void undoLastOperation();
+        return;
+      case "download-current":
+        closeSwitcher();
+        if (document) beginOperation({ kind: "download", path: document.path });
+        return;
+      case "repair-links":
+        closeSwitcher(false);
+        setLinkRepairOpen(true);
+        return;
+      case "resolve-conflict":
+        closeSwitcher(false);
+        setConflictPanelClosed(false);
+        focusRegion(".conflict-resolution");
+        return;
+      case "show-recoveries":
+        closeSwitcher(false);
+        focusRegion(
+          sync?.staleRecoveries?.length
+            ? ".stale-recovery-list"
+            : "#move-recovery",
+        );
+        return;
+      case "shortcut-help": {
+        const returnFocus = switcherTriggerRef.current;
+        closeSwitcher(false);
+        openShortcutHelp(returnFocus);
+        return;
+      }
       case "quick-open":
         setSwitcherMode("quick-open");
+        return;
+      case "vault-search":
+        closeSwitcher(false);
+        if (api.search) setSearchOpen(true);
         return;
       case "new-note":
         {
@@ -4361,24 +4837,53 @@ export function App({
         return;
       case "toggle-explorer":
         closeSwitcher();
-        setLayoutState((current) => togglePanel(current, "explorer"));
+        if (compactViewport) {
+          if (explorerOpen) setExplorerOpen(false);
+          else showExplorer(explorerView);
+        } else setLayoutState((current) => togglePanel(current, "explorer"));
         return;
       case "toggle-toc":
         closeSwitcher();
-        setLayoutState((current) => togglePanel(current, "toc"));
+        if (compactViewport) {
+          if (tocOpen) setTocOpen(false);
+          else showRightPane(rightPaneView);
+        } else setLayoutState((current) => togglePanel(current, "toc"));
         return;
     }
   };
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
+      if (
+        event.key === "?" &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        if (event.isComposing || event.repeat) return;
+        const target =
+          event.target instanceof HTMLElement ? event.target : null;
+        if (
+          target?.closest(
+            'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="combobox"]',
+          ) ||
+          globalThis.document.querySelector('dialog[open], [role="dialog"]')
+        )
+          return;
+        event.preventDefault();
+        openShortcutHelp();
         return;
       }
-      const key = event.key.toLocaleLowerCase("en-US");
+      const key = (
+        event.code.startsWith("Key") ? event.code.slice(3) : event.key
+      ).toLocaleLowerCase("en-US");
+      const appShortcut =
+        event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey;
+      if (!appShortcut) return;
       if (
         key !== "p" &&
         key !== "o" &&
+        key !== "f" &&
         key !== "n" &&
         key !== "e" &&
         key !== "w"
@@ -4389,15 +4894,15 @@ export function App({
       if (
         event.isComposing ||
         event.repeat ||
-        switcherMode ||
-        operation ||
-        settingsOpen
+        globalThis.document.querySelector('dialog[open], [role="dialog"]')
       )
         return;
       if (key === "p") {
         openSwitcher("commands");
       } else if (key === "o") {
         openSwitcher("quick-open");
+      } else if (key === "f" && api.search) {
+        setSearchOpen(true);
       } else if (key === "n") {
         newNote();
       } else if (key === "e" && safePreviewAvailable) {
@@ -4413,10 +4918,9 @@ export function App({
     document,
     newNote,
     openSwitcher,
-    operation,
     safePreviewAvailable,
-    settingsOpen,
-    switcherMode,
+    api.search,
+    openShortcutHelp,
     toggleSourcePreview,
   ]);
   const listTrashItems = useCallback(() => api.listTrash(), [api]);
@@ -4475,6 +4979,7 @@ export function App({
         style={{ border: 0, margin: 0, padding: 0 }}
       >
         <MarkdownProperties
+          initiallyExpanded={rightPaneView === "properties"}
           api={api}
           onConvertProperty={
             api.readReplacementDocuments && api.replaceTexts
@@ -4542,9 +5047,8 @@ export function App({
         .filter((entry) => entry.type === "file")
         .map((entry) => entry.path)}
       onReadTagCandidates={api.listTags}
-      onCommandReady={(run) => {
-        editorCommandRef.current = run;
-      }}
+      onReadLinkMetadata={api.readLinkMetadata}
+      onCommandsChange={setEditorCommands}
       onReadLinkSource={async (path) =>
         (await api.readFile(path)).content ?? ""
       }
@@ -4610,43 +5114,128 @@ export function App({
     />
   ) : null;
 
+  const vaultSyncStatus = vaultSyncBusy
+    ? ja.sync.syncing
+    : sync?.state?.status === "partial"
+      ? ja.sync.partial
+      : sync?.state?.status === "quota_error"
+        ? ja.app.capacityError
+        : sync?.state?.status === "save_error"
+          ? ja.workspace.saveError
+          : sync?.state?.status === "conflict"
+            ? ja.workspace.conflict
+            : manualSyncError || sync?.state?.status === "error"
+              ? ja.sync.failed
+              : sync?.state && sync.state.pendingCount > 0
+                ? ja.app.localPending
+                : sync?.state?.status === "offline"
+                  ? ja.app.offline
+                  : null;
+
   return (
     <div className="app-shell">
       <header className="app-header">
-        <h1>Slate</h1>
+        <h1 title="Slate">
+          <img src="/icon.svg" width={32} height={32} alt="" />
+          <span className="sr-only">Slate</span>
+        </h1>
         <div className="app-header-actions">
           <nav aria-label={ja.app.mobilePanels}>
             <button
-              onClick={() => setExplorerOpen((open) => !open)}
+              className="icon-button"
+              aria-label={ja.app.openExplorer}
+              title={ja.app.openExplorer}
+              aria-expanded={explorerOpen}
+              onClick={() => {
+                if (explorerOpen) setExplorerOpen(false);
+                else showExplorer(explorerView);
+              }}
               type="button"
             >
-              {ja.app.openExplorer}
+              <Icon name="leftPanel" />
             </button>
             <button
+              className="icon-button"
               aria-controls="right-pane-panel"
               aria-expanded={tocOpen}
-              onClick={() => setTocOpen((open) => !open)}
+              aria-label={
+                tocOpen ? ja.app.closeRightPane : ja.app.openRightPane
+              }
+              title={ja.app.openRightPane}
+              onClick={() => {
+                if (tocOpen) setTocOpen(false);
+                else showRightPane(rightPaneView);
+              }}
               type="button"
             >
-              {tocOpen ? ja.app.closeRightPane : ja.app.openRightPane}
+              <Icon name="rightPanel" />
             </button>
           </nav>
-          <button onClick={() => setSettingsOpen(true)} type="button">
-            {ja.settings.title}
+          <button
+            className="icon-button"
+            aria-label={ja.app.newNote}
+            title={`${ja.app.newNote} (Alt+Shift+N)`}
+            type="button"
+            onClick={(event) => newNote(event.currentTarget)}
+          >
+            <Icon name="newFile" />
           </button>
-          {api.getActivity ? (
-            <button type="button" onClick={() => setActivityOpen(true)}>
-              {ja.activity.title}
-            </button>
-          ) : null}
+          <button
+            className="icon-button"
+            aria-label={ja.app.quickOpen}
+            title={`${ja.app.quickOpen} (Alt+Shift+O)`}
+            onClick={() => openSwitcher("quick-open")}
+            type="button"
+          >
+            <Icon name="fileSearch" />
+          </button>
           {api.search ? (
-            <button onClick={() => setSearchOpen(true)} type="button">
-              {ja.search.title}
+            <button
+              className="icon-button"
+              aria-label={ja.search.title}
+              title={`${ja.search.title} (Alt+Shift+F)`}
+              onClick={() => setSearchOpen(true)}
+              type="button"
+            >
+              <Icon name="search" />
             </button>
           ) : null}
+          <button
+            className="icon-button"
+            aria-label={ja.app.commandPalette}
+            title={`${ja.app.commandPalette} (Alt+Shift+P)`}
+            onClick={() => openSwitcher("commands")}
+            type="button"
+          >
+            <Icon name="command" />
+          </button>
+          <div className="ribbon-spacer" />
+
+          <button
+            className="icon-button"
+            type="button"
+            onClick={() => setActivityOpen(true)}
+            aria-label={ja.app.activity}
+            title={ja.app.activity}
+          >
+            <Icon name="activity" />
+          </button>
+          <button
+            className="icon-button"
+            aria-label={ja.settings.title}
+            title={ja.settings.title}
+            onClick={() => {
+              setSettingsSection(undefined);
+              setSettingsOpen(true);
+            }}
+            type="button"
+          >
+            <Icon name="settings" />
+          </button>
         </div>
       </header>
       <SharedAttachments
+        onCommandsChange={setSharedCommands}
         canAttach={Boolean(
           document && !document.readOnly && documentEditable && api.uploadFile,
         )}
@@ -4731,14 +5320,13 @@ export function App({
           }}
         />
       ) : null}
-      {activityOpen && api.getActivity ? (
-        <ActivityPanel
-          getActivity={api.getActivity}
-          onClose={() => setActivityOpen(false)}
-        />
+      {shortcutHelpOpen ? <ShortcutHelp onClose={closeShortcutHelp} /> : null}
+      {activityOpen ? (
+        <ActivityPanel onClose={() => setActivityOpen(false)} />
       ) : null}
       {settingsOpen ? (
         <AssetSettings
+          initialSection={settingsSection}
           api={api}
           onTextSizeChange={(limits) => {
             setTextSizeLimits(limits);
@@ -4816,11 +5404,11 @@ export function App({
           placeholder={ja.app.searchFiles}
         />
       ) : null}
-      {error ? <p role="alert">{error}</p> : null}
+      {error && !operation ? <p role="alert">{error}</p> : null}
       {pendingMove?.status === "conflict" &&
       pendingMove.offline &&
       api.recoverOfflineMoves ? (
-        <section aria-label={ja.app.moveRecoveryTitle}>
+        <section id="move-recovery" aria-label={ja.app.moveRecoveryTitle}>
           <h2>{ja.app.moveRecoveryTitle}</h2>
           <p>{ja.app.moveRecoveryDescription}</p>
           <label>
@@ -4844,7 +5432,23 @@ export function App({
           </button>
         </section>
       ) : null}
-      {scanError ? <p role="alert">{scanError}</p> : null}
+      {scanError ? (
+        <div className="update-banner" role="alert">
+          <div>
+            <p>{scanError}</p>
+            <p>{ja.app.scanRecoveryHelp}</p>
+          </div>
+          <button
+            type="button"
+            disabled={scanStatusLoading || scanRefreshing}
+            onClick={() => setScanStatusAttempt((attempt) => attempt + 1)}
+          >
+            {scanStatusLoading || scanRefreshing
+              ? ja.app.checkingScanStatus
+              : ja.app.retryScanStatus}
+          </button>
+        </div>
+      ) : null}
       {notice || undoableOperation ? (
         <div className="operation-notice">
           {notice ? <p role="status">{notice}</p> : null}
@@ -5001,11 +5605,33 @@ export function App({
         >
           <div className="panel-heading">
             {!layoutState.explorerCollapsed ? (
-              <h2>{explorerView === "files" ? "Explorer" : "Trash"}</h2>
+              <h2>
+                {explorerView === "files" ? ja.explorer.files : ja.trash.title}
+              </h2>
             ) : null}
             <div className="panel-heading-actions">
+              {sync && !layoutState.explorerCollapsed ? (
+                <button
+                  className="icon-button sync-button"
+                  aria-busy={vaultSyncBusy}
+                  aria-label={
+                    vaultSyncBusy ? ja.sync.syncing : ja.sync.synchronize
+                  }
+                  ref={syncButtonRef}
+                  aria-haspopup="dialog"
+                  aria-expanded={syncDetailsOpen}
+                  aria-controls="vault-sync-details"
+                  onClick={() => void synchronizeVault()}
+                  title={vaultSyncBusy ? ja.sync.syncing : ja.sync.synchronize}
+                  type="button"
+                >
+                  <Icon name="sync" />
+                </button>
+              ) : null}
+
               {!layoutState.explorerCollapsed ? (
                 <button
+                  className="icon-button"
                   aria-label={
                     explorerView === "files"
                       ? ja.app.openTrash
@@ -5023,10 +5649,23 @@ export function App({
                   }
                   type="button"
                 >
-                  {explorerView === "files" ? "♲" : "⌂"}
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                  >
+                    {explorerView === "files" ? (
+                      <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" />
+                    ) : (
+                      <path d="M3 7V4h7l2 3h9v13H3V7Z" />
+                    )}
+                  </svg>
                 </button>
               ) : null}
               <button
+                className="icon-button"
                 aria-expanded={!layoutState.explorerCollapsed}
                 aria-label={
                   layoutState.explorerCollapsed
@@ -5043,9 +5682,62 @@ export function App({
                 }
                 type="button"
               >
-                {layoutState.explorerCollapsed ? "›" : "‹"}
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                >
+                  <rect x="3" y="4" width="18" height="16" rx="2" />
+                  <path d="M9 4v16" />
+                  <path
+                    d={
+                      layoutState.explorerCollapsed
+                        ? "m13 9 3 3-3 3"
+                        : "m16 9-3 3 3 3"
+                    }
+                  />
+                </svg>
               </button>
             </div>
+            {syncDetailsOpen ? (
+              <div
+                className="vault-sync-status"
+                id="vault-sync-details"
+                role="dialog"
+                aria-label={ja.sync.vaultStatus}
+                ref={syncDetailsRef}
+                tabIndex={-1}
+              >
+                <button
+                  className="icon-button sync-details-close"
+                  aria-label={ja.common.close}
+                  title={ja.common.close}
+                  type="button"
+                  onClick={() => {
+                    setSyncDetailsOpen(false);
+                    syncButtonRef.current?.focus();
+                  }}
+                >
+                  <Icon name="close" />
+                </button>
+                <output aria-live="polite" aria-label={ja.sync.vaultStatus}>
+                  <strong>{ja.sync.vaultStatus}</strong>
+                  <span>{vaultSyncStatus ?? ja.workspace.synced}</span>
+                </output>
+                {sync?.state?.unavailablePaths?.length ? (
+                  <details>
+                    <summary>{ja.sync.unavailableFiles}</summary>
+                    <ul>
+                      {sync.state.unavailablePaths.map((path) => (
+                        <li key={path}>{path}</li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : null}
+              </div>
+            ) : null}
           </div>
           <input
             aria-label={ja.app.explorerUpload}
@@ -5064,26 +5756,34 @@ export function App({
             ref={explorerUploadInputRef}
             type="file"
           />
-          {!layoutState.explorerCollapsed && explorerView === "files" ? (
-            treeLoading ? (
-              <p>{ja.app.loadingTree}</p>
-            ) : (
-              <FileTree
-                clipboard={explorerClipboard}
-                entries={tree.entries}
-                onOpen={(path) => {
-                  setExplorerOpen(false);
-                  return openFile(path);
-                }}
-                onOperation={beginOperation}
-                selectedPath={document?.path ?? null}
-                showHidden
-              />
-            )
+          {explorerView === "files" ? (
+            <div
+              className="explorer-files"
+              hidden={layoutState.explorerCollapsed}
+            >
+              {treeLoading ? (
+                <p>{ja.app.loadingTree}</p>
+              ) : (
+                <FileTree
+                  onCommandsChange={setFileCommands}
+                  clipboard={explorerClipboard}
+                  entries={tree.entries}
+                  onOpen={(path) => {
+                    setExplorerOpen(false);
+                    return openFile(path);
+                  }}
+                  onOperation={beginOperation}
+                  selectedPath={document?.path ?? null}
+                  showHidden
+                />
+              )}
+            </div>
           ) : null}
           {!layoutState.explorerCollapsed && explorerView === "trash" ? (
             <TrashPane
               listTrash={listTrashItems}
+              readFile={api.readTrashFile}
+              listTree={api.listTrashTree}
               onRestored={handleTrashRestored}
               purgeTrash={purgeTrashItem}
               restoreTrash={restoreTrashItem}
@@ -5139,6 +5839,14 @@ export function App({
                         aria-selected={workspace.activePath === tab.path}
                         draggable
                         onClick={() => void openFile(tab.path)}
+                        onMouseDown={(event) => {
+                          if (event.button === 1) event.preventDefault();
+                        }}
+                        onAuxClick={(event) => {
+                          if (event.button !== 1) return;
+                          event.preventDefault();
+                          void closeOpenTab(tab.path);
+                        }}
                         onDragEnd={() => {
                           draggedWorkspaceTabRef.current = null;
                         }}
@@ -5164,7 +5872,11 @@ export function App({
                         }}
                         role="tab"
                         tabIndex={workspace.activePath === tab.path ? 0 : -1}
-                        title={tab.path}
+                        title={
+                          tab.pinned
+                            ? `${tab.path} — ${ja.app.pinned}`
+                            : tab.path
+                        }
                         type="button"
                       >
                         {label}
@@ -5181,18 +5893,22 @@ export function App({
                             toggleWorkspacePin(current, tab.path),
                           )
                         }
-                        title={tab.pinned ? ja.app.unpin : ja.app.pin}
+                        title={tab.pinned ? ja.app.unpin : ja.app.pinHelp}
                         type="button"
                       >
-                        {tab.pinned ? "●" : "○"}
+                        <Icon name="pin" />
+                        {tab.pinned ? <span>{ja.app.pinned}</span> : null}
                       </button>
                       <button
                         aria-label={ja.app.closeFile(label)}
+                        disabled={tab.pinned}
                         onClick={() => void closeOpenTab(tab.path)}
-                        title={ja.common.close}
+                        title={
+                          tab.pinned ? ja.app.unpinBeforeClose : ja.common.close
+                        }
                         type="button"
                       >
-                        ×
+                        <Icon name="close" />
                       </button>
                     </div>
                   );
@@ -5211,6 +5927,11 @@ export function App({
                     {workspace.recentPaths.map((path) => (
                       <option key={path} value={path}>
                         {workspacePathLabel(path, workspace.recentPaths)}
+                        {workspace.tabs.some(
+                          (tab) => tab.path === path && tab.pinned,
+                        )
+                          ? ` — ${ja.app.pinned}`
+                          : ""}
                       </option>
                     ))}
                   </select>
@@ -5219,7 +5940,9 @@ export function App({
             </section>
           ) : null}
           <div className="editor-toolbar">
-            <strong>{document?.path ?? ja.app.selectFile}</strong>
+            <strong className="document-path" title={document?.path}>
+              {document?.path ?? ja.app.selectFile}
+            </strong>
             {document &&
             safePreviewAvailable &&
             documentLanguage === "html" &&
@@ -5244,14 +5967,14 @@ export function App({
                   onClick={() => chooseDocumentViewMode("source")}
                   type="button"
                 >
-                  {ja.app.edit}
+                  {ja.common.source}
                 </button>
                 <button
                   aria-pressed={effectiveDocumentViewMode === "safe"}
                   onClick={() => chooseDocumentViewMode("safe")}
                   type="button"
                 >
-                  {ja.app.preview}
+                  {ja.common.safePreview}
                 </button>
                 {!compactViewport ? (
                   <button
@@ -5259,7 +5982,7 @@ export function App({
                     onClick={() => chooseDocumentViewMode("split")}
                     type="button"
                   >
-                    {ja.app.split}
+                    {ja.common.splitPreview}
                   </button>
                 ) : null}
                 {documentLanguage === "markdown" ? (
@@ -5275,13 +5998,12 @@ export function App({
                     title={ja.app.scrollSyncHelp}
                     type="button"
                   >
-                    {ja.app.sync}
+                    {ja.app.scrollSync}
                   </button>
                 ) : null}
               </fieldset>
             ) : null}
-            {sync?.draftStatus === "quota_error" ||
-            sync?.state?.status === "quota_error" ? (
+            {sync?.draftStatus === "quota_error" ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-error"
@@ -5317,56 +6039,26 @@ export function App({
               >
                 {ja.app.draftSaved}
               </output>
-            ) : sync?.state?.status === "save_error" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-error"
-              >
-                {ja.workspace.saveError}
-              </output>
-            ) : sync?.state?.status === "conflict" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-error"
-              >
-                {ja.workspace.conflict}
-              </output>
-            ) : sync?.state && sync.state.pendingCount > 0 ? (
+            ) : autosave.status === "synced" && autosave.pendingConfirmation ? (
               <output
                 aria-live="polite"
                 className="save-state save-state-pending"
               >
                 {ja.app.localPending}
               </output>
-            ) : sync?.state?.status === "offline" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-pending"
-              >
-                {ja.app.offline}
-              </output>
             ) : (
               <SaveState status={autosave.status} />
             )}
-          </div>
-          <div
-            aria-label={ja.app.mobileEditing}
-            className="mobile-editor-toolbar"
-            role="toolbar"
-          >
-            <button onClick={() => openSwitcher("quick-open")} type="button">
-              {ja.app.quickOpen}
-            </button>
-            <button onClick={() => openSwitcher("commands")} type="button">
-              {ja.app.command}
-            </button>
-            <button
-              disabled={!document || document.readOnly || !documentEditable}
-              onClick={() => void flushDocument()}
-              type="button"
-            >
-              {ja.common.save}
-            </button>
+            {documentEditable ? (
+              <button
+                className="mobile-save-button"
+                disabled={!document || document.readOnly || !documentEditable}
+                onClick={() => void flushDocument()}
+                type="button"
+              >
+                {ja.common.save}
+              </button>
+            ) : null}
           </div>
           {fileLoading ? <p>{ja.app.loadingFile}</p> : null}
           {document && !document.readOnly ? (
@@ -5546,12 +6238,17 @@ export function App({
           {documentProperties}
           {documentViewer === "image" && document ? (
             <ImageViewer
+              onCommandsChange={setViewerCommands}
               contentUrl={documentContentUrl}
               key={document.path}
               path={document.path}
             />
           ) : documentViewer === "pdf" && document ? (
-            <PdfViewer contentUrl={documentContentUrl} path={document.path} />
+            <PdfViewer
+              contentUrl={documentContentUrl}
+              path={document.path}
+              onCommandsChange={setViewerCommands}
+            />
           ) : (documentViewer === "audio" || documentViewer === "video") &&
             document ? (
             <MediaViewer
@@ -5731,7 +6428,36 @@ export function App({
               ) : null}
             </section>
           ) : (
-            <p className="empty-workspace">{ja.app.selectExplorerFile}</p>
+            <section className="empty-workspace" aria-label={ja.app.selectFile}>
+              <div className="empty-workspace-mark" aria-hidden="true">
+                S
+              </div>
+              <h2>{ja.app.workspaceWelcome}</h2>
+              <p>{ja.app.selectExplorerFile}</p>
+              <div className="empty-workspace-actions">
+                <button
+                  type="button"
+                  onClick={(event) => newNote(event.currentTarget)}
+                >
+                  <Icon name="newFile" />
+                  <span>{ja.app.newNote}</span>
+                  <kbd>Alt+Shift+N</kbd>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openSwitcher("quick-open")}
+                >
+                  <Icon name="fileSearch" />
+                  <span>{ja.app.quickOpen}</span>
+                  <kbd>Alt+Shift+O</kbd>
+                </button>
+                <button type="button" onClick={() => openSwitcher("commands")}>
+                  <Icon name="command" />
+                  <span>{ja.app.commandPalette}</span>
+                  <kbd>Alt+Shift+P</kbd>
+                </button>
+              </div>
+            </section>
           )}
         </main>
         <aside
@@ -5740,17 +6466,43 @@ export function App({
           }`}
           id="right-pane-panel"
         >
-          <button
-            aria-expanded={!layoutState.tocCollapsed}
-            onClick={() =>
-              setLayoutState((current) => togglePanel(current, "toc"))
-            }
-            type="button"
-          >
-            {layoutState.tocCollapsed
-              ? ja.app.expandRightPane
-              : ja.settings.collapseRightPane}
-          </button>
+          <div className="panel-heading">
+            {!layoutState.tocCollapsed ? <h2>{ja.app.documentInfo}</h2> : null}
+            <button
+              className="icon-button"
+              aria-label={
+                layoutState.tocCollapsed
+                  ? ja.app.expandRightPane
+                  : ja.settings.collapseRightPane
+              }
+              title={
+                layoutState.tocCollapsed
+                  ? ja.app.expandRightPane
+                  : ja.settings.collapseRightPane
+              }
+              aria-expanded={!layoutState.tocCollapsed}
+              onClick={() =>
+                setLayoutState((current) => togglePanel(current, "toc"))
+              }
+              type="button"
+            >
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+              >
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M15 4v16" />
+                <path
+                  d={
+                    layoutState.tocCollapsed ? "m11 9-3 3 3 3" : "m8 9 3 3-3 3"
+                  }
+                />
+              </svg>
+            </button>
+          </div>
           <div hidden={layoutState.tocCollapsed}>
             <hr
               aria-label={ja.app.resizeRightPane}
@@ -5792,6 +6544,7 @@ export function App({
                 aria-controls="right-pane-toc"
                 aria-selected={rightPaneView === "toc"}
                 id="right-pane-tab-toc"
+                title={ja.workspace.toc}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(event, "toc", setRightPaneView)
                 }
@@ -5800,7 +6553,8 @@ export function App({
                 tabIndex={rightPaneView === "toc" ? 0 : -1}
                 type="button"
               >
-                {ja.workspace.toc}
+                <Icon name="outline" />
+                <span className="sr-only">{ja.workspace.toc}</span>
               </button>
               <button
                 aria-controls="right-pane-orphan-assets"
@@ -5820,12 +6574,16 @@ export function App({
                 title={ja.orphans.title}
                 type="button"
               >
-                {ja.app.orphanCount(scan?.orphanAssets.length ?? 0)}
+                <Icon name="attachment" />
+                <span className="sr-only">
+                  {ja.app.orphanCount(scan?.orphanAssets.length ?? 0)}
+                </span>
               </button>
               <button
                 aria-controls="right-pane-history"
                 aria-selected={rightPaneView === "history"}
                 id="right-pane-tab-history"
+                title={ja.history.heading}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(event, "history", setRightPaneView)
                 }
@@ -5834,12 +6592,14 @@ export function App({
                 tabIndex={rightPaneView === "history" ? 0 : -1}
                 type="button"
               >
-                {ja.history.heading}
+                <Icon name="history" />
+                <span className="sr-only">{ja.history.heading}</span>
               </button>
               <button
                 aria-controls="right-pane-properties"
                 aria-selected={rightPaneView === "properties"}
                 id="right-pane-tab-properties"
+                title={ja.properties.title}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(
                     event,
@@ -5847,17 +6607,24 @@ export function App({
                     setRightPaneView,
                   )
                 }
-                onClick={() => setRightPaneView("properties")}
+                onClick={() => {
+                  setRightPaneView("properties");
+                  const details =
+                    propertiesPanelRef.current?.querySelector("details");
+                  if (details) details.open = true;
+                }}
                 role="tab"
                 tabIndex={rightPaneView === "properties" ? 0 : -1}
                 type="button"
               >
-                {ja.properties.title}
+                <Icon name="properties" />
+                <span className="sr-only">{ja.properties.title}</span>
               </button>
               <button
                 aria-controls="right-pane-links"
                 aria-selected={rightPaneView === "links"}
                 id="right-pane-tab-links"
+                title={ja.references.title}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(event, "links", setRightPaneView)
                 }
@@ -5866,7 +6633,8 @@ export function App({
                 tabIndex={rightPaneView === "links" ? 0 : -1}
                 type="button"
               >
-                {ja.editor.link}
+                <Icon name="link" />
+                <span className="sr-only">{ja.references.title}</span>
               </button>
             </div>
             <div
@@ -5899,7 +6667,8 @@ export function App({
                 refreshingPath={orphanRefreshPath}
                 onRefresh={() => {
                   setScanError(null);
-                  void refreshScan().catch(() => {
+                  void refreshScan().catch((error) => {
+                    recordScanFailure(error, "rescan");
                     setScanError(ja.app.scanFailed);
                   });
                 }}
@@ -6012,7 +6781,10 @@ export function App({
             </div>
             <details className="diagnostics-disclosure">
               <summary>{ja.app.diagnostics}</summary>
-              <StatusPage scan={scan} />
+              <StatusPage
+                scan={scan}
+                unavailable={Boolean(scanError) && !scanStatusLoading}
+              />
             </details>
           </div>
         </aside>
@@ -6031,114 +6803,128 @@ export function App({
           }}
           ref={operationDialogRef}
         >
-          <h2 id="operation-title">{operationTitle(operation)}</h2>
-          {operation.kind === "trash" || operation.kind === "batch_trash" ? (
-            <p>
-              {ja.app.trashWarning(
-                operation.kind === "trash"
-                  ? operation.path
-                  : ja.explorer.selectedItems(operation.paths.length),
-              )}
-            </p>
-          ) : (
-            <label>
-              {operation.kind === "create_file"
-                ? ja.app.newFilePath
-                : operation.kind === "create_directory"
-                  ? ja.app.newDirectoryPath
-                  : operation.kind === "move"
-                    ? ja.app.movePath
-                    : operation.kind === "batch_move"
-                      ? ja.app.moveDirectory
-                      : ja.app.duplicatePath}
-              <input
-                data-initial-focus="true"
-                onChange={(event) => {
-                  setOperationPath(event.currentTarget.value);
-                  setMovePreview(null);
-                  setBatchMovePreview(null);
-                }}
-                value={operationPath}
-              />
-            </label>
-          )}
-          {operation.kind === "move" && movePreview ? (
-            <section aria-label={ja.app.linkImpact} className="move-impact">
-              <p>{ja.app.updateLinks(movePreview.totalOccurrences)}</p>
-              <ul>
-                {movePreview.files.map((file) => (
-                  <li key={file.path}>
-                    <strong>{file.path}</strong>
-                    <ul>
-                      {file.rewrites.map((rewrite) => (
-                        <li
-                          key={`${rewrite.kind}:${rewrite.oldTarget}:${rewrite.newTarget}`}
-                        >
-                          {rewrite.oldTarget} → {rewrite.newTarget}
-                          {rewrite.occurrences > 1
-                            ? ja.app.linkOccurrences(rewrite.occurrences)
-                            : null}
-                        </li>
-                      ))}
-                    </ul>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ) : null}
-          {operation.kind === "batch_move" && batchMovePreview ? (
-            <section aria-label={ja.app.linkImpact} className="move-impact">
-              <p>{ja.app.updateLinks(batchMovePreview.totalOccurrences)}</p>
-              <ul>
-                {batchMovePreview.files.map((file) => (
-                  <li key={file.path}>
-                    <strong>{file.path}</strong>
-                    <ul>
-                      {file.rewrites.map((rewrite) => (
-                        <li
-                          key={`${rewrite.kind}:${rewrite.oldTarget}:${rewrite.newTarget}`}
-                        >
-                          {rewrite.oldTarget} → {rewrite.newTarget}
-                          {rewrite.occurrences > 1
-                            ? ja.app.linkOccurrences(rewrite.occurrences)
-                            : null}
-                        </li>
-                      ))}
-                    </ul>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ) : null}
-          <div className="dialog-actions">
-            <button onClick={closeOperation} type="button">
-              {ja.common.cancel}
-            </button>
-            <button
-              disabled={operationSubmitting}
-              data-initial-focus={
-                operation.kind === "trash" || operation.kind === "batch_trash"
-                  ? "true"
-                  : undefined
-              }
-              onClick={() => void submitOperation()}
-              type="button"
-            >
-              {operation.kind === "trash"
-                ? ja.app.executeTrash
-                : operation.kind === "batch_trash"
-                  ? ja.app.executeTrashItems(operation.paths.length)
-                  : operation.kind === "move"
-                    ? movePreview
-                      ? ja.app.moveWithLinks
-                      : ja.app.move
-                    : operation.kind === "batch_move"
-                      ? ja.app.moveItems(operation.sourcePaths.length)
-                      : operation.kind === "duplicate"
-                        ? ja.explorer.duplicate
-                        : ja.app.create}
-            </button>
-          </div>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitOperation();
+            }}
+            onKeyDown={(event) => {
+              if (
+                event.key === "Enter" &&
+                (event.nativeEvent.isComposing || event.keyCode === 229)
+              )
+                event.preventDefault();
+            }}
+          >
+            <h2 id="operation-title">{operationTitle(operation)}</h2>
+            {error ? <p role="alert">{error}</p> : null}
+            {operation.kind === "trash" || operation.kind === "batch_trash" ? (
+              <p>
+                {ja.app.trashWarning(
+                  operation.kind === "trash"
+                    ? operation.path
+                    : ja.explorer.selectedItems(operation.paths.length),
+                )}
+              </p>
+            ) : (
+              <label>
+                {operation.kind === "create_file"
+                  ? ja.app.newFilePath
+                  : operation.kind === "create_directory"
+                    ? ja.app.newDirectoryPath
+                    : operation.kind === "move"
+                      ? ja.app.movePath
+                      : operation.kind === "batch_move"
+                        ? ja.app.moveDirectory
+                        : ja.app.duplicatePath}
+                <input
+                  data-initial-focus="true"
+                  onChange={(event) => {
+                    setOperationPath(event.currentTarget.value);
+                    setMovePreview(null);
+                    setBatchMovePreview(null);
+                  }}
+                  value={operationPath}
+                />
+              </label>
+            )}
+            {operation.kind === "move" && movePreview ? (
+              <section aria-label={ja.app.linkImpact} className="move-impact">
+                <p>{ja.app.updateLinks(movePreview.totalOccurrences)}</p>
+                <ul>
+                  {movePreview.files.map((file) => (
+                    <li key={file.path}>
+                      <strong>{file.path}</strong>
+                      <ul>
+                        {file.rewrites.map((rewrite) => (
+                          <li
+                            key={`${rewrite.kind}:${rewrite.oldTarget}:${rewrite.newTarget}`}
+                          >
+                            {rewrite.oldTarget} → {rewrite.newTarget}
+                            {rewrite.occurrences > 1
+                              ? ja.app.linkOccurrences(rewrite.occurrences)
+                              : null}
+                          </li>
+                        ))}
+                      </ul>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+            {operation.kind === "batch_move" && batchMovePreview ? (
+              <section aria-label={ja.app.linkImpact} className="move-impact">
+                <p>{ja.app.updateLinks(batchMovePreview.totalOccurrences)}</p>
+                <ul>
+                  {batchMovePreview.files.map((file) => (
+                    <li key={file.path}>
+                      <strong>{file.path}</strong>
+                      <ul>
+                        {file.rewrites.map((rewrite) => (
+                          <li
+                            key={`${rewrite.kind}:${rewrite.oldTarget}:${rewrite.newTarget}`}
+                          >
+                            {rewrite.oldTarget} → {rewrite.newTarget}
+                            {rewrite.occurrences > 1
+                              ? ja.app.linkOccurrences(rewrite.occurrences)
+                              : null}
+                          </li>
+                        ))}
+                      </ul>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+            <div className="dialog-actions">
+              <button onClick={closeOperation} type="button">
+                {ja.common.cancel}
+              </button>
+              <button
+                disabled={operationSubmitting}
+                data-initial-focus={
+                  operation.kind === "trash" || operation.kind === "batch_trash"
+                    ? "true"
+                    : undefined
+                }
+                type="submit"
+              >
+                {operation.kind === "trash"
+                  ? ja.app.executeTrash
+                  : operation.kind === "batch_trash"
+                    ? ja.app.executeTrashItems(operation.paths.length)
+                    : operation.kind === "move"
+                      ? movePreview
+                        ? ja.app.moveWithLinks
+                        : ja.app.move
+                      : operation.kind === "batch_move"
+                        ? ja.app.moveItems(operation.sourcePaths.length)
+                        : operation.kind === "duplicate"
+                          ? ja.explorer.duplicate
+                          : ja.app.create}
+              </button>
+            </div>
+          </form>
         </dialog>
       ) : null}
     </div>

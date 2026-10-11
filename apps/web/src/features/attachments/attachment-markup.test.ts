@@ -47,7 +47,7 @@ describe("attachment markup", () => {
     const uploads = [
       {
         name: "pixel.png",
-        type: "image/png",
+        type: "application/octet-stream",
         path: "_assets/pixel.png",
       },
       {
@@ -67,4 +67,16 @@ describe("attachment markup", () => {
       "../_assets/pixel.png\n../_assets/manual.pdf",
     );
   });
+});
+
+test("embeds offline HEIC attachments even when the browser provides no MIME type", () => {
+  const uploads = [
+    { name: "photo.heic", path: "_assets/photo.heic", type: "" },
+  ];
+  expect(attachmentMarkup("note.md", "markdown", uploads)).toBe(
+    "![photo.heic](_assets/photo.heic)",
+  );
+  expect(attachmentMarkup("note.html", "html", uploads)).toBe(
+    '<img alt="photo.heic" src="_assets/photo.heic">',
+  );
 });

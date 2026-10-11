@@ -1,43 +1,13 @@
 import type { ScanStatusResponse } from "../../api/generated";
 import { ja } from "../../ui/ja";
 
-type Capability = {
-  label: string;
-  description: string;
-};
-
-function CapabilitySection({
-  id,
-  title,
-  capabilities,
-  emptyMessage,
+export function StatusPage({
+  scan,
+  unavailable = false,
 }: {
-  id: string;
-  title: string;
-  capabilities: readonly Capability[];
-  emptyMessage?: string;
+  scan: ScanStatusResponse | null;
+  unavailable?: boolean;
 }) {
-  const headingId = `status-${id}`;
-  return (
-    <section aria-labelledby={headingId} className="status-category">
-      <h3 id={headingId}>{title}</h3>
-      {capabilities.length > 0 ? (
-        <ul>
-          {capabilities.map(({ label, description }) => (
-            <li key={label}>
-              <span lang="en">{label}</span>
-              <span> — {description}</span>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p>{emptyMessage}</p>
-      )}
-    </section>
-  );
-}
-
-export function StatusPage({ scan }: { scan: ScanStatusResponse | null }) {
   const repairRequests =
     scan?.issues.filter(
       (issue) =>
@@ -53,7 +23,7 @@ export function StatusPage({ scan }: { scan: ScanStatusResponse | null }) {
           <p>{ja.status.issues(scan.issues.length)}</p>
         </>
       ) : (
-        <p>{ja.status.checking}</p>
+        <p>{unavailable ? ja.status.unavailable : ja.status.checking}</p>
       )}
       {repairRequests.length > 0 && (
         <section aria-labelledby="status-repair-heading">
@@ -70,32 +40,6 @@ export function StatusPage({ scan }: { scan: ScanStatusResponse | null }) {
           </ul>
         </section>
       )}
-      <CapabilitySection
-        capabilities={ja.status.available}
-        id="available"
-        title={ja.status.availableTitle}
-      />
-      <CapabilitySection
-        capabilities={ja.status.availableWithLimitations}
-        id="available-with-limitations"
-        title={ja.status.limitedTitle}
-      />
-      <CapabilitySection
-        capabilities={ja.status.planned}
-        id="planned"
-        title={ja.status.plannedTitle}
-      />
-      <CapabilitySection
-        capabilities={ja.status.unsupported}
-        id="unsupported"
-        title={ja.status.unsupportedTitle}
-      />
-      <CapabilitySection
-        capabilities={[]}
-        emptyMessage={ja.status.empty}
-        id="temporarily-unavailable"
-        title={ja.status.temporaryTitle}
-      />
     </section>
   );
 }

@@ -1,0 +1,1076 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { expect, test } from "@playwright/test";
+import { TextWriter, Uint8ArrayReader, ZipReader } from "@zip.js/zip.js";
+
+for (const mobile of [false, true]) {
+  test(`creates and edits notes from welcome, ribbon, palette, and shortcut (${mobile ? "mobile" : "desktop"})`, async ({
+    page,
+    browserName,
+  }) => {
+    if (mobile) await page.setViewportSize({ width: 390, height: 844 });
+    const mod = browserName === "webkit" ? "Meta" : "Control";
+    await page.goto("/");
+    for (const entry of ["welcome", "ribbon", "palette", "shortcut"]) {
+      const path = `操作確認-${mobile ? "mobile" : "desktop"}-${entry}.md`;
+      if (entry === "welcome" || entry === "ribbon") {
+        await page
+          .locator(entry === "welcome" ? ".empty-workspace" : ".app-header")
+          .getByRole("button", { name: "新しいノートを作成" })
+          .click();
+      } else if (entry === "palette") {
+        await page
+          .getByRole("button", { name: "コマンドパレット", exact: true })
+          .click();
+        const palette = page.getByRole("dialog", { name: "コマンドパレット" });
+        await palette.getByRole("combobox").fill("新しいノートを作成");
+        await palette.getByRole("option").click();
+      } else {
+        await page.keyboard.press("Alt+Shift+KeyN");
+      }
+      const dialog = page.getByRole("dialog", { name: "ファイルを作成" });
+      await dialog
+        .getByRole("textbox")
+        .fill(
+          entry === "welcome" || entry === "ribbon" ? path.slice(0, -3) : path,
+        );
+      if (entry === "welcome" || entry === "shortcut")
+        await dialog.getByRole("textbox").press("Enter");
+      else
+        await dialog.getByRole("button", { name: "作成", exact: true }).click();
+      await expect(dialog).toBeHidden();
+      await expect(page.locator(".editor-toolbar strong")).toHaveText(path);
+      const editor = page.getByRole("textbox", { name: "本文エディター" });
+      await expect(editor).toBeEditable();
+      await editor.press("Control+End");
+      await page.keyboard.insertText(`\n# ${entry} から作成\n`);
+      if (mobile)
+        await page
+          .locator(".editor-toolbar")
+          .getByRole("button", { name: "保存", exact: true })
+          .click();
+      else await editor.press(`${mod}+s`);
+      await expect
+        .poll(
+          async () =>
+            (
+              await (
+                await page.request.get("/api/v1/files", { params: { path } })
+              ).json()
+            ).content,
+        )
+        .toContain(`# ${entry} から作成`);
+    }
+    await page.reload();
+    await expect(
+      page.getByRole("textbox", { name: "本文エディター" }),
+    ).toContainText("# shortcut から作成");
+  });
+}
+
+test("shows create errors in the dialog, corrects a name, and cancels creation", async ({
+  page,
+}) => {
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path: "controls-existing.md",
+      content: "",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "controls",
+    },
+  });
+  await page.goto("/");
+  await page
+    .locator(".app-header")
+    .getByRole("button", { name: "新しいノートを作成" })
+    .click();
+  const dialog = page.getByRole("dialog", { name: "ファイルを作成" });
+  await dialog.getByRole("textbox").fill("CON");
+  await dialog.getByRole("button", { name: "作成", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("使用できない文字");
+  await dialog.getByRole("textbox").fill("controls-existing");
+  await dialog.getByRole("button", { name: "作成", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator(".editor-toolbar strong")).toHaveText(
+    "controls-existing-2.md",
+  );
+  await page
+    .locator(".app-header")
+    .getByRole("button", { name: "新しいノートを作成" })
+    .click();
+  await dialog.getByRole("textbox").fill("cancelled-create.md");
+  await dialog.getByRole("button", { name: "キャンセル" }).click();
+  expect(
+    (await page.request.get("/api/v1/files?path=cancelled-create.md")).status(),
+  ).toBe(404);
+});
+
+test("persists device settings, shared limits, and storage controls", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "preview.md", exact: true })
+    .press("Enter");
+  await page.getByRole("button", { name: "設定", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "設定", exact: true });
+  const checks = [
+    "長い行を折り返す",
+    "行番号を表示",
+    "編集とプレビューのスクロールを連動",
+  ];
+  const values: boolean[] = [];
+  for (const label of checks) {
+    const control = settings.getByRole("checkbox", { name: label });
+    values.push(!(await control.isChecked()));
+    await control.click();
+  }
+  await settings.getByLabel("Markdownの表示モード").selectOption("source");
+  await settings.getByLabel("HTMLの表示モード").selectOption("split");
+  await settings.getByLabel("大容量テキストの警告閾値 (MiB)").fill("1");
+  await settings.getByLabel("テキスト編集の上限 (MiB)").fill("2");
+  await settings.getByLabel("名前変更・移動時にリンクを自動更新").uncheck();
+  await settings.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(
+    settings.getByText("設定を保存しました。", { exact: true }),
+  ).toBeVisible();
+  await settings.getByRole("button", { name: "表示を更新" }).click();
+  await expect(
+    settings.getByRole("button", { name: "表示を更新" }),
+  ).toBeEnabled();
+  const protection = settings.getByRole("button", {
+    name: "保存の保護をリクエスト",
+    exact: true,
+  });
+  if (await protection.count()) {
+    await protection.click();
+    await expect(
+      settings.getByRole("status").filter({ hasText: /許可/ }),
+    ).toBeVisible();
+  }
+  await settings.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(page.locator(".document-workspace")).toHaveAttribute(
+    "data-view-mode",
+    "source",
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "設定", exact: true }).click();
+  for (const [index, label] of checks.entries())
+    await expect(settings.getByRole("checkbox", { name: label })).toBeChecked({
+      checked: values[index],
+    });
+  await expect(settings.getByLabel("Markdownの表示モード")).toHaveValue(
+    "source",
+  );
+  await expect(settings.getByLabel("HTMLの表示モード")).toHaveValue("split");
+  await expect(
+    settings.getByLabel("名前変更・移動時にリンクを自動更新"),
+  ).not.toBeChecked();
+  await settings.getByLabel("名前変更・移動時にリンクを自動更新").check();
+  await expect(
+    settings.getByLabel("大容量テキストの警告閾値 (MiB)"),
+  ).toHaveValue("1");
+  await expect(settings.getByLabel("テキスト編集の上限 (MiB)")).toHaveValue(
+    "2",
+  );
+  await settings.getByLabel("大容量テキストの警告閾値 (MiB)").fill("10");
+  await settings.getByLabel("テキスト編集の上限 (MiB)").fill("50");
+  await settings.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(
+    settings.getByText("設定を保存しました。", { exact: true }),
+  ).toBeVisible();
+  await settings.press("Escape");
+  await expect(settings).toBeHidden();
+});
+
+test("uses every image control and downloads original bytes", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "image.png", exact: true })
+    .press("Enter");
+  const viewer = page.getByRole("region", { name: "画像ビューアー" });
+  const picture = viewer.getByRole("img");
+  await expect
+    .poll(() =>
+      picture.evaluate((image: HTMLImageElement) => image.naturalWidth),
+    )
+    .toBe(640);
+  await viewer.getByRole("button", { name: "実寸", exact: true }).click();
+  await expect(picture).toHaveAttribute("data-sizing", "actual");
+  await expect
+    .poll(() =>
+      picture.evaluate((image) => image.getBoundingClientRect().width),
+    )
+    .toBe(640);
+  await viewer.getByRole("button", { name: "拡大", exact: true }).click();
+  await expect
+    .poll(() =>
+      picture.evaluate((image) => image.getBoundingClientRect().width),
+    )
+    .toBe(800);
+  await viewer.getByRole("button", { name: "縮小", exact: true }).click();
+  await expect
+    .poll(() =>
+      picture.evaluate((image) => image.getBoundingClientRect().width),
+    )
+    .toBe(640);
+  await viewer.getByRole("button", { name: "左回転" }).click();
+  await expect
+    .poll(() =>
+      picture.evaluate((image) => image.getBoundingClientRect().width),
+    )
+    .toBe(360);
+  await viewer.getByRole("button", { name: "右回転" }).click();
+  await expect
+    .poll(() =>
+      picture.evaluate((image) => image.getBoundingClientRect().width),
+    )
+    .toBe(640);
+  await viewer.getByRole("button", { name: "画面に合わせる" }).click();
+  await expect(picture).toHaveAttribute("data-sizing", "fit");
+  await viewer.getByRole("button", { name: "全画面" }).click();
+  await expect
+    .poll(() => page.evaluate(() => Boolean(document.fullscreenElement)))
+    .toBe(true);
+  await page.evaluate(() => document.exitFullscreen());
+  const download = page.waitForEvent("download");
+  await viewer.getByRole("link", { name: "ダウンロード", exact: true }).click();
+  const downloaded = await download;
+  expect(downloaded.suggestedFilename()).toBe("image.png");
+  expect(await readFile((await downloaded.path()) ?? "")).toEqual(
+    await readFile("data/e2e-vault/image.png"),
+  );
+});
+
+test("applies every Markdown insertion menu item, formatting buttons, links, and attachment picker", async ({
+  page,
+}) => {
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path: "controls-edit.md",
+      content: "",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "controls",
+    },
+  });
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "controls-edit.md", exact: true })
+    .press("Enter");
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  await expect(editor).toBeEditable();
+  const frontmatter =
+    (await editor.innerText()).match(/^---[\s\S]*?---/)?.[0] ?? "";
+  for (const [command, expected] of [
+    ["heading-1", "# sample"],
+    ["heading-2", "## sample"],
+    ["heading-3", "### sample"],
+    ["heading-4", "#### sample"],
+    ["heading-5", "##### sample"],
+    ["heading-6", "###### sample"],
+    ["blockquote", "> sample"],
+    ["bullet-list", "- sample"],
+    ["ordered-list", "1. sample"],
+    ["task-list", "- [ ] sample"],
+    ["strikethrough", "~~sample~~"],
+    ["highlight", "==sample=="],
+    ["inline-code", "`sample`"],
+    ["inline-math", "$sample$"],
+    ["callout", "> [!NOTE]"],
+    ["footnote", "sample[^1]"],
+    ["code-block", "```"],
+    ["math-block", "$$"],
+    ["mermaid", "```mermaid"],
+  ]) {
+    await test.step(command, async () => {
+      await editor.fill(`${frontmatter}\n\nsample`);
+      await editor.press("Control+End");
+      await editor.press("Shift+Home");
+      await page
+        .getByRole("combobox", { name: "Markdown挿入", exact: true })
+        .selectOption(command);
+      await expect(editor).toContainText(expected);
+    });
+  }
+  for (const [label, expected] of [
+    ["太字", "**sample**"],
+    ["斜体", "*sample*"],
+  ]) {
+    await editor.fill(`${frontmatter}\n\nsample`);
+    await editor.press("Control+End");
+    await editor.press("Shift+Home");
+    await page.getByRole("button", { name: label, exact: true }).click();
+    await expect(editor).toContainText(expected);
+  }
+  for (const [style, expected] of [
+    ["wiki", "[[/preview.md|表示名]]"],
+    ["markdown", "[表示名](preview.md)"],
+  ]) {
+    await editor.press("Control+End");
+    await page
+      .getByRole("button", { name: "リンクを挿入", exact: true })
+      .click();
+    const link = page.getByRole("dialog", {
+      name: "リンクを挿入",
+      exact: true,
+    });
+    await link.getByLabel("リンク形式").selectOption(style);
+    await link.getByLabel("リンク先", { exact: true }).fill("preview.md");
+    await link.getByLabel("リンク表示名").fill("表示名");
+    await link.getByRole("button", { name: "挿入", exact: true }).click();
+    await expect(editor).toContainText(expected);
+  }
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "添付", exact: true }).click();
+  await (await chooser).setFiles({
+    name: "controls-attachment.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("controls attachment"),
+  });
+  await expect(editor).toContainText("controls-attachment.txt");
+  await editor.press("Control+s");
+  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(editor).toContainText("controls-attachment.txt");
+});
+
+test("runs every table menu operation on selected cells", async ({ page }) => {
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path: "controls-table.md",
+      content: "",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "controls",
+    },
+  });
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "controls-table.md", exact: true })
+    .press("Enter");
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  const menu = page.getByRole("combobox", { name: "表編集", exact: true });
+  await menu.selectOption("insert-table");
+  let dialog = page.getByRole("dialog", { name: "表を挿入" });
+  await dialog.getByRole("button", { name: "キャンセル", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await menu.selectOption("insert-table");
+  dialog = page.getByRole("dialog", { name: "表を挿入" });
+  await dialog.getByLabel("本文行数").fill("3");
+  await dialog.getByLabel("列数", { exact: true }).fill("3");
+  await dialog.getByRole("button", { name: "挿入", exact: true }).click();
+  await expect(editor).toContainText("列 3");
+  const table =
+    "| A | B | C |\n| --- | --- | --- |\n| a | b | c |\n| d | e | f |\n| g | h | i |";
+  for (const command of [
+    "format-table",
+    "table-row-before",
+    "table-row-after",
+    "table-row-delete",
+    "table-row-up",
+    "table-row-down",
+    "table-column-before",
+    "table-column-after",
+    "table-column-delete",
+    "table-column-left",
+    "table-column-right",
+    "table-align-left",
+    "table-align-center",
+    "table-align-right",
+  ]) {
+    await test.step(command, async () => {
+      await editor.fill(table);
+      await editor.press("Control+End");
+      await editor.press("ArrowUp");
+      await editor.press("Home");
+      for (let i = 0; i < 6; i++) await editor.press("ArrowRight");
+      await menu.selectOption(command);
+      const value = await editor.innerText();
+      expect(value).not.toBe(table);
+      const rows = value
+        .trim()
+        .split("\n")
+        .filter((line) => line.startsWith("|"))
+        .map((line) =>
+          line
+            .split("|")
+            .slice(1, -1)
+            .map((cell) => cell.trim()),
+        );
+      const expected = [
+        ["A", "B", "C"],
+        ["a", "b", "c"],
+        ["d", "e", "f"],
+        ["g", "h", "i"],
+      ];
+      if (command === "table-row-before") expected.splice(2, 0, ["", "", ""]);
+      if (command === "table-row-after") expected.splice(3, 0, ["", "", ""]);
+      if (command === "table-row-delete") expected.splice(2, 1);
+      if (command === "table-row-up")
+        [expected[1], expected[2]] = [expected[2], expected[1]];
+      if (command === "table-row-down")
+        [expected[2], expected[3]] = [expected[3], expected[2]];
+      for (const [index, row] of expected.entries()) {
+        if (command === "table-column-before")
+          row.splice(1, 0, index === 0 ? "列" : "");
+        if (command === "table-column-after")
+          row.splice(2, 0, index === 0 ? "列" : "");
+        if (command === "table-column-delete") row.splice(1, 1);
+        if (command === "table-column-left")
+          [row[0], row[1]] = [row[1], row[0]];
+        if (command === "table-column-right")
+          [row[1], row[2]] = [row[2], row[1]];
+      }
+      expect(rows.filter((_, index) => index !== 1)).toEqual(expected);
+      if (command === "table-align-center") expect(value).toMatch(/:-+:/);
+      if (command === "table-align-left") expect(value).toMatch(/:-+/);
+      if (command === "table-align-right") expect(value).toMatch(/-+:/);
+    });
+  }
+});
+
+test("adds, renames, edits, and removes typed properties and list items", async ({
+  page,
+}) => {
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path: "controls-properties.md",
+      content: "---\naudit_list: []\n---\n# Properties\n",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "controls",
+    },
+  });
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "controls-properties.md", exact: true })
+    .press("Enter");
+  await page.getByRole("tab", { name: "属性", exact: true }).click();
+  const add = page.getByRole("region", { name: "属性を追加", exact: true });
+  for (const [name, kind, value] of [
+    ["audit_text", "text", "text value"],
+    ["audit_number", "number", "42"],
+    ["audit_bool", "boolean", "true"],
+    ["audit_date", "date", "2026-10-08"],
+    ["audit_datetime", "datetime", "2026-10-08T12:34:00.000Z"],
+    ["audit_link", "link", "[[preview.md]]"],
+  ]) {
+    await add.getByLabel("新しい属性名").fill(name);
+    await add.getByLabel("新しい属性の種類").selectOption(kind);
+    if (kind === "boolean") await add.getByLabel("新しい属性の値").check();
+    else await add.getByLabel("新しい属性の値").fill(value);
+    await add.getByRole("button", { name: "属性を追加", exact: true }).click();
+    await expect(
+      page.getByRole("region", { name: `属性 ${name}`, exact: true }),
+    ).toBeVisible();
+  }
+  const list = page.getByRole("region", {
+    name: "属性 audit_list",
+    exact: true,
+  });
+  await list.getByLabel("追加する項目の種類").selectOption("text");
+  await list.getByLabel("追加する項目の値").fill("first item");
+  await list.getByRole("button", { name: "項目を追加", exact: true }).click();
+  await expect(list.getByLabel("項目 1", { exact: true })).toHaveValue(
+    "first item",
+  );
+  await list.getByLabel("項目 1", { exact: true }).fill("edited item");
+  await list.getByRole("button", { name: "項目 1を削除", exact: true }).click();
+  await expect(list.getByLabel("項目 1", { exact: true })).toHaveCount(0);
+  const text = page.getByRole("region", {
+    name: "属性 audit_text",
+    exact: true,
+  });
+  await text.getByLabel("属性名", { exact: true }).fill("audit_renamed");
+  await text.getByRole("button", { name: "属性名を変更", exact: true }).click();
+  const renamed = page.getByRole("region", {
+    name: "属性 audit_renamed",
+    exact: true,
+  });
+  await expect(renamed).toBeVisible();
+  await renamed
+    .getByRole("button", { name: "属性を削除", exact: true })
+    .click();
+  await expect(renamed).toHaveCount(0);
+  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByRole("tab", { name: "属性", exact: true }).click();
+  await expect(
+    page
+      .getByRole("region", { name: "属性 audit_number", exact: true })
+      .getByLabel("値", { exact: true }),
+  ).toHaveValue("42");
+  await expect(renamed).toHaveCount(0);
+});
+
+for (const directory of [false, true]) {
+  test(`restores Trash to a different path, cancels deletion, and refreshes the list (${directory ? "folder" : "file"})`, async ({
+    page,
+    request,
+  }) => {
+    const sourcePath = directory
+      ? "controls-trash-folder"
+      : "controls-trash.md";
+    const destinationPath = directory
+      ? "controls-restored-folder"
+      : "controls-restored.md";
+    if (directory)
+      expect(
+        (
+          await request.post("/api/v1/operations/create-directory", {
+            data: {
+              path: sourcePath,
+              operationId: crypto.randomUUID(),
+              actor: "e2e",
+              client: "controls",
+            },
+          })
+        ).ok(),
+      ).toBe(true);
+    const created = await request.post("/api/v1/operations/create-file", {
+      data: {
+        path: directory ? `${sourcePath}/note.md` : sourcePath,
+        content: "# Keep this content",
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "controls",
+      },
+    });
+    expect(created.ok()).toBe(true);
+    await page.goto("/");
+    await page
+      .getByRole("treeitem", { name: sourcePath, exact: true })
+      .locator(":scope > .tree-entry-label")
+      .click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: "ごみ箱へ移動", exact: true })
+      .click();
+    await page
+      .getByRole("button", { name: "ごみ箱へ移動する", exact: true })
+      .click();
+    await page
+      .getByRole("button", { name: "ごみ箱を開く", exact: true })
+      .click();
+    await page.getByRole("button", { name: "表示を更新", exact: true }).click();
+    await page
+      .getByRole("option", {
+        name: `${sourcePath} ${sourcePath}`,
+        exact: true,
+      })
+      .click();
+    await page
+      .getByRole("dialog", { name: "ごみ箱の内容" })
+      .getByRole("button", { name: "閉じる", exact: true })
+      .click();
+    await page.getByRole("button", { name: "完全に削除", exact: true }).click();
+    await page
+      .getByRole("dialog", { name: "完全削除の確認" })
+      .getByRole("button", { name: "キャンセル", exact: true })
+      .click();
+    await expect(
+      page.getByRole("option", {
+        name: `${sourcePath} ${sourcePath}`,
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "別の場所へ復元", exact: true })
+      .click();
+    const restore = page.getByRole("dialog", {
+      name: "別の場所へ復元",
+      exact: true,
+    });
+    await restore.getByLabel("復元先", { exact: true }).fill(destinationPath);
+    await restore
+      .getByRole("button", { name: "この場所へ復元", exact: true })
+      .click();
+    await expect(
+      page.getByRole("treeitem", { name: destinationPath, exact: true }),
+    ).toBeVisible();
+    expect(
+      (
+        await (
+          await request.get("/api/v1/files", {
+            params: {
+              path: directory ? `${destinationPath}/note.md` : destinationPath,
+            },
+          })
+        ).json()
+      ).content,
+    ).toContain("# Keep this content");
+    // Let the filesystem watcher observe the restored descendants before Undo.
+    await page.waitForTimeout(800);
+    await page
+      .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+      .click();
+    await expect(
+      page.getByRole("treeitem", { name: destinationPath, exact: true }),
+    ).toHaveCount(0);
+  });
+}
+
+test("downloads a folder and file as one ZIP through the Explorer menu", async ({
+  page,
+  request,
+}) => {
+  for (const path of ["download-folder", "download-folder/empty"]) {
+    expect(
+      (
+        await request.post("/api/v1/operations/create-directory", {
+          data: {
+            path,
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "controls",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+  }
+  for (const name of ["download-a.md", "download-folder/download-a.md"]) {
+    expect(
+      (
+        await request.post("/api/v1/operations/create-file", {
+          data: {
+            path: name,
+            content: name,
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "controls",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+  }
+  await page.goto("/");
+  const downloads: import("@playwright/test").Download[] = [];
+  page.on("download", (download) => downloads.push(download));
+  await page
+    .getByRole("button", { name: "複数選択を開始", exact: true })
+    .click();
+  const rootEntries = page
+    .getByRole("tree", { name: "ファイル一覧", exact: true })
+    .locator(':scope > [role="treeitem"]');
+  for (const name of ["download-a.md（download-a.md）", "download-folder"]) {
+    const entry = rootEntries.and(
+      page.getByRole("treeitem", { name, exact: true }),
+    );
+    await entry.locator(":scope > .tree-entry-label").click();
+    await expect(entry).toHaveAttribute("aria-selected", "true");
+  }
+  await rootEntries
+    .and(
+      page.getByRole("treeitem", {
+        name: "download-a.md（download-a.md）",
+        exact: true,
+      }),
+    )
+    .click({ button: "right" });
+  await page
+    .getByRole("menuitem", { name: "選択項目をダウンロード", exact: true })
+    .click();
+  await expect
+    .poll(() => downloads.map((item) => item.suggestedFilename()).sort())
+    .toEqual(["slate-selection.zip"]);
+  const reader = new ZipReader(
+    new Uint8ArrayReader(await readFile((await downloads[0]?.path()) ?? "")),
+  );
+  const files = await reader.getEntries();
+  expect(files.map((file) => file.filename).sort()).toEqual([
+    "download-a.md",
+    "download-folder/",
+    "download-folder/download-a.md",
+    "download-folder/empty/",
+  ]);
+  expect(
+    files.find((file) => file.filename === "download-folder/empty/")?.directory,
+  ).toBe(true);
+  for (const file of files) {
+    if (!file.directory) {
+      const original = await request.get("/api/v1/content", {
+        params: { path: file.filename },
+      });
+      expect(original.ok()).toBe(true);
+      expect(await file.getData(new TextWriter())).toBe(await original.text());
+    }
+  }
+  await reader.close();
+  await page
+    .getByRole("button", { name: "複数選択を終了", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "複数選択を開始", exact: true }),
+  ).toBeVisible();
+});
+
+test("plays, pauses, and downloads real audio and video", async ({
+  page,
+  request,
+}) => {
+  const rate = 8000;
+  const audio = Buffer.alloc(44 + rate * 2 * 3);
+  audio.write("RIFF", 0);
+  audio.writeUInt32LE(audio.length - 8, 4);
+  audio.write("WAVEfmt ", 8);
+  audio.writeUInt32LE(16, 16);
+  audio.writeUInt16LE(1, 20);
+  audio.writeUInt16LE(1, 22);
+  audio.writeUInt32LE(rate, 24);
+  audio.writeUInt32LE(rate * 2, 28);
+  audio.writeUInt16LE(2, 32);
+  audio.writeUInt16LE(16, 34);
+  audio.write("data", 36);
+  audio.writeUInt32LE(audio.length - 44, 40);
+  for (let i = 0; i < rate * 3; i++)
+    audio.writeInt16LE(
+      Math.round(Math.sin((i * 440 * 2 * Math.PI) / rate) * 1000),
+      44 + i * 2,
+    );
+  expect(
+    (
+      await request.post("/api/v1/operations/upload", {
+        params: {
+          path: "controls-audio.wav",
+          operationId: crypto.randomUUID(),
+          actor: "e2e",
+          client: "controls",
+          exactPath: true,
+        },
+        headers: { "Content-Type": "application/octet-stream" },
+        data: audio,
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.goto("/");
+  const video = await page.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 160;
+    canvas.height = 90;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Canvas context is unavailable");
+    const stream = canvas.captureStream(10);
+    const recorder = new MediaRecorder(stream, { mimeType: "video/webm" });
+    const chunks: BlobPart[] = [];
+    recorder.ondataavailable = (event) => chunks.push(event.data);
+    const complete = new Promise<void>((resolve) => {
+      recorder.onstop = () => resolve();
+    });
+    recorder.start();
+    for (let frame = 0; frame < 20; frame++) {
+      context.fillStyle = frame % 2 ? "blue" : "red";
+      context.fillRect(0, 0, 160, 90);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    recorder.stop();
+    await complete;
+    for (const track of stream.getTracks()) track.stop();
+    return Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer()));
+  });
+  expect(
+    (
+      await request.post("/api/v1/operations/upload", {
+        params: {
+          path: "controls-video.webm",
+          operationId: crypto.randomUUID(),
+          actor: "e2e",
+          client: "controls",
+          exactPath: true,
+        },
+        headers: { "Content-Type": "application/octet-stream" },
+        data: Buffer.from(video),
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.reload();
+  for (const [name, kind] of [
+    ["controls-audio.wav", "audio"],
+    ["controls-video.webm", "video"],
+  ]) {
+    await page.getByRole("treeitem", { name, exact: true }).press("Enter");
+    const media = page.locator(kind);
+    await expect
+      .poll(() =>
+        media.evaluate((element: HTMLMediaElement) => element.readyState),
+      )
+      .toBeGreaterThanOrEqual(2);
+    await media.press("Space");
+    await expect
+      .poll(() =>
+        media.evaluate((element: HTMLMediaElement) => element.currentTime),
+      )
+      .toBeGreaterThan(0);
+    await media.press("Space");
+    await expect
+      .poll(() => media.evaluate((element: HTMLMediaElement) => element.paused))
+      .toBe(true);
+    const downloading = page.waitForEvent("download");
+    await page
+      .getByRole("region", {
+        name: kind === "audio" ? "音声ビューアー" : "動画ビューアー",
+      })
+      .getByRole("link", { name: "ダウンロード", exact: true })
+      .click();
+    const downloaded = await downloading;
+    expect(downloaded.suggestedFilename()).toBe(name);
+    expect(await readFile((await downloaded.path()) ?? "")).toEqual(
+      kind === "audio" ? audio : Buffer.from(video),
+    );
+  }
+});
+
+test("accepts a tag completion and persists the inserted tag", async ({
+  page,
+}) => {
+  const path = "controls-tags.md";
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path,
+      content: "#controls/complete\n\n",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "controls",
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  await expect(editor).toBeEditable();
+  await editor.press("Control+End");
+  await editor.pressSequentially("#controls/c");
+  await page
+    .getByRole("option", { name: "controls/complete", exact: true })
+    .click();
+  await expect(editor).toContainText(
+    "#controls/complete\n\n#controls/complete",
+    { useInnerText: true },
+  );
+  await editor.press("Control+s");
+  await expect
+    .poll(
+      async () =>
+        (
+          await (
+            await page.request.get("/api/v1/files", { params: { path } })
+          ).json()
+        ).content,
+    )
+    .toMatch(/#controls\/complete\s+#controls\/complete/);
+});
+
+test("applies a real service worker update only after pending edits synchronize", async ({
+  page,
+  context,
+}) => {
+  const workerPath = resolve("apps/web/dist/sw.js");
+  const originalWorker = await readFile(workerPath, "utf8");
+  const path = "controls-update.md";
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path,
+      content: "# Before update\n",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "controls",
+    },
+  });
+  try {
+    await page.goto("/");
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await page.waitForFunction(() =>
+      Boolean(navigator.serviceWorker.controller),
+    );
+    await writeFile(
+      workerPath,
+      `${originalWorker}\n// E2E update ${crypto.randomUUID()}\n`,
+    );
+    await page.evaluate(async () => {
+      await (await navigator.serviceWorker.ready).update();
+    });
+    const banner = page.getByRole("status", { name: "アプリ更新" });
+    const apply = banner.getByRole("button", { name: "更新を適用" });
+    await expect(apply).toBeEnabled();
+    await context.setOffline(true);
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
+    await expect(editor).toBeEditable();
+    await editor.press("Control+End");
+    await page.keyboard.insertText("\nKeep this pending edit\n");
+    await editor.press("Control+s");
+    await expect(apply).toBeDisabled();
+    await expect(banner).toContainText(
+      "保留中の編集を同期してから適用できます。",
+    );
+    await context.setOffline(false);
+    await expect
+      .poll(
+        async () =>
+          (
+            await (
+              await page.request.get("/api/v1/files", { params: { path } })
+            ).json()
+          ).content,
+      )
+      .toContain("Keep this pending edit");
+    await expect(apply).toBeEnabled();
+    const reloaded = page.waitForEvent("load");
+    await apply.click();
+    await reloaded;
+    await expect(banner).toBeHidden();
+    await expect(editor).toContainText("Keep this pending edit");
+  } finally {
+    await context.setOffline(false);
+    await writeFile(workerPath, originalWorker);
+  }
+});
+
+test("confirms editing above the configured text warning limit", async ({
+  page,
+  request,
+}) => {
+  const settings = await (await request.get("/api/v1/settings")).json();
+  const path = "controls-large.md";
+  try {
+    expect(
+      (
+        await request.put("/api/v1/settings", {
+          data: { ...settings, textWarningMiB: 0.001 },
+        })
+      ).ok(),
+    ).toBe(true);
+    expect(
+      (
+        await request.post("/api/v1/operations/create-file", {
+          data: {
+            path,
+            content: "paragraph\n".repeat(150),
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "controls",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    await page.goto("/");
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
+    await expect(editor).not.toBeEditable();
+    await page
+      .getByRole("button", { name: "大容量テキストを編集", exact: true })
+      .click();
+    await expect(editor).toBeEditable();
+    await editor.press("Control+End");
+    await page.keyboard.insertText("\nConfirmed large edit");
+    await editor.press("Control+s");
+    await expect
+      .poll(
+        async () =>
+          (
+            await (
+              await request.get("/api/v1/files", { params: { path } })
+            ).json()
+          ).content,
+      )
+      .toContain("Confirmed large edit");
+  } finally {
+    expect(
+      (await request.put("/api/v1/settings", { data: settings })).ok(),
+    ).toBe(true);
+  }
+});
+
+test("honors the automatic link update setting when moving a file", async ({
+  page,
+  request,
+}) => {
+  const settings = await (await request.get("/api/v1/settings")).json();
+  try {
+    for (const enabled of [false, true]) {
+      const target = `controls-links-${enabled}`;
+      const source = `controls-link-source-${enabled}.md`;
+      for (const [path, content] of [
+        [`${target}.md`, "# Target"],
+        [source, `[[${target}]]`],
+      ]) {
+        expect(
+          (
+            await request.post("/api/v1/operations/create-file", {
+              data: {
+                path,
+                content,
+                operationId: crypto.randomUUID(),
+                actor: "e2e",
+                client: "controls",
+              },
+            })
+          ).ok(),
+        ).toBe(true);
+      }
+      if (enabled) {
+        await request.post("/api/v1/scan");
+        await expect
+          .poll(async () => {
+            const references = await (
+              await request.get("/api/v1/references", {
+                params: { path: `${target}.md` },
+              })
+            ).json();
+            return references.backlinks.some(
+              (link: { sourcePath: string }) => link.sourcePath === source,
+            );
+          })
+          .toBe(true);
+      }
+      await page.goto("/");
+      await page.getByRole("button", { name: "設定", exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "設定", exact: true });
+      const autoUpdateLinks = dialog.getByLabel(
+        "名前変更・移動時にリンクを自動更新",
+      );
+      await expect(autoUpdateLinks).toBeEnabled();
+      await autoUpdateLinks.setChecked(enabled);
+      await dialog.getByRole("button", { name: "保存", exact: true }).click();
+      await expect(
+        dialog.getByText("設定を保存しました。", { exact: true }),
+      ).toBeVisible();
+      await dialog.getByRole("button", { name: "閉じる", exact: true }).click();
+      await page
+        .getByRole("treeitem", { name: `${target}.md`, exact: true })
+        .click({ button: "right" });
+      await page
+        .getByRole("menuitem", { name: "名前変更・移動", exact: true })
+        .click();
+      const move = page.getByRole("dialog", {
+        name: "名前変更・移動",
+        exact: true,
+      });
+      await move.getByRole("textbox").fill(`${target}-moved.md`);
+      await move.getByRole("button", { name: "移動", exact: true }).click();
+      if (enabled)
+        await move
+          .getByRole("button", { name: "リンクを更新して移動", exact: true })
+          .click();
+      await expect(move).toBeHidden();
+      await expect(
+        page.getByRole("treeitem", { name: `${target}-moved.md`, exact: true }),
+      ).toBeVisible();
+      expect(
+        (
+          await (
+            await request.get("/api/v1/files", { params: { path: source } })
+          ).json()
+        ).content,
+      ).toContain(`[[${target}${enabled ? "-moved" : ""}]]`);
+    }
+  } finally {
+    expect(
+      (await request.put("/api/v1/settings", { data: settings })).ok(),
+    ).toBe(true);
+  }
+});

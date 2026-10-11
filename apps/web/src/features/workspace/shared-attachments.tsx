@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ja } from "../../ui/ja";
+import type { WorkspaceCommand } from "./command-switcher";
 
 const cacheName = "slate-shared-attachments";
 type SharedFile = { url: string; name: string };
@@ -7,11 +8,37 @@ type SharedFile = { url: string; name: string };
 export function SharedAttachments({
   canAttach,
   onAttach,
+  onCommandsChange,
 }: {
   canAttach: boolean;
   onAttach: (file: File) => Promise<void>;
+  onCommandsChange?: (commands: WorkspaceCommand[]) => void;
 }) {
   const [files, setFiles] = useState<SharedFile[]>([]);
+  const inboxRef = useRef<HTMLElement>(null);
+  const hasFiles = files.length > 0;
+  const commands = useMemo<WorkspaceCommand[]>(
+    () =>
+      hasFiles
+        ? [
+            {
+              id: "shared:show-inbox",
+              label: ja.workspace.sharesTitle,
+              run: () => {
+                requestAnimationFrame(() => {
+                  inboxRef.current?.scrollIntoView({ block: "nearest" });
+                  inboxRef.current?.focus();
+                });
+              },
+            },
+          ]
+        : [],
+    [hasFiles],
+  );
+  useEffect(() => {
+    onCommandsChange?.(commands);
+  }, [commands, onCommandsChange]);
+  useEffect(() => () => onCommandsChange?.([]), [onCommandsChange]);
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(navigator.onLine);
   const [error, setError] = useState<string | null>(() =>
@@ -82,6 +109,8 @@ export function SharedAttachments({
     <section
       aria-label={ja.workspace.sharesTitle}
       className="shared-attachments"
+      ref={inboxRef}
+      tabIndex={-1}
     >
       <strong>{ja.workspace.sharesTitle}</strong>
       <ul>

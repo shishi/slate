@@ -12,7 +12,6 @@ import {
 
 describe("workspace layout state", () => {
   test("bounds panel widths and toggles each desktop panel", () => {
-    expect(DEFAULT_LAYOUT_STATE.markdownViewMode).toBe("split");
     let state = DEFAULT_LAYOUT_STATE;
     state = adjustPanelWidth(state, "explorer", 1_000);
     state = adjustPanelWidth(state, "toc", -1_000);
@@ -44,6 +43,10 @@ describe("workspace layout state", () => {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value),
     };
+    expect(loadLayoutState(adapter)).toMatchObject({
+      markdownViewMode: "source",
+      htmlViewMode: "safe",
+    });
     const state = {
       explorerWidth: 312,
       tocWidth: 244,

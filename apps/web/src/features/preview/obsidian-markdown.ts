@@ -1,5 +1,10 @@
 import { decodeNamedCharacterReference } from "decode-named-character-reference";
 import { decodeNumericCharacterReference } from "micromark-util-decode-numeric-character-reference";
+import {
+  wikiBasenameIndex,
+  wikiTarget,
+} from "../../../../../shared/document-references";
+import { mediaKind, mediaTypeForPath } from "../../../../../shared/media-kind";
 import { markdownHeadingId } from "./markdown-heading-id";
 
 type Position = {
@@ -33,7 +38,6 @@ export type ObsidianMarkdownOptions = {
   availablePaths?: readonly string[];
 };
 
-const imageExtension = /\.(?:avif|gif|jpe?g|png|svg|webp)$/i;
 const obsidianToken =
   /!?\[\[[^\]\n]+\]\]|==[^=\n]+==|#[\p{Letter}\p{Number}_-]+(?:\/[\p{Letter}\p{Number}_-]+)*/gu;
 
@@ -107,20 +111,16 @@ export function resolveWikiTarget(
   availablePaths?: readonly string[],
 ): string | null {
   if (!rawTarget) return documentPath;
-  const normalized = normalizedTargetPath(documentPath, rawTarget);
-  if (!normalized) return null;
-  if (!availablePaths) return normalized;
-
+  if (!availablePaths) return normalizedTargetPath(documentPath, rawTarget);
   const available = new Set(availablePaths);
-  if (available.has(normalized)) return normalized;
-  if (rawTarget.includes("/") || rawTarget.startsWith("/")) return null;
-
-  const basename = normalized.split("/").at(-1);
-  if (!basename) return null;
-  const matches = availablePaths.filter(
-    (path) => path.split("/").at(-1) === basename,
+  return (
+    wikiTarget(
+      documentPath,
+      rawTarget,
+      available,
+      wikiBasenameIndex(available),
+    ) || null
   );
-  return matches.length === 1 ? (matches[0] ?? null) : null;
 }
 
 function relativeVaultUrl(documentPath: string, targetPath: string): string {
@@ -200,7 +200,7 @@ function wikiNode(
     : null;
   const sameDocument = target === options.documentPath;
   const url = `${sameDocument ? "" : relativeVaultUrl(options.documentPath, target)}${headingId ? `#${encodeURIComponent(headingId)}` : ""}`;
-  if (embed && imageExtension.test(target)) {
+  if (embed && mediaKind(mediaTypeForPath(target)) === "image") {
     return {
       type: "image",
       url,
@@ -492,8 +492,12 @@ function stripComments(root: RemarkNode, source: string): void {
         continue;
       }
       if (child.value !== undefined && hidden) continue;
+      const preserveEmptyCell = child.type === "tableCell" && !hidden;
       visitChildren(child);
-      if (child.children ? child.children.length > 0 : !hidden) {
+      if (
+        preserveEmptyCell ||
+        (child.children ? child.children.length > 0 : !hidden)
+      ) {
         next.push(child);
       }
     }

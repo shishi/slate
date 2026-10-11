@@ -40,7 +40,8 @@ export function vaultContentPath(
     return null;
   }
 
-  const rawPath = rawUrl.split(/[?#]/, 1)[0];
+  const rootRelative = rawUrl.startsWith("/") && !rawUrl.startsWith("//");
+  const rawPath = rawUrl.split(/[?#]/, 1)[0].slice(rootRelative ? 1 : 0);
   let decodedSegments: string[];
   try {
     decodedSegments = rawPath.split("/").map(decodeURIComponent);
@@ -55,7 +56,7 @@ export function vaultContentPath(
         segment.includes("/") ||
         segment.includes("\\") ||
         hasControlCharacter(segment) ||
-        (index === 0 && scheme.test(segment)) ||
+        (!rootRelative && index === 0 && scheme.test(segment)) ||
         ((segment === "." || segment === "..") &&
           rawPath.split("/")[index] !== segment),
     )
@@ -65,7 +66,7 @@ export function vaultContentPath(
 
   const documentSegments = safeVaultSegments(documentPath);
   if (!documentSegments) return null;
-  const canonical = documentSegments.slice(0, -1);
+  const canonical = rootRelative ? [] : documentSegments.slice(0, -1);
   for (const segment of decodedSegments) {
     if (segment === ".") continue;
     if (segment === "..") {

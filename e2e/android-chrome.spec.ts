@@ -43,14 +43,14 @@ test("@android-native edits in Chrome and retains an offline edit through reload
         /Android.*Chrome/,
       );
       const explorer = page.getByRole("button", {
-        name: "Explorerを開く",
+        name: "ファイル一覧を開く",
         exact: true,
       });
       if (await explorer.isVisible()) await explorer.click();
       await page
         .getByRole("treeitem", { name: "note.md", exact: true })
         .click();
-      const editor = page.getByRole("textbox", { name: "ソースエディター" });
+      const editor = page.getByRole("textbox", { name: "本文エディター" });
       if (!(await editor.isVisible()))
         await page.getByRole("button", { name: "編集", exact: true }).click();
       await editor.fill("# Android Chrome\n\nonline edit");
@@ -76,10 +76,12 @@ test("@android-native edits in Chrome and retains an offline edit through reload
       ).toBeVisible();
       await page.reload();
       await expect(
-        page.getByRole("heading", { name: "Slate", exact: true }),
+        page
+          .locator(".app-header")
+          .getByRole("button", { name: "新しいノートを作成", exact: true }),
       ).toBeVisible();
       await expect(
-        page.getByRole("textbox", { name: "ソースエディター" }),
+        page.getByRole("textbox", { name: "本文エディター" }),
       ).toContainText("offline edit survives reload");
       await context.setOffline(false);
       await expect

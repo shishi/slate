@@ -123,6 +123,257 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each(["metadata", "content"])(
+    "continues real-Vault-style per-file failures, keeps cached bytes, and recovers on retry (%s)",
+    async (failureStage) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      let unavailable = true;
+      const failedPath =
+        failureStage === "metadata" ? "unavailable.md" : "attachment.png";
+      const remote = {
+        getTree: async () => ({
+          entries: ["before.md", failedPath, "after.md"].map((path) => ({
+            path,
+            type: "file",
+            hidden: path.startsWith("."),
+          })),
+        }),
+        readFile: async (path: string) => {
+          if (path === failedPath && failureStage === "metadata" && unavailable)
+            throw new ApiError(503, "vault_unavailable");
+          return path === failedPath && failureStage === "content"
+            ? {
+                kind: "binary",
+                revision: "new",
+                size: 3,
+                mediaType: "image/png",
+              }
+            : {
+                kind: "text",
+                content: path,
+                revision: "new",
+                size: path.length,
+              };
+        },
+      } as unknown as BrowserApi;
+      vi.stubGlobal("fetch", async () =>
+        unavailable
+          ? new Response(null, { status: 503 })
+          : new Response(new Uint8Array([1, 2, 3])),
+      );
+      await vault.write(failedPath, new Uint8Array([9, 8, 7]));
+      await database.put("replica", {
+        path: failedPath,
+        kind: "binary",
+        revision: "cached",
+        size: 3,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+      });
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        readPersistence: async () => true,
+      });
+      await engine.initialize();
+      expect(new TextDecoder().decode(await vault.read("before.md"))).toBe(
+        "before.md",
+      );
+      expect(new TextDecoder().decode(await vault.read("after.md"))).toBe(
+        "after.md",
+      );
+      expect(await vault.read(failedPath)).toEqual(new Uint8Array([9, 8, 7]));
+      expect(engine.state).toMatchObject({
+        status: "partial",
+        unavailablePaths: [failedPath],
+      });
+      unavailable = false;
+      await engine.refresh();
+      expect(engine.state).toMatchObject({
+        status: "synced",
+        unavailablePaths: [],
+      });
+      expect(await database.get("replica", failedPath)).toMatchObject({
+        revision: "new",
+      });
+      await engine.stop();
+    },
+  );
+
+  test.each([false, true])(
+    "does not restore a file deleted during initial downloads (queued: %s)",
+    async (queued) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const blocked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let exists = true;
+      const remote = {
+        getTree: async () => ({
+          entries: (exists ? ["note.md", "slow.md"] : ["slow.md"]).map(
+            (path) => ({ path, type: "file", hidden: false }),
+          ),
+        }),
+        readFile: async (path: string) => {
+          if (path === "slow.md") {
+            blocked.resolve();
+            await release.promise;
+          }
+          return { kind: "text", content: "content", revision: "v1", size: 7 };
+        },
+        trashEntry: async (request: { operationId: string; path: string }) => {
+          exists = false;
+          return {
+            ...request,
+            kind: "trash",
+            revision: "v1",
+            trashId: "deleted-note",
+            replayed: false,
+            warnings: [],
+          };
+        },
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        readPersistence: async () => true,
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await engine.initializeLocal();
+      const refreshing = engine.refresh();
+      await blocked.promise;
+      await api.getTree();
+      await api.readEditingFile?.("note.md");
+      vi.stubGlobal("navigator", { onLine: !queued });
+      await api.trashEntry({
+        operationId: "delete-during-startup",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "v1",
+      });
+      if (queued) {
+        vi.stubGlobal("navigator", { onLine: true });
+        await engine.synchronize();
+      } else await api.getTree();
+      expect(await database.get("replica", "note.md")).toBeUndefined();
+      release.resolve();
+      await refreshing;
+      expect(await database.get("replica", "note.md")).toBeUndefined();
+      expect(await vault.read("note.md")).toBeUndefined();
+      expect(new TextDecoder().decode(await vault.read("slow.md"))).toBe(
+        "content",
+      );
+      await engine.stop();
+    },
+  );
+
+  test.each([false, true])(
+    "saves the next edit against the replayed revision when reload recovery is still in flight (draft flush waits: %s)",
+    async (delayFlush) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const replayStarted = deferred<void>();
+      const releaseReplay = deferred<void>();
+      const first =
+        "---\ncreated_at: 2026-10-10T07:07:10.926Z\nupdated_at: 2026-10-10T07:07:10.926Z\n---\n\n# edit 0\n";
+      const canonical = first.replace(
+        "updated_at: 2026-10-10T07:07:10.926Z",
+        "updated_at: 2026-10-10T07:07:12.306Z",
+      );
+      const next = canonical.replace("# edit 0", "# edit 1");
+      await database.put("pendingOperations", {
+        operationId: "replayed",
+        path: "note.md",
+        baseRevision: "original",
+        content: first,
+        createdAt: 1,
+        autoMerge: true,
+      });
+      const saveText = vi.fn(
+        async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          if (request.operationId === "replayed") {
+            replayStarted.resolve();
+            await releaseReplay.promise;
+          } else if (request.baseRevision !== "confirmed") {
+            throw new ApiError(409, "revision_conflict");
+          }
+          return {
+            operationId: request.operationId,
+            path: request.path,
+            kind: "save" as const,
+            revision: request.operationId === "replayed" ? "confirmed" : "next",
+            content:
+              request.operationId === "replayed" ? canonical : request.content,
+            replayed: request.operationId === "replayed",
+            warnings: [],
+          };
+        },
+      );
+      const remote = { saveText } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const queue = new DraftQueue({ database });
+      const api = createOfflineApi(remote, database, vault, engine, queue);
+      expect(await api.readEditingFile?.("note.md")).toMatchObject({
+        queuedOperationId: "replayed",
+        revision: "original",
+      });
+      const replay = engine.synchronize();
+      await replayStarted.promise;
+      const flushStarted = deferred<void>();
+      const releaseFlush = deferred<void>();
+      if (delayFlush)
+        vi.spyOn(queue, "flush").mockImplementation(async () => {
+          flushStarted.resolve();
+          await releaseFlush.promise;
+        });
+      const saving = api.saveText({
+        operationId: "next-edit",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "original",
+        content: next,
+        autoMerge: false,
+      });
+      if (delayFlush) await flushStarted.promise;
+      else
+        await vi.waitFor(async () =>
+          expect(
+            await database?.get("pendingOperations", "next-edit"),
+          ).toBeDefined(),
+        );
+      releaseReplay.resolve();
+      await replay;
+      releaseFlush.resolve();
+      await expect(saving).resolves.toMatchObject({
+        revision: "next",
+        content: next,
+      });
+      expect(saveText.mock.calls[1]?.[0]).toMatchObject({
+        baseRevision: "confirmed",
+        content: next,
+      });
+      expect(await database.getAll("conflicts")).toEqual([]);
+      await engine.stop();
+    },
+  );
+
   test("returns an offline 11 MiB cached text without a server warning and retains shared size settings", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
@@ -153,7 +404,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -204,7 +455,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -269,7 +520,7 @@ describe("createOfflineApi", () => {
         database: database as SlateDatabase,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
     let engine = makeEngine();
     await engine.enqueue({
@@ -583,7 +834,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       let api = createOfflineApi(
         remote,
@@ -743,7 +994,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       api = createOfflineApi(
         remote,
@@ -780,7 +1031,7 @@ describe("createOfflineApi", () => {
           database,
           vault,
           transport: new BrowserSyncTransport(remote),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
         });
         api = createOfflineApi(
           remote,
@@ -1359,7 +1610,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       let api = createOfflineApi(
         remote,
@@ -1566,7 +1817,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       api = createOfflineApi(
         remote,
@@ -1630,7 +1881,7 @@ describe("createOfflineApi", () => {
           database,
           vault,
           transport: new BrowserSyncTransport(remote),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
         });
         api = createOfflineApi(
           remote,
@@ -1833,7 +2084,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       let api = createOfflineApi(
         remote,
@@ -1878,7 +2129,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       await engine.initialize();
       api = createOfflineApi(
@@ -2097,7 +2348,7 @@ describe("createOfflineApi", () => {
           database: database as SlateDatabase,
           vault,
           transport: new BrowserSyncTransport(remote),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
         });
       let engine = makeEngine();
       let api = createOfflineApi(
@@ -2324,7 +2575,7 @@ describe("createOfflineApi", () => {
           database: database as SlateDatabase,
           vault,
           transport: new BrowserSyncTransport(remote),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
         });
       let engine = makeEngine();
       let queue = new DraftQueue({ database });
@@ -2513,7 +2764,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       let api = createOfflineApi(
         remote,
@@ -2549,7 +2800,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       await engine.initialize();
       api = createOfflineApi(
@@ -2697,7 +2948,7 @@ describe("createOfflineApi", () => {
         database: database as SlateDatabase,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
     let engine = makeEngine();
     let api = createOfflineApi(
@@ -2781,6 +3032,71 @@ describe("createOfflineApi", () => {
     await engine.stop();
   }, 20_000);
 
+  test("infers media types for offline attachments without a browser MIME type", async () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {
+      uploadFile: vi.fn(),
+      uploadFiles: vi.fn(),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      readPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const bytes = new Uint8Array([0, 255, 1, 254]);
+    await api.uploadFile?.({
+      operationId: "photo",
+      actor: "user",
+      client: "slate-web",
+      path: "photo.heic",
+      content: new Blob([bytes]),
+    });
+    await api.uploadFiles?.({
+      operationId: "video",
+      actor: "user",
+      client: "slate-web",
+      parentPath: "",
+      files: [new File([bytes], "video.mkv")],
+    });
+    expect(await api.readFile("photo.heic")).toMatchObject({
+      kind: "binary",
+      mediaType: "image/heic",
+    });
+    expect(await api.readFile("video.mkv")).toMatchObject({
+      kind: "binary",
+      mediaType: "video/x-matroska",
+    });
+    expect(
+      (await database.get("pendingOperations", "photo"))?.upload?.mediaType,
+    ).toBe("image/heic");
+    expect(
+      (await database.get("pendingOperations", "video"))?.upload?.files?.[0]
+        ?.mediaType,
+    ).toBe("video/x-matroska");
+    await api.uploadFile?.({
+      operationId: "source",
+      actor: "user",
+      client: "slate-web",
+      path: "module.mts",
+      content: new Blob(["export const value = 1;"], { type: "video/mp2t" }),
+    });
+    expect(await api.readFile("module.mts")).toMatchObject({
+      kind: "text",
+      content: "export const value = 1;",
+    });
+    await engine.stop();
+  });
+
   test("persists offline uploads larger than 50 MiB and avoids Unicode-equivalent names", async () => {
     vi.stubGlobal("navigator", { onLine: false });
     database = await openSlateDatabase(databaseName);
@@ -2795,7 +3111,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -2895,7 +3211,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       let api = createOfflineApi(
         remote,
@@ -2920,7 +3236,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       await engine.initialize();
       api = createOfflineApi(
@@ -3021,7 +3337,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       let api = createOfflineApi(
         remote,
@@ -3052,7 +3368,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       await engine.initialize();
       api = createOfflineApi(
@@ -3239,7 +3555,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       let api = createOfflineApi(
         remote,
@@ -3288,7 +3604,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       await engine.initialize();
       api = createOfflineApi(
@@ -3321,7 +3637,7 @@ describe("createOfflineApi", () => {
             database,
             vault,
             transport: new BrowserSyncTransport(remote),
-            requestPersistence: async () => true,
+            readPersistence: async () => true,
           });
           await engine.initialize();
           api = createOfflineApi(
@@ -3441,7 +3757,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await engine.initialize();
     const api = createOfflineApi(
@@ -3511,7 +3827,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     let api = createOfflineApi(
       remote,
@@ -3551,7 +3867,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     api = createOfflineApi(
       remote,
@@ -3631,7 +3947,7 @@ describe("createOfflineApi", () => {
         database: database as SlateDatabase,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
     let engine = makeEngine();
     let api = createOfflineApi(
@@ -3649,6 +3965,10 @@ describe("createOfflineApi", () => {
       content: "initial",
     });
     expect(created).toMatchObject({ kind: "create_file", queued: true });
+    expect(await api.readEditingFile?.("new.md")).toMatchObject({
+      queuedOperationId: "offline-create",
+      revision: created.revision,
+    });
     await api.saveText({
       operationId: "offline-edit-1",
       actor: "user",
@@ -3656,6 +3976,7 @@ describe("createOfflineApi", () => {
       path: "new.md",
       baseRevision: created.revision as string,
       content: "edited once",
+      autoMerge: false,
     });
     await api.saveText({
       operationId: "offline-edit-2",
@@ -3664,6 +3985,7 @@ describe("createOfflineApi", () => {
       path: "new.md",
       baseRevision: created.revision as string,
       content: "edited twice",
+      autoMerge: false,
     });
     await engine.stop();
     database.close();
@@ -3718,7 +4040,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -3786,7 +4108,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -3917,7 +4239,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(remote, database, vault, engine, queue);
     await database.put("pendingOperations", {
@@ -3952,7 +4274,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const oldApi = createOfflineApi(remote, database, vault, oldOwner, queue);
     await oldApi.readEditingFile?.("note.md");
@@ -4022,7 +4344,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(remote, database, vault, engine, queue);
     const request = {
@@ -4121,7 +4443,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       const api = createOfflineApi(
         remote,
@@ -4161,7 +4483,7 @@ describe("createOfflineApi", () => {
             operationId: "offline-undo",
             content: "abc",
           }),
-        ).rejects.toThrow("sync_save_failed");
+        ).resolves.toMatchObject({ queued: true });
         expect(
           await database.get("pendingOperations", "offline-undo"),
         ).toMatchObject({ content: "abc" });
@@ -4213,7 +4535,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: {
         runExclusive: async <T>(operation: () => Promise<T>) => {
           if (firstMutation) {
@@ -4288,7 +4610,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await engine.synchronize();
     await engine.synchronize();
@@ -4332,7 +4654,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await engine.enqueue({
       operationId: "merged-receipt",
@@ -4355,7 +4677,7 @@ describe("createOfflineApi", () => {
           throw new Error("must not resave");
         },
       } as unknown as BrowserApi),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -4428,7 +4750,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(onlineRemote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const onlineApi = createOfflineApi(
       onlineRemote,
@@ -4531,7 +4853,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -4631,7 +4953,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -4698,7 +5020,7 @@ describe("createOfflineApi", () => {
           };
         },
       },
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gateCoordinator.client(),
     });
 
@@ -4764,7 +5086,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: moveGate,
     });
     const api = createOfflineApi(
@@ -4859,7 +5181,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: moveGate,
     });
     const moveApi = createOfflineApi(
@@ -4874,7 +5196,7 @@ describe("createOfflineApi", () => {
       database: secondDatabase,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: writerGate,
     });
     const writerQueue = new DraftQueue({
@@ -4939,7 +5261,7 @@ describe("createOfflineApi", () => {
       database: secondDatabase,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gateCoordinator.client(),
     });
     await recreated.initialize();
@@ -5016,7 +5338,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5080,7 +5402,7 @@ describe("createOfflineApi", () => {
         readEntry: async () => "",
         save: async () => ({ status: "saved", revision: "unused" }),
       },
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await recreated.initialize();
 
@@ -5149,7 +5471,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5233,7 +5555,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5301,7 +5623,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5356,7 +5678,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5453,14 +5775,14 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: readerGate,
     });
     const undoEngine = new SyncEngine({
       database: secondDatabase,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: undoGate,
     });
     const reader = createOfflineApi(
@@ -5581,7 +5903,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5681,7 +6003,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: moveGate,
     });
     const api = createOfflineApi(
@@ -5753,7 +6075,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5827,7 +6149,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -5944,7 +6266,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6031,7 +6353,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6116,7 +6438,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6198,14 +6520,14 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: readerGate,
     });
     const moverEngine = new SyncEngine({
       database: secondDatabase,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: moverGate,
     });
     const reader = createOfflineApi(
@@ -6295,7 +6617,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6411,7 +6733,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: moveGate,
     });
     const api = createOfflineApi(
@@ -6483,7 +6805,7 @@ describe("createOfflineApi", () => {
       database: secondDatabase,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gateCoordinator.client(),
     });
     await recreated.initialize();
@@ -6581,7 +6903,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6706,7 +7028,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6793,7 +7115,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6880,7 +7202,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: gate,
     });
     const api = createOfflineApi(
@@ -6963,7 +7285,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
         mutationGate: gate,
       });
       const api = createOfflineApi(
@@ -7036,7 +7358,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7070,7 +7392,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await recreated.initialize();
 
@@ -7162,7 +7484,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7304,7 +7626,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7409,7 +7731,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7493,7 +7815,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7561,7 +7883,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7653,14 +7975,14 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: readerGate,
     });
     const moverEngine = new SyncEngine({
       database: secondDatabase,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: moverGate,
     });
     const reader = createOfflineApi(
@@ -7776,14 +8098,14 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: readerGate,
     });
     const moverEngine = new SyncEngine({
       database: secondDatabase,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: moverGate,
     });
     const reader = createOfflineApi(
@@ -7898,7 +8220,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7932,7 +8254,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await recreated.initialize();
 
@@ -7952,7 +8274,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -7983,71 +8305,87 @@ describe("createOfflineApi", () => {
     });
   });
 
-  test("accepts a durably queued offline save while retaining it for automatic synchronization", async () => {
-    database = await openSlateDatabase(databaseName);
-    const vault = new MemoryVault();
-    let online = false;
-    const remote = {
-      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
-        if (!online) throw new NetworkError(new TypeError("offline"));
-        return {
-          operationId: request.operationId,
-          kind: "save" as const,
-          path: request.path,
-          replayed: false,
-          warnings: [],
-          revision: "server-2",
-          content: request.content,
-        };
-      },
-    } as unknown as BrowserApi;
-    const engine = new SyncEngine({
-      database,
-      vault,
-      transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
-    });
-    const api = createOfflineApi(
-      remote,
-      database,
-      vault,
-      engine,
-      new DraftQueue({ database }),
-    );
+  test.each([false, true])(
+    "accepts a durably queued offline save with a preceding operation: %s",
+    async (preceding) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      let online = false;
+      const remote = {
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return {
+            operationId: request.operationId,
+            kind: "save" as const,
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision: "server-2",
+            content: request.content,
+          };
+        },
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        readPersistence: async () => true,
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
 
-    await expect(
-      api.saveText({
+      if (preceding) {
+        await engine.enqueue({
+          operationId: "preceding-offline-operation",
+          path: "other.md",
+          baseRevision: "server-1",
+          content: "preceding offline edit",
+        });
+      }
+
+      await expect(
+        api.saveText({
+          operationId: "durable-offline-operation",
+          actor: "user",
+          client: "slate-web",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "offline literal",
+        }),
+      ).resolves.toMatchObject({
         operationId: "durable-offline-operation",
-        actor: "user",
-        client: "slate-web",
         path: "note.md",
-        baseRevision: "server-1",
-        content: "offline literal",
-      }),
-    ).resolves.toMatchObject({
-      operationId: "durable-offline-operation",
-      path: "note.md",
-      revision: "server-1",
-    });
-    expect(engine.state).toMatchObject({ status: "offline", pendingCount: 1 });
-    const pending = await database.get(
-      "pendingOperations",
-      "durable-offline-operation",
-    );
-    expect(pending).toMatchObject({ content: "offline literal" });
-    expect(pending).not.toHaveProperty("confirmationRequired");
+        revision: "server-1",
+        queued: true,
+      });
+      expect(engine.state).toMatchObject({
+        status: "offline",
+        pendingCount: preceding ? 2 : 1,
+      });
+      const pending = await database.get(
+        "pendingOperations",
+        "durable-offline-operation",
+      );
+      expect(pending).toMatchObject({ content: "offline literal" });
+      expect(pending).not.toHaveProperty("confirmationRequired");
 
-    online = true;
-    await engine.synchronize();
+      online = true;
+      await engine.synchronize();
 
-    expect(await database.getAll("pendingOperations")).toEqual([]);
-    expect(
-      await database.get(
-        "settings",
-        "syncOperationOutcome:durable-offline-operation",
-      ),
-    ).toBeUndefined();
-  });
+      expect(await database.getAll("pendingOperations")).toEqual([]);
+      expect(
+        await database.get(
+          "settings",
+          "syncOperationOutcome:durable-offline-operation",
+        ),
+      ).toBeUndefined();
+    },
+  );
 
   test("does not create a receipt from a stale confirmation snapshot after another engine accepts the operation locally", async () => {
     vi.stubGlobal("navigator", {});
@@ -8080,7 +8418,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(firstRemote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: firstGate,
     });
     const secondEngine = new SyncEngine({
@@ -8095,7 +8433,7 @@ describe("createOfflineApi", () => {
           return { status: "saved", revision: "server-2" };
         },
       },
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: secondGate,
     });
     const firstApi = createOfflineApi(
@@ -8186,7 +8524,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -8264,7 +8602,7 @@ describe("createOfflineApi", () => {
         database,
         vault,
         transport: new BrowserSyncTransport(remote),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       const api = createOfflineApi(
         remote,
@@ -8316,7 +8654,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       remote,
@@ -8362,7 +8700,7 @@ describe("createOfflineApi", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(browserApi),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const api = createOfflineApi(
       browserApi,

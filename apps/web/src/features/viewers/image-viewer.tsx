@@ -1,5 +1,15 @@
-import { useRef, useState } from "react";
+import {
+  type ComponentProps,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Icon } from "../../ui/icon";
 import { ja } from "../../ui/ja";
+import type { WorkspaceCommand } from "../workspace/command-switcher";
+import { DownloadLink } from "./media-viewer";
 
 type Sizing = "fit" | "actual";
 type NaturalSize = { height: number; width: number };
@@ -28,17 +38,114 @@ function positionedRotation(
 export function ImageViewer({
   contentUrl,
   path,
+  onCommandsChange,
 }: {
   contentUrl: string;
   path: string;
+  onCommandsChange?: (commands: WorkspaceCommand[]) => void;
 }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [sizing, setSizing] = useState<Sizing>("fit");
   const [panning, setPanning] = useState(false);
   const [naturalSize, setNaturalSize] = useState<NaturalSize | null>(null);
+  const [stageSize, setStageSize] = useState<NaturalSize | null>(null);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   const stageRef = useRef<HTMLElement>(null);
+  const commands = useMemo<
+    Array<WorkspaceCommand & { icon?: ComponentProps<typeof Icon>["name"] }>
+  >(
+    () => [
+      {
+        id: "viewer:image-zoom-in",
+        label: ja.image.zoomIn,
+        icon: "zoomIn",
+        detail: path,
+        run: () => {
+          setSizing("actual");
+          setScale((current) => Math.min(4, current + 0.25));
+        },
+      },
+      {
+        id: "viewer:image-zoom-out",
+        label: ja.image.zoomOut,
+        icon: "zoomOut",
+        detail: path,
+        run: () => {
+          setSizing("actual");
+          setScale((current) => Math.max(0.25, current - 0.25));
+        },
+      },
+      {
+        id: "viewer:image-actual",
+        label: ja.image.actualSize,
+        detail: path,
+        run: () => {
+          setSizing("actual");
+          setScale(1);
+        },
+      },
+      {
+        id: "viewer:image-fit",
+        label: ja.image.fit,
+        icon: "fit",
+        detail: path,
+        run: () => {
+          setSizing("fit");
+          setScale(1);
+        },
+      },
+      {
+        id: "viewer:image-rotate-left",
+        label: ja.image.rotateLeft,
+        icon: "rotateLeft",
+        detail: path,
+        run: () => setRotation((value) => value - 90),
+      },
+      {
+        id: "viewer:image-rotate-right",
+        label: ja.image.rotateRight,
+        icon: "rotateRight",
+        detail: path,
+        run: () => setRotation((value) => value + 90),
+      },
+      {
+        id: "viewer:image-fullscreen",
+        label: ja.image.fullscreen,
+        icon: "fullscreen",
+        detail: path,
+        run: () => {
+          setFullscreenError(null);
+          const request = stageRef.current?.requestFullscreen;
+          if (!request || !stageRef.current) {
+            setFullscreenError(ja.image.fullscreenFailed);
+            return;
+          }
+          void request
+            .call(stageRef.current)
+            .catch(() => setFullscreenError(ja.image.fullscreenFailed));
+        },
+      },
+    ],
+    [path],
+  );
+  useEffect(() => {
+    onCommandsChange?.(commands);
+    return () => onCommandsChange?.([]);
+  }, [commands, onCommandsChange]);
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      setStageSize({
+        height: entry.contentRect.height,
+        width: entry.contentRect.width,
+      });
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, []);
   const panRef = useRef<{
     pointerId: number;
     startX: number;
@@ -46,15 +153,22 @@ export function ImageViewer({
     scrollLeft: number;
     scrollTop: number;
   } | null>(null);
-  const filename = path.split("/").at(-1) ?? "image";
   const quarterTurn = normalizedRotation(rotation);
-  const scaledWidth = (naturalSize?.width ?? 0) * scale;
-  const scaledHeight = (naturalSize?.height ?? 0) * scale;
-  const useLayoutSizing = sizing === "actual" && naturalSize !== null;
-  const canvasWidth =
-    quarterTurn === 90 || quarterTurn === 270 ? scaledHeight : scaledWidth;
-  const canvasHeight =
-    quarterTurn === 90 || quarterTurn === 270 ? scaledWidth : scaledHeight;
+  const swapped = quarterTurn === 90 || quarterTurn === 270;
+  const displayScale =
+    sizing === "fit" && naturalSize && stageSize
+      ? Math.min(
+          1,
+          stageSize.width / (swapped ? naturalSize.height : naturalSize.width),
+          stageSize.height / (swapped ? naturalSize.width : naturalSize.height),
+        )
+      : scale;
+  const scaledWidth = (naturalSize?.width ?? 0) * displayScale;
+  const scaledHeight = (naturalSize?.height ?? 0) * displayScale;
+  const useLayoutSizing =
+    naturalSize !== null && (sizing === "actual" || stageSize !== null);
+  const canvasWidth = swapped ? scaledHeight : scaledWidth;
+  const canvasHeight = swapped ? scaledWidth : scaledHeight;
   const stopPanning = (stage: HTMLElement, pointerId: number) => {
     const pan = panRef.current;
     if (!pan || pan.pointerId !== pointerId) return;
@@ -70,75 +184,30 @@ export function ImageViewer({
         className="viewer-toolbar"
         role="toolbar"
       >
-        <button
-          onClick={() => {
-            setSizing("actual");
-            setScale((current) => Math.min(4, current + 0.25));
-          }}
-          type="button"
+        {commands.map(({ id, label, icon, run }) => (
+          <button
+            key={id}
+            className={icon ? "icon-button" : undefined}
+            title={icon ? label : undefined}
+            aria-label={icon ? label : undefined}
+            onClick={run}
+            type="button"
+          >
+            {icon ? <Icon name={icon} /> : label}
+          </button>
+        ))}
+        <DownloadLink
+          className="icon-button"
+          path={path}
+          contentUrl={contentUrl}
         >
-          {ja.image.zoomIn}
-        </button>
-        <button
-          onClick={() => {
-            setSizing("actual");
-            setScale((current) => Math.max(0.25, current - 0.25));
-          }}
-          type="button"
-        >
-          {ja.image.zoomOut}
-        </button>
-        <button
-          onClick={() => {
-            setSizing("actual");
-            setScale(1);
-          }}
-          type="button"
-        >
-          {ja.image.actualSize}
-        </button>
-        <button
-          onClick={() => {
-            setSizing("fit");
-            setScale(1);
-          }}
-          type="button"
-        >
-          {ja.image.fit}
-        </button>
-        <button
-          onClick={() => setRotation((value) => value - 90)}
-          type="button"
-        >
-          {ja.image.rotateLeft}
-        </button>
-        <button
-          onClick={() => setRotation((value) => value + 90)}
-          type="button"
-        >
-          {ja.image.rotateRight}
-        </button>
-        <button
-          onClick={() => {
-            setFullscreenError(null);
-            const request = stageRef.current?.requestFullscreen;
-            if (!request || !stageRef.current) {
-              setFullscreenError(ja.image.fullscreenFailed);
-              return;
-            }
-            void request
-              .call(stageRef.current)
-              .catch(() => setFullscreenError(ja.image.fullscreenFailed));
-          }}
-          type="button"
-        >
-          {ja.image.fullscreen}
-        </button>
-        <a download={filename} href={contentUrl}>
-          {ja.common.download}
-        </a>
+          <Icon name="download" />
+        </DownloadLink>
         {fullscreenError ? <span role="alert">{fullscreenError}</span> : null}
       </div>
+      {failedUrl === contentUrl ? (
+        <p role="alert">{ja.image.loadFailed}</p>
+      ) : null}
       <figure
         aria-label={ja.image.stage}
         className="image-stage"
@@ -178,6 +247,7 @@ export function ImageViewer({
           >
             <img
               alt={path}
+              onError={() => setFailedUrl(contentUrl)}
               data-sizing={sizing}
               draggable={false}
               onLoad={(event) =>
@@ -203,6 +273,7 @@ export function ImageViewer({
         ) : (
           <img
             alt={path}
+            onError={() => setFailedUrl(contentUrl)}
             data-sizing={sizing}
             draggable={false}
             onLoad={(event) =>

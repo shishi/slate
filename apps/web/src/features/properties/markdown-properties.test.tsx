@@ -18,7 +18,7 @@ function StatefulProperties({ initialSource }: { initialSource: string }) {
 }
 
 function propertyRegion(key: string): HTMLElement {
-  return screen.getByRole("region", { name: `プロパティー ${key}` });
+  return screen.getByRole("region", { name: `属性 ${key}` });
 }
 
 describe("MarkdownProperties", () => {
@@ -284,9 +284,7 @@ Body
     fireEvent.click(
       within(heading).getByRole("button", { name: "属性を削除" }),
     );
-    expect(
-      screen.queryByRole("region", { name: "プロパティー heading" }),
-    ).toBeNull();
+    expect(screen.queryByRole("region", { name: "属性 heading" })).toBeNull();
   });
 
   test("reacts to current unsaved source and blocks every mutation for invalid YAML", () => {
@@ -315,7 +313,7 @@ Body
       />,
     );
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "3行1列のYAMLが不正です。ソースを修正してください。",
+      "3行1列のYAMLが不正です。本文を修正してください。",
     );
     expect(screen.queryByRole("button", { name: /追加|変更|削除/ })).toBeNull();
     expect(onChange).not.toHaveBeenCalled();

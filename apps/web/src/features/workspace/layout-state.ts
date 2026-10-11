@@ -23,6 +23,9 @@ export type LayoutState = {
   editorLineNumbers: boolean;
   searchRegex: boolean;
   searchCurrentFileOnly: boolean;
+  uiFontFamily?: string;
+  textFontFamily?: string;
+  codeFontFamily?: string;
 };
 
 export const DEFAULT_LAYOUT_STATE: LayoutState = {
@@ -31,7 +34,7 @@ export const DEFAULT_LAYOUT_STATE: LayoutState = {
   explorerCollapsed: false,
   tocCollapsed: false,
   splitPercent: 50,
-  markdownViewMode: "split",
+  markdownViewMode: "source",
   htmlViewMode: "safe",
   scrollSyncEnabled: true,
   editorLineWrapping: false,
@@ -156,6 +159,18 @@ function parseLayoutState(value: unknown): LayoutState | null {
     editorLineNumbers: candidate.editorLineNumbers ?? true,
     searchRegex: candidate.searchRegex ?? false,
     searchCurrentFileOnly: candidate.searchCurrentFileOnly ?? false,
+    uiFontFamily:
+      typeof candidate.uiFontFamily === "string"
+        ? candidate.uiFontFamily
+        : undefined,
+    textFontFamily:
+      typeof candidate.textFontFamily === "string"
+        ? candidate.textFontFamily
+        : undefined,
+    codeFontFamily:
+      typeof candidate.codeFontFamily === "string"
+        ? candidate.codeFontFamily
+        : undefined,
   };
 }
 

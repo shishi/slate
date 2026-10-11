@@ -1,20 +1,79 @@
+import { type ReactNode, useState } from "react";
 import { ja } from "../../ui/ja";
 
 function filename(path: string): string {
   return path.split("/").at(-1) ?? "download";
 }
 
-function DownloadLink({
+export async function downloadFile(
+  path: string,
+  content?: string | Uint8Array | Blob,
+  url = `/api/v1/content?path=${encodeURIComponent(path)}`,
+): Promise<void> {
+  let blob: Blob;
+  if (content === undefined) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error("download_failed");
+    blob = await response.blob();
+  } else if (content instanceof Blob) {
+    blob = content;
+  } else {
+    blob = new Blob(
+      [typeof content === "string" ? content : Uint8Array.from(content).buffer],
+      {
+        type:
+          typeof content === "string"
+            ? "text/plain;charset=utf-8"
+            : "application/octet-stream",
+      },
+    );
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename(path);
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export function DownloadLink({
   contentUrl,
   path,
+  children,
+  className,
 }: {
   contentUrl: string;
   path: string;
+  children?: ReactNode;
+  className?: string;
 }) {
+  const [error, setError] = useState(false);
+  const [busy, setBusy] = useState(false);
   return (
-    <a download={filename(path)} href={contentUrl}>
-      {ja.common.download}
-    </a>
+    <>
+      <a
+        download={filename(path)}
+        href={contentUrl}
+        className={className}
+        title={ja.common.download}
+        aria-label={ja.common.download}
+        aria-disabled={busy}
+        onClick={(event) => {
+          event.preventDefault();
+          if (busy) return;
+          setBusy(true);
+          setError(false);
+          void downloadFile(path, undefined, contentUrl)
+            .catch(() => setError(true))
+            .finally(() => setBusy(false));
+        }}
+      >
+        {children ?? ja.common.download}
+      </a>
+      {error ? <span role="alert">{ja.common.downloadFailed}</span> : null}
+    </>
   );
 }
 
@@ -27,21 +86,39 @@ export function MediaViewer({
   kind: "audio" | "video";
   path: string;
 }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const label = kind === "audio" ? ja.media.audioTitle : ja.media.videoTitle;
   return (
     <section aria-label={label} className="media-viewer">
       <div className="viewer-toolbar">
         <DownloadLink contentUrl={contentUrl} path={path} />
       </div>
+      {failedUrl === contentUrl ? (
+        <p role="alert">
+          {kind === "audio" ? ja.media.audioFailed : ja.media.videoFailed}
+        </p>
+      ) : null}
       <div className="native-media-stage">
         {kind === "audio" ? (
           // biome-ignore lint/a11y/useMediaCaption: Arbitrary Vault media has no guaranteed caption resource.
-          <audio controls preload="metadata" src={contentUrl}>
+          <audio
+            controls
+            preload="metadata"
+            src={contentUrl}
+            onError={() => setFailedUrl(contentUrl)}
+            onLoadedData={() => setFailedUrl(null)}
+          >
             {ja.media.audioFailed}
           </audio>
         ) : (
           // biome-ignore lint/a11y/useMediaCaption: Arbitrary Vault media has no guaranteed caption resource.
-          <video controls preload="metadata" src={contentUrl}>
+          <video
+            controls
+            preload="metadata"
+            src={contentUrl}
+            onError={() => setFailedUrl(contentUrl)}
+            onLoadedData={() => setFailedUrl(null)}
+          >
             {ja.media.videoFailed}
           </video>
         )}

@@ -338,7 +338,7 @@ test("full-text search agrees with the server and prioritizes offline edits", as
     )
     .toBe(true);
   await page.context().setOffline(true);
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await editor.fill(
     "---\ntitle: local metadata\ntags: [personal]\nstatus: draft\n---\n未同期だけの検索 👩‍💻",
   );
@@ -390,14 +390,17 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   await search.getByRole("button", { name: "閉じる", exact: true }).click();
   await page.getByRole("button", { name: "設定", exact: true }).click();
   const settings = page.getByRole("dialog", { name: "設定", exact: true });
-  await settings
-    .getByRole("checkbox", { name: "検索に正規表現を使う" })
-    .uncheck();
+  await expect(
+    settings.getByRole("checkbox", { name: "検索に正規表現を使う" }),
+  ).toHaveCount(0);
+  await expect(
+    settings.getByRole("checkbox", { name: "検索を現在のファイルに絞る" }),
+  ).toHaveCount(0);
   await settings.getByRole("button", { name: "閉じる", exact: true }).click();
   await page.getByRole("button", { name: "全文検索", exact: true }).click();
   await expect(
     search.getByRole("checkbox", { name: "正規表現（RE2）", exact: true }),
-  ).not.toBeChecked();
+  ).toBeChecked();
   await expect(
     search.getByRole("checkbox", { name: "現在のファイルだけ", exact: true }),
   ).toBeChecked();

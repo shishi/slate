@@ -24,7 +24,7 @@ describe("HtmlSafePreview", () => {
         onOpenVaultFile={onOpenVaultFile}
       />,
     );
-    const frame = screen.getByTitle("HTML Safeプレビュー") as HTMLIFrameElement;
+    const frame = screen.getByTitle("HTML プレビュー") as HTMLIFrameElement;
     await waitFor(() =>
       expect(frame.getAttribute("srcdoc")).toContain("rgb(12,34,56)"),
     );
@@ -91,7 +91,7 @@ describe("HtmlSafePreview", () => {
 
     expect(htmlOutline(source)).toEqual(expected);
     const srcDoc =
-      screen.getByTitle("HTML Safeプレビュー").getAttribute("srcdoc") ?? "";
+      screen.getByTitle("HTML プレビュー").getAttribute("srcdoc") ?? "";
     const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
     expect(parsed.querySelector("slate-removed")).toBeNull();
     expect(
@@ -128,7 +128,7 @@ describe("HtmlSafePreview", () => {
 
     expect(htmlOutline(source)).toEqual(expected);
     const srcDoc =
-      screen.getByTitle("HTML Safeプレビュー").getAttribute("srcdoc") ?? "";
+      screen.getByTitle("HTML プレビュー").getAttribute("srcdoc") ?? "";
     const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
     expect(
       [...parsed.querySelectorAll("h1,h2,h3,h4,h5,h6")].map((heading) => ({
@@ -149,7 +149,7 @@ describe("HtmlSafePreview", () => {
       '<iframe src="child.html" allow="scripts"></iframe>',
       '<img alt="相対画像" src="./images/pixel.png" onerror="parent.__slateImageError = true">',
       '<a href="pages/next.html">相対リンク</a>',
-      '<a href="../outside.html">ディレクトリ外</a>',
+      '<a href="../outside.html">フォルダー外</a>',
       '<a href="https://example.com/">外部リンク</a>',
       '<img alt="ネットワーク画像" src="//example.com/pixel.png">',
       '<a href="javascript:alert(1)">危険なリンク</a>',
@@ -160,7 +160,7 @@ describe("HtmlSafePreview", () => {
 
     render(<HtmlSafePreview path="notes/page/index.html" source={source} />);
 
-    const frame = screen.getByTitle("HTML Safeプレビュー");
+    const frame = screen.getByTitle("HTML プレビュー");
     expect(frame).toHaveAttribute("sandbox", "allow-same-origin");
     expect(frame).not.toHaveAttribute("allow");
     const srcDoc = frame.getAttribute("srcdoc") ?? "";
@@ -208,7 +208,7 @@ describe("HtmlSafePreview", () => {
         source="<p>body</p>"
       />,
     );
-    const frame = screen.getByTitle("HTML Safeプレビュー") as HTMLIFrameElement;
+    const frame = screen.getByTitle("HTML プレビュー") as HTMLIFrameElement;
     const frameWindow = frame.contentWindow;
     if (!frameWindow) throw new Error("iframe window was not created");
     const scrollTo = vi.fn();
@@ -239,7 +239,7 @@ describe("HtmlSafePreview", () => {
     render(<HtmlSafePreview path="notes/index.html" source={source} />);
 
     const srcDoc =
-      screen.getByTitle("HTML Safeプレビュー").getAttribute("srcdoc") ?? "";
+      screen.getByTitle("HTML プレビュー").getAttribute("srcdoc") ?? "";
     const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
     expect(parsed.querySelector("a")?.hasAttribute("href")).toBe(false);
     expect(parsed.querySelector("img")?.hasAttribute("src")).toBe(false);

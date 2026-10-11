@@ -94,7 +94,7 @@ async function createEngine(options: {
     database,
     vault,
     transport: options.remote ?? transport(),
-    requestPersistence: async () => true,
+    readPersistence: async () => true,
   });
   return { engine, vault };
 }
@@ -108,6 +108,135 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test.each(["listing", "content"])(
+    "refreshes content when the file list updates metadata during %s",
+    async (stage) => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { engine, vault } = await createEngine({
+        remote: transport({
+          listEntries: async () => {
+            if (stage === "listing") {
+              started.resolve();
+              await release.promise;
+            }
+            return [
+              {
+                path: "note.md",
+                kind: "text",
+                revision: "remote-2",
+                size: 10,
+                entryType: "file",
+              },
+            ];
+          },
+          readEntry: async () => {
+            if (stage === "content") {
+              started.resolve();
+              await release.promise;
+            }
+            return "new longer";
+          },
+        }),
+      });
+      const original = {
+        path: "note.md",
+        kind: "text" as const,
+        revision: "remote-1",
+        size: 3,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file" as const,
+      };
+      await database?.put("replica", original);
+      await vault.write("note.md", encoder.encode("old"));
+      await engine.initializeLocal();
+      const refreshing = engine.refresh();
+      await started.promise;
+      await database?.put("replica", {
+        ...original,
+        size: 10,
+        updatedAt: "2026-10-11T00:00:00Z",
+      });
+      release.resolve();
+      await refreshing;
+      expect(decoder.decode(await vault.read("note.md"))).toBe("new longer");
+      expect(await database?.get("replica", "note.md")).toMatchObject({
+        revision: "remote-2",
+      });
+      await engine.stop();
+    },
+  );
+
+  test("restores local edits before downloading and protects saves made during a refresh", async () => {
+    const listed = Promise.withResolvers<RemoteEntry[]>();
+    const listEntries = vi.fn(() => listed.promise);
+    const { engine, vault } = await createEngine({
+      remote: transport({
+        listEntries,
+        readEntry: async () => "old",
+        save: async () => ({ status: "saved", revision: "remote-2" }),
+      }),
+    });
+    await database?.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "remote-1",
+      size: 3,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+    });
+    await vault.write("note.md", encoder.encode("old"));
+    await engine.initializeLocal();
+    expect(listEntries).not.toHaveBeenCalled();
+    const refreshing = engine.refresh();
+    await vi.waitFor(() => expect(listEntries).toHaveBeenCalledOnce());
+    await engine.enqueue({
+      path: "note.md",
+      baseRevision: "remote-1",
+      content: "new",
+    });
+    await engine.synchronize();
+    listed.resolve([
+      {
+        path: "note.md",
+        kind: "text",
+        revision: "remote-1",
+        size: 3,
+        entryType: "file",
+      },
+    ]);
+    await refreshing;
+    expect(decoder.decode(await vault.read("note.md"))).toBe("new");
+    expect(await database?.get("replica", "note.md")).toMatchObject({
+      revision: "remote-2",
+    });
+    await engine.stop();
+  });
+
+  test("initializes from persistence status without requesting permission", async () => {
+    const persisted = vi.fn().mockResolvedValue(false);
+    const persist = vi.fn().mockResolvedValue(true);
+    vi.stubGlobal("navigator", { storage: { persisted, persist } });
+    database = await openSlateDatabase(databaseName);
+    const engine = new SyncEngine({
+      database,
+      vault: new MemoryVault(),
+      transport: transport(),
+    });
+    await engine.initialize();
+    expect(persist).not.toHaveBeenCalled();
+    expect(persisted).toHaveBeenCalledOnce();
+    expect(engine.state.persistentStorage).toBe(false);
+    expect(await database.get("settings", "persistentStorage")).toEqual({
+      key: "persistentStorage",
+      value: false,
+    });
+    await engine.stop();
+  });
   test("discards deleted edits locally including newer drafts and saves without touching other files", async () => {
     const save = vi.fn();
     const { engine, vault } = await createEngine({
@@ -238,7 +367,7 @@ describe("SyncEngine", () => {
       database: localDatabase,
       vault,
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     save.mockResolvedValue({ status: "saved", revision: "restored-version" });
     await expect(
@@ -298,7 +427,7 @@ describe("SyncEngine", () => {
       database: database as SlateDatabase,
       vault,
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await restarted.initialize();
     expect(restarted.state.conflicts).toEqual([candidate]);
@@ -1033,7 +1162,7 @@ describe("SyncEngine", () => {
               };
             },
           }),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
           mutationGate,
         });
 
@@ -1119,7 +1248,7 @@ describe("SyncEngine", () => {
               };
             },
           }),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
           mutationGate,
         });
 
@@ -1236,7 +1365,7 @@ describe("SyncEngine", () => {
               return { status: "saved", revision: "replacement-saved-2" };
             },
           }),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
         });
 
         const oldSynchronization = engine.synchronize();
@@ -1350,7 +1479,7 @@ describe("SyncEngine", () => {
               return settleReplacement();
             },
           }),
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
         });
 
         const oldCaller = engine.synchronizeOperation(oldOperation.operationId);
@@ -1411,13 +1540,13 @@ describe("SyncEngine", () => {
         database: firstDatabase,
         vault: new MemoryVault(),
         transport: remote,
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       const secondEngine = new SyncEngine({
         database: secondDatabase,
         vault: new MemoryVault(),
         transport: remote,
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
 
       const first = firstEngine.synchronizeOperation(operation.operationId);
@@ -1668,13 +1797,13 @@ describe("SyncEngine", () => {
       database: firstDatabase,
       vault: new MemoryVault(),
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const secondEngine = new SyncEngine({
       database: secondDatabase,
       vault: new MemoryVault(),
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     const first = firstEngine.synchronize();
@@ -1720,13 +1849,13 @@ describe("SyncEngine", () => {
       database: firstDatabase,
       vault: new MemoryVault(),
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const secondEngine = new SyncEngine({
       database: secondDatabase,
       vault: new MemoryVault(),
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     const first = firstEngine.synchronize();
@@ -1796,13 +1925,13 @@ describe("SyncEngine", () => {
       database: firstDatabase,
       vault: new MemoryVault(),
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const secondEngine = new SyncEngine({
       database: secondDatabase,
       vault: new MemoryVault(),
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     const first = firstEngine.synchronize();
@@ -1827,7 +1956,7 @@ describe("SyncEngine", () => {
       database,
       vault: new MemoryVault(),
       transport: transport(),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
       mutationGate: {
         runExclusive: async (operation) => {
           gateRequested.resolve();
@@ -1884,7 +2013,7 @@ describe("SyncEngine", () => {
           return { status: "saved", revision: "server-2" };
         },
       }),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     const input = {
       operationId: "one-idempotent-operation",
@@ -1926,7 +2055,7 @@ describe("SyncEngine", () => {
       database,
       vault,
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     await expect(
@@ -1944,7 +2073,7 @@ describe("SyncEngine", () => {
       database,
       vault,
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await recreated.initialize();
     await recreated.synchronize();
@@ -2020,7 +2149,7 @@ describe("SyncEngine", () => {
       database,
       vault: new MemoryVault(),
       transport: transport(),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     await engine.initialize();
@@ -2141,7 +2270,7 @@ describe("SyncEngine", () => {
             return "old";
           },
         }),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
       const secondEngine = new SyncEngine({
         database: secondDatabase,
@@ -2149,7 +2278,7 @@ describe("SyncEngine", () => {
         transport: transport({
           save: async () => ({ status: "saved", revision: "remote-2" }),
         }),
-        requestPersistence: async () => true,
+        readPersistence: async () => true,
       });
 
       const firstInitialization = firstEngine.initialize();
@@ -2219,7 +2348,7 @@ describe("SyncEngine", () => {
       database,
       vault,
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await recreated.initialize();
     await recreated.synchronize();
@@ -2347,7 +2476,7 @@ describe("SyncEngine", () => {
       database,
       vault,
       transport: transport(),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     vi.stubGlobal("navigator", {
@@ -2435,7 +2564,7 @@ describe("SyncEngine", () => {
       database,
       vault,
       transport: remote,
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     await engine.initialize();
@@ -2505,7 +2634,7 @@ describe("SyncEngine", () => {
           };
         },
       }),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     await engine.initialize();
@@ -2571,7 +2700,7 @@ describe("SyncEngine", () => {
           return { status: "saved", revision: "server-R1" };
         },
       }),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     await engine.initialize();
@@ -2632,7 +2761,7 @@ describe("SyncEngine", () => {
           return { status: "saved", revision: "unsafe-overwrite" };
         },
       }),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     await engine.initialize();
@@ -2871,7 +3000,7 @@ describe("SyncEngine", () => {
         ],
         readEntry: async () => new Uint8Array([5, 6, 7, 8]),
       }),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
 
     await engine.initialize();
@@ -3006,6 +3135,10 @@ describe("SyncEngine", () => {
       ...snapshot,
       estimate: undefined,
     });
+    vi.stubGlobal("navigator", { storage: { persisted: async () => false } });
+    expect((await engine.getStorageOverview()).persistentStorage).toBe(false);
+    vi.stubGlobal("navigator", { storage: { persisted: async () => true } });
+    expect((await engine.getStorageOverview()).persistentStorage).toBe(true);
     expect(await database?.getAll("replica")).toHaveLength(6);
   });
 

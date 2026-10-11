@@ -10,7 +10,7 @@ test("save Undo and confirmed history restore Undo persist after reload", async 
       await page
         .getByRole("button", { name: "右ペインを開く", exact: true })
         .click();
-    await page.getByRole("tab", { name: "履歴", exact: true }).click();
+    await page.getByRole("tab", { name: "変更履歴", exact: true }).click();
   };
   const hideHistory = async () => {
     if (mobile)
@@ -34,7 +34,7 @@ test("save Undo and confirmed history restore Undo persist after reload", async 
   await page.goto("/");
   await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
   await page.getByRole("button", { name: "編集", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await editor.fill("<p>saved history</p>");
   await expect
     .poll(async () => (await read()).content)
@@ -55,7 +55,7 @@ test("save Undo and confirmed history restore Undo persist after reload", async 
     .poll(async () => (await read()).content)
     .toBe("<p>new current</p>");
   await showHistory();
-  await pane.getByRole("button", { name: "履歴を更新" }).click();
+  await pane.getByRole("button", { name: "表示を更新" }).click();
   await pane
     .getByRole("button", { name: /user.*slate-web/ })
     .last()

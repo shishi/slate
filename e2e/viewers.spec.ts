@@ -1,4 +1,4 @@
-import { readlink, symlink } from "node:fs/promises";
+import { readFile, readlink, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { pdfFixture } from "./pdf-fixture";
@@ -122,15 +122,19 @@ test("shows a symlink as entry information and restores it offline without openi
   await expect(entry).toBeVisible();
   await entry.click({ button: "right" });
   await page
-    .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+    .getByRole("menuitem", { name: "ごみ箱へ移動", exact: true })
     .click();
   await page
-    .getByRole("button", { name: "Trashへ移動する", exact: true })
+    .getByRole("button", { name: "ごみ箱へ移動する", exact: true })
     .click();
   await expect(entry).toHaveCount(0);
-  await page.getByRole("button", { name: "Trashを開く", exact: true }).click();
+  await page.getByRole("button", { name: "ごみ箱を開く", exact: true }).click();
   await page
     .getByRole("option", { name: "alias.md alias.md", exact: true })
+    .click();
+  await page
+    .getByRole("dialog", { name: "ごみ箱の内容" })
+    .getByRole("button", { name: "閉じる", exact: true })
     .click();
   await page
     .getByRole("button", { name: "元の場所へ復元", exact: true })
@@ -152,10 +156,10 @@ test("shows a symlink as entry information and restores it offline without openi
     for (const cancel of [true, false]) {
       await entry.click({ button: "right" });
       await page
-        .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+        .getByRole("menuitem", { name: "ごみ箱へ移動", exact: true })
         .click();
       await page
-        .getByRole("button", { name: "Trashへ移動する", exact: true })
+        .getByRole("button", { name: "ごみ箱へ移動する", exact: true })
         .click();
       await expect(entry).toHaveCount(0);
       await page.reload();
@@ -168,7 +172,7 @@ test("shows a symlink as entry information and restores it offline without openi
           )
           .toBe(404);
         await expect(
-          page.getByText("Trashへ移動しました。", { exact: true }),
+          page.getByText("ごみ箱へ移動しました。", { exact: true }),
         ).toBeVisible();
       }
       await page
@@ -234,6 +238,12 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   ).toHaveValue("1");
   await viewer.getByRole("button", { name: "次のページ", exact: true }).click();
   await expect(text).toContainText("Second page needle needle");
+  await viewer.getByRole("button", { name: "前のページ", exact: true }).click();
+  await expect(text).toContainText("First page Slate");
+  await viewer
+    .getByRole("spinbutton", { name: "ページ", exact: true })
+    .fill("2");
+  await expect(text).toContainText("Second page needle needle");
   await viewer
     .getByRole("button", { name: "1ページのサムネイル", exact: true })
     .click();
@@ -262,6 +272,22 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   await expect(
     viewer.getByRole("status").filter({ hasText: "2 / 2件" }),
   ).toBeVisible();
+  await viewer.getByRole("button", { name: "前の一致", exact: true }).click();
+  await expect(
+    viewer.getByRole("status").filter({ hasText: "1 / 2件" }),
+  ).toBeVisible();
+  await viewer
+    .getByRole("textbox", { name: "PDF内検索", exact: true })
+    .fill("NEEDLE");
+  await expect(
+    viewer.getByRole("status").filter({ hasText: "0 / 0件" }),
+  ).toBeVisible();
+  await viewer
+    .getByRole("textbox", { name: "PDF内検索", exact: true })
+    .fill("needle");
+  await expect(
+    viewer.getByRole("status").filter({ hasText: "1 / 2件" }),
+  ).toBeVisible();
   await text.getByText("needle", { exact: true }).first().dblclick();
   expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(
     "needle",
@@ -280,6 +306,13 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
         .data.some((value, index) => index % 4 !== 3 && value < 200);
     }),
   ).toBe(true);
+  const downloading = page.waitForEvent("download");
+  await viewer.getByRole("link", { name: "ダウンロード", exact: true }).click();
+  const downloaded = await downloading;
+  expect(downloaded.suggestedFilename()).toBe("two-pages.pdf");
+  expect(await readFile((await downloaded.path()) ?? "")).toEqual(
+    pdfFixture(["First page Slate", "Second page needle needle"]),
+  );
 });
 
 test("browses relative HTML and CSS without running scripts or leaving Slate", async ({
@@ -322,7 +355,7 @@ test("browses relative HTML and CSS without running scripts or leaving Slate", a
   await page.goto("/");
   await page.getByRole("treeitem", { name: "site-start.html" }).press("Enter");
   await page.getByRole("button", { name: "プレビュー", exact: true }).click();
-  const frame = page.frameLocator('iframe[title="HTML Safeプレビュー"]');
+  const frame = page.frameLocator('iframe[title="HTML プレビュー"]');
   await expect(frame.getByRole("heading", { name: "Site start" })).toHaveCSS(
     "color",
     "rgb(12, 34, 56)",
@@ -340,7 +373,7 @@ test("browses relative HTML and CSS without running scripts or leaving Slate", a
     frame.getByRole("heading", { name: "Site destination" }),
   ).toHaveCSS("color", "rgb(56, 34, 12)");
   await expect(
-    page.getByRole("region", { name: "Explorer", exact: true }),
+    page.getByRole("region", { name: "ファイル一覧", exact: true }),
   ).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/");
   expect(await page.evaluate(() => "__siteScript" in window)).toBe(false);
@@ -396,7 +429,7 @@ test("opens root actions from the visible blank Explorer area", async ({
 
   await page.mouse.click(blankX, blankY, { button: "right" });
 
-  const rootMenu = page.getByRole("menu", { name: "Explorer の操作" });
+  const rootMenu = page.getByRole("menu", { name: "ファイル一覧 の操作" });
   await expect(rootMenu).toBeVisible();
   await expect(rootMenu.getByRole("menuitem")).toHaveCount(3);
 });
@@ -407,7 +440,7 @@ test("closes the Explorer drawer after choosing a file on mobile", async ({
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
 
-  await page.getByRole("button", { name: "Explorerを開く" }).click();
+  await page.getByRole("button", { name: "ファイル一覧を開く" }).click();
   const explorer = page.locator(".explorer-panel");
   await expect(explorer).toHaveClass(/drawer-open/);
 
@@ -429,19 +462,15 @@ test("switches editing, preview, and split layouts at every width", async ({
   const sourcePane = workspace.locator(".document-source-pane");
   const previewPane = workspace.locator(".document-preview-pane");
   const modeGroup = page.getByRole("group", { name: "表示モード" });
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
 
   await expect(editor).toBeVisible();
-  await expect(
-    page.getByRole("region", { name: "Markdown Safeプレビュー" }),
-  ).toBeVisible();
-  await expect(workspace).toHaveAttribute("data-view-mode", "split");
-  await modeGroup.getByRole("button", { name: "編集", exact: true }).click();
+  await expect(workspace).toHaveAttribute("data-view-mode", "source");
   await expect(modeGroup).toBeVisible();
   await expect(sourcePane).toBeVisible();
   await expect(previewPane).toBeHidden();
 
-  await modeGroup.getByRole("button", { name: "分割" }).click();
+  await modeGroup.getByRole("button", { name: "分割表示" }).click();
   await expect(sourcePane).toBeVisible();
   await expect(previewPane).toBeVisible();
   expect(
@@ -485,7 +514,7 @@ test("switches editing, preview, and split layouts at every width", async ({
   await expect(sourcePane).toBeHidden();
   await expect(previewPane).toBeVisible();
   const editorAfterSafe = await sourcePane
-    .locator('[aria-label="ソースエディター"]')
+    .locator('[aria-label="本文エディター"]')
     .elementHandle();
   expect(editorAfterSafe).not.toBeNull();
   expect(
@@ -522,7 +551,7 @@ test("uses Safe previews and semantic standalone media viewers", async ({
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
   await page.getByRole("button", { name: "プレビュー", exact: true }).click();
   const markdownPreview = page.getByRole("region", {
-    name: "Markdown Safeプレビュー",
+    name: "Markdown プレビュー",
   });
   await expect(markdownPreview).toBeVisible();
   await expect(
@@ -534,7 +563,7 @@ test("uses Safe previews and semantic standalone media viewers", async ({
   );
 
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
-  const htmlFrame = page.getByTitle("HTML Safeプレビュー");
+  const htmlFrame = page.getByTitle("HTML プレビュー");
   await expect(htmlFrame).toHaveAttribute("sandbox", "allow-same-origin");
   const srcDoc = (await htmlFrame.getAttribute("srcdoc")) ?? "";
   expect(srcDoc).toContain("HTML Safe fixture");

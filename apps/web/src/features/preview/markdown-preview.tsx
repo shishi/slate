@@ -19,13 +19,15 @@ import rehypeSanitize from "rehype-sanitize";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { mediaKind, mediaTypeForPath } from "../../../../../shared/media-kind";
 import { ja } from "../../ui/ja";
-import { MediaViewer } from "../viewers/media-viewer";
+import { DownloadLink, MediaViewer } from "../viewers/media-viewer";
 import { PdfViewer } from "../viewers/pdf-viewer";
 import {
   markdownHeadingIdsByOffset,
   markdownOutline,
 } from "./document-outline";
+import { HighlightedCode } from "./highlighted-code";
 import {
   MAX_MARKDOWN_IMAGE_WIDTH,
   MIN_MARKDOWN_IMAGE_WIDTH,
@@ -93,6 +95,7 @@ function ResizableMarkdownImage({
     ...imageProperties
   } = properties;
   const authoredWidth = markdownImageWidth(alt, widthProperty);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [previewWidth, setPreviewWidth] = useState(authoredWidth);
   const [reportedWidth, setReportedWidth] = useState(authoredWidth ?? 320);
   const imageRef = useRef<HTMLImageElement>(null);
@@ -182,6 +185,7 @@ function ResizableMarkdownImage({
     <img
       {...imageProperties}
       alt={markdownImageAlt(alt)}
+      onError={() => setFailedUrl(src ?? null)}
       onLoad={(event) => {
         onLoad?.(event);
         if (authoredWidth !== null) return;
@@ -201,6 +205,15 @@ function ResizableMarkdownImage({
       }}
     />
   );
+  if (src && failedUrl === src) {
+    const path = vaultPathFromContentUrl(src);
+    return (
+      <span>
+        <span role="alert">{ja.image.loadFailed}</span>
+        {path ? <DownloadLink path={path} contentUrl={src} /> : null}
+      </span>
+    );
+  }
   if (!canResize) return image;
   return (
     <span className="markdown-resizable-image">
@@ -252,6 +265,11 @@ const sourcePositionedComponents = {
 } as Components;
 
 function markdownLinkHref(documentPath: string, rawUrl: string): string | null {
+  try {
+    decodeURIComponent(rawUrl);
+  } catch {
+    return null;
+  }
   if (vaultContentPath(documentPath, rawUrl)) return rawUrl;
   const link = safeLink(rawUrl);
   if (!link) return null;
@@ -578,22 +596,16 @@ export function MarkdownPreview({
             ? `/api/v1/content?path=${encodeURIComponent(path)}`
             : null))
         : null;
-      const media = vaultPath
-        ?.match(/\.(mp3|wav|ogg|m4a|flac|aac|mp4|webm|ogv|mov)$/iu)?.[1]
-        ?.toLowerCase();
+      const media = vaultPath ? mediaKind(mediaTypeForPath(vaultPath)) : null;
       const embedContent =
         isEmbed && vaultPath && embeddedUrl ? (
-          /\.pdf$/iu.test(vaultPath) ? (
+          media === "pdf" ? (
             <PdfViewer path={vaultPath} contentUrl={embeddedUrl} />
-          ) : media ? (
+          ) : media === "audio" || media === "video" ? (
             <MediaViewer
               path={vaultPath}
               contentUrl={embeddedUrl}
-              kind={
-                ["mp4", "webm", "ogv", "mov"].includes(media)
-                  ? "video"
-                  : "audio"
-              }
+              kind={media}
             />
           ) : /\.(md|markdown)$/iu.test(vaultPath) &&
             (readText || (vaultPath === path && fragment)) &&
@@ -644,25 +656,36 @@ export function MarkdownPreview({
         </a>
       );
     },
-    img: ({ node, ...properties }) => (
-      <ResizableMarkdownImage
-        {...properties}
-        node={node as HastNode}
-        onResize={
-          onChangeSource
-            ? ({ range, resolvedVaultPath, width }) => {
-                const nextSource = resizeMarkdownImage(source, {
-                  documentPath: path,
-                  range,
-                  resolvedVaultPath: resolvedVaultPath ?? undefined,
-                  width,
-                });
-                if (nextSource !== null) onChangeSource(nextSource);
-              }
-            : undefined
-        }
-      />
-    ),
+    img: ({ node, ...properties }) =>
+      properties.className?.split(/\s+/u).includes("slate-link-card-image") ? (
+        <img
+          {...properties}
+          alt={properties.alt ?? ""}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={(event) => {
+            event.currentTarget.hidden = true;
+          }}
+        />
+      ) : (
+        <ResizableMarkdownImage
+          {...properties}
+          node={node as HastNode}
+          onResize={
+            onChangeSource
+              ? ({ range, resolvedVaultPath, width }) => {
+                  const nextSource = resizeMarkdownImage(source, {
+                    documentPath: path,
+                    range,
+                    resolvedVaultPath: resolvedVaultPath ?? undefined,
+                    width,
+                  });
+                  if (nextSource !== null) onChangeSource(nextSource);
+                }
+              : undefined
+          }
+        />
+      ),
     pre: ({ node, children, ...properties }) => {
       const child =
         Children.count(children) === 1 ? Children.only(children) : null;
@@ -684,7 +707,25 @@ export function MarkdownPreview({
           />
         );
       }
-      return <pre {...properties}>{children}</pre>;
+      const codeLanguage = childProps?.className
+        ?.split(/\s+/u)
+        .find((name) => name.startsWith("language-"))
+        ?.slice(9);
+      return (
+        <pre {...properties}>
+          {childProps &&
+          typeof childProps.children === "string" &&
+          codeLanguage ? (
+            <HighlightedCode
+              source={String(childProps.children ?? "")}
+              language={codeLanguage}
+              className={childProps.className}
+            />
+          ) : (
+            children
+          )}
+        </pre>
+      );
     },
   };
   const assignHeadingIds = assignMarkdownHeadingIds(
@@ -739,9 +780,13 @@ export function MarkdownPreview({
           remarkMath,
           [remarkObsidian, { availablePaths, documentPath: path }],
         ]}
-        urlTransform={(url, key) =>
+        urlTransform={(url, key, node) =>
           key === "src"
-            ? vaultContentUrl(path, url)
+            ? Array.isArray(node.properties.className) &&
+              node.properties.className.includes("slate-link-card-image") &&
+              /^https?:\/\//iu.test(url)
+              ? (safeLink(url)?.href ?? null)
+              : vaultContentUrl(path, url)
             : key === "href"
               ? markdownLinkHref(path, url)
               : null

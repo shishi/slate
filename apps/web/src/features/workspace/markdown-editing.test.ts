@@ -143,6 +143,22 @@ test.each<{
 });
 
 describe("block helpers", () => {
+  test("keeps every selected paragraph inside a callout", () => {
+    const source = "first paragraph\n\nsecond paragraph";
+    const edit = applyMarkdownEdit(
+      source,
+      { from: 0, to: source.length },
+      "callout",
+    );
+    const result = materialize(source, edit);
+    expect(result).toBe(
+      "> [!NOTE] 見出し\n> first paragraph\n> \n> second paragraph",
+    );
+    expect(result.slice(edit.selection.anchor, edit.selection.head)).toBe(
+      "> first paragraph\n> \n> second paragraph",
+    );
+  });
+
   test.each<{
     command: MarkdownEditCommand;
     expected: string;

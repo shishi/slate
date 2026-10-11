@@ -73,6 +73,7 @@ export default defineConfig({
       name: "android-chrome-emulated",
       testMatch: [
         "first-usable.spec.ts",
+        "ui-controls.spec.ts",
         "explorer-preferences.spec.ts",
         "viewers.spec.ts",
         "workspace-toc.spec.ts",
@@ -94,6 +95,7 @@ export default defineConfig({
       name,
       testMatch: [
         "first-usable.spec.ts",
+        "ui-controls.spec.ts",
         "explorer-preferences.spec.ts",
         "viewers.spec.ts",
         "workspace-toc.spec.ts",

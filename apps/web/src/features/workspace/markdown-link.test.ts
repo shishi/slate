@@ -43,6 +43,8 @@ test("uses an extensionless wiki target when no alias is selected", () => {
 test.each([
   ["notes/Target.markdown", "[[notes/Target.markdown]]"],
   ["notes/Target.MD", "[[notes/Target.MD]]"],
+  ["/notes/Target.part.md", "[[/notes/Target.part.md]]"],
+  ["/notes/Target .md", "[[/notes/Target .md]]"],
 ] as const)(
   "keeps the resolver-significant extension in %s",
   (target, expected) => {

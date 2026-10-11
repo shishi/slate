@@ -2,6 +2,156 @@ import { readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("edits during startup downloads and manually refreshes offline files", async ({
+  page,
+  context,
+}) => {
+  const fast = resolve("data/e2e-vault/background-fast.md");
+  const slow = resolve("data/e2e-vault/background-slow.md");
+  const unavailable = resolve("data/e2e-vault/unavailable.md");
+  const smbPending = resolve("data/e2e-vault/.__smb0006");
+  const release = Promise.withResolvers<void>();
+  let waiting = false;
+  let readFailure = true;
+  let smbRequests = 0;
+  await writeFile(fast, "# Fast\n");
+  await writeFile(slow, "# Before\n");
+  await writeFile(unavailable, "Recovered file\n");
+  await writeFile(smbPending, "pending deletion");
+  await page.route("**/api/v1/files?path=.__smb0006", async (route) => {
+    smbRequests += 1;
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ code: "vault_unavailable" }),
+    });
+  });
+  await page.route("**/api/v1/files?path=unavailable.md", async (route) => {
+    if (readFailure)
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "vault_unavailable" }),
+      });
+    else await route.continue();
+  });
+  await page.route("**/api/v1/files?path=background-slow.md", async (route) => {
+    waiting = true;
+    await release.promise;
+    await route.continue();
+  });
+  try {
+    await page.goto("/");
+    await expect.poll(() => waiting).toBe(true);
+    const popup = page.getByRole("dialog", { name: "Vault 全体の同期" });
+    await expect(popup).toHaveCount(0);
+    const workspaceBefore = await page
+      .locator(".workspace-layout")
+      .boundingBox();
+    await page
+      .getByRole("button", { name: "Vault 全体を同期中", exact: true })
+      .click();
+    await expect(popup).toBeVisible();
+    expect((await page.locator(".workspace-layout").boundingBox())?.y).toBe(
+      workspaceBefore?.y,
+    );
+    await popup.getByRole("button", { name: "閉じる", exact: true }).click();
+    await expect(popup).toHaveCount(0);
+    await page
+      .getByRole("treeitem", { name: "background-fast.md", exact: true })
+      .press("Enter");
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
+    await editor.fill("# Edited during download\n");
+    await expect
+      .poll(() => readFile(fast, "utf8"))
+      .toContain("Edited during download");
+    release.resolve();
+    const sync = page.getByRole("button", {
+      name: "Vault 全体を同期",
+      exact: true,
+    });
+    await expect(sync).toBeEnabled();
+    await expect(
+      page.getByRole("status", { name: "Vault 全体の同期" }),
+    ).toHaveCount(0);
+    await sync.click();
+    await expect(sync).toBeVisible();
+    await expect(
+      page.getByRole("status", { name: "Vault 全体の同期" }),
+    ).toContainText("一部のファイルを取得できませんでした");
+    await page.getByText("取得できなかったファイル", { exact: true }).click();
+    await expect(
+      page.locator(".vault-sync-status").getByRole("listitem"),
+    ).toHaveText(["unavailable.md"]);
+    expect(smbRequests).toBe(0);
+    await expect(
+      page.getByRole("treeitem", { name: ".__smb0006", exact: true }),
+    ).toHaveCount(0);
+    await popup.getByRole("button", { name: "閉じる", exact: true }).click();
+    await expect(popup).toHaveCount(0);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
+    await context.setOffline(true);
+    await page
+      .getByRole("treeitem", { name: "background-slow.md", exact: true })
+      .press("Enter");
+    await expect(editor).toContainText("Before");
+    await context.setOffline(false);
+    await page
+      .getByRole("treeitem", { name: "background-fast.md", exact: true })
+      .press("Enter");
+    readFailure = false;
+    await writeFile(slow, "# After manual sync\n");
+    await sync.click();
+    await expect(sync).toBeEnabled();
+    await expect(
+      page.getByText("取得できなかったファイル", { exact: true }),
+    ).toHaveCount(0);
+    await expect(popup).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(popup).toHaveCount(0);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
+    await context.setOffline(true);
+    await page
+      .getByRole("treeitem", { name: "background-slow.md", exact: true })
+      .press("Enter");
+    await expect(editor).toContainText("After manual sync");
+    await page
+      .getByRole("treeitem", { name: "unavailable.md", exact: true })
+      .press("Enter");
+    await expect(editor).toContainText("Recovered file");
+    await page
+      .getByRole("treeitem", { name: "background-fast.md", exact: true })
+      .press("Enter");
+    await expect(editor).toContainText("Edited during download");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page
+      .getByRole("button", { name: "ファイル一覧を開く", exact: true })
+      .click();
+    await expect(sync).toBeInViewport();
+    const syncBounds = await sync.boundingBox();
+    const trashBounds = await page
+      .getByRole("button", { name: "ごみ箱を開く", exact: true })
+      .boundingBox();
+    expect(syncBounds).not.toBeNull();
+    expect(trashBounds).not.toBeNull();
+    expect(syncBounds!.x + syncBounds!.width).toBeLessThanOrEqual(
+      trashBounds!.x,
+    );
+    expect(Math.abs(syncBounds!.y - trashBounds!.y)).toBeLessThan(2);
+  } finally {
+    release.resolve();
+    await context.setOffline(false);
+    await rm(fast, { force: true });
+    await rm(slow, { force: true });
+    await rm(unavailable, { force: true });
+    await rm(smbPending, { force: true });
+  }
+});
+
 test("preserves an offline edit and a binary replacement through reload and adoption", async ({
   page,
   context,
@@ -31,11 +181,11 @@ test("preserves an offline edit and a binary replacement through reload and adop
       .press("Enter");
     await page.getByRole("button", { name: "編集", exact: true }).click();
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toBeVisible();
     await context.setOffline(true);
     await page
-      .getByRole("textbox", { name: "ソースエディター" })
+      .getByRole("textbox", { name: "本文エディター" })
       .fill(localContent);
     await page.waitForFunction(async () => {
       const database = await new Promise<IDBDatabase>((resolve) => {
@@ -69,7 +219,7 @@ test("preserves an offline edit and a binary replacement through reload and adop
     ).toBeVisible();
     await page.reload();
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toBeVisible();
     for (const [label, bytes] of [
       ["ローカル版をダウンロード", localBytes],
@@ -84,7 +234,7 @@ test("preserves an offline edit and a binary replacement through reload and adop
       .getByRole("button", { name: "サーバー版を使用", exact: true })
       .click();
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveCount(0);
     expect(await readFile(file)).toEqual(serverBytes);
   } finally {
@@ -172,13 +322,13 @@ for (const changed of [false, true]) {
         .click({ button: "right" });
       await page
         .getByRole("menuitem", {
-          name: "選択項目をTrashへ移動",
+          name: "選択項目をごみ箱へ移動",
           exact: true,
         })
         .click();
       await page
         .getByRole("button", {
-          name: "3項目をTrashへ移動する",
+          name: "3項目をごみ箱へ移動する",
           exact: true,
         })
         .click();
@@ -226,7 +376,14 @@ for (const changed of [false, true]) {
       await context.setOffline(false);
       expect(await readFile(outside, "utf8")).toBe("outside survives\n");
       if (changed) {
+        await page
+          .getByRole("button", { name: "Vault 全体を同期", exact: true })
+          .click();
         await expect(page.getByText("競合", { exact: true })).toBeVisible();
+        await page
+          .getByRole("dialog", { name: "Vault 全体の同期" })
+          .getByRole("button", { name: "閉じる", exact: true })
+          .click();
         expect(
           (await request.get(`/api/v1/files?path=${paths[1]}/new.html`)).ok(),
         ).toBe(true);
@@ -247,7 +404,7 @@ for (const changed of [false, true]) {
           .press("Enter");
         await expect(
           page.getByText(
-            "Trashへの移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてTrashへ移動できます。",
+            "ごみ箱への移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてごみ箱へ移動できます。",
             { exact: true },
           ),
         ).toBeVisible();
@@ -269,7 +426,7 @@ for (const changed of [false, true]) {
         return;
       } else {
         await expect(
-          page.getByText("3項目をTrashへ移動しました。", { exact: true }),
+          page.getByText("3項目をごみ箱へ移動しました。", { exact: true }),
         ).toBeVisible();
         const tree = await (await request.get("/api/v1/tree")).json();
         for (const target of paths)
@@ -352,13 +509,13 @@ for (const changed of [false, true]) {
         .click({ button: "right" });
       await page
         .getByRole("menuitem", {
-          name: changed ? "Trashへ移動" : "選択項目をTrashへ移動",
+          name: changed ? "ごみ箱へ移動" : "選択項目をごみ箱へ移動",
           exact: true,
         })
         .click();
       await page
         .getByRole("button", {
-          name: changed ? "Trashへ移動する" : "2項目をTrashへ移動する",
+          name: changed ? "ごみ箱へ移動する" : "2項目をごみ箱へ移動する",
           exact: true,
         })
         .click();
@@ -403,7 +560,7 @@ for (const changed of [false, true]) {
           .press("Enter");
         await expect(
           page.getByText(
-            "Trashへの移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてTrashへ移動できます。",
+            "ごみ箱への移動を停止しました。元のローカル版と取得できたサーバー版を保持しています。内容を確認してから改めてごみ箱へ移動できます。",
             { exact: true },
           ),
         ).toBeVisible();
@@ -425,7 +582,7 @@ for (const changed of [false, true]) {
           .getByRole("button", { name: "サーバー版を使用", exact: true })
           .click();
         await expect(
-          page.getByRole("heading", { name: "保存競合の解決", exact: true }),
+          page.getByRole("heading", { name: "保存競合の解消", exact: true }),
         ).toHaveCount(0);
       } else {
         for (const path of paths)
@@ -435,7 +592,7 @@ for (const changed of [false, true]) {
             )
             .toBe(404);
         await expect(
-          page.getByText("2項目をTrashへ移動しました。", { exact: true }),
+          page.getByText("2項目をごみ箱へ移動しました。", { exact: true }),
         ).toBeVisible();
         await page
           .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
@@ -477,20 +634,20 @@ for (const collision of [false, true]) {
     await context.setOffline(true);
     try {
       const explorer = page.getByRole("region", {
-        name: "Explorer",
+        name: "ファイル一覧",
         exact: true,
       });
       await explorer.focus();
       await explorer.press("Shift+F10");
       await page
-        .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+        .getByRole("menuitem", { name: "フォルダーを作成", exact: true })
         .click();
       await page
-        .getByRole("textbox", { name: "新しいディレクトリのパス" })
+        .getByRole("textbox", { name: "新しいフォルダーのパス" })
         .fill(folder);
       await page.getByRole("button", { name: "作成", exact: true }).click();
       await expect(
-        page.getByRole("dialog", { name: "ディレクトリを作成", exact: true }),
+        page.getByRole("dialog", { name: "フォルダーを作成", exact: true }),
       ).toBeHidden();
       await explorer.focus();
       await explorer.press("Shift+F10");
@@ -512,7 +669,7 @@ for (const collision of [false, true]) {
         .getByRole("treeitem", { name: /^new\.html(?:$|（)/ })
         .press("Enter");
       await page.getByRole("button", { name: "編集", exact: true }).click();
-      const editor = page.getByRole("textbox", { name: "ソースエディター" });
+      const editor = page.getByRole("textbox", { name: "本文エディター" });
       await expect(editor).toHaveAttribute("contenteditable", "true");
       await editor.fill("<p>first offline edit</p>");
       await expect(
@@ -639,7 +796,7 @@ test("erases device Vault data offline and only replicates after explicit resume
   await page.goto("/");
   await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
   await page.getByRole("button", { name: "編集", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toHaveAttribute("contenteditable", "true");
   await expect
     .poll(() =>
@@ -809,7 +966,7 @@ test("erases device Vault data offline and only replicates after explicit resume
       .press("Enter");
     await page.getByRole("button", { name: "編集", exact: true }).click();
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toContainText("server copy survives");
     await paused
       .getByRole("button", { name: "同期を再開", exact: true })
@@ -834,17 +991,17 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
   await page.goto("/");
   await expect(page.getByRole("treeitem", { name: "note.md" })).toBeVisible();
 
-  const explorerRoot = page.getByRole("region", { name: "Explorer" });
+  const explorerRoot = page.getByRole("region", { name: "ファイル一覧" });
   await explorerRoot.focus();
   await explorerRoot.press("Shift+F10");
   await page
-    .getByRole("menu", { name: "Explorer の操作" })
+    .getByRole("menu", { name: "ファイル一覧 の操作" })
     .getByRole("menuitem", { name: "ファイルを作成" })
     .click();
   await page
     .getByRole("textbox", { name: "新しいファイルのパス" })
     .fill("offline.md");
-  await page.getByRole("button", { name: "作成" }).click();
+  await page.getByRole("button", { name: "作成", exact: true }).click();
   await expect(
     page.getByRole("dialog", { name: "ファイルを作成" }),
   ).toBeHidden();
@@ -853,7 +1010,7 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
   ).toBeVisible();
   await page.getByRole("treeitem", { name: "offline.md" }).press("Enter");
   await expect(
-    page.getByRole("textbox", { name: "ソースエディター" }),
+    page.getByRole("textbox", { name: "本文エディター" }),
   ).toBeVisible();
 
   await expect
@@ -924,7 +1081,7 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
     await page.request.get("/api/v1/settings")
   ).json();
   await expect(
-    settings.getByRole("textbox", { name: "添付先ディレクトリー" }),
+    settings.getByRole("textbox", { name: "添付先フォルダー" }),
   ).toHaveValue(sharedSettings.assetDirectory);
   await page.evaluate(async () => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -973,7 +1130,7 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
   ).toBeVisible();
   await page.getByRole("treeitem", { name: "offline.md" }).press("Enter");
   await page
-    .getByRole("textbox", { name: "ソースエディター" })
+    .getByRole("textbox", { name: "本文エディター" })
     .fill("offline literal edit");
   await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
 

@@ -5,7 +5,7 @@ import { buildHtmlRunBundle, RUN_MAX_BYTES } from "./html-run-bundle";
 
 const encode = (value: string) => new TextEncoder().encode(value);
 
-describe("HTML Run snapshot", () => {
+describe("HTML実行 snapshot", () => {
   test("freezes relative CSS, classic scripts, module imports and images without fetching external URLs", async () => {
     const sources: Record<string, Uint8Array> = {
       "site/main.css": encode(
@@ -18,6 +18,8 @@ describe("HTML Run snapshot", () => {
       ),
       "site/value.js": encode('export const value = "frozen";'),
       "site/pixel.png": new Uint8Array([137, 80, 78, 71]),
+      "site/photo.heic": new Uint8Array([1, 2]),
+      "site/clip.mkv": new Uint8Array([3, 4]),
     };
     const read = vi.fn(async (path: string) => {
       if (!sources[path]) throw new Error(`missing:${path}`);
@@ -25,13 +27,15 @@ describe("HTML Run snapshot", () => {
     });
     const bundle = await buildHtmlRunBundle(
       "site/index.html",
-      '<link rel="stylesheet" href="main.css"><script src="classic.js"></script><script type="module" src="module.js"></script><img src="pixel.png"><img src="https://example.com/blocked.png">',
+      '<link rel="stylesheet" href="main.css"><script src="classic.js"></script><script type="module" src="module.js"></script><img src="pixel.png"><img src="photo.heic"><video src="clip.mkv"></video><img src="https://example.com/blocked.png">',
       read,
     );
     expect(bundle.dependencies.sort()).toEqual(Object.keys(sources).sort());
     expect(bundle.html).toContain("data:text/css;base64,");
     expect(bundle.html).toContain("data:text/javascript;base64,");
     expect(bundle.html).toContain("data:image/png;base64,");
+    expect(bundle.html).toContain("data:image/heic;base64,");
+    expect(bundle.html).toContain("data:video/x-matroska;base64,");
     expect(bundle.html).toContain('type="importmap"');
     expect(bundle.html).toContain("slate-vault:site/value.js");
     expect(bundle.html).not.toContain('src="pixel.png"');

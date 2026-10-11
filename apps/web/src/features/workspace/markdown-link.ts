@@ -26,7 +26,9 @@ function withoutMarkdownExtension(target: string): string {
   const headingAt = target.indexOf("#");
   const path = headingAt === -1 ? target : target.slice(0, headingAt);
   const heading = headingAt === -1 ? "" : target.slice(headingAt);
-  return `${path.replace(/\.md$/, "")}${heading}`;
+  const withoutExtension = path.replace(/\.md$/, "");
+  const basename = withoutExtension.split("/").at(-1) ?? "";
+  return `${!basename || basename.includes(".") || /\s$/.test(basename) ? path : withoutExtension}${heading}`;
 }
 
 function basenameLabel(target: string, vaultTarget: boolean): string {
@@ -138,12 +140,18 @@ export function applyMarkdownLinkEdit(
   const label = options.label ?? selected;
   const canUseWiki =
     options.style === "wiki" &&
+    (!options.vaultTarget || (target.split("/").at(-1) ?? "").includes(".")) &&
     wikiTargetIsSafe(target, options.vaultTarget ?? false) &&
     wikiSafe(label) &&
     (options.heading === undefined ||
       (wikiSafe(options.heading) && !/[#|]/.test(options.heading)));
+  const wikiTarget = options.vaultTarget
+    ? target.startsWith("/")
+      ? target
+      : `/${target}`
+    : withoutMarkdownExtension(target);
   const insert = canUseWiki
-    ? `[[${withoutMarkdownExtension(target)}${options.heading ? `#${options.heading}` : ""}${label ? `|${label}` : ""}]]`
+    ? `[[${wikiTarget}${options.heading ? `#${options.heading}` : ""}${label ? `|${label}` : ""}]]`
     : `[${markdownLabel(
         label || basenameLabel(target, options.vaultTarget ?? false),
       )}](${markdownDestination(

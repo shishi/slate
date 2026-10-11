@@ -9,7 +9,7 @@ if (!outageMarker) throw new Error("SLATE_E2E_OUTAGE_MARKER is required");
 
 async function openExplorer(page) {
   const button = page.getByRole("button", {
-    name: "Explorerを開く",
+    name: "ファイル一覧を開く",
     exact: true,
   });
   if (
@@ -23,15 +23,15 @@ async function openExplorer(page) {
 
 async function createMarkdown(page, path) {
   await openExplorer(page);
-  const explorer = page.getByRole("region", { name: "Explorer" });
+  const explorer = page.getByRole("region", { name: "ファイル一覧" });
   await explorer.focus();
   await explorer.press("Shift+F10");
   await page
-    .getByRole("menu", { name: "Explorer の操作" })
+    .getByRole("menu", { name: "ファイル一覧 の操作" })
     .getByRole("menuitem", { name: "ファイルを作成" })
     .click();
   await page.getByRole("textbox", { name: "新しいファイルのパス" }).fill(path);
-  await page.getByRole("button", { name: "作成" }).click();
+  await page.getByRole("button", { name: "作成", exact: true }).click();
   await expect(
     page.getByRole("dialog", { name: "ファイルを作成" }),
   ).toBeHidden();
@@ -41,7 +41,7 @@ async function createMarkdown(page, path) {
 async function openFile(page, path) {
   await openExplorer(page);
   await page.getByRole("treeitem", { name: path }).press("Enter");
-  const sourceEditor = page.getByRole("textbox", { name: "ソースエディター" });
+  const sourceEditor = page.getByRole("textbox", { name: "本文エディター" });
   if (!(await sourceEditor.isVisible())) {
     await page.getByRole("button", { name: "編集", exact: true }).click();
   }
@@ -62,7 +62,7 @@ async function expectEntryMenuKeyboard(page) {
   ).toHaveCount(0);
   await page.keyboard.press("End");
   await expect(
-    menu.getByRole("menuitem", { name: "Trashへ移動" }),
+    menu.getByRole("menuitem", { name: "ごみ箱へ移動" }),
   ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
@@ -142,7 +142,7 @@ test("completes the first usable Vault journey", async ({
   expect(createdAt).toBeDefined();
   expect(initialUpdatedAt).toBeDefined();
 
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   const webkit = browserName === "webkit";
   const selectAllKey = webkit ? "Meta+a" : "Control+a";
   await editor.press(selectAllKey);
@@ -158,7 +158,7 @@ test("completes the first usable Vault journey", async ({
   await page.reload();
   await openFile(page, "journey.md");
   await expect(
-    page.getByRole("textbox", { name: "ソースエディター" }),
+    page.getByRole("textbox", { name: "本文エディター" }),
   ).toContainText("online edit");
 
   await openExplorer(page);
@@ -200,24 +200,30 @@ test("completes the first usable Vault journey", async ({
     .click({ button: "right" });
   await page
     .getByRole("menu", { name: "copy.md の操作" })
-    .getByRole("menuitem", { name: "Trashへ移動" })
+    .getByRole("menuitem", { name: "ごみ箱へ移動" })
     .click();
-  await page.getByRole("button", { name: "Trashへ移動する" }).click();
+  await page.getByRole("button", { name: "ごみ箱へ移動する" }).click();
   await expect(page.getByRole("treeitem", { name: "copy.md" })).toHaveCount(0);
   await expect
     .poll(async () => readdir(resolve(stateRoot, "trash")))
     .toContainEqual(expect.stringMatching(/-copy\.md$/));
 
-  await page.getByRole("button", { name: "Trashを開く" }).click();
-  await expect(page.getByRole("heading", { name: "Trash" })).toBeVisible();
+  await page.getByRole("button", { name: "ごみ箱を開く" }).click();
+  await expect(page.getByRole("heading", { name: "ごみ箱" })).toBeVisible();
   await expect(
     page.getByText("copy.md", { exact: true }).first(),
   ).toBeVisible();
   await page
     .getByRole("option", { name: "copy.md copy.md", exact: true })
     .click();
+  await page
+    .getByRole("dialog", { name: "ごみ箱の内容" })
+    .getByRole("button", { name: "閉じる", exact: true })
+    .click();
   await page.getByRole("button", { name: "元の場所へ復元" }).click();
-  await expect(page.getByRole("heading", { name: "Explorer" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "ファイル一覧" }),
+  ).toBeVisible();
   await expect(page.getByRole("treeitem", { name: "copy.md" })).toBeVisible();
 
   await openExplorer(page);
@@ -226,12 +232,16 @@ test("completes the first usable Vault journey", async ({
     .click({ button: "right" });
   await page
     .getByRole("menu", { name: "copy.md の操作" })
-    .getByRole("menuitem", { name: "Trashへ移動" })
+    .getByRole("menuitem", { name: "ごみ箱へ移動" })
     .click();
-  await page.getByRole("button", { name: "Trashへ移動する" }).click();
-  await page.getByRole("button", { name: "Trashを開く" }).click();
+  await page.getByRole("button", { name: "ごみ箱へ移動する" }).click();
+  await page.getByRole("button", { name: "ごみ箱を開く" }).click();
   await page
     .getByRole("option", { name: "copy.md copy.md", exact: true })
+    .click();
+  await page
+    .getByRole("dialog", { name: "ごみ箱の内容" })
+    .getByRole("button", { name: "閉じる", exact: true })
     .click();
   await page.getByRole("button", { name: "完全に削除" }).click();
   await page.getByRole("button", { name: "完全削除を実行" }).click();
@@ -246,13 +256,13 @@ test("completes the first usable Vault journey", async ({
 
   await page.getByRole("button", { name: "プレビュー", exact: true }).click();
   await expect(
-    page.getByRole("region", { name: "Markdown Safeプレビュー" }),
+    page.getByRole("region", { name: "Markdown プレビュー" }),
   ).toBeVisible();
   await expect(page.getByRole("heading", { name: "Journey" })).toBeVisible();
 
   await openExplorer(page);
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
-  const htmlFrame = page.getByTitle("HTML Safeプレビュー");
+  const htmlFrame = page.getByTitle("HTML プレビュー");
   await expect(htmlFrame).toHaveAttribute("sandbox", "allow-same-origin");
   const htmlSource = await htmlFrame.getAttribute("srcdoc");
   expect(htmlSource).toContain("HTML Safe fixture");
@@ -268,7 +278,11 @@ test("completes the first usable Vault journey", async ({
       await context.setOffline(true);
       await page.reload();
     }
-    await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
+    await expect(
+      page
+        .locator(".app-header")
+        .getByRole("button", { name: "新しいノートを作成", exact: true }),
+    ).toBeVisible();
     await openFile(page, "renamed.md");
     await editor.press(selectAllKey);
     await page.keyboard.insertText("# Journey\n\noffline queued edit");
@@ -280,7 +294,7 @@ test("completes the first usable Vault journey", async ({
     await page.reload();
     await openFile(page, "renamed.md");
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toContainText("offline queued edit");
   } finally {
     await context.setOffline(false);
@@ -320,7 +334,11 @@ test("@webkit-only loads, persists a recovery draft, and keeps the offline shell
   page,
 }) => {
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Slate" })).toBeVisible();
+  await expect(
+    page
+      .locator(".app-header")
+      .getByRole("button", { name: "新しいノートを作成", exact: true }),
+  ).toBeVisible();
   await expectEntryMenuKeyboard(page);
   await createMarkdown(page, "webkit-draft.md");
   await openFile(page, "webkit-draft.md");
@@ -332,7 +350,9 @@ test("@webkit-only loads, persists a recovery draft, and keeps the offline shell
     const offlinePage = await context.newPage();
     await offlinePage.goto("/");
     await expect(
-      offlinePage.getByRole("heading", { name: "Slate" }),
+      offlinePage
+        .locator(".app-header")
+        .getByRole("button", { name: "新しいノートを作成", exact: true }),
     ).toBeVisible();
     await expect(
       offlinePage.evaluate(async () => {
@@ -344,7 +364,7 @@ test("@webkit-only loads, persists a recovery draft, and keeps the offline shell
     ).resolves.toBe(503);
     await openFile(offlinePage, "webkit-draft.md");
     await offlinePage
-      .getByRole("textbox", { name: "ソースエディター" })
+      .getByRole("textbox", { name: "本文エディター" })
       .fill("webkit recovery draft");
     await expect(
       offlinePage.getByText("下書き保存済み", { exact: true }),

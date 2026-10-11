@@ -21,7 +21,7 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
   await page.goto("/");
   await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
   await page.getByRole("button", { name: "編集", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toHaveAttribute("contenteditable", "true");
   let follower = await context.newPage();
   const independent = await context.newPage();
@@ -32,7 +32,7 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
       .press("Enter");
     await follower.getByRole("button", { name: "編集", exact: true }).click();
     const followerEditor = follower.getByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     await expect(followerEditor).toHaveAttribute("contenteditable", "false");
     await editor.fill("<p>owner typing</p>");
@@ -45,7 +45,7 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
       .getByRole("button", { name: "編集", exact: true })
       .click();
     await expect(
-      independent.getByRole("textbox", { name: "ソースエディター" }),
+      independent.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveAttribute("contenteditable", "true");
     await independent.close();
 
@@ -78,7 +78,7 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
       .press("Enter");
     await follower.getByRole("button", { name: "編集", exact: true }).click();
     const offlineFollowerEditor = follower.getByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     await expect(offlineFollowerEditor).toHaveAttribute(
       "contenteditable",
@@ -156,11 +156,17 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
   context,
   browser,
 }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.setViewportSize({ width: 1440, height: 400 });
   await page.goto("/");
   await page.getByRole("treeitem", { name: "note.md", exact: true }).click();
   await page.getByRole("treeitem", { name: "preview.md", exact: true }).click();
   await page.getByRole("button", { name: "note.md を固定" }).click();
+  await expect(
+    page.getByRole("button", { name: "note.md の固定を解除" }),
+  ).toHaveText("固定中");
+  await page
+    .locator(".workspace-tabs")
+    .screenshot({ path: "/tmp/slate-pinned-tabs.png" });
   await page
     .getByRole("tab", { name: "preview.md" })
     .dragTo(page.getByRole("tab", { name: "note.md" }));
@@ -180,8 +186,16 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
     page.getByRole("tablist", { name: "開いているファイル" }).getByRole("tab"),
   ).toHaveText(["preview.md", "note.md"]);
 
-  await page.getByRole("button", { name: "分割" }).click();
-  await dragSeparator(page, "Explorer幅を変更", 48);
+  await page.getByRole("button", { name: "分割表示" }).click();
+  await page.locator(".file-tree").hover();
+  await page.mouse.wheel(0, 3000);
+  await expect(
+    page.getByRole("separator", { name: "ファイル一覧幅を変更" }),
+  ).toBeInViewport({ ratio: 1 });
+  await expect(
+    page.getByRole("button", { name: "ごみ箱を開く", exact: true }),
+  ).toBeInViewport();
+  await dragSeparator(page, "ファイル一覧幅を変更", 48);
   await dragSeparator(page, "編集・プレビュー幅を変更", 72);
   await page.getByRole("button", { name: "右ペインを折りたたむ" }).click();
   await expect
@@ -225,7 +239,7 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
   });
   await page.getByRole("button", { name: "設定", exact: true }).click();
   const settings = page.getByRole("dialog", { name: "設定" });
-  await expect(settings.getByLabel("添付先ディレクトリー")).toBeEnabled();
+  await expect(settings.getByLabel("添付先フォルダー")).toBeEnabled();
   await context.setOffline(true);
   await settings.getByRole("checkbox", { name: "長い行を折り返す" }).check();
   await settings.getByRole("checkbox", { name: "行番号を表示" }).uncheck();
@@ -252,7 +266,7 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
     await expect(
       otherSettings.getByRole("checkbox", { name: "行番号を表示" }),
     ).toBeChecked();
-    await expect(otherSettings.getByLabel("添付先ディレクトリー")).toHaveValue(
+    await expect(otherSettings.getByLabel("添付先フォルダー")).toHaveValue(
       shared.assetDirectory,
     );
   } finally {
@@ -266,7 +280,7 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
     "aria-selected",
     "true",
   );
-  await expect(page.getByRole("button", { name: "分割" })).toHaveAttribute(
+  await expect(page.getByRole("button", { name: "分割表示" })).toHaveAttribute(
     "aria-pressed",
     "true",
   );
@@ -276,11 +290,20 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
   await expect(
     page.getByRole("button", { name: "note.md の固定を解除" }),
   ).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "note.md の固定を解除" }).click();
+  await expect(
+    page.getByRole("button", { name: "note.md を固定" }),
+  ).toHaveAttribute("aria-pressed", "false");
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "note.md を固定" }),
+  ).toHaveAttribute("aria-pressed", "false");
 
   await page.setViewportSize({ width: 390, height: 844 });
   const recent = page.getByRole("combobox", { name: "最近開いたファイル" });
   await expect(recent).toBeVisible();
   await expect(recent.locator("option")).toHaveText(["preview.md", "note.md"]);
+  await expect(page.locator(".editor-toolbar strong")).toHaveText("preview.md");
   await recent.selectOption({ label: "note.md" });
   await expect(page.locator(".editor-toolbar strong")).toHaveText(/note\.md$/);
   await expect(recent.locator("option:checked")).toHaveText("note.md");

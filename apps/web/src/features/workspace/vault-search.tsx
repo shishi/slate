@@ -7,6 +7,7 @@ import {
   type SearchOptions,
   type SearchResponse,
 } from "../../../../../shared/vault-search";
+import { Icon } from "../../ui/icon";
 import { ja } from "../../ui/ja";
 import {
   type HistoryDocument,
@@ -246,7 +247,19 @@ export function VaultSearch({
         else onClose();
       }}
     >
-      <h2 id="vault-search-title">{ja.search.title}</h2>
+      <header className="dialog-heading">
+        <h2 id="vault-search-title">{ja.search.title}</h2>
+        <button
+          className="icon-button"
+          aria-label={ja.common.close}
+          title={ja.common.close}
+          type="button"
+          disabled={replacing}
+          onClick={onClose}
+        >
+          <Icon name="close" />
+        </button>
+      </header>
       <label>
         {ja.search.query}
         <input
@@ -259,38 +272,43 @@ export function VaultSearch({
           }}
         />
       </label>
-      <label>
-        <input
-          type="checkbox"
-          checked={regex}
-          disabled={replacing}
-          onChange={(event) => {
-            onRegexChange(event.currentTarget.checked);
-            setPreview(null);
-          }}
-        />
-        {ja.search.regex}
-      </label>
-      <label>
-        <input
-          type="checkbox"
-          checked={currentOnly}
-          disabled={!currentPath || replacing}
-          onChange={(event) => {
-            onCurrentFileOnlyChange(event.currentTarget.checked);
-            setPreview(null);
-          }}
-        />
-        {ja.search.currentFileOnly}
-      </label>
-      {regex ? (
-        <p>{ja.search.regexHelp}</p>
-      ) : (
-        <>
-          <p>{ja.search.textHelp}</p>
-          <p>{ja.search.filtersHelp}</p>
-        </>
-      )}
+      <div className="search-options">
+        <label>
+          <input
+            type="checkbox"
+            checked={regex}
+            disabled={replacing}
+            onChange={(event) => {
+              onRegexChange(event.currentTarget.checked);
+              setPreview(null);
+            }}
+          />
+          {ja.search.regex}
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={currentOnly}
+            disabled={!currentPath || replacing}
+            onChange={(event) => {
+              onCurrentFileOnlyChange(event.currentTarget.checked);
+              setPreview(null);
+            }}
+          />
+          {ja.search.currentFileOnly}
+        </label>
+      </div>
+      <details className="search-help">
+        <summary>{ja.search.help}</summary>
+        {regex ? (
+          <p>{ja.search.regexHelp}</p>
+        ) : (
+          <>
+            <p>{ja.search.textHelp}</p>
+            <p>{ja.search.filtersHelp}</p>
+          </>
+        )}
+      </details>
       {regex &&
       (currentOnly
         ? currentDocument?.content !== undefined && onReplace
@@ -493,9 +511,6 @@ export function VaultSearch({
           </li>
         ))}
       </ol>
-      <button type="button" disabled={replacing} onClick={onClose}>
-        {ja.common.close}
-      </button>
     </dialog>
   );
 }

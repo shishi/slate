@@ -28,7 +28,7 @@ for (const restoreAsCopy of [false, true]) {
       .getByRole("treeitem", { name: path, exact: true })
       .press("Enter");
     await page.getByRole("button", { name: "編集", exact: true }).click();
-    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
     await expect
       .poll(() =>
         page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
@@ -159,7 +159,7 @@ for (const restoreAsCopy of [false, true]) {
     await uploaded;
     try {
       await expect(
-        page.getByRole("textbox", { name: "ソースエディター" }),
+        page.getByRole("textbox", { name: "本文エディター" }),
       ).toHaveAttribute("contenteditable", "false");
     } finally {
       releaseResponse();
@@ -188,11 +188,11 @@ for (const restoreAsCopy of [false, true]) {
       page.getByText("サーバーでは削除されています", { exact: true }),
     ).toHaveCount(0);
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveText(latest);
     const afterRestore = "<p>editing after restoration</p>";
     await page
-      .getByRole("textbox", { name: "ソースエディター" })
+      .getByRole("textbox", { name: "本文エディター" })
       .fill(afterRestore);
     await expect
       .poll(
@@ -206,7 +206,7 @@ for (const restoreAsCopy of [false, true]) {
       .toBe(afterRestore);
     await page.reload();
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveText(afterRestore);
     await expect(
       page.getByText("サーバーでは削除されています", { exact: true }),
@@ -259,7 +259,7 @@ test("deleted edits can be discarded offline after confirmation without changing
     )
     .toBe(true);
   await page.context().setOffline(true);
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await editor.fill(local);
   await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
   expect(
@@ -331,7 +331,7 @@ test("deleted edits can be discarded offline after confirmation without changing
     0,
   );
   await expect(
-    page.getByRole("textbox", { name: "ソースエディター" }),
+    page.getByRole("textbox", { name: "本文エディター" }),
   ).toHaveText(original);
   await expect(
     page.getByRole("tab", { name: otherPath, exact: true }),
@@ -350,7 +350,7 @@ test("deleted edits can be discarded offline after confirmation without changing
   await page.reload();
   await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
   await expect(
-    page.getByRole("textbox", { name: "ソースエディター" }),
+    page.getByRole("textbox", { name: "本文エディター" }),
   ).toHaveText(server);
   await expect(
     page.getByText("サーバーでは削除されています", { exact: true }),
@@ -401,9 +401,9 @@ test("independent device edits merge through newer typing and local Undo while o
         .press("Enter");
       await device.getByRole("button", { name: "編集", exact: true }).click();
     }
-    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
     const secondEditor = second.getByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     await secondEditor.fill(remote);
     await expect.poll(async () => (await read()).content).toBe(remote);
@@ -461,26 +461,32 @@ test("independent device edits merge through newer typing and local Undo while o
     await expect(editor.locator(".cm-line")).toHaveText(combined.split("\n"));
     await expect.poll(async () => (await read()).content).toBe(combined);
     const file = await read();
-    const replica = await page.evaluate(async (entryPath) => {
-      const opening = indexedDB.open("slate");
-      const database = await new Promise<IDBDatabase>((resolve, reject) => {
-        opening.onsuccess = () => resolve(opening.result);
-        opening.onerror = () => reject(opening.error);
-      });
-      const request = database
-        .transaction("replica")
-        .objectStore("replica")
-        .get(entryPath);
-      const record = await new Promise<{ revision: string }>(
-        (resolve, reject) => {
-          request.onsuccess = () => resolve(request.result);
-          request.onerror = () => reject(request.error);
-        },
-      );
-      database.close();
-      return record;
-    }, path);
-    expect(replica.revision).toBe(file.revision);
+    const readReplica = () =>
+      page.evaluate(async (entryPath) => {
+        const opening = indexedDB.open("slate");
+        const database = await new Promise<IDBDatabase>((resolve, reject) => {
+          opening.onsuccess = () => resolve(opening.result);
+          opening.onerror = () => reject(opening.error);
+        });
+        const request = database
+          .transaction("replica")
+          .objectStore("replica")
+          .get(entryPath);
+        const record = await new Promise<{ revision: string }>(
+          (resolve, reject) => {
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          },
+        );
+        database.close();
+        return record;
+      }, path);
+    await expect
+      .poll(async () => (await readReplica()).revision)
+      .toBe(file.revision);
+    await expect(
+      page.getByRole("status").filter({ hasText: "同期済み" }),
+    ).toBeVisible();
     await editor.press("ControlOrMeta+z");
     await expect(editor.locator(".cm-line")).toHaveText(
       mergedContent.split("\n"),

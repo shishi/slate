@@ -11,6 +11,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import "../../test/setup";
+import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { FileTree, type FileTreeOperation } from "./file-tree";
 
 const entries = [
@@ -32,6 +33,156 @@ afterEach(() => {
 });
 
 describe("FileTree", () => {
+  test("registers selection commands with current targets and the existing operation routes", () => {
+    const onCommandsChange = vi.fn<(commands: WorkspaceCommand[]) => void>();
+    const onOperation = vi.fn();
+    const props = {
+      entries,
+      selectedPath: "notes/day.md",
+      showHidden: false,
+      onOpen: () => undefined,
+      onOperation,
+      onCommandsChange,
+      clipboard: { kind: "copy" as const, sourcePaths: ["readme.md"] },
+    };
+    const { rerender } = render(<FileTree {...props} />);
+    const commands = () => onCommandsChange.mock.lastCall?.[0] ?? [];
+    const command = (id: string) => {
+      const found = commands().find((item) => item.id === `files:${id}`);
+      if (!found) throw new Error(`Missing command: files:${id}`);
+      return found;
+    };
+    const singleOperations: [string, FileTreeOperation][] = [
+      ["create-directory", { kind: "create_directory", parentPath: "notes" }],
+      ["upload", { kind: "upload", parentPath: "notes" }],
+      ["move", { kind: "move", sourcePath: "notes/day.md" }],
+      ["duplicate", { kind: "duplicate", sourcePath: "notes/day.md" }],
+      ["cut", { kind: "cut", sourcePaths: ["notes/day.md"] }],
+      ["copy", { kind: "copy", sourcePaths: ["notes/day.md"] }],
+      ["paste", { kind: "paste", parentPath: "notes" }],
+      ["copy-path", { kind: "copy_path", path: "notes/day.md" }],
+      ["copy-link", { kind: "copy_internal_link", path: "notes/day.md" }],
+      ["download", { kind: "download", path: "notes/day.md" }],
+      ["trash", { kind: "trash", path: "notes/day.md" }],
+    ];
+    for (const [id, operation] of singleOperations) {
+      expect(command(id).disabled).toBeFalsy();
+      expect(command(id).detail).toContain("notes");
+      act(() => command(id).run());
+      expect(onOperation).toHaveBeenLastCalledWith(operation);
+    }
+    const ids = commands().map(({ id }) => id);
+    expect(new Set(ids).size).toBe(ids.length);
+    const callbackCount = onCommandsChange.mock.calls.length;
+    const replacementOperation = vi.fn();
+    rerender(<FileTree {...props} onOperation={replacementOperation} />);
+    expect(onCommandsChange).toHaveBeenCalledTimes(callbackCount);
+    act(() => command("copy").run());
+    expect(replacementOperation).toHaveBeenCalledWith({
+      kind: "copy",
+      sourcePaths: ["notes/day.md"],
+    });
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "notes" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "readme.md" }), {
+      ctrlKey: true,
+    });
+    expect(commands().map(({ id }) => id)).toEqual(ids);
+    expect(command("trash").detail).toContain("3項目");
+    for (const [id, operation] of [
+      ["move", { kind: "batch_move", sourcePaths: ["notes", "readme.md"] }],
+      ["cut", { kind: "cut", sourcePaths: ["notes", "readme.md"] }],
+      ["copy", { kind: "copy", sourcePaths: ["notes", "readme.md"] }],
+      ["download", { kind: "batch_download", paths: ["notes", "readme.md"] }],
+      ["trash", { kind: "batch_trash", paths: ["notes", "readme.md"] }],
+    ] as const) {
+      act(() => command(id).run());
+      expect(replacementOperation).toHaveBeenLastCalledWith(operation);
+    }
+    for (const id of [
+      "duplicate",
+      "copy-path",
+      "copy-link",
+      "create-directory",
+      "upload",
+      "paste",
+    ]) {
+      expect(command(id).disabled).toBe(true);
+    }
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "readme.md" }), {
+      ctrlKey: true,
+    });
+    act(() => command("download").run());
+    expect(replacementOperation).toHaveBeenLastCalledWith({
+      kind: "batch_download",
+      paths: ["notes"],
+    });
+    expect(command("copy-link").disabled).toBe(true);
+  });
+
+  test("registers Explorer controls and disables commands without a selected target", async () => {
+    const onCommandsChange = vi.fn<(commands: WorkspaceCommand[]) => void>();
+    const onOperation = vi.fn();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={onOperation}
+        onCommandsChange={onCommandsChange}
+      />,
+    );
+    const command = (id: string) => {
+      const found = onCommandsChange.mock.lastCall?.[0].find(
+        (item) => item.id === `files:${id}`,
+      );
+      if (!found) throw new Error(`Missing command: files:${id}`);
+      return found;
+    };
+    for (const id of [
+      "move",
+      "duplicate",
+      "cut",
+      "copy",
+      "copy-path",
+      "copy-link",
+      "download",
+      "trash",
+      "paste",
+    ]) {
+      expect(command(id).disabled).toBe(true);
+      act(() => command(id).run());
+    }
+    expect(onOperation).not.toHaveBeenCalled();
+    act(() => command("create-directory").run());
+    expect(onOperation).toHaveBeenLastCalledWith({
+      kind: "create_directory",
+      parentPath: "",
+    });
+    act(() => command("toggle-folders").run());
+    expect(screen.getByRole("treeitem", { name: "notes" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(command("toggle-folders").label).toBe("すべてのフォルダーを開く");
+    act(() => command("toggle-selection").run());
+    expect(
+      screen.getByRole("button", { name: "複数選択を終了" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    act(() => command("toggle-hidden").run());
+    expect(screen.getByRole("treeitem", { name: ".obsidian" })).toBeVisible();
+    act(() => command("sort").run());
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "並べ替え" })).toHaveFocus(),
+    );
+  });
+
   test("renders a hierarchical semantic tree and reveals hidden entries on request", async () => {
     const user = userEvent.setup();
     render(
@@ -44,7 +195,7 @@ describe("FileTree", () => {
       />,
     );
 
-    expect(screen.getByRole("tree", { name: "ファイル" })).toBeVisible();
+    expect(screen.getByRole("tree", { name: "ファイル一覧" })).toBeVisible();
     expect(screen.getByRole("treeitem", { name: "notes" })).toHaveAttribute(
       "aria-expanded",
       "true",
@@ -57,7 +208,7 @@ describe("FileTree", () => {
     expect(screen.queryByRole("treeitem", { name: ".obsidian" })).toBeNull();
 
     await user.click(
-      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
+      screen.getByRole("button", { name: "隠しファイルを表示" }),
     );
 
     expect(screen.getByRole("treeitem", { name: ".obsidian" })).toBeVisible();
@@ -119,7 +270,7 @@ describe("FileTree", () => {
       actions.getByRole("menuitem", { name: "選択項目をダウンロード" }),
     ).toBeVisible();
     await user.click(
-      actions.getByRole("menuitem", { name: "選択項目をTrashへ移動" }),
+      actions.getByRole("menuitem", { name: "選択項目をごみ箱へ移動" }),
     );
 
     expect(operations).toEqual([
@@ -178,7 +329,7 @@ describe("FileTree", () => {
     await user.keyboard("{Shift>}{F10}{/Shift}");
     const actions = within(screen.getByRole("menu", { name: "2項目 の操作" }));
     await user.click(
-      actions.getByRole("menuitem", { name: "選択項目をTrashへ移動" }),
+      actions.getByRole("menuitem", { name: "選択項目をごみ箱へ移動" }),
     );
 
     expect(operations).toEqual([
@@ -204,13 +355,13 @@ describe("FileTree", () => {
     fireEvent.click(readme, { ctrlKey: true });
 
     await user.click(
-      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
+      screen.getByRole("button", { name: "隠しファイルを表示" }),
     );
     fireEvent.contextMenu(readme);
     const actions = within(
       screen.getByRole("menu", { name: "readme.md の操作" }),
     );
-    await user.click(actions.getByRole("menuitem", { name: "Trashへ移動" }));
+    await user.click(actions.getByRole("menuitem", { name: "ごみ箱へ移動" }));
 
     expect(operations).toEqual([{ kind: "trash", path: "readme.md" }]);
   });
@@ -425,13 +576,17 @@ describe("FileTree", () => {
     fireEvent.contextMenu(notes);
     const actions = within(screen.getByRole("menu", { name: "2項目 の操作" }));
 
-    expect(
-      actions.queryByRole("menuitem", { name: "選択項目をダウンロード" }),
-    ).toBeNull();
     await user.click(
-      actions.getByRole("menuitem", { name: "選択項目をTrashへ移動" }),
+      actions.getByRole("menuitem", { name: "選択項目をダウンロード" }),
     );
-    expect(operations).toEqual([{ kind: "batch_trash", paths: ["notes"] }]);
+    fireEvent.contextMenu(notes);
+    await user.click(
+      screen.getByRole("menuitem", { name: "選択項目をごみ箱へ移動" }),
+    );
+    expect(operations).toEqual([
+      { kind: "batch_download", paths: ["notes"] },
+      { kind: "batch_trash", paths: ["notes"] },
+    ]);
   });
 
   test("opens file actions only from its context menu without creation actions", async () => {
@@ -455,13 +610,13 @@ describe("FileTree", () => {
       actions.queryByRole("menuitem", { name: "ファイルを作成" }),
     ).toBeNull();
     expect(
-      actions.queryByRole("menuitem", { name: "ディレクトリを作成" }),
+      actions.queryByRole("menuitem", { name: "フォルダーを作成" }),
     ).toBeNull();
     expect(
       actions.getByRole("menuitem", { name: "名前変更・移動" }),
     ).toBeVisible();
     expect(actions.getByRole("menuitem", { name: "複製" })).toBeVisible();
-    await user.click(actions.getByRole("menuitem", { name: "Trashへ移動" }));
+    await user.click(actions.getByRole("menuitem", { name: "ごみ箱へ移動" }));
 
     expect(operations).toEqual([{ kind: "trash", path: "notes/day.md" }]);
     expect(screen.queryByRole("menu", { name: "day.md の操作" })).toBeNull();
@@ -524,9 +679,9 @@ describe("FileTree", () => {
     );
     expect(operations).toEqual([{ kind: "create_file", parentPath: "notes" }]);
 
-    fireEvent.contextMenu(screen.getByRole("region", { name: "Explorer" }));
+    fireEvent.contextMenu(screen.getByRole("region", { name: "ファイル一覧" }));
     const rootActions = within(
-      screen.getByRole("menu", { name: "Explorer の操作" }),
+      screen.getByRole("menu", { name: "ファイル一覧 の操作" }),
     );
     expect(rootActions.getAllByRole("menuitem")).toHaveLength(3);
     await user.click(
@@ -537,13 +692,13 @@ describe("FileTree", () => {
       { kind: "upload", parentPath: "" },
     ]);
 
-    fireEvent.contextMenu(screen.getByRole("region", { name: "Explorer" }));
+    fireEvent.contextMenu(screen.getByRole("region", { name: "ファイル一覧" }));
     const reopenedRootActions = within(
-      screen.getByRole("menu", { name: "Explorer の操作" }),
+      screen.getByRole("menu", { name: "ファイル一覧 の操作" }),
     );
     await user.click(
       reopenedRootActions.getByRole("menuitem", {
-        name: "ディレクトリを作成",
+        name: "フォルダーを作成",
       }),
     );
     expect(operations).toEqual([
@@ -612,6 +767,11 @@ describe("FileTree", () => {
       { kind: "copy", sourcePaths: ["notes/day.md"] },
       { kind: "paste", parentPath: "notes" },
     ]);
+    const explorer = screen.getByRole("region", { name: "ファイル一覧" });
+    explorer.focus();
+    fireEvent.keyDown(explorer, { ctrlKey: true, key: "v" });
+    expect(operations.at(-1)).toEqual({ kind: "paste", parentPath: "" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
   test("opens Explorer root actions from the keyboard context-menu shortcut", () => {
@@ -625,13 +785,13 @@ describe("FileTree", () => {
       />,
     );
 
-    const explorer = screen.getByRole("region", { name: "Explorer" });
+    const explorer = screen.getByRole("region", { name: "ファイル一覧" });
     expect(explorer).toHaveAttribute("tabindex", "0");
     explorer.focus();
     fireEvent.keyDown(explorer, { key: "F10", shiftKey: true });
 
     const actions = within(
-      screen.getByRole("menu", { name: "Explorer の操作" }),
+      screen.getByRole("menu", { name: "ファイル一覧 の操作" }),
     );
     expect(
       actions.getByRole("menuitem", { name: "ファイルを作成" }),
@@ -743,7 +903,7 @@ describe("FileTree", () => {
     const move = actions.getByRole("menuitem", {
       name: "名前変更・移動",
     });
-    const trash = actions.getByRole("menuitem", { name: "Trashへ移動" });
+    const trash = actions.getByRole("menuitem", { name: "ごみ箱へ移動" });
     expect(move).toHaveFocus();
 
     await user.keyboard("{ArrowDown}");
@@ -784,18 +944,19 @@ describe("FileTree", () => {
       screen.getByRole("menu", { name: "readme.md の操作" }),
     );
     await user.click(
-      readmeActions.getByRole("menuitem", { name: "Trashへ移動" }),
+      readmeActions.getByRole("menuitem", { name: "ごみ箱へ移動" }),
     );
 
     expect(operations).toEqual([{ kind: "trash", path: "readme.md" }]);
   });
 
-  test("distinguishes duplicate basenames by their parent paths", () => {
+  test("shows only basenames for duplicate files while keeping accessible paths", () => {
     render(
       <FileTree
         entries={[
           ...entries,
           { path: "archive", type: "directory", hidden: false },
+          { path: "day.md", type: "file", hidden: false, size: 7 },
           {
             path: "archive/day.md",
             type: "file",
@@ -812,10 +973,13 @@ describe("FileTree", () => {
 
     expect(
       screen.getByRole("treeitem", { name: "day.md（notes/day.md）" }),
-    ).toHaveTextContent("day.md（notes）");
+    ).toHaveTextContent(/^day\.md$/);
     expect(
       screen.getByRole("treeitem", { name: "day.md（archive/day.md）" }),
-    ).toHaveTextContent("day.md（archive）");
+    ).toHaveTextContent(/^day\.md$/);
+    expect(
+      screen.getByRole("treeitem", { name: "day.md（day.md）" }),
+    ).toHaveTextContent(/^day\.md$/);
   });
 
   test("uses one roving tab stop and conventional visible-tree navigation", async () => {
@@ -946,7 +1110,7 @@ describe("FileTree", () => {
     fireEvent.dragStart(screen.getByRole("treeitem", { name: "day.md" }), {
       dataTransfer,
     });
-    const explorer = screen.getByRole("region", { name: "Explorer" });
+    const explorer = screen.getByRole("region", { name: "ファイル一覧" });
     fireEvent.dragOver(explorer, { dataTransfer });
     fireEvent.drop(explorer, { dataTransfer });
 
@@ -1067,6 +1231,77 @@ describe("FileTree", () => {
     }
   });
 
+  test("toggles all folders including descendants and persists their expansion", async () => {
+    const user = userEvent.setup();
+    const props = {
+      entries: [
+        ...entries,
+        { path: "notes/nested", type: "directory" as const, hidden: false },
+        { path: "notes/nested/deep.md", type: "file" as const, hidden: false },
+      ],
+      selectedPath: "notes/nested/deep.md",
+      showHidden: false,
+      onOpen: vi.fn(),
+      onOperation: vi.fn(),
+    };
+    const first = render(<FileTree {...props} />);
+    await user.click(screen.getByRole("treeitem", { name: "notes" }));
+    await user.click(
+      screen.getByRole("button", { name: "すべてのフォルダーを開く" }),
+    );
+    expect(screen.getByRole("treeitem", { name: "deep.md" })).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "すべてのフォルダーを閉じる" }),
+    );
+    expect(screen.queryByRole("treeitem", { name: "deep.md" })).toBeNull();
+    expect(screen.getByRole("treeitem", { name: "notes" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    first.unmount();
+    render(<FileTree {...props} />);
+    expect(
+      screen.getByRole("button", { name: "すべてのフォルダーを開く" }),
+    ).toBeEnabled();
+    await user.click(screen.getByRole("treeitem", { name: "notes" }));
+    expect(screen.getByRole("treeitem", { name: "nested" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "隠しファイルを表示" }),
+    );
+    expect(screen.getByRole("treeitem", { name: ".obsidian" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "すべてのフォルダーを閉じる" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "すべてのフォルダーを開く" }),
+    );
+    expect(screen.getByRole("treeitem", { name: "deep.md" })).toBeVisible();
+    expect(screen.getByRole("treeitem", { name: "app.json" })).toBeVisible();
+    expect(props.onOpen).not.toHaveBeenCalled();
+    expect(props.onOperation).not.toHaveBeenCalled();
+  });
+
+  test("disables the all-folders toggle when no folders exist", () => {
+    render(
+      <FileTree
+        entries={[]}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={() => undefined}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "すべてのフォルダーを開く" }),
+    ).toBeDisabled();
+  });
+
   test("persists hidden visibility and directory expansion on this device", async () => {
     const user = userEvent.setup();
     const first = render(
@@ -1080,7 +1315,7 @@ describe("FileTree", () => {
     );
 
     await user.click(
-      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
+      screen.getByRole("button", { name: "隠しファイルを表示" }),
     );
     await user.click(screen.getByRole("treeitem", { name: "notes" }));
     first.unmount();
@@ -1096,8 +1331,8 @@ describe("FileTree", () => {
     );
 
     expect(
-      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
-    ).not.toBeChecked();
+      screen.getByRole("button", { name: "隠しファイルを表示" }),
+    ).toHaveAttribute("aria-pressed", "false");
     expect(screen.queryByRole("treeitem", { name: ".obsidian" })).toBeNull();
     expect(screen.getByRole("treeitem", { name: "notes" })).toHaveAttribute(
       "aria-expanded",

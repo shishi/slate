@@ -55,13 +55,15 @@ for (const collision of [false, true]) {
     );
     await context.setOffline(true);
     try {
-      await page.getByLabel("Explorerへファイルをアップロード").setInputFiles(
-        names.map((name, index) => ({
-          name,
-          mimeType: "application/octet-stream",
-          buffer: bytes[index] as Buffer,
-        })),
-      );
+      await page
+        .getByLabel("ファイル一覧へファイルをアップロード")
+        .setInputFiles(
+          names.map((name, index) => ({
+            name,
+            mimeType: "application/octet-stream",
+            buffer: bytes[index] as Buffer,
+          })),
+        );
       await expect(
         page.getByText(
           "2件のファイルを端末に保持しました。再接続後にアップロードします。",
@@ -243,11 +245,11 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
       .getByRole("menu", { name: "2項目 の操作" })
       .getByRole("menuitem", { name: "選択項目をコピー", exact: true })
       .click();
-    const explorer = page.getByRole("region", { name: "Explorer" });
+    const explorer = page.getByRole("region", { name: "ファイル一覧" });
     await explorer.focus();
     await explorer.press("Shift+F10");
     await page
-      .getByRole("menu", { name: "Explorer の操作" })
+      .getByRole("menu", { name: "ファイル一覧 の操作" })
       .getByRole("menuitem", { name: "貼り付け", exact: true })
       .click();
     for (const path of copiedPaths)
@@ -341,18 +343,18 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
   });
   await source.press("Enter");
   await page.getByRole("button", { name: "編集", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toContainText("元の本文");
   await context.setOffline(true);
   try {
-    const explorer = page.getByRole("region", { name: "Explorer" });
+    const explorer = page.getByRole("region", { name: "ファイル一覧" });
     await explorer.focus();
     await explorer.press("Shift+F10");
     await page
-      .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+      .getByRole("menuitem", { name: "フォルダーを作成", exact: true })
       .click();
     await page
-      .getByRole("textbox", { name: "新しいディレクトリのパス" })
+      .getByRole("textbox", { name: "新しいフォルダーのパス" })
       .fill("offline-text-folder");
     await page.getByRole("button", { name: "作成", exact: true }).click();
     const folder = page.getByRole("treeitem", {
@@ -388,19 +390,21 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
       .getByRole("treeitem", { name: "offline-text-folder", exact: true })
       .click({ button: "right" });
     await page
-      .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+      .getByRole("menuitem", { name: "ごみ箱へ移動", exact: true })
       .click();
     await page
-      .getByRole("button", { name: "Trashへ移動する", exact: true })
+      .getByRole("button", { name: "ごみ箱へ移動する", exact: true })
       .click();
-    await expect(page.getByText(/元に戻せる操作: Trashへの移動/)).toBeVisible();
+    await expect(
+      page.getByText(/元に戻せる操作: ごみ箱への移動/),
+    ).toBeVisible();
     await page.reload();
     await expect(
       page.getByRole("treeitem", { name: "offline-text-copy.md", exact: true }),
     ).toHaveCount(0);
     await context.setOffline(false);
     await expect(
-      page.getByText("Trashへ移動しました。", { exact: true }),
+      page.getByText("ごみ箱へ移動しました。", { exact: true }),
     ).toBeVisible();
     await page
       .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
@@ -450,10 +454,10 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
 test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
   await page.goto("/");
 
-  const explorer = page.getByRole("region", { name: "Explorer" });
+  const explorer = page.getByRole("region", { name: "ファイル一覧" });
   await explorer.focus();
   await explorer.press("Shift+F10");
-  const rootMenu = page.getByRole("menu", { name: "Explorer の操作" });
+  const rootMenu = page.getByRole("menu", { name: "ファイル一覧 の操作" });
   const chooserPromise = page.waitForEvent("filechooser");
   await rootMenu
     .getByRole("menuitem", { name: "ファイルをアップロード" })
@@ -619,11 +623,11 @@ for (const collision of [false, true]) {
         .getByRole("menuitem", { name: "選択項目をコピー", exact: true })
         .click();
       const paste = async () => {
-        const explorer = page.getByRole("region", { name: "Explorer" });
+        const explorer = page.getByRole("region", { name: "ファイル一覧" });
         await explorer.focus();
         await explorer.press("Shift+F10");
         await page
-          .getByRole("menu", { name: "Explorer の操作" })
+          .getByRole("menu", { name: "ファイル一覧 の操作" })
           .getByRole("menuitem", { name: "貼り付け", exact: true })
           .click();
         await expect(

@@ -10,7 +10,7 @@ import {
   type TextFormat,
 } from "../../../../shared/text-codec";
 import { mergeText } from "../../../../shared/text-merge";
-import { NetworkError } from "../api/client";
+import { ApiError, NetworkError } from "../api/client";
 import { DOCUMENT_EDIT_LOCK_PREFIX } from "../features/workspace/document-ownership";
 import {
   type BrowserMutationGate,
@@ -35,6 +35,7 @@ import type { LocalVault } from "../storage/local-vault";
 
 export type RemoteEntry = {
   path: string;
+  unavailable?: true;
   kind: ReplicaRecord["kind"];
   revision: string;
   size: number;
@@ -165,6 +166,7 @@ export type SyncState = {
     | "idle"
     | "syncing"
     | "synced"
+    | "partial"
     | "offline"
     | "conflict"
     | "quota_error"
@@ -173,13 +175,14 @@ export type SyncState = {
   persistentStorage: boolean | null;
   pendingCount: number;
   conflicts: ConflictRecord[];
+  unavailablePaths?: string[];
 };
 
 export type SyncEngineOptions = {
   database: SlateDatabase;
   vault: LocalVault;
   transport: SyncTransport;
-  requestPersistence?: () => Promise<boolean>;
+  readPersistence?: () => Promise<boolean>;
   mutationGate?: BrowserMutationGate;
 };
 
@@ -195,6 +198,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const synchronizationLockName = "slate-browser-sync";
 const MAX_SYNCHRONIZATION_PASSES = 4;
+const MAX_REPLICA_REFRESH_RETRIES = 2;
 let synchronizationFallbackTail: Promise<void> = Promise.resolve();
 
 type SynchronizationGate = {
@@ -448,7 +452,7 @@ async function mutationEpoch(database: SlateDatabase): Promise<number> {
   return typeof record?.value === "number" ? record.value : 0;
 }
 
-function isSameReplica(
+function isSameReplicaVersion(
   left: ReplicaRecord | undefined,
   right: ReplicaRecord | undefined,
 ): boolean {
@@ -457,12 +461,9 @@ function isSameReplica(
     left.path === right.path &&
     left.kind === right.kind &&
     left.revision === right.revision &&
-    left.size === right.size &&
     left.synced === right.synced &&
-    left.lastAccessed === right.lastAccessed &&
     left.onlineOnly === right.onlineOnly &&
-    left.entryType === right.entryType &&
-    left.hidden === right.hidden
+    left.entryType === right.entryType
   );
 }
 
@@ -613,13 +614,14 @@ export class SyncEngine {
   readonly #database: SlateDatabase;
   readonly #vault: LocalVault;
   readonly #transport: SyncTransport;
-  readonly #requestPersistence: () => Promise<boolean>;
+  readonly #readPersistence: () => Promise<boolean>;
   readonly #mutationGate: BrowserMutationGate;
   readonly #synchronizationGate: SynchronizationGate;
   readonly #listeners = new Set<(state: SyncState) => void>();
   #moveRecoveryBlocked = false;
   #offlineMoveReconciler?: (localOnly: boolean) => Promise<void>;
   #synchronizing: Promise<void> | null = null;
+  #refreshing: Promise<void> | null = null;
   #synchronizationRequested = false;
   #stopped = false;
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
@@ -636,14 +638,14 @@ export class SyncEngine {
     database,
     vault,
     transport,
-    requestPersistence = async () =>
-      (await navigator.storage.persist()) === true,
+    readPersistence = async () =>
+      (await navigator.storage.persisted()) === true,
     mutationGate = createBrowserMutationGate(),
   }: SyncEngineOptions) {
     this.#database = database;
     this.#vault = vault;
     this.#transport = transport;
-    this.#requestPersistence = requestPersistence;
+    this.#readPersistence = readPersistence;
     this.#mutationGate = mutationGate;
     this.#synchronizationGate = createSynchronizationGate();
   }
@@ -678,11 +680,15 @@ export class SyncEngine {
     } catch {
       // A native estimate is optional; the local replica remains readable.
     }
-    return {
-      estimate,
-      persistentStorage: this.#state.persistentStorage,
-      onlineOnlyFiles,
-    };
+    let persistentStorage = this.#state.persistentStorage;
+    try {
+      if (typeof navigator !== "undefined" && navigator.storage?.persisted) {
+        persistentStorage = await navigator.storage.persisted();
+      }
+    } catch {
+      persistentStorage = null;
+    }
+    return { estimate, persistentStorage, onlineOnlyFiles };
   }
 
   subscribe(listener: (state: SyncState) => void): () => void {
@@ -692,10 +698,15 @@ export class SyncEngine {
   }
 
   async initialize(): Promise<void> {
+    await this.initializeLocal();
+    await this.refresh();
+  }
+
+  async initializeLocal(): Promise<void> {
     await this.#offlineMoveReconciler?.(true);
     let persistentStorage = false;
     try {
-      persistentStorage = await this.#requestPersistence();
+      persistentStorage = await this.#readPersistence();
     } catch {
       persistentStorage = false;
     }
@@ -709,7 +720,6 @@ export class SyncEngine {
     const pending = (await this.#database.getAll("pendingOperations")).sort(
       byCreatedAt,
     );
-    const drafts = await this.#database.getAll("drafts");
     const offlineMoves = (await this.#database.getAll("moveIntents")).filter(
       (intent) => intent.offline,
     );
@@ -785,13 +795,35 @@ export class SyncEngine {
         : undefined,
       status: conflicts.length > 0 ? "conflict" : "idle",
     });
+    await this.#mutationGate.runExclusive(() => this.#recoverDrafts([]));
+  }
+
+  refresh(): Promise<void> {
+    if (this.#stopped) return Promise.resolve();
+    if (this.#refreshing) return this.#refreshing;
+    const running = this.#refreshReplica();
+    this.#refreshing = running;
+    const clear = () => {
+      if (this.#refreshing === running) this.#refreshing = null;
+    };
+    void running.then(clear, clear);
+    return running;
+  }
+
+  async #refreshReplica(retries = 0): Promise<void> {
+    const pending = await this.#database.getAll("pendingOperations");
+    const drafts = await this.#database.getAll("drafts");
+    const conflicts = await this.#database.getAll("conflicts");
+    const offlineMoves = (await this.#database.getAll("moveIntents")).filter(
+      (intent) => intent.offline,
+    );
 
     let remoteEntries: RemoteEntry[] = [];
     try {
       const roots = conflicts.flatMap(
         (conflict) => conflict.trash?.roots?.map((root) => root.path) ?? [],
       );
-      remoteEntries = await this.#initialReplica(
+      const fetched = await this.#initialReplica(
         new Set([
           ...pending.flatMap(
             (operation) =>
@@ -821,7 +853,16 @@ export class SyncEngine {
           ),
         ]),
       );
+      if (fetched === null) {
+        if (retries < MAX_REPLICA_REFRESH_RETRIES && !this.#stopped)
+          return this.#refreshReplica(retries + 1);
+        throw new Error("replica_changed_during_refresh");
+      }
+      remoteEntries = fetched;
       this.#update({
+        unavailablePaths: fetched
+          .filter((entry) => entry.unavailable)
+          .map((entry) => entry.path),
         status:
           conflicts.length > 0
             ? "conflict"
@@ -847,6 +888,7 @@ export class SyncEngine {
 
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
     if (this.#stopped) throw new Error("sync_stopped");
+    const editing = this.#editingOperation;
     const operationId = input.operationId ?? crypto.randomUUID();
     const pending = await this.#database.getAll("pendingOperations");
     const createdAt =
@@ -896,6 +938,33 @@ export class SyncEngine {
         ...claim.payload,
         path: claim.effectivePath,
       };
+      if (
+        operation.autoMerge === false &&
+        !operation.baseRevision.startsWith("local-create:") &&
+        editing?.path === operation.path &&
+        editing.baseRevision === operation.baseRevision
+      ) {
+        const preceding = await this.#database.get(
+          "pendingOperations",
+          editing.operationId,
+        );
+        if (isSameOperationIdentity(editing, preceding)) {
+          operation.baseRevision = `local-create:${editing.operationId}:${encodeURIComponent(operation.path)}`;
+        } else {
+          const confirmed = this.#state.confirmedSave;
+          if (confirmed?.operationId === editing.operationId) {
+            const content = mergeText(
+              editing.content,
+              operation.content,
+              confirmed.content,
+            );
+            if (content !== null) {
+              operation.resolvedBaseRevision = confirmed.revision;
+              operation.resolvedContent = content;
+            }
+          }
+        }
+      }
       for (const intent of await this.#database.getAll("moveIntents")) {
         if (!intent.offline?.applied) continue;
         const mapping = intent.mappings.find(
@@ -1118,6 +1187,7 @@ export class SyncEngine {
     this.#stopped = true;
     this.#synchronizationRequested = false;
     await this.#synchronizing;
+    await this.#refreshing;
   }
 
   async operationOutcome(
@@ -1236,7 +1306,6 @@ export class SyncEngine {
     if (!content || (await sha256Digest(content)) !== outcome.contentDigest)
       return;
     if (this.#editingOperation !== operation) return;
-    this.#editingOperation = null;
     this.#update({
       confirmedSave: {
         operationId: operation.operationId,
@@ -1628,9 +1697,17 @@ export class SyncEngine {
             if (item.replica.entryType === "file")
               await this.#vault.remove(item.path);
           const transaction = this.#database.transaction(
-            ["pendingOperations", "replica"],
+            ["pendingOperations", "replica", "settings"],
             "readwrite",
           );
+          if (removed.length > 0) {
+            const settings = transaction.objectStore("settings");
+            const epoch = await settings.get("mutationEpoch");
+            await settings.put({
+              key: "mutationEpoch",
+              value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+            });
+          }
           for (const item of removed)
             await transaction.objectStore("replica").delete(item.path);
           await transaction
@@ -2638,7 +2715,18 @@ export class SyncEngine {
     return evicted;
   }
 
-  async #initialReplica(protectedPaths: Set<string>): Promise<RemoteEntry[]> {
+  async #initialReplica(
+    protectedPaths: Set<string>,
+  ): Promise<RemoteEntry[] | null> {
+    const before = await this.#mutationGate.runExclusive(async () => ({
+      epoch: await mutationEpoch(this.#database),
+      replicas: new Map(
+        (await this.#database.getAll("replica")).map((entry) => [
+          entry.path,
+          entry,
+        ]),
+      ),
+    }));
     const entries = await this.#transport.listEntries();
     entries.sort(
       (left, right) =>
@@ -2646,24 +2734,58 @@ export class SyncEngine {
         left.path.localeCompare(right.path),
     );
     for (const entry of entries) {
+      if (this.#stopped) break;
+      if (entry.unavailable) continue;
       if (protectedPaths.has(entry.path)) continue;
       const snapshot = await this.#mutationGate.runExclusive(async () => ({
         epoch: await mutationEpoch(this.#database),
         replica: await this.#database.get("replica", entry.path),
       }));
-      const content =
-        entry.kind === "metadata"
-          ? undefined
-          : bytes(await this.#transport.readEntry(entry));
+      const original = before.replicas.get(entry.path);
+      if (snapshot.epoch !== before.epoch) return null;
+      if (
+        snapshot.replica?.kind !== "metadata" &&
+        !isSameReplicaVersion(original, snapshot.replica)
+      )
+        continue;
+      let content: Uint8Array | undefined;
+      try {
+        content =
+          entry.kind === "metadata"
+            ? undefined
+            : bytes(await this.#transport.readEntry(entry));
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        entry.unavailable = true;
+        continue;
+      }
       await this.#mutationGate.runExclusive(async () => {
         const currentEpoch = await mutationEpoch(this.#database);
         const currentReplica = await this.#database.get("replica", entry.path);
         if (
+          this.#stopped ||
           currentEpoch !== snapshot.epoch ||
-          !isSameReplica(currentReplica, snapshot.replica)
+          !isSameReplicaVersion(currentReplica, snapshot.replica)
         ) {
           return;
         }
+        if (
+          (await this.#database.get("drafts", entry.path)) ||
+          (await this.#database.get(
+            "settings",
+            `mutationClaim:draft:${encodeURIComponent(entry.path)}`,
+          )) ||
+          (await this.#database.getAll("pendingOperations")).some((operation) =>
+            (
+              operation.trash?.items ??
+              operation.upload?.files ?? [operation]
+            ).some((file) => file.path === entry.path),
+          ) ||
+          (await this.#database.getAll("conflicts")).some(
+            (conflict) => conflict.path === entry.path,
+          )
+        )
+          return;
         if (content) {
           try {
             await this.#vault.write(entry.path, content);
@@ -2695,6 +2817,7 @@ export class SyncEngine {
           onlineOnly: false,
         });
       });
+      if ((await mutationEpoch(this.#database)) !== before.epoch) return null;
     }
     return entries;
   }
@@ -2893,6 +3016,8 @@ export class SyncEngine {
 
   #update(patch: Partial<SyncState>): void {
     this.#state = { ...this.#state, ...patch };
+    if (this.#state.status === "synced" && this.#state.unavailablePaths?.length)
+      this.#state.status = "partial";
     for (const listener of this.#listeners) listener(this.state);
   }
 }

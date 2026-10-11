@@ -3,7 +3,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
+import { indexDocumentLinks } from "../../../../../shared/document-references";
 import { applyMarkdownEdit } from "../workspace/markdown-editing";
+import { applyMarkdownLinkEdit } from "../workspace/markdown-link";
 import { markdownOutline } from "./document-outline";
 import { resizeMarkdownImage } from "./markdown-image-size";
 import { MarkdownPreview, markdownSanitizeSchema } from "./markdown-preview";
@@ -24,6 +26,158 @@ type ResourceLoader = {
   attributeValues?: readonly string[];
   parentTagName?: string;
 };
+
+test("keeps empty table cells in their columns while hiding comments", () => {
+  const source = [
+    "| | 素の Windows 11 で保証されるか | |",
+    "| --- | --- | --- |",
+    "| `powershell.exe` | **される** | |",
+    "| `winget` | | 登録待ち |",
+    "| | | |",
+    "| %%hidden%% | 内容 | |",
+  ].join("\n");
+
+  render(<MarkdownPreview path="winget.md" source={source} />);
+
+  const table = screen.getByRole("table") as HTMLTableElement;
+  expect(
+    Array.from(table.rows, (row) =>
+      Array.from(row.cells, (cell) => cell.textContent),
+    ),
+  ).toEqual([
+    ["", "素の Windows 11 で保証されるか", ""],
+    ["powershell.exe", "される", ""],
+    ["winget", "", "登録待ち"],
+    ["", "", ""],
+    ["", "内容", ""],
+  ]);
+});
+
+test("renders malformed relative link fragments as inert text without crashing", () => {
+  const onOpenVaultFile = vi.fn();
+  render(
+    <MarkdownPreview
+      path="note.md"
+      source={'<a href="other.md#%ZZ">broken</a>'}
+      onOpenVaultFile={onOpenVaultFile}
+    />,
+  );
+  const link = screen.getByText("broken");
+  expect(link).not.toHaveAttribute("href");
+  fireEvent.click(link);
+  expect(onOpenVaultFile).not.toHaveBeenCalled();
+});
+
+test.each(["note", "note.md"])(
+  "keeps the explicitly inserted Vault file %s identical in preview and reference analysis",
+  (target) => {
+    const documentPath = "folder/current.md";
+    const availablePaths = ["note", "note.md", "folder/note", "folder/note.md"];
+    const edit = applyMarkdownLinkEdit(
+      "",
+      { from: 0, to: 0 },
+      { style: "wiki", documentPath, target, vaultTarget: true },
+    );
+    const source = edit?.changes[0]?.insert ?? "";
+    const onOpenVaultFile = vi.fn();
+    render(
+      <MarkdownPreview
+        path={documentPath}
+        source={source}
+        availablePaths={availablePaths}
+        onOpenVaultFile={onOpenVaultFile}
+      />,
+    );
+    fireEvent.click(screen.getByRole("link"));
+    expect(onOpenVaultFile).toHaveBeenCalledWith(target);
+    expect(
+      indexDocumentLinks(
+        [{ kind: "markdown", path: documentPath, source }],
+        new Set(availablePaths),
+      ),
+    ).toMatchObject([{ targetPath: target }]);
+  },
+);
+
+test("renders all selected paragraphs within the inserted callout", () => {
+  const source = "first paragraph\n\nsecond paragraph";
+  const edit = applyMarkdownEdit(
+    source,
+    { from: 0, to: source.length },
+    "callout",
+  );
+  const { container } = render(
+    <MarkdownPreview path="note.md" source={edit.changes[0].insert} />,
+  );
+  const callout = container.querySelector(".obsidian-callout");
+  expect(callout).toContainElement(screen.getByText("first paragraph"));
+  expect(callout).toContainElement(screen.getByText("second paragraph"));
+});
+
+test.each([
+  {
+    path: "current.md",
+    rawTarget: "note",
+    availablePaths: ["note", "note.md"],
+    expected: "note",
+  },
+  {
+    path: "folder/current.md",
+    rawTarget: "note",
+    availablePaths: ["note", "note.md"],
+    expected: null,
+  },
+  {
+    path: "current.md",
+    rawTarget: "note",
+    availablePaths: ["note.markdown"],
+    expected: "note.markdown",
+  },
+  {
+    path: "current.md",
+    rawTarget: "note.part",
+    availablePaths: ["note.part.md"],
+    expected: "note.part.md",
+  },
+  {
+    path: "current.md",
+    rawTarget: "note",
+    availablePaths: ["note.md", "note.markdown"],
+    expected: null,
+  },
+  {
+    path: "current.md",
+    rawTarget: "note",
+    availablePaths: ["a/note.md", "b/note.md", "note.markdown"],
+    expected: "note.markdown",
+  },
+])(
+  "matches shared Wiki resolution for $rawTarget from $path among $availablePaths",
+  ({ path, rawTarget, availablePaths, expected }) => {
+    const source = `[[${rawTarget}]]`;
+    const onOpenVaultFile = vi.fn();
+    render(
+      <MarkdownPreview
+        path={path}
+        source={source}
+        availablePaths={availablePaths}
+        onOpenVaultFile={onOpenVaultFile}
+      />,
+    );
+    if (expected) {
+      fireEvent.click(screen.getByRole("link"));
+      expect(onOpenVaultFile).toHaveBeenCalledWith(expected);
+    } else {
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    }
+    expect(
+      indexDocumentLinks(
+        [{ kind: "markdown", path, source }],
+        new Set(availablePaths),
+      ).map((link) => link.targetPath ?? null),
+    ).toEqual([expected]);
+  },
+);
 
 const browserResourceLoaders: readonly ResourceLoader[] = [
   {
@@ -812,6 +966,21 @@ describe("MarkdownPreview", () => {
     ]);
   });
 
+  test("opens copied root-relative links from a nested note", () => {
+    const onOpenVaultFile = vi.fn();
+    render(
+      <MarkdownPreview
+        path="folder/current.md"
+        availablePaths={["note.md", "folder/note.md", "A#B.md"]}
+        source="[[/note]] [A#B](/A%23B.md)"
+        onOpenVaultFile={onOpenVaultFile}
+      />,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "note" }));
+    fireEvent.click(screen.getByRole("link", { name: "A#B" }));
+    expect(onOpenVaultFile.mock.calls).toEqual([["note.md"], ["A#B.md"]]);
+  });
+
   test("removes navigation from Vault-relative links that escape or encode traversal", () => {
     render(
       <MarkdownPreview
@@ -962,7 +1131,7 @@ describe("MarkdownPreview", () => {
     );
 
     expect(
-      screen.getByRole("region", { name: "Markdown Safeプレビュー" }),
+      screen.getByRole("region", { name: "Markdown プレビュー" }),
     ).toBeVisible();
     expect(screen.getByRole("heading", { name: "見出し" })).toBeVisible();
     expect(screen.getByText("安全な強調").tagName).toBe("STRONG");
@@ -1236,4 +1405,64 @@ describe("MarkdownPreview", () => {
     }
     expect(source).toBe(original);
   });
+});
+
+test("renders a saved link card with its external OGP image", () => {
+  render(
+    <MarkdownPreview
+      path="note.md"
+      source={
+        '<a class="slate-link-card" href="https://example.com/article"><img class="slate-link-card-image" src="https://example.com/cover.png" alt="" /><span><strong>記事のタイトル</strong><span>記事の説明</span><em>Example</em></span></a>'
+      }
+    />,
+  );
+  const card = screen.getByRole("link", { name: /記事のタイトル/ });
+  expect(card).toHaveClass("slate-link-card");
+  expect(card.querySelector("img")).toHaveAttribute(
+    "src",
+    "https://example.com/cover.png",
+  );
+  expect(card.querySelector("img")).toHaveAttribute(
+    "referrerpolicy",
+    "no-referrer",
+  );
+  expect(card).toHaveTextContent("記事の説明");
+});
+
+test("selects embeds by MIME type and exposes image failures with a download", () => {
+  const { container } = render(
+    <MarkdownPreview
+      path="note.md"
+      source={
+        "![[photo.heic|320]]\n\n![[photo.heif|Holiday]]\n\n![[scan.tiff]]\n\n![[clip.mkv]]\n\n![[sound.weba]]\n\n![[unknown.bin]]"
+      }
+      onChangeSource={vi.fn()}
+    />,
+  );
+  const image = screen.getByRole("img", { name: "photo.heic" });
+  expect(image).toHaveStyle({ width: "320px" });
+  expect(screen.getByRole("img", { name: "Holiday" })).toHaveAttribute(
+    "src",
+    "/api/v1/content?path=photo.heif",
+  );
+  expect(screen.getByRole("img", { name: "scan.tiff" })).toBeVisible();
+  expect(container.querySelector("video")).toHaveAttribute(
+    "src",
+    "/api/v1/content?path=clip.mkv",
+  );
+  expect(container.querySelector("audio")).toHaveAttribute(
+    "src",
+    "/api/v1/content?path=sound.weba",
+  );
+  expect(screen.getByRole("link", { name: "unknown.bin" })).toBeVisible();
+  fireEvent.error(image);
+  expect(screen.getByRole("alert")).toHaveTextContent("画像を表示できません");
+  expect(
+    screen
+      .getAllByRole("link", { name: "ダウンロード" })
+      .some(
+        (link) =>
+          link.getAttribute("href") === "/api/v1/content?path=photo.heic",
+      ),
+  ).toBe(true);
 });

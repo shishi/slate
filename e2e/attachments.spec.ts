@@ -39,7 +39,7 @@ for (const collision of [false, true]) {
       .getByRole("treeitem", { name: note, exact: true })
       .press("Enter");
     await page.getByRole("button", { name: "編集", exact: true }).click();
-    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
     await expect
       .poll(() =>
         page.evaluate(() => navigator.serviceWorker.controller !== null),
@@ -213,7 +213,7 @@ test("attaches OS shared files offline and preserves bytes after consuming the i
       .getByRole("button", { name: "この文書の末尾に添付" })
       .click({ timeout: 2000 });
     await expect(inbox).toHaveCount(0);
-    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
     await expect(editor).toContainText(`_assets/${name}`);
     await page.reload();
     await expect(editor).toContainText(`_assets/${name}`);
@@ -304,7 +304,7 @@ test("receives shared files, retains them offline and retries failed attachments
   await expect(inbox).not.toContainText("shared-first.txt");
   await expect(inbox).toContainText("shared-second.bin");
   await expect(inbox).toContainText("添付できなかったファイルは保持しています");
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toContainText(
     "[shared-first.txt](_assets/shared-first.txt)",
   );
@@ -341,7 +341,7 @@ test("receives shared files, retains them offline and retries failed attachments
   await expect(inbox).toHaveCount(0);
   await expect(otherInbox).toHaveCount(0);
   await expect(
-    other.getByRole("textbox", { name: "ソースエディター" }),
+    other.getByRole("textbox", { name: "本文エディター" }),
   ).not.toContainText("shared-second.bin");
   await other.close();
   await expect(editor).toContainText(
@@ -361,28 +361,28 @@ test("uses shared nested attachment settings for picker, drop, and paste while r
   try {
     await page.getByRole("button", { name: "設定", exact: true }).click();
     const settings = page.getByRole("dialog", { name: "設定" });
-    await expect(settings.getByLabel("添付先ディレクトリー")).toHaveValue(
+    await expect(settings.getByLabel("添付先フォルダー")).toHaveValue(
       "_assets",
     );
-    await settings
-      .getByLabel("添付先ディレクトリー")
-      .fill("media/picker-assets");
+    await settings.getByLabel("添付先フォルダー").fill("media/picker-assets");
     await settings.getByRole("button", { name: "保存", exact: true }).click();
     await expect(settings.getByText("設定を保存しました。")).toBeVisible();
     await settings.getByRole("button", { name: "閉じる", exact: true }).click();
     await page.reload();
     await page.getByRole("button", { name: "設定", exact: true }).click();
-    await expect(settings.getByLabel("添付先ディレクトリー")).toHaveValue(
+    await expect(settings.getByLabel("添付先フォルダー")).toHaveValue(
       "media/picker-assets",
     );
-    await expect(settings.getByLabel("添付先ディレクトリー")).toBeFocused();
-    await settings.getByLabel("添付先ディレクトリー").press("Escape");
+    await expect(
+      settings.getByRole("button", { name: "閉じる", exact: true }),
+    ).toBeFocused();
+    await settings.getByLabel("添付先フォルダー").press("Escape");
     await expect(settings).not.toBeVisible();
     await expect(
       page.getByRole("button", { name: "設定", exact: true }),
     ).toBeFocused();
     await page.getByRole("treeitem", { name: "attachment.md" }).press("Enter");
-    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
     await page.getByLabel("添付ファイルを選択").setInputFiles({
       name: "configured-picker.txt",
       mimeType: "text/plain",
@@ -479,7 +479,7 @@ test("uploads arbitrary attachments, previews an image, and opens an attached PD
   await expect(
     page.getByRole("treeitem", { name: "draft.swp_" }),
   ).toBeVisible();
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toContainText(
     "![uploaded image.png](_assets/uploaded%20image.png)",
   );

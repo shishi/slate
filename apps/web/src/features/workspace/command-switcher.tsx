@@ -19,6 +19,8 @@ export type SwitcherItem = {
   disabled?: boolean;
 };
 
+export type WorkspaceCommand = SwitcherItem & { run: () => void };
+
 function normalized(value: string): string {
   return value.normalize("NFKC").toLocaleLowerCase("ja-JP");
 }

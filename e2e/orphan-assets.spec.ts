@@ -6,10 +6,10 @@ test("reviews a full-size orphan image before moving it to Trash", async ({
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/");
 
-  const orphanTab = page.getByRole("tab", { name: /^未参照アセット \d+$/ });
+  const orphanTab = page.getByRole("tab", { name: /^未参照ファイル \d+$/ });
   await expect(orphanTab).toBeVisible({ timeout: 10_000 });
   await orphanTab.click();
-  const pane = page.getByRole("region", { name: "未参照アセット" });
+  const pane = page.getByRole("region", { name: "未参照ファイル" });
   const orphan = pane.getByRole("listitem").filter({
     has: page.getByRole("button", {
       name: "_assets/orphan.png を開く",
@@ -31,15 +31,32 @@ test("reviews a full-size orphan image before moving it to Trash", async ({
     .toEqual({ height: 360, width: 640 });
 
   await pane
-    .getByRole("button", { name: "_assets/orphan.png をTrashへ移動" })
+    .getByRole("button", { name: "_assets/orphan.png をごみ箱へ移動" })
     .click();
   await expect(
-    page.getByText("_assets/orphan.png を物理削除せず Trash へ移動します。"),
+    page.getByText("_assets/orphan.png を物理削除せず ごみ箱 へ移動します。"),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Trashへ移動する" }).click();
+  await page.getByRole("button", { name: "ごみ箱へ移動する" }).click();
 
   await expect(orphan).toHaveCount(0);
   await expect(page.getByRole("treeitem", { name: "orphan.png" })).toHaveCount(
     0,
   );
+  await page.getByRole("button", { name: "ごみ箱を開く", exact: true }).click();
+  const trash = page.getByRole("region", { name: "ごみ箱", exact: true });
+  await trash
+    .getByRole("option")
+    .filter({ hasText: "_assets/orphan.png" })
+    .click();
+  const preview = page.getByRole("dialog", { name: "ごみ箱の内容" });
+  const trashedImage = preview.getByRole("img", { name: "_assets/orphan.png" });
+  await expect(trashedImage).toBeVisible();
+  await expect
+    .poll(() =>
+      trashedImage.evaluate(
+        (element: HTMLImageElement) => element.naturalWidth,
+      ),
+    )
+    .toBe(640);
+  await preview.screenshot({ path: "/tmp/slate-trash-image.png" });
 });

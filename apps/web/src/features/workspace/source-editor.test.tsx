@@ -6,6 +6,7 @@ import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -14,7 +15,216 @@ import {
 } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import "../../test/setup";
+import type { WorkspaceCommand } from "./command-switcher";
 import { SourceEditor } from "./source-editor";
+
+test("registers editor commands for the editable context and clears them on unmount", () => {
+  const onCommandsChange = vi.fn<(commands: WorkspaceCommand[]) => void>();
+  const props = {
+    value: "text",
+    onChange: vi.fn(),
+    onBlur: vi.fn(),
+    onCommandsChange,
+    onAttachFiles: vi.fn().mockResolvedValue("attachment"),
+  };
+  const { rerender, unmount } = render(
+    <SourceEditor {...props} language="markdown" readOnly={false} />,
+  );
+  const ids = () => onCommandsChange.mock.lastCall?.[0].map(({ id }) => id);
+  expect(ids()).toEqual(
+    expect.arrayContaining([
+      "editor:bold",
+      "editor:italic",
+      "editor:heading-1",
+      "editor:heading-2",
+      "editor:heading-3",
+      "editor:heading-4",
+      "editor:heading-5",
+      "editor:heading-6",
+      "editor:blockquote",
+      "editor:bullet-list",
+      "editor:ordered-list",
+      "editor:task-list",
+      "editor:strikethrough",
+      "editor:highlight",
+      "editor:inline-code",
+      "editor:inline-math",
+      "editor:callout",
+      "editor:footnote",
+      "editor:code-block",
+      "editor:math-block",
+      "editor:mermaid",
+      "editor:insert-table",
+      "editor:format-table",
+      "editor:table-row-before",
+      "editor:table-row-after",
+      "editor:table-row-delete",
+      "editor:table-row-up",
+      "editor:table-row-down",
+      "editor:table-column-before",
+      "editor:table-column-after",
+      "editor:table-column-delete",
+      "editor:table-column-left",
+      "editor:table-column-right",
+      "editor:table-align-left",
+      "editor:table-align-center",
+      "editor:table-align-right",
+      "editor:insert-link",
+      "editor:paste-title-link",
+      "editor:paste-link-card",
+      "editor:undo",
+      "editor:redo",
+      "editor:attach-files",
+    ]),
+  );
+  expect(ids()).toHaveLength(42);
+  const registrations = onCommandsChange.mock.calls.length;
+  rerender(
+    <SourceEditor
+      {...props}
+      value="changed"
+      language="markdown"
+      readOnly={false}
+    />,
+  );
+  expect(onCommandsChange).toHaveBeenCalledTimes(registrations);
+  rerender(<SourceEditor {...props} language="html" readOnly={false} />);
+  expect(ids()).toEqual(["editor:undo", "editor:redo", "editor:attach-files"]);
+  rerender(
+    <SourceEditor
+      {...props}
+      onAttachFiles={undefined}
+      language="html"
+      readOnly={false}
+    />,
+  );
+  expect(ids()).toEqual(["editor:undo", "editor:redo"]);
+  rerender(<SourceEditor {...props} language="markdown" readOnly />);
+  expect(ids()).toEqual([]);
+  rerender(<SourceEditor {...props} language="markdown" readOnly={false} />);
+  expect(ids()).toHaveLength(42);
+  unmount();
+  expect(ids()).toEqual([]);
+});
+
+test("runs palette formatting, history, dialogs and attachment selection after focus leaves the editor", () => {
+  let commands: WorkspaceCommand[] = [];
+  render(
+    <SourceEditor
+      value="text"
+      language="markdown"
+      readOnly={false}
+      onChange={vi.fn()}
+      onBlur={vi.fn()}
+      onAttachFiles={vi.fn()}
+      onCommandsChange={(next) => {
+        commands = next;
+      }}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  const run = (id: string) =>
+    act(() => commands.find((command) => command.id === `editor:${id}`)?.run());
+  view.dispatch({ selection: { anchor: 0, head: 4 } });
+  screen.getByRole("button", { name: "添付" }).focus();
+  run("bold");
+  expect(view.state.doc.toString()).toBe("**text**");
+  run("undo");
+  expect(view.state.doc.toString()).toBe("text");
+  run("redo");
+  expect(view.state.doc.toString()).toBe("**text**");
+  run("insert-link");
+  expect(screen.getByRole("dialog", { name: "リンクを挿入" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+  run("insert-table");
+  expect(screen.getByRole("dialog", { name: "表を挿入" })).toBeVisible();
+  const click = vi.spyOn(screen.getByLabelText("添付ファイルを選択"), "click");
+  run("attach-files");
+  expect(click).toHaveBeenCalledOnce();
+});
+
+test.each(["title", "card"] as const)(
+  "pastes a %s link from the palette without overwriting edits during clipboard or metadata reads",
+  async (kind) => {
+    let commands: WorkspaceCommand[] = [];
+    let resolveClipboard!: (text: string) => void;
+    let resolveMetadata!: (metadata: { title: string }) => void;
+    const readText = vi.fn().mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveClipboard = resolve;
+        }),
+    );
+    const metadata = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ title: string }>((resolve) => {
+          resolveMetadata = resolve;
+        }),
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText },
+    });
+    render(
+      <SourceEditor
+        value="text"
+        language="markdown"
+        readOnly={false}
+        onChange={vi.fn()}
+        onBlur={vi.fn()}
+        onReadLinkMetadata={metadata}
+        onCommandsChange={(next) => {
+          commands = next;
+        }}
+      />,
+    );
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    const run = () =>
+      act(() =>
+        commands
+          .find(
+            ({ id }) =>
+              id ===
+              `editor:paste-${kind === "title" ? "title-link" : "link-card"}`,
+          )
+          ?.run(),
+      );
+    view.dispatch({ selection: { anchor: 0, head: 4 } });
+    screen.getByRole("button", { name: "太字" }).focus();
+    run();
+    expect(readText).toHaveBeenCalledOnce();
+    await act(async () => resolveClipboard("https://example.com/"));
+    expect(view.state.doc.toString()).toBe("https://example.com/");
+    await act(async () => resolveMetadata({ title: "Example" }));
+    expect(view.state.doc.toString()).toContain(
+      kind === "title"
+        ? "[Example](https://example.com/)"
+        : 'class="slate-link-card"',
+    );
+    view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+    run();
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "clipboard edit" },
+    });
+    await act(async () => resolveClipboard("https://example.com/"));
+    expect(view.state.doc.toString()).toBe("clipboard edit");
+    expect(metadata).toHaveBeenCalledOnce();
+    view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+    run();
+    await act(async () => resolveClipboard("https://example.com/"));
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "metadata edit" },
+    });
+    await act(async () => resolveMetadata({ title: "Late title" }));
+    expect(view.state.doc.toString()).toBe("metadata edit");
+  },
+);
 
 function relativeLuminance(color: string): number {
   const channels = color
@@ -42,7 +252,7 @@ test("completes native HTML tags alongside Markdown-specific completions", async
     />,
   );
   const view = EditorView.findFromDOM(
-    screen.getByRole("textbox", { name: "ソースエディター" }),
+    screen.getByRole("textbox", { name: "本文エディター" }),
   );
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({ selection: { anchor: 3 } });
@@ -85,7 +295,7 @@ test.each([
     />,
   );
   const view = EditorView.findFromDOM(
-    screen.getByRole("textbox", { name: "ソースエディター" }),
+    screen.getByRole("textbox", { name: "本文エディター" }),
   );
   if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -101,7 +311,7 @@ test("reconfigures display settings without replacing the editor or losing Undo"
     onBlur: vi.fn(),
   };
   const rendered = render(<SourceEditor {...props} />);
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({
@@ -172,7 +382,7 @@ test("maps the selection through a minimal canonical replacement without adding 
   };
   const viewResult = render(<SourceEditor {...props} value={initial} />);
   const view = EditorView.findFromDOM(
-    screen.getByRole("textbox", { name: "ソースエディター" }),
+    screen.getByRole("textbox", { name: "本文エディター" }),
   );
   if (!view) throw new Error("CodeMirror EditorView was not created");
   const bodyOffset = initial.indexOf("body") + 2;
@@ -197,7 +407,7 @@ test("applies Markdown toolbar commands as one undoable editor transaction", () 
       value="hello"
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({ selection: EditorSelection.range(0, 5) });
@@ -226,7 +436,7 @@ test("exposes Markdown helpers and runs formatting shortcuts only for Markdown",
       value="text"
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({ selection: EditorSelection.range(0, 4) });
@@ -260,7 +470,7 @@ test("exposes Markdown helpers and runs formatting shortcuts only for Markdown",
       value="<p>text</p>"
     />,
   );
-  const htmlEditor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const htmlEditor = screen.getByRole("textbox", { name: "本文エディター" });
   const htmlView = EditorView.findFromDOM(htmlEditor);
   if (!htmlView) throw new Error("CodeMirror EditorView was not created");
   htmlView.dispatch({ selection: EditorSelection.range(0, 3) });
@@ -275,7 +485,7 @@ test.each([
   ["x", true, "~~text~~"],
   ["h", true, "==text=="],
 ] as const)(
-  "runs the Ctrl%s Markdown formatting shortcut",
+  "runs the %s Markdown formatting shortcut",
   (key, shiftKey, expected) => {
     render(
       <SourceEditor
@@ -286,12 +496,17 @@ test.each([
         value="text"
       />,
     );
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({ selection: EditorSelection.range(0, 4) });
 
-    fireEvent.keyDown(editor, { ctrlKey: true, key, shiftKey });
+    fireEvent.keyDown(editor, {
+      ctrlKey: !shiftKey,
+      altKey: shiftKey,
+      key,
+      shiftKey,
+    });
 
     expect(view.state.doc.toString()).toBe(expected);
   },
@@ -308,7 +523,7 @@ test("runs a selected Markdown block helper through the editor history", () => {
       value=""
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -336,7 +551,7 @@ test("inserts a Callout with an in-range editable selection", () => {
       value=""
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -363,11 +578,16 @@ test("inserts a Markdown table with chosen dimensions from its dedicated shortcu
       value=""
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
 
-  fireEvent.keyDown(editor, { ctrlKey: true, key: "t", shiftKey: true });
+  fireEvent.keyDown(editor, {
+    altKey: true,
+    key: "M",
+    code: "KeyM",
+    shiftKey: true,
+  });
 
   const dialog = screen.getByRole("dialog", { name: "表を挿入" });
   fireEvent.change(
@@ -416,7 +636,7 @@ test("navigates table cells with Tab and Shift-Tab and creates a row after its l
       value={source}
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({ selection: EditorSelection.cursor(source.indexOf("A")) });
@@ -440,6 +660,203 @@ test("navigates table cells with Tab and Shift-Tab and creates a row after its l
   expect(selected()).toBe("");
 });
 
+test.each([
+  ["input.type", "aaaaa", "aaaaa", "-----"],
+  ["input.paste", "aa bbb", "aa bbb", "------"],
+  ["delete.backward", "a", "a  ", "---"],
+])(
+  "automatically aligns table cells after %s and preserves the cursor and Undo",
+  (event, value, cell, separator) => {
+    const source =
+      "| A   | B   | C   | D   | E   |\n| --- | --- | --- | --- | --- |\n| abc | aa  |     |     |     |";
+    const onChange = vi.fn();
+    render(
+      <SourceEditor
+        language="markdown"
+        onBlur={vi.fn()}
+        onChange={onChange}
+        readOnly={false}
+        value={source}
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    const from = source.indexOf("abc");
+    view.dispatch({ selection: { anchor: from } });
+    view.dispatch({
+      changes: { from, to: from + 3, insert: value },
+      selection: { anchor: from + value.length },
+      userEvent: event,
+    });
+    const expected = `| A${" ".repeat(separator.length - 1)} | B   | C   | D   | E   |\n| ${separator} | --- | --- | --- | --- |\n| ${cell} | aa  |     |     |     |`;
+    expect(view.state.doc.toString()).toBe(expected);
+    expect(view.state.selection.main.anchor).toBe(
+      expected.indexOf(value, expected.lastIndexOf("\n")) + value.length,
+    );
+    expect(onChange).toHaveBeenLastCalledWith(expected);
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe(source);
+  },
+);
+
+test.each(["", "\n"])(
+  "aligns a pasted table with suffix %j and leaves the cursor after the paste",
+  (suffix) => {
+    render(
+      <SourceEditor
+        language="markdown"
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        readOnly={false}
+        value=""
+      />,
+    );
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    const insert = `| A | B |\n| --- | --- |\n| aaaaa | aa |${suffix}`;
+    view.dispatch({
+      changes: { from: 0, insert },
+      selection: { anchor: insert.length },
+      userEvent: "input.paste",
+    });
+    const expected = `| A     | B   |\n| ----- | --- |\n| aaaaa | aa  |${suffix}`;
+    expect(view.state.doc.toString()).toBe(expected);
+    expect(view.state.selection.main.head).toBe(expected.length);
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe("");
+  },
+);
+
+test("aligns Japanese table input after composition ends without disrupting composition", async () => {
+  const source = "| A   | B   |\n| --- | --- |\n| abc | aa  |";
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={source}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  const from = source.indexOf("abc");
+  view.dispatch({ selection: { anchor: from } });
+  fireEvent.compositionStart(editor);
+  view.dispatch({
+    changes: { from, to: from + 3, insert: "っっっっ" },
+    selection: { anchor: from + 4 },
+    userEvent: "input.type.compose",
+  });
+  expect(view.state.doc.toString()).toBe(source.replace("abc", "っっっっ"));
+  fireEvent.compositionEnd(editor);
+  const expected = "| A        | B   |\n| -------- | --- |\n| っっっっ | aa  |";
+  await waitFor(() => expect(view.state.doc.toString()).toBe(expected));
+  expect(view.state.selection.main.anchor).toBe(
+    expected.indexOf("っっっっ") + 4,
+  );
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe(source);
+});
+
+test("aligns a table when EditContext composition ends after enabling editing", async () => {
+  const source = "| A   | B   |\n| --- | --- |\n| abc | aa  |";
+  const props = {
+    language: "markdown" as const,
+    onBlur: vi.fn(),
+    onChange: vi.fn(),
+    value: source,
+  };
+  const result = render(<SourceEditor {...props} readOnly />);
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  const context = new EventTarget();
+  Object.defineProperty(view.contentDOM, "editContext", { value: context });
+  result.rerender(<SourceEditor {...props} readOnly={false} />);
+  const composition = vi
+    .spyOn(view, "compositionStarted", "get")
+    .mockReturnValue(true);
+  const from = source.indexOf("abc");
+  view.dispatch({ selection: { anchor: from } });
+  view.dispatch({
+    changes: { from, to: from + 3, insert: "っっっっ" },
+    selection: { anchor: from + 4 },
+    userEvent: "input.type.compose",
+  });
+  expect(view.state.doc.toString()).toBe(source.replace("abc", "っっっっ"));
+  composition.mockReturnValue(false);
+  context.dispatchEvent(new Event("compositionend"));
+  const expected = "| A        | B   |\n| -------- | --- |\n| っっっっ | aa  |";
+  await waitFor(() => expect(view.state.doc.toString()).toBe(expected));
+  expect(view.state.selection.main.head).toBe(expected.indexOf("っっっっ") + 4);
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe(source);
+  composition.mockRestore();
+});
+
+test("keeps spaces typed between words in an automatically formatted table cell", () => {
+  const source = "| A   | B   |\n| --- | --- |\n| abc | aa  |";
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={source}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: { anchor: source.indexOf("abc") + 3 } });
+  for (const insert of [" ", "d"]) {
+    const from = view.state.selection.main.head;
+    view.dispatch({
+      changes: { from, insert },
+      selection: { anchor: from + 1 },
+      userEvent: "input.type",
+    });
+  }
+  expect(view.state.doc.toString()).toBe(
+    "| A     | B   |\n| ----- | --- |\n| abc d | aa  |",
+  );
+});
+
+test.each([
+  "plain | text",
+  "```md\n| A | B |\n| --- | --- |\n| abc | aa |\n```",
+])("leaves non-table input unchanged: %s", (source) => {
+  render(
+    <SourceEditor
+      language="markdown"
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={source}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  const from = source.indexOf("|");
+  view.dispatch({
+    changes: { from, insert: "aa" },
+    selection: { anchor: from + 2 },
+    userEvent: "input.type",
+  });
+  expect(view.state.doc.toString()).toBe(
+    `${source.slice(0, from)}aa${source.slice(from)}`,
+  );
+});
+
 test("adds an undoable table row with Enter and preserves normal Enter outside the table", () => {
   const source = "| A | B |\n| --- | --- |\n| first | last |\n\nparagraph";
   render(
@@ -451,7 +868,7 @@ test("adds an undoable table row with Enter and preserves normal Enter outside t
       value={source}
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({ selection: EditorSelection.cursor(source.indexOf("first")) });
@@ -468,47 +885,60 @@ test("adds an undoable table row with Enter and preserves normal Enter outside t
   expect(view.state.doc.toString()).toBe(`${source}\n`);
 });
 
-test("inserts a completed wiki link through the dedicated shortcut", () => {
-  render(
-    <SourceEditor
-      language="markdown"
-      linkTargets={["notes/Target Note.md", "_assets/manual.pdf"]}
-      onBlur={vi.fn()}
-      onChange={vi.fn()}
-      readOnly={false}
-      value="Alias"
-    />,
-  );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
-  const view = EditorView.findFromDOM(editor);
-  if (!view) throw new Error("CodeMirror EditorView was not created");
-  view.dispatch({ selection: EditorSelection.range(0, 5) });
+test.each([
+  ["notes/Target Note.md", "[[/notes/Target Note.md|Alias]]"],
+  ["note.md", "[[/note.md|Alias]]"],
+  ["note", "[Alias](../note)"],
+])(
+  "inserts the selected Vault file %s through the dedicated shortcut",
+  (path, expected) => {
+    render(
+      <SourceEditor
+        documentPath="folder/current.md"
+        language="markdown"
+        linkTargets={[path, "folder/note.md", "_assets/manual.pdf"]}
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        readOnly={false}
+        value="Alias"
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: EditorSelection.range(0, 5) });
 
-  fireEvent.keyDown(editor, { ctrlKey: true, key: "k" });
+    fireEvent.keyDown(editor, {
+      altKey: true,
+      shiftKey: true,
+      key: "K",
+      code: "KeyK",
+    });
 
-  const dialog = screen.getByRole("dialog", { name: "リンクを挿入" });
-  expect(dialog).toBeVisible();
-  expect(screen.getByRole("textbox", { name: "リンク表示名" })).toHaveValue(
-    "Alias",
-  );
-  const targetInput = screen.getByRole("combobox", { name: "リンク先" });
-  const targetListId = targetInput.getAttribute("list");
-  expect(targetListId).toBeTruthy();
-  expect(
-    document
-      .getElementById(targetListId ?? "")
-      ?.querySelector('option[value="notes/Target Note.md"]'),
-  ).toBeInTheDocument();
-  view.dispatch({ selection: EditorSelection.cursor(0) });
-  fireEvent.change(targetInput, {
-    target: { value: "notes/Target Note.md" },
-  });
-  fireEvent.submit(dialog);
+    const dialog = screen.getByRole("dialog", { name: "リンクを挿入" });
+    expect(dialog).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "リンク表示名" })).toHaveValue(
+      "Alias",
+    );
+    const targetInput = screen.getByRole("combobox", { name: "リンク先" });
+    const targetListId = targetInput.getAttribute("list");
+    expect(targetListId).toBeTruthy();
+    expect(
+      document
+        .getElementById(targetListId ?? "")
+        ?.querySelector(`option[value="${path}"]`),
+    ).toBeInTheDocument();
+    view.dispatch({ selection: EditorSelection.cursor(0) });
+    fireEvent.change(targetInput, {
+      target: { value: path },
+    });
+    fireEvent.submit(dialog);
 
-  expect(view.state.doc.toString()).toBe("[[notes/Target Note|Alias]]");
-  expect(undo(view)).toBe(true);
-  expect(view.state.doc.toString()).toBe("Alias");
-});
+    expect(view.state.doc.toString()).toBe(expected);
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe("Alias");
+  },
+);
 
 test("completes cached hierarchical tags on typing without treating a heading marker as a tag", async () => {
   const readTags = vi.fn(async () => ["project/設計"]);
@@ -524,7 +954,7 @@ test("completes cached hierarchical tags on typing without treating a heading ma
       onReadTagCandidates={readTags}
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.focus();
@@ -563,7 +993,7 @@ test("completes a current unsaved heading after typing [[ and replaces the opene
     />,
   );
   const view = EditorView.findFromDOM(
-    screen.getByRole("textbox", { name: "ソースエディター" }),
+    screen.getByRole("textbox", { name: "本文エディター" }),
   );
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({
@@ -586,7 +1016,7 @@ test("completes a current unsaved heading after typing [[ and replaces the opene
 });
 
 test.each([
-  ["notes/Target.md", "wiki", "[[notes/Target#overview]]"],
+  ["notes/Target.md", "wiki", "[[/notes/Target.md#overview]]"],
   ["notes/Target.md", "markdown", "[Target](Target.md#overview)"],
   ["notes/A#B.md", "wiki", "[A#B](A%23B.md#overview)"],
 ] as const)(
@@ -605,10 +1035,15 @@ test.each([
         value=""
       />,
     );
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
-    fireEvent.keyDown(editor, { ctrlKey: true, key: "k" });
+    fireEvent.keyDown(editor, {
+      altKey: true,
+      shiftKey: true,
+      key: "K",
+      code: "KeyK",
+    });
     const target = screen.getByRole("combobox", { name: "リンク先" });
     fireEvent.change(target, { target: { value: `${path}#` } });
     const targetList = document.getElementById(
@@ -662,7 +1097,7 @@ test("inserts the selected standard Markdown link style", () => {
       value=""
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
@@ -719,7 +1154,7 @@ test("closes the link helper when its pending source position is edited", async 
       value=""
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
@@ -755,7 +1190,7 @@ test.each([
         value="before "
       />,
     );
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const file = new File([new Uint8Array([0, 1, 2])], "pixel.png", {
       type: "image/png",
     });
@@ -807,7 +1242,7 @@ test("inserts uploaded attachment markup from the attachment picker", async () =
   await waitFor(() =>
     expect(
       EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       )?.state.doc.toString(),
     ).toBe("[manual](manual.bin)"),
   );
@@ -827,7 +1262,7 @@ test("keeps a pending cursor attachment valid when text is inserted at the same 
       value="before"
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({ selection: EditorSelection.cursor(view.state.doc.length) });
@@ -860,7 +1295,7 @@ test("preserves text typed over a pending attachment selection", async () => {
       value="before target"
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
   const view = EditorView.findFromDOM(editor);
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.dispatch({ selection: EditorSelection.range(7, 13) });
@@ -898,7 +1333,7 @@ test.each([0, 72])(
         )}
       />,
     );
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -915,6 +1350,17 @@ test.each([0, 72])(
     fireEvent.scroll(view.scrollDOM);
 
     expect(onScroll).toHaveBeenLastCalledWith(93, expect.any(Number), "user");
+    Object.defineProperties(view.scrollDOM, {
+      scrollHeight: { configurable: true, value: 500 },
+      clientHeight: { configurable: true, value: 200 },
+    });
+    view.scrollDOM.scrollTop = 300;
+    fireEvent.scroll(view.scrollDOM);
+    expect(onScroll).toHaveBeenLastCalledWith(
+      300,
+      view.state.doc.length,
+      "user",
+    );
   },
 );
 
@@ -935,7 +1381,7 @@ test("reveals a requested source offset and moves the cursor only for explicit n
   };
   const result = render(<SourceEditor {...props} />);
   const view = EditorView.findFromDOM(
-    screen.getByRole("textbox", { name: "ソースエディター" }),
+    screen.getByRole("textbox", { name: "本文エディター" }),
   );
   if (!view) throw new Error("CodeMirror EditorView was not created");
   vi.spyOn(view, "lineBlockAtHeight").mockReturnValue(view.lineBlockAt(0));
@@ -964,4 +1410,261 @@ test("reveals a requested source offset and moves the cursor only for explicit n
   );
   expect(view.state.selection.main.anchor).toBe(third);
   expect(onSourceNavigationHandled).toHaveBeenLastCalledWith(2);
+});
+
+test.each([
+  ["note", 0, 0, "  note", 2, 2],
+  ["one\ntwo\nthree", 0, 8, "  one\n  two\nthree", 2, 12],
+  ["- parent\n- child", 9, 9, "- parent\n  - child", 11, 11],
+] as const)(
+  "indents and unindents selected lines: %s",
+  (value, anchor, head, expected, nextAnchor, nextHead) => {
+    const onChange = vi.fn();
+    render(
+      <SourceEditor
+        language="markdown"
+        value={value}
+        readOnly={false}
+        onBlur={vi.fn()}
+        onChange={onChange}
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: { anchor, head } });
+    fireEvent.keyDown(editor, { key: "Tab" });
+    expect(view.state.doc.toString()).toBe(expected);
+    expect(view.state.selection.main.anchor).toBe(nextAnchor);
+    expect(view.state.selection.main.head).toBe(nextHead);
+    expect(onChange).toHaveBeenLastCalledWith(expected);
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe(value);
+    fireEvent.keyDown(editor, { key: "Tab" });
+    fireEvent.keyDown(editor, { key: "Tab", shiftKey: true });
+    expect(view.state.doc.toString()).toBe(value);
+  },
+);
+
+test.each([
+  ["  note", "  note\n  "],
+  ["```\n    code", "```\n    code\n    "],
+  ["- item", "- item\n- "],
+  ["1. item", "1. item\n2. "],
+  ["- [x] done", "- [x] done\n- [ ] "],
+  ["> quote", "> quote\n> "],
+  ["- item\n- ", "- item\n"],
+] as const)(
+  "continues indentation and Markdown markup on Enter: %s",
+  (value, expected) => {
+    render(
+      <SourceEditor
+        language="markdown"
+        value={value}
+        readOnly={false}
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.dispatch({ selection: { anchor: value.length } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(view.state.doc.toString()).toBe(expected);
+    expect(view.state.selection.main.head).toBe(expected.length);
+  },
+);
+
+test("keeps editing keys inactive in read-only Markdown", () => {
+  const value = "- item";
+  const onChange = vi.fn();
+  render(
+    <SourceEditor
+      language="markdown"
+      value={value}
+      readOnly
+      onBlur={vi.fn()}
+      onChange={onChange}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: { anchor: value.length } });
+  for (const key of ["Tab", "Enter", "Backspace"])
+    fireEvent.keyDown(editor, { key });
+  expect(view.state.doc.toString()).toBe(value);
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+test("does not intercept retired link and formatting shortcuts", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      value="text"
+      readOnly={false}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: EditorSelection.range(0, 4) });
+  for (const key of ["k", "h", "x"]) {
+    const event = new KeyboardEvent("keydown", {
+      key,
+      ctrlKey: true,
+      shiftKey: key !== "k",
+      bubbles: true,
+      cancelable: true,
+    });
+    editor.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+    expect(view.state.doc.toString()).toBe("text");
+    expect(screen.queryByRole("dialog", { name: "リンクを挿入" })).toBeNull();
+  }
+});
+
+test.each(["title", "card"] as const)(
+  "pastes a URL as a %s link with its fetched metadata",
+  async (kind) => {
+    const readText = vi.fn().mockResolvedValue("https://example.com/article");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText },
+    });
+    const metadata = {
+      title: "記事 [詳細] & 紹介",
+      description: "記事の説明",
+      image: "https://example.com/cover.png",
+      siteName: "Example",
+    };
+    render(
+      <SourceEditor
+        language="markdown"
+        readOnly={false}
+        value=""
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        onReadLinkMetadata={async () => metadata}
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    fireEvent.keyDown(editor, {
+      key: "v",
+      code: "KeyV",
+      ctrlKey: true,
+      shiftKey: kind === "title",
+      altKey: kind === "card",
+    });
+    if (kind === "title") {
+      fireEvent.paste(editor, {
+        clipboardData: {
+          files: [],
+          getData: () => "https://example.com/article",
+        },
+      });
+      await waitFor(() =>
+        expect(view.state.doc.toString()).toBe(
+          "[記事 \\[詳細\\] &amp; 紹介](https://example.com/article)",
+        ),
+      );
+      expect(readText).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() =>
+        expect(view.state.doc.toString()).toContain('class="slate-link-card"'),
+      );
+      expect(view.state.doc.toString()).toContain(
+        'src="https://example.com/cover.png"',
+      );
+      expect(view.state.doc.toString()).toContain("記事の説明");
+      expect(view.state.doc.toString()).toContain("Example");
+    }
+  },
+);
+
+test("keeps a pasted URL on metadata failure and does not overwrite edits while fetching", async () => {
+  let resolve!: (value: { title: string }) => void;
+  const lookup = vi
+    .fn()
+    .mockImplementationOnce(() => Promise.reject(new Error("offline")))
+    .mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+  render(
+    <SourceEditor
+      language="markdown"
+      readOnly={false}
+      value=""
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      onReadLinkMetadata={lookup}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  const paste = () => {
+    fireEvent.keyDown(editor, { key: "v", ctrlKey: true, shiftKey: true });
+    fireEvent.paste(editor, {
+      clipboardData: { files: [], getData: () => "https://example.com/" },
+    });
+  };
+  paste();
+  await waitFor(() =>
+    expect(screen.getByRole("status")).toHaveTextContent("URL"),
+  );
+  expect(view.state.doc.toString()).toBe("https://example.com/");
+  view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+  paste();
+  await waitFor(() => expect(lookup).toHaveBeenCalledTimes(2));
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length, insert: "書き直した本文" },
+  });
+  resolve({ title: "取得したタイトル" });
+  await new Promise((done) => setTimeout(done, 0));
+  expect(view.state.doc.toString()).toBe("書き直した本文");
+});
+
+test("keeps a title link in its table cell when paste reformats the table", async () => {
+  const source = "| A | B |\n| --- | --- |\n| here | keep |";
+  render(
+    <SourceEditor
+      language="markdown"
+      readOnly={false}
+      value={source}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      onReadLinkMetadata={async () => ({ title: "Article | Example" })}
+    />,
+  );
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("Editor missing");
+  view.dispatch({
+    selection: {
+      anchor: source.indexOf("here"),
+      head: source.indexOf("here") + 4,
+    },
+  });
+  fireEvent.keyDown(editor, { key: "v", ctrlKey: true, shiftKey: true });
+  fireEvent.paste(editor, {
+    clipboardData: {
+      files: [],
+      getData: () => "https://example.com/article?a|b",
+    },
+  });
+  await waitFor(() =>
+    expect(view.state.doc.toString()).toMatch(
+      /\| \[Article \\\| Example\]\(https:\/\/example.com\/article\?a%7Cb\)\s*\| keep\s*\|/u,
+    ),
+  );
+  expect(view.state.doc.toString()).toMatch(/^\| A\s*\| B\s*\|/u);
 });

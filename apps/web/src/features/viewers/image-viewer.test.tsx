@@ -1,11 +1,86 @@
 // @vitest-environment jsdom
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
+import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { ImageViewer } from "./image-viewer";
 
 describe("ImageViewer", () => {
+  test("registers seven image commands, runs the current viewer controls and clears them on unmount", () => {
+    const onCommandsChange = vi.fn<(commands: WorkspaceCommand[]) => void>();
+    const { rerender, unmount } = render(
+      <ImageViewer
+        path="first.png"
+        contentUrl="/first.png"
+        onCommandsChange={onCommandsChange}
+      />,
+    );
+    const commands = () => onCommandsChange.mock.lastCall?.[0] ?? [];
+    expect(commands().map(({ id }) => id)).toEqual([
+      "viewer:image-zoom-in",
+      "viewer:image-zoom-out",
+      "viewer:image-actual",
+      "viewer:image-fit",
+      "viewer:image-rotate-left",
+      "viewer:image-rotate-right",
+      "viewer:image-fullscreen",
+    ]);
+    const run = (id: string) =>
+      act(() =>
+        commands()
+          .find((command) => command.id === `viewer:image-${id}`)
+          ?.run(),
+      );
+    const initialImage = screen.getByRole("img");
+    Object.defineProperties(initialImage, {
+      naturalHeight: { value: 360 },
+      naturalWidth: { value: 640 },
+    });
+    fireEvent.load(initialImage);
+    run("zoom-in");
+    expect(screen.getByRole("img")).toHaveStyle({ width: "800px" });
+    run("zoom-out");
+    expect(screen.getByRole("img")).toHaveStyle({ width: "640px" });
+    run("rotate-left");
+    expect(screen.getByRole("img")).toHaveStyle({
+      transform: "translateY(640px) rotate(270deg)",
+    });
+    run("rotate-right");
+    expect(screen.getByRole("img")).toHaveStyle({
+      transform: "translate(0px, 0px) rotate(0deg)",
+    });
+    run("actual");
+    expect(screen.getByRole("img")).toHaveAttribute("data-sizing", "actual");
+    run("fit");
+    expect(screen.getByRole("img")).toHaveAttribute("data-sizing", "fit");
+    const requestFullscreen = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(screen.getByRole("figure"), "requestFullscreen", {
+      value: requestFullscreen,
+    });
+    run("fullscreen");
+    expect(requestFullscreen).toHaveBeenCalledOnce();
+    expect(onCommandsChange).toHaveBeenCalledOnce();
+    rerender(
+      <ImageViewer
+        path="second.png"
+        contentUrl="/second.png"
+        onCommandsChange={onCommandsChange}
+      />,
+    );
+    expect(commands().every(({ detail }) => detail === "second.png")).toBe(
+      true,
+    );
+    unmount();
+    expect(commands()).toEqual([]);
+  });
+
   test("offers accessible controls and applies zoom, fit, actual-size, and rotation transforms", () => {
     const contentUrl = "/api/v1/content?path=media%2Fpixel.png";
     render(<ImageViewer contentUrl={contentUrl} path="media/pixel.png" />);
@@ -129,4 +204,19 @@ describe("ImageViewer", () => {
       ),
     );
   });
+});
+
+test("reports browser image failures while preserving the original download", () => {
+  render(
+    <ImageViewer
+      contentUrl="/api/v1/content?path=photo.heic"
+      path="photo.heic"
+    />,
+  );
+  fireEvent.error(screen.getByRole("img"));
+  expect(screen.getByRole("alert")).toHaveTextContent("画像を表示できません");
+  expect(screen.getByRole("link", { name: "ダウンロード" })).toHaveAttribute(
+    "href",
+    "/api/v1/content?path=photo.heic",
+  );
 });

@@ -6,7 +6,7 @@ test("navigates the sandboxed HTML preview with a named-frame fragment", async (
   await page.goto("/");
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
 
-  const htmlFrame = page.getByTitle("HTML Safeプレビュー");
+  const htmlFrame = page.getByTitle("HTML プレビュー");
   await expect(htmlFrame).toHaveAttribute("name", "slate-html-safe-preview");
   await expect(htmlFrame).toHaveAttribute("sandbox", "allow-same-origin");
   const repeatedLinks = page.getByRole("link", { name: "Repeated section" });
@@ -29,7 +29,7 @@ test("navigates the sandboxed HTML preview with a named-frame fragment", async (
 
   const element = await htmlFrame.elementHandle();
   const frame = await element?.contentFrame();
-  if (!frame) throw new Error("HTML Safe Preview frame was not available");
+  if (!frame) throw new Error("HTML プレビュー frame was not available");
   await expect
     .poll(() => frame.url())
     .toBe("about:srcdoc#%E7%AB%A0%2F%E4%B8%80%3F%CE%B1");
@@ -42,15 +42,17 @@ test("navigates the sandboxed HTML preview with a named-frame fragment", async (
   );
 });
 
-test("restores HTML Safe Preview scrolling after switching tabs", async ({
+test("restores HTML プレビュー scrolling after switching tabs", async ({
   page,
 }) => {
   await page.goto("/");
   await page.getByRole("treeitem", { name: "index.html" }).press("Enter");
-  const htmlFrame = page.getByTitle("HTML Safeプレビュー");
+  const htmlFrame = page.getByTitle("HTML プレビュー");
   const element = await htmlFrame.elementHandle();
   const frame = await element?.contentFrame();
-  if (!frame) throw new Error("HTML Safe Preview frame was not available");
+  if (!frame) throw new Error("HTML プレビュー frame was not available");
+  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  const savedViewportHeight = await frame.evaluate(() => window.innerHeight);
   await frame.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await expect(page.getByRole("link", { name: "末尾の章" })).toHaveAttribute(
     "aria-current",
@@ -76,6 +78,10 @@ test("restores HTML Safe Preview scrolling after switching tabs", async ({
   const restoredElement = await htmlFrame.elementHandle();
   const restoredFrame = await restoredElement?.contentFrame();
   if (!restoredFrame) throw new Error("restored HTML frame was not available");
+  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  expect(await restoredFrame.evaluate(() => window.innerHeight)).toBe(
+    savedViewportHeight,
+  );
   await expect
     .poll(() => restoredFrame.evaluate(() => window.scrollY))
     .toBe(savedScrollTop);
@@ -87,9 +93,9 @@ test("synchronizes Markdown source and preview scrolling and opens preview sourc
   await page.setViewportSize({ width: 1440, height: 720 });
   await page.goto("/");
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
-  await page.getByRole("button", { name: "分割" }).click();
+  await page.getByRole("button", { name: "分割表示" }).click();
 
-  const sync = page.getByRole("button", { name: "スクロール同期" });
+  const sync = page.getByRole("button", { name: "スクロール連動" });
   await expect(sync).toHaveAttribute("aria-pressed", "true");
   const source = page.locator(".cm-scroller");
   const preview = page.locator(".document-preview-pane");
@@ -141,8 +147,8 @@ test("restores independent Markdown source and preview positions without synchro
   await page.setViewportSize({ width: 1440, height: 720 });
   await page.goto("/");
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
-  await page.getByRole("button", { name: "分割" }).click();
-  const sync = page.getByRole("button", { name: "スクロール同期" });
+  await page.getByRole("button", { name: "分割表示" }).click();
+  const sync = page.getByRole("button", { name: "スクロール連動" });
   await sync.click();
   await expect(sync).toHaveAttribute("aria-pressed", "false");
 
@@ -206,6 +212,7 @@ test("navigates Markdown and switches the TOC pane at the 800px boundary", async
   await page.setViewportSize({ width: 801, height: 720 });
   await page.goto("/");
   await page.getByRole("treeitem", { name: "preview.md" }).press("Enter");
+  await page.getByRole("button", { name: "分割表示", exact: true }).click();
 
   const toc = page.getByRole("navigation", { name: "文書の目次" });
   const mobileTrigger = page.getByRole("button", { name: "右ペインを開く" });
@@ -220,7 +227,7 @@ test("navigates Markdown and switches the TOC pane at the 800px boundary", async
   });
   await finalTocEntry.click();
   await expect(
-    page.getByRole("button", { name: "分割", exact: true }),
+    page.getByRole("button", { name: "分割表示", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
   await expect(finalTocEntry).toHaveAttribute("aria-current", "location");
   await expect(finalHeading).toBeInViewport();

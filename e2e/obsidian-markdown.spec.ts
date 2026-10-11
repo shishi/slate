@@ -84,7 +84,7 @@ test("renders Obsidian Markdown and follows a wiki heading link", async ({
   await page.getByRole("button", { name: "プレビュー", exact: true }).click();
 
   const preview = page.getByRole("region", {
-    name: "Markdown Safeプレビュー",
+    name: "Markdown プレビュー",
   });
   await expect(preview.locator("mark")).toHaveText("Highlighted text");
   await expect(preview.locator(".obsidian-tag")).toHaveText("#project/slate");
@@ -146,12 +146,12 @@ test("resizes an embedded image by dragging and persists the Markdown width", as
     new RegExp(`width: ${expectedWidth}px`),
   );
   const previewWidth = await page
-    .getByRole("region", { name: "Markdown Safeプレビュー" })
+    .getByRole("region", { name: "Markdown プレビュー" })
     .evaluate((element) => element.clientWidth);
   const resizedBounds = await image.boundingBox();
   expect(resizedBounds?.width).toBeLessThanOrEqual(previewWidth);
   await page.getByRole("button", { name: "編集" }).click();
-  const editor = page.getByRole("textbox", { name: "ソースエディター" });
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toContainText(
     `![Embedded image|${expectedWidth}](image.png)`,
   );

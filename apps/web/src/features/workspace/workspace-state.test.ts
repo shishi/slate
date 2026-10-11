@@ -15,6 +15,14 @@ import {
 } from "./workspace-state";
 
 describe("workspace state", () => {
+  test("keeps pinned tabs open until unpinned", () => {
+    let state = openWorkspacePath(emptyWorkspaceState(), "keep.md");
+    state = toggleWorkspacePin(state, "keep.md");
+    expect(closeWorkspacePath(state, "keep.md")).toBe(state);
+    state = toggleWorkspacePin(state, "keep.md");
+    expect(closeWorkspacePath(state, "keep.md").tabs).toEqual([]);
+  });
+
   test("tracks tab order, selection, pinned state, scroll positions, and recency", () => {
     let state = emptyWorkspaceState();
     state = openWorkspacePath(state, "first.md");

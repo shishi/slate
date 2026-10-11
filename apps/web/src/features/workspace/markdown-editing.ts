@@ -213,10 +213,8 @@ function blockEdit(
   selection: MarkdownSelection,
   prefix: string,
   suffix: string,
-  placeholder: string,
+  body: string,
 ): MarkdownEdit {
-  const selected = source.slice(selection.from, selection.to);
-  const body = selected || placeholder;
   const before =
     selection.from > 0 && source[selection.from - 1] !== "\n" ? "\n" : "";
   const after =
@@ -332,17 +330,30 @@ export function applyMarkdownEdit(
     return edit;
   }
   if (command === "footnote") return footnoteEdit(source, selection);
+  const selected = source.slice(selection.from, selection.to);
   if (command === "code-block") {
-    return blockEdit(source, selection, "```\n", "\n```", ja.editor.code);
+    return blockEdit(
+      source,
+      selection,
+      "```\n",
+      "\n```",
+      selected || ja.editor.code,
+    );
   }
   if (command === "math-block") {
-    return blockEdit(source, selection, "$$\n", "\n$$", ja.editor.math);
+    return blockEdit(
+      source,
+      selection,
+      "$$\n",
+      "\n$$",
+      selected || ja.editor.math,
+    );
   }
   return blockEdit(
     source,
     selection,
     "```mermaid\n",
     "\n```",
-    "flowchart TD\n  A --> B",
+    selected || "flowchart TD\n  A --> B",
   );
 }

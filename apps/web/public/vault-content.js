@@ -53,7 +53,7 @@ async function cachedVaultContent(path, request) {
     !replica ||
     replica.onlineOnly ||
     replica.entryType !== "file" ||
-    replica.kind !== "binary"
+    !["binary", "text", "html"].includes(replica.kind)
   )
     return null;
   if (!bytes) {
@@ -78,6 +78,30 @@ async function cachedVaultContent(path, request) {
         )?.content;
       } finally {
         fallback.close();
+      }
+    }
+    if (bytes && (replica.kind === "text" || replica.kind === "html")) {
+      const format = replica.textFormat;
+      if (format?.encoding === "utf-16le" || format?.encoding === "utf-16be") {
+        const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+          bytes,
+        );
+        const offset = format.bom ? 2 : 0;
+        bytes = new Uint8Array(offset + text.length * 2);
+        const littleEndian = format.encoding === "utf-16le";
+        if (format.bom) bytes.set(littleEndian ? [0xff, 0xfe] : [0xfe, 0xff]);
+        for (let index = 0; index < text.length; index += 1) {
+          const unit = text.charCodeAt(index);
+          bytes[offset + index * 2] = littleEndian ? unit & 0xff : unit >> 8;
+          bytes[offset + index * 2 + 1] = littleEndian
+            ? unit >> 8
+            : unit & 0xff;
+        }
+      } else if (format?.bom) {
+        const withBom = new Uint8Array(bytes.length + 3);
+        withBom.set([0xef, 0xbb, 0xbf]);
+        withBom.set(bytes, 3);
+        bytes = withBom;
       }
     }
   }

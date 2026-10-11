@@ -140,18 +140,16 @@ export function EntryActions({
           >
             {ja.explorer.moveSelection}
           </button>
-          {selectedEntries.every(({ type }) => type === "file") ? (
-            <button
-              onClick={() =>
-                choose({ kind: "batch_download", paths: operationPaths })
-              }
-              role="menuitem"
-              tabIndex={-1}
-              type="button"
-            >
-              {ja.explorer.downloadSelection}
-            </button>
-          ) : null}
+          <button
+            onClick={() =>
+              choose({ kind: "batch_download", paths: operationPaths })
+            }
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            {ja.explorer.downloadSelection}
+          </button>
           <button
             onClick={() =>
               choose({ kind: "batch_trash", paths: operationPaths })
@@ -257,27 +255,31 @@ export function EntryActions({
             {ja.explorer.copyPath}
           </button>
           {entry.type === "file" ? (
-            <>
-              <button
-                onClick={() =>
-                  choose({ kind: "copy_internal_link", path: entry.path })
-                }
-                role="menuitem"
-                tabIndex={-1}
-                type="button"
-              >
-                {ja.explorer.copyLink}
-              </button>
-              <button
-                onClick={() => choose({ kind: "download", path: entry.path })}
-                role="menuitem"
-                tabIndex={-1}
-                type="button"
-              >
-                {ja.common.download}
-              </button>
-            </>
+            <button
+              onClick={() =>
+                choose({ kind: "copy_internal_link", path: entry.path })
+              }
+              role="menuitem"
+              tabIndex={-1}
+              type="button"
+            >
+              {ja.explorer.copyLink}
+            </button>
           ) : null}
+          <button
+            onClick={() =>
+              choose(
+                entry.type === "file"
+                  ? { kind: "download", path: entry.path }
+                  : { kind: "batch_download", paths: [entry.path] },
+              )
+            }
+            role="menuitem"
+            tabIndex={-1}
+            type="button"
+          >
+            {ja.common.download}
+          </button>
           <button
             onClick={() => choose({ kind: "trash", path: entry.path })}
             role="menuitem"

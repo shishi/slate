@@ -82,7 +82,7 @@ export function DocumentReferencesPane({
         className="document-references-pane"
       >
         <div className="document-references-heading">
-          <h2>{ja.editor.link}</h2>
+          <h2>{ja.references.title}</h2>
         </div>
         <p>{ja.references.openFile}</p>
       </section>
@@ -102,7 +102,7 @@ export function DocumentReferencesPane({
       className="document-references-pane"
     >
       <div className="document-references-heading">
-        <h2>{ja.editor.link}</h2>
+        <h2>{ja.references.title}</h2>
         {onRepair ? (
           <button type="button" disabled={loading} onClick={onRepair}>
             {ja.references.findRepair}

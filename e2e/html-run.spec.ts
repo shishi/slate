@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
-test("HTML Run isolates a fixed Vault snapshot and runs it again offline", async ({
+test("HTML実行 isolates a fixed Vault snapshot and runs it again offline", async ({
   page,
   context,
 }) => {
@@ -97,7 +97,7 @@ test("HTML Run isolates a fixed Vault snapshot and runs it again offline", async
     await page
       .getByRole("treeitem", { name: files[0], exact: true })
       .press("Enter");
-    await expect(page.getByTitle("HTML Run ホスト")).toHaveCount(0);
+    await expect(page.getByTitle("HTML実行 ホスト")).toHaveCount(0);
     const apiRequests: string[] = [];
     const downloads: string[] = [];
     page.on("request", (request) => {
@@ -107,11 +107,11 @@ test("HTML Run isolates a fixed Vault snapshot and runs it again offline", async
     page.on("download", (download) =>
       downloads.push(download.suggestedFilename()),
     );
-    await page.getByRole("button", { name: "HTML Run", exact: true }).click();
-    const dialog = page.getByRole("dialog", { name: "HTML Run" });
+    await page.getByRole("button", { name: "HTML実行", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "HTML実行" });
     const run = page
-      .frameLocator('iframe[title="HTML Run ホスト"]')
-      .frameLocator('iframe[title="HTML Run 実行"]');
+      .frameLocator('iframe[title="HTML実行 ホスト"]')
+      .frameLocator('iframe[title="HTML実行フレーム"]');
     await expect(run.locator("#module")).toHaveText("frozen module");
     await expect(run.locator("#classic")).toHaveText("classic ran");
     await expect(run.locator("h1")).toHaveCSS("color", "rgb(12, 34, 56)");
@@ -156,7 +156,7 @@ test("HTML Run isolates a fixed Vault snapshot and runs it again offline", async
       "export const value = 'changed server';",
     );
     await page.reload();
-    await page.getByRole("button", { name: "HTML Run", exact: true }).click();
+    await page.getByRole("button", { name: "HTML実行", exact: true }).click();
     await expect(run.locator("#module")).toHaveText("frozen module");
     await expect(run.locator("#classic")).toHaveText("classic ran");
     await expect(run.locator("h1")).toHaveCSS("color", "rgb(12, 34, 56)");
@@ -172,7 +172,7 @@ test("HTML Run isolates a fixed Vault snapshot and runs it again offline", async
   }
 });
 
-test("HTML Run refuses to execute when the browser does not enforce the network policy", async ({
+test("HTML実行 refuses to execute when the browser does not enforce the network policy", async ({
   page,
   context,
 }) => {
@@ -193,11 +193,11 @@ test("HTML Run refuses to execute when the browser does not enforce the network 
     await page
       .getByRole("treeitem", { name: path, exact: true })
       .press("Enter");
-    await page.getByRole("button", { name: "HTML Run", exact: true }).click();
+    await page.getByRole("button", { name: "HTML実行", exact: true }).click();
     await expect(
-      page.getByRole("dialog", { name: "HTML Run" }).getByRole("alert"),
+      page.getByRole("dialog", { name: "HTML実行" }).getByRole("alert"),
     ).toContainText("通信隔離に対応していません");
-    await expect(page.getByTitle("HTML Run ホスト")).toHaveCount(0);
+    await expect(page.getByTitle("HTML実行 ホスト")).toHaveCount(0);
   } finally {
     await rm(file, { force: true });
   }

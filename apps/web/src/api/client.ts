@@ -1,6 +1,5 @@
 import type { BrowserApi } from "../app";
 import {
-  getApiV1Activity,
   getApiV1Files,
   getApiV1PropertyTypes,
   getApiV1ReferenceIndex,
@@ -12,7 +11,10 @@ import {
   getApiV1Settings,
   getApiV1Status,
   getApiV1Trash,
+  getApiV1TrashFiles,
+  getApiV1TrashTree,
   getApiV1Tree,
+  postApiV1LinkMetadata,
   postApiV1OperationsCreateDirectory,
   postApiV1OperationsCreateFile,
   postApiV1OperationsDuplicate,
@@ -85,6 +87,8 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 };
 
 export const browserApi: BrowserApi = {
+  readLinkMetadata: async (url) =>
+    unwrap(await postApiV1LinkMetadata({ url }, sameOrigin, networkFetch), 200),
   readFileBytes: async (path) => {
     const response = await networkFetch(
       `/api/v1/content?path=${encodeURIComponent(path)}`,
@@ -170,15 +174,6 @@ export const browserApi: BrowserApi = {
     ),
   getSettings: async () =>
     unwrap(await getApiV1Settings(sameOrigin, networkFetch), 200),
-  getActivity: async (beforeId) =>
-    unwrap(
-      await getApiV1Activity(
-        beforeId === undefined ? undefined : { beforeId },
-        sameOrigin,
-        networkFetch,
-      ),
-      200,
-    ),
   updateSettings: async (settings) =>
     unwrap(await putApiV1Settings(settings, sameOrigin, networkFetch), 200),
   getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),
@@ -200,8 +195,10 @@ export const browserApi: BrowserApi = {
       ),
       200,
     ),
-  getScanStatus: async () => unwrap(await getApiV1ScanStatus(sameOrigin), 200),
-  startScan: async () => unwrap(await postApiV1Scan(sameOrigin), 202),
+  getScanStatus: async () =>
+    unwrap(await getApiV1ScanStatus(sameOrigin, networkFetch), 200),
+  startScan: async () =>
+    unwrap(await postApiV1Scan(sameOrigin, networkFetch), 202),
   getReferences: async (path) =>
     unwrap(await getApiV1References({ path }, sameOrigin, networkFetch), 200),
   getReferenceIndex: async () =>
@@ -289,6 +286,10 @@ export const browserApi: BrowserApi = {
       await postApiV1OperationsTrashBatch(request, sameOrigin, networkFetch),
       200,
     ),
+  readTrashFile: async (path) =>
+    unwrap(await getApiV1TrashFiles({ path }, sameOrigin, networkFetch), 200),
+  listTrashTree: async () =>
+    unwrap(await getApiV1TrashTree(sameOrigin, networkFetch), 200),
   listTrash: async () =>
     unwrap(await getApiV1Trash(sameOrigin, networkFetch), 200),
   restoreTrash: async (request) =>

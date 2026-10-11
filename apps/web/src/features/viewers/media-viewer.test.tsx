@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 import "../../test/setup";
 import { FileInfoViewer, MediaViewer } from "./media-viewer";
@@ -13,7 +13,7 @@ describe("MediaViewer", () => {
     "renders %s with native controls and download",
     (kind, label, tag) => {
       const contentUrl = `/api/v1/content?path=media%2Fsample.${kind}`;
-      const { container } = render(
+      const { container, rerender } = render(
         <MediaViewer
           contentUrl={contentUrl}
           kind={kind}
@@ -26,9 +26,28 @@ describe("MediaViewer", () => {
       expect(media).toHaveAttribute("controls");
       expect(media).toHaveAttribute("preload", "metadata");
       expect(media).toHaveAttribute("src", contentUrl);
+      if (!media) throw new Error("media_element_missing");
+      fireEvent.error(media);
+      expect(screen.getByRole("alert")).toBeVisible();
       expect(
         screen.getByRole("link", { name: "ダウンロード" }),
       ).toHaveAttribute("href", contentUrl);
+      rerender(
+        <MediaViewer
+          contentUrl="/api/v1/content?path=other"
+          kind={kind}
+          path="other"
+        />,
+      );
+      rerender(
+        <MediaViewer
+          contentUrl={contentUrl}
+          kind={kind}
+          path={`media/sample.${kind}`}
+        />,
+      );
+      fireEvent.loadedData(media);
+      expect(screen.queryByRole("alert")).toBeNull();
     },
   );
 });

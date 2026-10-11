@@ -398,6 +398,49 @@ function renderTable(
   return { text: lines.join("\n"), selection };
 }
 
+export function autoFormatMarkdownTable(source: string, cursor: number) {
+  const table = locateTable(source, cursor);
+  if (!table) return null;
+  const previousCell = table.cells[table.activeRow]?.[table.activeColumn - 1];
+  if (previousCell && cursor <= source.indexOf("|", previousCell.to)) {
+    table.activeColumn -= 1;
+  }
+  const cell = table.cells[table.activeRow]?.[table.activeColumn];
+  const inCellRow =
+    cell &&
+    lineStart(source, cell.from) === lineStart(source, cursor) &&
+    !source.slice(cell.to, cursor).includes("|");
+  const offset = inCellRow ? Math.max(0, cursor - cell.from) : 0;
+  if (
+    inCellRow &&
+    cursor > cell.to &&
+    /^ +$/.test(source.slice(cell.to, cursor))
+  ) {
+    // Keep a space just typed after a word so the next word stays separated.
+    const row =
+      table.activeRow === 0
+        ? table.model.header
+        : table.model.rows[table.activeRow - 1];
+    row[table.activeColumn] += source.slice(cell.to, cursor);
+  }
+  const rendered = renderTable(
+    table.model,
+    table.activeRow,
+    table.activeColumn,
+  );
+  if (rendered.text === source.slice(table.from, table.to)) return null;
+  return {
+    from: table.from,
+    to: table.to,
+    insert: rendered.text,
+    cursor: inCellRow
+      ? table.from +
+        rendered.selection.anchor +
+        Math.min(offset, rendered.selection.head - rendered.selection.anchor)
+      : undefined,
+  };
+}
+
 function insertedTable(
   source: string,
   selection: MarkdownSelection,

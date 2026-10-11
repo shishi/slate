@@ -3,10 +3,15 @@ import type {
   OperationResult,
   TrashListResponse,
   TrashListResponseItemsItem,
+  VaultFileResponse,
+  VaultTreeResponse,
 } from "../../api/generated";
 import { ja } from "../../ui/ja";
+import { TrashPreview } from "./trash-preview";
 
 type TrashPaneProps = {
+  readFile?: (path: string) => Promise<VaultFileResponse>;
+  listTree?: () => Promise<VaultTreeResponse>;
   listTrash: () => Promise<TrashListResponse>;
   restoreTrash: (
     trashId: string,
@@ -47,11 +52,16 @@ function displayError(code: string): string {
 }
 
 export function TrashPane({
+  readFile,
+  listTree,
   listTrash,
   onRestored,
   purgeTrash,
   restoreTrash,
 }: TrashPaneProps) {
+  const [preview, setPreview] = useState<TrashListResponseItemsItem | null>(
+    null,
+  );
   const [items, setItems] = useState<TrashListResponseItemsItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -132,7 +142,7 @@ export function TrashPane({
   };
 
   return (
-    <section aria-label="Trash" className="trash-pane">
+    <section aria-label={ja.trash.title} className="trash-pane">
       <div className="trash-toolbar">
         <span>{ja.trash.count(items.length)}</span>
         <button
@@ -152,7 +162,16 @@ export function TrashPane({
               aria-selected={item.trashId === selectedId}
               className="trash-item"
               key={item.trashId}
-              onClick={() => setSelectedId(item.trashId)}
+              onClick={() => {
+                setSelectedId(item.trashId);
+                if (
+                  readFile &&
+                  listTree &&
+                  item.type !== "unsupported" &&
+                  !busy
+                )
+                  setPreview(item);
+              }}
               role="option"
               type="button"
             >
@@ -177,6 +196,14 @@ export function TrashPane({
         <p className="form-error" role="alert">
           {error}
         </p>
+      ) : null}
+      {preview && readFile && listTree ? (
+        <TrashPreview
+          item={preview}
+          readFile={readFile}
+          listTree={listTree}
+          onClose={() => setPreview(null)}
+        />
       ) : null}
       <div className="trash-actions">
         <button

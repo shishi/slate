@@ -73,7 +73,7 @@ describe("DocumentToc", () => {
     expect(window.location.href).toBe(locationBefore);
   });
 
-  test("renders encoded HTML TOC fragments for the named Safe Preview", () => {
+  test("renders encoded HTML TOC fragments for the named プレビュー", () => {
     const onNavigate = vi.fn();
     render(
       <DocumentToc

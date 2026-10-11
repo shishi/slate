@@ -18,6 +18,7 @@ import {
   duplicateMarkdown,
   normalizeNewlines,
 } from "../../../../shared/frontmatter";
+import { mediaTypeForPath } from "../../../../shared/media-kind";
 import type { PropertyTypes } from "../../../../shared/property-types";
 import {
   decodeEditableText,
@@ -43,6 +44,7 @@ import type {
   VaultTreeResponse,
 } from "../api/generated";
 import type { BrowserApi } from "../app";
+import { availableFilePath } from "../features/attachments/attachment-markup";
 import {
   type BrowserMutationGate,
   consumeMutationClaim,
@@ -94,6 +96,8 @@ export type SyncServices = {
   draftStatus: DraftStatus | null;
   enqueueDraft: (snapshot: DraftSnapshot) => Promise<void>;
   flushDrafts: () => Promise<void>;
+  synchronize: () => Promise<void>;
+  synchronizing: boolean;
   readStorageOverview: () => Promise<StorageOverview>;
   eraseLocalData?: () => Promise<void>;
   staleRecoveries: StaleMutationRecovery[];
@@ -637,7 +641,21 @@ export class BrowserSyncTransport implements SyncTransport {
         });
         continue;
       }
-      const file = await this.api.readFile(entry.path);
+      let file: VaultFileResponse;
+      try {
+        file = await this.api.readFile(entry.path);
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        entries.push({
+          ...entry,
+          kind: "metadata",
+          entryType: "file",
+          revision: entry.revision ?? "unavailable",
+          size: entry.size ?? 0,
+          unavailable: true,
+        });
+        continue;
+      }
       this.#files.set(entry.path, file);
       entries.push({
         path: entry.path,
@@ -671,9 +689,13 @@ export class BrowserSyncTransport implements SyncTransport {
       return file.content;
     const response = await fetch(
       `/api/v1/content?path=${encodeURIComponent(entry.path)}`,
-      { credentials: "same-origin" },
+      {
+        credentials: "same-origin",
+        headers: { "X-Slate-Server-Content": "true" },
+      },
     );
-    if (!response.ok) throw new Error("replica_content_unavailable");
+    if (!response.ok)
+      throw new ApiError(response.status, "replica_content_unavailable");
     return new Uint8Array(await response.arrayBuffer());
   }
 
@@ -1146,6 +1168,7 @@ async function cacheTree(
 ): Promise<void> {
   const remotePaths = new Set(tree.entries.map((entry) => entry.path));
   const protectedPaths = await protectedReplicaPaths(database);
+  let deletionRecorded = false;
   for (const cached of await database.getAll("replica")) {
     const neededLegacyAncestor =
       cached.entryType === undefined &&
@@ -1158,6 +1181,10 @@ async function cacheTree(
       neededLegacyAncestor
     ) {
       continue;
+    }
+    if (!deletionRecorded) {
+      await advanceMutationEpoch(database);
+      deletionRecorded = true;
     }
     if (cached.entryType === "file") {
       await vault.remove(cached.path);
@@ -2304,19 +2331,6 @@ export function createOfflineApi(
           : ("batch_duplicate" as const),
     };
   };
-  const availableUploadPath = (requested: string, occupied: Set<string>) => {
-    const extension = /\.[^./]+$/.exec(requested)?.[0] ?? "";
-    const stem = extension ? requested.slice(0, -extension.length) : requested;
-    let path = requested;
-    for (
-      let suffix = 2;
-      occupied.has(path.normalize("NFC").toLocaleLowerCase("en-US"));
-      suffix += 1
-    )
-      path = `${stem}-${suffix}${extension}`;
-    occupied.add(path.normalize("NFC").toLocaleLowerCase("en-US"));
-    return path;
-  };
   const queueOfflineTrash = async (
     request: { operationId: string; actor: string; client: string },
     requested: Array<{ path: string; baseRevision?: string }>,
@@ -2896,7 +2910,7 @@ export function createOfflineApi(
                 entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
               ),
             );
-            const path = availableUploadPath(request.path, occupied);
+            const path = availableFilePath(request.path, occupied);
             return queueOfflineCreation(
               {
                 operationId: request.operationId,
@@ -2909,7 +2923,7 @@ export function createOfflineApi(
                 actor: request.actor,
                 client: request.client,
                 content,
-                mediaType: request.content.type || "application/octet-stream",
+                mediaType: mediaTypeForPath(path, request.content.type),
               },
             );
           }
@@ -2927,14 +2941,14 @@ export function createOfflineApi(
             );
             const files = await Promise.all(
               request.files.map(async (file) => ({
-                path: availableUploadPath(
+                path: availableFilePath(
                   request.parentPath
                     ? `${request.parentPath}/${file.name}`
                     : file.name,
                   occupied,
                 ),
                 content: new Uint8Array(await file.arrayBuffer()),
-                mediaType: file.type || "application/octet-stream",
+                mediaType: mediaTypeForPath(file.name, file.type),
               })),
             );
             const first = files[0];
@@ -3359,6 +3373,7 @@ export function createOfflineApi(
       if (creationConflict) throw { status: 409 };
       let outcome = await engine.operationOutcome(request.operationId);
       let effectivePath = request.path;
+      let effectiveBaseRevision = request.baseRevision;
       if (!outcome) {
         const operation = await engine.enqueue({
           operationId: request.operationId,
@@ -3371,6 +3386,7 @@ export function createOfflineApi(
           confirmationRequired: true,
         });
         effectivePath = operation.path;
+        effectiveBaseRevision = operation.baseRevision;
         await database.delete("drafts", operation.path);
         outcome = { status: "pending", operationId: operation.operationId };
       } else {
@@ -3381,6 +3397,7 @@ export function createOfflineApi(
             request.operationId,
           );
           effectivePath = pending?.path ?? request.path;
+          effectiveBaseRevision = pending?.baseRevision ?? request.baseRevision;
           if (effectivePath !== request.path) {
             await database.delete("drafts", effectivePath);
           }
@@ -3395,8 +3412,7 @@ export function createOfflineApi(
         if (
           settled.kind === "network" ||
           (settled.kind === "deferred" &&
-            ((request.baseRevision.startsWith("local-create:") &&
-              engine.state.status === "offline") ||
+            (engine.state.status === "offline" ||
               (await offlineMoves.contains(effectivePath))))
         ) {
           await mutationGate.runExclusive(async () => {
@@ -3405,6 +3421,15 @@ export function createOfflineApi(
               "readwrite",
             );
             const pending = await transaction.store.get(request.operationId);
+            if (
+              !pending ||
+              pending.path !== effectivePath ||
+              pending.baseRevision !== effectiveBaseRevision ||
+              pending.content !== request.content
+            ) {
+              await transaction.done;
+              throw new Error("sync_save_failed");
+            }
             if (pending?.confirmationRequired) {
               const { confirmationRequired: _, ...withoutConfirmation } =
                 pending;
@@ -3415,7 +3440,7 @@ export function createOfflineApi(
           return {
             ...operationResult(
               { ...request, path: effectivePath },
-              request.baseRevision,
+              effectiveBaseRevision,
             ),
             queued: true,
           };
@@ -3648,31 +3673,19 @@ export function UpdateBanner({
 }) {
   if (!updateAvailable) return null;
   return (
-    <aside aria-label={ja.sync.updateTitle} role="status">
-      <p>{ja.sync.updateAvailable}</p>
-      {hasPendingWork ? <p>{ja.sync.updatePending}</p> : null}
+    <aside
+      aria-label={ja.sync.updateTitle}
+      className="update-banner"
+      role="status"
+    >
+      <div>
+        <p>{ja.sync.updateAvailable}</p>
+        {hasPendingWork ? <p>{ja.sync.updatePending}</p> : null}
+      </div>
       <button disabled={hasPendingWork} onClick={onApply} type="button">
         {ja.sync.applyUpdate}
       </button>
     </aside>
-  );
-}
-
-export function StoragePersistenceStatus({
-  persistent,
-}: {
-  persistent: boolean | null;
-}) {
-  return (
-    <output aria-live="polite">
-      {ja.sync.persistence(
-        persistent === null
-          ? ja.sync.checking
-          : persistent
-            ? ja.sync.allowed
-            : ja.sync.denied,
-      )}
-    </output>
   );
 }
 
@@ -3739,6 +3752,7 @@ export function SyncProvider({
   const [services, setServices] = useState<SyncServices | null>(null);
   const [syncState, setSyncState] = useState<SyncState | null>(null);
   const [draftStatus, setDraftStatus] = useState<DraftStatus | null>(null);
+  const [synchronizing, setSynchronizing] = useState(false);
   const [staleRecoveries, setStaleRecoveries] = useState<
     StaleMutationRecovery[]
   >([]);
@@ -3874,15 +3888,6 @@ export function SyncProvider({
         const recoveries = await staleMutationRecoveries(database);
         if (active) setStaleRecoveries(recoveries);
       };
-      let mutationRecoveryFailed = false;
-      try {
-        await reconcileMoveIntents(api, database, vault, mutationGate);
-        if (!active) return;
-        await reconcileUndoIntents(api, database, vault, mutationGate);
-      } catch {
-        mutationRecoveryFailed = true;
-      }
-      if (!active) return;
       const engine = new SyncEngine({
         database,
         vault,
@@ -3915,19 +3920,53 @@ export function SyncProvider({
         mutationGate,
         () => active,
       );
-      await engine.initialize();
+      await engine.initializeLocal();
       if (!active) {
         return;
-      }
-      if (mutationRecoveryFailed) {
-        engine.markMoveRecoveryBlocked();
       }
       await refreshStaleRecoveries();
       if (!active) return;
       detachAutomaticSync = startAutomaticSync(engine);
-      if (offlineApi.getSettings)
-        await offlineApi.getSettings().catch(() => undefined);
-      if (!active) return;
+      let backgroundSync: Promise<void> | null = null;
+      const synchronize = (sendPending = true): Promise<void> => {
+        if (!active) return Promise.reject(new Error("sync_stopped"));
+        if (backgroundSync) return backgroundSync;
+        setSynchronizing(true);
+        const running = (async () => {
+          await queue.flush();
+          try {
+            await reconcileMoveIntents(api, database, vault, mutationGate);
+            if (!active) return;
+            await reconcileUndoIntents(api, database, vault, mutationGate);
+          } catch (error) {
+            engine.markMoveRecoveryBlocked();
+            throw error;
+          }
+          if (!active) return;
+          if (sendPending) await engine.synchronize();
+          if (!active) return;
+          if (engine.state.status === "save_error")
+            throw new Error("sync_save_failed");
+          await engine.refresh();
+          if (!active) return;
+          await refreshStaleRecoveries();
+          if (
+            ["error", "offline", "quota_error", "save_error"].includes(
+              engine.state.status,
+            )
+          )
+            throw new Error("sync_refresh_failed");
+          if (offlineApi.getSettings)
+            await offlineApi.getSettings().catch(() => undefined);
+        })();
+        backgroundSync = running;
+        const clear = () => {
+          if (backgroundSync === running) backgroundSync = null;
+          if (active) setSynchronizing(false);
+        };
+        void running.then(clear, clear);
+        return running;
+      };
       const staleClaim = async (
         claimId: string,
         kind: MutationClaim["kind"],
@@ -3955,6 +3994,8 @@ export function SyncProvider({
         api: offlineApi,
         state: engine.state,
         draftStatus: null,
+        synchronize,
+        synchronizing: false,
         staleRecoveries: [],
         enqueueDraft: (snapshot) =>
           active
@@ -4097,6 +4138,7 @@ export function SyncProvider({
           };
         },
       });
+      await synchronize(false).catch(() => undefined);
     })(initializationAttempt);
     void initializing.catch((error) => {
       if (active) {
@@ -4114,34 +4156,87 @@ export function SyncProvider({
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
     let active = true;
-    void navigator.serviceWorker.register("/sw.js").then((next) => {
-      if (!active) return;
-      setRegistration(next);
-      if (next.waiting) setUpdateAvailable(true);
-      next.addEventListener("updatefound", () => {
-        const worker = next.installing;
-        worker?.addEventListener("statechange", () => {
+    let cleanup: (() => void) | undefined;
+    void navigator.serviceWorker
+      .register("/sw.js")
+      .then((next) => {
+        if (!active) return;
+        setRegistration(next);
+        if (next.waiting) setUpdateAvailable(true);
+        let worker: ServiceWorker | null = null;
+        const onStateChange = () => {
           if (
-            worker.state === "installed" &&
+            worker?.state === "installed" &&
             navigator.serviceWorker.controller
           ) {
             setUpdateAvailable(true);
           }
-        });
+        };
+        const observeInstalling = () => {
+          worker?.removeEventListener("statechange", onStateChange);
+          worker = next.installing;
+          worker?.addEventListener("statechange", onStateChange);
+          onStateChange();
+        };
+        let checking = false;
+        const checkForUpdate = async () => {
+          if (
+            checking ||
+            next.installing ||
+            next.waiting ||
+            !navigator.onLine ||
+            document.visibilityState === "hidden"
+          )
+            return;
+          checking = true;
+          try {
+            await next.update();
+          } catch {
+            // Retry at the next check when the server becomes reachable.
+          } finally {
+            checking = false;
+          }
+        };
+        next.addEventListener("updatefound", observeInstalling);
+        observeInstalling();
+        window.addEventListener("focus", checkForUpdate);
+        window.addEventListener("online", checkForUpdate);
+        document.addEventListener("visibilitychange", checkForUpdate);
+        // Check once a minute while visible so an open editor discovers deployments.
+        const interval = window.setInterval(checkForUpdate, 60_000);
+        cleanup = () => {
+          window.clearInterval(interval);
+          window.removeEventListener("focus", checkForUpdate);
+          window.removeEventListener("online", checkForUpdate);
+          document.removeEventListener("visibilitychange", checkForUpdate);
+          next.removeEventListener("updatefound", observeInstalling);
+          worker?.removeEventListener("statechange", onStateChange);
+        };
+        void checkForUpdate();
+      })
+      .catch(() => {
+        // The editor remains usable when registration is unavailable offline.
       });
-    });
     return () => {
       active = false;
+      cleanup?.();
     };
   }, []);
 
   const value = useMemo(() => {
     if (!services || !syncState) return null;
-    return { ...services, state: syncState, draftStatus, staleRecoveries };
-  }, [services, syncState, draftStatus, staleRecoveries]);
+    return {
+      ...services,
+      state: syncState,
+      draftStatus,
+      staleRecoveries,
+      synchronizing,
+    };
+  }, [services, syncState, draftStatus, staleRecoveries, synchronizing]);
   const hasPendingWork = Boolean(
     value &&
       (value.state.pendingCount > 0 ||
+        value.state.status === "quota_error" ||
         value.draftStatus === "draft_saving" ||
         value.draftStatus === "draft_error" ||
         value.draftStatus === "stale_path_error" ||
@@ -4213,7 +4308,6 @@ export function SyncProvider({
         onApply={applyUpdate}
         updateAvailable={updateAvailable}
       />
-      <StoragePersistenceStatus persistent={value.state.persistentStorage} />
       {children}
     </SyncContext.Provider>
   );

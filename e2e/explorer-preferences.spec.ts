@@ -1,41 +1,158 @@
+import { mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+
+for (const width of [1280, 390]) {
+  test(`scrolls to root files and indicates synchronization at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 720 });
+    const release = Promise.withResolvers<void>();
+    const entries = [
+      { path: "folder", type: "directory", hidden: false },
+      ...Array.from({ length: 40 }, (_, index) => ({
+        path: `folder/file-${index}.md`,
+        type: "file",
+        hidden: false,
+        size: 4,
+      })),
+      { path: "root-note.md", type: "file", hidden: false, size: 4 },
+    ];
+    await page.route("**/api/v1/tree", (route) =>
+      route.fulfill({ json: { entries } }),
+    );
+    await page.route("**/api/v1/files?*", async (route) => {
+      if (
+        new URL(route.request().url()).searchParams.get("path") ===
+        "folder/file-0.md"
+      )
+        await release.promise;
+      await route.fulfill({
+        json: {
+          kind: "text",
+          content: "root content",
+          revision: "r1",
+          size: 12,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        },
+      });
+    });
+    try {
+      await page.goto("/");
+      if (width === 390)
+        await page
+          .getByRole("button", { name: "ファイル一覧を開く", exact: true })
+          .click();
+      const root = page.getByRole("treeitem", {
+        name: "root-note.md",
+        exact: true,
+      });
+      await expect(root).toBeAttached();
+      const tree = page.locator(".file-tree");
+      await tree.hover({ position: { x: 40, y: 100 } });
+      await page.mouse.wheel(0, 10000);
+      await expect(root).toBeInViewport();
+      await root.click();
+      await expect(
+        page.getByRole("textbox", { name: "本文エディター" }),
+      ).toContainText("root content");
+      if (width === 390)
+        await page
+          .getByRole("button", { name: "ファイル一覧を開く", exact: true })
+          .click();
+      const sync = page.getByRole("button", {
+        name: "Vault 全体を同期中",
+        exact: true,
+      });
+      await expect(sync).toBeInViewport();
+      await expect(sync).toHaveAttribute("aria-busy", "true");
+      await expect(sync.locator("svg")).toHaveCSS(
+        "animation-name",
+        "sync-spin",
+      );
+      release.resolve();
+      const idle = page.getByRole("button", {
+        name: "Vault 全体を同期",
+        exact: true,
+      });
+      await expect(idle).toHaveAttribute("aria-busy", "false");
+      await expect(idle.locator("svg")).toHaveCSS("animation-name", "none");
+    } finally {
+      release.resolve();
+    }
+  });
+}
 
 test("persists Explorer visibility, sorting, and expansion preferences", async ({
   page,
 }) => {
-  await page.goto("/");
+  const folder = resolve("data/e2e-vault/preferences-order");
+  await mkdir(folder);
+  try {
+    for (const [name, year] of [
+      ["a.txt", 2025],
+      ["b.css", 2023],
+      ["c.json", 2024],
+    ] as const) {
+      const path = resolve(folder, name);
+      await writeFile(path, "sort fixture");
+      const time = new Date(`${year}-01-01T00:00:00Z`);
+      await utimes(path, time, time);
+    }
+    await page.goto("/");
 
-  const hidden = page.getByRole("checkbox", {
-    name: "隠しファイルを表示",
-  });
-  const sort = page.getByRole("combobox", { name: "並べ替え" });
-  const web = page.getByRole("treeitem", { name: "web", exact: true });
-  await expect(page.getByRole("treeitem", { name: ".obsidian" })).toBeVisible();
-  await expect(hidden).toBeChecked();
-  await expect(web).toHaveAttribute("aria-expanded", "true");
+    const hidden = page.getByRole("button", {
+      name: "隠しファイルを表示",
+    });
+    const sort = page.getByRole("combobox", { name: "並べ替え" });
+    const web = page.getByRole("treeitem", { name: "web", exact: true });
+    await expect(
+      page.getByRole("treeitem", { name: ".obsidian" }),
+    ).toBeVisible();
+    await expect(hidden).toHaveAttribute("aria-pressed", "true");
+    await expect(web).toHaveAttribute("aria-expanded", "true");
+    const ordered = page
+      .getByRole("treeitem", { name: "preferences-order", exact: true })
+      .getByRole("group")
+      .locator(":scope > [role=treeitem] > .tree-entry-label");
+    await expect(ordered).toHaveText(["a.txt", "b.css", "c.json"]);
+    await sort.selectOption("updated");
+    await expect(ordered).toHaveText(["a.txt", "c.json", "b.css"]);
+    await page.reload();
+    await expect(sort).toHaveValue("updated");
+    await expect(ordered).toHaveText(["a.txt", "c.json", "b.css"]);
+    await sort.selectOption("name");
+    await expect(ordered).toHaveText(["a.txt", "b.css", "c.json"]);
 
-  await hidden.uncheck();
-  await sort.selectOption("type");
-  await web.locator(":scope > .tree-entry-label").click();
-  await expect(web).toHaveAttribute("aria-expanded", "false");
-  await expect
-    .poll(() =>
-      page.evaluate(() =>
-        localStorage.getItem("slate.explorer.preferences.v1"),
-      ),
-    )
-    .toContain('"collapsedPaths":["web"]');
-  await page.reload();
+    await hidden.click();
+    await sort.selectOption("type");
+    await expect(ordered).toHaveText(["b.css", "c.json", "a.txt"]);
+    await web.locator(":scope > .tree-entry-label").click();
+    await expect(web).toHaveAttribute("aria-expanded", "false");
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          localStorage.getItem("slate.explorer.preferences.v1"),
+        ),
+      )
+      .toContain('"collapsedPaths":["web"]');
+    await page.reload();
 
-  await expect(hidden).not.toBeChecked();
-  await expect(sort).toHaveValue("type");
-  await expect(page.getByRole("treeitem", { name: ".obsidian" })).toHaveCount(
-    0,
-  );
-  await expect(page.getByRole("treeitem", { name: "web" })).toHaveAttribute(
-    "aria-expanded",
-    "false",
-  );
+    await expect(hidden).toHaveAttribute("aria-pressed", "false");
+    await expect(sort).toHaveValue("type");
+    await expect(ordered).toHaveText(["b.css", "c.json", "a.txt"]);
+    await expect(page.getByRole("treeitem", { name: ".obsidian" })).toHaveCount(
+      0,
+    );
+    await expect(page.getByRole("treeitem", { name: "web" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  } finally {
+    await rm(folder, { recursive: true });
+  }
 });
 
 test("copies Explorer references and downloads a file", async ({
@@ -63,13 +180,17 @@ test("copies Explorer references and downloads a file", async ({
     .click();
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
-    .toBe("[[preview]]");
+    .toBe("[preview](/preview.md)");
 
   const download = page.waitForEvent("download");
   await (await openActions("image.png"))
     .getByRole("menuitem", { name: "ダウンロード" })
     .click();
-  expect((await download).suggestedFilename()).toBe("image.png");
+  const downloaded = await download;
+  expect(downloaded.suggestedFilename()).toBe("image.png");
+  expect(await readFile((await downloaded.path()) ?? "")).toEqual(
+    await readFile(resolve("data/e2e-vault/image.png")),
+  );
 });
 
 test.describe("touch Explorer", () => {

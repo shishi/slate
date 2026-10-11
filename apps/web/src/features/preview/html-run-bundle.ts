@@ -1,6 +1,7 @@
 import { generate, ident, parse as parseCss, walk } from "css-tree";
 import { init, parse as parseModules } from "es-module-lexer";
 import { type DefaultTreeAdapterMap, parse, serialize } from "parse5";
+import { mediaTypeForPath } from "../../../../../shared/media-kind";
 import { vaultContentPath } from "./safe-url";
 
 export const RUN_MAX_BYTES = 50 * 1024 * 1024;
@@ -16,31 +17,6 @@ function dataUrl(bytes: Uint8Array, type: string): string {
   for (let i = 0; i < bytes.length; i += 8192)
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
   return `data:${type};base64,${btoa(binary)}`;
-}
-
-function mediaType(path: string): string {
-  const extension = path.split(".").at(-1)?.toLowerCase() ?? "";
-  const types: Record<string, string> = {
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    gif: "image/gif",
-    webp: "image/webp",
-    avif: "image/avif",
-    svg: "image/svg+xml",
-    ico: "image/x-icon",
-    woff: "font/woff",
-    woff2: "font/woff2",
-    ttf: "font/ttf",
-    otf: "font/otf",
-    mp3: "audio/mpeg",
-    wav: "audio/wav",
-    ogg: "audio/ogg",
-    mp4: "video/mp4",
-    webm: "video/webm",
-    json: "application/json",
-  };
-  return types[extension] ?? "application/octet-stream";
 }
 
 function attribute(node: Element, name: string): string | undefined {
@@ -105,8 +81,10 @@ export async function buildHtmlRunBundle(
     if (!dependency) return url;
     const fragment = url.includes("#") ? url.slice(url.indexOf("#")) : "";
     return (
-      encodedUrl(await resource(dependency, depth), mediaType(dependency)) +
-      fragment
+      encodedUrl(
+        await resource(dependency, depth),
+        mediaTypeForPath(dependency),
+      ) + fragment
     );
   };
   const css = async (

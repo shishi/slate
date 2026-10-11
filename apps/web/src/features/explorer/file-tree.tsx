@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ja } from "../../ui/ja";
+import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { EntryActions } from "./entry-actions";
 
 export type FileTreeEntry = {
@@ -41,6 +42,7 @@ export type FileTreeProps = {
   showHidden: boolean;
   onOpen: (path: string) => boolean | undefined | Promise<boolean | undefined>;
   onOperation: (operation: FileTreeOperation) => void;
+  onCommandsChange?: (commands: WorkspaceCommand[]) => void;
 };
 
 type TreeNode = {
@@ -292,6 +294,7 @@ export function FileTree({
   showHidden,
   onOpen,
   onOperation,
+  onCommandsChange,
 }: FileTreeProps) {
   const [initialPreferences] = useState(() => loadPreferences(showHidden));
   const [hiddenVisible, setHiddenVisible] = useState(
@@ -330,6 +333,7 @@ export function FileTree({
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const explorerRef = useRef<HTMLElement>(null);
+  const sortRef = useRef<HTMLSelectElement>(null);
   const knownDirectoryPathsRef = useRef(
     new Set(
       entries
@@ -373,6 +377,13 @@ export function FileTree({
     () => new Set(visibleNodes.map(({ node }) => node.entry.path)),
     [visibleNodes],
   );
+  const hasExpandedFolder = visibleNodes.some(
+    ({ node }) =>
+      node.entry.type === "directory" && expanded.has(node.entry.path),
+  );
+  const folderToggleLabel = hasExpandedFolder
+    ? ja.explorer.collapseAll
+    : ja.explorer.expandAll;
 
   const persistPreferences = (
     nextHiddenVisible = hiddenVisible,
@@ -384,6 +395,191 @@ export function FileTree({
       collapsedPaths: [...collapsedPathsRef.current],
     });
   };
+  const toggleFolders = () => {
+    const directories = entries
+      .filter((entry) => entry.type === "directory")
+      .map((entry) => entry.path);
+    collapsedPathsRef.current = new Set(hasExpandedFolder ? directories : []);
+    setExpanded(new Set(hasExpandedFolder ? [] : directories));
+    persistPreferences();
+  };
+  const toggleHidden = () => {
+    const next = !hiddenVisible;
+    setHiddenVisible(next);
+    persistPreferences(next);
+  };
+  const commandActionsRef = useRef({
+    onOperation,
+    toggleFolders,
+    toggleHidden,
+  });
+  commandActionsRef.current = { onOperation, toggleFolders, toggleHidden };
+  const commandEntries = useMemo(
+    () =>
+      visibleNodes
+        .map(({ node }) => node.entry)
+        .filter(({ path }) => selectedPaths.has(path))
+        .sort((left, right) =>
+          left.path.localeCompare(right.path, "ja", { numeric: true }),
+        ),
+    [selectedPaths, visibleNodes],
+  );
+  const hasFolders = entries.some((entry) => entry.type === "directory");
+  const canPaste = Boolean(clipboard?.sourcePaths.length);
+  const commands = useMemo<WorkspaceCommand[]>(() => {
+    const multiple = commandEntries.length > 1;
+    const single = commandEntries.length === 1 ? commandEntries[0] : undefined;
+    const paths = topLevelPaths(commandEntries.map(({ path }) => path));
+    const detail = commandEntries.length
+      ? `${ja.explorer.selectedItems(commandEntries.length)}: ${commandEntries.map(({ path }) => path).join("、")}`
+      : ja.explorer.noSelection;
+    const destination =
+      single?.type === "directory"
+        ? single.path
+        : single
+          ? (parentPath(single.path) ?? "")
+          : "";
+    const destinationDetail = multiple
+      ? detail
+      : ja.explorer.destination(destination || ja.explorer.vaultRoot);
+    const operation = (
+      id: string,
+      label: string,
+      value: FileTreeOperation | undefined,
+      operationDetail = detail,
+    ): WorkspaceCommand => ({
+      id: `files:${id}`,
+      label,
+      detail: operationDetail,
+      disabled: !value,
+      run: () => {
+        if (value) commandActionsRef.current.onOperation(value);
+      },
+    });
+    return [
+      operation(
+        "create-directory",
+        ja.explorer.createDirectory,
+        !multiple
+          ? { kind: "create_directory", parentPath: destination }
+          : undefined,
+        destinationDetail,
+      ),
+      operation(
+        "upload",
+        ja.explorer.upload,
+        !multiple ? { kind: "upload", parentPath: destination } : undefined,
+        destinationDetail,
+      ),
+      operation(
+        "move",
+        multiple ? ja.explorer.moveSelection : ja.explorer.renameMove,
+        multiple
+          ? { kind: "batch_move", sourcePaths: paths }
+          : single
+            ? { kind: "move", sourcePath: single.path }
+            : undefined,
+      ),
+      operation(
+        "duplicate",
+        ja.explorer.duplicate,
+        single ? { kind: "duplicate", sourcePath: single.path } : undefined,
+      ),
+      operation(
+        "cut",
+        ja.explorer.cut,
+        paths.length ? { kind: "cut", sourcePaths: paths } : undefined,
+      ),
+      operation(
+        "copy",
+        ja.explorer.copy,
+        paths.length ? { kind: "copy", sourcePaths: paths } : undefined,
+      ),
+      operation(
+        "paste",
+        ja.explorer.paste,
+        canPaste && !multiple
+          ? { kind: "paste", parentPath: destination }
+          : undefined,
+        destinationDetail,
+      ),
+      operation(
+        "copy-path",
+        ja.explorer.copyPath,
+        single ? { kind: "copy_path", path: single.path } : undefined,
+      ),
+      operation(
+        "copy-link",
+        ja.explorer.copyLink,
+        single?.type === "file"
+          ? { kind: "copy_internal_link", path: single.path }
+          : undefined,
+      ),
+      operation(
+        "download",
+        ja.common.download,
+        single?.type === "file"
+          ? { kind: "download", path: single.path }
+          : paths.length
+            ? { kind: "batch_download", paths }
+            : undefined,
+      ),
+      operation(
+        "trash",
+        ja.explorer.trash,
+        multiple
+          ? { kind: "batch_trash", paths }
+          : single
+            ? { kind: "trash", path: single.path }
+            : undefined,
+      ),
+      {
+        id: "files:toggle-folders",
+        label: folderToggleLabel,
+        detail: ja.explorer.files,
+        searchText: `${ja.explorer.collapseAll} ${ja.explorer.expandAll}`,
+        disabled: !hasFolders,
+        run: () => {
+          if (hasFolders) commandActionsRef.current.toggleFolders();
+        },
+      },
+      {
+        id: "files:toggle-selection",
+        label: multiSelectMode
+          ? ja.explorer.endSelection
+          : ja.explorer.startSelection,
+        detail: ja.explorer.files,
+        searchText: `${ja.explorer.startSelection} ${ja.explorer.endSelection}`,
+        run: () => setMultiSelectMode((current) => !current),
+      },
+      {
+        id: "files:toggle-hidden",
+        label: hiddenVisible ? ja.explorer.hideHidden : ja.explorer.showHidden,
+        detail: ja.explorer.files,
+        searchText: `${ja.explorer.showHidden} ${ja.explorer.hideHidden}`,
+        run: () => commandActionsRef.current.toggleHidden(),
+      },
+      {
+        id: "files:sort",
+        label: ja.explorer.sort,
+        detail: ja.explorer.files,
+        run: () => {
+          requestAnimationFrame(() => sortRef.current?.focus());
+        },
+      },
+    ];
+  }, [
+    canPaste,
+    commandEntries,
+    folderToggleLabel,
+    hasFolders,
+    hiddenVisible,
+    multiSelectMode,
+  ]);
+  useEffect(() => {
+    onCommandsChange?.(commands);
+  }, [commands, onCommandsChange]);
+  useEffect(() => () => onCommandsChange?.([]), [onCommandsChange]);
   useEffect(() => {
     pendingOpenSelectionRef.current = null;
     const previousDirectories = knownDirectoryPathsRef.current;
@@ -972,11 +1168,6 @@ export function FileTree({
           </span>
           <FileKindIcon entry={entry} />
           {label}
-          {duplicateBasename ? (
-            <span className="tree-entry-context">
-              （{parent ?? ja.explorer.root}）
-            </span>
-          ) : null}
         </span>
         {isExpanded && node.children.length > 0 ? (
           // biome-ignore lint/a11y/useSemanticElements: ARIA tree children require role="group".
@@ -988,7 +1179,7 @@ export function FileTree({
 
   return (
     <section
-      aria-label="Explorer"
+      aria-label={ja.explorer.files}
       className="file-tree"
       data-drop-target={dropTargetPath === "" ? "true" : undefined}
       onContextMenu={(event) => {
@@ -996,7 +1187,7 @@ export function FileTree({
         event.preventDefault();
         openContextMenu(
           null,
-          "Explorer",
+          ja.explorer.files,
           event.currentTarget,
           event.clientX,
           event.clientY,
@@ -1021,6 +1212,7 @@ export function FileTree({
         ) {
           event.preventDefault();
           onOperation({ kind: "paste", parentPath: "" });
+          return;
         } else if (
           event.key !== "ContextMenu" &&
           !(event.shiftKey && event.key === "F10")
@@ -1031,7 +1223,7 @@ export function FileTree({
         const bounds = event.currentTarget.getBoundingClientRect();
         openContextMenu(
           null,
-          "Explorer",
+          ja.explorer.files,
           event.currentTarget,
           bounds.left + 16,
           bounds.top + 16,
@@ -1043,30 +1235,78 @@ export function FileTree({
     >
       <div className="explorer-controls">
         <button
+          aria-label={folderToggleLabel}
+          className="icon-button"
+          disabled={!hasFolders}
+          onClick={toggleFolders}
+          title={folderToggleLabel}
+          type="button"
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+          >
+            <path
+              d={
+                hasExpandedFolder
+                  ? "m7 3 5 5 5-5M7 21l5-5 5 5M4 12h16"
+                  : "m7 8 5-5 5 5M7 16l5 5 5-5M4 12h16"
+              }
+            />
+          </svg>
+        </button>
+        <button
           aria-pressed={multiSelectMode}
-          className="multi-select-toggle"
+          className="icon-button multi-select-toggle"
+          aria-label={
+            multiSelectMode
+              ? ja.explorer.endSelection
+              : ja.explorer.startSelection
+          }
+          title={
+            multiSelectMode
+              ? ja.explorer.endSelection
+              : ja.explorer.startSelection
+          }
           onClick={() => setMultiSelectMode((current) => !current)}
           type="button"
         >
-          {multiSelectMode
-            ? ja.explorer.endSelection
-            : ja.explorer.startSelection}
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+          >
+            <path d="m3 6 2 2 4-4M12 6h9M3 13h5v5H3zM12 15h9" />
+          </svg>
         </button>
-        <label className="hidden-toggle">
-          <input
-            checked={hiddenVisible}
-            onChange={(event) => {
-              const next = event.currentTarget.checked;
-              setHiddenVisible(next);
-              persistPreferences(next);
-            }}
-            type="checkbox"
-          />
-          {ja.explorer.showHidden}
-        </label>
+        <button
+          className="icon-button hidden-toggle"
+          aria-label={ja.explorer.showHidden}
+          aria-pressed={hiddenVisible}
+          title={ja.explorer.showHidden}
+          type="button"
+          onClick={toggleHidden}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+          >
+            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+            <circle cx="12" cy="12" r="3" />
+            {!hiddenVisible ? <path d="m3 3 18 18" /> : null}
+          </svg>
+        </button>
         <label className="sort-control">
-          {ja.explorer.sort}
           <select
+            ref={sortRef}
             aria-label={ja.explorer.sort}
             onChange={(event) => {
               const next = event.currentTarget.value as SortOrder;
@@ -1101,7 +1341,7 @@ export function FileTree({
           if (!origin) return;
           openContextMenu(
             null,
-            "Explorer",
+            ja.explorer.files,
             origin,
             event.clientX,
             event.clientY,

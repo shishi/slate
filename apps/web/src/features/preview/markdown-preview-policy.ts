@@ -37,6 +37,7 @@ export const markdownSanitizeSchema = {
         "data-footnote-backref",
         "obsidian-wiki-link",
         "obsidian-embed",
+        "slate-link-card",
         "is-unresolved",
       ] as const,
     ],
@@ -70,7 +71,7 @@ export const markdownSanitizeSchema = {
     ],
     img: [
       ...(defaultSchema.attributes?.img ?? []),
-      ["className", "obsidian-embed-image"] as const,
+      ["className", "obsidian-embed-image", "slate-link-card-image"] as const,
       ["width", /^\d+$/] as const,
     ],
     mark: [["className", "obsidian-highlight"] as const],

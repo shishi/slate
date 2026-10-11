@@ -26,7 +26,6 @@ import { ConflictPanel } from "./conflict-panel";
 import { SyncEngine } from "./sync-engine";
 import {
   BrowserSyncTransport,
-  StoragePersistenceStatus,
   SyncProvider,
   type SyncServices,
   UpdateBanner,
@@ -287,7 +286,7 @@ async function expectSupersededRecoveryArtifactsRetained(
     serviceWorker: {
       controller: {},
       addEventListener: vi.fn(),
-      register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+      register: async () => Object.assign(new EventTarget(), { waiting: null }),
     },
   });
   const digestStarted = Promise.withResolvers<void>();
@@ -565,6 +564,143 @@ describe("ConflictPanel", () => {
 });
 
 describe("UpdateBanner", () => {
+  test("detects updates without reloading and stops checking after unmount", async () => {
+    const databaseName = `slate-app-update-${crypto.randomUUID()}`;
+    const worker = Object.assign(new EventTarget(), {
+      state: "installing",
+      postMessage: vi.fn(),
+    });
+    const update = vi.fn(async () => {});
+    const registration = Object.assign(new EventTarget(), {
+      waiting: null as typeof worker | null,
+      installing: null as typeof worker | null,
+      update,
+    });
+    const serviceWorker = Object.assign(new EventTarget(), {
+      controller: {},
+      register: vi.fn(async () => registration),
+    });
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker,
+    });
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <p>update ready</p>
+      </SyncProvider>,
+    );
+    try {
+      await screen.findByText("update ready");
+      expect(update).toHaveBeenCalledOnce();
+      expect(screen.queryByRole("button", { name: "更新を適用" })).toBeNull();
+
+      const checking = Promise.withResolvers<void>();
+      update.mockReturnValueOnce(checking.promise);
+      fireEvent.focus(window);
+      fireEvent(document, new Event("visibilitychange"));
+      expect(update).toHaveBeenCalledTimes(2);
+      await act(async () => checking.resolve());
+
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "hidden",
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(update).toHaveBeenCalledTimes(2);
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      fireEvent(document, new Event("visibilitychange"));
+      await act(async () => undefined);
+      expect(update).toHaveBeenCalledTimes(3);
+
+      vi.stubGlobal("navigator", { ...navigator, onLine: false });
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(update).toHaveBeenCalledTimes(3);
+      vi.stubGlobal("navigator", { ...navigator, onLine: true });
+      fireEvent.online(window);
+      await act(async () => undefined);
+      expect(update).toHaveBeenCalledTimes(4);
+
+      update.mockImplementationOnce(async () => {
+        registration.installing = worker;
+        registration.dispatchEvent(new Event("updatefound"));
+        registration.waiting = worker;
+        registration.installing = null;
+        worker.state = "installed";
+        worker.dispatchEvent(new Event("statechange"));
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(update).toHaveBeenCalledTimes(5);
+      expect(worker.postMessage).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "更新を適用" }));
+      expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+        type: "SKIP_WAITING",
+      });
+
+      view.unmount();
+      fireEvent.focus(window);
+      fireEvent.online(window);
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(update).toHaveBeenCalledTimes(5);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      Reflect.deleteProperty(document, "visibilityState");
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
+  test("observes a worker already installing when registration resolves", async () => {
+    const databaseName = `slate-installing-update-${crypto.randomUUID()}`;
+    const worker = Object.assign(new EventTarget(), {
+      state: "installing",
+      postMessage: vi.fn(),
+    });
+    const registration = Object.assign(new EventTarget(), {
+      installing: worker,
+      waiting: null as typeof worker | null,
+      update: vi.fn(async () => {}),
+    });
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: Object.assign(new EventTarget(), {
+        controller: {},
+        register: async () => registration,
+      }),
+    });
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <p>installing ready</p>
+      </SyncProvider>,
+    );
+    try {
+      await screen.findByText("installing ready");
+      act(() => {
+        registration.waiting = worker;
+        worker.state = "installed";
+        worker.dispatchEvent(new Event("statechange"));
+      });
+      expect(screen.getByRole("button", { name: "更新を適用" })).toBeEnabled();
+      expect(worker.postMessage).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
   test("prompts without applying an update while work is pending", () => {
     const apply = vi.fn();
     const view = render(
@@ -591,21 +727,58 @@ describe("UpdateBanner", () => {
   });
 });
 
-describe("StoragePersistenceStatus", () => {
-  test("surfaces whether the browser granted durable storage", () => {
-    const view = render(<StoragePersistenceStatus persistent={false} />);
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "永続ストレージ: 未許可",
-    );
-
-    view.rerender(<StoragePersistenceStatus persistent={true} />);
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "永続ストレージ: 有効",
-    );
-  });
-});
-
 describe("SyncProvider", () => {
+  test("renders usable children while startup downloads wait and allows a manual sync", async () => {
+    const databaseName = "startup-background-sync";
+    const waiting = Promise.withResolvers<void>();
+    let downloading = true;
+    let contents = "first";
+    const api = transportApi(vi.fn());
+    api.getTree = vi.fn(async () => {
+      if (downloading) await waiting.promise;
+      return {
+        entries: [{ path: "note.md", type: "file" as const, hidden: false }],
+      };
+    });
+    api.readFile = async () => ({
+      kind: "text",
+      content: contents,
+      revision: contents,
+      size: contents.length,
+    });
+    const view = render(
+      <SyncProvider
+        api={api}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    try {
+      await screen.findByRole("status", { name: "復旧編集" });
+      expect(screen.queryByText("ローカルデータを準備中")).toBeNull();
+      expect(capturedSyncServices?.synchronizing).toBe(true);
+      downloading = false;
+      waiting.resolve();
+      await waitFor(() =>
+        expect(capturedSyncServices?.synchronizing).toBe(false),
+      );
+      contents = "second";
+      await act(async () => {
+        await capturedSyncServices?.synchronize();
+      });
+      const vault = await localVaultStorage.createLocalVault();
+      expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
+        "second",
+      );
+      await vault.close();
+    } finally {
+      waiting.resolve();
+      view.unmount();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
   test("keeps an interrupted erasure paused across restart and allows only another erasure", async () => {
     vi.stubGlobal("navigator", {
       storage: { persist: async () => true },
@@ -848,6 +1021,7 @@ describe("SyncProvider", () => {
         register: async () => ({
           waiting: worker,
           addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
         }),
       },
     });
@@ -946,7 +1120,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     capturedSyncServices = null;
@@ -1089,7 +1264,8 @@ describe("SyncProvider", () => {
         serviceWorker: {
           controller: {},
           addEventListener: vi.fn(),
-          register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+          register: async () =>
+            Object.assign(new EventTarget(), { waiting: null }),
         },
       });
       capturedSyncServices = null;
@@ -1175,7 +1351,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     const operationIds: string[] = [];
@@ -1294,7 +1471,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     const reapplyRequests: Array<{
@@ -1497,7 +1675,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     const firstSaveStarted = Promise.withResolvers<void>();
@@ -1673,7 +1852,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     const oldSaveStarted = Promise.withResolvers<void>();
@@ -1851,7 +2031,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     const digestStarted = Promise.withResolvers<void>();
@@ -1967,7 +2148,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     const attemptedOperationIds: string[] = [];
@@ -2080,7 +2262,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     capturedSyncServices = null;
@@ -2189,7 +2372,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     const reapplyContents: string[] = [];
@@ -2330,7 +2514,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
     capturedSyncServices = null;
@@ -2441,7 +2626,8 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
-        register: async () => ({ waiting: null, addEventListener: vi.fn() }),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
       },
     });
 

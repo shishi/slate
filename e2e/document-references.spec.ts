@@ -71,7 +71,7 @@ test("repairs externally renamed link targets from retained hashes after diff co
   await page
     .getByRole("treeitem", { name: "repair-source.md", exact: true })
     .press("Enter");
-  await page.getByRole("tab", { name: "リンク", exact: true }).click();
+  await page.getByRole("tab", { name: "リンク関係", exact: true }).click();
   await page
     .getByRole("button", { name: "修復候補を探す", exact: true })
     .click();
@@ -160,7 +160,7 @@ test("switches document links and opens the related file", async ({ page }) => {
   await page
     .getByRole("treeitem", { name: "references.md", exact: true })
     .press("Enter");
-  await page.getByRole("tab", { name: "リンク" }).click();
+  await page.getByRole("tab", { name: "リンク関係" }).click();
 
   const pane = page.getByRole("region", { name: "リンク関係" });
   await expect(

@@ -75,7 +75,7 @@ test("moves a multi-selection together by dragging one selected entry", async ({
 
   const dialog = page.getByRole("dialog", { name: "2項目を移動" });
   await expect(
-    dialog.getByRole("textbox", { name: "移動先ディレクトリ" }),
+    dialog.getByRole("textbox", { name: "移動先フォルダー" }),
   ).toHaveValue("web");
   await dialog.getByRole("button", { name: "2項目を移動" }).click();
 
@@ -261,14 +261,14 @@ for (const { collision, chain, trash, draft, partial } of [
           .locator(":scope > .tree-entry-label")
           .click({ button: "right" });
         await page
-          .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+          .getByRole("menuitem", { name: "フォルダーを作成", exact: true })
           .click();
         await page
-          .getByRole("textbox", { name: "新しいディレクトリのパス" })
+          .getByRole("textbox", { name: "新しいフォルダーのパス" })
           .fill(`${destination}/created`);
         await page.getByRole("button", { name: "作成", exact: true }).click();
         await expect(
-          page.getByRole("dialog", { name: "ディレクトリを作成", exact: true }),
+          page.getByRole("dialog", { name: "フォルダーを作成", exact: true }),
         ).toBeHidden();
         await folder
           .locator(":scope > .tree-entry-label")
@@ -293,7 +293,7 @@ for (const { collision, chain, trash, draft, partial } of [
           })
           .click();
         await page
-          .getByLabel("Explorerへファイルをアップロード")
+          .getByLabel("ファイル一覧へファイルをアップロード")
           .setInputFiles([
             {
               name: "extra.bin",
@@ -325,13 +325,13 @@ for (const { collision, chain, trash, draft, partial } of [
           .locator(":scope > .tree-entry-label")
           .click({ button: "right" });
         await page
-          .getByRole("menuitem", { name: "Trashへ移動", exact: true })
+          .getByRole("menuitem", { name: "ごみ箱へ移動", exact: true })
           .click();
         await page
-          .getByRole("button", { name: "Trashへ移動する", exact: true })
+          .getByRole("button", { name: "ごみ箱へ移動する", exact: true })
           .click();
         await expect(
-          page.getByText(/元に戻せる操作: Trashへの移動/),
+          page.getByText(/元に戻せる操作: ごみ箱への移動/),
         ).toBeVisible();
         await expect(
           page.getByRole("treeitem", { name: destination, exact: true }),
@@ -394,7 +394,7 @@ for (const { collision, chain, trash, draft, partial } of [
         });
         await expect(recovery).toBeVisible();
         const destinationInput = recovery.getByRole("textbox", {
-          name: "復旧先のディレクトリー名（Vault直下）",
+          name: "復旧先のフォルダー名（Vault直下）",
         });
         await destinationInput.fill(recoveryRoot);
         await recovery
@@ -481,7 +481,7 @@ for (const { collision, chain, trash, draft, partial } of [
         ).toBeVisible();
       } else if (trash) {
         await expect(
-          page.getByText("Trashへ移動しました。", { exact: true }),
+          page.getByText("ごみ箱へ移動しました。", { exact: true }),
         ).toBeVisible();
         expect(
           (
@@ -614,7 +614,9 @@ test("moves an offline-created folder after its pending uploads and preserves ra
     await page.waitForFunction(
       () => navigator.serviceWorker.controller !== null,
     );
-    await expect(page.getByRole("region", { name: "Explorer" })).toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "ファイル一覧" }),
+    ).toBeVisible();
     // Settings are cached after initial replication, so wait for that publication.
     await page.waitForFunction(async () => {
       const database = await new Promise<IDBDatabase>((resolve) => {
@@ -634,14 +636,14 @@ test("moves an offline-created folder after its pending uploads and preserves ra
       }
     });
     await context.setOffline(true);
-    const explorer = page.getByRole("region", { name: "Explorer" });
+    const explorer = page.getByRole("region", { name: "ファイル一覧" });
     await explorer.focus();
     await explorer.press("Shift+F10");
     await page
-      .getByRole("menuitem", { name: "ディレクトリを作成", exact: true })
+      .getByRole("menuitem", { name: "フォルダーを作成", exact: true })
       .click();
     await page
-      .getByRole("textbox", { name: "新しいディレクトリのパス" })
+      .getByRole("textbox", { name: "新しいフォルダーのパス" })
       .fill(source);
     await page.getByRole("button", { name: "作成", exact: true }).click();
     const folder = page.getByRole("treeitem", { name: source, exact: true });
@@ -651,14 +653,16 @@ test("moves an offline-created folder after its pending uploads and preserves ra
     await page
       .getByRole("menuitem", { name: "ファイルをアップロード", exact: true })
       .click();
-    await page.getByLabel("Explorerへファイルをアップロード").setInputFiles([
-      { name: "note.html", mimeType: "text/html", buffer: raw },
-      {
-        name: "data.bin",
-        mimeType: "application/octet-stream",
-        buffer: binary,
-      },
-    ]);
+    await page
+      .getByLabel("ファイル一覧へファイルをアップロード")
+      .setInputFiles([
+        { name: "note.html", mimeType: "text/html", buffer: raw },
+        {
+          name: "data.bin",
+          mimeType: "application/octet-stream",
+          buffer: binary,
+        },
+      ]);
     await expect(
       folder.getByRole("treeitem", { name: "note.html", exact: true }),
     ).toBeVisible();

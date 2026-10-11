@@ -19,7 +19,7 @@ test("shares property display types offline and confirms a recoverable Vault-wid
       .press("Enter");
     await page.getByRole("tab", { name: "属性", exact: true }).click();
     let property = page.getByRole("region", {
-      name: "プロパティー typed_score",
+      name: "属性 typed_score",
       exact: true,
     });
     await expect(property.getByLabel("Vault共通型")).toBeVisible();
@@ -33,7 +33,7 @@ test("shares property display types offline and confirms a recoverable Vault-wid
     await page.reload();
     await page.getByRole("tab", { name: "属性", exact: true }).click();
     property = page.getByRole("region", {
-      name: "プロパティー typed_score",
+      name: "属性 typed_score",
       exact: true,
     });
     await expect(property.getByLabel("Vault共通型")).toHaveValue("number");
@@ -42,7 +42,7 @@ test("shares property display types offline and confirms a recoverable Vault-wid
     await page.reload();
     await page.getByRole("tab", { name: "属性", exact: true }).click();
     await page
-      .getByRole("region", { name: "プロパティー typed_score", exact: true })
+      .getByRole("region", { name: "属性 typed_score", exact: true })
       .getByRole("button", { name: "値の変換をプレビュー", exact: true })
       .click();
     const dialog = page.getByRole("dialog", {
@@ -125,7 +125,7 @@ test("confirms estimated timestamp repair and keeps it after offline reload", as
     await preview
       .getByRole("button", { name: "確認した推定値で修復", exact: true })
       .click();
-    const editor = page.getByRole("textbox", { name: "ソースエディター" });
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
     await expect(editor).toContainText(`updated_at: ${modified}`);
     await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
     const saved = await readFile(fixture, "utf8");
@@ -145,10 +145,10 @@ test("confirms estimated timestamp repair and keeps it after offline reload", as
       .getByRole("treeitem", { name: "timestamp-repair.md", exact: true })
       .press("Enter");
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toContainText(`updated_at: ${modified}`);
     await expect(
-      page.getByRole("textbox", { name: "ソースエディター" }),
+      page.getByRole("textbox", { name: "本文エディター" }),
     ).toContainText("created_at: 2019-01-01T00:00:00.000Z");
   } finally {
     await context.setOffline(false);
@@ -166,10 +166,10 @@ test("edits Markdown properties through canonical save and reload", async ({
   await page.getByRole("tab", { name: "属性" }).click();
 
   const titleProperty = page.getByRole("region", {
-    name: "プロパティー title",
+    name: "属性 title",
   });
   const sourceEditor = page.getByRole("textbox", {
-    name: "ソースエディター",
+    name: "本文エディター",
   });
   const propertiesPane = page.getByRole("region", {
     name: "属性",
@@ -206,11 +206,11 @@ test("edits Markdown properties through canonical save and reload", async ({
   await page.getByRole("tab", { name: "属性" }).click();
   await expect(
     page
-      .getByRole("region", { name: "プロパティー title" })
+      .getByRole("region", { name: "属性 title" })
       .getByRole("textbox", { name: "値" }),
   ).toHaveValue("Edited title");
   await expect(
-    page.getByRole("textbox", { name: "ソースエディター" }),
+    page.getByRole("textbox", { name: "本文エディター" }),
   ).toContainText("title: Edited title");
 });
 
@@ -227,7 +227,7 @@ test("reports invalid frontmatter positions without mutation controls", async ({
     page.getByRole("region", { name: "属性", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
-    /\d+行\d+列のYAMLが不正です。ソースを修正してください。/,
+    /\d+行\d+列のYAMLが不正です。本文を修正してください。/,
   );
   await expect(page.getByRole("region", { name: "属性を追加" })).toHaveCount(0);
   await expect(

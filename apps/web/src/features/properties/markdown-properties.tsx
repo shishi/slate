@@ -28,9 +28,11 @@ type KindSelection = "" | EditableScalarKind;
 function PropertiesContainer({
   children,
   pane,
+  initiallyExpanded,
 }: {
   children: ReactNode;
   pane: boolean;
+  initiallyExpanded: boolean;
 }) {
   return pane ? (
     <section
@@ -41,7 +43,7 @@ function PropertiesContainer({
       {children}
     </section>
   ) : (
-    <details className="markdown-properties" open>
+    <details className="markdown-properties" open={initiallyExpanded}>
       <summary>{ja.properties.title}</summary>
       {children}
     </details>
@@ -427,6 +429,7 @@ export function MarkdownProperties({
   source,
   onChange,
   pane = false,
+  initiallyExpanded = true,
   repairBlockedReason = null,
   onPreviewTimestampRepair,
   onRepairTimestamps,
@@ -436,6 +439,7 @@ export function MarkdownProperties({
   source: string;
   onChange: (source: string) => void;
   pane?: boolean;
+  initiallyExpanded?: boolean;
   api?: Pick<BrowserApi, "getPropertyTypes" | "setPropertyType">;
   onConvertProperty?: (key: string, kind: PropertyType) => void;
   repairBlockedReason?: string | null;
@@ -572,7 +576,7 @@ export function MarkdownProperties({
 
   if (model.status === "invalid") {
     return (
-      <PropertiesContainer pane={pane}>
+      <PropertiesContainer pane={pane} initiallyExpanded={initiallyExpanded}>
         <p role="alert">
           {ja.properties.invalidYaml(model.line, model.column)}
         </p>
@@ -587,7 +591,7 @@ export function MarkdownProperties({
   );
 
   return (
-    <PropertiesContainer pane={pane}>
+    <PropertiesContainer pane={pane} initiallyExpanded={initiallyExpanded}>
       {missingManaged.length > 0 ? (
         <div>
           <p className="property-note">

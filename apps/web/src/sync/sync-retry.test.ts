@@ -47,7 +47,7 @@ async function engineWith(transport: SyncTransport): Promise<SyncEngine> {
     database,
     vault: new MemoryVault(),
     transport,
-    requestPersistence: async () => true,
+    readPersistence: async () => true,
   });
 }
 
@@ -305,7 +305,7 @@ describe("startAutomaticSync", () => {
       database,
       vault,
       transport: new BrowserSyncTransport(remote),
-      requestPersistence: async () => true,
+      readPersistence: async () => true,
     });
     await engine.initialize();
     await engine.enqueue({

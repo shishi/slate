@@ -6,7 +6,10 @@ import type {
 } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "../../ui/icon";
 import { ja } from "../../ui/ja";
+import type { WorkspaceCommand } from "../workspace/command-switcher";
+import { DownloadLink } from "./media-viewer";
 import "pdfjs-dist/web/pdf_viewer.css";
 
 type Match = { page: number; start: number; end: number };
@@ -145,9 +148,11 @@ function PdfPage({
 export function PdfViewer({
   contentUrl,
   path,
+  onCommandsChange,
 }: {
   contentUrl: string;
   path: string;
+  onCommandsChange?: (commands: WorkspaceCommand[]) => void;
 }) {
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -158,7 +163,7 @@ export function PdfViewer({
   const [selected, setSelected] = useState(0);
   const [searching, setSearching] = useState(false);
   const texts = useRef(new Map<number, string>());
-  const filename = path.split("/").at(-1) ?? "document.pdf";
+  const searchInputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     let active = true;
     let task: PDFDocumentLoadingTask | undefined;
@@ -250,26 +255,73 @@ export function PdfViewer({
     () => matches.filter((match) => match.page === page),
     [matches, page],
   );
-  const selectMatch = (index: number) => {
-    const next = (index + matches.length) % matches.length;
-    const match = matches[next];
-    if (match) {
-      setSelected(next);
-      setPage(match.page);
-    }
-  };
+  const commands = useMemo(() => {
+    const selectMatch = (index: number) => {
+      const next = (index + matches.length) % matches.length;
+      const match = matches[next];
+      if (match) {
+        setSelected(next);
+        setPage(match.page);
+      }
+    };
+    return {
+      previousPage: {
+        id: "viewer:pdf-previous-page",
+        label: ja.pdf.previousPage,
+        disabled: !pdf || page <= 1,
+        run: () => {
+          if (pdf && page > 1) setPage(page - 1);
+        },
+      },
+      nextPage: {
+        id: "viewer:pdf-next-page",
+        label: ja.pdf.nextPage,
+        disabled: !pdf || page >= pdf.numPages,
+        run: () => {
+          if (pdf && page < pdf.numPages) setPage(page + 1);
+        },
+      },
+      search: {
+        id: "viewer:pdf-search",
+        label: ja.pdf.search,
+        disabled: !pdf,
+        run: () => searchInputRef.current?.focus(),
+      },
+      previousMatch: {
+        id: "viewer:pdf-previous-match",
+        label: ja.pdf.previousMatch,
+        disabled: !matches.length,
+        run: () => selectMatch(selected - 1),
+      },
+      nextMatch: {
+        id: "viewer:pdf-next-match",
+        label: ja.pdf.nextMatch,
+        disabled: !matches.length,
+        run: () => selectMatch(selected + 1),
+      },
+    } satisfies Record<string, WorkspaceCommand>;
+  }, [matches, pdf, page, selected]);
+  useEffect(() => {
+    onCommandsChange?.(
+      Object.values(commands).map((command) => ({ ...command, detail: path })),
+    );
+    return () => onCommandsChange?.([]);
+  }, [commands, path, onCommandsChange]);
   return (
     <section aria-label={ja.pdf.title} className="media-viewer pdf-viewer">
       <div className="viewer-toolbar">
         <button
+          className="icon-button"
+          title={ja.pdf.previousPage}
+          aria-label={ja.pdf.previousPage}
           type="button"
-          disabled={!pdf || page <= 1}
-          onClick={() => setPage((value) => value - 1)}
+          disabled={commands.previousPage.disabled}
+          onClick={commands.previousPage.run}
         >
-          {ja.pdf.previousPage}
+          <Icon name="previous" />
         </button>
         <label>
-          {ja.pdf.page}
+          <span className="sr-only">{ja.pdf.page}</span>
           <input
             type="number"
             min={1}
@@ -290,14 +342,17 @@ export function PdfViewer({
         </label>
         <span>/ {pdf?.numPages ?? "—"}</span>
         <button
+          className="icon-button"
+          title={ja.pdf.nextPage}
+          aria-label={ja.pdf.nextPage}
           type="button"
-          disabled={!pdf || page >= pdf.numPages}
-          onClick={() => setPage((value) => value + 1)}
+          disabled={commands.nextPage.disabled}
+          onClick={commands.nextPage.run}
         >
-          {ja.pdf.nextPage}
+          <Icon name="next" />
         </button>
         <label>
-          {ja.pdf.scale}
+          <span className="sr-only">{ja.pdf.scale}</span>
           <select
             value={scale}
             onChange={(event) => setScale(Number(event.currentTarget.value))}
@@ -309,14 +364,19 @@ export function PdfViewer({
             ))}
           </select>
         </label>
-        <a download={filename} href={contentUrl}>
-          {ja.common.download}
-        </a>
+        <DownloadLink
+          className="icon-button"
+          path={path}
+          contentUrl={contentUrl}
+        >
+          <Icon name="download" />
+        </DownloadLink>
       </div>
       <div className="viewer-toolbar">
         <label>
           {ja.pdf.search}
           <input
+            ref={searchInputRef}
             value={query}
             disabled={!pdf}
             onChange={(event) => setQuery(event.currentTarget.value)}
@@ -324,18 +384,24 @@ export function PdfViewer({
           />
         </label>
         <button
+          className="icon-button"
+          title={ja.pdf.previousMatch}
+          aria-label={ja.pdf.previousMatch}
           type="button"
-          disabled={!matches.length}
-          onClick={() => selectMatch(selected - 1)}
+          disabled={commands.previousMatch.disabled}
+          onClick={commands.previousMatch.run}
         >
-          {ja.pdf.previousMatch}
+          <Icon name="previous" />
         </button>
         <button
+          className="icon-button"
+          title={ja.pdf.nextMatch}
+          aria-label={ja.pdf.nextMatch}
           type="button"
-          disabled={!matches.length}
-          onClick={() => selectMatch(selected + 1)}
+          disabled={commands.nextMatch.disabled}
+          onClick={commands.nextMatch.run}
         >
-          {ja.pdf.nextMatch}
+          <Icon name="next" />
         </button>
         {query ? (
           <span role="status">

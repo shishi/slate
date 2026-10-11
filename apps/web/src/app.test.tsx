@@ -10,6 +10,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import "./test/setup";
 import { App, type BrowserApi } from "./app";
@@ -169,43 +170,6 @@ function createApi(overrides: Partial<BrowserApi> = {}): BrowserApi {
   };
 }
 
-test("shows MCP activity and pages through retained metadata", async () => {
-  const getActivity = vi.fn(async (beforeId?: number) => ({
-    entries: [
-      {
-        id: beforeId ? 1 : 2,
-        occurredAt: "2026-10-04T00:00:00Z",
-        client: "test-agent",
-        operationId: beforeId ? "older-edit" : "latest-edit",
-        tool: "save_text",
-        target: beforeId ? "old.html" : "new.html",
-        success: !beforeId,
-        revision: "file-revision",
-      },
-    ],
-    ...(beforeId ? {} : { nextCursor: 2 }),
-  }));
-  render(<App api={createApi({ getActivity })} />);
-  await settleEffects();
-  fireEvent.click(screen.getByRole("button", { name: "アクティビティ" }));
-  await settleEffects();
-  const dialog = screen.getByRole("dialog", { name: "アクティビティ" });
-  expect(within(dialog).getByText("latest-edit")).toBeVisible();
-  expect(within(dialog).getByText("成功")).toBeVisible();
-  expect(within(dialog).getByText("test-agent")).toBeVisible();
-  fireEvent.click(within(dialog).getByRole("button", { name: "古い記録" }));
-  await settleEffects();
-  expect(getActivity).toHaveBeenLastCalledWith(2);
-  expect(within(dialog).getByText("older-edit")).toBeVisible();
-  expect(within(dialog).getByText("失敗")).toBeVisible();
-  fireEvent.click(
-    within(dialog).getByRole("button", { name: "最新の記録を更新" }),
-  );
-  await settleEffects();
-  expect(getActivity).toHaveBeenLastCalledWith(undefined);
-  expect(within(dialog).getByText("latest-edit")).toBeVisible();
-});
-
 async function settleEffects() {
   await act(async () => {
     await Promise.resolve();
@@ -219,6 +183,311 @@ function openEntryActions(label: string) {
 }
 
 describe("App", () => {
+  test("keeps selected file commands available when the Explorer is collapsed", async () => {
+    const moveEntries = vi.fn();
+    render(<App api={createApi({ moveEntries })} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "ファイル一覧を折りたたむ" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "コマンドパレット" }));
+    const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+    fireEvent.change(within(palette).getByRole("combobox"), {
+      target: { value: "選択項目を移動" },
+    });
+    const move = within(palette).getByRole("option", {
+      name: /選択項目を移動/,
+    });
+    expect(move).toHaveTextContent("note.md");
+    expect(move).toHaveTextContent("notes/day.md");
+    fireEvent.click(move);
+    const dialog = screen.getByRole("dialog", { name: /移動/ });
+    expect(dialog).toHaveTextContent("2項目を移動");
+    expect(moveEntries).not.toHaveBeenCalled();
+  });
+
+  test("opens workspace destinations from the command palette without confirming destructive actions", async () => {
+    const eraseLocalData = vi.fn();
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          eraseLocalData,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    for (const [label, name] of [
+      ["変更履歴を開く", "変更履歴"],
+      ["文書の属性を開く", "属性"],
+      ["リンク関係を表示", "リンク関係"],
+      ["未参照ファイルを表示", "未参照ファイル"],
+      ["目次を表示", "目次"],
+    ]) {
+      fireEvent.click(screen.getByRole("button", { name: "コマンドパレット" }));
+      const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+      fireEvent.change(within(palette).getByRole("combobox"), {
+        target: { value: label },
+      });
+      fireEvent.click(
+        within(palette).getByRole("option", { name: new RegExp(label ?? "") }),
+      );
+      expect(
+        screen.getByRole("tab", { name: new RegExp(name ?? "") }),
+      ).toHaveAttribute("aria-selected", "true");
+    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      fireEvent.click(screen.getByRole("button", { name: "コマンドパレット" }));
+      const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+      fireEvent.change(within(palette).getByRole("combobox"), {
+        target: { value: "ごみ箱" },
+      });
+      fireEvent.click(
+        within(palette).getByRole("option", { name: "ごみ箱を開く" }),
+      );
+      expect(screen.getByRole("region", { name: "ごみ箱" })).toBeVisible();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "コマンドパレット" }));
+    const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+    fireEvent.change(within(palette).getByRole("combobox"), {
+      target: { value: "端末内データの消去画面を開く" },
+    });
+    fireEvent.click(within(palette).getByRole("option"));
+    expect(
+      screen.getByRole("dialog", { name: "端末内データの消去" }),
+    ).toBeVisible();
+    expect(eraseLocalData).not.toHaveBeenCalled();
+  });
+
+  test.each([false, true])(
+    "refreshes the list and document after joining an ongoing sync, preserving concurrent edits (%s)",
+    async (editDuringSync) => {
+      const finished = Promise.withResolvers<void>();
+      const getTree = vi.fn(async () => tree);
+      const readFile = vi.fn(createApi().readFile);
+      const api = createApi({ getTree, readFile });
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        synchronize: () => finished.promise,
+        synchronizing: true,
+      };
+      const rendered = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Vault 全体を同期中" }),
+      );
+      await settleEffects();
+      getTree.mockResolvedValue({
+        entries: [
+          ...tree.entries,
+          { path: "added.md", type: "file", hidden: false, size: 1 },
+        ],
+      });
+      readFile.mockResolvedValue({
+        kind: "text",
+        content: "server updated",
+        revision: "server-new",
+        size: 14,
+      });
+      if (editDuringSync) {
+        const editor = screen.getByRole("textbox", { name: "本文エディター" });
+        const view = EditorView.findFromDOM(editor);
+        act(() =>
+          view?.dispatch({
+            changes: {
+              from: 0,
+              to: view.state.doc.length,
+              insert: "local edit",
+            },
+          }),
+        );
+      }
+      await act(async () => {
+        finished.resolve();
+        await finished.promise;
+      });
+      rendered.rerender(
+        <App api={api} sync={{ ...sync, synchronizing: false }} />,
+      );
+      expect(
+        await screen.findByRole("treeitem", { name: "added.md" }),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        ).toHaveTextContent(editDuringSync ? "local edit" : "server updated"),
+      );
+    },
+  );
+
+  test.each([false, true])(
+    "manually synchronizes the list and document without replacing edits made during sync (%s)",
+    async (editDuringSync) => {
+      const finished = Promise.withResolvers<void>();
+      const synchronize = vi.fn(() => finished.promise);
+      const getTree = vi.fn(async () => tree);
+      const readFile = vi.fn(createApi().readFile);
+      const api = createApi({ getTree, readFile });
+      const rendered = render(
+        <App
+          api={api}
+          sync={{
+            enqueueDraft: async () => undefined,
+            flushDrafts: async () => undefined,
+            synchronize,
+          }}
+        />,
+      );
+      await settleEffects();
+      const syncButton = screen.getByRole("button", {
+        name: "Vault 全体を同期",
+      });
+      const trashButton = screen.getByRole("button", { name: "ごみ箱を開く" });
+      expect(syncButton.closest(".panel-heading-actions")).toBe(
+        trashButton.parentElement,
+      );
+      expect(syncButton.nextElementSibling).toBe(trashButton);
+      expect(
+        screen.queryByRole("status", { name: "Vault 全体の同期" }),
+      ).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Vault 全体を同期" }));
+      await waitFor(() => expect(synchronize).toHaveBeenCalledOnce());
+      expect(
+        screen.getByRole("button", { name: "Vault 全体を同期中" }),
+      ).toBeEnabled();
+      expect(
+        screen.getByRole("dialog", { name: "Vault 全体の同期" }),
+      ).toBeVisible();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(
+        screen.queryByRole("dialog", { name: "Vault 全体の同期" }),
+      ).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Vault 全体を同期中" }),
+      );
+      expect(
+        screen.getByRole("dialog", { name: "Vault 全体の同期" }),
+      ).toBeVisible();
+      expect(synchronize).toHaveBeenCalledOnce();
+      fireEvent.pointerDown(screen.getByRole("heading", { name: "Slate" }));
+      expect(
+        screen.queryByRole("dialog", { name: "Vault 全体の同期" }),
+      ).toBeNull();
+      finished.resolve();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Vault 全体を同期" }),
+        ).toBeEnabled(),
+      );
+      const nextSync = Promise.withResolvers<void>();
+      synchronize.mockImplementation(() => nextSync.promise);
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      getTree.mockResolvedValue({
+        entries: [
+          ...tree.entries,
+          { path: "added.md", type: "file", hidden: false, size: 1 },
+        ],
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Vault 全体を同期" }));
+      await waitFor(() => expect(synchronize).toHaveBeenCalledTimes(2));
+      expect(
+        screen.getByRole("button", { name: "Vault 全体を同期中" }),
+      ).toBeEnabled();
+      readFile.mockResolvedValue({
+        kind: "text",
+        content: "server updated",
+        revision: "server-new",
+        size: 14,
+      });
+      if (editDuringSync) {
+        const editor = screen.getByRole("textbox", { name: "本文エディター" });
+        const view = EditorView.findFromDOM(editor);
+        act(() =>
+          view?.dispatch({
+            changes: {
+              from: 0,
+              to: view.state.doc.length,
+              insert: "edited during sync",
+            },
+          }),
+        );
+      }
+      nextSync.resolve();
+      expect(
+        await screen.findByRole("treeitem", { name: "added.md" }),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Vault 全体を同期" }),
+        ).toBeEnabled(),
+      );
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveTextContent(
+        editDuringSync ? "edited during sync" : "server updated",
+      );
+      fireEvent.click(screen.getByRole("treeitem", { name: "added.md" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        ).toHaveTextContent("server updated"),
+      );
+      rendered.rerender(
+        <App
+          api={api}
+          sync={{
+            enqueueDraft: async () => undefined,
+            flushDrafts: async () => undefined,
+            synchronize,
+            state: {
+              status: "partial",
+              persistentStorage: false,
+              pendingCount: 0,
+              conflicts: [],
+              unavailablePaths: ["unreadable.md"],
+            },
+          }}
+        />,
+      );
+      expect(
+        screen.getByRole("button", { name: "Vault 全体を同期" }),
+      ).toBeEnabled();
+      fireEvent.click(screen.getByRole("button", { name: "Vault 全体を同期" }));
+      await settleEffects();
+      const vaultStatus = screen.getByRole("status", {
+        name: "Vault 全体の同期",
+      });
+      expect(vaultStatus).toHaveTextContent(
+        "一部のファイルを取得できませんでした。",
+      );
+      expect(vaultStatus.closest("header, .editor-panel")).toBeNull();
+      fireEvent.click(screen.getByText("取得できなかったファイル"));
+      expect(screen.getByText("unreadable.md")).toBeVisible();
+      fireEvent.click(
+        within(
+          screen.getByRole("dialog", { name: "Vault 全体の同期" }),
+        ).getByRole("button", { name: "閉じる" }),
+      );
+      expect(
+        screen.queryByRole("status", { name: "Vault 全体の同期" }),
+      ).toBeNull();
+    },
+  );
+
   test("explains rejected filenames and suggests a portable replacement", async () => {
     const createFile = vi
       .fn()
@@ -269,7 +538,7 @@ describe("App", () => {
       await settleEffects();
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
       await settleEffects();
-      const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
       expect(editor).toHaveAttribute("contenteditable", "false");
       act(() =>
         receive?.(
@@ -353,7 +622,7 @@ describe("App", () => {
       await settleEffects();
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
       await settleEffects();
-      const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
       expect(editor).toHaveAttribute("contenteditable", "true");
       act(() =>
         receive?.(
@@ -441,7 +710,7 @@ describe("App", () => {
           );
           await waitFor(() =>
             expect(
-              screen.queryByRole("textbox", { name: "ソースエディター" }),
+              screen.queryByRole("textbox", { name: "本文エディター" }),
             ).not.toBeInTheDocument(),
           );
         } else
@@ -460,7 +729,7 @@ describe("App", () => {
         if (action === "handoff") {
           expect(flushDrafts).not.toHaveBeenCalled();
           expect(
-            screen.getByRole("textbox", { name: "ソースエディター" }),
+            screen.getByRole("textbox", { name: "本文エディター" }),
           ).toHaveAttribute("contenteditable", "false");
         }
       } finally {
@@ -560,7 +829,7 @@ describe("App", () => {
         confirmationId: "00000000-0000-4000-8000-000000000001",
       }),
     );
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(proposed);
     expect(save).not.toHaveBeenCalled();
   });
@@ -584,8 +853,8 @@ describe("App", () => {
 
     expect(screen.getByRole("treeitem", { name: ".obsidian" })).toBeVisible();
     expect(
-      screen.getByRole("checkbox", { name: "隠しファイルを表示" }),
-    ).toBeChecked();
+      screen.getByRole("button", { name: "隠しファイルを表示" }),
+    ).toHaveAttribute("aria-pressed", "true");
   });
 
   test("opens Trash from the Explorer header and restores its selected item", async () => {
@@ -633,9 +902,11 @@ describe("App", () => {
 
     render(<App api={api} />);
     await settleEffects();
-    fireEvent.click(screen.getByRole("button", { name: "Trashを開く" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱を開く" }));
 
-    expect(await screen.findByRole("heading", { name: "Trash" })).toBeVisible();
+    expect(
+      await screen.findByRole("heading", { name: "ごみ箱" }),
+    ).toBeVisible();
     await waitFor(() =>
       expect(screen.queryByRole("treeitem", { name: "note.md" })).toBeNull(),
     );
@@ -650,7 +921,9 @@ describe("App", () => {
       expect.objectContaining({ baseRevision: "revision-deleted" }),
     );
     await waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Explorer" })).toBeVisible(),
+      expect(
+        screen.getByRole("heading", { name: "ファイル一覧" }),
+      ).toBeVisible(),
     );
     expect(screen.getByRole("treeitem", { name: "deleted.md" })).toBeVisible();
     fireEvent.click(
@@ -686,11 +959,11 @@ describe("App", () => {
         "true",
       );
       expect(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       ).toBeVisible();
     });
     const firstEditor = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!firstEditor) throw new Error("CodeMirror EditorView was not created");
     firstEditor.scrollDOM.scrollTop = 137;
@@ -704,6 +977,9 @@ describe("App", () => {
       ),
     );
     fireEvent.click(screen.getByRole("button", { name: "note.md を固定" }));
+    expect(
+      screen.getByRole("button", { name: "note.md の固定を解除" }),
+    ).toHaveTextContent("固定中");
     const dayTab = screen.getByRole("tab", { name: "day.md" });
     const noteTab = screen.getByRole("tab", { name: "note.md" });
     fireEvent.dragStart(dayTab);
@@ -722,12 +998,12 @@ describe("App", () => {
       within(screen.getByLabelText("最近開いたファイル"))
         .getAllByRole("option")
         .map((option) => option.textContent),
-    ).toEqual(["day.md", "note.md"]);
+    ).toEqual(["day.md", "note.md — 固定中"]);
 
     fireEvent.click(screen.getByRole("tab", { name: "note.md" }));
     await waitFor(() => {
       const restoredEditor = EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       );
       expect(restoredEditor?.scrollDOM.scrollTop).toBe(137);
     });
@@ -817,7 +1093,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
 
-    const sync = screen.getByRole("button", { name: "スクロール同期" });
+    const sync = screen.getByRole("button", { name: "スクロール連動" });
     expect(sync).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(sync);
     expect(sync).toHaveAttribute("aria-pressed", "false");
@@ -837,10 +1113,51 @@ describe("App", () => {
       ),
     );
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     expect(view?.state.selection.main.anchor).toBe(
       source.indexOf("Last paragraph."),
+    );
+  });
+
+  test("shows paths in tabs only while duplicate basenames are open", async () => {
+    render(
+      <App
+        api={createApi({
+          getTree: async () => ({
+            entries: [
+              ...tree.entries,
+              { path: "day.md", type: "file", hidden: false, size: 8 },
+            ],
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(
+      screen.getByRole("treeitem", { name: "day.md（notes/day.md）" }),
+    );
+    await settleEffects();
+    expect(screen.getByRole("tab", { name: "day.md" })).toHaveTextContent(
+      /^day\.md$/,
+    );
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md（day.md）" }));
+    await settleEffects();
+    expect(screen.getByRole("tab", { name: "notes/day.md" })).toHaveTextContent(
+      /^notes\/day\.md$/,
+    );
+    expect(screen.getByRole("tab", { name: "day.md" })).toHaveTextContent(
+      /^day\.md$/,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "day.md を閉じる" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "notes/day.md" })).toBeNull(),
+    );
+    expect(screen.getByRole("tab", { name: "day.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
     );
   });
 
@@ -864,7 +1181,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "note.md を閉じる" }));
     await waitFor(() =>
       expect(
-        screen.queryByRole("textbox", { name: "ソースエディター" }),
+        screen.queryByRole("textbox", { name: "本文エディター" }),
       ).toBeNull(),
     );
     expect(
@@ -872,34 +1189,91 @@ describe("App", () => {
     ).toBeNull();
   });
 
-  test("keeps the final tab open when flushing recovery drafts fails", async () => {
-    render(
-      <App
-        api={createApi()}
-        sync={{
-          enqueueDraft: async () => undefined,
-          flushDrafts: async () => {
-            throw new Error("draft flush failed");
-          },
-        }}
-      />,
-    );
+  test("middle-click closes the pointed tab while preserving pinned tabs", async () => {
+    render(<App api={createApi()} />);
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-
-    fireEvent.click(screen.getByRole("button", { name: "note.md を閉じる" }));
-
-    await waitFor(() =>
-      expect(
-        screen.getByText("保存できなかったため、タブを閉じませんでした。"),
-      ).toBeVisible(),
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    fireEvent(
+      screen.getByRole("tab", { name: "note.md" }),
+      new MouseEvent("auxclick", { bubbles: true, button: 1 }),
     );
-    expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "note.md" })).toBeNull(),
+    );
+    expect(screen.getByRole("tab", { name: "day.md" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
+    fireEvent.click(screen.getByRole("button", { name: "day.md を固定" }));
+    fireEvent(
+      screen.getByRole("tab", { name: "day.md" }),
+      new MouseEvent("auxclick", { bubbles: true, button: 1 }),
+    );
+    await settleEffects();
+    expect(screen.getByRole("tab", { name: "day.md" })).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "day.md の固定を解除" }),
+    );
+    fireEvent(
+      screen.getByRole("tab", { name: "day.md" }),
+      new MouseEvent("auxclick", { bubbles: true, button: 2 }),
+    );
+    expect(screen.getByRole("tab", { name: "day.md" })).toBeVisible();
+    fireEvent(
+      screen.getByRole("tab", { name: "day.md" }),
+      new MouseEvent("auxclick", { bubbles: true, button: 1 }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "day.md" })).toBeNull(),
+    );
+    expect(
+      screen.queryByRole("textbox", { name: "本文エディター" }),
+    ).toBeNull();
   });
+
+  test.each(["close button", "middle click"])(
+    "keeps the final tab open when flushing recovery drafts fails (%s)",
+    async (method) => {
+      render(
+        <App
+          api={createApi()}
+          sync={{
+            enqueueDraft: async () => undefined,
+            flushDrafts: async () => {
+              throw new Error("draft flush failed");
+            },
+          }}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+
+      if (method === "middle click") {
+        fireEvent(
+          screen.getByRole("tab", { name: "note.md" }),
+          new MouseEvent("auxclick", { bubbles: true, button: 1 }),
+        );
+      } else {
+        fireEvent.click(
+          screen.getByRole("button", { name: "note.md を閉じる" }),
+        );
+      }
+
+      await waitFor(() =>
+        expect(
+          screen.getByText("保存できなかったため、タブを閉じませんでした。"),
+        ).toBeVisible(),
+      );
+      expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    },
+  );
 
   test("requires an explicit action before editing text larger than the warning threshold", async () => {
     const api = createApi({
@@ -914,7 +1288,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     expect(view?.state.readOnly).toBe(true);
     fireEvent.click(
@@ -947,7 +1321,7 @@ describe("App", () => {
       await settleEffects();
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
       await settleEffects();
-      const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
       expect(EditorView.findFromDOM(editor)?.state.readOnly).toBe(true);
       expect(
         screen.getByRole("button", { name: "大容量テキストを編集" }),
@@ -1006,17 +1380,17 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "設定" }));
     const dialog = screen.getByRole("dialog", { name: "設定" });
     await waitFor(() =>
-      expect(within(dialog).getByLabelText("添付先ディレクトリー")).toHaveValue(
+      expect(within(dialog).getByLabelText("添付先フォルダー")).toHaveValue(
         "_assets",
       ),
     );
-    expect(within(dialog).getByText(/^添付先はサーバー共通/)).toBeVisible();
+    expect(within(dialog).getByText(/^すべての端末に適用します/)).toBeVisible();
     const autoUpdateLinks = within(dialog).getByLabelText(
-      "改名・移動時にリンクを自動更新",
+      "名前変更・移動時にリンクを自動更新",
     );
     expect(autoUpdateLinks).not.toBeChecked();
     fireEvent.click(autoUpdateLinks);
-    fireEvent.change(within(dialog).getByLabelText("添付先ディレクトリー"), {
+    fireEvent.change(within(dialog).getByLabelText("添付先フォルダー"), {
       target: { value: "media/images" },
     });
     fireEvent.change(
@@ -1109,7 +1483,7 @@ describe("App", () => {
       expect(within(dialog).getByText("100 バイト")).toBeVisible(),
     );
     expect(within(dialog).getByText("1,000 バイト")).toBeVisible();
-    expect(within(dialog).getByText("永続化: 許可済み")).toBeVisible();
+    expect(within(dialog).getByText("保存の保護: 許可済み")).toBeVisible();
     expect(within(dialog).getByText("old.png")).toBeVisible();
     expect(
       within(dialog).getByText("容量不足で古く使っていない複製を除外"),
@@ -1126,16 +1500,29 @@ describe("App", () => {
     expect(within(dialog).getByText("使用量: 取得不可")).toBeVisible();
     expect(within(dialog).getByText("容量: 取得不可")).toBeVisible();
     expect(within(dialog).getByText("large.dat")).toBeVisible();
-    expect(within(dialog).getByText("永続化: 未許可")).toBeVisible();
+    expect(within(dialog).getByText("保存の保護: 未許可")).toBeVisible();
     expect(readStorageOverview).toHaveBeenCalledTimes(2);
     const wrap = within(dialog).getByRole("checkbox", {
       name: "長い行を折り返す",
     });
     expect(wrap).not.toBeChecked();
     fireEvent.click(wrap);
-    fireEvent.click(
-      within(dialog).getByRole("checkbox", { name: "検索に正規表現を使う" }),
-    );
+    expect(
+      within(dialog).queryByRole("checkbox", { name: "検索に正規表現を使う" }),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("checkbox", {
+        name: "検索を現在のファイルに絞る",
+      }),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("checkbox", {
+        name: "ファイル一覧を折りたたむ",
+      }),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("checkbox", { name: "右ペインを折りたたむ" }),
+    ).toBeNull();
     fireEvent.click(
       within(dialog).getByRole("checkbox", { name: "行番号を表示" }),
     );
@@ -1149,11 +1536,94 @@ describe("App", () => {
         editorLineWrapping: true,
         editorLineNumbers: false,
         markdownViewMode: "split",
-        searchRegex: true,
+        searchRegex: false,
       });
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "閉じる" }));
     expect(screen.queryByRole("dialog", { name: "設定" })).toBeNull();
+  });
+
+  test("requests storage protection and reports the browser decision", async () => {
+    vi.stubGlobal("isSecureContext", true);
+    const persist = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    const originalStorage = Object.getOwnPropertyDescriptor(
+      navigator,
+      "storage",
+    );
+    Object.defineProperty(navigator, "storage", {
+      configurable: true,
+      value: { persist },
+    });
+    const readStorageOverview = vi
+      .fn()
+      .mockResolvedValue({ persistentStorage: false, onlineOnlyFiles: [] });
+    try {
+      render(
+        <App
+          api={createApi()}
+          sync={{
+            enqueueDraft: async () => undefined,
+            flushDrafts: async () => undefined,
+            readStorageOverview,
+          }}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("button", { name: "設定" }));
+      const dialog = screen.getByRole("dialog", { name: "設定" });
+      const request = await within(dialog).findByRole("button", {
+        name: "保存の保護をリクエスト",
+      });
+      await waitFor(() => expect(request).toBeEnabled());
+      fireEvent.click(request);
+      await waitFor(() => expect(persist).toHaveBeenCalledTimes(1));
+      expect(
+        await within(dialog).findByText(/ブラウザーが今回は許可しませんでした/),
+      ).toBeVisible();
+      readStorageOverview.mockResolvedValue({
+        persistentStorage: true,
+        onlineOnlyFiles: [],
+      });
+      await waitFor(() => expect(request).toBeEnabled());
+      fireEvent.click(request);
+      expect(
+        await within(dialog).findByText("保存の保護: 許可済み"),
+      ).toBeVisible();
+      expect(persist).toHaveBeenCalledTimes(2);
+      expect(
+        within(dialog).queryByRole("button", {
+          name: "保存の保護をリクエスト",
+        }),
+      ).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      if (originalStorage)
+        Object.defineProperty(navigator, "storage", originalStorage);
+      else Reflect.deleteProperty(navigator, "storage");
+    }
+  });
+
+  test("explains how to enable storage protection over LAN HTTP", async () => {
+    vi.stubGlobal("isSecureContext", false);
+    try {
+      render(<App api={createApi()} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("button", { name: "設定" }));
+      const dialog = screen.getByRole("dialog", { name: "設定" });
+      expect(
+        within(dialog).getByText(/HTTPS の URL で開き直して/),
+      ).toBeVisible();
+      expect(
+        within(dialog).queryByRole("button", {
+          name: "保存の保護をリクエスト",
+        }),
+      ).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   test("fetches fresh attachment settings for each batch, creates ancestors, and stops on a settings failure", async () => {
@@ -1191,7 +1661,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({ selection: { anchor: view.state.doc.length } });
@@ -1257,7 +1727,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({ selection: { anchor: view.state.doc.length } });
@@ -1370,7 +1840,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({ selection: { anchor: view.state.doc.length } });
@@ -1422,7 +1892,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({ selection: { anchor: view.state.doc.length } });
@@ -1438,7 +1908,7 @@ describe("App", () => {
     );
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent(
-        "Explorerを更新できませんでした。",
+        "ファイル一覧を更新できませんでした。",
       ),
     );
   });
@@ -1583,15 +2053,15 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", {
-        name: "Trashへ移動",
+        name: "ごみ箱へ移動",
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
     await settleEffects();
 
     expect(trashEntry).not.toHaveBeenCalled();
     expect(
-      screen.getByText("添付処理中のため、Trashへの移動を中止しました。"),
+      screen.getByText("添付処理中のため、ごみ箱への移動を中止しました。"),
     ).toBeVisible();
 
     upload.resolve(
@@ -1608,9 +2078,9 @@ describe("App", () => {
     ],
     [
       "trash",
-      "Trashへ移動",
-      "Trashへ移動する",
-      "添付処理中のため、Trashへの移動を中止しました。",
+      "ごみ箱へ移動",
+      "ごみ箱へ移動する",
+      "添付処理中のため、ごみ箱への移動を中止しました。",
     ],
   ] as const)(
     "blocks %s of the asset directory while an attachment is pending",
@@ -1697,7 +2167,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({
@@ -1739,7 +2209,7 @@ describe("App", () => {
 
   test.each([
     ["move", "名前変更・移動", "移動"],
-    ["trash", "Trashへ移動", "Trashへ移動する"],
+    ["trash", "ごみ箱へ移動", "ごみ箱へ移動する"],
   ] as const)(
     "does not start an attachment while %s is waiting for the server",
     async (kind, menuLabel, submitLabel) => {
@@ -1856,7 +2326,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -1939,7 +2409,7 @@ describe("App", () => {
     expect(screen.getByText("問題: 1件")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
     expect(view.state.doc.toString()).toBe("# Initial");
@@ -2008,7 +2478,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -2101,7 +2571,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const property = within(
-      screen.getByRole("region", { name: "プロパティー title" }),
+      screen.getByRole("region", { name: "属性 title" }),
     ).getByRole("textbox", { name: "値" });
     expect(property).not.toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "編集内容を復元" }));
@@ -2114,20 +2584,21 @@ describe("App", () => {
     );
     expect(property).toBeDisabled();
     expect(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveAttribute("contenteditable", "false");
     await act(async () => {
       complete({ path: "note.md", content, revision: "restored" });
     });
     await waitFor(() =>
       expect(
-        within(
-          screen.getByRole("region", { name: "プロパティー title" }),
-        ).getByRole("textbox", { name: "値" }),
+        within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+          "textbox",
+          { name: "値" },
+        ),
       ).not.toBeDisabled(),
     );
     expect(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveAttribute("contenteditable", "true");
   });
 
@@ -2239,7 +2710,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -2302,7 +2773,7 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
       await settleEffects();
       const view = EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       );
       if (!view) throw new Error("CodeMirror EditorView was not created");
       act(() => {
@@ -2363,7 +2834,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -2380,15 +2851,17 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("note.md").getByRole("menuitem", {
-        name: "Trashへ移動",
+        name: "ごみ箱へ移動",
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
     await settleEffects();
     expect(trashes).toHaveLength(0);
     expect(screen.getByText("note.md", { selector: "strong" })).toBeVisible();
     expect(
-      screen.getByText("未解決の編集があるため、Trashへの移動を中止しました。"),
+      screen.getByText(
+        "未解決の編集があるため、ごみ箱への移動を中止しました。",
+      ),
     ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
 
@@ -2446,7 +2919,7 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
       await settleEffects();
       const view = EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       );
       if (!view) throw new Error("CodeMirror EditorView was not created");
       act(() => {
@@ -2508,7 +2981,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -2586,7 +3059,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -2656,7 +3129,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const editorA = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editorA = screen.getByRole("textbox", { name: "本文エディター" });
     const viewA = EditorView.findFromDOM(editorA);
     if (!viewA) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -2668,7 +3141,7 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
-    const editorB = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editorB = screen.getByRole("textbox", { name: "本文エディター" });
     const viewB = EditorView.findFromDOM(editorB);
     if (!viewB) throw new Error("CodeMirror EditorView was not created");
     expect(viewB.state.doc.toString()).toBe("document B");
@@ -2736,7 +3209,7 @@ describe("App", () => {
     await settleEffects();
     expect(screen.getByText("notes/day.md")).toBeVisible();
     expect(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveTextContent("latest selection");
 
     await act(async () => {
@@ -2754,7 +3227,7 @@ describe("App", () => {
 
     expect(screen.getByText("notes/day.md")).toBeVisible();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     expect(view?.state.doc.toString()).toBe("latest selection");
   });
@@ -2805,7 +3278,7 @@ describe("App", () => {
     expect(screen.getByText("note.md", { selector: "strong" })).toBeVisible();
     expect(
       EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       )?.state.doc.toString(),
     ).toBe("current document");
   });
@@ -2904,11 +3377,11 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", {
-        name: "ディレクトリを作成",
+        name: "フォルダーを作成",
       }),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "新しいディレクトリのパス" }),
+      screen.getByRole("textbox", { name: "新しいフォルダーのパス" }),
       { target: { value: "notes/archive" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
@@ -2932,13 +3405,13 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      noteActions().getByRole("menuitem", { name: "Trashへ移動" }),
+      noteActions().getByRole("menuitem", { name: "ごみ箱へ移動" }),
     );
     expect(
-      screen.getByRole("dialog", { name: "Trashへの移動を確認" }),
+      screen.getByRole("dialog", { name: "ごみ箱への移動を確認" }),
     ).toBeVisible();
     expect(mutations.map(({ kind }) => kind)).not.toContain("trash");
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
     await settleEffects();
 
     expect(mutations.map(({ kind }) => kind)).toEqual([
@@ -2951,6 +3424,110 @@ describe("App", () => {
     expect(
       new Set(mutations.map(({ request }) => request.operationId)).size,
     ).toBe(5);
+  });
+
+  test.each([
+    ["notes/test", "notes/test.md", "notes/test-2.md", "notes/test-3.md"],
+    ["test.html", "TEST.html", "test-2.html", "test-3.html"],
+  ])(
+    "numbers a new file collision for %s and opens the created path",
+    async (requested, existing, numbered, expected) => {
+      const occupied = {
+        entries: [
+          ...tree.entries,
+          { path: existing, type: "file" as const, hidden: false, size: 5 },
+          { path: numbered, type: "file" as const, hidden: false, size: 5 },
+        ],
+      };
+      const getTree = vi
+        .fn()
+        .mockResolvedValue(occupied)
+        .mockResolvedValueOnce(tree);
+      const createFile = vi.fn(
+        async (request: Parameters<BrowserApi["createFile"]>[0]) =>
+          operationResult(request.operationId, "create_file", request.path),
+      );
+      const readFile = vi.fn(createApi().readFile);
+      const undoOperation = vi.fn(
+        async (request: Parameters<BrowserApi["undoOperation"]>[0]) => ({
+          ...operationResult(request.operationId, "undo", expected),
+          undoneOperationId: request.targetOperationId,
+        }),
+      );
+      render(
+        <App
+          api={createApi({ getTree, createFile, readFile, undoOperation })}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(
+        openEntryActions("notes").getByRole("menuitem", {
+          name: "ファイルを作成",
+        }),
+      );
+      fireEvent.change(
+        screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+        {
+          target: { value: requested },
+        },
+      );
+      fireEvent.click(screen.getByRole("button", { name: "作成" }));
+
+      await waitFor(() => expect(createFile).toHaveBeenCalledOnce());
+      expect(createFile).toHaveBeenCalledWith(
+        expect.objectContaining({ path: expected, content: "" }),
+      );
+      await waitFor(() => expect(readFile).toHaveBeenCalledWith(expected));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(
+        screen.getByRole("tab", { name: expected.split("/").at(-1) }),
+      ).toHaveAttribute("aria-selected", "true");
+      fireEvent.click(
+        screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+      );
+      await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+      expect(undoOperation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetOperationId: createFile.mock.calls[0]?.[0].operationId,
+        }),
+      );
+    },
+  );
+
+  test("creates an offline note after loading an empty Vault", async () => {
+    const getTree = vi
+      .fn()
+      .mockResolvedValueOnce({ entries: [] })
+      .mockRejectedValueOnce(new Error("offline_tree_unavailable"))
+      .mockResolvedValue({
+        entries: [{ path: "test.md", type: "file", hidden: false, size: 0 }],
+      });
+    const createFile = vi.fn(
+      async (request: Parameters<BrowserApi["createFile"]>[0]) => ({
+        ...operationResult(request.operationId, "create_file", request.path),
+        queued: true,
+      }),
+    );
+    render(<App api={createApi({ getTree, createFile })} />);
+    await settleEffects();
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "新しいノートを作成" })[0],
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+      { target: { value: "test" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await waitFor(() =>
+      expect(createFile).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "test.md" }),
+      ),
+    );
+    expect(await screen.findByRole("tab", { name: "test.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   test("offers operation Undo after creating a file and refreshes Explorer", async () => {
@@ -3001,7 +3578,7 @@ describe("App", () => {
         targetOperationId: creates[0]?.operationId,
       }),
     );
-    expect(getTree).toHaveBeenCalledTimes(3);
+    expect(getTree).toHaveBeenCalledTimes(4);
   });
 
   test("reports a completed file Undo when only the Explorer refresh fails", async () => {
@@ -3017,7 +3594,7 @@ describe("App", () => {
             operationResult(request.operationId, "create_file", request.path),
           getTree: async () => {
             treeReads += 1;
-            if (treeReads === 3) throw new Error("tree refresh failed");
+            if (treeReads === 4) throw new Error("tree refresh failed");
             return tree;
           },
           undoOperation,
@@ -3044,7 +3621,7 @@ describe("App", () => {
 
     await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "ファイル操作は元に戻りましたが、Explorerを更新できませんでした。",
+      "ファイル操作は元に戻りましたが、ファイル一覧を更新できませんでした。",
     );
     expect(
       screen.queryByRole("button", { name: "ファイル操作を元に戻す" }),
@@ -3076,11 +3653,11 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", {
-        name: "ディレクトリを作成",
+        name: "フォルダーを作成",
       }),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "新しいディレクトリのパス" }),
+      screen.getByRole("textbox", { name: "新しいフォルダーのパス" }),
       { target: { value: "notes/new-directory" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
@@ -3165,10 +3742,10 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("note.md").getByRole("menuitem", {
-        name: "Trashへ移動",
+        name: "ごみ箱へ移動",
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
     await waitFor(() => expect(trashes).toHaveLength(1));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
@@ -3221,7 +3798,7 @@ describe("App", () => {
       }),
     );
     fireEvent.change(
-      screen.getByLabelText("Explorerへファイルをアップロード"),
+      screen.getByLabelText("ファイル一覧へファイルをアップロード"),
       {
         target: {
           files: [
@@ -3284,7 +3861,7 @@ describe("App", () => {
         name: "ファイルをアップロード",
       }),
     );
-    const input = screen.getByLabelText("Explorerへファイルをアップロード");
+    const input = screen.getByLabelText("ファイル一覧へファイルをアップロード");
     fireEvent.change(input, {
       target: { files: [new File(["failed"], "failed.txt")] },
     });
@@ -3336,7 +3913,7 @@ describe("App", () => {
       }),
     );
     fireEvent.change(
-      screen.getByLabelText("Explorerへファイルをアップロード"),
+      screen.getByLabelText("ファイル一覧へファイルをアップロード"),
       {
         target: { files: [new File(["partial"], "partial.txt")] },
       },
@@ -3344,7 +3921,7 @@ describe("App", () => {
 
     expect(
       await screen.findByText(
-        "アップロードの一部だけが完了しました。Explorerを更新したので対象を確認してください。",
+        "アップロードの一部だけが完了しました。ファイル一覧を更新したので対象を確認してください。",
       ),
     ).toBeVisible();
     expect(getTree).toHaveBeenCalledTimes(2);
@@ -3607,7 +4184,7 @@ describe("App", () => {
     const note = screen.getByRole("treeitem", { name: "note.md" });
     fireEvent.click(note);
     expect(
-      await screen.findByRole("textbox", { name: "ソースエディター" }),
+      await screen.findByRole("textbox", { name: "本文エディター" }),
     ).toBeVisible();
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
       ctrlKey: true,
@@ -3624,11 +4201,11 @@ describe("App", () => {
     );
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "一括移動の一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。",
+      "一括移動の一部だけが完了し、元に戻せませんでした。ファイル一覧を更新したので対象を確認してください。",
     );
     await waitFor(() =>
       expect(
-        screen.queryByRole("textbox", { name: "ソースエディター" }),
+        screen.queryByRole("textbox", { name: "本文エディター" }),
       ).toBeNull(),
     );
     expect(getTree).toHaveBeenCalledTimes(2);
@@ -3671,7 +4248,7 @@ describe("App", () => {
     );
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "一括コピーの一部だけが完了し、元に戻せませんでした。Explorerを更新したので対象を確認してください。",
+      "一括コピーの一部だけが完了し、元に戻せませんでした。ファイル一覧を更新したので対象を確認してください。",
     );
     expect(getTree).toHaveBeenCalledTimes(2);
   });
@@ -3751,7 +4328,7 @@ describe("App", () => {
     );
     await waitFor(() => expect(duplicates).toHaveLength(1));
     expect(
-      await screen.findByText("Explorerを更新できませんでした。"),
+      await screen.findByText("ファイル一覧を更新できませんでした。"),
     ).toBeVisible();
 
     fireEvent.click(
@@ -3873,6 +4450,14 @@ describe("App", () => {
     const anchorClick = vi
       .spyOn(HTMLAnchorElement.prototype, "click")
       .mockImplementation(() => undefined);
+    const fetchFile = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("download bytes"));
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const createUrl = vi.fn((_blob: Blob) => "blob:download-test");
+    URL.createObjectURL = createUrl;
+    URL.revokeObjectURL = vi.fn();
     try {
       render(<App api={createApi()} />);
       await settleEffects();
@@ -3891,21 +4476,40 @@ describe("App", () => {
         }),
       );
       await settleEffects();
-      expect(writeText).toHaveBeenLastCalledWith("[[note]]");
+      expect(writeText).toHaveBeenLastCalledWith("[note](/note.md)");
 
       fireEvent.click(
         openEntryActions("note.md").getByRole("menuitem", {
           name: "ダウンロード",
         }),
       );
+      await waitFor(() => expect(createUrl).toHaveBeenCalledTimes(1));
+      const downloadedBlob = createUrl.mock.calls[0]?.[0];
+      if (!downloadedBlob) throw new Error("download body not captured");
+      expect(await downloadedBlob.text()).toBe("download bytes");
       const anchor = anchorClick.mock.instances.at(-1) as
         | HTMLAnchorElement
         | undefined;
       expect(anchorClick).toHaveBeenCalledTimes(1);
       expect(anchor?.download).toBe("note.md");
-      expect(anchor?.getAttribute("href")).toBe("/api/v1/content?path=note.md");
+      expect(anchor?.getAttribute("href")).toBe("blob:download-test");
+      fetchFile.mockResolvedValue(new Response("", { status: 503 }));
+      fireEvent.click(
+        openEntryActions("note.md").getByRole("menuitem", {
+          name: "ダウンロード",
+        }),
+      );
+      expect(
+        await screen.findByText(
+          "ファイルをダウンロードできませんでした。接続と保存状態を確認してください。",
+        ),
+      ).toBeVisible();
+      expect(anchorClick).toHaveBeenCalledTimes(1);
     } finally {
       anchorClick.mockRestore();
+      fetchFile.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
       if (clipboardDescriptor) {
         Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
       } else {
@@ -3964,41 +4568,20 @@ describe("App", () => {
     }
   });
 
-  test("keeps the loaded tree usable when scan status is unavailable", async () => {
-    const api: BrowserApi = {
-      ...createApi(),
-      getTree: async () => tree,
-      readFile: async () => ({
-        kind: "text",
-        content: "available",
-        revision: "revision-1",
-        size: 9,
-        encoding: "utf-8",
-        bom: false,
-        newline: "lf",
-      }),
-      getScanStatus: async () => {
-        throw new Error("scanner unavailable");
-      },
-      startScan: async () => scan,
-      saveText: async (request) =>
-        operationResult(request.operationId, "save", request.path, "saved"),
-      createFile: async (request) =>
-        operationResult(request.operationId, "create_file", request.path),
-      createDirectory: async (request) =>
-        operationResult(request.operationId, "create_directory", request.path),
-      moveEntry: async (request) =>
-        operationResult(request.operationId, "move", request.destinationPath),
-      duplicateEntry: async (request) =>
-        operationResult(
-          request.operationId,
-          "duplicate",
-          request.destinationPath,
-        ),
-      trashEntry: async (request) =>
-        operationResult(request.operationId, "trash", request.path),
-    };
-
+  test("recovers unavailable scan status on retry while keeping the loaded document", async () => {
+    let resolveStatus: ((value: typeof scan) => void) | undefined;
+    const getScanStatus = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("scanner unavailable"))
+      .mockRejectedValueOnce(new Error("still unavailable"))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStatus = resolve;
+          }),
+      )
+      .mockResolvedValue({ ...scan, status: "complete" });
+    const api = createApi({ getScanStatus });
     render(<App api={api} />);
     await settleEffects();
 
@@ -4006,6 +4589,83 @@ describe("App", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "スキャン状態を確認できませんでした。",
     );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "接続を確認して「状態を再確認」を押してください。",
+    );
+    expect(screen.queryByText("スキャン状態を確認中")).toBeNull();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+
+    fireEvent.click(screen.getByRole("button", { name: "状態を再確認" }));
+    await settleEffects();
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByRole("button", { name: "状態を再確認" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "状態を再確認" }));
+    await settleEffects();
+    expect(
+      screen.getByRole("button", { name: "状態を確認中…" }),
+    ).toBeDisabled();
+    await act(async () => resolveStatus?.(scan));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("スキャン: 3 / 5")).toBeInTheDocument();
+    expect(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    ).toBeVisible();
+    expect(getScanStatus).toHaveBeenCalledTimes(3);
+  });
+
+  test("rechecks unavailable scan status when the connection comes back online", async () => {
+    const getScanStatus = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("network unavailable"))
+      .mockResolvedValue({ ...scan, status: "complete" });
+    const startScan = vi.fn(async () => ({
+      ...scan,
+      status: "complete" as const,
+    }));
+    render(<App api={createApi({ getScanStatus, startScan })} />);
+    await settleEffects();
+    expect(screen.getByRole("alert")).toBeVisible();
+
+    fireEvent(window, new Event("online"));
+    await settleEffects();
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("スキャン: 3 / 5")).toBeInTheDocument();
+    expect(startScan).toHaveBeenCalledTimes(1);
+  });
+
+  test("resumes polling when retry finds a scan running after the initial refresh failed", async () => {
+    vi.useFakeTimers();
+    const getScanStatus = vi
+      .fn()
+      .mockResolvedValueOnce({ ...scan, status: "complete" })
+      .mockRejectedValueOnce(new Error("refresh unavailable"))
+      .mockResolvedValueOnce(scan)
+      .mockResolvedValue({
+        ...scan,
+        status: "complete",
+        progress: { completed: 5, total: 5 },
+      });
+    const startScan = vi.fn(async () => ({
+      ...scan,
+      status: "complete" as const,
+    }));
+    render(<App api={createApi({ getScanStatus, startScan })} />);
+    await settleEffects();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "スキャン状態を更新できませんでした。",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "状態を再確認" }));
+    await settleEffects();
+    expect(screen.getByText("スキャン: 3 / 5")).toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTime(1_000));
+
+    expect(screen.getByText("スキャン: 5 / 5")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(startScan).not.toHaveBeenCalled();
   });
 
   test("shrinks the workspace grid when the right pane is collapsed", async () => {
@@ -4027,14 +4687,14 @@ describe("App", () => {
     const first = render(<App api={createApi()} />);
     await settleEffects();
     const layout = screen
-      .getByRole("separator", { name: "Explorer幅を変更" })
+      .getByRole("separator", { name: "ファイル一覧幅を変更" })
       .closest(".workspace-layout");
     if (!(layout instanceof HTMLElement)) {
       throw new Error("workspace layout was not rendered");
     }
 
     fireEvent.keyDown(
-      screen.getByRole("separator", { name: "Explorer幅を変更" }),
+      screen.getByRole("separator", { name: "ファイル一覧幅を変更" }),
       { key: "ArrowRight" },
     );
     fireEvent.keyDown(
@@ -4044,7 +4704,7 @@ describe("App", () => {
       },
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Explorerを折りたたむ" }),
+      screen.getByRole("button", { name: "ファイル一覧を折りたたむ" }),
     );
     fireEvent.click(
       screen.getByRole("button", { name: "右ペインを折りたたむ" }),
@@ -4062,7 +4722,7 @@ describe("App", () => {
         explorerCollapsed: true,
         tocCollapsed: true,
         splitPercent: 50,
-        markdownViewMode: "split",
+        markdownViewMode: "source",
         htmlViewMode: "safe",
         scrollSyncEnabled: true,
         editorLineWrapping: false,
@@ -4076,7 +4736,7 @@ describe("App", () => {
     render(<App api={createApi()} />);
     await settleEffects();
     const restored = screen
-      .getByRole("button", { name: "Explorerを展開" })
+      .getByRole("button", { name: "ファイル一覧を展開" })
       .closest(".workspace-layout");
     if (!(restored instanceof HTMLElement)) {
       throw new Error("restored workspace layout was not rendered");
@@ -4090,7 +4750,7 @@ describe("App", () => {
     render(<App api={createApi()} />);
     await settleEffects();
     const explorerResize = screen.getByRole("separator", {
-      name: "Explorer幅を変更",
+      name: "ファイル一覧幅を変更",
     });
     const tocResize = screen.getByRole("separator", {
       name: "右ペイン幅を変更",
@@ -4117,7 +4777,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("button", { name: "分割" }));
+    fireEvent.click(screen.getByRole("button", { name: "分割表示" }));
     const splitResize = screen.getByRole("separator", {
       name: "編集・プレビュー幅を変更",
     });
@@ -4179,7 +4839,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const beforeMoveView = EditorView.findFromDOM(editor);
     if (!beforeMoveView)
       throw new Error("CodeMirror EditorView was not created");
@@ -4229,7 +4889,7 @@ describe("App", () => {
     expect(moves).toHaveLength(1);
     expect(screen.getByText("archive/day.md")).toBeVisible();
     const afterMoveView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!afterMoveView)
       throw new Error("CodeMirror EditorView was not created");
@@ -4342,7 +5002,7 @@ describe("App", () => {
       ),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      screen.getByRole("textbox", { name: "移動先フォルダー" }),
       { target: { value: "archive" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
@@ -4445,7 +5105,7 @@ describe("App", () => {
       ),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      screen.getByRole("textbox", { name: "移動先フォルダー" }),
       { target: { value: "archive" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
@@ -4456,7 +5116,7 @@ describe("App", () => {
 
     await waitFor(() => expect(getTree).toHaveBeenCalledTimes(3));
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "一括移動のUndoが一部だけ完了しました。",
+      "一括移動を元に戻す操作が一部だけ完了しました。",
     );
     expect(screen.getByRole("treeitem", { name: "note.md" })).toBeVisible();
     expect(
@@ -4519,7 +5179,7 @@ describe("App", () => {
 
     const index = screen.getByRole("treeitem", { name: "index.md" });
     fireEvent.click(index);
-    await screen.findByRole("textbox", { name: "ソースエディター" });
+    await screen.findByRole("textbox", { name: "本文エディター" });
     fireEvent.click(index, { ctrlKey: true });
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
       ctrlKey: true,
@@ -4535,7 +5195,7 @@ describe("App", () => {
       ),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      screen.getByRole("textbox", { name: "移動先フォルダー" }),
       { target: { value: "archive" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
@@ -4545,10 +5205,10 @@ describe("App", () => {
 
     await waitFor(() => expect(getTree).toHaveBeenCalledTimes(3));
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "一括移動のUndoが一部だけ完了しました。Explorerを更新できなかった",
+      "一括移動を元に戻す操作が一部だけ完了しました。ファイル一覧を更新できなかった",
     );
     expect(
-      screen.queryByRole("textbox", { name: "ソースエディター" }),
+      screen.queryByRole("textbox", { name: "本文エディター" }),
     ).toBeNull();
   });
 
@@ -4584,7 +5244,7 @@ describe("App", () => {
       ),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      screen.getByRole("textbox", { name: "移動先フォルダー" }),
       { target: { value: "notes" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
@@ -4619,7 +5279,7 @@ describe("App", () => {
       ),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      screen.getByRole("textbox", { name: "移動先フォルダー" }),
       { target: { value: "archive" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
@@ -4679,7 +5339,7 @@ describe("App", () => {
       ),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      screen.getByRole("textbox", { name: "移動先フォルダー" }),
       { target: { value: "archive" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
@@ -4762,7 +5422,7 @@ describe("App", () => {
     fireEvent.click(index);
     await waitFor(() => expect(readFile).toHaveBeenCalledOnce());
     const editor = await screen.findByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
       "stale links",
@@ -4782,7 +5442,7 @@ describe("App", () => {
       ),
     );
     fireEvent.change(
-      screen.getByRole("textbox", { name: "移動先ディレクトリ" }),
+      screen.getByRole("textbox", { name: "移動先フォルダー" }),
       { target: { value: "archive" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "2項目を移動" }));
@@ -4813,11 +5473,11 @@ describe("App", () => {
     fireEvent.click(
       within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
         "menuitem",
-        { name: "選択項目をTrashへ移動" },
+        { name: "選択項目をごみ箱へ移動" },
       ),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+      screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
     );
 
     await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
@@ -4858,17 +5518,17 @@ describe("App", () => {
     fireEvent.click(
       within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
         "menuitem",
-        { name: "選択項目をTrashへ移動" },
+        { name: "選択項目をごみ箱へ移動" },
       ),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+      screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
     );
 
     await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
     expect(
       await screen.findByText(
-        "元に戻せる操作: 一括Trash — note.md、notes/day.md",
+        "元に戻せる操作: 一括ごみ箱 — note.md、notes/day.md",
       ),
     ).toBeVisible();
     fireEvent.click(
@@ -4904,11 +5564,11 @@ describe("App", () => {
     fireEvent.click(
       within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
         "menuitem",
-        { name: "選択項目をTrashへ移動" },
+        { name: "選択項目をごみ箱へ移動" },
       ),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+      screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
     );
     fireEvent.click(
       await screen.findByRole("button", {
@@ -4918,7 +5578,7 @@ describe("App", () => {
 
     await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "一括TrashのUndoが一部だけ完了しました。",
+      "一括ごみ箱を元に戻す操作が一部だけ完了しました。",
     );
     expect(screen.getByRole("alert")).not.toHaveTextContent("一括移動");
   });
@@ -4942,11 +5602,11 @@ describe("App", () => {
     fireEvent.click(
       within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
         "menuitem",
-        { name: "選択項目をTrashへ移動" },
+        { name: "選択項目をごみ箱へ移動" },
       ),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+      screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
     );
 
     await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
@@ -4968,7 +5628,7 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
-    await screen.findByRole("textbox", { name: "ソースエディター" });
+    await screen.findByRole("textbox", { name: "本文エディター" });
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
       ctrlKey: true,
     });
@@ -4976,30 +5636,41 @@ describe("App", () => {
     fireEvent.click(
       within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
         "menuitem",
-        { name: "選択項目をTrashへ移動" },
+        { name: "選択項目をごみ箱へ移動" },
       ),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "2項目をTrashへ移動する" }),
+      screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
     );
 
     await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
     await waitFor(() => expect(getTree).toHaveBeenCalledTimes(2));
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "一括Trashの一部だけが完了し、元の場所へ戻せませんでした。",
+      "一括ごみ箱の一部だけが完了し、元の場所へ戻せませんでした。",
     );
     await waitFor(() =>
       expect(screen.queryByRole("tab", { name: "note.md" })).toBeNull(),
     );
     expect(
-      screen.queryByRole("textbox", { name: "ソースエディター" }),
+      screen.queryByRole("textbox", { name: "本文エディター" }),
     ).toBeNull();
   });
 
-  test("downloads every file in a multi-selection", async () => {
+  test("downloads a selected folder and file in one ZIP", async () => {
+    const { Blob: NativeBlob } = await import("node:buffer");
+    vi.stubGlobal("Blob", NativeBlob);
     const anchorClick = vi
       .spyOn(HTMLAnchorElement.prototype, "click")
       .mockImplementation(() => undefined);
+    const fetchFile = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url) => new Response(String(url)));
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    let serial = 0;
+    const createUrl = vi.fn((_blob: Blob) => `blob:download-${++serial}`);
+    URL.createObjectURL = createUrl;
+    URL.revokeObjectURL = vi.fn();
     try {
       render(<App api={createApi()} />);
       await settleEffects();
@@ -5007,10 +5678,10 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
         ctrlKey: true,
       });
-      fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      fireEvent.click(screen.getByRole("treeitem", { name: "notes" }), {
         ctrlKey: true,
       });
-      fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+      fireEvent.contextMenu(screen.getByRole("treeitem", { name: "notes" }));
       fireEvent.click(
         within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
           "menuitem",
@@ -5018,17 +5689,39 @@ describe("App", () => {
         ),
       );
 
-      expect(anchorClick).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(anchorClick).toHaveBeenCalledTimes(1));
       expect(
         anchorClick.mock.instances.map((instance) =>
           (instance as HTMLAnchorElement).getAttribute("href"),
         ),
-      ).toEqual([
-        "/api/v1/content?path=note.md",
-        "/api/v1/content?path=notes%2Fday.md",
+      ).toEqual(["blob:download-1"]);
+      expect(anchorClick.mock.instances[0]).toHaveAttribute(
+        "download",
+        "slate-selection.zip",
+      );
+      const blob = createUrl.mock.calls[0]?.[0];
+      expect(blob).toBeDefined();
+      if (!blob) throw new Error("Missing downloaded ZIP");
+      const reader = new ZipReader(new BlobReader(blob));
+      const files = await reader.getEntries();
+      expect(files.map((file) => file.filename).sort()).toEqual([
+        "note.md",
+        "notes/",
+        "notes/day.md",
       ]);
+      for (const file of files) {
+        if (!file.directory)
+          expect(await file.getData(new TextWriter())).toBe(
+            `/api/v1/content?path=${encodeURIComponent(file.filename)}`,
+          );
+      }
+      await reader.close();
     } finally {
       anchorClick.mockRestore();
+      fetchFile.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      vi.unstubAllGlobals();
     }
   });
 
@@ -5333,7 +6026,7 @@ describe("App", () => {
       screen.getByRole("button", { name: "移動を元に戻す" }),
     ).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "移動は完了しましたが、更新したファイルを再読込できませんでした。",
+      "移動は完了しましたが、更新したファイルを再読み込みできませんでした。",
     );
   });
 
@@ -5380,7 +6073,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -5391,17 +6084,17 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", {
-        name: "Trashへ移動",
+        name: "ごみ箱へ移動",
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
     await settleEffects();
 
     expect(saves).toHaveLength(1);
     expect(trashes).toHaveLength(0);
     expect(screen.getByText("notes/day.md")).toBeVisible();
     expect(
-      screen.getByText("保存できなかったため、Trashへの移動を中止しました。"),
+      screen.getByText("保存できなかったため、ごみ箱への移動を中止しました。"),
     ).toBeVisible();
   });
 
@@ -5422,10 +6115,10 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", {
-        name: "Trashへ移動",
+        name: "ごみ箱へ移動",
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
     await settleEffects();
 
     expect(screen.getByText("notes/day.md")).toBeVisible();
@@ -5438,7 +6131,7 @@ describe("App", () => {
 
     expect(screen.getByText("ファイルを選択してください")).toBeVisible();
     expect(
-      screen.queryByRole("textbox", { name: "ソースエディター" }),
+      screen.queryByRole("textbox", { name: "本文エディター" }),
     ).toBeNull();
     expect(screen.queryByRole("tab", { name: "day.md" })).toBeNull();
   });
@@ -5453,10 +6146,10 @@ describe("App", () => {
 
     fireEvent.click(
       openEntryActions("day.md").getByRole("menuitem", {
-        name: "Trashへ移動",
+        name: "ごみ箱へ移動",
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
 
     await waitFor(() =>
       expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
@@ -5468,7 +6161,7 @@ describe("App", () => {
     await waitFor(() => {
       expect(screen.getByText("note.md", { selector: "strong" })).toBeVisible();
       expect(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       ).toBeVisible();
     });
   });
@@ -5570,6 +6263,7 @@ describe("App", () => {
         }}
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: "Vault 全体を同期" }));
     expect(screen.getByText("オフライン")).toBeVisible();
   });
 
@@ -5667,7 +6361,7 @@ describe("App", () => {
       screen.getByText("copies/recovered.md", { selector: "strong" }),
     ).toBeVisible();
     expect(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveTextContent("literal kept across restart");
 
     fireEvent.click(within(recovery).getByRole("button", { name: "破棄" }));
@@ -5826,7 +6520,7 @@ describe("App", () => {
   test("keeps only a 512-character safe preview in the DOM until full recovery content is requested", async () => {
     const attack = `<img src=x onerror="globalThis.compromised=true">`;
     const content = `${"あ".repeat(700)}${attack}END-OF-LITERAL`;
-    const { container } = render(
+    render(
       <App
         api={createApi()}
         sync={{
@@ -5856,7 +6550,7 @@ describe("App", () => {
     expect(
       within(recovery).queryByRole("textbox", { name: "復旧内容" }),
     ).toBeNull();
-    expect(container.querySelector("img")).toBeNull();
+    expect(recovery.querySelector("img")).toBeNull();
 
     fireEvent.click(
       within(recovery).getByRole("button", { name: "復旧内容をすべて表示" }),
@@ -5864,7 +6558,7 @@ describe("App", () => {
     expect(
       within(recovery).getByRole("textbox", { name: "復旧内容" }),
     ).toHaveValue(content);
-    expect(container.querySelector("img")).toBeNull();
+    expect(recovery.querySelector("img")).toBeNull();
 
     fireEvent.click(
       within(recovery).getByRole("button", { name: "復旧内容を閉じる" }),
@@ -5922,7 +6616,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const initialView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!initialView) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -5954,7 +6648,7 @@ describe("App", () => {
     );
     await settleEffects();
     const recoveredView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!recoveredView) throw new Error("Recovered editor was not created");
     act(() => {
@@ -6141,7 +6835,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -6185,7 +6879,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const firstEditor = screen.getByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     const firstView = EditorView.findFromDOM(firstEditor);
     if (!firstView) throw new Error("CodeMirror EditorView was not created");
@@ -6209,7 +6903,7 @@ describe("App", () => {
       "renamed.md",
     );
     const secondEditor = screen.getByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     const secondView = EditorView.findFromDOM(secondEditor);
     if (!secondView) throw new Error("CodeMirror EditorView was not recreated");
@@ -6249,7 +6943,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -6290,7 +6984,7 @@ describe("App", () => {
       "false",
     );
     const retargetedView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     expect(retargetedView).toBe(view);
     expect(retargetedView?.dom.closest(".document-workspace")).toHaveAttribute(
@@ -6364,7 +7058,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const originalView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!originalView) throw new Error("CodeMirror EditorView was not created");
     act(() => {
@@ -6384,7 +7078,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const recreatedView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!recreatedView)
       throw new Error("CodeMirror EditorView was not created");
@@ -6395,7 +7089,8 @@ describe("App", () => {
     expect(recreatedView.state.doc.toString()).toBe("brand new note");
   });
 
-  test("surfaces an initial replica quota failure", () => {
+  test("preserves the replica quota failure after manual sync rejects", async () => {
+    const synchronize = vi.fn().mockRejectedValue(new Error("quota_error"));
     render(
       <App
         api={createApi()}
@@ -6403,6 +7098,7 @@ describe("App", () => {
           draftStatus: null,
           enqueueDraft: async () => undefined,
           flushDrafts: async () => undefined,
+          synchronize,
           state: {
             status: "quota_error",
             persistentStorage: false,
@@ -6413,7 +7109,19 @@ describe("App", () => {
       />,
     );
 
-    expect(screen.getByText("容量エラー")).toBeVisible();
+    expect(
+      screen.queryByRole("status", { name: "Vault 全体の同期" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Vault 全体を同期" }));
+    await waitFor(() => expect(synchronize).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Vault 全体を同期" }),
+      ).toBeEnabled(),
+    );
+    expect(
+      screen.getByRole("status", { name: "Vault 全体の同期" }),
+    ).toHaveTextContent("容量エラー");
   });
 
   test("surfaces a server save failure while retaining pending work", () => {
@@ -6434,6 +7142,7 @@ describe("App", () => {
       />,
     );
 
+    fireEvent.click(screen.getByRole("button", { name: "Vault 全体を同期" }));
     expect(screen.getByText("保存エラー")).toBeVisible();
     expect(screen.queryByText("同期済み")).toBeNull();
   });
@@ -6492,16 +7201,18 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const markdownWorkspace = container.querySelector(".document-workspace");
+    expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
+    fireEvent.click(screen.getByRole("button", { name: "分割表示" }));
     expect(markdownWorkspace).toHaveAttribute("data-view-mode", "split");
     const markdownPreview = screen.getByRole("region", {
-      name: "Markdown Safeプレビュー",
+      name: "Markdown プレビュー",
     });
     expect(markdownPreview).toBeVisible();
     expect(
       within(markdownPreview).queryByText("globalThis.bad = true"),
     ).toBeNull();
     const markdownEditor = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     expect(markdownEditor?.state.doc.toString()).toBe(markdownSource);
     if (!markdownEditor)
@@ -6523,7 +7234,7 @@ describe("App", () => {
       expect(
         screen.queryByRole("separator", { name: "編集・プレビュー幅を変更" }),
       ).toBeNull();
-      expect(screen.queryByRole("button", { name: "分割" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "分割表示" })).toBeNull();
       expect(
         JSON.parse(localStorage.getItem("slate.workspace-layout.v1") ?? "{}")
           .markdownViewMode,
@@ -6535,10 +7246,10 @@ describe("App", () => {
       ).toBeInTheDocument();
       expect(
         EditorView.findFromDOM(
-          screen.getByRole("textbox", { name: "ソースエディター" }),
+          screen.getByRole("textbox", { name: "本文エディター" }),
         ),
       ).toBe(markdownEditor);
-      expect(screen.getByRole("button", { name: "分割" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: "分割表示" })).toHaveAttribute(
         "aria-pressed",
         "true",
       );
@@ -6548,7 +7259,7 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: "編集" }));
       resizeViewport(801);
       expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
-      fireEvent.click(screen.getByRole("button", { name: "分割" }));
+      fireEvent.click(screen.getByRole("button", { name: "分割表示" }));
     } finally {
       resizeViewport(desktopWidth);
     }
@@ -6569,21 +7280,21 @@ describe("App", () => {
     expect(markdownWorkspace).toHaveAttribute("data-view-mode", "safe");
     expect(
       EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       ),
     ).toBe(markdownEditor);
-    fireEvent.click(screen.getByRole("button", { name: "分割" }));
+    fireEvent.click(screen.getByRole("button", { name: "分割表示" }));
     expect(markdownWorkspace).toHaveAttribute("data-view-mode", "split");
     expect(
       EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       ),
     ).toBe(markdownEditor);
     fireEvent.click(screen.getByRole("button", { name: "編集" }));
     expect(markdownWorkspace).toHaveAttribute("data-view-mode", "source");
     expect(
       EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       ),
     ).toBe(markdownEditor);
 
@@ -6592,9 +7303,9 @@ describe("App", () => {
     const htmlWorkspace = container.querySelector(".document-workspace");
     expect(htmlWorkspace).toHaveAttribute("data-view-mode", "safe");
     expect(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     ).toBeVisible();
-    const frame = screen.getByTitle("HTML Safeプレビュー");
+    const frame = screen.getByTitle("HTML プレビュー");
     expect(frame.getAttribute("srcdoc")).toContain("HTML安全");
     expect(frame.getAttribute("srcdoc")).not.toContain("<script");
     expect(screen.queryByRole("button", { name: /Run/i })).toBeNull();
@@ -6608,7 +7319,7 @@ describe("App", () => {
     expect(container.querySelector(".document-preview-pane")).toBeNull();
     expect(
       EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       )?.state.doc.toString(),
     ).toBe(plainSource);
   });
@@ -6850,7 +7561,7 @@ describe("App", () => {
       within(toc()).getByRole("button", { name: "Markdown initial" }),
     ).toBeVisible();
     const markdownView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!markdownView) throw new Error("Markdown EditorView was not created");
     act(() => {
@@ -6873,7 +7584,7 @@ describe("App", () => {
       within(toc()).getByRole("link", { name: "HTML initial" }),
     ).toHaveAttribute("target", "slate-html-safe-preview");
     const htmlView = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!htmlView) throw new Error("HTML EditorView was not created");
     act(() => {
@@ -6932,7 +7643,7 @@ describe("App", () => {
       await settleEffects();
 
       const preview = screen.getByRole("region", {
-        name: "Markdown Safeプレビュー",
+        name: "Markdown プレビュー",
       });
       const target = within(preview).getByRole("heading", {
         name: "Exact target",
@@ -6962,11 +7673,11 @@ describe("App", () => {
         within(toc).getByRole("button", { name: "Exact target" }),
       );
       expect(targetScroll).toHaveBeenCalledTimes(2);
-      fireEvent.click(screen.getByRole("button", { name: "分割" }));
+      fireEvent.click(screen.getByRole("button", { name: "分割表示" }));
       expect(targetScroll).toHaveBeenCalledTimes(2);
 
       const view = EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "ソースエディター" }),
+        screen.getByRole("textbox", { name: "本文エディター" }),
       );
       if (!view) throw new Error("CodeMirror EditorView was not created");
       act(() => {
@@ -6997,7 +7708,14 @@ describe("App", () => {
     }
   });
 
-  test("renders a TOC-first right pane with drawer, diagnostics, and collapse controls", async () => {
+  test("renders a TOC-first right pane with drawer, diagnostics, and collapse controls", async ({
+    onTestFinished,
+  }) => {
+    const desktopWidth = window.innerWidth;
+    window.innerWidth = 390;
+    onTestFinished(() => {
+      window.innerWidth = desktopWidth;
+    });
     const { container } = render(<App api={createApi()} />);
     await settleEffects();
 
@@ -7024,7 +7742,7 @@ describe("App", () => {
     expect(closeMobileToc).toHaveAttribute("aria-expanded", "true");
     expect(toc.closest("aside")).toHaveClass("drawer-open");
 
-    fireEvent.click(screen.getByRole("button", { name: "Explorerを開く" }));
+    fireEvent.click(screen.getByRole("button", { name: "ファイル一覧を開く" }));
     expect(container.querySelector(".explorer-panel")).toHaveClass(
       "drawer-open",
     );
@@ -7106,8 +7824,8 @@ describe("App", () => {
     render(<App api={api} />);
     await settleEffects();
 
-    fireEvent.click(screen.getByRole("tab", { name: "未参照アセット 1" }));
-    const pane = screen.getByRole("region", { name: "未参照アセット" });
+    fireEvent.click(screen.getByRole("tab", { name: "未参照ファイル 1" }));
+    const pane = screen.getByRole("region", { name: "未参照ファイル" });
     expect(within(pane).getByText(/現在の参照なし/)).toBeVisible();
     expect(within(pane).getByText("notes/removed.md")).toBeVisible();
     expect(within(pane).getByText("Markdown・2026/8/31 10:00")).toBeVisible();
@@ -7120,16 +7838,18 @@ describe("App", () => {
 
     fireEvent.click(
       within(pane).getByRole("button", {
-        name: "_assets/old.png をTrashへ移動",
+        name: "_assets/old.png をごみ箱へ移動",
       }),
     );
     expect(trashEntry).not.toHaveBeenCalled();
     await waitFor(() =>
       expect(
-        screen.getByText("_assets/old.png を物理削除せず Trash へ移動します。"),
+        screen.getByText(
+          "_assets/old.png を物理削除せず ごみ箱 へ移動します。",
+        ),
       ).toBeVisible(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Trashへ移動する" }));
+    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
     await waitFor(() => expect(trashEntry).toHaveBeenCalledOnce());
     expect(trashEntry.mock.calls[0]?.[0]).toMatchObject({
       path: "_assets/old.png",
@@ -7181,18 +7901,18 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+      await screen.findByRole("tab", { name: "未参照ファイル 1" }),
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: "_assets/kept.png をTrashへ移動",
+        name: "_assets/kept.png をごみ箱へ移動",
       }),
     );
 
     await waitFor(() =>
       expect(
         screen.getByText(
-          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+          "最新のスキャンで参照が見つかったため、ごみ箱への移動を中止しました。",
         ),
       ).toBeVisible(),
     );
@@ -7243,25 +7963,25 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+      await screen.findByRole("tab", { name: "未参照ファイル 1" }),
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: "_assets/confirmed-late.png をTrashへ移動",
+        name: "_assets/confirmed-late.png をごみ箱へ移動",
       }),
     );
     await screen.findByText(
-      "_assets/confirmed-late.png を物理削除せず Trash へ移動します。",
+      "_assets/confirmed-late.png を物理削除せず ごみ箱 へ移動します。",
     );
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Trashへ移動する" }),
+      await screen.findByRole("button", { name: "ごみ箱へ移動する" }),
     );
 
     await waitFor(() =>
       expect(
         screen.getByText(
-          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+          "最新のスキャンで参照が見つかったため、ごみ箱への移動を中止しました。",
         ),
       ).toBeVisible(),
     );
@@ -7312,11 +8032,11 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+      await screen.findByRole("tab", { name: "未参照ファイル 1" }),
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: "_assets/wait.png をTrashへ移動",
+        name: "_assets/wait.png をごみ箱へ移動",
       }),
     );
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -7324,7 +8044,7 @@ describe("App", () => {
     const dialog = await screen.findByRole("dialog");
     expect(
       within(dialog).getByText(
-        "_assets/wait.png を物理削除せず Trash へ移動します。",
+        "_assets/wait.png を物理削除せず ごみ箱 へ移動します。",
       ),
     ).toBeVisible();
     expect(statusReads).toBeGreaterThanOrEqual(3);
@@ -7373,11 +8093,11 @@ describe("App", () => {
     await settleEffects();
 
     fireEvent.click(
-      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+      await screen.findByRole("tab", { name: "未参照ファイル 1" }),
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: "_assets/unknown.png をTrashへ移動",
+        name: "_assets/unknown.png をごみ箱へ移動",
       }),
     );
 
@@ -7388,7 +8108,7 @@ describe("App", () => {
     ).toBeVisible();
     expect(
       screen.queryByText(
-        "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+        "最新のスキャンで参照が見つかったため、ごみ箱への移動を中止しました。",
       ),
     ).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -7476,7 +8196,7 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     const editor = await screen.findByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
@@ -7491,11 +8211,11 @@ describe("App", () => {
     });
 
     fireEvent.click(
-      await screen.findByRole("tab", { name: "未参照アセット 1" }),
+      await screen.findByRole("tab", { name: "未参照ファイル 1" }),
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: "_assets/kept.png をTrashへ移動",
+        name: "_assets/kept.png をごみ箱へ移動",
       }),
     );
 
@@ -7507,7 +8227,7 @@ describe("App", () => {
     await waitFor(() =>
       expect(
         screen.getByText(
-          "最新のスキャンで参照が見つかったため、Trashへの移動を中止しました。",
+          "最新のスキャンで参照が見つかったため、ごみ箱への移動を中止しました。",
         ),
       ).toBeVisible(),
     );
@@ -7554,8 +8274,8 @@ describe("App", () => {
     render(<App api={api} />);
     await settleEffects();
 
-    fireEvent.click(screen.getByRole("tab", { name: "未参照アセット 0" }));
-    const pane = screen.getByRole("region", { name: "未参照アセット" });
+    fireEvent.click(screen.getByRole("tab", { name: "未参照ファイル 0" }));
+    const pane = screen.getByRole("region", { name: "未参照ファイル" });
     fireEvent.click(within(pane).getByRole("button", { name: "再スキャン" }));
 
     expect(
@@ -7584,8 +8304,8 @@ describe("App", () => {
     render(<App api={api} />);
     await settleEffects();
 
-    fireEvent.click(screen.getByRole("tab", { name: "未参照アセット 0" }));
-    const pane = screen.getByRole("region", { name: "未参照アセット" });
+    fireEvent.click(screen.getByRole("tab", { name: "未参照ファイル 0" }));
+    const pane = screen.getByRole("region", { name: "未参照ファイル" });
     expect(
       within(pane).getByText(
         "読み取れない参照元があるため、未参照かどうかの判定を保留しています。",
@@ -7594,11 +8314,18 @@ describe("App", () => {
     expect(within(pane).queryByText("候補はありません")).toBeNull();
   });
 
-  test("closes the Explorer drawer after opening a file", async () => {
+  test("closes the Explorer drawer after opening a file", async ({
+    onTestFinished,
+  }) => {
+    const desktopWidth = window.innerWidth;
+    window.innerWidth = 390;
+    onTestFinished(() => {
+      window.innerWidth = desktopWidth;
+    });
     const { container } = render(<App api={createApi()} />);
     await settleEffects();
 
-    fireEvent.click(screen.getByRole("button", { name: "Explorerを開く" }));
+    fireEvent.click(screen.getByRole("button", { name: "ファイル一覧を開く" }));
     const explorer = container.querySelector(".explorer-panel");
     expect(explorer).toHaveClass("drawer-open");
 
@@ -7607,7 +8334,7 @@ describe("App", () => {
 
     expect(explorer).not.toHaveClass("drawer-open");
     expect(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     ).toBeVisible();
   });
 
@@ -7635,13 +8362,8 @@ describe("App", () => {
     const properties = container.querySelector(".document-properties");
     expect(properties).not.toBeNull();
     const details = properties?.querySelector("details");
-    expect(details).toHaveAttribute("open");
-    expect(
-      screen.getByRole("region", { name: "プロパティー title" }),
-    ).toBeVisible();
-    if (!details) throw new Error("Properties details was not created");
-    fireEvent.click(within(details).getByText("属性", { selector: "summary" }));
     expect(details).not.toHaveAttribute("open");
+    if (!details) throw new Error("Properties details was not created");
 
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     fireEvent.click(
@@ -7649,11 +8371,11 @@ describe("App", () => {
     );
     expect(details).toHaveAttribute("open");
     expect(
-      within(details).getByRole("region", { name: "プロパティー title" }),
+      within(details).getByRole("region", { name: "属性 title" }),
     ).toBeVisible();
     expect(container.querySelectorAll(".markdown-properties")).toHaveLength(1);
     expect(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     ).toBeVisible();
   });
 
@@ -7663,10 +8385,10 @@ describe("App", () => {
 
     const tocTab = screen.getByRole("tab", { name: "目次" });
     const orphanTab = screen.getByRole("tab", {
-      name: "未参照アセット 0",
+      name: "未参照ファイル 0",
     });
     const propertiesTab = screen.getByRole("tab", { name: "属性" });
-    const linksTab = screen.getByRole("tab", { name: "リンク" });
+    const linksTab = screen.getByRole("tab", { name: "リンク関係" });
     expect(tocTab).toHaveAttribute("tabindex", "0");
     expect(orphanTab).toHaveAttribute("tabindex", "-1");
     expect(propertiesTab).toHaveAttribute("tabindex", "-1");
@@ -7762,7 +8484,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
 
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
     fireEvent.click(screen.getByRole("button", { name: "notes/day.md" }));
 
@@ -7799,7 +8521,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
 
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
@@ -7853,7 +8575,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "stale.md" })).toBeVisible(),
     );
@@ -7881,7 +8603,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     fireEvent.click(screen.getByRole("button", { name: "note.md を閉じる" }));
     await waitFor(() =>
       expect(
@@ -7929,7 +8651,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
 
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
 
     await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
   });
@@ -7957,11 +8679,13 @@ describe("App", () => {
     await waitFor(() => expect(startScan).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
     getReferences.mockClear();
 
-    fireEvent.click(screen.getByRole("button", { name: "再スキャン" }));
+    const rescan = screen.getByRole("button", { name: "再スキャン" });
+    await waitFor(() => expect(rescan).toBeEnabled());
+    fireEvent.click(rescan);
     await waitFor(() =>
       expect(
         within(screen.getByRole("region", { name: "リンク関係" })).getByRole(
@@ -8002,7 +8726,7 @@ describe("App", () => {
     await waitFor(() => expect(startScan).toHaveBeenCalledOnce());
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await screen.findByText("外向きリンクはありません");
 
     fireEvent.click(screen.getByRole("button", { name: "再スキャン" }));
@@ -8065,7 +8789,7 @@ describe("App", () => {
         screen.getByRole("button", { name: "現在のファイルへ再適用" }),
       ).toBeDisabled(),
     );
-    fireEvent.click(screen.getByRole("tab", { name: "リンク" }));
+    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await screen.findByText("外向きリンクはありません");
 
     fireEvent.click(screen.getByRole("button", { name: "再スキャン" }));
@@ -8125,14 +8849,15 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
 
     fireEvent.change(
-      within(
-        screen.getByRole("region", { name: "プロパティー title" }),
-      ).getByRole("textbox", { name: "値" }),
+      within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+        "textbox",
+        { name: "値" },
+      ),
       { target: { value: "World" } },
     );
 
@@ -8180,14 +8905,15 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
 
     fireEvent.change(
-      within(
-        screen.getByRole("region", { name: "プロパティー title" }),
-      ).getByRole("textbox", { name: "値" }),
+      within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+        "textbox",
+        { name: "値" },
+      ),
       { target: { value: "World" } },
     );
     expect(EditorView.findFromDOM(editor)).toBe(view);
@@ -8196,9 +8922,10 @@ describe("App", () => {
     act(() => expect(undo(view)).toBe(true));
     expect(view.state.doc.toString()).toBe(initial);
     expect(
-      within(
-        screen.getByRole("region", { name: "プロパティー title" }),
-      ).getByRole("textbox", { name: "値" }),
+      within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+        "textbox",
+        { name: "値" },
+      ),
     ).toHaveValue("Hello");
 
     act(() => expect(redo(view)).toBe(true));
@@ -8228,7 +8955,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const view = EditorView.findFromDOM(
-      screen.getByRole("textbox", { name: "ソースエディター" }),
+      screen.getByRole("textbox", { name: "本文エディター" }),
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
 
@@ -8243,9 +8970,10 @@ describe("App", () => {
     });
 
     expect(
-      within(
-        screen.getByRole("region", { name: "プロパティー title" }),
-      ).getByRole("textbox", { name: "値" }),
+      within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+        "textbox",
+        { name: "値" },
+      ),
     ).toHaveValue("Second");
   });
 
@@ -8274,7 +9002,7 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const firstEditor = screen.getByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     const firstView = EditorView.findFromDOM(firstEditor);
     if (!firstView) throw new Error("CodeMirror EditorView was not created");
@@ -8290,13 +9018,14 @@ describe("App", () => {
       target: { value: "[[Draft]]" },
     });
     fireEvent.change(
-      within(
-        screen.getByRole("region", { name: "プロパティー title" }),
-      ).getByRole("textbox", { name: "属性名" }),
+      within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+        "textbox",
+        { name: "属性名" },
+      ),
       { target: { value: "draft-title" } },
     );
     const firstTags = screen.getByRole("region", {
-      name: "プロパティー tags",
+      name: "属性 tags",
     });
     fireEvent.change(
       within(firstTags).getByRole("combobox", {
@@ -8314,7 +9043,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
     const secondEditor = screen.getByRole("textbox", {
-      name: "ソースエディター",
+      name: "本文エディター",
     });
     const secondView = EditorView.findFromDOM(secondEditor);
     if (!secondView) throw new Error("CodeMirror EditorView was not recreated");
@@ -8330,12 +9059,13 @@ describe("App", () => {
       screen.queryByRole("textbox", { name: "新しい属性の値" }),
     ).toBeNull();
     expect(
-      within(
-        screen.getByRole("region", { name: "プロパティー title" }),
-      ).getByRole("textbox", { name: "属性名" }),
+      within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+        "textbox",
+        { name: "属性名" },
+      ),
     ).toHaveValue("title");
     const secondTags = screen.getByRole("region", {
-      name: "プロパティー tags",
+      name: "属性 tags",
     });
     expect(
       within(secondTags).getByRole("combobox", {
@@ -8390,16 +9120,12 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-    expect(
-      screen.getByRole("region", { name: "プロパティー title" }),
-    ).toBeVisible();
+    expect(screen.getByRole("region", { name: "属性 title" })).toBeVisible();
 
     for (const path of ["page.html", "plain.txt", "locked.md", "image.png"]) {
       fireEvent.click(screen.getByRole("treeitem", { name: path }));
       await settleEffects();
-      expect(
-        screen.queryByRole("region", { name: "プロパティー title" }),
-      ).toBeNull();
+      expect(screen.queryByRole("region", { name: "属性 title" })).toBeNull();
       expect(
         within(screen.getByRole("region", { name: "属性" })).getByText(
           "編集可能なMarkdownファイルを開くと表示されます。",
@@ -8408,12 +9134,26 @@ describe("App", () => {
     }
   });
 
-  test("quick-opens Vault files with a fixed keyboard shortcut", async () => {
+  test("quick-opens Vault files from the app ribbon and the keyboard", async () => {
     const readFile = vi.fn(createApi().readFile);
     render(<App api={createApi({ readFile })} />);
     await settleEffects();
 
-    fireEvent.keyDown(window, { ctrlKey: true, key: "o" });
+    fireEvent.click(
+      within(screen.getByRole("banner")).getByRole("button", {
+        name: "クイックオープン",
+      }),
+    );
+    fireEvent.keyDown(
+      screen.getByRole("combobox", { name: "クイックオープン" }),
+      { key: "Escape" },
+    );
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyO",
+      key: "o",
+    });
     const switcher = screen.getByRole("dialog", { name: "クイックオープン" });
     const query = within(switcher).getByRole("combobox", {
       name: "クイックオープン",
@@ -8434,7 +9174,7 @@ describe("App", () => {
     ).toBeNull();
   });
 
-  test("captures reserved shortcuts from Explorer and restores focus across nested dialogs", async () => {
+  test("overrides browser defaults for available shortcuts from Explorer and restores focus across nested dialogs", async () => {
     render(<App api={createApi()} />);
     await settleEffects();
 
@@ -8445,8 +9185,10 @@ describe("App", () => {
     const openPalette = new KeyboardEvent("keydown", {
       bubbles: true,
       cancelable: true,
-      ctrlKey: true,
-      key: "p",
+      altKey: true,
+      shiftKey: true,
+      code: "KeyP",
+      key: "P",
     });
     treeItem.dispatchEvent(openPalette);
 
@@ -8475,7 +9217,7 @@ describe("App", () => {
       repeat: true,
     });
     treeItem.dispatchEvent(closeBrowserTab);
-    expect(closeBrowserTab.defaultPrevented).toBe(true);
+    expect(closeBrowserTab.defaultPrevented).toBe(false);
 
     const save = new KeyboardEvent("keydown", {
       bubbles: true,
@@ -8487,26 +9229,92 @@ describe("App", () => {
     expect(save.defaultPrevented).toBe(true);
   });
 
-  test("runs commands from the palette and exposes the same entry points on mobile", async () => {
+  test("disables split-view commands on compact screens", async () => {
+    const oldWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 390,
+    });
+    try {
+      render(<App api={createApi()} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      fireEvent.click(screen.getByRole("button", { name: "コマンドパレット" }));
+      const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+      fireEvent.change(within(palette).getByRole("combobox"), {
+        target: { value: "split view" },
+      });
+      expect(
+        within(palette).getByRole("option", { name: "分割表示にする" }),
+      ).toHaveAttribute("aria-disabled", "true");
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: oldWidth,
+      });
+    }
+  });
+
+  test("searches palette commands in Japanese and English and runs them from the mobile entry point", async () => {
     render(<App api={createApi()} />);
     await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
 
-    const mobileToolbar = screen.getByRole("toolbar", {
-      name: "モバイル編集",
-    });
+    const mobileToolbar = screen.getByRole("banner");
     expect(
       within(mobileToolbar).getByRole("button", { name: "クイックオープン" }),
     ).toBeInTheDocument();
     expect(
-      within(mobileToolbar).getByRole("button", { name: "コマンド" }),
+      within(mobileToolbar).getByRole("button", { name: "コマンドパレット" }),
     ).toBeInTheDocument();
 
-    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyP",
+      key: "p",
+    });
     const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
     const query = within(palette).getByRole("combobox", {
       name: "コマンドパレット",
     });
-    fireEvent.change(query, { target: { value: "新しいノート" } });
+    for (const [english, japanese] of [
+      ["insert table", "表を挿入"],
+      ["format table", "表を整形"],
+      ["add row above", "上に行を追加"],
+      ["add row below", "下に行を追加"],
+      ["delete row", "行を削除"],
+      ["move row up", "行を上へ移動"],
+      ["move row down", "行を下へ移動"],
+      ["add column left", "左に列を追加"],
+      ["add column right", "右に列を追加"],
+      ["delete column", "列を削除"],
+      ["move column left", "列を左へ移動"],
+      ["move column right", "列を右へ移動"],
+      ["align left", "左揃え"],
+      ["align center", "中央揃え"],
+      ["align right", "右揃え"],
+      ["insert link", "リンクを挿入"],
+      ["quick open", "クイックオープン"],
+      ["new note", "新しいノートを作成"],
+      ["save file", "現在のファイルを保存"],
+      ["toggle preview", "編集とプレビューを切り替える"],
+      ["split view", "分割表示にする"],
+      ["close tab", "現在のタブを閉じる"],
+      ["pin tab", "現在のタブを固定"],
+      ["collapse explorer", "ファイル一覧を折りたたむ"],
+      ["collapse right pane", "右ペインを折りたたむ"],
+    ]) {
+      for (const phrase of [english, japanese]) {
+        fireEvent.change(query, { target: { value: phrase } });
+        expect(within(palette).getAllByRole("option")[0]).toHaveTextContent(
+          japanese,
+        );
+      }
+    }
+    fireEvent.change(query, { target: { value: "NEW NOTE" } });
     fireEvent.keyDown(query, { key: "Enter" });
 
     expect(
@@ -8534,24 +9342,39 @@ describe("App", () => {
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
-    const editor = screen.getByRole("textbox", { name: "ソースエディター" });
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
     const view = EditorView.findFromDOM(editor);
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({ selection: { anchor: 2 } });
-    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyP",
+      key: "p",
+    });
     let query = screen.getByRole("combobox", { name: "コマンドパレット" });
     fireEvent.change(query, { target: { value: "右に列を追加" } });
     fireEvent.keyDown(query, { key: "Enter" });
     expect(view.state.doc.line(1).text.match(/\|/g)).toHaveLength(4);
     expect(undo(view)).toBe(true);
     expect(view.state.doc.toString()).toBe(source);
-    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyP",
+      key: "p",
+    });
     query = screen.getByRole("combobox", { name: "コマンドパレット" });
     fireEvent.change(query, { target: { value: "表を挿入" } });
     fireEvent.keyDown(query, { key: "Enter" });
     expect(screen.getByRole("dialog", { name: "表を挿入" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
-    fireEvent.keyDown(window, { ctrlKey: true, key: "p" });
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyP",
+      key: "p",
+    });
     query = screen.getByRole("combobox", { name: "コマンドパレット" });
     fireEvent.change(query, { target: { value: "リンクを挿入" } });
     fireEvent.keyDown(query, { key: "Enter" });
@@ -8562,7 +9385,12 @@ describe("App", () => {
     render(<App api={createApi()} />);
     await settleEffects();
 
-    fireEvent.keyDown(window, { metaKey: true, key: "n" });
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyN",
+      key: "n",
+    });
     expect(
       screen.getByRole("dialog", { name: "ファイルを作成" }),
     ).toBeVisible();
@@ -8575,15 +9403,237 @@ describe("App", () => {
         "true",
       ),
     );
-    fireEvent.keyDown(window, { metaKey: true, key: "e" });
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyE",
+      key: "e",
+    });
     expect(screen.getByRole("button", { name: "プレビュー" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
 
-    fireEvent.keyDown(window, { metaKey: true, key: "w" });
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyW",
+      key: "w",
+    });
     await waitFor(() =>
       expect(screen.queryByRole("tab", { name: "note.md" })).toBeNull(),
     );
+  });
+  test("opens full-text search from the editor with Alt+Shift+F", async () => {
+    Object.defineProperties(HTMLDialogElement.prototype, {
+      showModal: {
+        configurable: true,
+        value() {
+          this.setAttribute("open", "");
+        },
+      },
+      close: {
+        configurable: true,
+        value() {
+          this.removeAttribute("open");
+        },
+      },
+    });
+    try {
+      render(
+        <App
+          api={createApi({
+            search: async () => ({
+              results: [],
+              scope: "vault",
+              unavailablePaths: [],
+            }),
+          })}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
+      editor.focus();
+      fireEvent.keyDown(editor, {
+        altKey: true,
+        shiftKey: true,
+        code: "KeyF",
+        key: "F",
+      });
+      const search = screen.getByRole("dialog", {
+        name: "全文検索",
+      });
+      expect(search).toBeVisible();
+      const query = within(search).getByRole("textbox", {
+        name: "検索語",
+      });
+      expect(query).toHaveFocus();
+      fireEvent.keyDown(query, {
+        altKey: true,
+        shiftKey: true,
+        code: "KeyN",
+        key: "N",
+      });
+      expect(
+        screen.queryByRole("dialog", { name: "ファイルを作成" }),
+      ).toBeNull();
+      fireEvent(search, new Event("cancel", { cancelable: true }));
+      expect(screen.queryByRole("dialog", { name: "全文検索" })).toBeNull();
+      fireEvent.keyDown(editor, {
+        altKey: true,
+        shiftKey: true,
+        code: "KeyP",
+        key: "P",
+      });
+      const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+      fireEvent.change(within(palette).getByRole("combobox"), {
+        target: { value: "全文検索" },
+      });
+      fireEvent.click(
+        within(palette).getByRole("option", { name: /全文検索/ }),
+      );
+      expect(
+        screen.queryByRole("dialog", { name: "コマンドパレット" }),
+      ).toBeNull();
+      const paletteSearch = screen.getByRole("dialog", { name: "全文検索" });
+      expect(
+        within(paletteSearch).getByRole("textbox", { name: "検索語" }),
+      ).toHaveFocus();
+      fireEvent(paletteSearch, new Event("cancel", { cancelable: true }));
+    } finally {
+      Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+      Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+    }
+  });
+
+  test("keeps workspace shortcuts inactive while inserting a table", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    fireEvent.keyDown(editor, {
+      key: "M",
+      code: "KeyM",
+      altKey: true,
+      shiftKey: true,
+    });
+    const table = screen.getByRole("dialog", { name: "表を挿入" });
+    const rows = within(table).getByRole("spinbutton", { name: "本文行数" });
+    fireEvent.keyDown(rows, {
+      key: "N",
+      code: "KeyN",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(screen.queryByRole("dialog", { name: "ファイルを作成" })).toBeNull();
+    expect(table).toBeVisible();
+    fireEvent.keyDown(rows, { key: "Escape" });
+    fireEvent.keyDown(editor, {
+      key: "N",
+      code: "KeyN",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(
+      screen.getByRole("dialog", { name: "ファイルを作成" }),
+    ).toBeVisible();
+  });
+
+  test("opens shortcut help with ? and from the palette, then restores focus", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+    const file = screen.getByRole("treeitem", { name: "note.md" });
+    file.focus();
+    fireEvent.keyDown(file, { key: "?", shiftKey: true });
+    const help = screen.getByRole("dialog", { name: "ショートカット一覧" });
+    expect(
+      within(help).getByRole("heading", { name: "基本の編集操作" }),
+    ).toBeVisible();
+    expect(
+      within(help).getByRole("heading", { name: "Slate 固有の操作" }),
+    ).toBeVisible();
+    for (const key of [
+      "Ctrl/Cmd+S",
+      "Ctrl/Cmd+Z",
+      "Ctrl/Cmd+B",
+      "Ctrl/Cmd+I",
+      ...["O", "F", "P", "N", "E", "W", "K", "M", "H", "X"].map(
+        (key) => `Alt+Shift+${key}`,
+      ),
+    ]) {
+      expect(within(help).getByText(key, { exact: true })).toBeVisible();
+    }
+    fireEvent.keyDown(help, { key: "Escape" });
+    await waitFor(() => expect(file).toHaveFocus());
+    expect(
+      screen.queryByRole("dialog", { name: "ショートカット一覧" }),
+    ).toBeNull();
+    fireEvent.keyDown(file, {
+      key: "P",
+      code: "KeyP",
+      altKey: true,
+      shiftKey: true,
+    });
+    const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+    fireEvent.change(within(palette).getByRole("combobox"), {
+      target: { value: "ショートカット一覧" },
+    });
+    fireEvent.click(within(palette).getByRole("option"));
+    fireEvent.click(
+      within(
+        screen.getByRole("dialog", { name: "ショートカット一覧" }),
+      ).getByRole("button", { name: "閉じる" }),
+    );
+    await waitFor(() => expect(file).toHaveFocus());
+  });
+
+  test("keeps ? in text inputs and ignores retired workspace shortcuts", async () => {
+    render(<App api={createApi()} />);
+    await settleEffects();
+    const file = screen.getByRole("treeitem", { name: "note.md" });
+    file.focus();
+    for (const key of ["o", "p", "e"]) {
+      const event = new KeyboardEvent("keydown", {
+        key,
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      file.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+    }
+    fireEvent.keyDown(file, { key: "?", isComposing: true });
+    expect(
+      screen.queryByRole("dialog", { name: "ショートカット一覧" }),
+    ).toBeNull();
+    fireEvent.click(file);
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const typing = new KeyboardEvent("keydown", {
+      key: "?",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    editor.dispatchEvent(typing);
+    expect(typing.defaultPrevented).toBe(false);
+    expect(
+      screen.queryByRole("dialog", { name: "ショートカット一覧" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    const settings = screen.getByRole("dialog", { name: "設定" });
+    fireEvent.keyDown(within(settings).getByLabelText("添付先フォルダー"), {
+      key: "?",
+    });
+    fireEvent.keyDown(
+      within(settings).getByRole("button", { name: "閉じる" }),
+      { key: "?" },
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "ショートカット一覧" }),
+    ).toBeNull();
   });
 });
