@@ -166,12 +166,177 @@ async function exchangePaths(left: string, right: string): Promise<void> {
       childPath(left),
       childPath(right),
     ],
-    { stdout: "ignore", stderr: "pipe" },
+    { stdout: "ignore", stderr: "pipe", env: { ...process.env, LC_ALL: "C" } },
   );
   const exitCode = await child.exited;
   const stderr = await new Response(child.stderr).text();
   if (exitCode !== 0) {
+    if (
+      /(?:Operation not supported|Invalid argument|Function not implemented)\s*$/.test(
+        stderr,
+      )
+    ) {
+      throw errno("ENOTSUP", "atomic_exchange_unsupported");
+    }
     throw errno("EIO", stderr.trim() || "atomic_exchange_failed");
+  }
+}
+
+async function moveNoReplace(
+  source: string,
+  destination: string,
+): Promise<void> {
+  const childPath = (path: string) =>
+    path.replace("/proc/self/", `/proc/${process.pid}/`);
+  const child = Bun.spawn(
+    ["mv", "-nT", "--no-copy", "--", childPath(source), childPath(destination)],
+    { stdout: "ignore", stderr: "pipe" },
+  );
+  const exitCode = await child.exited;
+  const stderr = await new Response(child.stderr).text();
+  const [remaining, moved] = await Promise.all([
+    optionalEntryStatus(source),
+    optionalEntryStatus(destination),
+  ]);
+  if (remaining && moved) throw errno("EEXIST", "destination_exists");
+  if (remaining || !moved || exitCode !== 0) {
+    throw errno("EIO", stderr.trim() || "no_replace_move_failed");
+  }
+}
+
+// Normalize an interrupted NAS replacement before the operation's existing
+// recovery reads the destination or removes its prepared temp file.
+export async function recoverRetiredFile(
+  destination: string,
+  tempPath: string,
+  expectedRevision: string,
+  intendedRevision: string,
+): Promise<void> {
+  if (dirname(destination) !== dirname(tempPath))
+    throw new Error("atomic_temp_not_sibling");
+  const previous = `${tempPath}.previous`;
+  if (!(await optionalEntryStatus(previous))) return;
+  const directory = await openStableDirectory(dirname(destination));
+  try {
+    const stablePrevious = join(directory.path, basename(previous));
+    const stableDestination = join(directory.path, basename(destination));
+    const current = await optionalEntryStatus(stableDestination);
+    if (!current) {
+      // Restore even an unexpected external version: never discard its bytes.
+      await moveNoReplace(stablePrevious, stableDestination);
+    } else {
+      const old = await optionalEntryStatus(stablePrevious);
+      if (
+        !current.isFile() ||
+        !old?.isFile() ||
+        (await fileRevision(stableDestination)) !== intendedRevision ||
+        (await fileRevision(stablePrevious)) !== expectedRevision
+      ) {
+        throw new AtomicPathChangedError();
+      }
+      const stableTemp = join(directory.path, basename(tempPath));
+      const temp = await optionalEntryStatus(stableTemp);
+      if (temp) {
+        if (
+          !temp.isFile() ||
+          (await fileRevision(stableTemp)) !== intendedRevision
+        ) {
+          throw new AtomicPathChangedError();
+        }
+        await rm(stableTemp);
+        if (directory.handle) await directory.handle.sync();
+        else await syncDirectory(dirname(destination));
+      }
+      await rm(stablePrevious);
+    }
+    if (directory.handle) await directory.handle.sync();
+    else await syncDirectory(dirname(destination));
+  } finally {
+    await directory.handle?.close();
+  }
+}
+
+async function replaceWithoutExchange(
+  stableDestination: string,
+  stableTempPath: string,
+  expectedRevision: string,
+  intendedRevision: string,
+  updatedAt: string,
+  syncParent: () => Promise<void>,
+  parentMatches: () => Promise<boolean>,
+  onDestinationReplaced?: () => Promise<void>,
+  onDestinationStaged?: () => Promise<void>,
+): Promise<void> {
+  const previous = `${stableTempPath}.previous`;
+  let retired = false;
+  let published = false;
+  let previousRemoved = false;
+  try {
+    await moveNoReplace(stableDestination, previous);
+    retired = true;
+    await syncParent();
+    const old = await optionalEntryStatus(previous);
+    if (!old?.isFile() || (await fileRevision(previous)) !== expectedRevision) {
+      throw new AtomicPathChangedError();
+    }
+    await onDestinationStaged?.();
+    if (!(await parentMatches())) throw new AtomicPathChangedError();
+    await link(stableTempPath, stableDestination);
+    published = true;
+    await syncParent();
+    await onDestinationReplaced?.();
+    if (
+      !(await parentMatches()) ||
+      (await fileRevision(stableDestination)) !== intendedRevision ||
+      (await fileRevision(previous)) !== expectedRevision
+    ) {
+      throw new AtomicPathChangedError();
+    }
+    await rm(stableTempPath);
+    await syncParent();
+    await rm(previous);
+    previousRemoved = true;
+    await syncParent();
+  } catch (error) {
+    if (published) {
+      // Match native exchange: a failure after publication is not a rollback.
+      if (
+        !(error instanceof AtomicPathChangedError) &&
+        (await fileRevision(stableDestination).catch(() => undefined)) ===
+          intendedRevision &&
+        (previousRemoved ||
+          (await fileRevision(previous).catch(() => undefined)) ===
+            expectedRevision)
+      ) {
+        try {
+          await syncParent();
+          await rm(stableTempPath, { force: true });
+          await syncParent();
+          if (!previousRemoved) {
+            await rm(previous);
+            previousRemoved = true;
+            await syncParent();
+          }
+        } catch {
+          // An outage retains the remaining temps for operation recovery.
+        }
+        throw new AtomicWriteCommittedError(error, updatedAt);
+      }
+    } else if (retired) {
+      try {
+        await moveNoReplace(previous, stableDestination);
+        await syncParent();
+        await rm(stableTempPath);
+        await syncParent();
+      } catch {
+        // A concurrently created destination or an outage must retain both versions.
+      }
+    } else if (!(await optionalEntryStatus(previous))) {
+      await rm(stableTempPath);
+    }
+    if ((error as NodeJS.ErrnoException).code === "EEXIST")
+      throw new AtomicPathChangedError();
+    throw error;
   }
 }
 
@@ -298,22 +463,8 @@ export async function renameNoReplaceAndSync(
       }
     }
     await options.afterSourceCheck?.();
-    const child = Bun.spawn(
-      ["mv", "-nT", "--no-copy", "--", stableSource, stableDestination],
-      { stdout: "ignore", stderr: "pipe" },
-    );
-    const exitCode = await child.exited;
-    const stderr = await new Response(child.stderr).text();
-    const [remainingSource, movedDestination] = await Promise.all([
-      optionalEntryStatus(stableSource),
-      optionalEntryStatus(stableDestination),
-    ]);
-    if (remainingSource && movedDestination) {
-      throw errno("EEXIST", "destination_exists");
-    }
-    if (remainingSource || !movedDestination || exitCode !== 0) {
-      throw errno("EIO", stderr.trim() || "no_replace_move_failed");
-    }
+    await moveNoReplace(stableSource, stableDestination);
+    const movedDestination = await lstat(stableDestination);
     if (
       options.expectedSource &&
       (movedDestination.dev !== options.expectedSource.dev ||
@@ -392,6 +543,7 @@ export async function writeAtomicFile(
     expectedRevision?: string;
     replaceExisting?: boolean;
     onDestinationReplaced?: () => Promise<void>;
+    onDestinationStaged?: () => Promise<void>;
     onTempSynced?: () => Promise<void>;
   } = {},
 ): Promise<{ updatedAt: string }> {
@@ -452,7 +604,29 @@ export async function writeAtomicFile(
         const stagedStatus = await lstat(stableTempPath);
         const stagedRevision = await fileRevision(stableTempPath);
         stagedReplacementRevision = stagedRevision;
-        await exchangePaths(stableTempPath, stableDestination);
+        try {
+          await exchangePaths(stableTempPath, stableDestination);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOTSUP") throw error;
+          // The fallback owns cleanup: on interrupted publication the new and
+          // retired files must survive for the existing operation ledger.
+          owned = false;
+          await replaceWithoutExchange(
+            stableDestination,
+            stableTempPath,
+            options.expectedRevision,
+            stagedRevision,
+            updatedAt,
+            () =>
+              parentHandle
+                ? parentHandle.sync()
+                : syncDirectory(dirname(destination)),
+            () => directoryStillMatches(dirname(destination), parentIdentity),
+            options.onDestinationReplaced,
+            options.onDestinationStaged,
+          );
+          return { updatedAt };
+        }
         replacementMayBeCommitted = true;
         owned = false;
         await options.onDestinationReplaced?.();

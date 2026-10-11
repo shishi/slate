@@ -65,7 +65,10 @@ import {
   UnsafeWikiTargetError,
 } from "../vault/link-maintenance";
 import { isMarkdownPath } from "../vault/markdown-path";
-import { VaultReader } from "../vault/vault-reader";
+import {
+  isExcludedVaultEntry as isExplorerExcludedName,
+  VaultReader,
+} from "../vault/vault-reader";
 import { VaultScanner } from "../vault/vault-scanner";
 import {
   AtomicPathChangedError,
@@ -816,16 +819,6 @@ function validateTrashId(trashId: string): string {
   return trashId;
 }
 
-function isExplorerExcludedName(name: string): boolean {
-  return (
-    name === ".DS_Store" ||
-    name === "Thumbs.db" ||
-    name.endsWith(".swp") ||
-    name.endsWith("~") ||
-    name.startsWith(".slate-tmp-")
-  );
-}
-
 function isStrictDescendant(path: string, ancestor: string): boolean {
   return path.startsWith(`${ancestor}/`);
 }
@@ -970,6 +963,7 @@ export class ChangeCoordinator {
     BatchMoveConfirmation
   >();
   private mutationTail: Promise<void> = Promise.resolve();
+  private readTail: Promise<void> = Promise.resolve();
   private readonly discardConfirmations = new Map<
     string,
     {
@@ -1058,6 +1052,17 @@ export class ChangeCoordinator {
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
     await this.mutationBarrier?.();
     return this.runMutation(() => this.saveTextLocked(input));
+  }
+
+  readVault<T>(operation: () => Promise<T>): Promise<T> {
+    const reading = this.mutationTail.then(() => {
+      if (this.ledger.listPending().length > 0) {
+        throw new Error("vault_unavailable");
+      }
+      return operation();
+    });
+    this.readTail = Promise.allSettled([this.readTail, reading]).then(() => {});
+    return reading;
   }
 
   private async linkRepairSources() {
@@ -6240,8 +6245,63 @@ export class ChangeCoordinator {
       }
       return toChangeError(error);
     }
-    this.ledger.complete(input.operationId, result);
+    await this.completeRestoredEntry(input, result, observedAt);
     return result;
+  }
+
+  async completeRestoredEntry(
+    input: AuditInput,
+    result: ChangeResult,
+    observedAt: string,
+  ): Promise<void> {
+    if (!result.revision) throw new ChangeError("revision_conflict");
+    const destination = await resolveVaultEntryPath(
+      this.vaultRoot,
+      result.path,
+    );
+    const status = await lstat(destination);
+    const entries: Array<{ path: string; revision: string; file: boolean }> = [
+      { path: result.path, revision: result.revision, file: status.isFile() },
+    ];
+    if (status.isDirectory()) {
+      const snapshot = await directoryTreeSnapshot(destination, true);
+      if (snapshot.revision !== result.revision)
+        throw new ChangeError("revision_conflict");
+      for (const [path, kind, revision] of snapshot.entries) {
+        if (revision)
+          entries.push({
+            path: `${result.path}/${path}`,
+            revision,
+            file: kind === "file",
+          });
+      }
+    }
+    for (const entry of entries) {
+      if (!entry.file || (await this.revisionStore.has(entry.revision)))
+        continue;
+      const content = await this.reader.openContent(entry.path);
+      try {
+        if (content.revision !== entry.revision)
+          throw new ChangeError("revision_conflict");
+        await this.revisionStore.captureStream(
+          entry.revision,
+          content.stream(),
+        );
+      } finally {
+        await content.close();
+      }
+    }
+    this.ledger.complete(
+      input.operationId,
+      result,
+      entries.map(({ path, revision }) => ({
+        path,
+        revision,
+        actor: input.actor,
+        client: input.client,
+        observedAt,
+      })),
+    );
   }
 
   private async prepareTrashRestore(input: RestoreTrashInput): Promise<{
@@ -6428,7 +6488,11 @@ export class ChangeCoordinator {
       }
       return toChangeError(error);
     }
-    this.ledger.complete(options.input.operationId, options.result);
+    await this.completeRestoredEntry(
+      options.input,
+      options.result,
+      this.now().toISOString(),
+    );
     return options.result;
   }
 
@@ -6577,7 +6641,7 @@ export class ChangeCoordinator {
 
   private async runMutation<T>(operation: () => Promise<T>): Promise<T> {
     let release!: () => void;
-    const previous = this.mutationTail;
+    const previous = Promise.all([this.mutationTail, this.readTail]);
     this.mutationTail = new Promise<void>((resolveRelease) => {
       release = resolveRelease;
     });

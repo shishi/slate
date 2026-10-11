@@ -1,10 +1,34 @@
 import { describe, expect, test } from "bun:test";
+import { indexDocumentLinks } from "../src/vault/document-references";
 import {
   planDocumentLinkMove,
   planDocumentLinkMoves,
 } from "../src/vault/link-maintenance";
 
 describe("planDocumentLinkMoves", () => {
+  test("keeps copied root links pointed at the renamed target", () => {
+    const path = "folder/current.md";
+    const plan = planDocumentLinkMove({
+      sourcePath: "A#B.md",
+      destinationPath: "renamed.md",
+      existingPaths: new Set([path, "A#B.md", "folder/A#B.md"]),
+      sources: [{ kind: "markdown", path, source: "[A#B](/A%23B.md#section)" }],
+    });
+    expect(plan.totalOccurrences).toBe(1);
+    expect(
+      indexDocumentLinks(
+        [
+          {
+            kind: "markdown",
+            path,
+            source: plan.files[0]?.rewrittenSource ?? "",
+          },
+        ],
+        new Set([path, "renamed.md", "folder/A#B.md"]),
+      ),
+    ).toMatchObject([{ targetPath: "renamed.md" }]);
+    expect(plan.files[0]?.rewrittenSource).toContain("#section)");
+  });
   test("repairs HTML, embedded HTML and CSS URLs without touching comments or examples", () => {
     const html =
       '<!-- <img src="old.png"> --><img srcset="old.png 1x, old.png?large=1 2x, other.png 3x" style=\'background:url("old.png")\'><a href="old.png?a=1&amp;b=2#part">link</a><style>/* url(old.png) */ .image{background:url(old.png)}</style><script>const example="old.png"</script>';

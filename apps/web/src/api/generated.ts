@@ -153,6 +153,14 @@ export interface VaultFileResponse {
   warning?: VaultFileResponseWarning;
 }
 
+export interface LinkMetadata {
+  title: string;
+  cardTitle?: string;
+  description?: string;
+  image?: string;
+  siteName?: string;
+}
+
 export type ScanStatusResponseStatus =
   (typeof ScanStatusResponseStatus)[keyof typeof ScanStatusResponseStatus];
 
@@ -1068,6 +1076,44 @@ export interface McpActivityResponse {
   nextCursor?: number;
 }
 
+export type ScanDiagnosticEntryPhase =
+  (typeof ScanDiagnosticEntryPhase)[keyof typeof ScanDiagnosticEntryPhase];
+
+export const ScanDiagnosticEntryPhase = {
+  status: "status",
+  refresh: "refresh",
+  rescan: "rescan",
+} as const;
+
+export interface ScanDiagnosticEntry {
+  /**
+   * @minLength 1
+   * @maxLength 80
+   * @pattern ^[a-zA-Z0-9-]+$
+   */
+  id: string;
+  occurredAt: string;
+  phase: ScanDiagnosticEntryPhase;
+  /**
+   * @maxLength 80
+   * @pattern ^[a-zA-Z][a-zA-Z0-9]*$
+   */
+  name: string;
+  /**
+   * @maxLength 80
+   * @pattern ^[a-z][a-z0-9_]*$
+   */
+  code: string;
+  /**
+   * @minimum 100
+   * @maximum 599
+   */
+  status?: number;
+  online: boolean;
+  /** @maxLength 256 */
+  userAgent: string;
+}
+
 export type GetApiV1SearchParams = {
   /**
    * @minLength 1
@@ -1097,6 +1143,37 @@ export type GetApiV1FilesParams = {
 };
 
 export type GetApiV1ContentParams = {
+  /**
+   * @minLength 1
+   */
+  path: string;
+};
+
+export type PostApiV1LinkMetadataBody = {
+  /** @maxLength 8192 */
+  url: string;
+};
+
+export type PostApiV1LinkMetadata400 = {
+  code: string;
+};
+
+export type PostApiV1LinkMetadata403 = {
+  code: string;
+};
+
+export type PostApiV1LinkMetadata502 = {
+  code: string;
+};
+
+export type GetApiV1TrashFilesParams = {
+  /**
+   * @minLength 1
+   */
+  path: string;
+};
+
+export type GetApiV1TrashContentParams = {
   /**
    * @minLength 1
    */
@@ -1269,6 +1346,14 @@ export type GetApiV1Activity503 = {
   code: string;
 };
 
+export type PostApiV1DiagnosticsScanBody = {
+  /**
+   * @minItems 1
+   * @maxItems 20
+   */
+  entries: ScanDiagnosticEntry[];
+};
+
 export type getApiV1StatusResponse200 = {
   data: StatusResponse;
   status: 200;
@@ -1383,12 +1468,18 @@ export type getApiV1TreeResponse404 = {
   status: 404;
 };
 
+export type getApiV1TreeResponse503 = {
+  data: VaultErrorResponse;
+  status: 503;
+};
+
 export type getApiV1TreeResponseSuccess = getApiV1TreeResponse200 & {
   headers: Headers;
 };
 export type getApiV1TreeResponseError = (
   | getApiV1TreeResponse400
   | getApiV1TreeResponse404
+  | getApiV1TreeResponse503
 ) & {
   headers: Headers;
 };
@@ -1435,12 +1526,18 @@ export type getApiV1FilesResponse404 = {
   status: 404;
 };
 
+export type getApiV1FilesResponse503 = {
+  data: VaultErrorResponse;
+  status: 503;
+};
+
 export type getApiV1FilesResponseSuccess = getApiV1FilesResponse200 & {
   headers: Headers;
 };
 export type getApiV1FilesResponseError = (
   | getApiV1FilesResponse400
   | getApiV1FilesResponse404
+  | getApiV1FilesResponse503
 ) & {
   headers: Headers;
 };
@@ -1510,6 +1607,11 @@ export type getApiV1ContentResponse416 = {
   status: 416;
 };
 
+export type getApiV1ContentResponse503 = {
+  data: VaultErrorResponse;
+  status: 503;
+};
+
 export type getApiV1ContentResponseSuccess = (
   | getApiV1ContentResponse200
   | getApiV1ContentResponse206
@@ -1520,6 +1622,7 @@ export type getApiV1ContentResponseError = (
   | getApiV1ContentResponse400
   | getApiV1ContentResponse404
   | getApiV1ContentResponse416
+  | getApiV1ContentResponse503
 ) & {
   headers: Headers;
 };
@@ -1562,6 +1665,298 @@ export const getApiV1Content = async (
     status: res.status,
     headers: res.headers,
   } as getApiV1ContentResponse;
+};
+
+export type postApiV1LinkMetadataResponse200 = {
+  data: LinkMetadata;
+  status: 200;
+};
+
+export type postApiV1LinkMetadataResponse400 = {
+  data: PostApiV1LinkMetadata400;
+  status: 400;
+};
+
+export type postApiV1LinkMetadataResponse403 = {
+  data: PostApiV1LinkMetadata403;
+  status: 403;
+};
+
+export type postApiV1LinkMetadataResponse502 = {
+  data: PostApiV1LinkMetadata502;
+  status: 502;
+};
+
+export type postApiV1LinkMetadataResponseSuccess =
+  postApiV1LinkMetadataResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1LinkMetadataResponseError = (
+  | postApiV1LinkMetadataResponse400
+  | postApiV1LinkMetadataResponse403
+  | postApiV1LinkMetadataResponse502
+) & {
+  headers: Headers;
+};
+
+export type postApiV1LinkMetadataResponse =
+  | postApiV1LinkMetadataResponseSuccess
+  | postApiV1LinkMetadataResponseError;
+
+export const getPostApiV1LinkMetadataUrl = () => {
+  return `/api/v1/link-metadata`;
+};
+
+export const postApiV1LinkMetadata = async (
+  postApiV1LinkMetadataBody: PostApiV1LinkMetadataBody,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1LinkMetadataResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1LinkMetadataUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(postApiV1LinkMetadataBody),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1LinkMetadataResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1LinkMetadataResponse;
+};
+
+export type getApiV1TrashTreeResponse200 = {
+  data: VaultTreeResponse;
+  status: 200;
+};
+
+export type getApiV1TrashTreeResponse400 = {
+  data: VaultErrorResponse;
+  status: 400;
+};
+
+export type getApiV1TrashTreeResponse404 = {
+  data: VaultErrorResponse;
+  status: 404;
+};
+
+export type getApiV1TrashTreeResponse503 = {
+  data: VaultErrorResponse;
+  status: 503;
+};
+
+export type getApiV1TrashTreeResponseSuccess = getApiV1TrashTreeResponse200 & {
+  headers: Headers;
+};
+export type getApiV1TrashTreeResponseError = (
+  | getApiV1TrashTreeResponse400
+  | getApiV1TrashTreeResponse404
+  | getApiV1TrashTreeResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1TrashTreeResponse =
+  | getApiV1TrashTreeResponseSuccess
+  | getApiV1TrashTreeResponseError;
+
+export const getGetApiV1TrashTreeUrl = () => {
+  return `/api/v1/trash/tree`;
+};
+
+export const getApiV1TrashTree = async (
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1TrashTreeResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1TrashTreeUrl(), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1TrashTreeResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1TrashTreeResponse;
+};
+
+export type getApiV1TrashFilesResponse200 = {
+  data: VaultFileResponse;
+  status: 200;
+};
+
+export type getApiV1TrashFilesResponse400 = {
+  data: VaultErrorResponse;
+  status: 400;
+};
+
+export type getApiV1TrashFilesResponse404 = {
+  data: VaultErrorResponse;
+  status: 404;
+};
+
+export type getApiV1TrashFilesResponse503 = {
+  data: VaultErrorResponse;
+  status: 503;
+};
+
+export type getApiV1TrashFilesResponseSuccess =
+  getApiV1TrashFilesResponse200 & {
+    headers: Headers;
+  };
+export type getApiV1TrashFilesResponseError = (
+  | getApiV1TrashFilesResponse400
+  | getApiV1TrashFilesResponse404
+  | getApiV1TrashFilesResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1TrashFilesResponse =
+  | getApiV1TrashFilesResponseSuccess
+  | getApiV1TrashFilesResponseError;
+
+export const getGetApiV1TrashFilesUrl = (params: GetApiV1TrashFilesParams) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/trash/files?${stringifiedParams}`
+    : `/api/v1/trash/files`;
+};
+
+export const getApiV1TrashFiles = async (
+  params: GetApiV1TrashFilesParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1TrashFilesResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1TrashFilesUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiV1TrashFilesResponse["data"] = body ? JSON.parse(body) : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1TrashFilesResponse;
+};
+
+export type getApiV1TrashContentResponse200 = {
+  data: Blob;
+  status: 200;
+};
+
+export type getApiV1TrashContentResponse206 = {
+  data: Blob;
+  status: 206;
+};
+
+export type getApiV1TrashContentResponse400 = {
+  data: VaultErrorResponse;
+  status: 400;
+};
+
+export type getApiV1TrashContentResponse404 = {
+  data: VaultErrorResponse;
+  status: 404;
+};
+
+export type getApiV1TrashContentResponse416 = {
+  data: VaultErrorResponse;
+  status: 416;
+};
+
+export type getApiV1TrashContentResponse503 = {
+  data: VaultErrorResponse;
+  status: 503;
+};
+
+export type getApiV1TrashContentResponseSuccess = (
+  | getApiV1TrashContentResponse200
+  | getApiV1TrashContentResponse206
+) & {
+  headers: Headers;
+};
+export type getApiV1TrashContentResponseError = (
+  | getApiV1TrashContentResponse400
+  | getApiV1TrashContentResponse404
+  | getApiV1TrashContentResponse416
+  | getApiV1TrashContentResponse503
+) & {
+  headers: Headers;
+};
+
+export type getApiV1TrashContentResponse =
+  | getApiV1TrashContentResponseSuccess
+  | getApiV1TrashContentResponseError;
+
+export const getGetApiV1TrashContentUrl = (
+  params: GetApiV1TrashContentParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/trash/content?${stringifiedParams}`
+    : `/api/v1/trash/content`;
+};
+
+export const getApiV1TrashContent = async (
+  params: GetApiV1TrashContentParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<getApiV1TrashContentResponse> => {
+  const res = await (fetchFn ?? fetch)(getGetApiV1TrashContentUrl(params), {
+    ...options,
+    method: "GET",
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.blob();
+  const data: getApiV1TrashContentResponse["data"] =
+    body as getApiV1TrashContentResponse["data"];
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as getApiV1TrashContentResponse;
 };
 
 export type getApiV1ScanStatusResponse200 = {
@@ -4623,4 +5018,56 @@ export const getApiV1Activity = async (
     status: res.status,
     headers: res.headers,
   } as getApiV1ActivityResponse;
+};
+
+export type postApiV1DiagnosticsScanResponse204 = {
+  data: void;
+  status: 204;
+};
+
+export type postApiV1DiagnosticsScanResponseSuccess =
+  postApiV1DiagnosticsScanResponse204 & {
+    headers: Headers;
+  };
+
+export type postApiV1DiagnosticsScanResponse =
+  postApiV1DiagnosticsScanResponseSuccess;
+
+export const getPostApiV1DiagnosticsScanUrl = () => {
+  return `/api/v1/diagnostics/scan`;
+};
+
+export const postApiV1DiagnosticsScan = async (
+  postApiV1DiagnosticsScanBody: PostApiV1DiagnosticsScanBody,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1DiagnosticsScanResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(getPostApiV1DiagnosticsScanUrl(), {
+    ...options,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...getHeaders(options?.headers),
+    },
+    body: JSON.stringify(postApiV1DiagnosticsScanBody),
+  });
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1DiagnosticsScanResponse["data"] = body
+    ? JSON.parse(body)
+    : undefined;
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1DiagnosticsScanResponse;
 };

@@ -47,7 +47,7 @@ describe("registerStaticWeb", () => {
     await writeFile(outside, "do not expose");
     await symlink(outside, join(webRoot, "escape.txt"));
     const server = app(root);
-    await registerStaticWeb(server, webRoot);
+    await registerStaticWeb(server, webRoot, "https://run.example.test");
 
     const index = await server.request("/");
     const asset = await server.request("/assets/app-a1b2c3.js");
@@ -67,6 +67,9 @@ describe("registerStaticWeb", () => {
     );
 
     expect(index.status).toBe(200);
+    expect(index.headers.get("Content-Security-Policy")).toBe(
+      "frame-src 'self' https://run.example.test",
+    );
     expect(await index.text()).toContain("<h1>Slate</h1>");
     expect(index.headers.get("content-type")).toStartWith("text/html");
     expect(index.headers.get("cache-control")).toBe("no-cache");

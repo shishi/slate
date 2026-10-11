@@ -114,7 +114,10 @@ export function standardTarget(
   ) {
     return undefined;
   }
-  const rawPath = rawTarget.split(/[?#]/, 1)[0] ?? "";
+  const rootRelative = rawTarget.startsWith("/") && !rawTarget.startsWith("//");
+  const rawPath = (rawTarget.split(/[?#]/, 1)[0] ?? "").slice(
+    rootRelative ? 1 : 0,
+  );
   const rawSegments = rawPath.split("/");
   let decodedSegments: string[];
   try {
@@ -130,7 +133,7 @@ export function standardTarget(
         segment.includes("/") ||
         segment.includes("\\") ||
         hasControlCharacter(segment) ||
-        (index === 0 && scheme.test(segment)) ||
+        (!rootRelative && index === 0 && scheme.test(segment)) ||
         ((segment === "." || segment === "..") &&
           rawSegments[index] !== segment),
     )
@@ -139,7 +142,7 @@ export function standardTarget(
   }
   const sourceSegments = safeVaultSegments(sourcePath);
   if (!sourceSegments) return undefined;
-  const canonical = sourceSegments.slice(0, -1);
+  const canonical = rootRelative ? [] : sourceSegments.slice(0, -1);
   for (const segment of decodedSegments) {
     if (segment === ".") continue;
     if (segment === "..") {

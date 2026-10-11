@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
 import { basename, extname, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
+import { mediaKind, mediaTypeForPath } from "../../../../shared/media-kind";
 import {
   type DecodedText,
   decodeEditableText,
@@ -17,6 +18,8 @@ import { isMarkdownPath } from "./markdown-path";
 
 export const LARGE_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_READ_BYTES = 50 * 1024 * 1024;
+
+export type VaultReadAccess = <T>(operation: () => Promise<T>) => Promise<T>;
 
 export type VaultEntry = {
   path: string;
@@ -79,6 +82,8 @@ export function isExcludedVaultEntry(name: string): boolean {
     name === "Thumbs.db" ||
     name.endsWith(".swp") ||
     name.endsWith("~") ||
+    // Linux SMB2 rename_pending_delete uses .__smb%04X for internal files.
+    /^\.__smb[0-9A-F]{4}$/.test(name) ||
     name.startsWith(".slate-tmp-")
   );
 }
@@ -110,56 +115,6 @@ function compareEntries(
   return folded === 0 ? compareCodePoints(left.name, right.name) : folded;
 }
 
-function browserMediaTypeFor(path: string): string | null {
-  switch (extname(path).toLowerCase()) {
-    case ".pdf":
-      return "application/pdf";
-    case ".png":
-      return "image/png";
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    case ".svg":
-      return "image/svg+xml";
-    case ".gif":
-      return "image/gif";
-    case ".webp":
-      return "image/webp";
-    case ".avif":
-      return "image/avif";
-    case ".bmp":
-      return "image/bmp";
-    case ".ico":
-      return "image/x-icon";
-    case ".mp3":
-      return "audio/mpeg";
-    case ".m4a":
-      return "audio/mp4";
-    case ".aac":
-      return "audio/aac";
-    case ".wav":
-      return "audio/wav";
-    case ".ogg":
-    case ".oga":
-      return "audio/ogg";
-    case ".opus":
-      return "audio/opus";
-    case ".flac":
-      return "audio/flac";
-    case ".mp4":
-    case ".m4v":
-      return "video/mp4";
-    case ".webm":
-      return "video/webm";
-    case ".ogv":
-      return "video/ogg";
-    case ".mov":
-      return "video/quicktime";
-    default:
-      return null;
-  }
-}
-
 export function mediaTypeFor(path: string): string {
   if (isMarkdownPath(path)) return "text/plain; charset=utf-8";
   switch (extname(path).toLowerCase()) {
@@ -171,12 +126,13 @@ export function mediaTypeFor(path: string): string {
     case ".json":
       return "application/json";
     default:
-      return browserMediaTypeFor(path) ?? "application/octet-stream";
+      return mediaTypeForPath(path);
   }
 }
 
 function contentMediaTypeFor(path: string): string {
-  return browserMediaTypeFor(path) ?? "application/octet-stream";
+  const type = mediaTypeForPath(path);
+  return mediaKind(type) ? type : "application/octet-stream";
 }
 
 async function revisionForHandle(handle: FileHandle): Promise<string> {
@@ -222,6 +178,7 @@ export class VaultReader {
       textWarningMiB: number;
       textMaxMiB: number;
     },
+    private readonly readAccess: VaultReadAccess = (operation) => operation(),
   ) {}
 
   get largeFileBytes(): number {
@@ -236,7 +193,11 @@ export class VaultReader {
       : MAX_READ_BYTES;
   }
 
-  async listTree(): Promise<VaultEntry[]> {
+  listTree(): Promise<VaultEntry[]> {
+    return this.readAccess(() => this.listTreeUnlocked());
+  }
+
+  private async listTreeUnlocked(): Promise<VaultEntry[]> {
     const root = resolve(this.root);
     const rootStatus = await lstat(root);
     if (rootStatus.isSymbolicLink())
@@ -250,22 +211,21 @@ export class VaultReader {
     ): Promise<void> => {
       const children = await readdir(directory, { withFileTypes: true });
       const inspected = await Promise.all(
-        children.map(async (child) => {
-          const absolute = resolve(directory, child.name);
-          const status = await lstat(absolute);
-          return {
-            name: child.name,
-            absolute,
-            status,
-            directory: status.isDirectory(),
-          };
-        }),
+        children
+          .filter((child) => !isExcludedVaultEntry(child.name))
+          .map(async (child) => {
+            const absolute = resolve(directory, child.name);
+            const status = await lstat(absolute);
+            return {
+              name: child.name,
+              absolute,
+              status,
+              directory: status.isDirectory(),
+            };
+          }),
       );
       const visible = inspected
-        .filter(
-          (child) =>
-            !isExcludedVaultEntry(child.name) && !child.name.includes("\\"),
-        )
+        .filter((child) => !child.name.includes("\\"))
         .sort(compareEntries);
       for (const child of visible) {
         const path = relative(root, child.absolute).split(sep).join("/");
@@ -308,9 +268,16 @@ export class VaultReader {
     return [...directories, ...files];
   }
 
-  async read(
+  read(
     path: string,
     maxReadBytes = this.maxReadBytes,
+  ): Promise<TextRead | BinaryRead | SymlinkRead> {
+    return this.readAccess(() => this.readUnlocked(path, maxReadBytes));
+  }
+
+  private async readUnlocked(
+    path: string,
+    maxReadBytes: number,
   ): Promise<TextRead | BinaryRead | SymlinkRead> {
     const entry = await resolveVaultEntryPath(this.root, path);
     const status = await lstat(entry).catch((error) => {
@@ -343,12 +310,7 @@ export class VaultReader {
           reason: "file_too_large",
         };
       }
-      if (
-        file.mediaType === "application/pdf" ||
-        file.mediaType.startsWith("image/") ||
-        file.mediaType.startsWith("audio/") ||
-        file.mediaType.startsWith("video/")
-      ) {
+      if (mediaKind(file.mediaType)) {
         return {
           kind: "binary",
           revision: file.revision,
@@ -384,7 +346,11 @@ export class VaultReader {
     }
   }
 
-  async readRaw(path: string): Promise<RawRead> {
+  readRaw(path: string): Promise<RawRead> {
+    return this.readAccess(() => this.readRawUnlocked(path));
+  }
+
+  private async readRawUnlocked(path: string): Promise<RawRead> {
     const file = await this.openFile(path);
     try {
       const bytes = await readBytesForHandle(file.handle, file.size);
@@ -400,7 +366,11 @@ export class VaultReader {
     }
   }
 
-  async openContent(path: string): Promise<OpenedContent> {
+  openContent(path: string): Promise<OpenedContent> {
+    return this.readAccess(() => this.openContentUnlocked(path));
+  }
+
+  private async openContentUnlocked(path: string): Promise<OpenedContent> {
     const file = await this.openFile(path);
     let closed = false;
     const close = async (): Promise<void> => {

@@ -6,6 +6,7 @@ import {
   type ChangeCoordinator,
   ChangeError,
 } from "../change/change-coordinator";
+import type { Ledger } from "../storage/ledger";
 import { documentLink } from "./files";
 
 const audit = {
@@ -815,6 +816,7 @@ export function registerOperationRoutes(
   app: OpenAPIHono,
   allowedOrigin: string,
   coordinator?: ChangeCoordinator,
+  ledger?: Ledger,
 ): void {
   app.use("/api/v1/operations/*", async (context, next) => {
     const origin = context.req.header("Origin");
@@ -826,6 +828,81 @@ export function registerOperationRoutes(
       return context.json({ code: "origin_forbidden" }, 403);
     }
     await next();
+    const tool = context.req.path.split("/").at(-1) ?? "";
+    if (
+      !ledger ||
+      context.req.method !== "POST" ||
+      tool.endsWith("-preview") ||
+      tool.endsWith("-candidates")
+    )
+      return;
+    const input = context.req
+      .header("Content-Type")
+      ?.startsWith("application/json")
+      ? await context.req.json().catch(() => ({}))
+      : context.req.query();
+    const result = await context.res
+      .clone()
+      .json()
+      .catch(() => ({}));
+    if (
+      result.replayed ||
+      result.code === "invalid_request" ||
+      !input ||
+      typeof input !== "object"
+    )
+      return;
+    const entries =
+      input.items ??
+      input.moves ??
+      result.uploadedEntries ??
+      result.movedEntries ??
+      result.duplicatedEntries ??
+      result.trashedEntries ??
+      result.savedEntries;
+    const paths = Array.isArray(entries)
+      ? entries
+          .map(
+            (item: {
+              path?: string;
+              sourcePath?: string;
+              destinationPath?: string;
+              originalPath?: string;
+            }) =>
+              item.sourcePath
+                ? `${item.sourcePath} → ${item.destinationPath}`
+                : (item.path ?? item.originalPath),
+          )
+          .filter(Boolean)
+          .join(", ")
+      : input.sourcePath
+        ? `${input.sourcePath} → ${input.destinationPath}`
+        : undefined;
+    const revisionEntries = result.savedEntries ?? result.uploadedEntries;
+    ledger.recordMcpAudit({
+      client: typeof input.client === "string" ? input.client : "browser",
+      tool,
+      target:
+        paths ??
+        result.path ??
+        input.path ??
+        input.trashId ??
+        input.targetOperationId ??
+        input.parentPath ??
+        "",
+      operationId:
+        typeof input.operationId === "string" ? input.operationId : undefined,
+      revision:
+        result.revision ??
+        (Array.isArray(revisionEntries)
+          ? JSON.stringify(
+              revisionEntries.map(
+                (entry: { revision: string }) => entry.revision,
+              ),
+            )
+          : undefined),
+      success: context.res.ok,
+    });
   });
   app.openapi(saveRoute, (context) =>
     handle(context, coordinator, (service) =>

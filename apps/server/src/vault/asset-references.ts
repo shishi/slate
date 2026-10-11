@@ -3,6 +3,10 @@ import {
   extractVaultReferenceCandidates,
   type ReferenceSource,
 } from "../../../../shared/asset-references";
+import {
+  standardTarget,
+  wikiTarget,
+} from "../../../../shared/document-references";
 
 export * from "../../../../shared/asset-references";
 
@@ -12,7 +16,6 @@ function cleanReference(reference: string): string | undefined {
     !raw ||
     raw.startsWith("#") ||
     raw.startsWith("/") ||
-    raw.startsWith("//") ||
     /^[a-z][a-z\d+.-]*:/i.test(raw)
   ) {
     return undefined;
@@ -31,6 +34,22 @@ export function resolveVaultReferences(
 ): string[] {
   const resolved = new Set<string>();
   for (const reference of extractVaultReferenceCandidates(input)) {
+    if (
+      reference.rawTarget.startsWith("/") &&
+      !reference.rawTarget.startsWith("//")
+    ) {
+      const target =
+        reference.kind === "wiki"
+          ? wikiTarget(
+              input.path,
+              reference.rawTarget,
+              existingPaths,
+              new Map(),
+            )
+          : standardTarget(input.path, reference.rawTarget, existingPaths);
+      if (target) resolved.add(target);
+      continue;
+    }
     const clean = cleanReference(reference.rawTarget);
     if (!clean) continue;
     const combined = resolve("/", dirname(input.path), clean);

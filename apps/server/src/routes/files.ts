@@ -164,6 +164,10 @@ const treeRoute = createRoute({
       content: { "application/json": { schema: errorResponse } },
       description: "Vault path not found",
     },
+    503: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault temporarily unavailable",
+    },
   },
 });
 const fileRoute = createRoute({
@@ -182,6 +186,10 @@ const fileRoute = createRoute({
     404: {
       content: { "application/json": { schema: errorResponse } },
       description: "Vault path not found",
+    },
+    503: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault temporarily unavailable",
     },
   },
 });
@@ -213,6 +221,10 @@ const contentRoute = createRoute({
     404: {
       content: { "application/json": { schema: errorResponse } },
       description: "Vault path not found",
+    },
+    503: {
+      content: { "application/json": { schema: errorResponse } },
+      description: "Vault temporarily unavailable",
     },
     416: {
       content: { "application/json": { schema: errorResponse } },
@@ -270,10 +282,9 @@ const referenceIndexRoute = createRoute({
   },
 });
 
-function errorStatus(error: unknown): 400 | 404 {
-  return error instanceof VaultError && error.code === "vault_path_not_found"
-    ? 404
-    : 400;
+function errorStatus(error: unknown): 400 | 404 | 503 {
+  if (!(error instanceof VaultError)) return 503;
+  return error.code === "vault_path_not_found" ? 404 : 400;
 }
 
 function rangeFor(
@@ -306,80 +317,86 @@ function rangeFor(
 export function registerVaultReadRoutes(
   app: OpenAPIHono,
   reader: VaultReader,
+  prefix = "/api/v1",
 ): void {
-  app.openapi(searchRoute, async (context) => {
-    const { query, ...options } = context.req.valid("query");
-    try {
-      searchVault([], query, options);
-    } catch (error) {
-      return context.json(
-        {
-          code:
-            error instanceof Error ? error.message : "search_pattern_invalid",
-        },
-        400,
-      );
-    }
-    try {
-      const documents: SearchDocument[] = [];
-      const metadata = new Map<string, { size?: number; mediaType: string }>();
-      const unavailablePaths: string[] = [];
-      for (const entry of await reader.listTree()) {
-        if (entry.type !== "file") continue;
-        if (options.path !== undefined && entry.path !== options.path) continue;
-        metadata.set(entry.path, {
-          size: entry.size,
-          mediaType: mediaTypeFor(entry.path),
-        });
-        try {
-          const file = await reader.read(entry.path);
+  if (prefix === "/api/v1")
+    app.openapi(searchRoute, async (context) => {
+      const { query, ...options } = context.req.valid("query");
+      try {
+        searchVault([], query, options);
+      } catch (error) {
+        return context.json(
+          {
+            code:
+              error instanceof Error ? error.message : "search_pattern_invalid",
+          },
+          400,
+        );
+      }
+      try {
+        const documents: SearchDocument[] = [];
+        const metadata = new Map<
+          string,
+          { size?: number; mediaType: string }
+        >();
+        const unavailablePaths: string[] = [];
+        for (const entry of await reader.listTree()) {
+          if (entry.type !== "file") continue;
+          if (options.path !== undefined && entry.path !== options.path)
+            continue;
           metadata.set(entry.path, {
-            size: file.size,
+            size: entry.size,
             mediaType: mediaTypeFor(entry.path),
           });
-          documents.push({
-            path: entry.path,
-            ...(file.kind === "text" ? { content: file.content } : {}),
-            updatedAt: file.updatedAt,
-          });
-          if (file.kind === "binary" && file.reason)
+          try {
+            const file = await reader.read(entry.path);
+            metadata.set(entry.path, {
+              size: file.size,
+              mediaType: mediaTypeFor(entry.path),
+            });
+            documents.push({
+              path: entry.path,
+              ...(file.kind === "text" ? { content: file.content } : {}),
+              updatedAt: file.updatedAt,
+            });
+            if (file.kind === "binary" && file.reason)
+              unavailablePaths.push(entry.path);
+          } catch (error) {
+            if (
+              error instanceof VaultError &&
+              error.code === "vault_path_not_found"
+            )
+              continue;
+            documents.push({ path: entry.path, updatedAt: entry.updatedAt });
             unavailablePaths.push(entry.path);
-        } catch (error) {
-          if (
-            error instanceof VaultError &&
-            error.code === "vault_path_not_found"
-          )
-            continue;
-          documents.push({ path: entry.path, updatedAt: entry.updatedAt });
-          unavailablePaths.push(entry.path);
+          }
         }
+        return context.json(
+          {
+            results: searchVault(documents, query, options).map((result) => ({
+              ...result,
+              ...metadata.get(result.path),
+            })),
+            scope: "vault" as const,
+            unavailablePaths,
+          },
+          200,
+        );
+      } catch {
+        return context.json({ code: "vault_search_unavailable" }, 503);
       }
-      return context.json(
-        {
-          results: searchVault(documents, query, options).map((result) => ({
-            ...result,
-            ...metadata.get(result.path),
-          })),
-          scope: "vault" as const,
-          unavailablePaths,
-        },
-        200,
-      );
-    } catch {
-      return context.json({ code: "vault_search_unavailable" }, 503);
-    }
-  });
-  app.use("/api/v1/files", async (context, next) => {
+    });
+  app.use(`${prefix}/files`, async (context, next) => {
     if (!context.req.query("path"))
       return context.json({ code: "invalid_vault_path" }, 400);
     await next();
   });
-  app.use("/api/v1/content", async (context, next) => {
+  app.use(`${prefix}/content`, async (context, next) => {
     if (!context.req.query("path"))
       return context.json({ code: "invalid_vault_path" }, 400);
     await next();
   });
-  app.openapi(treeRoute, async (context) => {
+  app.openapi({ ...treeRoute, path: `${prefix}/tree` }, async (context) => {
     try {
       return context.json({ entries: await reader.listTree() }, 200);
     } catch (error) {
@@ -391,7 +408,7 @@ export function registerVaultReadRoutes(
       );
     }
   });
-  app.openapi(fileRoute, async (context) => {
+  app.openapi({ ...fileRoute, path: `${prefix}/files` }, async (context) => {
     const { path } = context.req.valid("query");
     try {
       return context.json(await reader.read(path), 200);
@@ -404,52 +421,56 @@ export function registerVaultReadRoutes(
       );
     }
   });
-  app.openapi(contentRoute, async (context) => {
-    const { path } = context.req.valid("query");
-    let content: Awaited<ReturnType<VaultReader["openContent"]>> | undefined;
-    try {
-      content = await reader.openContent(path);
-      const securityHeaders = {
-        "X-Content-Type-Options": "nosniff",
-        ...(content.mediaType === "image/svg+xml"
-          ? { "Content-Security-Policy": "sandbox; default-src 'none'" }
-          : {}),
-      };
-      const range = rangeFor(context.req.header("Range"), content.size);
-      if (context.req.header("Range") && !range) {
-        await content.close();
-        return context.json({ code: "invalid_byte_range" }, 416, {
-          "Content-Range": `bytes */${content.size}`,
-        });
-      }
-      if (range) {
-        const [start, end] = range;
-        return context.body(content.stream(range), 206, {
+  app.openapi(
+    { ...contentRoute, path: `${prefix}/content` },
+    async (context) => {
+      const { path } = context.req.valid("query");
+      let content: Awaited<ReturnType<VaultReader["openContent"]>> | undefined;
+      try {
+        content = await reader.openContent(path);
+        const securityHeaders = {
+          "X-Content-Type-Options": "nosniff",
+          ...(content.mediaType === "image/svg+xml"
+            ? { "Content-Security-Policy": "sandbox; default-src 'none'" }
+            : {}),
+        };
+        const range = rangeFor(context.req.header("Range"), content.size);
+        if (context.req.header("Range") && !range) {
+          await content.close();
+          return context.json({ code: "invalid_byte_range" }, 416, {
+            "Content-Range": `bytes */${content.size}`,
+          });
+        }
+        if (range) {
+          const [start, end] = range;
+          return context.body(content.stream(range), 206, {
+            "Accept-Ranges": "bytes",
+            "Content-Length": String(end - start + 1),
+            "Content-Range": `bytes ${start}-${end}/${content.size}`,
+            "Content-Type": content.mediaType,
+            ETag: `"${content.revision}"`,
+            ...securityHeaders,
+          });
+        }
+        return context.body(content.stream(), 200, {
           "Accept-Ranges": "bytes",
-          "Content-Length": String(end - start + 1),
-          "Content-Range": `bytes ${start}-${end}/${content.size}`,
+          "Content-Length": String(content.size),
           "Content-Type": content.mediaType,
           ETag: `"${content.revision}"`,
           ...securityHeaders,
         });
+      } catch (error) {
+        await content?.close();
+        return context.json(
+          {
+            code:
+              error instanceof VaultError ? error.code : "vault_unavailable",
+          },
+          errorStatus(error),
+        );
       }
-      return context.body(content.stream(), 200, {
-        "Accept-Ranges": "bytes",
-        "Content-Length": String(content.size),
-        "Content-Type": content.mediaType,
-        ETag: `"${content.revision}"`,
-        ...securityHeaders,
-      });
-    } catch (error) {
-      await content?.close();
-      return context.json(
-        {
-          code: error instanceof VaultError ? error.code : "vault_unavailable",
-        },
-        errorStatus(error),
-      );
-    }
-  });
+    },
+  );
 }
 
 export function registerVaultScanRoutes(

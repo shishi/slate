@@ -10,7 +10,7 @@ window.addEventListener('message', event => {
   if (!ready || event.source !== parent || event.origin !== mainOrigin || event.data?.type !== 'slate-run-start' || typeof event.data.html !== 'string') return;
   if (new TextEncoder().encode(event.data.html).byteLength > ${MAX_BYTES}) return;
   const frame = document.createElement('iframe');
-  frame.title = 'HTML Run 実行';
+  frame.title = 'HTML実行フレーム';
   frame.sandbox = 'allow-scripts';
   frame.referrerPolicy = 'no-referrer';
   frame.srcdoc = ${JSON.stringify(`<!doctype html><meta http-equiv="Content-Security-Policy" content="${CHILD_POLICY}">`)} + event.data.html;
@@ -70,7 +70,7 @@ function mainOrigin(value: string | undefined): string {
 export function createHtmlRunHandler(origin: string) {
   origin = mainOrigin(origin);
   const policy = `default-src 'none'; script-src 'self' 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${origin}`;
-  const shell = `<!doctype html><html lang="ja"><meta charset="utf-8"><title>Slate HTML Run</title><style>html,body{height:100%;margin:0}iframe{width:100%;height:100%;border:0;display:block}</style><script defer src="/bootstrap.js" data-main-origin="${origin}"></script><body></body></html>`;
+  const shell = `<!doctype html><html lang="ja"><meta charset="utf-8"><title>Slate HTML実行</title><style>html,body{height:100%;margin:0}iframe{width:100%;height:100%;border:0;display:block}</style><script defer src="/bootstrap.js" data-main-origin="${origin}"></script><body></body></html>`;
   return (request: Request): Response => {
     const url = new URL(request.url);
     if (!["GET", "HEAD"].includes(request.method))

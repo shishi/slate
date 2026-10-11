@@ -129,6 +129,7 @@ describe("VaultScanner", () => {
     await mkdir(join(root, "_assets"));
     await writeFile(join(root, "malformed.md"), "[".repeat(8_193));
     await writeFile(join(root, "_assets", "orphan.bin"), "asset");
+    await writeFile(join(root, "_assets", ".__smb0006"), "pending deletion");
 
     try {
       const scanner = new VaultScanner(new VaultReader(root));
@@ -275,6 +276,10 @@ describe("VaultScanner", () => {
         "[encoded traversal](%2e%2e/target.md)",
         "[malformed escape](bad%ZZ.md)",
         "[root path](/target.md)",
+        "[root encoded slash](/child%2Ftarget.md)",
+        "[root escape](/../target.md)",
+        "[root encoded traversal](/%2e%2e/target.md)",
+        "[protocol relative](//example.com/target.md)",
         "[encoded scheme](https%3Afoo.md)",
         "[external](https://example.com/target.md)",
       ].join("\n"),
@@ -302,7 +307,35 @@ describe("VaultScanner", () => {
         targetPath: "notes/space name.md",
         occurrences: 1,
       },
+      {
+        kind: "markdown",
+        sourcePath: "notes/current.md",
+        rawTarget: "/target.md",
+        targetPath: "target.md",
+        occurrences: 1,
+      },
     ]);
+  });
+
+  test("retains root-relative assets without resolving them against the source folder", () => {
+    expect(
+      resolveVaultReferences(
+        {
+          kind: "markdown",
+          path: "notes/current.md",
+          source:
+            "[image](/A%23B.png) ![[/image%20.png]] [escape](/../bad.png) [encoded](/%2e%2e/bad.png) [slash](/folder%2Fbad.png) [external](//example.com/bad.png)",
+        },
+        new Set([
+          "A#B.png",
+          "notes/A#B.png",
+          "image%20.png",
+          "bad.png",
+          "folder/bad.png",
+          "example.com/bad.png",
+        ]),
+      ),
+    ).toEqual(["A#B.png", "image%20.png"]);
   });
 
   test("indexes only rendered Markdown, HTML, and CSS references", () => {

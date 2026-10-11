@@ -17,6 +17,7 @@ import {
   commitAtomicTempNoReplace,
   directoryTreeRevision,
   hashOpenFile,
+  recoverRetiredFile,
   renameAndSync,
   renameNoReplaceAndSync,
   syncDirectory,
@@ -24,6 +25,7 @@ import {
   writeAtomicFile,
 } from "./atomic-file";
 import { parseStoredBatchDuplicate } from "./batch-duplicate-operation";
+import { parseStoredBatchSave } from "./batch-save-operation";
 import { parseStoredBatchUpload } from "./batch-upload-operation";
 import type { ChangeCoordinator, ChangeResult } from "./change-coordinator";
 import {
@@ -2068,7 +2070,11 @@ async function recoverRestore(
   let phase = operation.payload.restorePhase;
   if (phase === "move_pending") {
     if (source.kind === "missing" && destinationMatches) {
-      finalize(coordinator, operation);
+      await coordinator.completeRestoredEntry(
+        operation,
+        resultFor(operation),
+        operation.observedAt,
+      );
       report.finalized.push(operation.operationId);
       return;
     }
@@ -2099,7 +2105,11 @@ async function recoverRestore(
       }
       throw error;
     }
-    finalize(coordinator, operation);
+    await coordinator.completeRestoredEntry(
+      operation,
+      resultFor(operation),
+      operation.observedAt,
+    );
     report.retried.push(operation.operationId);
     return;
   }
@@ -2228,7 +2238,11 @@ async function recoverRestore(
     markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  finalize(coordinator, operation);
+  await coordinator.completeRestoredEntry(
+    operation,
+    resultFor(operation),
+    operation.observedAt,
+  );
   report.finalized.push(operation.operationId);
 }
 
@@ -2880,6 +2894,110 @@ async function recoverBatchUndo(
   report.finalized.push(operation.operationId);
 }
 
+async function recoverOperationRetiredFiles(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+): Promise<void> {
+  const recover = async (
+    path: string,
+    name: string,
+    before: string,
+    after: string,
+  ) => {
+    const destination = await resolveVaultPath(coordinator.vaultRoot, path);
+    await recoverRetiredFile(
+      destination,
+      join(dirname(destination), name),
+      before,
+      after,
+    );
+  };
+  const replacesContent =
+    operation.kind === "save" ||
+    operation.kind === "restore_revision" ||
+    (operation.kind === "undo" && operation.payload.revisionUndo === true);
+  if (
+    replacesContent &&
+    operation.destinationPath &&
+    operation.tempPath &&
+    operation.baseRevision &&
+    operation.intendedRevision
+  ) {
+    const paths = await atomicPaths(coordinator, operation);
+    if (paths)
+      await recoverRetiredFile(
+        paths.destination,
+        paths.temp,
+        operation.baseRevision,
+        operation.intendedRevision,
+      );
+  }
+  const token = operationToken(operation.operationId);
+  const batch = parseStoredBatchSave(operation.payload.batchSave);
+  for (const [index, file] of (batch?.files ?? []).entries()) {
+    await recover(
+      file.path,
+      `.slate-tmp-${token}-save-${index}`,
+      file.beforeRevision,
+      file.afterRevision,
+    );
+    await recover(
+      file.path,
+      `.slate-tmp-${token}-save-${index}-rollback`,
+      file.afterRevision,
+      file.beforeRevision,
+    );
+  }
+  const move = parseStagedLinkMove(operation.payload.linkMove);
+  const undo = parseStagedUndoMove(operation.payload.undoMove);
+  const metadata = move ?? undo;
+  let reversed = false;
+  if (
+    metadata?.phase === "rollback_pending" &&
+    operation.sourcePath &&
+    operation.destinationPath
+  ) {
+    const source = await entryState(
+      await resolveVaultEntryPath(coordinator.vaultRoot, operation.sourcePath),
+    );
+    const destination = await entryState(
+      await resolveVaultEntryPath(
+        coordinator.vaultRoot,
+        operation.destinationPath,
+      ),
+    );
+    const identity = sourceIdentity(operation);
+    const restoredRevision = move
+      ? metadata.files.find((file) => file.path === operation.sourcePath)
+          ?.beforeRevision
+      : metadata.files.find((file) => file.movedPath === operation.sourcePath)
+          ?.afterRevision;
+    reversed =
+      destination.kind === "missing" &&
+      ((identity !== undefined && matchesIdentity(source, identity)) ||
+        (source.kind === "file" && source.revision === restoredRevision));
+  }
+  for (const [index, file] of (metadata?.files ?? []).entries()) {
+    const before = move ? file.beforeRevision : file.afterRevision;
+    const after = move ? file.afterRevision : file.beforeRevision;
+    // A same-directory rename shares the temp name at both paths. Only the
+    // path belonging to the current move phase can own that retired file.
+    const path = Boolean(move) !== reversed ? file.movedPath : file.path;
+    for (const name of [
+      `.slate-tmp-${token}-${move ? "link" : "undo"}-${index}`,
+      `.slate-tmp-recover-${token}-${index}`,
+    ]) {
+      await recover(path, name, before, after);
+    }
+    for (const name of [
+      `.slate-tmp-${token}-${move ? "link" : "undo"}-rollback-${index}`,
+      `.slate-tmp-recover-rollback-${token}-${index}`,
+    ]) {
+      await recover(path, name, after, before);
+    }
+  }
+}
+
 export async function recoverPendingChanges(
   coordinator: ChangeCoordinator,
 ): Promise<RecoveryReport> {
@@ -2908,6 +3026,7 @@ export async function recoverPendingChanges(
     .sort((left, right) => recoveryDepth(left) - recoveryDepth(right));
   for (const operation of pending) {
     try {
+      await recoverOperationRetiredFiles(coordinator, operation);
       if (
         operation.kind === "batch_save" ||
         (operation.kind === "undo" && operation.payload.batchSave)

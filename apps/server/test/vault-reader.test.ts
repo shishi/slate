@@ -94,6 +94,9 @@ async function openDescriptorCount(
 describe("VaultReader", () => {
   test("lists a deterministic tree while marking .git and .obsidian as hidden", async () => {
     await withVault(async (root) => {
+      await writeFile(join(root, ".__smb0006"), "pending deletion");
+      await writeFile(join(root, "Alpha", ".__smb00AF"), "pending deletion");
+      await writeFile(join(root, ".__smb0006.md"), "ordinary note");
       const entries = await new VaultReader(root).listTree();
 
       expect(entries.map((entry) => entry.path)).toEqual([
@@ -103,6 +106,7 @@ describe("VaultReader", () => {
         ".git/config",
         ".obsidian/app.json",
         "Alpha/note.md",
+        ".__smb0006.md",
         "binary.bin",
         "empty.bin",
         "large.txt",
@@ -139,6 +143,16 @@ describe("VaultReader", () => {
         kind: "binary",
         reason: "file_too_large",
       });
+      const source = "export const message: string = 'hello';\n";
+      for (const extension of ["ts", "mts", "cts", "tsx"]) {
+        const path = `source.${extension}`;
+        await writeFile(join(root, path), source);
+        expect(await reader.read(path)).toMatchObject({
+          kind: "text",
+          content: source,
+          editable: true,
+        });
+      }
       const configured = new VaultReader(root, () => ({
         textWarningMiB: 20,
         textMaxMiB: 60,
@@ -189,18 +203,23 @@ describe("VaultReader", () => {
         ["animation.gif", "image/gif"],
         ["photo.webp", "image/webp"],
         ["photo.avif", "image/avif"],
+        ["photo.heic", "image/heic"],
+        ["photo.heif", "image/heif"],
+        ["scan.tiff", "image/tiff"],
+        ["clip.mkv", "video/x-matroska"],
+        ["clip.avi", "video/x-msvideo"],
         ["bitmap.bmp", "image/bmp"],
-        ["favicon.ico", "image/x-icon"],
+        ["favicon.ico", "image/vnd.microsoft.icon"],
         ["recording.mp3", "audio/mpeg"],
         ["recording.m4a", "audio/mp4"],
         ["recording.aac", "audio/aac"],
         ["recording.wav", "audio/wav"],
         ["recording.ogg", "audio/ogg"],
         ["recording.oga", "audio/ogg"],
-        ["recording.opus", "audio/opus"],
-        ["recording.flac", "audio/flac"],
+        ["recording.opus", "audio/ogg"],
+        ["recording.flac", "audio/x-flac"],
         ["clip.mp4", "video/mp4"],
-        ["clip.m4v", "video/mp4"],
+        ["clip.m4v", "video/x-m4v"],
         ["clip.webm", "video/webm"],
         ["clip.ogv", "video/ogg"],
         ["clip.mov", "video/quicktime"],

@@ -6,10 +6,12 @@ import {
   mkdtemp,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type FSWatcher, watch } from "chokidar";
 import {
   decodeEditableText,
   encodeEditableText,
@@ -43,6 +45,48 @@ function withTimeout<T>(promise: Promise<T>): Promise<T> {
 }
 
 describe("Vault watcher", () => {
+  test("does not watch symlink targets and reconciles replacement with a regular file", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-watcher-symlink-"));
+    const vaultRoot = join(root, "vault");
+    await mkdir(vaultRoot);
+    await mkdir(join(root, "outside/nested"), { recursive: true });
+    await writeFile(join(root, "outside/nested/private.md"), "outside\n");
+    await symlink(join(root, "outside"), join(vaultRoot, "linked"));
+    const ledger = Ledger.open(join(root, "ledger.sqlite"));
+    let backend: FSWatcher | undefined;
+    let releaseReplacement!: () => void;
+    const replacement = new Promise<void>((resolve) => {
+      releaseReplacement = resolve;
+    });
+    const watcher = await startVaultWatcher({
+      vaultRoot,
+      ledger,
+      reconciliationIntervalMs: 20,
+      watchFactory: (path, options) => {
+        backend = watch(path, options);
+        return backend;
+      },
+      onRevision: ({ path }) => {
+        if (path === "linked") releaseReplacement();
+      },
+    });
+    try {
+      expect(backend?.getWatched()[join(vaultRoot, "linked")]).toBeUndefined();
+      expect(backend?.getWatched()[vaultRoot]).toContain("linked");
+      await rm(join(vaultRoot, "linked"));
+      await writeFile(join(vaultRoot, "linked"), "replacement\n");
+      await withTimeout(replacement);
+      expect(ledger.latestRevision("linked")?.revision).toBe(
+        createHash("sha256").update("replacement\n").digest("hex"),
+      );
+      expect(ledger.revisionCount()).toBe(1);
+    } finally {
+      await watcher.close();
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("normalizes managed external Markdown after capturing raw history, preserving startup baselines and unsupported metadata", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-watcher-managed-"));
     const vaultRoot = join(root, "vault");
@@ -506,6 +550,7 @@ describe("Vault watcher", () => {
       await writeFile(join(vaultRoot, ".git", "config"), "ignored");
       await writeFile(join(vaultRoot, "ignored.swp"), "ignored");
       await writeFile(join(vaultRoot, ".slate-tmp-unowned"), "ignored");
+      await writeFile(join(vaultRoot, ".__smb0006"), "pending deletion");
       const latest = ledger.latestRevision("note.md");
       if (!latest) throw new Error("missing_external_revision");
       await coordinator.saveText({
@@ -533,6 +578,7 @@ describe("Vault watcher", () => {
       expect(ledger.revisionCount("gate.md")).toBe(1);
       expect(ledger.latestRevision("ignored.swp")).toBeUndefined();
       expect(ledger.latestRevision(".slate-tmp-unowned")).toBeUndefined();
+      expect(ledger.latestRevision(".__smb0006")).toBeUndefined();
       expect(ledger.revisionCount()).toBe(6);
 
       await writeFile(join(vaultRoot, "note.md"), "external\n");

@@ -3,7 +3,11 @@ import { type FSWatcher, watch } from "chokidar";
 import { VaultError } from "../domain/errors";
 import type { Ledger, RevisionRecord } from "../storage/ledger";
 import type { RevisionStore } from "../storage/revision-store";
-import { VaultReader } from "../vault/vault-reader";
+import {
+  isExcludedVaultEntry as isExcluded,
+  type VaultReadAccess,
+  VaultReader,
+} from "../vault/vault-reader";
 
 export type VaultWatcherOptions = {
   vaultRoot: string;
@@ -13,6 +17,7 @@ export type VaultWatcherOptions = {
   now?: () => Date;
   onRevision?: (record: RevisionRecord) => void | Promise<void>;
   reconciliationIntervalMs?: number;
+  readAccess?: VaultReadAccess;
   watchFactory?: (
     path: string,
     options: Parameters<typeof watch>[1],
@@ -20,16 +25,6 @@ export type VaultWatcherOptions = {
 };
 
 type WatchBackend = Pick<FSWatcher, "close" | "on" | "once">;
-
-function isExcluded(name: string): boolean {
-  return (
-    name === ".DS_Store" ||
-    name === "Thumbs.db" ||
-    name.endsWith(".swp") ||
-    name.endsWith("~") ||
-    name.startsWith(".slate-tmp-")
-  );
-}
 
 function ignored(root: string, candidate: string): boolean {
   const path = relative(root, resolve(candidate));
@@ -53,7 +48,10 @@ export class VaultWatcher {
         "vaultRoot" | "ledger" | "now" | "reconciliationIntervalMs"
       >
     > &
-      Pick<VaultWatcherOptions, "onRevision" | "onError" | "revisionStore">,
+      Pick<
+        VaultWatcherOptions,
+        "onRevision" | "onError" | "revisionStore" | "readAccess"
+      >,
   ) {
     const enqueue = (absolute: string): void => {
       if (this.closed) return;
@@ -117,7 +115,11 @@ export class VaultWatcher {
   private async reconcile(initial = false): Promise<void> {
     let entries: Awaited<ReturnType<VaultReader["listTree"]>>;
     try {
-      entries = await new VaultReader(this.options.vaultRoot).listTree();
+      entries = await new VaultReader(
+        this.options.vaultRoot,
+        undefined,
+        this.options.readAccess,
+      ).listTree();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR") return;
@@ -147,7 +149,11 @@ export class VaultWatcher {
     if (!path || ignored(this.options.vaultRoot, absolute)) return;
     let content: Awaited<ReturnType<VaultReader["openContent"]>>;
     try {
-      content = await new VaultReader(this.options.vaultRoot).openContent(path);
+      content = await new VaultReader(
+        this.options.vaultRoot,
+        undefined,
+        this.options.readAccess,
+      ).openContent(path);
     } catch (error) {
       if (error instanceof VaultError) return;
       const code = (error as NodeJS.ErrnoException).code;
@@ -201,6 +207,7 @@ export async function startVaultWatcher(
   const vaultRoot = resolve(options.vaultRoot);
   const watcher = (options.watchFactory ?? watch)(vaultRoot, {
     ignoreInitial: true,
+    followSymlinks: false,
     ignored: (candidate) => ignored(vaultRoot, candidate),
     awaitWriteFinish: {
       stabilityThreshold: 100,
@@ -224,6 +231,7 @@ export async function startVaultWatcher(
     revisionStore: options.revisionStore,
     onError: options.onError,
     reconciliationIntervalMs: options.reconciliationIntervalMs ?? 60_000,
+    readAccess: options.readAccess,
   });
   try {
     if (options.revisionStore) await service.captureInitial();

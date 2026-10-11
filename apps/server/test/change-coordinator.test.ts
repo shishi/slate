@@ -1849,7 +1849,7 @@ describe("ChangeCoordinator", () => {
           database: IntegrationDatabase;
           vault: IntegrationVault;
           transport: unknown;
-          requestPersistence: () => Promise<boolean>;
+          readPersistence: () => Promise<boolean>;
         }) => {
           enqueue(
             operation: IntegrationOperation,
@@ -1914,7 +1914,7 @@ describe("ChangeCoordinator", () => {
           database,
           vault,
           transport,
-          requestPersistence: async () => true,
+          readPersistence: async () => true,
         });
         const first: IntegrationOperation = {
           operationId: "cross-http-layer-id",

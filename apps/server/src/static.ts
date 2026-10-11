@@ -154,7 +154,7 @@ export async function registerStaticWeb(
       "Content-Type": contentType(file.path),
       "X-Content-Type-Options": "nosniff",
       ...(runOrigin
-        ? { "Content-Security-Policy": `frame-src ${runOrigin}` }
+        ? { "Content-Security-Policy": `frame-src 'self' ${runOrigin}` }
         : {}),
     };
     if (context.req.method === "HEAD") {

@@ -9,6 +9,7 @@ import {
 import { VaultError } from "../domain/errors";
 import { resolveWriteSafePath } from "../domain/path-policy";
 import type { Ledger } from "../storage/ledger";
+import { isExcludedVaultEntry } from "../vault/vault-reader";
 
 const serverSettings = z
   .object({
@@ -154,18 +155,7 @@ export function registerSettingsRoutes(
         return context.json({ code: "invalid_text_size_limits" }, 400);
       validateMutationPath(assetDirectory);
       const absolute = await resolveWriteSafePath(vaultRoot, assetDirectory);
-      if (
-        assetDirectory
-          .split("/")
-          .some(
-            (name) =>
-              name === ".DS_Store" ||
-              name === "Thumbs.db" ||
-              name.endsWith(".swp") ||
-              name.endsWith("~") ||
-              name.startsWith(".slate-tmp-"),
-          )
-      ) {
+      if (assetDirectory.split("/").some(isExcludedVaultEntry)) {
         return context.json({ code: "invalid_asset_directory" }, 400);
       }
       try {

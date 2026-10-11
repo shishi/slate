@@ -18,7 +18,11 @@ import {
   referencesForDocuments,
 } from "./document-references";
 import { isMarkdownPath } from "./markdown-path";
-import type { VaultReader } from "./vault-reader";
+import {
+  isExcludedVaultEntry as isExcluded,
+  type VaultReadAccess,
+  type VaultReader,
+} from "./vault-reader";
 
 export type ScanIssueCode =
   | "broken_markdown_link"
@@ -65,6 +69,7 @@ type ScannerOptions = {
     | "listAssetDirectories"
   >;
   now?: () => string;
+  readAccess?: VaultReadAccess;
 };
 
 const SCAN_LIMITATIONS = [
@@ -72,16 +77,6 @@ const SCAN_LIMITATIONS = [
   "Reference analysis does not fully decode CSS escapes or every HTML named entity; review candidates before trashing.",
   "Document link analysis skips Markdown with more than 8,192 link delimiters and reports an incomplete result.",
 ];
-
-function isExcluded(name: string): boolean {
-  return (
-    name === ".DS_Store" ||
-    name === "Thumbs.db" ||
-    name.endsWith(".swp") ||
-    name.endsWith("~") ||
-    name.startsWith(".slate-tmp-")
-  );
-}
 
 function isReferenceSourcePath(path: string): boolean {
   const extension = extname(path).toLowerCase();
@@ -195,7 +190,9 @@ export class VaultScanner {
       const isAssetPath = (path: string) =>
         assetDirectories.some((directory) => path.startsWith(`${directory}/`));
       this.referenceTraversalComplete = true;
-      const candidates = await this.collectCandidates();
+      const candidates = await (this.options.readAccess
+        ? this.options.readAccess(() => this.collectCandidates())
+        : this.collectCandidates());
       let referenceAnalysisComplete = this.referenceTraversalComplete;
       this.state.progress.total = candidates.length;
       this.publish();

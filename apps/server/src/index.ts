@@ -27,6 +27,7 @@ try {
     vaultRoot: config.vaultRoot,
     ledger,
     revisionStore: coordinator.revisionStore,
+    readAccess: (operation) => coordinator.readVault(operation),
     onRevision: (record) => coordinator.normalizeExternalRevision(record),
     onError: (error) =>
       console.error({

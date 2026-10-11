@@ -1,14 +1,17 @@
+import { join } from "node:path";
 import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 import type { ChangeCoordinator } from "./change/change-coordinator";
 import type { ServerConfig } from "./config";
 import { registerMcpRoutes } from "./mcp";
 import { registerActivityRoutes } from "./routes/activity";
+import { registerDiagnosticRoutes } from "./routes/diagnostics";
 import {
   registerVaultReadRoutes,
   registerVaultScanRoutes,
 } from "./routes/files";
 import { registerHealthRoutes } from "./routes/health";
+import { registerLinkMetadataRoutes } from "./routes/link-metadata";
 import { registerOperationRoutes } from "./routes/operations";
 import { registerRevisionRoutes } from "./routes/revisions";
 import { registerSettingsRoutes } from "./routes/settings";
@@ -62,14 +65,35 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
       200,
     ),
   );
+  const ledger = services.ledger;
+  const coordinator = services.coordinator;
+  const readAccess = coordinator
+    ? <T>(operation: () => Promise<T>) => coordinator.readVault(operation)
+    : undefined;
   const reader = new VaultReader(
     config.vaultRoot,
-    services.ledger ? () => services.ledger!.getTextReadSettings() : undefined,
+    ledger ? () => ledger.getTextReadSettings() : undefined,
+    readAccess,
   );
-  const scanner = new VaultScanner(reader, { ledger: services.ledger });
+  const scanner = new VaultScanner(reader, { ledger, readAccess });
   registerVaultReadRoutes(app, reader);
+  registerLinkMetadataRoutes(app, config.allowedOrigin);
+  registerVaultReadRoutes(
+    app,
+    new VaultReader(
+      join(config.stateRoot, "trash"),
+      ledger ? () => ledger.getTextReadSettings() : undefined,
+      readAccess,
+    ),
+    "/api/v1/trash",
+  );
   registerVaultScanRoutes(app, scanner);
-  registerOperationRoutes(app, config.allowedOrigin, services.coordinator);
+  registerOperationRoutes(
+    app,
+    config.allowedOrigin,
+    services.coordinator,
+    services.ledger,
+  );
   registerRevisionRoutes(app, services.coordinator);
   registerSettingsRoutes(
     app,
@@ -79,6 +103,7 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
   );
   registerHealthRoutes(app, config.vaultRoot, services.ledger);
   registerActivityRoutes(app, services.ledger);
+  registerDiagnosticRoutes(app, config.allowedOrigin);
   registerMcpRoutes(
     app,
     config,
