@@ -88,27 +88,35 @@ Vault と state は保持します。戻すアプリが現在のデータ形式�
 
 ## OCI コンテナー
 
-```sh
-mkdir -p example-vault example-state
-podman unshare chown -R 10001:10001 example-vault example-state
-podman build -f Containerfile -t slate:local .
-podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/example-vault:/vault" -v "$PWD/example-state:/state" slate:local
-```
-
 ランタイムは UID/GID `10001` の非 root ユーザーで動きます。
-上の `podman unshare chown` は rootless Podman 用です。
-Docker ではランタイムの UID/GID 対応に合わせてマウント先の所有者を設定してください。
-
-Compose の例も同じく localhost だけへ公開します。
+`compose.yaml` は Main と Run を localhost だけへ公開する起動構成です。
+初回はイメージをビルドし、空の保存先を作成してコンテナーの UID/GID に所有者を合わせます。
+所有者の設定時だけ root でコマンドを実行し、サーバーは UID/GID `10001` で起動します。
 
 ```sh
-docker compose -f compose.example.yaml up --build
+mkdir -p data/compose-vault data/compose-state
+docker compose build
+docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
+docker compose up
 ```
+
+既存データを使う場合は、配下のファイルにもコンテナーから読み書きできる所有者・権限を設定してください。
+`data/compose-vault` と `data/compose-state` は Git とコンテナービルドの対象から除外しています。
 
 Compose は Main と Run を別のコンテナーで起動します。
 Run は `Containerfile` の `html-run` ターゲットで、静的な実行ホストだけを含みます。
 Vault、SQLite、環境ファイル、認証情報をマウントせず、ファイルシステムも読み取り専用です。
 Main は localhost の8787番、Run は8789番へ公開します。
+
+Rootless Podman で Main だけを起動する場合は、別の保存先を用意します。
+この構成には Run がないため、HTML のスクリプト実行は利用できません。
+
+```sh
+mkdir -p data/podman-vault data/podman-state
+podman unshare chown -R 10001:10001 data/podman-vault data/podman-state
+podman build -f Containerfile -t slate:local .
+podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" slate:local
+```
 
 ## 公開範囲とホスト管理
 
@@ -122,11 +130,12 @@ Main は localhost の8787番、Run は8789番へ公開します。
 既存のtailnetの信頼範囲で両Serviceへのアクセスを許可してください。
 設定とホストの承認要件は[Tailscale Servicesの公式手順](https://tailscale.com/docs/features/tailscale-services)に従います。
 次の `tailnet-name.ts.net` は、管理画面に表示される実際のDNSサフィックスへ置き換えます。
+初回は上の Compose 手順で保存先を初期化してから、次の構成で起動します。
 
 ```sh
 export SLATE_MAIN_ORIGIN=https://slate.tailnet-name.ts.net
 export SLATE_RUN_ORIGIN=https://slate-run.tailnet-name.ts.net
-docker compose -f compose.example.yaml -f compose.tailscale.example.yaml up --build -d
+docker compose -f compose.yaml -f compose.tailscale.yaml up --build -d
 tailscale serve --service=svc:slate --https=443 http://127.0.0.1:8787
 tailscale serve --service=svc:slate-run --https=443 http://127.0.0.1:8789
 tailscale serve status

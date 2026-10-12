@@ -15,8 +15,8 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
-      - ./example-vault:/vault
-      - ./example-state:/state
+      - ./data/compose-vault:/vault
+      - ./data/compose-state:/state
   slate-run:
     build:
       context: .

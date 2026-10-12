@@ -11,6 +11,9 @@ Markdown、HTML、UTF-8 テキスト、画像、PDF、音声、動画を通常�
 
 一つのサーバーで扱う Vault は一つです。認証機能はないため、信頼できるネットワーク内で利用します。
 
+コンテナーで起動する場合は、[Docker Compose の起動手順](docs/server-operations.md#oci-コンテナー)を使います。
+`compose.yaml` で Main と HTML 実行用の Run を起動し、保存データは `data/` 配下に保持します。
+
 ## ローカルで起動する
 
 Bun 1.3.13 と、Linux では GNU coreutils 9.5 以上が必要です。
