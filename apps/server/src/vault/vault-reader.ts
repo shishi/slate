@@ -105,14 +105,11 @@ function compareCodePoints(left: string, right: string): number {
 }
 
 function compareEntries(
-  left: { name: string; directory: boolean },
-  right: { name: string; directory: boolean },
+  left: { name: string; foldedName: string; directory: boolean },
+  right: { name: string; foldedName: string; directory: boolean },
 ): number {
   if (left.directory !== right.directory) return left.directory ? -1 : 1;
-  const folded = compareCodePoints(
-    left.name.toLocaleLowerCase("en-US"),
-    right.name.toLocaleLowerCase("en-US"),
-  );
+  const folded = compareCodePoints(left.foldedName, right.foldedName);
   return folded === 0 ? compareCodePoints(left.name, right.name) : folded;
 }
 
@@ -211,11 +208,15 @@ export class VaultReader {
       : MAX_READ_BYTES;
   }
 
-  listTree(): Promise<VaultEntry[]> {
-    return this.readAccess(() => this.listTreeUnlocked());
+  listTree(
+    onUnsupportedPath?: (path: string, directory: boolean) => void,
+  ): Promise<VaultEntry[]> {
+    return this.readAccess(() => this.listTreeUnlocked(onUnsupportedPath));
   }
 
-  private async listTreeUnlocked(): Promise<VaultEntry[]> {
+  private async listTreeUnlocked(
+    onUnsupportedPath?: (path: string, directory: boolean) => void,
+  ): Promise<VaultEntry[]> {
     const root = resolve(this.root);
     const rootStatus = await lstat(root);
     if (rootStatus.isSymbolicLink())
@@ -236,6 +237,7 @@ export class VaultReader {
             const status = await lstat(absolute);
             return {
               name: child.name,
+              foldedName: child.name.toLocaleLowerCase("en-US"),
               absolute,
               status,
               directory: status.isDirectory(),
@@ -243,7 +245,14 @@ export class VaultReader {
           }),
       );
       const visible = inspected
-        .filter((child) => !child.name.includes("\\"))
+        .filter((child) => {
+          if (!child.name.includes("\\")) return true;
+          onUnsupportedPath?.(
+            relative(root, child.absolute).split(sep).join("/"),
+            child.directory,
+          );
+          return false;
+        })
         .sort(compareEntries);
       for (const child of visible) {
         const path = relative(root, child.absolute).split(sep).join("/");

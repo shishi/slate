@@ -78,7 +78,7 @@ const SCAN_LIMITATIONS = [
   "Document link analysis skips Markdown with more than 8,192 link delimiters and reports an incomplete result.",
 ];
 
-function isReferenceSourcePath(path: string): boolean {
+export function isReferenceSourcePath(path: string): boolean {
   const extension = extname(path).toLowerCase();
   return (
     isMarkdownPath(path) ||
@@ -205,54 +205,66 @@ export class VaultScanner {
         path: string;
         source: string;
       }> = [];
-      for (const candidate of candidates) {
-        try {
-          if (!candidate.symlink) {
-            const file = await this.reader.read(candidate.path);
-            if (file.kind === "binary") {
-              // ZIP attachments are binary by design, not text with a broken encoding.
-              if (
-                file.reason === "unsupported_encoding" &&
-                file.mediaType !== "application/zip"
-              )
-                this.addIssue("unsupported_encoding", candidate.path);
-              if (isReferenceSourcePath(candidate.path)) {
-                referenceAnalysisComplete = false;
-                this.addIssue("reference_source_unreadable", candidate.path);
-              }
-            } else if (file.kind === "text") {
-              const extension = extname(candidate.path).toLowerCase();
-              if (isMarkdownPath(candidate.path)) {
-                referenceSources.push({
-                  kind: "markdown",
-                  path: candidate.path,
-                  source: file.content,
-                });
-                const issue = frontmatterIssue(file.content);
-                if (issue) this.addIssue(issue, candidate.path);
-              } else if (extension === ".html" || extension === ".htm") {
-                referenceSources.push({
-                  kind: "html",
-                  path: candidate.path,
-                  source: file.content,
-                });
-              } else if (extension === ".css") {
-                referenceSources.push({
-                  kind: "css",
-                  path: candidate.path,
-                  source: file.content,
-                });
+      for (let offset = 0; offset < candidates.length; offset += 32) {
+        const batch = candidates.slice(offset, offset + 32);
+        const reads = await Promise.allSettled(
+          batch.map((candidate) =>
+            candidate.symlink
+              ? undefined
+              : this.reader.readForSearch(candidate.path),
+          ),
+        );
+        for (const [index, candidate] of batch.entries()) {
+          try {
+            const read = reads[index];
+            if (read.status === "rejected") throw read.reason;
+            const file = read.value;
+            if (file) {
+              if (file.kind === "binary") {
+                // ZIP attachments are binary by design, not text with a broken encoding.
+                if (
+                  file.reason === "unsupported_encoding" &&
+                  file.mediaType !== "application/zip"
+                )
+                  this.addIssue("unsupported_encoding", candidate.path);
+                if (isReferenceSourcePath(candidate.path)) {
+                  referenceAnalysisComplete = false;
+                  this.addIssue("reference_source_unreadable", candidate.path);
+                }
+              } else if (file.kind === "text") {
+                const extension = extname(candidate.path).toLowerCase();
+                if (isMarkdownPath(candidate.path)) {
+                  referenceSources.push({
+                    kind: "markdown",
+                    path: candidate.path,
+                    source: file.content,
+                  });
+                  const issue = frontmatterIssue(file.content);
+                  if (issue) this.addIssue(issue, candidate.path);
+                } else if (extension === ".html" || extension === ".htm") {
+                  referenceSources.push({
+                    kind: "html",
+                    path: candidate.path,
+                    source: file.content,
+                  });
+                } else if (extension === ".css") {
+                  referenceSources.push({
+                    kind: "css",
+                    path: candidate.path,
+                    source: file.content,
+                  });
+                }
               }
             }
+          } catch {
+            if (isReferenceSourcePath(candidate.path)) {
+              referenceAnalysisComplete = false;
+            }
+            this.addIssue("vault_unavailable", candidate.path);
+          } finally {
+            this.state.progress.completed += 1;
+            this.publish();
           }
-        } catch {
-          if (isReferenceSourcePath(candidate.path)) {
-            referenceAnalysisComplete = false;
-          }
-          this.addIssue("vault_unavailable", candidate.path);
-        } finally {
-          this.state.progress.completed += 1;
-          this.publish();
         }
       }
       let documentReferenceAnalysisComplete = referenceAnalysisComplete;

@@ -941,18 +941,12 @@ function documentReferenceCandidates(
   return markdownReferenceCandidates(source.source);
 }
 
-function exceedsMarkdownLinkDelimiterLimit(source: string): boolean {
+export function exceedsMarkdownLinkDelimiterLimit(source: string): boolean {
   let delimiters = 0;
-  for (const character of source) {
-    if (
-      character === "[" ||
-      character === "]" ||
-      character === "(" ||
-      character === ")"
-    ) {
-      delimiters += 1;
-      if (delimiters > maxMarkdownLinkDelimiters) return true;
-    }
+  const pattern = /[[\]()]/g;
+  while (pattern.exec(source) !== null) {
+    delimiters += 1;
+    if (delimiters > maxMarkdownLinkDelimiters) return true;
   }
   return false;
 }

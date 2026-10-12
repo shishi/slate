@@ -51,6 +51,7 @@ import { RevisionStore } from "../storage/revision-store";
 import type { ReferenceSource } from "../vault/asset-references";
 import {
   type DocumentLink,
+  exceedsMarkdownLinkDelimiterLimit,
   indexDocumentLinks,
   standardTarget,
   wikiBasenameIndex,
@@ -68,9 +69,10 @@ import {
 import { isMarkdownPath } from "../vault/markdown-path";
 import {
   isExcludedVaultEntry as isExplorerExcludedName,
+  type VaultEntry,
   VaultReader,
 } from "../vault/vault-reader";
-import { VaultScanner } from "../vault/vault-scanner";
+import { isReferenceSourcePath } from "../vault/vault-scanner";
 import {
   AtomicPathChangedError,
   AtomicWriteCommittedError,
@@ -430,6 +432,7 @@ type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
 
 type PreparedMovePlan = {
   fingerprint: string;
+  linkPlanInputs?: string;
   sourceRevision?: string;
   linkPlan: DocumentLinkMovePlan;
   files: PreparedLinkRewrite[];
@@ -439,6 +442,7 @@ type PreparedMovePlan = {
 
 type PreparedBatchMovePlan = {
   fingerprint: string;
+  linkPlanInputs?: string;
   moves: BatchMoveItem[];
   sourceRevisions: Array<readonly [string, string]>;
   sourceTreeEntries: Array<DirectoryTreeSnapshotEntry[] | null>;
@@ -453,6 +457,7 @@ type WrittenLinkUpdate = StagedLinkUpdate & {
 };
 
 type MoveConfirmation = {
+  preparedLinks: Pick<PreparedMovePlan, "linkPlan" | "linkPlanInputs">;
   actor: string;
   client: string;
   sourcePath: string;
@@ -462,6 +467,7 @@ type MoveConfirmation = {
 };
 
 type BatchMoveConfirmation = {
+  preparedLinks: Pick<PreparedBatchMovePlan, "linkPlan" | "linkPlanInputs">;
   actor: string;
   client: string;
   moves: BatchMoveItem[];
@@ -1090,8 +1096,8 @@ export class ChangeCoordinator {
     return reading;
   }
 
-  private async linkRepairSources() {
-    const entries = await this.reader.listTree();
+  private async linkRepairSources(existingEntries?: VaultEntry[]) {
+    const entries = existingEntries ?? (await this.reader.listTree());
     const paths = new Set(
       entries
         .filter((entry) => entry.type === "file")
@@ -1102,28 +1108,39 @@ export class ChangeCoordinator {
       string,
       { revision: string; format: TextFormat }
     >();
-    for (const path of paths) {
-      const extension = extname(path).toLowerCase();
-      const kind = isMarkdownPath(path)
-        ? "markdown"
-        : [".html", ".htm"].includes(extension)
-          ? "html"
+    const referencePaths = [...paths].filter(isReferenceSourcePath);
+    for (let index = 0; index < referencePaths.length; index += 16) {
+      const batch = referencePaths.slice(index, index + 16);
+      const results = await Promise.allSettled(
+        batch.map((path) => this.reader.read(path)),
+      );
+      for (const [position, path] of batch.entries()) {
+        const result = results[position];
+        if (result?.status !== "fulfilled")
+          throw new ChangeError("reference_analysis_incomplete");
+        const file = result.value;
+        const extension = extname(path).toLowerCase();
+        const kind = isMarkdownPath(path)
+          ? "markdown"
           : extension === ".css"
             ? "css"
-            : undefined;
-      if (!kind) continue;
-      const file = await this.reader.read(path);
-      if (file.kind !== "text")
-        throw new ChangeError("reference_analysis_incomplete");
-      sources.push({ path, kind, source: file.content });
-      metadata.set(path, {
-        revision: file.revision,
-        format: {
-          encoding: file.encoding,
-          bom: file.bom,
-          newline: file.newline,
-        },
-      });
+            : "html";
+        if (
+          file?.kind !== "text" ||
+          (kind === "markdown" &&
+            exceedsMarkdownLinkDelimiterLimit(file.content))
+        )
+          throw new ChangeError("reference_analysis_incomplete");
+        sources.push({ path, kind, source: file.content });
+        metadata.set(path, {
+          revision: file.revision,
+          format: {
+            encoding: file.encoding,
+            bom: file.bom,
+            newline: file.newline,
+          },
+        });
+      }
     }
     return { paths, sources, metadata };
   }
@@ -2226,6 +2243,10 @@ export class ChangeCoordinator {
       const confirmationId = randomUUID();
       const expiresAtMs = currentTimeMs + 5 * 60 * 1_000;
       this.batchMoveConfirmations.set(confirmationId, {
+        preparedLinks: {
+          linkPlan: prepared.linkPlan,
+          linkPlanInputs: prepared.linkPlanInputs,
+        },
         actor: input.actor,
         client: input.client,
         moves: prepared.moves,
@@ -2264,6 +2285,10 @@ export class ChangeCoordinator {
       const confirmationId = randomUUID();
       const expiresAtMs = currentTimeMs + 5 * 60 * 1_000;
       this.moveConfirmations.set(confirmationId, {
+        preparedLinks: {
+          linkPlan: prepared.linkPlan,
+          linkPlanInputs: prepared.linkPlanInputs,
+        },
         actor: input.actor,
         client: input.client,
         sourcePath,
@@ -3045,7 +3070,10 @@ export class ChangeCoordinator {
     if (this.now().getTime() >= confirmation.expiresAtMs) {
       throw new ChangeError("confirmation_expired");
     }
-    const prepared = await this.prepareBatchMovePlan(input);
+    const prepared = await this.prepareBatchMovePlan(
+      input,
+      confirmation.preparedLinks,
+    );
     if (
       confirmation.actor !== input.actor ||
       confirmation.client !== input.client ||
@@ -3509,7 +3537,10 @@ export class ChangeCoordinator {
         throw new ChangeError("confirmation_invalid");
       }
     }
-    const prepared = await this.prepareMovePlan(input);
+    const prepared = await this.prepareMovePlan(
+      input,
+      confirmation?.preparedLinks,
+    );
     if (confirmation && confirmation.fingerprint !== prepared.fingerprint) {
       throw new ChangeError("confirmation_stale");
     }
@@ -4777,6 +4808,7 @@ export class ChangeCoordinator {
 
   private async prepareBatchMovePlan(
     input: BatchMovePreviewInput,
+    previous?: BatchMoveConfirmation["preparedLinks"],
   ): Promise<PreparedBatchMovePlan> {
     if (!Array.isArray(input.moves) || input.moves.length < 1) {
       throw new ChangeError("invalid_vault_path");
@@ -4854,54 +4886,41 @@ export class ChangeCoordinator {
     }
 
     const autoUpdateLinks = this.ledger.getAutoUpdateLinks();
-    if (autoUpdateLinks) {
-      const scanner = new VaultScanner(this.reader);
-      await scanner.start();
-      if (!scanner.referenceIndex().analysisComplete)
+    const entries = await this.reader.listTree((path, directory) => {
+      if (autoUpdateLinks && (directory || isReferenceSourcePath(path)))
         throw new ChangeError("reference_analysis_incomplete");
-    }
-    const entries = await this.reader.listTree();
+    });
     const existingPaths = new Set(
       entries
         .filter((entry) => entry.type !== "directory")
         .map((entry) => entry.path),
     );
-    const sources: ReferenceSource[] = [];
-    const markdownSnapshot: Array<readonly [string, string]> = [];
-    const metadata = new Map<
-      string,
-      { revision: string; format: TextFormat }
-    >();
-    for (const entry of entries) {
-      if (
-        !autoUpdateLinks ||
-        entry.type !== "file" ||
-        !isMarkdownPath(entry.path)
-      )
-        continue;
-      const file = await this.reader.read(entry.path);
-      if (file.kind !== "text") {
-        throw new ChangeError("reference_analysis_incomplete");
-      }
-      sources.push({
-        kind: "markdown",
-        path: entry.path,
-        source: file.content,
-      });
-      markdownSnapshot.push([entry.path, file.revision]);
-      metadata.set(entry.path, {
-        revision: file.revision,
-        format: {
-          encoding: file.encoding,
-          bom: file.bom,
-          newline: file.newline,
-        },
-      });
-    }
+    const { sources, metadata } = autoUpdateLinks
+      ? await this.linkRepairSources(entries)
+      : {
+          sources: [],
+          metadata: new Map<string, { revision: string; format: TextFormat }>(),
+        };
+    const markdownSnapshot: Array<readonly [string, string]> = [...metadata]
+      .filter(([path]) => isMarkdownPath(path))
+      .map(([path, details]) => [path, details.revision]);
     assertOfflineMoveReferences(input, autoUpdateLinks, markdownSnapshot);
+    const linkPlanInputs = createHash("sha256")
+      .update(
+        JSON.stringify([
+          autoUpdateLinks,
+          moves,
+          [...existingPaths],
+          [...metadata].map(([path, details]) => [path, details.revision]),
+        ]),
+      )
+      .digest("hex");
     let linkPlan: DocumentLinkMovesPlan;
     try {
-      linkPlan = planDocumentLinkMoves({ moves, existingPaths, sources });
+      linkPlan =
+        previous?.linkPlanInputs === linkPlanInputs
+          ? previous.linkPlan
+          : planDocumentLinkMoves({ moves, existingPaths, sources });
     } catch (error) {
       if (error instanceof UnsafeWikiTargetError) {
         throw new ChangeError("reference_analysis_incomplete");
@@ -4931,6 +4950,7 @@ export class ChangeCoordinator {
       .digest("hex");
     return {
       fingerprint,
+      linkPlanInputs,
       moves,
       sourceRevisions,
       sourceTreeEntries,
@@ -4943,6 +4963,7 @@ export class ChangeCoordinator {
 
   private async prepareMovePlan(
     input: MovePreviewInput & { sourcePath: string; destinationPath: string },
+    previous?: MoveConfirmation["preparedLinks"],
   ): Promise<PreparedMovePlan> {
     const source = await this.resolveExistingEntry(input.sourcePath);
     const sourceStatus = await lstat(source);
@@ -4978,62 +4999,46 @@ export class ChangeCoordinator {
     }
 
     const autoUpdateLinks = this.ledger.getAutoUpdateLinks();
-    if (autoUpdateLinks) {
-      const scanner = new VaultScanner(this.reader);
-      await scanner.start();
-      if (!scanner.referenceIndex().analysisComplete)
+    const entries = await this.reader.listTree((path, directory) => {
+      if (autoUpdateLinks && (directory || isReferenceSourcePath(path)))
         throw new ChangeError("reference_analysis_incomplete");
-    }
-    const entries = await this.reader.listTree();
+    });
     const existingPaths = new Set(
       entries
         .filter((entry) => entry.type !== "directory")
         .map((entry) => entry.path),
     );
-    const sources: ReferenceSource[] = [];
-    const metadata = new Map<
-      string,
-      { revision: string; format: TextFormat }
-    >();
-    for (const entry of entries) {
-      if (
-        !autoUpdateLinks ||
-        entry.type !== "file" ||
-        !isMarkdownPath(entry.path)
-      ) {
-        continue;
-      }
-      const file = await this.reader.read(entry.path);
-      if (file.kind !== "text") {
-        throw new ChangeError("reference_analysis_incomplete");
-      }
-      sources.push({
-        kind: "markdown",
-        path: entry.path,
-        source: file.content,
-      });
-      metadata.set(entry.path, {
-        revision: file.revision,
-        format: {
-          encoding: file.encoding,
-          bom: file.bom,
-          newline: file.newline,
-        },
-      });
-    }
-    assertOfflineMoveReferences(
-      input,
-      autoUpdateLinks,
-      [...metadata].map(([path, details]) => [path, details.revision]),
-    );
+    const { sources, metadata } = autoUpdateLinks
+      ? await this.linkRepairSources(entries)
+      : {
+          sources: [],
+          metadata: new Map<string, { revision: string; format: TextFormat }>(),
+        };
+    const markdownSnapshot: Array<readonly [string, string]> = [...metadata]
+      .filter(([path]) => isMarkdownPath(path))
+      .map(([path, details]) => [path, details.revision]);
+    assertOfflineMoveReferences(input, autoUpdateLinks, markdownSnapshot);
+    const linkPlanInputs = createHash("sha256")
+      .update(
+        JSON.stringify([
+          autoUpdateLinks,
+          [input.sourcePath, input.destinationPath],
+          [...existingPaths],
+          [...metadata].map(([path, details]) => [path, details.revision]),
+        ]),
+      )
+      .digest("hex");
     let linkPlan: DocumentLinkMovePlan;
     try {
-      linkPlan = planDocumentLinkMove({
-        sourcePath: input.sourcePath,
-        destinationPath: input.destinationPath,
-        existingPaths,
-        sources,
-      });
+      linkPlan =
+        previous?.linkPlanInputs === linkPlanInputs
+          ? previous.linkPlan
+          : planDocumentLinkMove({
+              sourcePath: input.sourcePath,
+              destinationPath: input.destinationPath,
+              existingPaths,
+              sources,
+            });
     } catch (error) {
       if (error instanceof UnsafeWikiTargetError) {
         throw new ChangeError("reference_analysis_incomplete");
@@ -5064,14 +5069,12 @@ export class ChangeCoordinator {
       .digest("hex");
     return {
       fingerprint,
+      linkPlanInputs,
       sourceRevision,
       linkPlan,
       files,
       entrySnapshot: entries.map((entry) => [entry.type, entry.path]),
-      markdownSnapshot: [...metadata].map(([path, details]) => [
-        path,
-        details.revision,
-      ]),
+      markdownSnapshot,
     };
   }
 
@@ -5116,18 +5119,33 @@ export class ChangeCoordinator {
       );
       const revisions: Array<readonly [string, string]> = [];
       const expectedRevisions: Array<readonly [string, string]> = [];
-      for (const [path, revision] of prepared.markdownSnapshot) {
-        const currentPath = moved
-          ? movedSnapshotPath(path, moved.sourcePath, moved.destinationPath)
-          : path;
-        revisions.push([
-          currentPath,
-          await hashFile(await this.resolveExisting(currentPath)),
-        ]);
-        expectedRevisions.push([
-          currentPath,
-          writtenRevisions.get(currentPath) ?? revision,
-        ]);
+      for (
+        let index = 0;
+        index < prepared.markdownSnapshot.length;
+        index += 16
+      ) {
+        const batch = prepared.markdownSnapshot
+          .slice(index, index + 16)
+          .map(([path, revision]) => {
+            const currentPath = moved
+              ? movedSnapshotPath(path, moved.sourcePath, moved.destinationPath)
+              : path;
+            return [
+              currentPath,
+              writtenRevisions.get(currentPath) ?? revision,
+            ] as const;
+          });
+        const actual = await Promise.allSettled(
+          batch.map(
+            async ([path]) =>
+              [path, await hashFile(await this.resolveExisting(path))] as const,
+          ),
+        );
+        for (const result of actual) {
+          if (result.status !== "fulfilled") throw result.reason;
+          revisions.push(result.value);
+        }
+        expectedRevisions.push(...batch);
       }
       if (JSON.stringify(revisions) !== JSON.stringify(expectedRevisions)) {
         throw new ChangeError("confirmation_stale");
