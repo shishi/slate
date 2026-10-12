@@ -1029,7 +1029,7 @@ export const ja = {
     textHelp:
       "ファイル名・title・パス・タグ・属性・見出し・本文を検索します。空白区切りは AND、引用符で囲むとフレーズを検索します。最大100件を表示します。",
     filtersHelp:
-      "絞り込み: path:notes、ext:md、tag:work、property:status=done。空白を含む値は引用符で囲めます。",
+      "絞り込み: path:notes、ext:md、tags:work、property:status=done。空白を含む値は引用符で囲めます。",
     currentReplacement: "現在ファイルの置換",
     vaultReplacement: "Vault全体の置換",
     replacement: "置換後",

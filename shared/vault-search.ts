@@ -106,7 +106,7 @@ type FieldKind =
   | "filename"
   | "title"
   | "path"
-  | "tag"
+  | "tags"
   | "property"
   | "heading"
   | "body"
@@ -114,7 +114,7 @@ type FieldKind =
   | "ext";
 type SearchField = ReturnType<typeof field>;
 type SearchTerm =
-  | { kind: "text" | "path" | "ext" | "tag"; value: string }
+  | { kind: "text" | "path" | "ext" | "tags"; value: string }
   | { kind: "property"; value: string; key: string; propertyValue?: true };
 type MarkdownNode = {
   type: string;
@@ -241,7 +241,7 @@ function documentFields(
                   : [];
               for (const tag of tags)
                 if (typeof tag === "string")
-                  fields.push(field(tag.replace(/^#/, ""), 400, "tag"));
+                  fields.push(field(tag.replace(/^#/, ""), 400, "tags"));
             }
           }
         }
@@ -255,7 +255,7 @@ function documentFields(
       if (node.type === "heading")
         fields.push(field(markdownText(node), 200, "heading"));
       const tag = node.data?.hProperties?.dataTag;
-      if (typeof tag === "string") fields.push(field(tag, 400, "tag"));
+      if (typeof tag === "string") fields.push(field(tag, 400, "tags"));
       node.children?.forEach(visit);
     };
     visit(tree);
@@ -270,7 +270,7 @@ function documentFields(
 function searchTerms(query: string): SearchTerm[] {
   return [...query.matchAll(/(?:[^\s"]+|"[^"]*")+/gu)].map((match) => {
     const value = normalized(match[0].replace(/"([^"]*)"/g, "$1"));
-    const selected = value.match(/^(path|ext|tag|property):(.*)$/s);
+    const selected = value.match(/^(path|ext|tags|property):(.*)$/s);
     if (!selected) return { kind: "text", value };
     const kind = selected[1] as Exclude<SearchTerm["kind"], "text">;
     let needle = selected[2];
@@ -285,7 +285,7 @@ function searchTerms(query: string): SearchTerm[] {
             propertyValue: true,
           };
     }
-    if (kind === "tag") needle = needle.replace(/^#/, "");
+    if (kind === "tags") needle = needle.replace(/^#/, "");
     if (kind === "ext") needle = needle.replace(/^\./, "");
     return { kind, value: needle };
   });
@@ -294,7 +294,7 @@ function searchTerms(query: string): SearchTerm[] {
 export function extractMarkdownTags(path: string, content: string): string[] {
   if (!/\.(?:md|markdown)$/i.test(path)) return [];
   return documentFields({ path, content })
-    .fields.filter((item) => item.kind === "tag")
+    .fields.filter((item) => item.kind === "tags")
     .map((item) => item.value)
     .filter(
       (tag) =>
@@ -317,7 +317,7 @@ function fieldMatch(candidate: SearchField, term: SearchTerm): number {
   if (!term.value) return -1;
   if (term.kind !== "text" && candidate.kind !== term.kind) return -1;
   if (term.kind === "ext") return candidate.text === term.value ? 0 : -1;
-  if (term.kind === "tag")
+  if (term.kind === "tags")
     return candidate.text === term.value ||
       candidate.text.startsWith(`${term.value}/`)
       ? 0

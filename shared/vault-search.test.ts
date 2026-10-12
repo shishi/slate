@@ -70,13 +70,13 @@ test("filters parsed properties and tags and searches HTML display text across m
   expect(
     searchVault(
       documents,
-      "path:notes ext:md tag:work property:status=done",
+      "path:notes ext:md tags:work property:status=done",
     ).map((result) => result.path),
   ).toEqual(["notes/alpha.md"]);
   expect(
     searchVault(
       documents,
-      'property:title="Alpha search title" tag:inline',
+      'property:title="Alpha search title" tags:inline',
     ).map((result) => result.path),
   ).toEqual(["notes/alpha.md"]);
   expect(

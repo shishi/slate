@@ -183,7 +183,7 @@ iOS・iPadOSの実機動作は未確認です。
 
 - `path:notes` はパスに `notes` を含むファイルへ絞ります。
 - `ext:md` は拡張子で絞ります。先頭の `.` は省略できます。
-- `tag:work` は `work` と `work/team` などの下位タグで絞ります。
+- `tags:work` は `work` と `work/team` などの下位タグで絞ります。
 - `property:status` は属性の存在、`property:status=done` はその値に `done` を含むファイルで絞ります。空白を含む値は `property:title="weekly note"` と指定できます。
 
 構造の抽出は UTF-8 で最大 10 MiB の Markdown と HTML が対象です。

@@ -313,7 +313,7 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   await search
     .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
     .uncheck();
-  const filtered = "path:search ext:md tag:work property:status=done";
+  const filtered = "path:search ext:md tags:work property:status=done";
   expect(
     (
       await (
@@ -346,7 +346,7 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   await page.getByRole("button", { name: "全文検索", exact: true }).click();
   await search
     .getByRole("textbox", { name: "検索語", exact: true })
-    .fill("tag:personal property:status=draft 未同期 👩‍💻");
+    .fill("tags:personal property:status=draft 未同期 👩‍💻");
   await expect(
     search.getByRole("button", { name: /search-tagged.md/ }),
   ).toHaveCount(1);
@@ -428,7 +428,7 @@ test("full-text search agrees with the server and prioritizes offline edits", as
     await page.context().setOffline(false);
     await search
       .getByRole("textbox", { name: "検索語", exact: true })
-      .fill("tag:personal property:status=draft 未同期 👩‍💻");
+      .fill("tags:personal property:status=draft 未同期 👩‍💻");
     await expect(
       search.getByRole("button", { name: /search-tagged.md/ }),
     ).toHaveCount(1);
