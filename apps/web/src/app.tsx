@@ -304,7 +304,8 @@ type RightPaneView =
   | "orphan-assets"
   | "properties"
   | "links"
-  | "history";
+  | "history"
+  | "diagnostics";
 
 type UndoableMove =
   | {
@@ -350,6 +351,7 @@ const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
   "history",
   "properties",
   "links",
+  "diagnostics",
 ];
 
 function handleRightPaneTabKeyDown(
@@ -4591,7 +4593,7 @@ export function App({
       searchText: "files explorer ファイル一覧",
     },
     {
-      id: "diagnostics",
+      id: "pane:diagnostics",
       label: ja.commands.diagnostics,
       searchText: "diagnostics status 診断 状態",
     },
@@ -4776,11 +4778,6 @@ export function App({
       case "show-files":
         closeSwitcher(false);
         showExplorer(item.id === "open-trash" ? "trash" : "files");
-        return;
-      case "diagnostics":
-        closeSwitcher(false);
-        showRightPane(rightPaneView);
-        focusRegion(".diagnostics-disclosure summary");
         return;
       case "run-html":
         closeSwitcher(false);
@@ -6688,6 +6685,26 @@ export function App({
                 <Icon name="link" />
                 <span className="sr-only">{ja.references.title}</span>
               </button>
+              <button
+                aria-controls="right-pane-diagnostics"
+                aria-selected={rightPaneView === "diagnostics"}
+                id="right-pane-tab-diagnostics"
+                title={ja.app.diagnostics}
+                onKeyDown={(event) =>
+                  handleRightPaneTabKeyDown(
+                    event,
+                    "diagnostics",
+                    setRightPaneView,
+                  )
+                }
+                onClick={() => setRightPaneView("diagnostics")}
+                role="tab"
+                tabIndex={rightPaneView === "diagnostics" ? 0 : -1}
+                type="button"
+              >
+                <Icon name="activity" />
+                <span className="sr-only">{ja.app.diagnostics}</span>
+              </button>
             </div>
             <div
               aria-labelledby="right-pane-tab-toc"
@@ -6817,13 +6834,43 @@ export function App({
                 />
               ) : null}
             </div>
-            <details className="diagnostics-disclosure">
-              <summary>{ja.app.diagnostics}</summary>
+            <div
+              aria-labelledby="right-pane-tab-diagnostics"
+              hidden={rightPaneView !== "diagnostics"}
+              id="right-pane-diagnostics"
+              role="tabpanel"
+            >
               <StatusPage
                 scan={scan}
                 unavailable={Boolean(scanError) && !scanStatusLoading}
+                refreshing={scanRefreshing}
+                onRefresh={() => {
+                  setScanError(null);
+                  void refreshScan().catch((error) => {
+                    recordScanFailure(error, "rescan");
+                    setScanError(ja.app.scanFailed);
+                  });
+                }}
+                onOpenIssue={async (issue) => {
+                  if (!(await openFile(issue.path))) return;
+                  if (issue.code === "missing_timestamp")
+                    showRightPane("properties");
+                  else if (
+                    issue.code === "broken_wikilink" ||
+                    issue.code === "broken_markdown_link"
+                  )
+                    showRightPane("links");
+                  else {
+                    if (
+                      issue.code === "invalid_frontmatter" ||
+                      issue.code === "reference_source_too_complex"
+                    )
+                      setDocumentViewMode("source");
+                    setTocOpen(false);
+                  }
+                }}
               />
-            </details>
+            </div>
           </div>
         </aside>
       </div>

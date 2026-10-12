@@ -233,6 +233,7 @@ describe("App", () => {
       ["リンク関係を表示", "リンク関係"],
       ["未参照ファイルを表示", "未参照ファイル"],
       ["目次を表示", "目次"],
+      ["診断情報を表示", "診断情報"],
     ]) {
       fireEvent.click(screen.getByRole("button", { name: "コマンドパレット" }));
       const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
@@ -2445,7 +2446,7 @@ describe("App", () => {
     await settleEffects();
 
     expect(screen.getByText("スキャン: 3 / 5")).toBeInTheDocument();
-    expect(screen.getByText("問題: 1件")).toBeInTheDocument();
+    expect(screen.getByText("確認が必要な項目: 1 件")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
     const editor = screen.getByRole("textbox", { name: "本文エディター" });
@@ -7747,6 +7748,54 @@ describe("App", () => {
     }
   });
 
+  test("opens the affected file and repair pane from diagnostics", async () => {
+    const readFile = vi.fn(async () => ({
+      kind: "text" as const,
+      content: "# Note",
+      revision: "r1",
+      size: 6,
+      encoding: "utf-8" as const,
+      bom: false,
+      newline: "lf" as const,
+    }));
+    const result = {
+      ...scan,
+      status: "complete" as const,
+      issues: [
+        { code: "missing_timestamp", path: "note.md" },
+        { code: "broken_wikilink", path: "notes/day.md" },
+      ],
+    };
+    render(
+      <App
+        api={createApi({
+          readFile,
+          getScanStatus: async () => result,
+          startScan: async () => result,
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
+    fireEvent.click(screen.getByRole("button", { name: "属性を開く" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "属性" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(readFile).toHaveBeenCalledWith("note.md");
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
+    fireEvent.click(screen.getByRole("button", { name: "リンク関係を開く" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "リンク関係" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(readFile).toHaveBeenCalledWith("notes/day.md");
+  });
+
   test("renders a TOC-first right pane with drawer, diagnostics, and collapse controls", async ({
     onTestFinished,
   }) => {
@@ -7759,18 +7808,13 @@ describe("App", () => {
     await settleEffects();
 
     const toc = screen.getByRole("navigation", { name: "文書の目次" });
-    const diagnosticsSummary = screen.getByText("診断情報");
-    const diagnostics = diagnosticsSummary.closest("details");
-    if (!diagnostics)
-      throw new Error("Diagnostics disclosure was not rendered");
-    expect(diagnostics).not.toHaveAttribute("open");
-    expect(
-      within(diagnostics).getByText("スキャン: 3 / 5"),
-    ).toBeInTheDocument();
-    expect(
-      toc.compareDocumentPosition(diagnostics) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "診断情報" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
+    const diagnostics = screen.getByRole("tabpanel", { name: "診断情報" });
+    expect(within(diagnostics).getByText("スキャン: 3 / 5")).toBeVisible();
+    expect(toc).not.toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "目次" }));
+    expect(diagnostics).not.toBeVisible();
 
     const mobileToc = screen.getByRole("button", { name: "右ペインを開く" });
     expect(mobileToc).toHaveAttribute("aria-expanded", "false");
@@ -8175,7 +8219,7 @@ describe("App", () => {
     render(<App api={api} />);
 
     await waitFor(() => expect(statusReads).toBeGreaterThanOrEqual(4));
-    fireEvent.click(screen.getByText("診断情報"));
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
     expect(screen.getByText("スキャン: 7 / 7")).toBeVisible();
     expect(startScan).toHaveBeenCalledOnce();
     expect(statusReads).toBeGreaterThanOrEqual(4);
@@ -8454,6 +8498,10 @@ describe("App", () => {
     expect(orphanTab).toHaveFocus();
     expect(orphanTab).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(orphanTab, { key: "End" });
+    const diagnosticsTab = screen.getByRole("tab", { name: "診断情報" });
+    expect(diagnosticsTab).toHaveFocus();
+    expect(diagnosticsTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(diagnosticsTab, { key: "ArrowLeft" });
     expect(linksTab).toHaveFocus();
     expect(linksTab).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(linksTab, { key: "ArrowLeft" });

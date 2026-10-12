@@ -210,7 +210,11 @@ export class VaultScanner {
           if (!candidate.symlink) {
             const file = await this.reader.read(candidate.path);
             if (file.kind === "binary") {
-              if (file.reason === "unsupported_encoding")
+              // ZIP attachments are binary by design, not text with a broken encoding.
+              if (
+                file.reason === "unsupported_encoding" &&
+                file.mediaType !== "application/zip"
+              )
                 this.addIssue("unsupported_encoding", candidate.path);
               if (isReferenceSourcePath(candidate.path)) {
                 referenceAnalysisComplete = false;

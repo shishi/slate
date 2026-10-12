@@ -591,11 +591,19 @@ describe("VaultScanner", () => {
       join(root, "unsupported.bin"),
       new Uint8Array([0xc3, 0x28]),
     );
+    for (const name of ["legacy.sql", "legacy.toml"]) {
+      await writeFile(join(root, name), new Uint8Array([0xc3, 0x28]));
+    }
     await writeFile(join(root, "broken.md"), "[[missing]]\n[bad](nope.md)\n");
     await writeFile(join(sandbox, "outside.md"), "outside");
     await symlink(join(sandbox, "outside.md"), join(root, "escape.md"));
+    await writeFile(
+      join(root, "attachment.zip"),
+      new Uint8Array([0x50, 0x4b, 3, 4, 0, 0xff]),
+    );
     const before = new Map<string, number[]>();
     for (const name of [
+      "attachment.zip",
       "valid.md",
       "target.md",
       "missing-timestamps.md",
@@ -625,6 +633,8 @@ describe("VaultScanner", () => {
           { code: "missing_timestamp", path: "missing-timestamps.md" },
           { code: "invalid_frontmatter", path: "invalid.md" },
           { code: "unsupported_encoding", path: "unsupported.bin" },
+          { code: "unsupported_encoding", path: "legacy.sql" },
+          { code: "unsupported_encoding", path: "legacy.toml" },
           { code: "broken_wikilink", path: "broken.md" },
           { code: "broken_markdown_link", path: "broken.md" },
         ]),
@@ -632,6 +642,9 @@ describe("VaultScanner", () => {
       expect(
         scanner.state.issues.filter((issue) => issue.path === "escape.md"),
       ).toEqual([]);
+      expect(
+        scanner.state.issues.some((issue) => issue.path === "attachment.zip"),
+      ).toBe(false);
       expect(scanner.state.limitations).toContain(
         "Reference analysis is conservative and may retain assets mentioned in comments or code examples.",
       );

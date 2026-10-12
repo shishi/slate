@@ -516,17 +516,74 @@ export const ja = {
     diagnostics: "診断情報",
   },
   status: {
-    title: "状態",
+    title: "診断情報",
     scan: (completed: number, total: number) =>
       `スキャン: ${completed} / ${total}`,
-    issues: (count: number) => `問題: ${count}件`,
+    issues: (count: number) => `確認が必要な項目: ${count} 件`,
     checking: "スキャン状態を確認中",
-    unavailable: "スキャン状態を取得できていません",
-    repair: "修復が必要",
-    invalidYaml:
-      "YAML が不正です。内容を変更せず保持しています。修復してください。",
-    missingTimestamp:
-      "管理日時が不足しています。推定値の確認付き修復が必要です。",
+    running: "スキャン中です。項目は順次更新されます。",
+    idle: "まだスキャンしていません。「再確認」で開始してください。",
+    unavailable:
+      "最新の診断を取得できませんでした。接続を確認して「再確認」を押してください。",
+    previousResults: "前回取得した結果を表示しています。",
+    noIssues: "問題は見つかりませんでした。",
+    refresh: "再確認",
+    refreshing: "確認中…",
+    vault: "Vault 全体",
+    openFile: "ファイルを開く",
+    openSource: "編集画面を開く",
+    openProperties: "属性を開く",
+    openLinks: "リンク関係を開く",
+    issueDetails: {
+      invalid_frontmatter: {
+        title: "文書先頭の属性が不正です",
+        help: "編集画面で先頭の --- で囲まれた属性を確認し、YAML の構文を修正してください。元の内容は保持しています。",
+      },
+      missing_timestamp: {
+        title: "作成日時・更新日時が不足しています",
+        help: "属性の「管理日時の修復プレビュー」で推定値と変更内容を確認してから修復してください。",
+      },
+      broken_wikilink: {
+        title: "Wiki リンクのリンク先が見つかりません",
+        help: "リンク関係でリンク切れの対象を確認し、本文のリンク先を修正するか、対象ファイルを作成してください。",
+      },
+      broken_markdown_link: {
+        title: "Markdown リンクのリンク先が見つかりません",
+        help: "リンク関係でリンク切れの対象を確認し、本文のリンク先を修正するか、対象ファイルを作成してください。",
+      },
+      reference_history_unavailable: {
+        title: "添付ファイルの参照履歴を読み書きできません",
+        help: "サーバーの状態保存先の空き容量と読み書き権限を確認してから再確認してください。過去の参照履歴が欠ける可能性があるため、添付を削除する前に利用状況を確認してください。",
+      },
+      reference_source_too_complex: {
+        title: "リンクが多いため解析を完了できません",
+        help: "リンクの区切り記号が解析上限を超えています。文書を分割してから再確認してください。この文書のリンク関係は不完全です。",
+      },
+      reference_source_unreadable: {
+        title: "添付の参照元をテキストとして読めません",
+        help: "ファイルの文字コードとサイズを確認してください。対応する文字コードで保存するか、大きな文書を分割してから再確認してください。未参照ファイルの判定は保留しています。",
+      },
+      symlink_unsupported: {
+        title: "シンボリックリンクを解析できません",
+        help: "リンク先の内容は解析しません。解析が必要なファイルは実体を Vault 内へコピーしてから再確認してください。",
+      },
+      unsupported_encoding: {
+        title: "文字コードに対応していません",
+        help: "元のファイルは保持しています。外部のエディターで文字コードを確認し、UTF-8 で保存してから再確認してください。",
+      },
+      unsupported_path: {
+        title: "ファイル名に使用できない文字があります",
+        help: "サーバー側で対象の名前からバックスラッシュ（\\）を除いてから再確認してください。Slate からはこのパスを開けません。",
+      },
+      vault_unavailable: {
+        title: "ファイルまたはフォルダーを読み取れません",
+        help: "サーバー側で対象の存在、読み取り権限、Vault の接続状態を確認してから再確認してください。",
+      },
+    },
+    unknownIssue: {
+      title: "未対応の診断項目です",
+      help: "再確認しても残る場合は、対象と下記の診断コードを添えて管理者に確認してください。",
+    },
   },
   sync: {
     synchronize: "Vault 全体を同期",
