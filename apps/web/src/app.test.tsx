@@ -3615,7 +3615,7 @@ describe("App", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  test("offers operation Undo after creating a file and refreshes Explorer", async () => {
+  test("closes the operation notice after one second and keeps Undo available", async () => {
     const creates: Parameters<BrowserApi["createFile"]>[0][] = [];
     const undoOperation = vi.fn(async (request) => ({
       ...operationResult(request.operationId, "undo", "notes/new.md"),
@@ -3649,11 +3649,23 @@ describe("App", () => {
       screen.getByRole("textbox", { name: "新しいファイルのパス" }),
       { target: { value: "notes/new.md" } },
     );
+    vi.useFakeTimers();
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
-    await waitFor(() => expect(creates).toHaveLength(1));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settleEffects();
+    expect(creates).toHaveLength(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
 
     expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(999));
+    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(
+      screen.getByText("取り消し対象: 作成 — notes/new.md"),
+    ).not.toBeVisible();
+    fireEvent.click(screen.getByLabelText("操作通知", { selector: "summary" }));
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
+    vi.useRealTimers();
     fireEvent.click(screen.getByRole("button", { name: "操作通知を閉じる" }));
     expect(
       screen.getByText("取り消し対象: 作成 — notes/new.md"),

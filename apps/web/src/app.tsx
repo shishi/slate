@@ -774,6 +774,16 @@ export function App({
     { text: null, sequence: 0 },
   );
   const notice = noticeState.text;
+  const autoCloseOperationNotice = useCallback(
+    (details: HTMLDetailsElement | null) => {
+      if (!details) return;
+      const timer = setTimeout(() => {
+        details.open = false;
+      }, 1_000);
+      return () => clearTimeout(timer);
+    },
+    [],
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<
     "persistence" | "erase" | undefined
@@ -5265,6 +5275,7 @@ export function App({
             <details
               className="operation-notice"
               key={`${noticeState.sequence}:${undoableOperation?.operationId ?? ""}`}
+              ref={autoCloseOperationNotice}
               open
               onKeyDown={(event) => {
                 if (event.key !== "Escape") return;
