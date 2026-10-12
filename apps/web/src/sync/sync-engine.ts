@@ -3,7 +3,10 @@ import {
   type DirectoryContentEntry,
   serializeDirectoryContent,
 } from "../../../../shared/directory-content";
-import { normalizeNewlines } from "../../../../shared/frontmatter";
+import {
+  applyManagedTimestamps,
+  normalizeNewlines,
+} from "../../../../shared/frontmatter";
 import { hasMarkdownExtension } from "../../../../shared/markdown-path";
 import {
   encodeEditableText,
@@ -477,6 +480,7 @@ function isSameOperationIdentity(
       left.path === right.path &&
       left.baseRevision === right.baseRevision &&
       left.content === right.content &&
+      left.authoredAt === right.authoredAt &&
       left.createFile?.actor === right.createFile?.actor &&
       left.createFile?.client === right.createFile?.client &&
       left.createDirectory?.actor === right.createDirectory?.actor &&
@@ -511,6 +515,9 @@ async function operationIdentityFingerprint(
     ["path", "string", operation.path],
     ["baseRevision", "string", operation.baseRevision],
     ["content", "string", operation.content],
+    ...(operation.authoredAt !== undefined
+      ? [["authoredAt", "string", operation.authoredAt]]
+      : []),
     ...(operation.trash
       ? [
           [
@@ -904,6 +911,9 @@ export class SyncEngine {
       path: input.path,
       baseRevision: input.baseRevision,
       content: input.content,
+      ...(input.authoredAt !== undefined
+        ? { authoredAt: input.authoredAt }
+        : {}),
       createdAt,
       ...(input.autoMerge !== undefined ? { autoMerge: input.autoMerge } : {}),
       confirmationRequired: input.confirmationRequired,
@@ -2077,6 +2087,7 @@ export class SyncEngine {
                     path: queued.path,
                     baseRevision: result.revision,
                     localValue: queued.content,
+                    authoredAt: queued.authoredAt,
                     serverValue: canonicalContent,
                     serverRevision: result.revision,
                     createdAt: queued.createdAt,
@@ -2477,11 +2488,18 @@ export class SyncEngine {
           (item) => item.path === conflict.path,
         );
         const latestPending = sourcePending.sort(byCreatedAt).at(-1);
-        const latestContent =
+        const selectedDraft =
           draft &&
           (!latestPending || draft.updatedAt >= latestPending.createdAt)
-            ? draft.content
-            : (latestPending?.content ?? latest.localValue);
+            ? draft
+            : undefined;
+        const latestContent =
+          selectedDraft?.content ?? latestPending?.content ?? latest.localValue;
+        const authoredAt = selectedDraft
+          ? selectedDraft.authoredAt
+          : latestPending
+            ? latestPending.authoredAt
+            : latest.authoredAt;
         if (
           content !== latestContent ||
           sourceConflicts.some(
@@ -2510,6 +2528,13 @@ export class SyncEngine {
             conflicts.some((item) => item.path === destinationPath))
         )
           throw new Error("destination_exists");
+        if (authoredAt !== undefined && hasMarkdownExtension(destinationPath))
+          content = applyManagedTimestamps(
+            content,
+            authoredAt,
+            content.includes("\r\n") ? "crlf" : "lf",
+            false, // Recovery has no evidence for a missing original creation time.
+          ).content;
         const bytes = encoder.encode(content);
         // The server ledger can replay a successful upload after a lost response or reload.
         const recoveryId = `restore-deleted:${await sha256Digest(
@@ -2647,6 +2672,7 @@ export class SyncEngine {
           path: conflict.path,
           baseRevision: conflict.serverRevision,
           content: conflict.localValue,
+          authoredAt: conflict.authoredAt,
           createdAt: Date.now(),
         };
         const transaction = this.#database.transaction(
@@ -2885,6 +2911,7 @@ export class SyncEngine {
             path: draft.path,
             baseRevision: "legacy-draft-base-unknown",
             localValue: draft.content,
+            authoredAt: draft.authoredAt,
             serverValue: serverContent,
             serverRevision: remote.revision,
             ...(remote.updatedAt ? { serverUpdatedAt: remote.updatedAt } : {}),
@@ -2909,6 +2936,7 @@ export class SyncEngine {
               : `local-create:${prior.operationId}:${encodeURIComponent(draft.path)}`
             : draft.baseRevision,
           content: draft.content,
+          authoredAt: draft.authoredAt,
           createdAt: Math.max(
             draft.updatedAt,
             prior ? prior.createdAt + 1 : draft.updatedAt,

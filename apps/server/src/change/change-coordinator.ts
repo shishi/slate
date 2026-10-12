@@ -146,6 +146,7 @@ type AuditInput = {
 };
 
 export type SaveTextInput = AuditInput & {
+  authoredAt?: string;
   path: string;
   baseRevision: string;
   content: string;
@@ -153,6 +154,7 @@ export type SaveTextInput = AuditInput & {
 };
 
 export type BatchSaveTextInput = AuditInput & {
+  authoredAt?: string;
   items: Array<{ path: string; baseRevision: string; content: string }>;
   confirmationId?: string;
 };
@@ -228,6 +230,7 @@ export type RestoreRevisionInput = AuditInput & {
 };
 
 export type CreateFileInput = AuditInput & {
+  authoredAt?: string;
   path: string;
   content?: string;
 };
@@ -309,6 +312,7 @@ export type BatchMovePreview = {
 };
 
 export type DuplicateEntryInput = AuditInput & {
+  authoredAt?: string;
   sourcePath: string;
   destinationPath: string;
   snapshot?: readonly CopySnapshotEntry[];
@@ -321,6 +325,7 @@ export type BatchDuplicateItem = {
 };
 
 export type BatchDuplicateInput = AuditInput & {
+  authoredAt?: string;
   items: BatchDuplicateItem[];
   confirmationId?: string;
 };
@@ -566,6 +571,8 @@ function requestFingerprint(request: MutationRequest): string {
     ["actor", "string", input.actor],
     ["client", "string", input.client],
   ];
+  if ("authoredAt" in input && input.authoredAt !== undefined)
+    fields.push(["authoredAt", "string", input.authoredAt]);
   switch (kind) {
     case "timestamp_repair":
       fields.push(
@@ -852,8 +859,13 @@ function saveMarkdown(
   observedAt: Date,
   newline: "lf" | "crlf",
   estimatedCreatedAt?: string,
+  authoredAt?: string,
 ): { content: string; warning?: "invalid_frontmatter" } {
-  const managed = applyManagedTimestamps(requested, observedAt, newline);
+  const managed = applyManagedTimestamps(
+    requested,
+    authoredAt ?? observedAt,
+    newline,
+  );
   if (managed.warning) return managed;
   const managedParts = splitFrontmatter(managed.content);
   if (!managedParts) return managed;
@@ -1419,7 +1431,8 @@ export class ChangeCoordinator {
         if (confirmation.expiresAtMs <= this.now().getTime())
           throw new ChangeError("confirmation_expired");
         prepared = confirmation.prepared;
-      } else prepared = await this.prepareBatchSave(input.items);
+      } else
+        prepared = await this.prepareBatchSave(input.items, input.authoredAt);
       for (const [index, change] of prepared.changes.entries()) {
         const format = prepared.formats[index];
         if (!format) throw new ChangeError("unsupported_encoding");
@@ -1447,7 +1460,10 @@ export class ChangeCoordinator {
     input: Omit<BatchSaveTextInput, "operationId" | "confirmationId">,
   ) {
     return this.runMutation(async () => {
-      const prepared = await this.prepareBatchSave(input.items);
+      const prepared = await this.prepareBatchSave(
+        input.items,
+        input.authoredAt,
+      );
       const now = this.now().getTime();
       for (const [id, value] of this.saveConfirmations)
         if (value.expiresAtMs <= now) this.saveConfirmations.delete(id);
@@ -1469,7 +1485,10 @@ export class ChangeCoordinator {
     });
   }
 
-  private async prepareBatchSave(items: BatchSaveTextInput["items"]) {
+  private async prepareBatchSave(
+    items: BatchSaveTextInput["items"],
+    authoredAt?: string,
+  ) {
     const observedAt = this.now();
     const files: StoredBatchSave["files"] = [];
     const formats: TextFormat[] = [];
@@ -1518,6 +1537,7 @@ export class ChangeCoordinator {
                 observedAt,
                 current.format.newline,
                 current.createdAtEstimate?.value,
+                authoredAt,
               )
             : { content: normalized };
       if (managed.warning) warnings.add(managed.warning);
@@ -2535,6 +2555,7 @@ export class ChangeCoordinator {
             observedAt,
             current.format.newline,
             current.createdAtEstimate?.value,
+            input.authoredAt,
           )
         : { content: normalized };
     };
@@ -2619,7 +2640,11 @@ export class ChangeCoordinator {
     const destination = await this.resolveNewDestination(path);
     const observedAt = this.now();
     const managed = isMarkdownPath(path)
-      ? applyManagedTimestamps(input.content ?? "", observedAt, "lf")
+      ? applyManagedTimestamps(
+          input.content ?? "",
+          input.authoredAt ?? observedAt,
+          "lf",
+        )
       : { content: input.content ?? "" };
     const bytes = new TextEncoder().encode(managed.content);
     return this.writeFileChange({
@@ -5380,6 +5405,7 @@ export class ChangeCoordinator {
             client: input.client,
             ...item,
             snapshot: input.items[index]?.snapshot,
+            authoredAt: input.authoredAt,
           },
           input.operationId,
           confirmation?.revisions[index],
@@ -5516,7 +5542,7 @@ export class ChangeCoordinator {
       if (!decoded.editable) throw new ChangeError("unsupported_encoding");
       const duplicated = duplicateMarkdown(
         normalizeNewlines(decoded.text, decoded.newline),
-        observedAt,
+        input.authoredAt ?? observedAt,
         decoded.newline,
       );
       content = duplicated.content;
@@ -5615,7 +5641,7 @@ export class ChangeCoordinator {
             }
             const duplicated = duplicateMarkdown(
               normalizeNewlines(decoded.text, decoded.newline),
-              observedAt,
+              options.input.authoredAt ?? observedAt,
               decoded.newline,
             );
             if (duplicated.warning) warnings.add(duplicated.warning);

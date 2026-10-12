@@ -10,6 +10,7 @@ export type AutosaveStatus =
   | "error";
 
 export type AutosaveRequest = {
+  authoredAt?: string;
   value: string;
   revision: string;
   autoMerge?: boolean;
@@ -23,6 +24,7 @@ export type AutosaveResult = {
 };
 
 export type LogicalAutosaveOptions = {
+  authoredAt?: string;
   value: string;
   revision: string;
   enabled: boolean;
@@ -76,6 +78,7 @@ function isConflict(error: unknown): boolean {
 export function useLogicalAutosave({
   value,
   revision,
+  authoredAt,
   enabled,
   path = null,
   queuedOperationId,
@@ -91,6 +94,7 @@ export function useLogicalAutosave({
   const mountedRef = useRef(true);
   const enabledRef = useRef(enabled);
   const valueRef = useRef(value);
+  const authoredAtRef = useRef(authoredAt);
   const saveRef = useRef(save);
   const onCanonicalContentRef = useRef(onCanonicalContent);
   const revisionRef = useRef(revision);
@@ -108,6 +112,7 @@ export function useLogicalAutosave({
 
   enabledRef.current = enabled;
   valueRef.current = value;
+  authoredAtRef.current = authoredAt;
   saveRef.current = save;
   onCanonicalContentRef.current = onCanonicalContent;
 
@@ -189,6 +194,9 @@ export function useLogicalAutosave({
         try {
           const result = await saveRef.current({
             value: savingValue,
+            ...(authoredAtRef.current !== undefined
+              ? { authoredAt: authoredAtRef.current }
+              : {}),
             revision: revisionRef.current,
             ...(queuedOperationRef.current ? { autoMerge: false } : {}),
           });

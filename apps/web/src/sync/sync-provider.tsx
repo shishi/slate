@@ -16,6 +16,7 @@ import {
 } from "../../../../shared/directory-content";
 import {
   duplicateMarkdown,
+  localTimestamp,
   normalizeNewlines,
 } from "../../../../shared/frontmatter";
 import { mediaTypeForPath } from "../../../../shared/media-kind";
@@ -754,6 +755,7 @@ export class BrowserSyncTransport implements SyncTransport {
           operationId: operation.operationId,
           actor: operation.upload.actor,
           client: operation.upload.client,
+          authoredAt: operation.authoredAt,
         };
         result =
           operation.upload.copy === "batch"
@@ -823,6 +825,7 @@ export class BrowserSyncTransport implements SyncTransport {
                       ...operation.createFile,
                       path: operation.path,
                       content: operation.content,
+                      authoredAt: operation.authoredAt,
                     })
                   : await this.api.saveText({
                       operationId: operation.operationId,
@@ -831,6 +834,7 @@ export class BrowserSyncTransport implements SyncTransport {
                       path: operation.path,
                       baseRevision: operation.baseRevision,
                       content: operation.content,
+                      authoredAt: operation.authoredAt,
                       ...(operation.autoMerge !== undefined
                         ? { autoMerge: operation.autoMerge }
                         : {}),
@@ -2053,6 +2057,10 @@ export function createOfflineApi(
       return {
         kind: "text" as const,
         content,
+        authoredAt:
+          draft && (!pending || draft.updatedAt >= pending.createdAt)
+            ? draft.authoredAt
+            : (pending?.authoredAt ?? deletedConflict?.authoredAt),
         revision:
           (draft && (!pending || draft.updatedAt >= pending.createdAt)
             ? draft.baseRevision
@@ -2148,6 +2156,9 @@ export function createOfflineApi(
       path: request.path,
       baseRevision: `${directory ? "local-directory" : upload ? "local-upload" : "local-create"}:${request.operationId}`,
       content: directory ? "" : (request.content ?? ""),
+      ...(request.authoredAt !== undefined
+        ? { authoredAt: request.authoredAt }
+        : {}),
       ...(upload
         ? { upload }
         : directory
@@ -2172,7 +2183,12 @@ export function createOfflineApi(
     };
   };
   const queueOfflineCopy = async (
-    request: { operationId: string; actor: string; client: string },
+    request: {
+      operationId: string;
+      actor: string;
+      client: string;
+      authoredAt?: string;
+    },
     items: BatchDuplicateRequest["items"],
     copy: "single" | "batch",
   ) => {
@@ -2276,7 +2292,7 @@ export function createOfflineApi(
             if (/\.(md|markdown)$/i.test(replica.path)) {
               const duplicated = duplicateMarkdown(
                 normalizeNewlines(value, replica.textFormat.newline),
-                new Date(),
+                request.authoredAt ?? localTimestamp(),
                 replica.textFormat.newline,
               );
               value = duplicated.content;
@@ -2919,6 +2935,10 @@ export function createOfflineApi(
         }
       : undefined,
     createFile: async (request) => {
+      request = {
+        ...request,
+        authoredAt: request.authoredAt ?? localTimestamp(),
+      };
       await reconcileMutationIntents();
       try {
         return await remote.createFile(request);
@@ -3005,12 +3025,20 @@ export function createOfflineApi(
       }
     },
     duplicateEntry: async (request) => {
+      request = {
+        ...request,
+        authoredAt: request.authoredAt ?? localTimestamp(),
+      };
       await reconcileMutationIntents();
       if (typeof navigator !== "undefined" && navigator.onLine === false)
         return queueOfflineCopy(request, [request], "single");
       return remote.duplicateEntry(request);
     },
     duplicateEntries: async (request) => {
+      request = {
+        ...request,
+        authoredAt: request.authoredAt ?? localTimestamp(),
+      };
       await reconcileMutationIntents();
       if (typeof navigator !== "undefined" && navigator.onLine === false)
         return queueOfflineCopy(request, request.items, "batch");
@@ -3346,7 +3374,12 @@ export function createOfflineApi(
           kind: "text",
           content: value,
           revision: pending?.baseRevision ?? replica.revision,
-          ...(pending ? { queuedOperationId: pending.operationId } : {}),
+          ...(pending
+            ? {
+                queuedOperationId: pending.operationId,
+                authoredAt: pending.authoredAt,
+              }
+            : {}),
           size: replica.size,
           ...(replica.textFormat ?? {
             encoding: "utf-8" as const,
@@ -3393,6 +3426,7 @@ export function createOfflineApi(
           await database.put("conflicts", {
             ...conflict,
             localValue: request.content,
+            authoredAt: request.authoredAt,
           });
           await vault.write(request.path, encoder.encode(request.content));
           return true;
@@ -3407,6 +3441,9 @@ export function createOfflineApi(
           path: request.path,
           baseRevision: request.baseRevision,
           content: request.content,
+          ...(request.authoredAt !== undefined
+            ? { authoredAt: request.authoredAt }
+            : {}),
           ...(request.autoMerge !== undefined
             ? { autoMerge: request.autoMerge }
             : {}),
@@ -4060,6 +4097,7 @@ export function SyncProvider({
               client: "slate-web",
               path: destinationPath,
               content,
+              authoredAt: claim.payload.authoredAt,
             });
             const file = await offlineApi.readFile(created.path);
             if (file.kind !== "text" || file.content === undefined) {
@@ -4091,6 +4129,7 @@ export function SyncProvider({
               path: destinationPath,
               baseRevision: target.revision,
               content,
+              authoredAt: claim.payload.authoredAt,
               confirmationRequired: true,
             });
             outcome = { status: "pending", operationId };
@@ -4161,7 +4200,12 @@ export function SyncProvider({
               pending?.baseRevision ??
               replica?.revision ??
               conflict.serverRevision,
-            ...(pending ? { queuedOperationId: pending.operationId } : {}),
+            ...(pending
+              ? {
+                  queuedOperationId: pending.operationId,
+                  authoredAt: pending.authoredAt,
+                }
+              : {}),
           };
         },
       });

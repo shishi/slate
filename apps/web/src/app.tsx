@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
+import { localTimestamp } from "../../../shared/frontmatter";
 import { mediaKind } from "../../../shared/media-kind";
 import type {
   PropertyType,
@@ -192,11 +193,15 @@ export type BrowserApi = {
   getTree: () => Promise<VaultTreeResponse>;
   readFile: (
     path: string,
-  ) => Promise<VaultFileResponse & { queuedOperationId?: string }>;
-  readEditingFile?: (
-    path: string,
   ) => Promise<
-    VaultFileResponse & { queuedOperationId?: string; baselineValue?: string }
+    VaultFileResponse & { queuedOperationId?: string; authoredAt?: string }
+  >;
+  readEditingFile?: (path: string) => Promise<
+    VaultFileResponse & {
+      queuedOperationId?: string;
+      baselineValue?: string;
+      authoredAt?: string;
+    }
   >;
   releaseEditingFile?: (path: string) => void;
   listRevisions?: (path: string) => Promise<RevisionListResponse>;
@@ -270,6 +275,7 @@ export type BrowserApi = {
 };
 
 type OpenDocument = {
+  authoredAt?: string;
   path: string;
   sessionId: string;
   value: string;
@@ -611,6 +617,7 @@ function toOpenDocument(
       largeFileWarning: file.warning === "large_file",
       queuedOperationId: file.queuedOperationId,
       baselineValue: file.baselineValue,
+      authoredAt: file.authoredAt,
     };
   }
   return {
@@ -1284,10 +1291,12 @@ export function App({
       value,
       revision,
       autoMerge,
+      authoredAt,
     }: {
       value: string;
       revision: string;
       autoMerge?: boolean;
+      authoredAt?: string;
     }) => {
       if (historyBusyRef.current)
         throw new Error("history_mutation_in_progress");
@@ -1304,6 +1313,7 @@ export function App({
         path,
         baseRevision: revision,
         content: value,
+        authoredAt,
         autoMerge: autoMerge !== false,
       });
       const savedRevision = result.revision;
@@ -1375,6 +1385,7 @@ export function App({
     path: document?.sessionId,
     queuedOperationId: document?.queuedOperationId,
     baselineValue: document?.baselineValue,
+    authoredAt: document?.authoredAt,
     save: saveDocument,
     onCanonicalContent: (content, savedValue) => {
       const current = currentDocumentRef.current;
@@ -1767,6 +1778,7 @@ export function App({
             path: expected.path,
             baseRevision: expected.revision,
             content: target,
+            authoredAt: localTimestamp(),
             autoMerge: false,
           });
         } else if (kind === "timestamp_repair") {
@@ -1882,7 +1894,12 @@ export function App({
   const replaceVaultTexts = (items: BatchSaveTextRequest["items"]) =>
     applyTextBatch(ja.app.replaceBatch, () => {
       if (!api.replaceTexts) throw new Error("replacement_unavailable");
-      return api.replaceTexts({ ...audit, operationId: operationId(), items });
+      return api.replaceTexts({
+        ...audit,
+        operationId: operationId(),
+        items,
+        authoredAt: localTimestamp(),
+      });
     });
 
   const refreshDocumentReferences = useCallback(async () => {
@@ -1923,6 +1940,7 @@ export function App({
         current.value === value
       )
         return;
+      const authoredAt = localTimestamp();
       if (sync) {
         draftRevisionRef.current += 1;
         void sync
@@ -1931,6 +1949,7 @@ export function App({
             revision: draftRevisionRef.current,
             baseRevision: autosave.revision,
             content: value,
+            authoredAt,
             updatedAt: Date.now(),
           })
           .catch(() => undefined);
@@ -1938,6 +1957,7 @@ export function App({
       const nextDocument = {
         ...current,
         value,
+        authoredAt,
         addExternalChangesToHistory,
       };
       currentDocumentRef.current = nextDocument;
@@ -2188,6 +2208,7 @@ export function App({
         path,
         baseRevision: conflictServer.revision,
         content: localValue,
+        authoredAt: document.authoredAt,
       });
       const savedRevision = result.revision;
       if (typeof savedRevision !== "string" || savedRevision.length === 0) {
@@ -2844,6 +2865,7 @@ export function App({
       "actor" | "client" | "operationId"
     >,
   ): Promise<boolean> {
+    const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
       setNotice(ja.app.copyAttachmentsBusy);
       return false;
@@ -2873,6 +2895,7 @@ export function App({
         ...requestAudit,
         sourcePath,
         destinationPath,
+        authoredAt,
       });
       if (result.queued) {
         setNotice(ja.app.copyQueued);
@@ -2896,6 +2919,7 @@ export function App({
       "actor" | "client" | "operationId"
     >,
   ): Promise<boolean> {
+    const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
       setNotice(ja.app.batchCopyAttachmentsBusy);
       return false;
@@ -2924,7 +2948,11 @@ export function App({
         setNotice(ja.app.batchCopyAttachmentsBusy);
         return false;
       }
-      const result = await api.duplicateEntries({ ...requestAudit, items });
+      const result = await api.duplicateEntries({
+        ...requestAudit,
+        items,
+        authoredAt,
+      });
       if (result.queued) {
         setNotice(ja.app.copyQueued);
       } else
@@ -3216,6 +3244,7 @@ export function App({
     setOperationSubmitting(true);
     setError(null);
     const requestAudit = { ...audit, operationId: operationId() };
+    const authoredAt = localTimestamp();
     let destinationPath =
       operation.kind === "create_file" &&
       pathBasename(operationPath) &&
@@ -3247,6 +3276,7 @@ export function App({
               ...requestAudit,
               path: destinationPath,
               content: "",
+              authoredAt,
             });
             destinationPath = result.path;
             if (result.queued) {
@@ -5385,6 +5415,7 @@ export function App({
                 ...audit,
                 operationId: operationId(),
                 items,
+                authoredAt: localTimestamp(),
               });
             })
           }

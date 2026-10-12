@@ -14,9 +14,11 @@ const audit = {
   actor: z.string().min(1),
   client: z.string().min(1),
 };
+const authoredAt = z.string().datetime({ offset: true }).optional();
 const saveRequest = z
   .object({
     ...audit,
+    authoredAt,
     path: z.string().min(1),
     baseRevision: z.string().min(1),
     content: z.string(),
@@ -26,6 +28,7 @@ const saveRequest = z
 const batchSaveRequest = z
   .object({
     ...audit,
+    authoredAt,
     items: z
       .array(
         z.object({
@@ -70,7 +73,12 @@ const timestampRepairPreviewResponse = z
   })
   .openapi("TimestampRepairPreviewResponse");
 const createFileRequest = z
-  .object({ ...audit, path: z.string().min(1), content: z.string().optional() })
+  .object({
+    ...audit,
+    authoredAt,
+    path: z.string().min(1),
+    content: z.string().optional(),
+  })
   .openapi("CreateFileRequest");
 const uploadFileRequest = z
   .object({
@@ -254,6 +262,7 @@ const copySnapshot = z
 const duplicateRequest = z
   .object({
     ...audit,
+    authoredAt,
     sourcePath: z.string().min(1),
     destinationPath: z.string().min(1),
     snapshot: copySnapshot.optional(),
@@ -267,6 +276,7 @@ const batchDuplicateItem = z.object({
 const batchDuplicateRequest = z
   .object({
     ...audit,
+    authoredAt,
     items: z.array(batchDuplicateItem).min(1),
   })
   .openapi("BatchDuplicateRequest");

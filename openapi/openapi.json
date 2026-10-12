@@ -735,6 +735,10 @@
             "type": "string",
             "minLength": 1
           },
+          "authoredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
           "path": {
             "type": "string",
             "minLength": 1
@@ -773,6 +777,10 @@
           "client": {
             "type": "string",
             "minLength": 1
+          },
+          "authoredAt": {
+            "type": "string",
+            "format": "date-time"
           },
           "items": {
             "type": "array",
@@ -1210,6 +1218,10 @@
             "type": "string",
             "minLength": 1
           },
+          "authoredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
           "path": {
             "type": "string",
             "minLength": 1
@@ -1636,6 +1648,10 @@
             "type": "string",
             "minLength": 1
           },
+          "authoredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
           "sourcePath": {
             "type": "string",
             "minLength": 1
@@ -1742,6 +1758,10 @@
           "client": {
             "type": "string",
             "minLength": 1
+          },
+          "authoredAt": {
+            "type": "string",
+            "format": "date-time"
           },
           "items": {
             "type": "array",

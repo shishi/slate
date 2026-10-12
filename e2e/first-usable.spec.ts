@@ -115,6 +115,66 @@ async function expectOfflineShellReady(page) {
     .toBe(true);
 }
 
+test("retains device timestamps through offline editing and reload", async ({
+  page,
+  context,
+  browserName,
+}) => {
+  test.skip(browserName !== "chromium", "Uses Chromium timezone emulation");
+  const session = await context.newCDPSession(page);
+  await session.send("Emulation.setTimezoneOverride", {
+    timezoneId: "Asia/Tokyo",
+  });
+  await page.clock.setFixedTime(new Date("2026-09-01T03:04:05.000Z"));
+  await page.goto("/");
+  await createMarkdown(page, "device-time.md");
+  await openFile(page, "device-time.md");
+  const created = await readRemote(page, "device-time.md");
+  expect(created.content).toContain(
+    "created_at: 2026-09-01T12:04:05.000+09:00",
+  );
+  expect(created.content).toContain(
+    "updated_at: 2026-09-01T12:04:05.000+09:00",
+  );
+  await expectOfflineShellReady(page);
+  await expect(
+    page.getByRole("button", { name: "Vault 全体を同期", exact: true }),
+  ).toBeEnabled();
+
+  await session.send("Emulation.setTimezoneOverride", {
+    timezoneId: "America/Los_Angeles",
+  });
+  await page.clock.setFixedTime(new Date("2026-09-02T03:04:05.000Z"));
+  await context.setOffline(true);
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  await editor.fill(`${created.content}\nWritten offline in Los Angeles\n`);
+  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  await createMarkdown(page, "device-time-offline.md");
+  await page.reload();
+  await openFile(page, "device-time.md");
+  await expect(editor).toContainText("Written offline in Los Angeles");
+
+  await session.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" });
+  await page.clock.setFixedTime(new Date("2026-09-03T03:04:05.000Z"));
+  await context.setOffline(false);
+  await waitForRemoteContent(
+    page,
+    "device-time.md",
+    "Written offline in Los Angeles",
+  );
+  const saved = await readRemote(page, "device-time.md");
+  expect(saved.content).toContain("created_at: 2026-09-01T12:04:05.000+09:00");
+  expect(saved.content).toContain("updated_at: 2026-09-01T20:04:05.000-07:00");
+  await waitForRemoteContent(page, "device-time-offline.md", "created_at:");
+  const offlineCreated = await readRemote(page, "device-time-offline.md");
+  expect(offlineCreated.content).toContain(
+    "created_at: 2026-09-01T20:04:05.000-07:00",
+  );
+  expect(offlineCreated.content).toContain(
+    "updated_at: 2026-09-01T20:04:05.000-07:00",
+  );
+});
+
 test("completes the first usable Vault journey", async ({
   browserName,
   context,
@@ -134,10 +194,10 @@ test("completes the first usable Vault journey", async ({
 
   const created = await readRemote(page, "journey.md");
   const createdAt = created.content.match(
-    /^created_at: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/m,
+    /^created_at: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2})$/m,
   )?.[1];
   const initialUpdatedAt = created.content.match(
-    /^updated_at: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/m,
+    /^updated_at: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2})$/m,
   )?.[1];
   expect(createdAt).toBeDefined();
   expect(initialUpdatedAt).toBeDefined();
@@ -151,7 +211,7 @@ test("completes the first usable Vault journey", async ({
   const edited = await readRemote(page, "journey.md");
   expect(edited.content).toContain(`created_at: ${createdAt}`);
   expect(edited.content).toMatch(
-    /^updated_at: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/m,
+    /^updated_at: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$/m,
   );
   expect(edited.content).not.toContain(`updated_at: ${initialUpdatedAt}`);
 
@@ -191,8 +251,8 @@ test("completes the first usable Vault journey", async ({
   await expect(page.getByRole("treeitem", { name: "copy.md" })).toBeVisible();
   const duplicated = await readRemote(page, "copy.md");
   expect(duplicated.content).toContain("# Journey");
-  expect(duplicated.content).toMatch(/^created_at: .*Z$/m);
-  expect(duplicated.content).toMatch(/^updated_at: .*Z$/m);
+  expect(duplicated.content).toMatch(/^created_at: .*[+-]\d{2}:\d{2}$/m);
+  expect(duplicated.content).toMatch(/^updated_at: .*[+-]\d{2}:\d{2}$/m);
 
   await openExplorer(page);
   await page

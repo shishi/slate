@@ -41,6 +41,76 @@ import { Ledger } from "../src/storage/ledger";
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
 
+test("keeps device creation and edit offsets separate from server observation", async () => {
+  await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+    const createdAt = "2026-08-20T12:34:56.000+09:00";
+    const authoredAt = "2026-08-21T08:15:00.000-04:00";
+    const created = await coordinator.createFile({
+      ...audit,
+      operationId: "device-create",
+      path: "device.md",
+      content: "first",
+      authoredAt: createdAt,
+    });
+    expect(created.content).toContain(`created_at: ${createdAt}`);
+    expect(created.content).toContain(`updated_at: ${createdAt}`);
+    await expect(
+      coordinator.createFile({
+        ...audit,
+        operationId: "device-create",
+        path: "device.md",
+        content: "first",
+        authoredAt,
+      }),
+    ).rejects.toMatchObject({ code: "operation_id_conflict" });
+    const saved = await coordinator.saveText({
+      ...audit,
+      operationId: "device-save",
+      path: "device.md",
+      baseRevision: created.revision ?? "",
+      content: (created.content ?? "").replace("first", "edited"),
+      authoredAt,
+    });
+    expect(saved.content).toContain(`created_at: ${createdAt}`);
+    expect(saved.content).toContain(`updated_at: ${authoredAt}`);
+    expect(ledger.latestRevision("device.md")?.observedAt).toBe(
+      now.toISOString(),
+    );
+    const copied = await coordinator.duplicateEntry({
+      ...audit,
+      operationId: "device-copy",
+      sourcePath: "device.md",
+      destinationPath: "copy.md",
+      authoredAt,
+    });
+    expect(copied.content).toContain(`created_at: ${authoredAt}`);
+    await coordinator.duplicateEntries({
+      ...audit,
+      operationId: "device-copy-batch",
+      authoredAt,
+      items: [{ sourcePath: "device.md", destinationPath: "batch-copy.md" }],
+    });
+    expect(await Bun.file(join(vaultRoot, "batch-copy.md")).text()).toContain(
+      `created_at: ${authoredAt}`,
+    );
+    await coordinator.saveTexts({
+      ...audit,
+      operationId: "device-batch",
+      authoredAt: createdAt,
+      items: [
+        {
+          path: "device.md",
+          baseRevision: saved.revision ?? "",
+          content: (saved.content ?? "").replace("edited", "batch"),
+        },
+      ],
+    });
+    expect(await Bun.file(join(vaultRoot, "device.md")).text()).toContain(
+      `updated_at: ${createdAt}`,
+    );
+  });
+});
+
 describe("atomic text replacement across files", () => {
   test("saves selected files with retained bytes, idempotent replay and one Undo", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {

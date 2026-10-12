@@ -369,6 +369,7 @@ export interface SaveTextRequest {
   actor: string;
   /** @minLength 1 */
   client: string;
+  authoredAt?: string;
   /** @minLength 1 */
   path: string;
   /** @minLength 1 */
@@ -392,6 +393,7 @@ export interface BatchSaveTextRequest {
   actor: string;
   /** @minLength 1 */
   client: string;
+  authoredAt?: string;
   /**
    * @minItems 1
    * @maxItems 100000
@@ -567,6 +569,7 @@ export interface CreateFileRequest {
   actor: string;
   /** @minLength 1 */
   client: string;
+  authoredAt?: string;
   /** @minLength 1 */
   path: string;
   content?: string;
@@ -762,6 +765,7 @@ export interface DuplicateEntryRequest {
   actor: string;
   /** @minLength 1 */
   client: string;
+  authoredAt?: string;
   /** @minLength 1 */
   sourcePath: string;
   /** @minLength 1 */
@@ -810,6 +814,7 @@ export interface BatchDuplicateRequest {
   actor: string;
   /** @minLength 1 */
   client: string;
+  authoredAt?: string;
   /** @minItems 1 */
   items: BatchDuplicateRequestItemsItem[];
 }

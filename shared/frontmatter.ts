@@ -39,10 +39,11 @@ export function normalizeNewlines(
 
 export function applyManagedTimestamps(
   source: string,
-  now: Date,
+  now: Date | string,
   newline: "lf" | "crlf",
+  createMissingCreatedAt = true,
 ): TimestampResult {
-  const timestamp = now.toISOString();
+  const timestamp = typeof now === "string" ? now : now.toISOString();
   const existing = splitFrontmatter(source);
   if (!existing) {
     const withoutBom = source.startsWith("\ufeff") ? source.slice(1) : source;
@@ -53,7 +54,7 @@ export function applyManagedTimestamps(
     const bom = source.startsWith("\ufeff") ? "\ufeff" : "";
     const body = source.slice(bom.length);
     return {
-      content: `${bom}---${line}created_at: ${timestamp}${line}updated_at: ${timestamp}${line}---${line}${body}`,
+      content: `${bom}---${line}${createMissingCreatedAt ? `created_at: ${timestamp}${line}` : ""}updated_at: ${timestamp}${line}---${line}${body}`,
     };
   }
 
@@ -61,7 +62,8 @@ export function applyManagedTimestamps(
   if (document.errors.length > 0 || !isMap(document.contents)) {
     return { content: source, warning: "invalid_frontmatter" };
   }
-  if (!document.has("created_at")) document.set("created_at", timestamp);
+  if (createMissingCreatedAt && !document.has("created_at"))
+    document.set("created_at", timestamp);
   document.set("updated_at", timestamp);
 
   const line = newline === "crlf" ? "\r\n" : "\n";
@@ -73,7 +75,7 @@ export function applyManagedTimestamps(
 
 export function duplicateMarkdown(
   source: string,
-  observedAt: Date,
+  observedAt: Date | string,
   newline: "lf" | "crlf",
 ): TimestampResult {
   const existing = splitFrontmatter(source);
@@ -82,7 +84,8 @@ export function duplicateMarkdown(
   if (document.errors.length > 0 || !isMap(document.contents)) {
     return { content: source, warning: "invalid_frontmatter" };
   }
-  const timestamp = observedAt.toISOString();
+  const timestamp =
+    typeof observedAt === "string" ? observedAt : observedAt.toISOString();
   document.set("created_at", timestamp);
   document.set("updated_at", timestamp);
   const line = newline === "crlf" ? "\r\n" : "\n";
@@ -90,4 +93,14 @@ export function duplicateMarkdown(
   return {
     content: `${existing.bom}---${line}${yaml}---${line}${existing.body}`,
   };
+}
+
+export function localTimestamp(now = new Date()): string {
+  const offset = -now.getTimezoneOffset();
+  const local = new Date(now.getTime() + offset * 60_000)
+    .toISOString()
+    .slice(0, -1);
+  const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0");
+  const minutes = String(Math.abs(offset) % 60).padStart(2, "0");
+  return `${local}${offset >= 0 ? "+" : "-"}${hours}:${minutes}`;
 }

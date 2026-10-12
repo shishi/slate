@@ -10,6 +10,7 @@ import type { SlateDatabase } from "./database";
 import { writeDraft } from "./database";
 
 export type DraftSnapshot = {
+  authoredAt?: string;
   path: string;
   revision: number;
   baseRevision?: string;

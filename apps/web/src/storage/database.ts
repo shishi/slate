@@ -29,6 +29,7 @@ export type ReplicaRecord = {
 };
 
 export type PendingOperationRecord = {
+  authoredAt?: string;
   operationId: string;
   path: string;
   baseRevision: string;
