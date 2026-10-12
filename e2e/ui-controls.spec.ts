@@ -11,6 +11,9 @@ for (const mobile of [false, true]) {
     if (mobile) await page.setViewportSize({ width: 390, height: 844 });
     const mod = browserName === "webkit" ? "Meta" : "Control";
     await page.goto("/");
+    const workspaceBefore = await page
+      .locator(".workspace-layout")
+      .boundingBox();
     for (const entry of ["welcome", "ribbon", "palette", "shortcut"]) {
       const path = `操作確認-${mobile ? "mobile" : "desktop"}-${entry}.md`;
       if (entry === "welcome" || entry === "ribbon") {
@@ -39,6 +42,25 @@ for (const mobile of [false, true]) {
       else
         await dialog.getByRole("button", { name: "作成", exact: true }).click();
       await expect(dialog).toBeHidden();
+      const notice = page.locator(".operation-notice");
+      await expect(notice).toBeVisible();
+      await expect(page.locator(".app-header .operation-notice")).toHaveCount(
+        1,
+      );
+      const workspaceAfter = await page
+        .locator(".workspace-layout")
+        .boundingBox();
+      expect(workspaceAfter?.y).toBe(workspaceBefore?.y);
+      expect(workspaceAfter?.height).toBe(workspaceBefore?.height);
+      await notice.getByRole("button", { name: "操作通知を閉じる" }).click();
+      await expect(
+        notice.getByText(`取り消し対象: 作成 — ${path}`),
+      ).toBeHidden();
+      await notice.locator("summary").click();
+      await expect(
+        notice.getByText(`取り消し対象: 作成 — ${path}`),
+      ).toBeVisible();
+      await notice.getByRole("button", { name: "操作通知を閉じる" }).click();
       await expect(page.locator(".editor-toolbar strong")).toHaveText(path);
       const editor = page.getByRole("textbox", { name: "本文エディター" });
       await expect(editor).toBeEditable();

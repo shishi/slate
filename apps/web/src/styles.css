@@ -2226,18 +2226,50 @@ kbd {
 }
 
 .operation-notice {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  margin: 0.5rem 1rem;
-}
-
-.operation-notice button {
+  position: relative;
   flex: none;
 }
 
-.operation-notice p {
+.operation-notice summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.operation-notice summary::-webkit-details-marker {
+  display: none;
+}
+
+.operation-notice summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.operation-notice-content {
+  position: absolute;
+  inset-inline-start: calc(100% + 12px);
+  bottom: 0;
+  width: min(24rem, calc(100vw - 72px));
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  padding-inline-end: 3rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  box-shadow: 0 8px 24px #0006;
+}
+
+.operation-notice-content p {
   margin: 0;
+}
+
+.operation-notice-close {
+  position: absolute;
+  inset-inline-end: 0.25rem;
+  top: 0.25rem;
 }
 
 .dialog-actions {
@@ -2280,6 +2312,13 @@ kbd {
   .app-header .icon-button {
     width: 40px;
     height: 44px;
+  }
+
+  .operation-notice-content {
+    position: fixed;
+    inset: 56px 8px auto;
+    width: auto;
+    max-height: calc(100dvh - 72px);
   }
 
   .workspace-layout {

@@ -249,6 +249,8 @@ export const ja = {
     attached: (count: number) => `${count}件のファイルを添付しました。`,
     restored: (path: string) => `${path} を復元しました。`,
     undoTarget: (action: string) => `取り消し対象: ${action} — `,
+    operationNotice: "操作通知",
+    closeOperationNotice: "操作通知を閉じる",
     undoHelp:
       "対象の変更や復元先の同名項目により、元に戻せない場合があります。",
     recoveryLabel: (path: string) => `移動前の編集 ${path}`,

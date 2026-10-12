@@ -5,6 +5,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   useSyncExternalStore,
@@ -762,7 +763,17 @@ export function App({
     useState<DocumentReferencesResponse | null>(null);
   const [referencesLoading, setReferencesLoading] = useState(false);
   const [referencesError, setReferencesError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeState, setNotice] = useReducer(
+    (
+      current: { text: string | null; sequence: number },
+      text: string | null,
+    ) => ({
+      text,
+      sequence: current.sequence + 1,
+    }),
+    { text: null, sequence: 0 },
+  );
+  const notice = noticeState.text;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<
     "persistence" | "erase" | undefined
@@ -5250,6 +5261,71 @@ export function App({
           </button>
           <div className="ribbon-spacer" />
 
+          {notice || undoableOperation ? (
+            <details
+              className="operation-notice"
+              key={`${noticeState.sequence}:${undoableOperation?.operationId ?? ""}`}
+              open
+              onKeyDown={(event) => {
+                if (event.key !== "Escape") return;
+                event.preventDefault();
+                event.stopPropagation();
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector("summary")?.focus();
+              }}
+            >
+              <summary
+                className="icon-button"
+                aria-label={ja.app.operationNotice}
+                title={ja.app.operationNotice}
+              >
+                <Icon name="notification" />
+              </summary>
+              <div className="operation-notice-content">
+                <button
+                  className="icon-button operation-notice-close"
+                  aria-label={ja.app.closeOperationNotice}
+                  title={ja.app.closeOperationNotice}
+                  type="button"
+                  onClick={(event) => {
+                    const details = event.currentTarget.closest("details");
+                    if (!details) return;
+                    details.open = false;
+                    details.querySelector("summary")?.focus();
+                  }}
+                >
+                  <Icon name="close" />
+                </button>
+                {notice ? <p role="status">{notice}</p> : null}
+                {undoableOperation ? (
+                  <>
+                    {undoableOperation.kind === "file" ? (
+                      <p>
+                        {ja.app.undoTarget(undoableOperation.action)}
+                        {undoableOperation.path}
+                      </p>
+                    ) : null}
+                    <p id="operation-undo-help">
+                      <small>{ja.app.undoHelp}</small>
+                    </p>
+                    <button
+                      aria-describedby="operation-undo-help"
+                      disabled={undoBusy}
+                      onClick={() => void undoLastOperation()}
+                      type="button"
+                    >
+                      {undoBusy
+                        ? ja.app.undoing
+                        : undoableOperation.kind === "file"
+                          ? ja.app.undoFile
+                          : ja.app.undoMove}
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </details>
+          ) : null}
+
           <button
             className="icon-button"
             type="button"
@@ -5504,38 +5580,6 @@ export function App({
               ? ja.app.checkingScanStatus
               : ja.app.retryScanStatus}
           </button>
-        </div>
-      ) : null}
-      {notice || undoableOperation ? (
-        <div className="operation-notice">
-          {notice ? <p role="status">{notice}</p> : null}
-          {undoableOperation ? (
-            <div>
-              {undoableOperation.kind === "file" ? (
-                <p>
-                  {ja.app.undoTarget(undoableOperation.action)}
-                  {undoableOperation.path}
-                </p>
-              ) : null}
-              <p id="operation-undo-help">
-                <small>{ja.app.undoHelp}</small>
-              </p>
-            </div>
-          ) : null}
-          {undoableOperation ? (
-            <button
-              aria-describedby="operation-undo-help"
-              disabled={undoBusy}
-              onClick={() => void undoLastOperation()}
-              type="button"
-            >
-              {undoBusy
-                ? ja.app.undoing
-                : undoableOperation.kind === "file"
-                  ? ja.app.undoFile
-                  : ja.app.undoMove}
-            </button>
-          ) : null}
         </div>
       ) : null}
       {sync?.staleRecoveries?.length ? (

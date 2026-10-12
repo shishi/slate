@@ -3636,6 +3636,12 @@ describe("App", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "操作通知を閉じる" }));
+    expect(
+      screen.getByText("取り消し対象: 作成 — notes/new.md"),
+    ).not.toBeVisible();
+    fireEvent.click(screen.getByLabelText("操作通知", { selector: "summary" }));
+    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
     expect(
       screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
     ).toHaveAccessibleDescription(
@@ -4543,6 +4549,16 @@ describe("App", () => {
       );
       await settleEffects();
       expect(writeText).toHaveBeenLastCalledWith("note.md");
+
+      fireEvent.click(screen.getByRole("button", { name: "操作通知を閉じる" }));
+      expect(screen.getByText("note.md をコピーしました。")).not.toBeVisible();
+      fireEvent.click(
+        openEntryActions("note.md").getByRole("menuitem", {
+          name: "パスをコピー",
+        }),
+      );
+      await settleEffects();
+      expect(screen.getByText("note.md をコピーしました。")).toBeVisible();
 
       fireEvent.click(
         openEntryActions("note.md").getByRole("menuitem", {
