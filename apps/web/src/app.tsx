@@ -5231,6 +5231,14 @@ export function App({
           setWorkspaceScroll(current, document.path, "source", scrollTop),
         );
         if (origin === "restore") return;
+        const expectedSource = programmaticSourceOffsetRef.current;
+        if (expectedSource && expectedSource.expiresAt >= Date.now()) {
+          if (expectedSource.offset === sourceOffset) {
+            programmaticSourceOffsetRef.current = null;
+          }
+          return;
+        }
+        programmaticSourceOffsetRef.current = null;
         if (documentLanguage === "markdown") {
           let id: string | null = null;
           for (const [offset, headingId] of markdownHeadingIdsByOffset(
@@ -5248,14 +5256,6 @@ export function App({
         ) {
           return;
         }
-        const expectedSource = programmaticSourceOffsetRef.current;
-        if (expectedSource && expectedSource.expiresAt >= Date.now()) {
-          if (expectedSource.offset === sourceOffset) {
-            programmaticSourceOffsetRef.current = null;
-          }
-          return;
-        }
-        programmaticSourceOffsetRef.current = null;
         const preview = markdownPreviewRef.current;
         if (!preview) return;
         const target = previewOffsetForSource(preview, sourceOffset);
