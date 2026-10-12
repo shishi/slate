@@ -27,6 +27,30 @@ type ResourceLoader = {
   parentTagName?: string;
 };
 
+test("preserves media playback and image controls across parent rerenders and text edits", () => {
+  const source = "![[video.mp4]]\n\n![photo](photo.png)";
+  const view = render(
+    <MarkdownPreview path="note.md" source={source} onChangeSource={vi.fn()} />,
+  );
+  const video = view.container.querySelector("video");
+  if (!video) throw new Error("video missing");
+  const handle = screen.getByRole("separator", { name: "画像幅を変更" });
+  video.currentTime = 17;
+  handle.focus();
+  for (const nextSource of [source, `${source}\n\nMore text`]) {
+    view.rerender(
+      <MarkdownPreview
+        path="note.md"
+        source={nextSource}
+        onChangeSource={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector("video")).toBe(video);
+    expect(video.currentTime).toBe(17);
+    expect(handle).toHaveFocus();
+  }
+});
+
 test("keeps empty table cells in their columns while hiding comments", () => {
   const source = [
     "| | 素の Windows 11 で保証されるか | |",
@@ -1408,7 +1432,7 @@ describe("MarkdownPreview", () => {
 });
 
 test("renders a saved link card with its external OGP image", () => {
-  render(
+  const { rerender } = render(
     <MarkdownPreview
       path="note.md"
       source={
@@ -1427,6 +1451,22 @@ test("renders a saved link card with its external OGP image", () => {
     "no-referrer",
   );
   expect(card).toHaveTextContent("記事の説明");
+  const image = card.querySelector("img");
+  if (!image) throw new Error("Missing card image");
+  fireEvent.error(image);
+  expect(image.hidden).toBe(true);
+  rerender(
+    <MarkdownPreview
+      path="note.md"
+      source='<a class="slate-link-card" href="https://example.com/article"><img class="slate-link-card-image" src="https://example.com/new-cover.png" alt="" /><strong>記事のタイトル</strong></a>'
+    />,
+  );
+  const replacement = screen
+    .getByRole("link", { name: /記事のタイトル/ })
+    .querySelector("img");
+  if (!replacement) throw new Error("Missing card image");
+  fireEvent.load(replacement);
+  expect(replacement.hidden).toBe(false);
 });
 
 test("selects embeds by MIME type and exposes image failures with a download", () => {

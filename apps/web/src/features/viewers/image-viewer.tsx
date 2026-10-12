@@ -53,6 +53,7 @@ export function ImageViewer({
   const [stageSize, setStageSize] = useState<NaturalSize | null>(null);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   const stageRef = useRef<HTMLElement>(null);
+  const zoomRef = useRef({ sizing, displayScale: 1, minimumScale: 0.25 });
   const commands = useMemo<
     Array<WorkspaceCommand & { icon?: ComponentProps<typeof Icon>["name"] }>
   >(
@@ -64,7 +65,14 @@ export function ImageViewer({
         detail: path,
         run: () => {
           setSizing("actual");
-          setScale((current) => Math.min(4, current + 0.25));
+          setScale((current) =>
+            Math.min(
+              4,
+              (zoomRef.current.sizing === "fit"
+                ? zoomRef.current.displayScale
+                : current) + 0.25,
+            ),
+          );
         },
       },
       {
@@ -74,7 +82,16 @@ export function ImageViewer({
         detail: path,
         run: () => {
           setSizing("actual");
-          setScale((current) => Math.max(0.25, current - 0.25));
+          setScale((current) => {
+            const displayed =
+              zoomRef.current.sizing === "fit"
+                ? zoomRef.current.displayScale
+                : current;
+            return Math.min(
+              displayed,
+              Math.max(zoomRef.current.minimumScale, displayed - 0.25),
+            );
+          });
         },
       },
       {
@@ -155,14 +172,22 @@ export function ImageViewer({
   } | null>(null);
   const quarterTurn = normalizedRotation(rotation);
   const swapped = quarterTurn === 90 || quarterTurn === 270;
-  const displayScale =
-    sizing === "fit" && naturalSize && stageSize
+  const fitScale =
+    naturalSize && stageSize
       ? Math.min(
           1,
           stageSize.width / (swapped ? naturalSize.height : naturalSize.width),
           stageSize.height / (swapped ? naturalSize.width : naturalSize.height),
         )
-      : scale;
+      : 1;
+  const displayScale = sizing === "fit" ? fitScale : scale;
+  useLayoutEffect(() => {
+    zoomRef.current = {
+      sizing,
+      displayScale,
+      minimumScale: Math.min(0.25, fitScale / 2),
+    };
+  }, [sizing, displayScale, fitScale]);
   const scaledWidth = (naturalSize?.width ?? 0) * displayScale;
   const scaledHeight = (naturalSize?.height ?? 0) * displayScale;
   const useLayoutSizing =

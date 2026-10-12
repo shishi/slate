@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
@@ -22,6 +23,16 @@ function propertyRegion(key: string): HTMLElement {
 }
 
 describe("MarkdownProperties", () => {
+  test("keeps focus while typing successive characters into a list item", async () => {
+    render(<StatefulProperties initialSource={"---\ntags: [one]\n---\n"} />);
+    const input = screen.getByRole("textbox", { name: "項目 1" });
+    await userEvent.type(input, "abc");
+    expect(screen.getByRole("textbox", { name: "項目 1" })).toHaveValue(
+      "oneabc",
+    );
+    expect(input).toHaveFocus();
+  });
+
   test("renders managed timestamps separately from editable properties while keeping stored offsets", () => {
     const source = `---
 created_at: "2026-08-28T00:00:00Z"

@@ -1,5 +1,6 @@
 import {
   Children,
+  createContext,
   createElement,
   type HTMLAttributes,
   type ImgHTMLAttributes,
@@ -8,6 +9,7 @@ import {
   type MouseEvent,
   type PointerEvent,
   type ReactNode,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -554,6 +556,192 @@ function EmbeddedNote({
   );
 }
 
+type MarkdownPreviewProps = {
+  source: string;
+  path: string;
+  availablePaths?: readonly string[];
+  onOpenVaultFile?: (path: string, headingId?: string) => void;
+  onEditSource?: (offset: number) => void;
+  onChangeSource?: (source: string) => void;
+  readText?: (path: string) => Promise<string>;
+  embedAncestors?: readonly string[];
+};
+
+const MarkdownPreviewContext = createContext<
+  MarkdownPreviewProps & { embedAncestors: readonly string[] }
+>({ source: "", path: "", embedAncestors: [] });
+
+const previewComponents: Components = {
+  a: ({ node: _node, href, children, ...properties }) => {
+    const {
+      source,
+      path,
+      onOpenVaultFile,
+      availablePaths,
+      readText,
+      embedAncestors,
+    } = useContext(MarkdownPreviewContext);
+    const link = href ? safeLink(href) : null;
+    const vaultPath = href
+      ? (vaultContentPath(path, href) ??
+        (href.startsWith("#") &&
+        properties.className?.split(/\s+/u).includes("obsidian-embed")
+          ? path
+          : null))
+      : null;
+    const fragment = href?.includes("#")
+      ? decodeURIComponent(href.slice(href.indexOf("#") + 1))
+      : undefined;
+    const isEmbed = properties.className
+      ?.split(/\s+/u)
+      .includes("obsidian-embed");
+    const embeddedUrl = vaultPath
+      ? (vaultContentUrl(path, href ?? "") ??
+        (vaultPath === path
+          ? `/api/v1/content?path=${encodeURIComponent(path)}`
+          : null))
+      : null;
+    const media = vaultPath ? mediaKind(mediaTypeForPath(vaultPath)) : null;
+    const embedContent =
+      isEmbed && vaultPath && embeddedUrl ? (
+        media === "pdf" ? (
+          <PdfViewer path={vaultPath} contentUrl={embeddedUrl} />
+        ) : media === "audio" || media === "video" ? (
+          <MediaViewer path={vaultPath} contentUrl={embeddedUrl} kind={media} />
+        ) : /\.(md|markdown)$/iu.test(vaultPath) &&
+          (readText || (vaultPath === path && fragment)) &&
+          (vaultPath !== path || fragment) &&
+          !embedAncestors.includes(vaultPath) ? (
+          <EmbeddedNote
+            path={vaultPath}
+            heading={fragment}
+            readText={readText}
+            localSource={vaultPath === path ? source : undefined}
+            availablePaths={availablePaths}
+            ancestors={[...embedAncestors, path]}
+            onOpenVaultFile={onOpenVaultFile}
+          />
+        ) : null
+      ) : null;
+    if (embedContent)
+      return (
+        <div className="obsidian-embed">
+          <a
+            href={markdownLinkHref(path, href ?? "") ?? undefined}
+            onClick={(event) => {
+              if (onOpenVaultFile && vaultPath) {
+                event.preventDefault();
+                if (fragment) onOpenVaultFile(vaultPath, fragment);
+                else onOpenVaultFile(vaultPath);
+              }
+            }}
+          >
+            {children}
+          </a>
+          {embedContent}
+        </div>
+      );
+    return (
+      <a
+        {...properties}
+        href={href ? (markdownLinkHref(path, href) ?? undefined) : undefined}
+        onClick={(event) => {
+          if (!vaultPath || !onOpenVaultFile) return;
+          event.preventDefault();
+          if (fragment) onOpenVaultFile(vaultPath, fragment);
+          else onOpenVaultFile(vaultPath);
+        }}
+        rel={link?.external ? "noreferrer noopener" : undefined}
+      >
+        {children}
+      </a>
+    );
+  },
+  img: ({ node, ...properties }) => {
+    const { source, path, onChangeSource } = useContext(MarkdownPreviewContext);
+    return properties.className
+      ?.split(/\s+/u)
+      .includes("slate-link-card-image") ? (
+      <img
+        {...properties}
+        alt={properties.alt ?? ""}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={(event) => {
+          event.currentTarget.hidden = true;
+        }}
+        onLoad={(event) => {
+          event.currentTarget.hidden = false;
+        }}
+      />
+    ) : (
+      <ResizableMarkdownImage
+        {...properties}
+        node={node as HastNode}
+        onResize={
+          onChangeSource
+            ? ({ range, resolvedVaultPath, width }) => {
+                const nextSource = resizeMarkdownImage(source, {
+                  documentPath: path,
+                  range,
+                  resolvedVaultPath: resolvedVaultPath ?? undefined,
+                  width,
+                });
+                if (nextSource !== null) onChangeSource(nextSource);
+              }
+            : undefined
+        }
+      />
+    );
+  },
+  pre: ({ node, children, ...properties }) => {
+    const { source } = useContext(MarkdownPreviewContext);
+    const child =
+      Children.count(children) === 1 ? Children.only(children) : null;
+    const childProps = isValidElement<CodeChildProps>(child)
+      ? child.props
+      : null;
+    const offset = node?.position?.start?.offset;
+    const sourceAtNode = typeof offset === "number" ? source.slice(offset) : "";
+    const mermaidFence =
+      childProps?.className?.split(/\s+/u).includes("language-mermaid") &&
+      /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid(?:[ \t]+[^\r\n]*)?\r?\n/iu.test(
+        sourceAtNode,
+      );
+    if (mermaidFence && childProps) {
+      return (
+        <MermaidDiagram
+          source={String(childProps.children ?? "").replace(/\n$/u, "")}
+        />
+      );
+    }
+    const codeLanguage = childProps?.className
+      ?.split(/\s+/u)
+      .find((name) => name.startsWith("language-"))
+      ?.slice(9);
+    return (
+      <pre {...properties}>
+        {childProps &&
+        typeof childProps.children === "string" &&
+        codeLanguage ? (
+          <HighlightedCode
+            source={String(childProps.children ?? "")}
+            language={codeLanguage}
+            className={childProps.className}
+          />
+        ) : (
+          children
+        )}
+      </pre>
+    );
+  },
+};
+
+const positionedPreviewComponents = {
+  ...sourcePositionedComponents,
+  ...previewComponents,
+};
+
 export function MarkdownPreview({
   source,
   path,
@@ -563,171 +751,7 @@ export function MarkdownPreview({
   availablePaths,
   readText,
   embedAncestors = [],
-}: {
-  source: string;
-  path: string;
-  availablePaths?: readonly string[];
-  onOpenVaultFile?: (path: string, headingId?: string) => void;
-  onEditSource?: (offset: number) => void;
-  onChangeSource?: (source: string) => void;
-  readText?: (path: string) => Promise<string>;
-  embedAncestors?: readonly string[];
-}) {
-  const components: Components = {
-    ...(embedAncestors.length ? {} : sourcePositionedComponents),
-    a: ({ node: _node, href, children, ...properties }) => {
-      const link = href ? safeLink(href) : null;
-      const vaultPath = href
-        ? (vaultContentPath(path, href) ??
-          (href.startsWith("#") &&
-          properties.className?.split(/\s+/u).includes("obsidian-embed")
-            ? path
-            : null))
-        : null;
-      const fragment = href?.includes("#")
-        ? decodeURIComponent(href.slice(href.indexOf("#") + 1))
-        : undefined;
-      const isEmbed = properties.className
-        ?.split(/\s+/u)
-        .includes("obsidian-embed");
-      const embeddedUrl = vaultPath
-        ? (vaultContentUrl(path, href ?? "") ??
-          (vaultPath === path
-            ? `/api/v1/content?path=${encodeURIComponent(path)}`
-            : null))
-        : null;
-      const media = vaultPath ? mediaKind(mediaTypeForPath(vaultPath)) : null;
-      const embedContent =
-        isEmbed && vaultPath && embeddedUrl ? (
-          media === "pdf" ? (
-            <PdfViewer path={vaultPath} contentUrl={embeddedUrl} />
-          ) : media === "audio" || media === "video" ? (
-            <MediaViewer
-              path={vaultPath}
-              contentUrl={embeddedUrl}
-              kind={media}
-            />
-          ) : /\.(md|markdown)$/iu.test(vaultPath) &&
-            (readText || (vaultPath === path && fragment)) &&
-            (vaultPath !== path || fragment) &&
-            !embedAncestors.includes(vaultPath) ? (
-            <EmbeddedNote
-              path={vaultPath}
-              heading={fragment}
-              readText={readText}
-              localSource={vaultPath === path ? source : undefined}
-              availablePaths={availablePaths}
-              ancestors={[...embedAncestors, path]}
-              onOpenVaultFile={onOpenVaultFile}
-            />
-          ) : null
-        ) : null;
-      if (embedContent)
-        return (
-          <div className="obsidian-embed">
-            <a
-              href={markdownLinkHref(path, href ?? "") ?? undefined}
-              onClick={(event) => {
-                if (onOpenVaultFile && vaultPath) {
-                  event.preventDefault();
-                  if (fragment) onOpenVaultFile(vaultPath, fragment);
-                  else onOpenVaultFile(vaultPath);
-                }
-              }}
-            >
-              {children}
-            </a>
-            {embedContent}
-          </div>
-        );
-      return (
-        <a
-          {...properties}
-          href={href ? (markdownLinkHref(path, href) ?? undefined) : undefined}
-          onClick={(event) => {
-            if (!vaultPath || !onOpenVaultFile) return;
-            event.preventDefault();
-            if (fragment) onOpenVaultFile(vaultPath, fragment);
-            else onOpenVaultFile(vaultPath);
-          }}
-          rel={link?.external ? "noreferrer noopener" : undefined}
-        >
-          {children}
-        </a>
-      );
-    },
-    img: ({ node, ...properties }) =>
-      properties.className?.split(/\s+/u).includes("slate-link-card-image") ? (
-        <img
-          {...properties}
-          alt={properties.alt ?? ""}
-          loading="lazy"
-          referrerPolicy="no-referrer"
-          onError={(event) => {
-            event.currentTarget.hidden = true;
-          }}
-        />
-      ) : (
-        <ResizableMarkdownImage
-          {...properties}
-          node={node as HastNode}
-          onResize={
-            onChangeSource
-              ? ({ range, resolvedVaultPath, width }) => {
-                  const nextSource = resizeMarkdownImage(source, {
-                    documentPath: path,
-                    range,
-                    resolvedVaultPath: resolvedVaultPath ?? undefined,
-                    width,
-                  });
-                  if (nextSource !== null) onChangeSource(nextSource);
-                }
-              : undefined
-          }
-        />
-      ),
-    pre: ({ node, children, ...properties }) => {
-      const child =
-        Children.count(children) === 1 ? Children.only(children) : null;
-      const childProps = isValidElement<CodeChildProps>(child)
-        ? child.props
-        : null;
-      const offset = node?.position?.start?.offset;
-      const sourceAtNode =
-        typeof offset === "number" ? source.slice(offset) : "";
-      const mermaidFence =
-        childProps?.className?.split(/\s+/u).includes("language-mermaid") &&
-        /^ {0,3}(?:`{3,}|~{3,})[ \t]*mermaid(?:[ \t]+[^\r\n]*)?\r?\n/iu.test(
-          sourceAtNode,
-        );
-      if (mermaidFence && childProps) {
-        return (
-          <MermaidDiagram
-            source={String(childProps.children ?? "").replace(/\n$/u, "")}
-          />
-        );
-      }
-      const codeLanguage = childProps?.className
-        ?.split(/\s+/u)
-        .find((name) => name.startsWith("language-"))
-        ?.slice(9);
-      return (
-        <pre {...properties}>
-          {childProps &&
-          typeof childProps.children === "string" &&
-          codeLanguage ? (
-            <HighlightedCode
-              source={String(childProps.children ?? "")}
-              language={codeLanguage}
-              className={childProps.className}
-            />
-          ) : (
-            children
-          )}
-        </pre>
-      );
-    },
-  };
+}: MarkdownPreviewProps) {
   const assignHeadingIds = assignMarkdownHeadingIds(
     markdownHeadingIdsByOffset(source),
   );
@@ -755,45 +779,61 @@ export function MarkdownPreview({
       className="safe-preview"
       onDoubleClick={editSource}
     >
-      <ReactMarkdown
-        components={components}
-        rehypePlugins={[
-          rehypeRaw,
-          isolateFootnoteIds,
-          [rehypeSanitize, markdownSanitizeSchema],
-          [
-            rehypeKatex,
-            {
-              maxExpand: 1_000,
-              maxSize: 20,
-              strict: "warn",
-              throwOnError: false,
-              trust: false,
-            },
-          ],
-          labelMath,
-          assignHeadingIds,
-        ]}
-        remarkPlugins={[
-          remarkGfm,
-          remarkFrontmatter,
-          remarkMath,
-          [remarkObsidian, { availablePaths, documentPath: path }],
-        ]}
-        urlTransform={(url, key, node) =>
-          key === "src"
-            ? Array.isArray(node.properties.className) &&
-              node.properties.className.includes("slate-link-card-image") &&
-              /^https?:\/\//iu.test(url)
-              ? (safeLink(url)?.href ?? null)
-              : vaultContentUrl(path, url)
-            : key === "href"
-              ? markdownLinkHref(path, url)
-              : null
-        }
+      <MarkdownPreviewContext.Provider
+        value={{
+          source,
+          path,
+          onOpenVaultFile,
+          onChangeSource,
+          availablePaths,
+          readText,
+          embedAncestors,
+        }}
       >
-        {source}
-      </ReactMarkdown>
+        <ReactMarkdown
+          components={
+            embedAncestors.length
+              ? previewComponents
+              : positionedPreviewComponents
+          }
+          rehypePlugins={[
+            rehypeRaw,
+            isolateFootnoteIds,
+            [rehypeSanitize, markdownSanitizeSchema],
+            [
+              rehypeKatex,
+              {
+                maxExpand: 1_000,
+                maxSize: 20,
+                strict: "warn",
+                throwOnError: false,
+                trust: false,
+              },
+            ],
+            labelMath,
+            assignHeadingIds,
+          ]}
+          remarkPlugins={[
+            remarkGfm,
+            remarkFrontmatter,
+            remarkMath,
+            [remarkObsidian, { availablePaths, documentPath: path }],
+          ]}
+          urlTransform={(url, key, node) =>
+            key === "src"
+              ? Array.isArray(node.properties.className) &&
+                node.properties.className.includes("slate-link-card-image") &&
+                /^https?:\/\//iu.test(url)
+                ? (safeLink(url)?.href ?? null)
+                : vaultContentUrl(path, url)
+              : key === "href"
+                ? markdownLinkHref(path, url)
+                : null
+          }
+        >
+          {source}
+        </ReactMarkdown>
+      </MarkdownPreviewContext.Provider>
     </section>
   );
 }

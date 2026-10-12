@@ -231,7 +231,7 @@ function ListPropertyEditor({
     <div className="property-list-editor">
       <ol>
         {property.items.map((item, index) => (
-          <li key={item.identity}>
+          <li key={item.index}>
             <ScalarInput
               label={ja.properties.item(index + 1)}
               onChange={(value) =>

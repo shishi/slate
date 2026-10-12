@@ -13,6 +13,62 @@ import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { ImageViewer } from "./image-viewer";
 
 describe("ImageViewer", () => {
+  test("zooms in either direction from the fitted size of a large image", () => {
+    let resize = () => {};
+    let size = { width: 800, height: 600 };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private callback: ResizeObserverCallback) {}
+        observe() {
+          resize = () =>
+            this.callback(
+              [
+                {
+                  contentRect: size,
+                } as ResizeObserverEntry,
+              ],
+              this as unknown as ResizeObserver,
+            );
+          resize();
+        }
+        disconnect() {}
+      },
+    );
+    try {
+      render(<ImageViewer path="large.png" contentUrl="/large.png" />);
+      const image = screen.getByRole("img");
+      Object.defineProperties(image, {
+        naturalWidth: { value: 4000 },
+        naturalHeight: { value: 3000 },
+      });
+      fireEvent.load(image);
+      const width = () =>
+        Number.parseFloat(screen.getByRole("img").style.width);
+      expect(width()).toBe(800);
+      fireEvent.click(screen.getByRole("button", { name: "縮小" }));
+      expect(width()).toBeGreaterThan(0);
+      expect(width()).toBeLessThan(800);
+      const reducedWidth = width();
+      act(() => {
+        size = { width: 1600, height: 1200 };
+        resize();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "縮小" }));
+      expect(width()).toBeGreaterThan(0);
+      expect(width()).toBeLessThanOrEqual(reducedWidth);
+      act(() => {
+        size = { width: 800, height: 600 };
+        resize();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "画面に合わせる" }));
+      fireEvent.click(screen.getByRole("button", { name: "拡大" }));
+      expect(width()).toBe(1800);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test("registers seven image commands, runs the current viewer controls and clears them on unmount", () => {
     const onCommandsChange = vi.fn<(commands: WorkspaceCommand[]) => void>();
     const { rerender, unmount } = render(

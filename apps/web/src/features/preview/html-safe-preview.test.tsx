@@ -7,6 +7,31 @@ import { htmlOutline } from "./document-outline";
 import { HtmlSafePreview } from "./html-safe-preview";
 
 describe("HtmlSafePreview", () => {
+  test("preserves safe html and body attributes used by document styles", async () => {
+    render(
+      <HtmlSafePreview
+        path="index.html"
+        source={
+          '<html lang="ja" class="site" onclick="alert(1)"><head><style>body.dark h1 {color: red}</style></head><body class="dark" id="page" dir="rtl" onload="alert(1)" background="https://example.com/track"><h1>Title</h1></body></html>'
+        }
+      />,
+    );
+    const frame = screen.getByTitle("HTML プレビュー");
+    await waitFor(() =>
+      expect(frame.getAttribute("srcdoc")).toContain("body.dark h1"),
+    );
+    const parsed = new DOMParser().parseFromString(
+      frame.getAttribute("srcdoc") ?? "",
+      "text/html",
+    );
+    expect(
+      parsed.querySelector('html.site[lang="ja"] body.dark#page[dir="rtl"] h1'),
+    ).not.toBeNull();
+    expect(
+      parsed.querySelector("[onclick], [onload], [background]"),
+    ).toBeNull();
+  });
+
   test("loads relative CSS and intercepts HTML navigation inside the viewer", async () => {
     const readText = vi.fn(async (path: string) => {
       if (path === "site/styles/main.css")

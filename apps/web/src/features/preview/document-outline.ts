@@ -275,7 +275,8 @@ export function prepareHtmlPreviewDocument(source: string): Document {
 }
 
 export function sanitizeHtmlPreviewDocument(document: Document): Document {
-  const sanitized = DOMPurify.sanitize(document.body.innerHTML, {
+  const sanitized = DOMPurify.sanitize(document.documentElement.outerHTML, {
+    WHOLE_DOCUMENT: true,
     ALLOW_DATA_ATTR: false,
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_ATTR: [...htmlPreviewForbiddenAttributes],
