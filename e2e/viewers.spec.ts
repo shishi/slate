@@ -233,6 +233,15 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   });
   const text = viewer.locator(".textLayer");
   await expect(text).toContainText("First page Slate");
+  await viewer.getByRole("button", { name: "全画面", exact: true }).click();
+  await expect
+    .poll(() =>
+      viewer.evaluate((element) => document.fullscreenElement === element),
+    )
+    .toBe(true);
+  const fullscreenBounds = await viewer.boundingBox();
+  expect(fullscreenBounds?.width).toBe(await page.evaluate(() => innerWidth));
+  expect(fullscreenBounds?.height).toBe(await page.evaluate(() => innerHeight));
   await expect(
     viewer.getByRole("spinbutton", { name: "ページ", exact: true }),
   ).toHaveValue("1");
@@ -313,6 +322,34 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   expect(await readFile((await downloaded.path()) ?? "")).toEqual(
     pdfFixture(["First page Slate", "Second page needle needle"]),
   );
+  await viewer
+    .getByRole("button", { name: "全画面を解除", exact: true })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => document.fullscreenElement === null))
+    .toBe(true);
+  await expect(text).toContainText("Second page needle needle");
+  await expect(
+    viewer.getByRole("combobox", { name: "拡大率", exact: true }),
+  ).toHaveValue("1.5");
+  await page
+    .getByRole("button", { name: "コマンドパレット", exact: true })
+    .click();
+  const palette = page.getByRole("dialog", {
+    name: "コマンドパレット",
+    exact: true,
+  });
+  await palette.getByRole("combobox").fill("全画面");
+  await palette.getByRole("option").first().click();
+  await expect
+    .poll(() =>
+      viewer.evaluate((element) => document.fullscreenElement === element),
+    )
+    .toBe(true);
+  await page.evaluate(() => document.exitFullscreen());
+  await expect(
+    viewer.getByRole("button", { name: "全画面", exact: true }),
+  ).toBeVisible();
 });
 
 test("browses relative HTML and CSS without running scripts or leaving Slate", async ({

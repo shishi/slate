@@ -1697,6 +1697,11 @@ select {
   overflow-wrap: anywhere;
 }
 
+.pdf-viewer:fullscreen {
+  width: 100%;
+  height: 100%;
+  background: var(--surface);
+}
 .pdf-viewer .viewer-toolbar {
   flex-wrap: wrap;
 }

@@ -1063,6 +1063,10 @@ export const ja = {
   },
   pdf: {
     title: "PDFビューアー",
+    fullscreen: "全画面",
+    exitFullscreen: "全画面を解除",
+    fullscreenFailed:
+      "全画面表示を切り替えられませんでした。ブラウザーの全画面表示の対応状況と許可を確認してください。",
     pageCanvas: (number: number) => `${number}ページ`,
     pageFailed: "このページを描画できませんでした。",
     passwordProtected:

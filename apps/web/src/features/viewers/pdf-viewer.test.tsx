@@ -64,6 +64,7 @@ describe("PdfViewer", () => {
       "viewer:pdf-search",
       "viewer:pdf-previous-match",
       "viewer:pdf-next-match",
+      "viewer:pdf-fullscreen",
     ]);
     expect(commands().every(({ disabled }) => disabled)).toBe(true);
     await waitFor(() => expect(resolvePdf).toBeDefined());
@@ -83,6 +84,21 @@ describe("PdfViewer", () => {
       }),
     );
     expect(command("previous-page")?.disabled).toBe(true);
+    const viewer = screen.getByRole("region", { name: "PDFビューアー" });
+    const requestFullscreen = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(viewer, "requestFullscreen", {
+      value: requestFullscreen,
+    });
+    expect(command("fullscreen")?.disabled).toBe(false);
+    await run("fullscreen");
+    expect(requestFullscreen).toHaveBeenCalledOnce();
+    requestFullscreen.mockRejectedValueOnce(new Error("denied"));
+    fireEvent.click(screen.getByRole("button", { name: "全画面" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "全画面表示を切り替えられませんでした。",
+      ),
+    );
     expect(command("next-page")?.disabled).toBe(false);
     run("next-page");
     expect(screen.getByRole("spinbutton", { name: "ページ" })).toHaveValue(2);

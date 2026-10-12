@@ -162,8 +162,18 @@ export function PdfViewer({
   const [matches, setMatches] = useState<Match[]>([]);
   const [selected, setSelected] = useState(0);
   const [searching, setSearching] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [fullscreenError, setFullscreenError] = useState<string | null>(null);
+  const viewerRef = useRef<HTMLElement>(null);
   const texts = useRef(new Map<number, string>());
   const searchInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const updateFullscreen = () =>
+      setFullscreen(document.fullscreenElement === viewerRef.current);
+    document.addEventListener("fullscreenchange", updateFullscreen);
+    return () =>
+      document.removeEventListener("fullscreenchange", updateFullscreen);
+  }, []);
   useEffect(() => {
     let active = true;
     let task: PDFDocumentLoadingTask | undefined;
@@ -299,8 +309,26 @@ export function PdfViewer({
         disabled: !matches.length,
         run: () => selectMatch(selected + 1),
       },
+      fullscreen: {
+        id: "viewer:pdf-fullscreen",
+        label: fullscreen ? ja.pdf.exitFullscreen : ja.pdf.fullscreen,
+        disabled: !pdf,
+        run: async () => {
+          if (!pdf || !viewerRef.current) return;
+          setFullscreenError(null);
+          try {
+            if (document.fullscreenElement === viewerRef.current) {
+              await document.exitFullscreen();
+            } else {
+              await viewerRef.current.requestFullscreen();
+            }
+          } catch {
+            setFullscreenError(ja.pdf.fullscreenFailed);
+          }
+        },
+      },
     } satisfies Record<string, WorkspaceCommand>;
-  }, [matches, pdf, page, selected]);
+  }, [matches, pdf, page, selected, fullscreen]);
   useEffect(() => {
     onCommandsChange?.(
       Object.values(commands).map((command) => ({ ...command, detail: path })),
@@ -308,7 +336,11 @@ export function PdfViewer({
     return () => onCommandsChange?.([]);
   }, [commands, path, onCommandsChange]);
   return (
-    <section aria-label={ja.pdf.title} className="media-viewer pdf-viewer">
+    <section
+      ref={viewerRef}
+      aria-label={ja.pdf.title}
+      className="media-viewer pdf-viewer"
+    >
       <div className="viewer-toolbar">
         <button
           className="icon-button"
@@ -364,6 +396,16 @@ export function PdfViewer({
             ))}
           </select>
         </label>
+        <button
+          className="icon-button"
+          title={commands.fullscreen.label}
+          aria-label={commands.fullscreen.label}
+          type="button"
+          disabled={commands.fullscreen.disabled}
+          onClick={commands.fullscreen.run}
+        >
+          <Icon name="fullscreen" />
+        </button>
         <DownloadLink
           className="icon-button"
           path={path}
@@ -414,6 +456,7 @@ export function PdfViewer({
           </span>
         ) : null}
       </div>
+      {fullscreenError ? <p role="alert">{fullscreenError}</p> : null}
       {error ? (
         <p role="alert">{error}</p>
       ) : !pdf ? (
