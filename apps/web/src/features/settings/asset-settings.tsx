@@ -29,6 +29,9 @@ export function AssetSettings({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
+  const [savedSettings, setSavedSettings] = useState<ServerSettings | null>(
+    null,
+  );
   const [autoUpdateLinks, setAutoUpdateLinks] = useState(true);
   const [textWarningMiB, setTextWarningMiB] = useState(10);
   const [textMaxMiB, setTextMaxMiB] = useState(50);
@@ -150,6 +153,7 @@ export function AssetSettings({
         if (!api.getSettings) throw new Error("settings_unavailable");
         const settings = await api.getSettings();
         if (active) {
+          setSavedSettings(settings);
           setAssetDirectory(settings.assetDirectory);
           setAutoUpdateLinks(settings.autoUpdateLinks ?? true);
           setTextWarningMiB(settings.textWarningMiB ?? 10);
@@ -179,6 +183,7 @@ export function AssetSettings({
         textWarningMiB,
         textMaxMiB,
       });
+      setSavedSettings(settings);
       setAssetDirectory(settings.assetDirectory);
       setAutoUpdateLinks(settings.autoUpdateLinks ?? true);
       setTextWarningMiB(settings.textWarningMiB ?? 10);
@@ -430,6 +435,33 @@ export function AssetSettings({
             <p className="settings-help" id="asset-settings-description">
               {ja.settings.assetDescription}
             </p>
+            {savedSettings ? (
+              <>
+                <h4 id="asset-folders-title">
+                  {ja.settings.assetFoldersTitle}
+                </h4>
+                <ul
+                  aria-labelledby="asset-folders-title"
+                  className="asset-folders"
+                >
+                  {(
+                    savedSettings.assetDirectories ?? [
+                      savedSettings.assetDirectory,
+                    ]
+                  ).map((directory) => (
+                    <li key={directory}>
+                      <code>{directory}</code>
+                      {directory === savedSettings.assetDirectory
+                        ? ` — ${ja.settings.currentAssetDirectory}`
+                        : null}
+                    </li>
+                  ))}
+                </ul>
+                <p className="settings-help">
+                  {ja.settings.assetFoldersDescription}
+                </p>
+              </>
+            ) : null}
             <label>
               <input
                 type="checkbox"

@@ -150,6 +150,10 @@ export const ja = {
     assetDirectory: "添付先フォルダー",
     assetDescription:
       "Vault 相対のパスを指定します（例: media/images）。既存の添付ファイルは移動しません。",
+    assetFoldersTitle: "アセットとして扱うフォルダー",
+    currentAssetDirectory: "現在の保存先",
+    assetFoldersDescription:
+      "既定の _assets と、これまで設定した添付先を保持します。一覧のフォルダー配下は未参照ファイルの判定対象です。クイックオープンでは「添付ファイルを含める」がオフのときに除外します。",
     loading: "設定を読み込んでいます。",
     loadFailed:
       "設定を読み込めませんでした。接続を確認して開き直してください。",

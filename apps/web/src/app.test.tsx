@@ -1363,7 +1363,7 @@ describe("App", () => {
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce({
         assetDirectory: "media/images",
-        assetDirectories: ["_assets", "media/images"],
+        assetDirectories: ["_assets", "images", "media/images"],
         autoUpdateLinks: true,
         textWarningMiB: 20,
         textMaxMiB: 80,
@@ -1373,6 +1373,7 @@ describe("App", () => {
         api={createApi({
           getSettings: async () => ({
             assetDirectory: "_assets",
+            assetDirectories: ["_assets", "images"],
             autoUpdateLinks: false,
           }),
           getTree: async () => ({
@@ -1403,6 +1404,14 @@ describe("App", () => {
       ),
     );
     expect(within(dialog).getByText(/^すべての端末に適用します/)).toBeVisible();
+    const assetFolders = within(dialog).getByRole("list", {
+      name: "アセットとして扱うフォルダー",
+    });
+    expect(
+      within(assetFolders)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["_assets — 現在の保存先", "images"]);
     const autoUpdateLinks = within(dialog).getByLabelText(
       "名前変更・移動時にリンクを自動更新",
     );
@@ -1411,6 +1420,8 @@ describe("App", () => {
     fireEvent.change(within(dialog).getByLabelText("添付先フォルダー"), {
       target: { value: "media/images" },
     });
+    expect(assetFolders).toHaveTextContent("_assets — 現在の保存先");
+    expect(within(assetFolders).queryByText("media/images")).toBeNull();
     fireEvent.change(
       within(dialog).getByLabelText("大容量テキストの警告閾値 (MiB)"),
       { target: { value: "20" } },
@@ -1426,6 +1437,8 @@ describe("App", () => {
       ),
     );
     expect(within(dialog).queryByText("設定を保存しました。")).toBeNull();
+    expect(assetFolders).toHaveTextContent("_assets — 現在の保存先");
+    expect(within(assetFolders).queryByText("media/images")).toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
     await waitFor(() =>
       expect(within(dialog).getByText("設定を保存しました。")).toBeVisible(),
@@ -1436,6 +1449,11 @@ describe("App", () => {
       textWarningMiB: 20,
       textMaxMiB: 80,
     });
+    expect(
+      within(assetFolders)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["_assets", "images", "media/images — 現在の保存先"]);
     fireEvent.click(within(dialog).getByRole("button", { name: /^閉じる$/ }));
     fireEvent.keyDown(window, {
       altKey: true,
