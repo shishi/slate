@@ -36,7 +36,10 @@ test("closes tab groups and toggles locks through the desktop and mobile tab men
   await pinned.focus();
   await pinned.press("Shift+F10");
   await page.getByRole("menuitem", { name: "固定", exact: true }).click();
-  await page.getByText("固定中", { exact: true }).click();
+  await expect(
+    page.getByRole("img", { name: "固定中", exact: true }),
+  ).toHaveText("");
+  await page.getByRole("img", { name: "固定中", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "tabs-b.md を閉じる" }),
   ).toBeDisabled();
@@ -271,7 +274,9 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
   await page.getByRole("treeitem", { name: "preview.md", exact: true }).click();
   await page.getByRole("tab", { name: "note.md" }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "固定", exact: true }).click();
-  await expect(page.getByText("固定中", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("img", { name: "固定中", exact: true }),
+  ).toBeVisible();
   await page
     .locator(".workspace-tabs")
     .screenshot({ path: "/tmp/slate-pinned-tabs.png" });

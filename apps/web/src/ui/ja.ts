@@ -449,7 +449,6 @@ export const ja = {
     unpin: "固定を解除",
     pin: "固定",
     pinned: "固定中",
-    pinHelp: "タブを固定して、誤って閉じるのを防ぐ",
     unpinBeforeClose: "タブを閉じるには固定を解除してください。",
     recentFiles: "最近開いたファイル",
     selectFile: "ファイルを選択してください",

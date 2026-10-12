@@ -6157,10 +6157,11 @@ export function App({
                       {tab.pinned ? (
                         <span
                           className="workspace-tab-pin"
-                          title={ja.app.pinHelp}
+                          role="img"
+                          aria-label={ja.app.pinned}
+                          title={ja.app.pinned}
                         >
                           <Icon name="pin" />
-                          <span>{ja.app.pinned}</span>
                         </span>
                       ) : null}
                       <button
@@ -6194,7 +6195,7 @@ export function App({
                         {workspace.tabs.some(
                           (tab) => tab.path === path && tab.pinned,
                         )
-                          ? ` — ${ja.app.pinned}`
+                          ? " — 📌"
                           : ""}
                       </option>
                     ))}

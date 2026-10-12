@@ -980,7 +980,7 @@ describe("App", () => {
     );
     fireEvent.contextMenu(screen.getByRole("tab", { name: "note.md" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "固定" }));
-    expect(screen.getByText("固定中", { exact: true })).toBeVisible();
+    expect(screen.getByRole("img", { name: "固定中" })).toBeVisible();
     const dayTab = screen.getByRole("tab", { name: "day.md" });
     const noteTab = screen.getByRole("tab", { name: "note.md" });
     fireEvent.dragStart(dayTab);
@@ -999,7 +999,7 @@ describe("App", () => {
       within(screen.getByLabelText("最近開いたファイル"))
         .getAllByRole("option")
         .map((option) => option.textContent),
-    ).toEqual(["day.md", "note.md — 固定中"]);
+    ).toEqual(["day.md", "note.md — 📌"]);
 
     fireEvent.click(screen.getByRole("tab", { name: "note.md" }));
     await waitFor(() => {
@@ -1191,7 +1191,8 @@ describe("App", () => {
         .map((tab) => tab.textContent);
     menu("b.md");
     fireEvent.click(screen.getByRole("menuitem", { name: "固定" }));
-    fireEvent.click(screen.getByText("固定中", { exact: true }));
+    expect(screen.getByRole("img", { name: "固定中" }).textContent).toBe("");
+    fireEvent.click(screen.getByRole("img", { name: "固定中" }));
     expect(
       screen.getByRole("button", { name: "b.md を閉じる" }),
     ).toBeDisabled();

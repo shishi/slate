@@ -864,14 +864,11 @@ select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
   flex-shrink: 0;
   border-radius: 5px;
   padding: 4px;
   color: var(--accent);
   background: var(--selected);
-  font-size: 11px;
-  white-space: nowrap;
 }
 .workspace-tab > button:not([role="tab"]):hover {
   background: var(--hover);
