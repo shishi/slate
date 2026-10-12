@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readlink,
   rename,
@@ -92,6 +93,41 @@ async function openDescriptorCount(
 }
 
 describe("VaultReader", () => {
+  test.each(["read", "readRaw"] as const)(
+    "%s rejects an external rewrite during its read",
+    async (method) => {
+      await withVault(async (root) => {
+        const path = join(root, "zeta.txt");
+        const handle = await open(path);
+        const prototype = Object.getPrototypeOf(handle);
+        await handle.close();
+        const originalRead = prototype.read;
+        for (const replacement of ["NEW!", "LONGER CONTENT", "X"]) {
+          await writeFile(path, "OLD!");
+          let changed = false;
+          const read = spyOn(prototype, "read").mockImplementation(
+            async function (this: typeof handle, ...args: unknown[]) {
+              const result = await originalRead.apply(this, args);
+              if (!changed) {
+                changed = true;
+                await writeFile(path, replacement);
+              }
+              return result;
+            },
+          );
+          try {
+            await expect(
+              new VaultReader(root)[method]("zeta.txt"),
+            ).rejects.toThrow("file_changed_during_read");
+            expect(changed).toBe(true);
+          } finally {
+            read.mockRestore();
+          }
+        }
+      });
+    },
+  );
+
   test("reads search text and unavailable metadata without revisions", async () => {
     await withVault(async (root) => {
       const reader = new VaultReader(root);
@@ -411,6 +447,23 @@ describe("VaultReader", () => {
       ).toBe("application/pdf");
     });
   });
+
+  test.each([undefined, [0, 1] as [number, number]])(
+    "rejects changed streamed content with range %j",
+    async (range) => {
+      await withVault(async (root) => {
+        const content = await new VaultReader(root).openContent("zeta.txt");
+        try {
+          await writeFile(join(root, "zeta.txt"), "changed");
+          await expect(
+            new Response(content.stream(range)).arrayBuffer(),
+          ).rejects.toThrow("file_changed_during_read");
+        } finally {
+          await content.close();
+        }
+      });
+    },
+  );
 
   test("closes opened content descriptors on cancellation, EOF, and invalid Range", async () => {
     await withVault(async (root) => {

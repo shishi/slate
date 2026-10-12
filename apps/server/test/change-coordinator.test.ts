@@ -41,6 +41,74 @@ import { Ledger } from "../src/storage/ledger";
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
 
+test.each(["create", "duplicate"] as const)(
+  "preserves an external file racing %s publication",
+  async (kind) => {
+    let destination = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        destination = join(vaultRoot, "new.html");
+        await writeFile(join(vaultRoot, "source.html"), "SLATE NEW");
+        const request =
+          kind === "create"
+            ? coordinator.createFile({
+                operationId: "publish-race",
+                path: "new.html",
+                content: "SLATE NEW",
+                ...audit,
+              })
+            : coordinator.duplicateEntry({
+                operationId: "publish-race",
+                sourcePath: "source.html",
+                destinationPath: "new.html",
+                ...audit,
+              });
+        await expect(request).rejects.toMatchObject({
+          code: "destination_exists",
+        });
+        expect(await readFile(destination, "utf8")).toBe("EXTERNAL ORIGINAL");
+        expect(ledger.getOperation("publish-race")?.state).toBe("conflict");
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          await writeFile(destination, "EXTERNAL ORIGINAL");
+        },
+      },
+    );
+  },
+);
+
+test("rejects a duplicate replay with different snapshot content", async () => {
+  await withCoordinator(async ({ coordinator, vaultRoot }) => {
+    const request = {
+      operationId: "snapshot-replay",
+      sourcePath: "source.html",
+      destinationPath: "copy.html",
+      ...audit,
+    };
+    const snapshot = (content: string) => [
+      {
+        path: "",
+        kind: "file" as const,
+        contentBase64: Buffer.from(content).toString("base64"),
+      },
+    ];
+    await coordinator.duplicateEntry({ ...request, snapshot: snapshot("ONE") });
+    expect(
+      (
+        await coordinator.duplicateEntry({
+          ...request,
+          snapshot: snapshot("ONE"),
+        })
+      ).replayed,
+    ).toBe(true);
+    await expect(
+      coordinator.duplicateEntry({ ...request, snapshot: snapshot("TWO") }),
+    ).rejects.toMatchObject({ code: "operation_id_conflict" });
+    expect(await readFile(join(vaultRoot, "copy.html"), "utf8")).toBe("ONE");
+  });
+});
+
 test("migrates legacy dates through retained history without stamping the current time", async () => {
   await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
     const source =

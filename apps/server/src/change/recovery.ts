@@ -18,7 +18,6 @@ import {
   directoryTreeRevision,
   hashOpenFile,
   recoverRetiredFile,
-  renameAndSync,
   renameNoReplaceAndSync,
   syncDirectory,
   trashDirectoryRevision,
@@ -1087,9 +1086,13 @@ async function recoverStagedLinkMove(
       completedSourceRevision,
     },
   });
-  coordinator.ledger.complete(operation.operationId, result, [
-    ...revisions.values(),
-  ]);
+  await coordinator.completePublishedEntry(
+    operation,
+    result,
+    operation.observedAt,
+    [...revisions.values()],
+    completedSourceRevision,
+  );
   (retried ? report.retried : report.finalized).push(operation.operationId);
 }
 
@@ -1388,9 +1391,12 @@ async function recoverUndo(
     ...operation.payload,
     undoMove: { ...rawUndoMove, phase: "links_complete" },
   });
-  coordinator.ledger.complete(operation.operationId, result, [
-    ...revisions.values(),
-  ]);
+  await coordinator.completePublishedEntry(
+    operation,
+    result,
+    operation.observedAt,
+    [...revisions.values()],
+  );
   (retried ? report.retried : report.finalized).push(operation.operationId);
 }
 
@@ -1575,10 +1581,15 @@ async function recoverMove(
     entryState(destinationPath),
   ]);
   if (source.kind === "missing" && matchesIntended(destination, operation)) {
-    finalize(
-      coordinator,
+    await coordinator.completePublishedEntry(
       operation,
-      destination.kind === "file" ? destination.updatedAt : undefined,
+      {
+        ...resultFor(operation),
+        ...(destination.kind === "file"
+          ? { updatedAt: destination.updatedAt }
+          : {}),
+      },
+      operation.observedAt,
     );
     report.finalized.push(operation.operationId);
     return;
@@ -1606,12 +1617,15 @@ async function recoverMove(
       }
       throw error;
     }
-    finalize(
-      coordinator,
+    await coordinator.completePublishedEntry(
       operation,
-      source.kind === "file" || source.kind === "symlink"
-        ? source.updatedAt
-        : undefined,
+      {
+        ...resultFor(operation),
+        ...(source.kind === "file" || source.kind === "symlink"
+          ? { updatedAt: source.updatedAt }
+          : {}),
+      },
+      operation.observedAt,
     );
     report.retried.push(operation.operationId);
     return;
@@ -1694,7 +1708,13 @@ async function recoverDirectoryDuplicate(
     metadata.treeRevision,
   );
   if (destinationMatches) {
-    finalize(coordinator, operation);
+    await coordinator.completePublishedEntry(
+      operation,
+      resultFor(operation),
+      operation.observedAt,
+      [],
+      metadata.treeRevision,
+    );
     report.finalized.push(operation.operationId);
     return;
   }
@@ -2070,7 +2090,7 @@ async function recoverRestore(
   let phase = operation.payload.restorePhase;
   if (phase === "move_pending") {
     if (source.kind === "missing" && destinationMatches) {
-      await coordinator.completeRestoredEntry(
+      await coordinator.completePublishedEntry(
         operation,
         resultFor(operation),
         operation.observedAt,
@@ -2105,7 +2125,7 @@ async function recoverRestore(
       }
       throw error;
     }
-    await coordinator.completeRestoredEntry(
+    await coordinator.completePublishedEntry(
       operation,
       resultFor(operation),
       operation.observedAt,
@@ -2238,7 +2258,7 @@ async function recoverRestore(
     markRecoveryConflict(coordinator, operation, report);
     return;
   }
-  await coordinator.completeRestoredEntry(
+  await coordinator.completePublishedEntry(
     operation,
     resultFor(operation),
     operation.observedAt,
@@ -3195,14 +3215,12 @@ export async function recoverPendingChanges(
             await writeAtomicFile(paths.destination, paths.temp, bytes, {
               expectedRevision: operation.baseRevision,
             });
-          } else if (operation.kind === "upload") {
-            await commitAtomicTempNoReplace(paths.temp, paths.destination);
           } else {
-            await renameAndSync(paths.temp, paths.destination);
+            await commitAtomicTempNoReplace(paths.temp, paths.destination);
           }
         } catch (error) {
           if (
-            operation.kind === "upload" &&
+            !replacesContent &&
             (["EEXIST", "ENOENT"].includes(
               (error as NodeJS.ErrnoException).code ?? "",
             ) ||

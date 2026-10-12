@@ -129,6 +129,13 @@ export function registerMcpRoutes(
         size: bytes.byteLength,
         contentBase64: Buffer.from(bytes).toString("base64"),
       };
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "file_changed_during_read"
+      )
+        return reader.read(path, MAX_READ_BYTES);
+      throw error;
     } finally {
       await opened.close();
     }

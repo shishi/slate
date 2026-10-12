@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
 import { basename, extname, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -74,6 +74,7 @@ export type OpenedContent = Omit<RawRead, "bytes"> & {
 type OpenedFile = Omit<RawRead, "bytes"> & {
   absolute: string;
   handle: FileHandle;
+  status: Stats;
 };
 
 export function isExcludedVaultEntry(name: string): boolean {
@@ -154,8 +155,9 @@ async function revisionForHandle(handle: FileHandle): Promise<string> {
 
 async function readBytesForHandle(
   handle: FileHandle,
-  size: number,
+  status: Stats,
 ): Promise<Uint8Array<ArrayBuffer>> {
+  const size = status.size;
   const bytes = new Uint8Array(size);
   let position = 0;
   while (position < size) {
@@ -168,7 +170,23 @@ async function readBytesForHandle(
     if (bytesRead === 0) break;
     position += bytesRead;
   }
-  return position === size ? bytes : bytes.slice(0, position);
+  await assertFileUnchanged(handle, status);
+  if (position !== size) throw new Error("file_changed_during_read");
+  return bytes;
+}
+
+async function assertFileUnchanged(
+  handle: FileHandle,
+  before: Stats,
+): Promise<void> {
+  const after = await handle.stat();
+  // Replacing a path unlinks the opened inode without changing its bytes.
+  if (
+    before.size !== after.size ||
+    before.mtimeMs !== after.mtimeMs ||
+    (before.ctimeMs !== after.ctimeMs && before.nlink === after.nlink)
+  )
+    throw new Error("file_changed_during_read");
 }
 
 export class VaultReader {
@@ -310,8 +328,16 @@ export class VaultReader {
         updatedAt: link.updatedAt,
       };
     }
-    const file = await this.openFile(path, includeRevision);
+    const file = await this.openFile(path, false);
     try {
+      if (
+        includeRevision &&
+        (file.size > Math.min(this.maxReadBytes, maxReadBytes) ||
+          mediaKind(file.mediaType))
+      ) {
+        file.revision = await revisionForHandle(file.handle);
+        await assertFileUnchanged(file.handle, file.status);
+      }
       if (file.size > Math.min(this.maxReadBytes, maxReadBytes)) {
         return {
           kind: "binary",
@@ -331,9 +357,11 @@ export class VaultReader {
           mediaType: file.mediaType,
         };
       }
-      const decoded = decodeEditableText(
-        await readBytesForHandle(file.handle, file.size),
-      );
+      const bytes = await readBytesForHandle(file.handle, file.status);
+      file.revision = includeRevision
+        ? createHash("sha256").update(bytes).digest("hex")
+        : "";
+      const decoded = decodeEditableText(bytes);
       if (!decoded.editable) {
         return {
           kind: "binary",
@@ -363,14 +391,14 @@ export class VaultReader {
   }
 
   private async readRawUnlocked(path: string): Promise<RawRead> {
-    const file = await this.openFile(path);
+    const file = await this.openFile(path, false);
     try {
-      const bytes = await readBytesForHandle(file.handle, file.size);
+      const bytes = await readBytesForHandle(file.handle, file.status);
       return {
         bytes,
-        revision: file.revision,
+        revision: createHash("sha256").update(bytes).digest("hex"),
         updatedAt: file.updatedAt,
-        size: file.size,
+        size: bytes.byteLength,
         mediaType: file.mediaType,
       };
     } finally {
@@ -401,11 +429,29 @@ export class VaultReader {
           end: range?.[1],
           autoClose: false,
         });
-        source.once("end", () => source.destroy());
         source.once("close", () => {
           void close().catch(() => {});
         });
-        return Readable.toWeb(source) as unknown as ReadableStream;
+        const stream = Readable.toWeb(source) as unknown as ReadableStream;
+        const hash = range ? undefined : createHash("sha256");
+        return stream.pipeThrough(
+          new TransformStream({
+            transform(chunk, controller) {
+              hash?.update(chunk);
+              controller.enqueue(chunk);
+            },
+            async flush() {
+              try {
+                await assertFileUnchanged(file.handle, file.status);
+                if (hash && hash.digest("hex") !== file.revision)
+                  throw new Error("file_changed_during_read");
+              } finally {
+                source.destroy();
+                await close();
+              }
+            },
+          }),
+        );
       },
       close,
     };
@@ -421,10 +467,13 @@ export class VaultReader {
       handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
       const fileStatus = await handle.stat();
       if (!fileStatus.isFile()) throw new VaultError("vault_path_not_found");
+      const revision = includeRevision ? await revisionForHandle(handle) : "";
+      if (includeRevision) await assertFileUnchanged(handle, fileStatus);
       return {
         absolute,
         handle,
-        revision: includeRevision ? await revisionForHandle(handle) : "",
+        status: fileStatus,
+        revision,
         updatedAt: fileStatus.mtime.toISOString(),
         size: fileStatus.size,
         mediaType: mediaTypeFor(basename(absolute)),

@@ -45,6 +45,102 @@ function withTimeout<T>(promise: Promise<T>): Promise<T> {
 }
 
 describe("Vault watcher", () => {
+  test.each(["move", "duplicate", "snapshot"] as const)(
+    "keeps managed dates and Undo after watcher observes a %s",
+    async (kind) => {
+      const root = await mkdtemp(join(tmpdir(), "slate-watcher-published-"));
+      const vaultRoot = join(root, "vault");
+      const stateRoot = join(root, "state");
+      await mkdir(join(vaultRoot, "source"), { recursive: true });
+      await mkdir(stateRoot);
+      const original =
+        "---\ncreated_at: 2020-01-01\nupdated_at: 2020-01-02\n---\n# Original\n";
+      await writeFile(join(vaultRoot, "source/note.md"), original);
+      const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+      let observedTime = new Date("2026-10-03T01:02:03.000Z");
+      const coordinator = new ChangeCoordinator({
+        vaultRoot,
+        stateRoot,
+        ledger,
+        now: () => observedTime,
+      });
+      let enqueue!: (absolute: string) => void;
+      const backend = {
+        on: (event: string, listener: (absolute: string) => void) => {
+          if (event === "add") enqueue = listener;
+          return backend;
+        },
+        once: (event: string, listener: () => void) => {
+          if (event === "ready") queueMicrotask(listener);
+          return backend;
+        },
+        close: async () => {},
+      };
+      let watcher: VaultWatcher | undefined;
+      try {
+        watcher = await startVaultWatcher({
+          vaultRoot,
+          ledger,
+          revisionStore: coordinator.revisionStore,
+          watchFactory: () => backend,
+          onRevision: (record: RevisionRecord) =>
+            coordinator.normalizeExternalRevision(record),
+        } as unknown as VaultWatcherOptions);
+        const destinationPath = kind === "snapshot" ? "copy.md" : "copy";
+        const request = {
+          operationId: "publish",
+          sourcePath: "source",
+          destinationPath,
+          actor: "alice",
+          client: "test",
+        };
+        if (kind === "move") await coordinator.moveEntry(request);
+        else
+          await coordinator.duplicateEntry({
+            ...request,
+            ...(kind === "snapshot"
+              ? {
+                  snapshot: [
+                    {
+                      path: "",
+                      kind: "file" as const,
+                      contentBase64: Buffer.from(original).toString("base64"),
+                    },
+                  ],
+                }
+              : {}),
+          });
+        const path = kind === "snapshot" ? "copy.md" : "copy/note.md";
+        const published = await readFile(join(vaultRoot, path), "utf8");
+        observedTime = new Date("2026-10-03T01:03:03.000Z");
+        enqueue(join(vaultRoot, path));
+        await watcher.captureInitial();
+        expect(await readFile(join(vaultRoot, path), "utf8")).toBe(published);
+        expect(ledger.latestRevision(path)?.operationId).toBe("publish");
+        await coordinator.undoOperation({
+          operationId: "undo-publish",
+          targetOperationId: "publish",
+          actor: "alice",
+          client: "test",
+        });
+        if (kind === "move") {
+          enqueue(join(vaultRoot, "source/note.md"));
+          await watcher.captureInitial();
+          expect(
+            await readFile(join(vaultRoot, "source/note.md"), "utf8"),
+          ).toBe(original);
+          expect(ledger.latestRevision("source/note.md")?.operationId).toBe(
+            "undo-publish",
+          );
+        }
+      } finally {
+        await watcher?.close();
+        ledger.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("does not watch symlink targets and reconciles replacement with a regular file", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-watcher-symlink-"));
     const vaultRoot = join(root, "vault");

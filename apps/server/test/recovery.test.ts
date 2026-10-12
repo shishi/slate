@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readlink,
   rm,
@@ -1687,6 +1688,69 @@ describe("recoverPendingChanges", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test.each(["create_file", "upload", "duplicate"] as const)(
+    "preserves a destination claimed during %s recovery",
+    async (kind) => {
+      const root = await mkdtemp(
+        join(tmpdir(), "slate-recovery-publish-race-"),
+      );
+      const vaultRoot = join(root, "vault");
+      const stateRoot = join(root, "state");
+      await mkdir(vaultRoot);
+      await mkdir(stateRoot);
+      const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+      const coordinator = new ChangeCoordinator({
+        vaultRoot,
+        stateRoot,
+        ledger,
+      });
+      const tempPath = ".slate-tmp-racing-publication";
+      await writeFile(join(vaultRoot, tempPath), "SLATE NEW");
+      ledger.recordPending({
+        operationId: "racing-publication",
+        kind,
+        destinationPath: "new.html",
+        tempPath,
+        intendedRevision: revision("SLATE NEW"),
+        actor: "test",
+        client: "test",
+        observedAt,
+      });
+      const handle = await open(join(vaultRoot, tempPath));
+      const prototype = Object.getPrototypeOf(handle);
+      await handle.close();
+      const originalRead = prototype.read;
+      let claimed = false;
+      const read = spyOn(prototype, "read").mockImplementation(async function (
+        this: typeof handle,
+        ...args: unknown[]
+      ) {
+        const result = await originalRead.apply(this, args);
+        if (!claimed) {
+          claimed = true;
+          await writeFile(join(vaultRoot, "new.html"), "EXTERNAL ORIGINAL");
+        }
+        return result;
+      });
+      try {
+        expect((await recoverPendingChanges(coordinator)).conflicts).toEqual([
+          "racing-publication",
+        ]);
+        expect(claimed).toBe(true);
+        expect(await Bun.file(join(vaultRoot, "new.html")).text()).toBe(
+          "EXTERNAL ORIGINAL",
+        );
+        expect(await Bun.file(join(vaultRoot, tempPath)).text()).toBe(
+          "SLATE NEW",
+        );
+      } finally {
+        read.mockRestore();
+        ledger.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("conflicts a missing save destination but retries create, upload, and duplicate temps", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-recovery-missing-"));
@@ -3470,6 +3534,13 @@ describe("recoverPendingChanges", () => {
         expect(report.conflicts).toEqual(changed ? [operationId] : []);
         expect(report.retried).toEqual(changed ? [] : [operationId]);
         if (!changed) {
+          expect(ledger.latestRevision("moved/note.md")).toMatchObject({
+            operationId,
+            revision: revision("confirmed\n"),
+          });
+          expect(
+            await coordinator.revisionStore.has(revision("confirmed\n")),
+          ).toBe(true);
           const undoId = "recover-linked-directory-undo";
           const undoResult = {
             operationId: undoId,
@@ -3505,6 +3576,10 @@ describe("recoverPendingChanges", () => {
             undoId,
           ]);
           expect(ledger.getOperation(undoId)?.state).toBe("completed");
+          expect(ledger.latestRevision("source/note.md")).toMatchObject({
+            operationId: undoId,
+            revision: revision("confirmed\n"),
+          });
         }
         expect(await Bun.file(join(vaultRoot, "source/note.md")).text()).toBe(
           changed ? "external change\n" : "confirmed\n",
@@ -3617,6 +3692,15 @@ describe("recoverPendingChanges", () => {
           expect(await Bun.file(join(finishedPath, "note.md")).text()).toBe(
             "finished\n",
           );
+        if (kind !== "symlink") {
+          expect(ledger.latestRevision("finished copy/note.md")).toMatchObject({
+            operationId: "duplicate-directory-finished",
+            revision: revision("finished\n"),
+          });
+          expect(
+            await coordinator.revisionStore.has(revision("finished\n")),
+          ).toBe(true);
+        }
         expect(await Bun.file(outside).text()).toBe("outside survives\n");
       } finally {
         ledger.close();

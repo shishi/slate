@@ -675,6 +675,8 @@ function requestFingerprint(request: MutationRequest): string {
         ["sourcePath", "string", input.sourcePath],
         ["destinationPath", "string", input.destinationPath],
       );
+      if (input.snapshot)
+        fields.push(["snapshot", "string", JSON.stringify(input.snapshot)]);
       break;
     case "batch_duplicate":
       fields.push(["items", "string", JSON.stringify(input.items)]);
@@ -2702,6 +2704,7 @@ export class ChangeCoordinator {
       warnings: managed.warning ? [managed.warning] : [],
       observedAt,
       destination,
+      replaceExisting: false,
       requestFingerprint: fingerprint,
     });
   }
@@ -3472,7 +3475,13 @@ export class ChangeCoordinator {
         observedAt,
       });
     }
-    this.ledger.complete(input.operationId, result, [...revisions.values()]);
+    await this.completePublishedEntry(
+      input,
+      result,
+      observedAt,
+      [...revisions.values()],
+      completedSourceRevision,
+    );
     return result;
   }
 
@@ -3780,7 +3789,9 @@ export class ChangeCoordinator {
         observedAt,
       });
     }
-    this.ledger.complete(input.operationId, result, [...revisions.values()]);
+    await this.completePublishedEntry(input, result, observedAt, [
+      ...revisions.values(),
+    ]);
     return result;
   }
 
@@ -5605,6 +5616,7 @@ export class ChangeCoordinator {
       warnings,
       observedAt,
       destination,
+      replaceExisting: false,
       requestFingerprint: fingerprint,
       payload: { batchParentOperationId },
     });
@@ -5745,7 +5757,11 @@ export class ChangeCoordinator {
         batchDuplicate: { ...batch, version: 1, phase: "rollback_pending" },
       });
     }
-    this.ledger.complete(options.input.operationId, result);
+    await this.completePublishedEntry(
+      options.input,
+      result,
+      observedAt.toISOString(),
+    );
     if (confirmationStale) throw new ChangeError("confirmation_stale");
     return result;
   }
@@ -6317,27 +6333,38 @@ export class ChangeCoordinator {
       }
       return toChangeError(error);
     }
-    await this.completeRestoredEntry(input, result, observedAt);
+    await this.completePublishedEntry(input, result, observedAt);
     return result;
   }
 
-  async completeRestoredEntry(
+  async completePublishedEntry(
     input: AuditInput,
     result: ChangeResult,
     observedAt: string,
+    additionalRevisions: Array<
+      Omit<import("../storage/ledger").RevisionRecord, "operationId">
+    > = [],
+    expectedRevision = result.revision,
   ): Promise<void> {
-    if (!result.revision) throw new ChangeError("revision_conflict");
     const destination = await resolveVaultEntryPath(
       this.vaultRoot,
       result.path,
     );
     const status = await lstat(destination);
     const entries: Array<{ path: string; revision: string; file: boolean }> = [
-      { path: result.path, revision: result.revision, file: status.isFile() },
+      ...(expectedRevision
+        ? [
+            {
+              path: result.path,
+              revision: expectedRevision,
+              file: status.isFile(),
+            },
+          ]
+        : []),
     ];
     if (status.isDirectory()) {
       const snapshot = await directoryTreeSnapshot(destination, true);
-      if (snapshot.revision !== result.revision)
+      if (expectedRevision && snapshot.revision !== expectedRevision)
         throw new ChangeError("revision_conflict");
       for (const [path, kind, revision] of snapshot.entries) {
         if (revision)
@@ -6363,17 +6390,24 @@ export class ChangeCoordinator {
         await content.close();
       }
     }
-    this.ledger.complete(
-      input.operationId,
-      result,
-      entries.map(({ path, revision }) => ({
-        path,
-        revision,
-        actor: input.actor,
-        client: input.client,
-        observedAt,
-      })),
-    );
+    this.ledger.complete(input.operationId, result, [
+      ...new Map([
+        ...entries.map(
+          ({ path, revision }) =>
+            [
+              path,
+              {
+                path,
+                revision,
+                actor: input.actor,
+                client: input.client,
+                observedAt,
+              },
+            ] as const,
+        ),
+        ...additionalRevisions.map((record) => [record.path, record] as const),
+      ]).values(),
+    ]);
   }
 
   private async prepareTrashRestore(input: RestoreTrashInput): Promise<{
@@ -6560,7 +6594,7 @@ export class ChangeCoordinator {
       }
       return toChangeError(error);
     }
-    await this.completeRestoredEntry(
+    await this.completePublishedEntry(
       options.input,
       options.result,
       this.now().toISOString(),
