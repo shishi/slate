@@ -141,6 +141,7 @@ import {
   type SourceNavigation,
 } from "./features/workspace/source-editor";
 import { sourceLanguageForPath } from "./features/workspace/source-language";
+import { TabMenu } from "./features/workspace/tab-menu";
 import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
 import { VaultSearch } from "./features/workspace/vault-search";
 import {
@@ -952,6 +953,14 @@ export function App({
   const operationSubmittingRef = useRef(false);
   const copyReservationsRef = useRef(new Set<string>());
   const draggedWorkspaceTabRef = useRef<string | null>(null);
+  const [tabMenu, setTabMenu] = useState<{
+    path: string;
+    position: { x: number; y: number };
+  } | null>(null);
+  const tabMenuTriggerRef = useRef<HTMLElement | null>(null);
+  const tabMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const closingTabsRef = useRef(false);
+  const [closingTabs, setClosingTabs] = useState(false);
   const panelResizeRef = useRef<{
     panel: WorkspacePanel;
     startX: number;
@@ -4335,28 +4344,43 @@ export function App({
     },
     [api, ensureAssetDirectory, refreshTree],
   );
-  const closeOpenTab = useCallback(
-    async (path: string) => {
-      if (workspace.tabs.some((tab) => tab.path === path && tab.pinned)) {
-        setNotice(ja.app.unpinBeforeClose);
+  const closeOpenTabs = useCallback(
+    async (paths: string[]) => {
+      if (
+        closingTabsRef.current ||
+        fileLoading ||
+        deletedRecoveryBusy ||
+        attachmentBusyRef.current > 0
+      ) {
+        setNotice(ja.app.closePending);
         return;
       }
-      const nextWorkspace = closeWorkspacePath(workspace, path);
-      if (workspace.activePath !== path) {
-        setWorkspace(nextWorkspace);
+      const removeTabs = (current: typeof workspace) =>
+        paths.reduce(closeWorkspacePath, current);
+      const nextWorkspace = removeTabs(workspaceRef.current);
+      if (nextWorkspace.tabs.length === workspaceRef.current.tabs.length)
+        return;
+      const current = currentDocumentRef.current;
+      if (
+        !current ||
+        nextWorkspace.tabs.some((tab) => tab.path === current.path)
+      ) {
+        setWorkspace(removeTabs);
         return;
       }
-      if (nextWorkspace.activePath) {
-        if (await openFile(nextWorkspace.activePath)) {
-          setWorkspace((current) => closeWorkspacePath(current, path));
+      closingTabsRef.current = true;
+      setClosingTabs(true);
+      try {
+        if (nextWorkspace.activePath) {
+          if (await openFile(nextWorkspace.activePath))
+            setWorkspace(removeTabs);
+          return;
         }
-        return;
-      }
-      if (document?.path === path) {
         if (autosave.status === "error" || autosave.status === "conflict") {
           setNotice(ja.app.closePending);
           return;
         }
+        const request = selectionRequestRef.current;
         let flushed: Awaited<ReturnType<typeof autosave.flush>>;
         try {
           await sync?.flushDrafts();
@@ -4365,18 +4389,141 @@ export function App({
           setNotice(ja.app.closeSaveFailed);
           return;
         }
+        if (
+          request !== selectionRequestRef.current ||
+          currentDocumentRef.current?.sessionId !== current.sessionId
+        )
+          return;
         if (flushed.status === "error" || flushed.status === "conflict") {
           setNotice(ja.app.closeSaveFailed);
           return;
         }
+        if (
+          removeTabs(workspaceRef.current).tabs.some(
+            (tab) => tab.path === current.path,
+          )
+        )
+          return;
         documentGenerationRef.current += 1;
+        selectionRequestRef.current += 1;
         currentDocumentRef.current = null;
         setDocument(null);
+        setWorkspace(removeTabs);
+      } finally {
+        closingTabsRef.current = false;
+        setClosingTabs(false);
       }
-      setWorkspace(nextWorkspace);
     },
-    [autosave, document?.path, openFile, sync, workspace],
+    [autosave, deletedRecoveryBusy, fileLoading, openFile, sync],
   );
+  const closeOpenTab = useCallback(
+    async (path: string) => {
+      if (
+        workspaceRef.current.tabs.some((tab) => tab.path === path && tab.pinned)
+      ) {
+        setNotice(ja.app.unpinBeforeClose);
+        return;
+      }
+      await closeOpenTabs([path]);
+    },
+    [closeOpenTabs],
+  );
+  const getTabCommands = (path: string): WorkspaceCommand[] => {
+    const index = workspace.tabs.findIndex((tab) => tab.path === path);
+    const tab = workspace.tabs[index];
+    const groups = [
+      {
+        id: "close-tab",
+        label: ja.common.close,
+        searchText: "close tab file",
+        matches: (candidate: string, _index: number) => candidate === path,
+      },
+      {
+        id: "close-other-tabs",
+        label: ja.app.closeOtherTabs,
+        searchText: "close other tabs",
+        matches: (candidate: string, _index: number) => candidate !== path,
+      },
+      {
+        id: "close-right-tabs",
+        label: ja.app.closeRightTabs,
+        searchText: "close right tabs",
+        matches: (_candidate: string, candidateIndex: number) =>
+          candidateIndex > index,
+      },
+      {
+        id: "close-left-tabs",
+        label: ja.app.closeLeftTabs,
+        searchText: "close left tabs",
+        matches: (_candidate: string, candidateIndex: number) =>
+          candidateIndex < index,
+      },
+      {
+        id: "close-all-tabs",
+        label: ja.app.closeAllTabs,
+        searchText: "close all tabs",
+        matches: (_candidate: string, _index: number) => true,
+      },
+    ];
+    return [
+      ...groups.map(({ matches, ...command }) => {
+        const paths = workspace.tabs
+          .filter(
+            (candidate, index) =>
+              !candidate.pinned && matches(candidate.path, index),
+          )
+          .map((candidate) => candidate.path);
+        return {
+          ...command,
+          detail: path,
+          disabled: !tab || closingTabs || fileLoading || paths.length === 0,
+          run: () => {
+            void closeOpenTabs(paths);
+          },
+        };
+      }),
+      {
+        id: "toggle-pin",
+        label: tab?.pinned ? ja.app.unpin : ja.app.pin,
+        detail: path,
+        searchText: tab?.pinned ? "unpin tab" : "pin tab",
+        disabled: !tab || closingTabs || fileLoading,
+        run: () => setWorkspace((current) => toggleWorkspacePin(current, path)),
+      },
+    ];
+  };
+  const tabCommands = getTabCommands(
+    document?.path ?? workspace.activePath ?? "",
+  ).map((command) => ({
+    ...command,
+    label:
+      command.id === "close-tab"
+        ? ja.app.closeTab
+        : command.id === "toggle-pin"
+          ? activeWorkspaceTab?.pinned
+            ? ja.app.unpinTab
+            : ja.app.pinTab
+          : command.label,
+    detail: command.id === "close-tab" ? "Alt+Shift+W" : command.detail,
+  }));
+  const openTabMenu = (
+    path: string,
+    trigger: HTMLElement,
+    x: number,
+    y: number,
+  ) => {
+    tabMenuTriggerRef.current = trigger;
+    setTabMenu({ path, position: { x, y } });
+  };
+  const closeTabMenu = useCallback((restoreFocus = false) => {
+    setTabMenu(null);
+    if (restoreFocus)
+      requestAnimationFrame(() => {
+        const trigger = tabMenuTriggerRef.current;
+        if (trigger?.isConnected) trigger.focus();
+        else tabMenuButtonRef.current?.focus();
+      });
+  }, []);
   const openSwitcher = useCallback((mode: SwitcherMode) => {
     switcherTriggerRef.current =
       globalThis.document.activeElement instanceof HTMLElement
@@ -4557,19 +4704,7 @@ export function App({
       searchText: "split view source preview",
       disabled: !safePreviewAvailable || compactViewport,
     },
-    {
-      id: "close-tab",
-      label: ja.app.closeTab,
-      detail: "Alt+Shift+W",
-      searchText: "close tab file",
-      disabled: !document,
-    },
-    {
-      id: "toggle-pin",
-      label: activeWorkspaceTab?.pinned ? ja.app.unpinTab : ja.app.pinTab,
-      searchText: activeWorkspaceTab?.pinned ? "unpin tab" : "pin tab",
-      disabled: !document,
-    },
+    ...tabCommands,
     {
       id: "toggle-explorer",
       label: compactViewport
@@ -4758,6 +4893,7 @@ export function App({
       return;
     }
     const delegated = [
+      ...tabCommands,
       ...editorCommands,
       ...fileCommands,
       ...viewerCommands,
@@ -4887,16 +5023,6 @@ export function App({
       case "split-view":
         closeSwitcher();
         chooseDocumentViewMode("split");
-        return;
-      case "close-tab":
-        closeSwitcher();
-        if (document) void closeOpenTab(document.path);
-        return;
-      case "toggle-pin":
-        closeSwitcher();
-        if (document) {
-          setWorkspace((current) => toggleWorkspacePin(current, document.path));
-        }
         return;
       case "toggle-explorer":
         closeSwitcher();
@@ -5959,6 +6085,32 @@ export function App({
                         aria-selected={workspace.activePath === tab.path}
                         draggable
                         onClick={() => void openFile(tab.path)}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          openTabMenu(
+                            tab.path,
+                            event.currentTarget,
+                            event.clientX,
+                            event.clientY,
+                          );
+                        }}
+                        onKeyDown={(event) => {
+                          if (
+                            event.key !== "ContextMenu" &&
+                            !(event.shiftKey && event.key === "F10")
+                          )
+                            return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          const bounds =
+                            event.currentTarget.getBoundingClientRect();
+                          openTabMenu(
+                            tab.path,
+                            event.currentTarget,
+                            bounds.left,
+                            bounds.bottom,
+                          );
+                        }}
                         onMouseDown={(event) => {
                           if (event.button === 1) event.preventDefault();
                         }}
@@ -5979,6 +6131,7 @@ export function App({
                           }
                         }}
                         onDragStart={() => {
+                          setTabMenu(null);
                           draggedWorkspaceTabRef.current = tab.path;
                         }}
                         onDrop={(event) => {
@@ -6001,24 +6154,15 @@ export function App({
                       >
                         {label}
                       </button>
-                      <button
-                        aria-label={
-                          tab.pinned
-                            ? ja.app.unpinFile(label)
-                            : ja.app.pinFile(label)
-                        }
-                        aria-pressed={tab.pinned}
-                        onClick={() =>
-                          setWorkspace((current) =>
-                            toggleWorkspacePin(current, tab.path),
-                          )
-                        }
-                        title={tab.pinned ? ja.app.unpin : ja.app.pinHelp}
-                        type="button"
-                      >
-                        <Icon name="pin" />
-                        {tab.pinned ? <span>{ja.app.pinned}</span> : null}
-                      </button>
+                      {tab.pinned ? (
+                        <span
+                          className="workspace-tab-pin"
+                          title={ja.app.pinHelp}
+                        >
+                          <Icon name="pin" />
+                          <span>{ja.app.pinned}</span>
+                        </span>
+                      ) : null}
                       <button
                         aria-label={ja.app.closeFile(label)}
                         disabled={tab.pinned}
@@ -6056,6 +6200,36 @@ export function App({
                     ))}
                   </select>
                 </label>
+              ) : null}
+              <button
+                ref={tabMenuButtonRef}
+                aria-label={ja.app.tabMenu}
+                title={ja.app.tabMenu}
+                aria-haspopup="menu"
+                aria-expanded={tabMenu !== null}
+                className="icon-button tab-menu-trigger"
+                type="button"
+                disabled={!workspace.activePath}
+                onClick={(event) => {
+                  if (!workspace.activePath) return;
+                  const bounds = event.currentTarget.getBoundingClientRect();
+                  openTabMenu(
+                    workspace.activePath,
+                    event.currentTarget,
+                    bounds.left,
+                    bounds.bottom,
+                  );
+                }}
+              >
+                <Icon name="more" />
+              </button>
+              {tabMenu ? (
+                <TabMenu
+                  path={tabMenu.path}
+                  position={tabMenu.position}
+                  commands={getTabCommands(tabMenu.path)}
+                  onClose={closeTabMenu}
+                />
               ) : null}
             </section>
           ) : null}

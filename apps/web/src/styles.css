@@ -793,12 +793,15 @@ select {
 }
 
 .workspace-tabs {
+  display: flex;
+  align-items: center;
   border-block-end: 1px solid var(--border);
   background: var(--surface);
 }
 
 .workspace-tabs [role="tablist"] {
   display: flex;
+  flex: 1;
   min-inline-size: 0;
   overflow-x: auto;
 }
@@ -857,18 +860,14 @@ select {
   background: var(--background);
   color: var(--text);
 }
-.workspace-tab > button[aria-pressed] {
+.workspace-tab-pin {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 3px;
   flex-shrink: 0;
-}
-.workspace-tab > button[aria-pressed="false"] .ui-icon {
-  transform: rotate(45deg);
-}
-.workspace-tab > button[aria-pressed="true"] {
-  inline-size: auto;
+  border-radius: 5px;
+  padding: 4px;
   color: var(--accent);
   background: var(--selected);
   font-size: 11px;
@@ -884,6 +883,25 @@ select {
 
 .mobile-recent-files {
   display: none;
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.tab-menu-trigger {
+  flex: none;
+  margin: 4px;
+}
+.tab-actions-menu {
+  max-inline-size: calc(100vw - 16px);
+  max-block-size: calc(100dvh - 16px);
+  overflow-y: auto;
+}
+.tab-actions-path {
+  display: block;
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .editor-toolbar {

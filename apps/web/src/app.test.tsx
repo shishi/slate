@@ -978,10 +978,9 @@ describe("App", () => {
         "true",
       ),
     );
-    fireEvent.click(screen.getByRole("button", { name: "note.md を固定" }));
-    expect(
-      screen.getByRole("button", { name: "note.md の固定を解除" }),
-    ).toHaveTextContent("固定中");
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "note.md" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "固定" }));
+    expect(screen.getByText("固定中", { exact: true })).toBeVisible();
     const dayTab = screen.getByRole("tab", { name: "day.md" });
     const noteTab = screen.getByRole("tab", { name: "note.md" });
     fireEvent.dragStart(dayTab);
@@ -994,8 +993,8 @@ describe("App", () => {
         .map((tab) => tab.textContent),
     ).toEqual(["day.md", "note.md"]);
     expect(
-      screen.getByRole("button", { name: "note.md の固定を解除" }),
-    ).toHaveAttribute("aria-pressed", "true");
+      screen.getByRole("button", { name: "note.md を閉じる" }),
+    ).toBeDisabled();
     expect(
       within(screen.getByLabelText("最近開いたファイル"))
         .getAllByRole("option")
@@ -1163,6 +1162,139 @@ describe("App", () => {
     );
   });
 
+  test("closes other, right, left and all tabs from the tab menu while preserving locked tabs", async () => {
+    const paths = ["a.md", "b.md", "c.md", "d.md", "e.md"];
+    render(
+      <App
+        api={createApi({
+          getTree: async () => ({
+            entries: paths.map((path) => ({
+              path,
+              type: "file" as const,
+              hidden: false,
+              size: 4,
+            })),
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    for (const path of paths) {
+      fireEvent.click(screen.getByRole("treeitem", { name: path }));
+      await settleEffects();
+    }
+    const menu = (path: string) =>
+      fireEvent.contextMenu(screen.getByRole("tab", { name: path }));
+    const tabs = () =>
+      within(screen.getByRole("tablist", { name: "開いているファイル" }))
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent);
+    menu("b.md");
+    fireEvent.click(screen.getByRole("menuitem", { name: "固定" }));
+    fireEvent.click(screen.getByText("固定中", { exact: true }));
+    expect(
+      screen.getByRole("button", { name: "b.md を閉じる" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("tab", { name: "e.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    menu("c.md");
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "右側のタブを閉じる" }),
+    );
+    await waitFor(() => expect(tabs()).toEqual(["a.md", "b.md", "c.md"]));
+    expect(screen.getByRole("tab", { name: "c.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    for (const path of ["d.md", "e.md"]) {
+      fireEvent.click(screen.getByRole("treeitem", { name: path }));
+      await settleEffects();
+    }
+    menu("c.md");
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "左側のタブを閉じる" }),
+    );
+    await waitFor(() =>
+      expect(tabs()).toEqual(["b.md", "c.md", "d.md", "e.md"]),
+    );
+    expect(screen.getByRole("tab", { name: "e.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    menu("d.md");
+    fireEvent.click(screen.getByRole("menuitem", { name: "他のタブを閉じる" }));
+    await waitFor(() => expect(tabs()).toEqual(["b.md", "d.md"]));
+    menu("d.md");
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "すべてのタブを閉じる" }),
+    );
+    await waitFor(() => expect(tabs()).toEqual(["b.md"]));
+    menu("b.md");
+    expect(
+      screen.getByRole("menuitem", { name: "すべてのタブを閉じる" }),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "固定を解除" }));
+    fireEvent.click(screen.getByRole("button", { name: "タブの操作" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "すべてのタブを閉じる" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("tablist", { name: "開いているファイル" }),
+      ).toBeNull(),
+    );
+    expect(
+      screen.queryByRole("textbox", { name: "本文エディター" }),
+    ).toBeNull();
+  });
+
+  test("keeps all tabs and the edited draft when bulk closing cannot save", async () => {
+    const saveText = vi.fn(async () => {
+      throw new Error("save failed");
+    });
+    render(<App api={createApi({ saveText })} />);
+    await settleEffects();
+    for (const name of ["note.md", "day.md"]) {
+      fireEvent.click(screen.getByRole("treeitem", { name }));
+      await settleEffects();
+    }
+    const editor = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!editor) throw new Error("EditorView missing");
+    act(() =>
+      editor.dispatch({
+        changes: {
+          from: 0,
+          to: editor.state.doc.length,
+          insert: "keep this draft",
+        },
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "コマンドパレット" }));
+    const palette = screen.getByRole("dialog", { name: "コマンドパレット" });
+    fireEvent.change(within(palette).getByRole("combobox"), {
+      target: { value: "すべてのタブを閉じる" },
+    });
+    fireEvent.click(
+      within(palette).getByRole("option", { name: /すべてのタブを閉じる/ }),
+    );
+    await waitFor(() => expect(saveText).toHaveBeenCalled());
+    await settleEffects();
+    expect(
+      within(
+        screen.getByRole("tablist", { name: "開いているファイル" }),
+      ).getAllByRole("tab"),
+    ).toHaveLength(2);
+    expect(screen.getByRole("tab", { name: "day.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(editor.state.doc.toString()).toBe("keep this draft");
+  });
+
   test("closes the active tab only after selecting or saving its neighbor", async () => {
     render(<App api={createApi()} />);
     await settleEffects();
@@ -1209,16 +1341,16 @@ describe("App", () => {
       "aria-selected",
       "true",
     );
-    fireEvent.click(screen.getByRole("button", { name: "day.md を固定" }));
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "day.md" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "固定" }));
     fireEvent(
       screen.getByRole("tab", { name: "day.md" }),
       new MouseEvent("auxclick", { bubbles: true, button: 1 }),
     );
     await settleEffects();
     expect(screen.getByRole("tab", { name: "day.md" })).toBeVisible();
-    fireEvent.click(
-      screen.getByRole("button", { name: "day.md の固定を解除" }),
-    );
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "day.md" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "固定を解除" }));
     fireEvent(
       screen.getByRole("tab", { name: "day.md" }),
       new MouseEvent("auxclick", { bubbles: true, button: 2 }),

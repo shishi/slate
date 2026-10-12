@@ -1,5 +1,114 @@
 import { expect, type Page, test } from "@playwright/test";
 
+test("closes tab groups and toggles locks through the desktop and mobile tab menu", async ({
+  page,
+}) => {
+  const paths = [
+    "tabs-a.md",
+    "tabs-b.md",
+    "tabs-c.md",
+    "tabs-d.md",
+    "tabs-e.md",
+  ];
+  for (const path of paths) {
+    const created = await page.request.post("/api/v1/operations/create-file", {
+      data: {
+        operationId: crypto.randomUUID(),
+        actor: "e2e",
+        client: "playwright",
+        path,
+        content: "initial",
+      },
+    });
+    expect(created.ok()).toBe(true);
+  }
+  await page.goto("/");
+  for (const path of paths) {
+    await page.getByRole("treeitem", { name: path, exact: true }).click();
+    await expect(
+      page.getByRole("tab", { name: path, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+  }
+  const tabs = page
+    .getByRole("tablist", { name: "開いているファイル" })
+    .getByRole("tab");
+  const pinned = page.getByRole("tab", { name: "tabs-b.md", exact: true });
+  await pinned.focus();
+  await pinned.press("Shift+F10");
+  await page.getByRole("menuitem", { name: "固定", exact: true }).click();
+  await page.getByText("固定中", { exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "tabs-b.md を閉じる" }),
+  ).toBeDisabled();
+  await page
+    .getByRole("tab", { name: "tabs-c.md", exact: true })
+    .click({ button: "right" });
+  await page.getByRole("menuitem", { name: "右側のタブを閉じる" }).click();
+  await expect(tabs).toHaveText(paths.slice(0, 3));
+  for (const path of paths.slice(3)) {
+    await page.getByRole("treeitem", { name: path, exact: true }).click();
+    await expect(
+      page.getByRole("tab", { name: path, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+  }
+  await page
+    .getByRole("tab", { name: "tabs-c.md", exact: true })
+    .click({ button: "right" });
+  await page.getByRole("menuitem", { name: "左側のタブを閉じる" }).click();
+  await expect(tabs).toHaveText(paths.slice(1));
+  await page
+    .getByRole("tab", { name: "tabs-d.md", exact: true })
+    .click({ button: "right" });
+  await page.getByRole("menuitem", { name: "他のタブを閉じる" }).click();
+  await expect(tabs).toHaveText(["tabs-b.md", "tabs-d.md"]);
+  await page
+    .getByRole("textbox", { name: "本文エディター" })
+    .fill("draft survives closing");
+  await page
+    .getByRole("button", { name: "コマンドパレット", exact: true })
+    .click();
+  const palette = page.getByRole("dialog", {
+    name: "コマンドパレット",
+    exact: true,
+  });
+  await palette.getByRole("combobox").fill("すべてのタブを閉じる");
+  await palette.getByRole("option", { name: /すべてのタブを閉じる/ }).click();
+  await expect(tabs).toHaveText(["tabs-b.md"]);
+  await expect
+    .poll(
+      async () =>
+        (await (await page.request.get("/api/v1/files?path=tabs-d.md")).json())
+          .content,
+    )
+    .toContain("draft survives closing");
+  await page.reload();
+  await expect(tabs).toHaveText(["tabs-b.md"]);
+  await expect(
+    page.getByRole("button", { name: "tabs-b.md を閉じる" }),
+  ).toBeDisabled();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const trigger = page.getByRole("button", { name: "タブの操作", exact: true });
+  await trigger.click();
+  await page.getByRole("menuitem", { name: "固定を解除", exact: true }).click();
+  await trigger.click();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await page.getByRole("menuitem", { name: "すべてのタブを閉じる" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          JSON.parse(localStorage.getItem("slate.workspace.v1") ?? "{}").tabs,
+      ),
+    )
+    .toEqual([]);
+  await page.reload();
+  await expect(
+    page.getByRole("textbox", { name: "本文エディター" }),
+  ).toHaveCount(0);
+});
+
 test("coordinates editing ownership and handoff between same-origin tabs", async ({
   page,
   context,
@@ -160,10 +269,9 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
   await page.goto("/");
   await page.getByRole("treeitem", { name: "note.md", exact: true }).click();
   await page.getByRole("treeitem", { name: "preview.md", exact: true }).click();
-  await page.getByRole("button", { name: "note.md を固定" }).click();
-  await expect(
-    page.getByRole("button", { name: "note.md の固定を解除" }),
-  ).toHaveText("固定中");
+  await page.getByRole("tab", { name: "note.md" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "固定", exact: true }).click();
+  await expect(page.getByText("固定中", { exact: true })).toBeVisible();
   await page
     .locator(".workspace-tabs")
     .screenshot({ path: "/tmp/slate-pinned-tabs.png" });
@@ -288,16 +396,17 @@ test("persists tabs, pane widths, view mode, and mobile recency", async ({
     page.getByRole("button", { name: "右ペインを展開" }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "note.md の固定を解除" }),
-  ).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: "note.md の固定を解除" }).click();
+    page.getByRole("button", { name: "note.md を閉じる" }),
+  ).toBeDisabled();
+  await page.getByRole("tab", { name: "note.md" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "固定を解除", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "note.md を固定" }),
-  ).toHaveAttribute("aria-pressed", "false");
+    page.getByRole("button", { name: "note.md を閉じる" }),
+  ).toBeEnabled();
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "note.md を固定" }),
-  ).toHaveAttribute("aria-pressed", "false");
+    page.getByRole("button", { name: "note.md を閉じる" }),
+  ).toBeEnabled();
 
   await page.setViewportSize({ width: 390, height: 844 });
   const recent = page.getByRole("combobox", { name: "最近開いたファイル" });

@@ -125,14 +125,16 @@ test("pinned tabs and read-only Trash content", async ({
   }
   await page.getByRole("treeitem", { name: path, exact: true }).click();
   await page
-    .getByRole("button", { name: `${path} を固定`, exact: true })
-    .click();
+    .getByRole("tab", { name: path, exact: true })
+    .click({ button: "right" });
+  await page.getByRole("menuitem", { name: "固定", exact: true }).click();
   await expect(
     page.getByRole("button", { name: `${path} を閉じる`, exact: true }),
   ).toBeDisabled();
   await page
-    .getByRole("button", { name: `${path} の固定を解除`, exact: true })
-    .click();
+    .getByRole("tab", { name: path, exact: true })
+    .click({ button: "right" });
+  await page.getByRole("menuitem", { name: "固定を解除", exact: true }).click();
   await expect(
     page.getByRole("button", { name: `${path} を閉じる`, exact: true }),
   ).toBeEnabled();

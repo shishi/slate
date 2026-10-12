@@ -23,6 +23,7 @@ const paths = {
   rightPanel: "M3 4h18v16H3ZM15 4v16",
   pin: "m9 3 6 0-1 7 4 3v2H6v-2l4-3ZM12 15v6",
   close: "m6 6 12 12M6 18 18 6",
+  more: "M5 12h.01M12 12h.01M19 12h.01",
   outline: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
   history: "M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3 2",
   properties: "M4 5h16M4 12h16M4 19h16M8 3v4M16 10v4M10 17v4",

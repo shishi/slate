@@ -51,7 +51,12 @@ export function rankSwitcherItems(
       const searchable = normalized(
         `${item.label} ${item.detail ?? ""} ${item.searchText ?? ""}`,
       );
-      let score = 0;
+      // Prefer a command phrase over words scattered across another command.
+      let score =
+        terms.length > 1 &&
+        normalized(item.searchText ?? "").startsWith(terms.join(" "))
+          ? -250
+          : 0;
       for (const term of terms) {
         if (label.startsWith(term)) {
           score -= 1_000;
