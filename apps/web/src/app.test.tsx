@@ -9085,7 +9085,9 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
-    fireEvent.click(screen.getByRole("button", { name: "notes/day.md" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "notes/day.md" }),
+    );
 
     await waitFor(() => expect(readFile).toHaveBeenCalledWith("notes/day.md"));
     await waitFor(() =>

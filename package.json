@@ -11,20 +11,20 @@
     "backup": "bun apps/server/src/backup-cli.ts backup",
     "restore": "bun apps/server/src/backup-cli.ts restore",
     "dev": "bun --filter '*' dev",
-    "test": "bun test ./shared ./apps/server/test ./e2e/outage-marker.test.ts ./e2e/global-setup.test.ts ./tests/runtime-contract.test.ts ./tests/chatgpt-plugin.test.ts && node node_modules/vitest/vitest.mjs run --config apps/web/vite.config.ts",
+    "test": "bun test ./shared ./apps/server/test ./e2e/outage-marker.test.ts ./e2e/global-setup.test.ts ./tests/runtime-contract.test.ts ./tests/chatgpt-plugin.test.ts && JSC_useFTLJIT=false bun --bun vitest run --config apps/web/vite.config.ts",
     "test:e2e": "playwright test --project=chromium",
     "test:e2e:edge": "playwright test --project=edge",
     "test:e2e:android": "playwright test --project=android-chrome",
     "test:e2e:android:emulated": "playwright test --project=android-chrome-emulated",
     "test:e2e:webkit": "playwright test --project=webkit",
-    "test:e2e:webkit:container": "bash e2e/webkit-container.sh",
-    "test:e2e:iphone": "bash e2e/webkit-container.sh --project=iphone-safari-emulated",
-    "test:e2e:ipad": "bash e2e/webkit-container.sh --project=ipad-safari-emulated",
-    "test:e2e:release": "bun run test:e2e && bun run test:e2e:edge && bun run test:e2e:android:emulated && bun run test:e2e:iphone && bun run test:e2e:ipad && bun run test:e2e:webkit:container",
+    "test:e2e:iphone": "playwright test --project=iphone-safari-emulated",
+    "test:e2e:ipad": "playwright test --project=ipad-safari-emulated",
+    "test:e2e:release": "bun run test:e2e && bun run test:e2e:edge && bun run test:e2e:android:emulated && bun run test:e2e:iphone && bun run test:e2e:ipad && bun run test:e2e:webkit",
     "typecheck": "tsc -b",
     "lint": "biome check .",
     "build": "bun run generate:api && bun --filter '*' build",
-    "generate:api": "bun apps/server/scripts/write-openapi.ts && bun --bun orval --config orval.config.ts"
+    "generate:api": "bun apps/server/scripts/write-openapi.ts && bun --bun orval --config orval.config.ts",
+    "dev:run": "bun --watch apps/server/src/html-run-server.ts"
   },
   "dependencies": {
     "@codemirror/merge": "6.12.1",
@@ -56,5 +56,6 @@
     "typescript": "7.0.2",
     "vite": "8.2.2",
     "vitest": "4.1.11"
-  }
+  },
+  "type": "module"
 }

@@ -11,19 +11,18 @@ Markdown、HTML、UTF-8 テキスト、画像、PDF、音声、動画を通常�
 
 一つのサーバーで扱う Vault は一つです。認証機能はないため、信頼できるネットワーク内で利用します。
 
-コンテナーで起動する場合は、[Docker Compose の起動手順](docs/server-operations.md#oci-コンテナー)を使います。
-`compose.yaml` で Main と HTML 実行用の Run を起動し、保存データは `data/` 配下に保持します。
+開発・検証は Nix 環境を標準とします。コンテナーは配備・実行に使う代替手段です。
 
-## ローカルで起動する
+## Nix で開発する
 
-Bun 1.3.13 と、Linux では GNU coreutils 9.5 以上が必要です。
-Nix を使う場合は、リポジトリールートで開発環境を起動します。
+Nix を用意し、リポジトリールートで開発環境を起動します。
+Bun 1.3.13、GNU coreutils 9.5 以上、検証ツールとブラウザーは flake で固定したものを使います。
 
 ```sh
 nix develop
 ```
 
-Nix の利用有無にかかわらず、リポジトリールートで依存パッケージと設定ファイルを用意します。
+Nix シェル内で、リポジトリールートから JavaScript の依存パッケージと設定ファイルを用意します。
 
 ```sh
 bun install --frozen-lockfile
@@ -38,6 +37,10 @@ bun run dev
 ```
 
 ブラウザーで `http://localhost:5173` を開きます。
+HTML 実行用の Run とブラウザー検証の起動は[開発ガイド](docs/development.md)を参照してください。
+
+ビルド済みアプリを Nix 環境で実行する手順は[運用ガイド](docs/server-operations.md#ビルド済みサーバーの起動)にあります。
+コンテナーを選ぶ場合は、同ガイドの[Docker Compose 手順](docs/server-operations.md#oci-コンテナー)を使います。
 
 ## ドキュメント
 

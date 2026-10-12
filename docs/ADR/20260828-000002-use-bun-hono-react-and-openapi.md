@@ -31,6 +31,7 @@ Slate はローカルサーバー、SPA、テスト、ビルドを 1 つの Type
 
 **採用案（Chosen option）**: 「Bun、Hono、React、OpenAPI、Orval を組み合わせる」を採用します。
 
+開発ツールとブラウザーテストの JavaScript 実行も Bun に統一し、Node.js ランタイムを追加で要求しません。
 Hono のルート定義から OpenAPI 3.1 を生成します。
 Orval は同じ文書からブラウザークライアントを生成します。
 

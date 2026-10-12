@@ -55,14 +55,22 @@ Slate の読み取りは保存処理と順序を調整し、退避途中の状�
 
 ## ビルド済みサーバーの起動
 
-依存パッケージを導入し、上の環境変数を設定してから、ビルドして起動します。
+標準は Nix が提供する実行環境での起動です。上の環境変数を設定し、依存を導入してビルドします。
 
 ```sh
-bun run build
+nix develop -c bun install --frozen-lockfile
+nix develop -c bun run build
 ```
 
 ```sh
-SLATE_WEB_ROOT="$PWD/apps/web/dist" SLATE_ALLOWED_ORIGIN=http://127.0.0.1:8787 bun apps/server/dist/index.js
+SLATE_WEB_ROOT="$PWD/apps/web/dist" SLATE_ALLOWED_ORIGIN=http://127.0.0.1:8787 SLATE_RUN_ORIGIN=http://127.0.0.1:8789 nix develop -c bun apps/server/dist/index.js
+```
+
+ブラウザーで `http://127.0.0.1:8787` を開きます。
+HTML 実行を使う場合は、別のターミナルまたは別サービスで Run を起動します。
+
+```sh
+HOST=127.0.0.1 PORT=8789 SLATE_MAIN_ORIGIN=http://127.0.0.1:8787 nix develop -c bun apps/server/dist/html-run-server.js
 ```
 
 ## 作業ツリーから起動するサーバーの更新
@@ -87,6 +95,9 @@ Vault と state は保持します。戻すアプリが現在のデータ形式�
 データの復元が必要な場合は、[バックアップと復元](#バックアップと復元)を参照してください。
 
 ## OCI コンテナー
+
+コンテナーは二次的な配備・実行環境です。開発と標準の検証には Nix を使います。
+Docker または Podman の実行環境はホスト側で用意します。
 
 ランタイムは UID/GID `10001` の非 root ユーザーで動きます。
 `compose.yaml` は Main と Run を localhost だけへ公開する起動構成です。

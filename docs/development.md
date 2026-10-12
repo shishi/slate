@@ -12,65 +12,77 @@ bun install --frozen-lockfile
 cp .env.example .env
 ```
 
-Nix devShell は Bun、Node.js、coreutils を提供します。
-ブラウザー検査の準備は「テストとビルド」を参照してください。
+Nix を開発・検証の標準環境とします。`default` と `ci` は同じツールとブラウザーを提供します。
 
-`.env` の `SLATE_VAULT_ROOT` と `SLATE_STATE_ROOT` を絶対パスへ変更します。
-2 つのルートは別のフォルダーにします。
+- Bun 1.3.13、GNU coreutils、Git、actionlint、nixfmt、ADB
+- Chromium、Playwright の版に対応する WebKit と FFmpeg、実機 Android 用ドライバー
+- Microsoft Edge（公式配布がある x86_64 Linux と Apple Silicon macOS）
+
+OS 側の依存は `flake.lock`、JavaScript の依存は `package.json` と `bun.lock` で固定します。
+JavaScript パッケージは Nix が提供する Bun でインストールします。
+
+## 開発サーバーの起動
+
+`.env` の `SLATE_VAULT_ROOT` と `SLATE_STATE_ROOT` を、それぞれ別のフォルダーの絶対パスに変更します。
+Nix シェルで Main と Vite を起動します。
 
 ```sh
-bun run dev
+SLATE_RUN_ORIGIN=http://127.0.0.1:8789 bun run dev
 ```
 
-ブラウザーで `http://localhost:5173` を開きます。
-Vite は `/api` を `http://127.0.0.1:8787` へ転送します。
+画面は `http://localhost:5173` で開きます。Vite は API リクエストを Main の `127.0.0.1:8787` へ転送します。
+HTML 実行を使う場合は、別のターミナルからリポジトリールートで Run を起動します。
+
+```sh
+PORT=8789 SLATE_MAIN_ORIGIN=http://localhost:5173 nix develop -c bun run dev:run
+```
 
 ## テストとビルド
 
+Nix シェルで実行します。
+
 ```sh
-bun run test
-bun run typecheck
 bun run lint
+bun run typecheck
+bun run test
 bun run build
 bun run test:e2e
 bun run test:e2e:edge
 bun run test:e2e:android:emulated
 bun run test:e2e:iphone
 bun run test:e2e:ipad
-bun run test:e2e:webkit:container
+bun run test:e2e:webkit
 ```
 
-Playwright の test runner は Node.js で起動します。`bun --bun playwright`
-は複数 spec の収集時に空の `BuildMessage` で停止するため使用しません。
-アプリケーションと build は Bun のままです。
+Vitest と Playwright も Bun で起動します。`bunfig.toml` の設定により、
+Node 向けの shebang を持つ開発ツールも Bun を使います。Node.js のインストールは不要です。
+ルートの `package.json` は ES Modules を宣言し、Bun の TypeScript 読み込みを使用します。
+Vitest は `JSC_useFTLJIT=false` で起動し、Bun 1.3.13 の最適化 JIT による
+jsdom テストの停止とメモリー増大を避けます。この設定はテスト実行に限定します。
+関連する上流の修正は [Bun #42169](https://github.com/oven-sh/bun/issues/42169) を参照してください。
 
-Desktop Chrome は `google-chrome`、Edge は `microsoft-edge` を PATH から使用します。
-実行ファイルは `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` と
-`PLAYWRIGHT_EDGE_EXECUTABLE_PATH` でも指定できます。見つからない場合は
-Playwright の Chromium と Microsoft Edge channel を使います。
-Chromium は `bun x playwright install chromium`、Edge は
-`bun x playwright install msedge` で導入できます。
+Nix シェルは Chromium、Edge、WebKit の実行ファイルと Playwright のブラウザー保存先を設定します。
+Linux の WebKit は Nix が用意した Mesa と EGL ライブラリーで描画するため、Docker daemon は不要です。
+Edge は Microsoft の利用条件に従うパッケージで、flake はこのパッケージに限って unfree を許可します。
+aarch64 Linux には Edge の公式配布がないため、Chromium と WebKit のコマンドを使用します。
+実行ファイルを明示的に替える場合だけ、`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`、
+`PLAYWRIGHT_EDGE_EXECUTABLE_PATH`、`PLAYWRIGHT_WEBKIT_EXECUTABLE_PATH` を指定します。
 `android:emulated` は Chrome で Pixel 7、`iphone` と `ipad` は WebKit で
 iPhone 13 と iPad Pro 11 の画面、タッチ入力、User-Agent を模擬します。
 ファイル作成・編集・移動・ごみ箱 と復元、オフライン起動、編集の再読込後の保持、
 再接続後の同期、競合時の両版保持、ファイル一覧 と目次を検査します。
 
-任意の追加検査として、`bun run test:e2e:android` は Android 上の実際の Chrome を操作します。ADB と Chrome を備えた、
-ロック解除済みの専用テスト端末または Android エミュレーターを接続し、
-`bun x playwright install android` で Playwright の Android driver を用意します。
+任意の追加検査として、`bun run test:e2e:android` は Android 上の実際の Chrome を操作します。
+Chrome を備えた、ロック解除済みの専用テスト端末または Android エミュレーターを接続します。
+Nix シェルが ADB と Playwright の Android driver を用意します。
+USB 接続権限と端末側のデバッグ許可はホストと端末で設定します。
 接続が複数ある場合は `SLATE_ANDROID_SERIAL` で選びます。
 検査は Chrome を起動し直し、ADB のポート転送と debug app 設定を一時的に変更します。
 終了時に転送を解除し、debug app 設定を元へ戻します。
 編集、オフライン再読込、再接続後の同期を検査します。
 
-`webkit:container` は Linux のローカル Docker daemon を使用します。
-依存している Playwright と同じバージョンの公式イメージから WebKit を起動し、
-localhost 限定の検査サーバーへ接続します。終了時にコンテナーを削除します。
-Nix のホストライブラリーと配布版 WebKit を混在させず、オフライン起動と
-端末内の下書き保存を検査します。通常の対応環境では
-`bun x playwright install --with-deps webkit` と `bun run test:e2e:webkit` も使用できます。
-
-`bun run test:e2e:release` は上のブラウザー検査を順番に実行します。
+`bun run test:e2e:release` は Edge を提供できる環境で、上のブラウザー検査を順番に実行します。
+すべて Nix のブラウザーを直接起動します。
 各検査が同じ Vault fixture とポートを使用するため、別の E2E コマンドを同時に実行しません。
 リリース検査には iPhone、iPad、Android の端末エミュレーションを使用し、実機を必須にしません。
 OS のホーム画面への追加、ソフトウェアキーボード、端末固有の codec と保存データの削除は検証範囲外です。
@@ -86,8 +98,8 @@ OS のホーム画面への追加、ソフトウェアキーボード、端末�
 ビルド、生成 API の差分検査を実行します。生成 API に差分があれば、
 `bun run build` の生成物もコミットしてください。
 
-Linux 用の `ci` devShell は通常の開発ツールに actionlint と Chromium を加えます。
-Playwright はこの Chromium を使用し、ブラウザーを別途ダウンロードしません。
+`ci` devShell は通常の開発環境と同じです。
+CI も Nix が供給したブラウザーを使用し、別途ダウンロードしません。
 HTML 実行の通信隔離には Chromium 152 以降が必要です。
 Bun の固定版を維持してブラウザーを更新できるよう、`nixpkgs-browser` 入力を分けています。
 CI と同じ環境での実行例です。
@@ -102,11 +114,12 @@ nix develop .#ci -c bun run build
 git diff --exit-code -- openapi/openapi.json apps/web/src/api/generated.ts
 nix develop .#ci -c bun run test:e2e --reporter=line
 nix develop .#ci -c bun run test:e2e:android:emulated --reporter=line
+nix develop .#ci -c bun run test:e2e:webkit --reporter=line
 ```
 
-CI のブラウザー検査は Chromium と Android の画面エミュレーションが対象です。
+CI のブラウザー検査は Chromium、Android の画面エミュレーション、WebKit が対象です。
 共通の Vault fixture を毎回初期化するため、プロジェクトごとに別のコマンドで実行します。
-Edge、WebKit、iPhone、iPad は上のリリース検査で実行します。
+Edge、iPhone、iPad は上のリリース検査で実行します。
 実機 Android と NAS は専用環境での追加検査です。
 ジョブの上限は 30 分です。E2E 失敗時の trace は artifact に 7 日間保持します。
 

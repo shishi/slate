@@ -173,6 +173,9 @@ test("shows a symlink as entry information and restores it offline without openi
             (await request.get("/api/v1/files?path=alias.md")).status(),
           )
           .toBe(404);
+        await expect(
+          page.getByText("ごみ箱へ移動しました。", { exact: true }),
+        ).toBeAttached();
         await page.locator(".operation-notice summary").press("Escape");
         await page.locator(".operation-notice summary").click();
         await expect(

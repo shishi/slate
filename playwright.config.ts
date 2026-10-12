@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
 import { createOutageMarkerPath } from "./e2e/outage-marker";
@@ -10,28 +9,12 @@ const webRoot = resolve(root, "apps/web/dist");
 const outageMarker =
   process.env.SLATE_E2E_OUTAGE_MARKER ?? createOutageMarkerPath();
 process.env.SLATE_E2E_OUTAGE_MARKER = outageMarker;
-const chromiumExecutable =
-  process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ??
-  (() => {
-    try {
-      return execFileSync("which", ["google-chrome"], {
-        encoding: "utf8",
-      }).trim();
-    } catch {
-      return undefined;
-    }
-  })();
-const edgeExecutable =
-  process.env.PLAYWRIGHT_EDGE_EXECUTABLE_PATH ??
-  (() => {
-    try {
-      return execFileSync("which", ["microsoft-edge"], {
-        encoding: "utf8",
-      }).trim();
-    } catch {
-      return undefined;
-    }
-  })();
+const chromiumExecutable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+const edgeExecutable = process.env.PLAYWRIGHT_EDGE_EXECUTABLE_PATH;
+const webkitExecutable = process.env.PLAYWRIGHT_WEBKIT_EXECUTABLE_PATH;
+const webkitLaunchOptions = webkitExecutable
+  ? { executablePath: webkitExecutable }
+  : undefined;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -60,6 +43,7 @@ export default defineConfig({
       grepInvert: /@webkit-only|@android-native/,
       use: {
         ...devices["Desktop Edge"],
+        channel: edgeExecutable ? undefined : "msedge",
         launchOptions: edgeExecutable
           ? { executablePath: edgeExecutable }
           : undefined,
@@ -101,7 +85,7 @@ export default defineConfig({
         "workspace-toc.spec.ts",
       ],
       grep: /first usable Vault journey|@webkit-only|touch Explorer|mobile|800px boundary/,
-      use: { ...devices[device] },
+      use: { ...devices[device], launchOptions: webkitLaunchOptions },
     })),
     {
       name: "webkit",
@@ -109,6 +93,7 @@ export default defineConfig({
       testMatch: "first-usable.spec.ts",
       use: {
         ...devices["Desktop Safari"],
+        launchOptions: webkitLaunchOptions,
       },
     },
   ],
