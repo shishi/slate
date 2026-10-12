@@ -218,7 +218,10 @@ function compareNames(left: FileTreeEntry, right: FileTreeEntry): number {
 
 function compareTreeEntries(sortOrder: SortOrder) {
   return (left: TreeNode, right: TreeNode): number => {
-    if (left.entry.type !== right.entry.type) {
+    if (
+      (left.entry.type === "directory") !==
+      (right.entry.type === "directory")
+    ) {
       return left.entry.type === "directory" ? -1 : 1;
     }
     if (left.entry.type === "directory") {

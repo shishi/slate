@@ -74,6 +74,14 @@ test("filters, navigates, selects, and closes from the keyboard", async () => {
   }
 
   const draftOption = screen.getByRole("option", { name: /draft\.md/u });
+  const activeOption = input.getAttribute("aria-activedescendant");
+  for (const key of ["Enter", "ArrowDown", "ArrowUp", "Escape"]) {
+    expect(fireEvent.keyDown(input, { key, isComposing: true })).toBe(true);
+  }
+  expect(fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })).toBe(true);
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  expect(input).toHaveAttribute("aria-activedescendant", activeOption);
   const scrollIntoView = vi.fn();
   draftOption.scrollIntoView = scrollIntoView;
   fireEvent.keyDown(input, { key: "ArrowDown" });

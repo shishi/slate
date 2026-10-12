@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { useEffect, useState } from "react";
+import { StrictMode, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import {
@@ -139,15 +139,17 @@ describe("useLogicalAutosave", () => {
     },
   );
 
-  test("waits for 500 ms of idle time before saving", async () => {
+  test("waits for 500 ms of idle time before saving in StrictMode", async () => {
     const requests: AutosaveRequest[] = [];
     render(
-      <Harness
-        save={async (request) => {
-          requests.push(request);
-          return { revision: "revision-2" };
-        }}
-      />,
+      <StrictMode>
+        <Harness
+          save={async (request) => {
+            requests.push(request);
+            return { revision: "revision-2" };
+          }}
+        />
+      </StrictMode>,
     );
 
     fireEvent.change(screen.getByRole("textbox", { name: "content" }), {

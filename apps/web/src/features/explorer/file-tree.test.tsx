@@ -1417,7 +1417,7 @@ describe("FileTree", () => {
     );
   });
 
-  test("sorts each directory by name, newest update, or file type and persists the choice", async () => {
+  test("sorts files and symlinks by name, newest update, or file type and persists the choice", async () => {
     const user = userEvent.setup();
     const sortableEntries = [
       {
@@ -1428,7 +1428,7 @@ describe("FileTree", () => {
       },
       {
         path: "a.txt",
-        type: "file" as const,
+        type: "symlink" as const,
         hidden: false,
         updatedAt: "2026-08-30T01:00:00.000Z",
       },

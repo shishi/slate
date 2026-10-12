@@ -317,6 +317,15 @@ export function useLogicalAutosave({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generationRef.current += 1;
+      clearTimers();
+    };
+  }, [clearTimers]);
+
+  useEffect(() => {
     const externalDocument = externalDocumentRef.current;
     if (
       externalDocument.path === path &&
@@ -345,6 +354,7 @@ export function useLogicalAutosave({
     updateStatus,
   ]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: external revisions reset the baseline above, so unchanged unsaved text must be scheduled again.
   useEffect(() => {
     enabledRef.current = enabled;
     if (!enabled) {
@@ -362,16 +372,15 @@ export function useLogicalAutosave({
       return;
     }
     schedule(value);
-  }, [value, enabled, clearTimers, schedule, updateStatus]);
-
-  useEffect(
-    () => () => {
-      mountedRef.current = false;
-      generationRef.current += 1;
-      clearTimers();
-    },
-    [clearTimers],
-  );
+  }, [
+    value,
+    revision,
+    baselineValue,
+    enabled,
+    clearTimers,
+    schedule,
+    updateStatus,
+  ]);
 
   const flush = useCallback(async () => {
     if (!enabledRef.current) {

@@ -145,6 +145,8 @@ export function CommandSwitcher({
     onSelect(item);
   };
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)
+      return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
