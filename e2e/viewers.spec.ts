@@ -116,6 +116,8 @@ test("shows a symlink as entry information and restores it offline without openi
   expect(
     await readlink(join(process.cwd(), "data/e2e-vault/renamed-alias.md")),
   ).toBe("note.md");
+  await page.locator(".operation-notice summary").press("Escape");
+  await page.locator(".operation-notice summary").click();
   await page
     .getByRole("button", { name: "移動を元に戻す", exact: true })
     .click();
@@ -171,10 +173,14 @@ test("shows a symlink as entry information and restores it offline without openi
             (await request.get("/api/v1/files?path=alias.md")).status(),
           )
           .toBe(404);
+        await page.locator(".operation-notice summary").press("Escape");
+        await page.locator(".operation-notice summary").click();
         await expect(
           page.getByText("ごみ箱へ移動しました。", { exact: true }),
         ).toBeVisible();
       }
+      await page.locator(".operation-notice summary").press("Escape");
+      await page.locator(".operation-notice summary").click();
       await page
         .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
         .click();

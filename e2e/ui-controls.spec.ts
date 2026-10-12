@@ -631,6 +631,8 @@ for (const directory of [false, true]) {
     ).toContain("# Keep this content");
     // Let the filesystem watcher observe the restored descendants before Undo.
     await page.waitForTimeout(800);
+    await page.locator(".operation-notice summary").press("Escape");
+    await page.locator(".operation-notice summary").click();
     await page
       .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
       .click();

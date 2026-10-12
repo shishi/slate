@@ -93,6 +93,7 @@ export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
   serverValue: string;
   serverRevision: string;
   serverUpdatedAt?: string;
+  serverTextFormat?: TextFormat;
   serverDeleted?: true;
   serverBytes?: Uint8Array;
   localBytes?: Uint8Array;

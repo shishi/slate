@@ -17,6 +17,7 @@ import type {
   PropertyType,
   PropertyTypes,
 } from "../../../shared/property-types";
+import { mergeText } from "../../../shared/text-merge";
 import type {
   SearchOptions,
   SearchResponse,
@@ -161,6 +162,7 @@ import type {
   RecoveredStaleDocument,
   SyncServices,
 } from "./sync/sync-provider";
+import { operationId } from "./ui/browser-crypto";
 import { Icon } from "./ui/icon";
 import { ja } from "./ui/ja";
 
@@ -391,19 +393,6 @@ function handleRightPaneTabKeyDown(
 
 const audit = { actor: "user", client: "slate-web" } as const;
 const STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT = 512;
-
-function operationId(): string {
-  if (typeof globalThis.crypto.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"));
-  return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex
-    .slice(6, 8)
-    .join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10).join("")}`;
-}
 
 function isScanInProgressError(error: unknown): boolean {
   return (
@@ -770,7 +759,7 @@ export function App({
       text: string | null,
     ) => ({
       text,
-      sequence: current.sequence + 1,
+      sequence: current.sequence + (text === null ? 0 : 1),
     }),
     { text: null, sequence: 0 },
   );
@@ -781,7 +770,12 @@ export function App({
       const timer = setTimeout(() => {
         details.open = false;
       }, 1_000);
-      return () => clearTimeout(timer);
+      const cancelAutomaticClose = () => clearTimeout(timer);
+      details.addEventListener("click", cancelAutomaticClose);
+      return () => {
+        clearTimeout(timer);
+        details.removeEventListener("click", cancelAutomaticClose);
+      };
     },
     [],
   );
@@ -1087,7 +1081,59 @@ export function App({
     return nextTree;
   }, [api]);
 
+  function adoptRefreshedDocument(
+    selected: OpenDocument,
+    refreshed: OpenDocument,
+  ): boolean {
+    const current = currentDocumentRef.current;
+    if (
+      !current ||
+      current.sessionId !== selected.sessionId ||
+      (current.path !== selected.path && current.path !== refreshed.path)
+    )
+      return false;
+    let adopted = true;
+    let next = { ...refreshed, sessionId: selected.sessionId };
+    if (current.revision !== selected.revision) {
+      adopted = false;
+      next = { ...current, path: refreshed.path };
+    } else if (
+      current.value !== selected.value &&
+      !current.readOnly &&
+      !refreshed.readOnly
+    ) {
+      const merged = mergeText(selected.value, current.value, refreshed.value);
+      adopted = merged !== null;
+      next =
+        merged === null
+          ? { ...current, path: refreshed.path }
+          : {
+              ...next,
+              value: merged,
+              baselineValue: refreshed.value,
+              authoredAt: current.authoredAt,
+            };
+    }
+    currentDocumentRef.current = next;
+    setDocument(next);
+    return adopted;
+  }
+
+  function clearRefreshedDocument(selected: OpenDocument | null): void {
+    if (
+      selected?.sessionId !== currentDocumentRef.current?.sessionId ||
+      !isSameDocumentIdentity(
+        currentDocumentRef.current,
+        documentIdentity(selected),
+      )
+    )
+      return;
+    currentDocumentRef.current = null;
+    setDocument(null);
+  }
+
   async function refreshAuthoritativeWorkspace(): Promise<boolean> {
+    const activeDocument = currentDocumentRef.current;
     try {
       const nextTree = await refreshTree();
       const existingFiles = nextTree.entries
@@ -1097,28 +1143,20 @@ export function App({
       setWorkspace((current) =>
         reconcileWorkspaceState(current, existingFiles),
       );
-      const activeDocument = currentDocumentRef.current;
       if (activeDocument && existingFileSet.has(activeDocument.path)) {
         try {
           const file = await api.readFile(activeDocument.path);
           const canonical = toOpenDocument(activeDocument.path, file);
-          currentDocumentRef.current = {
-            ...canonical,
-            sessionId: activeDocument.sessionId,
-          };
-          setDocument(currentDocumentRef.current);
+          adoptRefreshedDocument(activeDocument, canonical);
         } catch {
-          currentDocumentRef.current = null;
-          setDocument(null);
+          clearRefreshedDocument(activeDocument);
         }
       } else if (activeDocument) {
-        currentDocumentRef.current = null;
-        setDocument(null);
+        clearRefreshedDocument(activeDocument);
       }
       return true;
     } catch {
-      currentDocumentRef.current = null;
-      setDocument(null);
+      clearRefreshedDocument(activeDocument);
       return false;
     }
   }
@@ -2289,13 +2327,17 @@ export function App({
     )
       return;
     if (!document || !syncConflict || !sync?.resolveConflict) return;
+    const selected = currentDocumentRef.current;
+    if (!selected) return;
     setConflictResolving(true);
     setConflictError(null);
     try {
       const resolved = await sync.resolveConflict(
         syncConflict.operationId,
         choice,
+        selected.value,
       );
+      if (currentDocumentRef.current?.sessionId !== selected.sessionId) return;
       const nextDocument =
         choice === "server" && syncConflict.serverBytes
           ? toOpenDocument(document.path, {
@@ -2311,8 +2353,15 @@ export function App({
               revision: resolved.revision,
               queuedOperationId: resolved.queuedOperationId,
             };
-      setDocument(nextDocument);
-      autosave.resolveConflict(resolved);
+      if (!adoptRefreshedDocument(selected, nextDocument)) {
+        setConflictError(ja.app.conflictAgain);
+        return;
+      }
+      autosave.resolveConflict({
+        ...resolved,
+        value: selected.value,
+        content: resolved.value,
+      });
       setConflictPanelClosed(true);
     } catch {
       setConflictError(ja.app.resolveFailed);
@@ -2505,6 +2554,7 @@ export function App({
         setNotice(ja.app.moveAttachmentsBusy);
         return false;
       }
+      const selected = currentDocumentRef.current;
       const result = await api.moveEntry({
         ...requestAudit,
         sourcePath,
@@ -2530,7 +2580,12 @@ export function App({
             ? {
                 ...current,
                 path: movePath(selectedPath, sourcePath, destinationPath),
-                revision: result.revision ?? savedRevision,
+                ...(preview.files.some((file) => file.path === selectedPath)
+                  ? {}
+                  : {
+                      revision: result.revision ?? savedRevision,
+                      baselineValue: selected?.value,
+                    }),
               }
             : current,
         );
@@ -2542,14 +2597,7 @@ export function App({
         try {
           const file = await api.readFile(rewrittenActive.movedPath);
           const refreshed = toOpenDocument(rewrittenActive.movedPath, file);
-          setDocument((current) =>
-            current
-              ? {
-                  ...refreshed,
-                  sessionId: current.sessionId,
-                }
-              : current,
-          );
+          if (selected) adoptRefreshedDocument(selected, refreshed);
         } catch {
           setError(ja.app.moveRefreshFailed);
         }
@@ -2616,19 +2664,12 @@ export function App({
             try {
               const file = await api.readFile(selected.path);
               const refreshed = toOpenDocument(selected.path, file);
-              const nextDocument = {
-                ...refreshed,
-                sessionId: selected.sessionId,
-              };
-              currentDocumentRef.current = nextDocument;
-              setDocument(nextDocument);
+              adoptRefreshedDocument(selected, refreshed);
             } catch {
-              currentDocumentRef.current = null;
-              setDocument(null);
+              clearRefreshedDocument(selected);
             }
           } else if (selected) {
-            currentDocumentRef.current = null;
-            setDocument(null);
+            clearRefreshedDocument(selected);
           }
         } catch {
           setError(ja.app.undoFileRefreshFailed);
@@ -2655,11 +2696,7 @@ export function App({
           try {
             const file = await api.readFile(restoredPath);
             const refreshed = toOpenDocument(restoredPath, file);
-            setDocument((current) =>
-              current
-                ? { ...refreshed, sessionId: current.sessionId }
-                : current,
-            );
+            adoptRefreshedDocument(selected, refreshed);
           } catch {
             setError(ja.app.undoBatchMoveRefreshFailed);
           }
@@ -2674,25 +2711,20 @@ export function App({
           );
           if (rewrittenActive) {
             setDocument((current) =>
-              current ? { ...current, path: rewrittenActive.path } : current,
+              current?.sessionId === selected.sessionId
+                ? { ...current, path: rewrittenActive.path }
+                : current,
             );
             try {
               const file = await api.readFile(rewrittenActive.path);
               const refreshed = toOpenDocument(rewrittenActive.path, file);
-              setDocument((current) =>
-                current
-                  ? {
-                      ...refreshed,
-                      sessionId: current.sessionId,
-                    }
-                  : current,
-              );
+              adoptRefreshedDocument(selected, refreshed);
             } catch {
               setError(ja.app.undoMoveRefreshFailed);
             }
           } else if (isPathAtOrBelow(selected.path, undo.destinationPath)) {
             setDocument((current) =>
-              current
+              current?.sessionId === selected.sessionId
                 ? {
                     ...current,
                     path: movePath(
@@ -2844,6 +2876,7 @@ export function App({
     }
     fileMutationBusyRef.current += 1;
     try {
+      const activeDocument = currentDocumentRef.current;
       const result = await api.moveEntries({
         ...requestAudit,
         moves: preview.moves,
@@ -2864,7 +2897,6 @@ export function App({
           current,
         ),
       );
-      const activeDocument = currentDocumentRef.current;
       if (activeDocument) {
         const finalPath = moves.reduce(
           (path, { sourcePath, destinationPath }) =>
@@ -2876,12 +2908,7 @@ export function App({
         try {
           const file = await api.readFile(finalPath);
           const refreshed = toOpenDocument(finalPath, file);
-          const nextDocument = {
-            ...refreshed,
-            sessionId: activeDocument.sessionId,
-          };
-          currentDocumentRef.current = nextDocument;
-          setDocument(nextDocument);
+          adoptRefreshedDocument(activeDocument, refreshed);
         } catch {
           setError(ja.app.batchMoveRefreshFailed);
         }
@@ -3450,51 +3477,8 @@ export function App({
               setNotice(ja.app.batchMoveAttachmentsBusy);
               return;
             }
-            fileMutationBusyRef.current += 1;
-            try {
-              const result = await api.moveEntries({
-                ...requestAudit,
-                moves: preview.moves,
-                confirmationId: preview.confirmationId,
-              });
-              setUndoableOperation({
-                kind: "batch",
-                operationId: result.operationId,
-                moves: preview.moves,
-                preview,
-              });
-            } finally {
-              fileMutationBusyRef.current -= 1;
-            }
-            setWorkspace((current) =>
-              destinations.reduce(
-                (next, { sourcePath, destinationPath }) =>
-                  moveWorkspacePaths(next, sourcePath, destinationPath),
-                current,
-              ),
-            );
-            const activeDocument = currentDocumentRef.current;
-            if (activeDocument) {
-              const finalPath = destinations.reduce(
-                (path, { sourcePath, destinationPath }) =>
-                  isPathAtOrBelow(path, sourcePath)
-                    ? movePath(path, sourcePath, destinationPath)
-                    : path,
-                activeDocument.path,
-              );
-              try {
-                const file = await api.readFile(finalPath);
-                const refreshed = toOpenDocument(finalPath, file);
-                const nextDocument = {
-                  ...refreshed,
-                  sessionId: activeDocument.sessionId,
-                };
-                currentDocumentRef.current = nextDocument;
-                setDocument(nextDocument);
-              } catch {
-                setError(ja.app.batchMoveRefreshFailed);
-              }
-            }
+            if (!(await performBatchMove(destinations, requestAudit, preview)))
+              return;
             setNotice(
               preview.confirmationId.startsWith("offline-move:")
                 ? ja.app.moveQueued

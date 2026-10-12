@@ -346,6 +346,8 @@ for (const changed of [false, true]) {
     try {
       await remove();
       if (!changed) {
+        await page.locator(".operation-notice summary").press("Escape");
+        await page.locator(".operation-notice summary").click();
         await page
           .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
           .click();
@@ -434,6 +436,8 @@ for (const changed of [false, true]) {
             expect.objectContaining({ path: target }),
           );
       }
+      await page.locator(".operation-notice summary").press("Escape");
+      await page.locator(".operation-notice summary").click();
       await page
         .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
         .click();
@@ -533,6 +537,8 @@ for (const changed of [false, true]) {
           page.getByRole("treeitem", { name: path, exact: true }),
         ).toHaveCount(0);
       if (!changed) {
+        await page.locator(".operation-notice summary").press("Escape");
+        await page.locator(".operation-notice summary").click();
         await page
           .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
           .click();
@@ -591,6 +597,8 @@ for (const changed of [false, true]) {
               (await request.get(`/api/v1/files?path=${path}`)).status(),
             )
             .toBe(404);
+        await page.locator(".operation-notice summary").press("Escape");
+        await page.locator(".operation-notice summary").click();
         await expect(
           page.getByText("2項目をごみ箱へ移動しました。", { exact: true }),
         ).toBeVisible();
@@ -1006,9 +1014,11 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
     page.getByRole("dialog", { name: "ファイルを作成" }),
   ).toBeHidden();
   await expect(
-    page.getByRole("treeitem", { name: "offline.md" }),
+    page.getByRole("treeitem", { name: "offline.md", exact: true }),
   ).toBeVisible();
-  await page.getByRole("treeitem", { name: "offline.md" }).press("Enter");
+  await page
+    .getByRole("treeitem", { name: "offline.md", exact: true })
+    .press("Enter");
   await expect(
     page.getByRole("textbox", { name: "本文エディター" }),
   ).toBeVisible();
@@ -1126,9 +1136,11 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
   await close.click();
   await expect(settings).toBeHidden();
   await expect(
-    page.getByRole("treeitem", { name: "offline.md" }),
+    page.getByRole("treeitem", { name: "offline.md", exact: true }),
   ).toBeVisible();
-  await page.getByRole("treeitem", { name: "offline.md" }).press("Enter");
+  await page
+    .getByRole("treeitem", { name: "offline.md", exact: true })
+    .press("Enter");
   await page
     .getByRole("textbox", { name: "本文エディター" })
     .fill("offline literal edit");

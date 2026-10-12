@@ -21,6 +21,7 @@ import {
 } from "../storage/database";
 import { DraftQueue, type DraftSnapshot } from "../storage/draft-queue";
 import type { LocalVault } from "../storage/local-vault";
+import { sha256Digest } from "../ui/browser-crypto";
 import { SyncEngine } from "./sync-engine";
 import { BrowserSyncTransport, createOfflineApi } from "./sync-provider";
 
@@ -123,6 +124,227 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("confirms HTTP saves without secure-context crypto APIs and recovers draft IDs", async () => {
+    vi.stubGlobal("crypto", {
+      getRandomValues: crypto.getRandomValues.bind(crypto),
+    });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const content = "HTTP 保存本文\n".repeat(15);
+    const remote = {
+      saveText: vi.fn(async (request) => ({
+        operationId: request.operationId,
+        kind: "save",
+        path: request.path,
+        revision: "v2",
+        content: request.content,
+        replayed: false,
+        warnings: [],
+      })),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await expect(
+      api.saveText({
+        actor: "user",
+        client: "slate-web",
+        operationId: "http-save",
+        path: "note.txt",
+        baseRevision: "v1",
+        content,
+      }),
+    ).resolves.toMatchObject({ revision: "v2", content });
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(await sha256Digest(new TextEncoder().encode(content))).toBe(
+      createHash("sha256").update(content).digest("hex"),
+    );
+    await database.put("drafts", {
+      path: "note.txt",
+      revision: 1,
+      baseRevision: "v2",
+      content: "recovered",
+      updatedAt: Date.now(),
+    });
+    await engine.initializeLocal();
+    expect(await database.getAll("pendingOperations")).toEqual([
+      expect.objectContaining({
+        path: "note.txt",
+        content: "recovered",
+        operationId: expect.stringMatching(
+          /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/u,
+        ),
+      }),
+    ]);
+    await engine.stop();
+  });
+
+  test("searches all offline-uploaded Markdown bodies and tags with local and remote search", async () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {
+      uploadFile: vi.fn(),
+      uploadFiles: vi.fn(),
+      search: vi.fn(async () => {
+        throw new NetworkError(new TypeError("offline"));
+      }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await api.uploadFiles?.({
+      operationId: "upload-search",
+      actor: "user",
+      client: "slate-web",
+      parentPath: "",
+      files: [
+        new File(["firstkeyword #firsttag"], "first.md"),
+        new File(
+          [
+            Uint8Array.from(
+              encodeEditableText("secondkeyword #secondtag", {
+                encoding: "utf-16le",
+                bom: true,
+                newline: "lf",
+              }),
+            ),
+          ],
+          "second.md",
+        ),
+      ],
+    });
+    for (const online of [false, true]) {
+      if (online && remote.search)
+        vi.mocked(remote.search).mockResolvedValue({
+          results: [],
+          scope: "vault",
+          unavailablePaths: [],
+        });
+      expect((await api.search?.("firstkeyword"))?.results).toEqual([
+        expect.objectContaining({ path: "first.md" }),
+      ]);
+      expect((await api.search?.("secondkeyword"))?.results).toEqual([
+        expect.objectContaining({ path: "second.md" }),
+      ]);
+      expect(await api.listTags?.()).toEqual(
+        expect.arrayContaining(["firsttag", "secondtag"]),
+      );
+    }
+    await engine.stop();
+  });
+
+  test.each(["save", "trash"])(
+    "retains the actual server text format after %s conflict selection for offline copy and download",
+    async (operationKind) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const format = {
+        encoding: "utf-16le" as const,
+        bom: true,
+        newline: "crlf" as const,
+      };
+      const content = "server choice\r\n";
+      const remote = {
+        saveText: async () => {
+          throw new ApiError(409, "conflict");
+        },
+        trashEntry: async () => {
+          throw new ApiError(409, "revision_conflict");
+        },
+        readFile: async () => ({
+          kind: "text",
+          content,
+          revision: "v2",
+          size: 32,
+          ...format,
+        }),
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await database.put("replica", {
+        path: "note.txt",
+        kind: "text",
+        entryType: "file",
+        revision: "v1",
+        size: 4,
+        synced: true,
+        lastAccessed: 0,
+        onlineOnly: false,
+        textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+      });
+      await vault.write("note.txt", new TextEncoder().encode("local"));
+      if (operationKind === "trash") {
+        vi.stubGlobal("navigator", { onLine: false });
+        await api.trashEntry({
+          operationId: "format-conflict",
+          actor: "user",
+          client: "slate-web",
+          path: "note.txt",
+          baseRevision: "v1",
+        });
+        vi.unstubAllGlobals();
+      } else
+        await engine.enqueue({
+          operationId: "format-conflict",
+          path: "note.txt",
+          baseRevision: "v1",
+          content: "local",
+        });
+      await engine.synchronize();
+      await engine.resolveConflict(
+        engine.state.conflicts[0].operationId,
+        "server",
+      );
+      expect((await database.get("replica", "note.txt"))?.textFormat).toEqual(
+        format,
+      );
+      vi.stubGlobal("navigator", { onLine: false });
+      await expect(
+        api.duplicateEntry({
+          operationId: "format-copy",
+          actor: "user",
+          client: "slate-web",
+          sourcePath: "note.txt",
+          destinationPath: "copy.txt",
+        }),
+      ).resolves.toMatchObject({ queued: true });
+      expect(
+        (await database.get("pendingOperations", "format-copy"))?.upload
+          ?.content,
+      ).toEqual(encodeEditableText(content, format));
+      await engine.stop();
+    },
+  );
+
   test("reads only local edits for online search and includes cached files offline", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

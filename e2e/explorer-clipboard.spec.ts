@@ -164,6 +164,8 @@ for (const collision of [false, true]) {
               return response.ok() ? [...(await response.body())] : null;
             })
             .toEqual([...(bytes[index] as Buffer)]);
+        await page.locator(".operation-notice summary").press("Escape");
+        await page.locator(".operation-notice summary").click();
         await page
           .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
           .click({ timeout: 2000 });
@@ -284,6 +286,8 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
           return response.ok() ? [...(await response.body())] : null;
         })
         .toEqual([...original]);
+    await page.locator(".operation-notice summary").press("Escape");
+    await page.locator(".operation-notice summary").click();
     await expect(
       page.getByText("2項目を複製しました。", { exact: true }),
     ).toBeVisible();
@@ -401,6 +405,8 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
       page.getByRole("treeitem", { name: "offline-text-copy.md", exact: true }),
     ).toHaveCount(0);
     await context.setOffline(false);
+    await page.locator(".operation-notice summary").press("Escape");
+    await page.locator(".operation-notice summary").click();
     await expect(
       page.getByText("ごみ箱へ移動しました。", { exact: true }),
     ).toBeVisible();
@@ -634,6 +640,8 @@ for (const collision of [false, true]) {
         await expect(
           page.getByRole("treeitem", { name: destinationLink, exact: true }),
         ).toBeVisible();
+        await page.locator(".operation-notice summary").press("Escape");
+        await page.locator(".operation-notice summary").click();
         await expect(
           page.getByRole("button", {
             name: "ファイル操作を元に戻す",
@@ -642,6 +650,8 @@ for (const collision of [false, true]) {
         ).toBeVisible();
       };
       await paste();
+      await page.locator(".operation-notice summary").press("Escape");
+      await page.locator(".operation-notice summary").click();
       await page
         .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
         .click();
@@ -689,6 +699,8 @@ for (const collision of [false, true]) {
           }),
         ).toEqual(rootTarget);
       }
+      await page.locator(".operation-notice summary").press("Escape");
+      await page.locator(".operation-notice summary").click();
       await page
         .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
         .click();

@@ -1,3 +1,4 @@
+import { operationId } from "../../ui/browser-crypto";
 import { ja } from "../../ui/ja";
 export const DOCUMENT_EDIT_LOCK_PREFIX = "slate-edit:";
 
@@ -28,7 +29,7 @@ export function editingProtectionAvailable(): boolean {
 // mutations continue to use the separate slate-browser-mutation lock.
 export class DocumentOwnership {
   state: OwnershipState = "following";
-  readonly #id = crypto.randomUUID();
+  readonly #id = operationId();
   readonly #channel: BroadcastChannel;
   #waiting: AbortController | null = null;
   #release: (() => void) | null = null;

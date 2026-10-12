@@ -133,6 +133,8 @@ test("repairs externally renamed link targets from retained hashes after diff co
   await expect(page.locator(".source-editor .cm-content")).toContainText(
     "repair-new",
   );
+  await page.locator(".operation-notice summary").press("Escape");
+  await page.locator(".operation-notice summary").click();
   await page
     .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
     .click();

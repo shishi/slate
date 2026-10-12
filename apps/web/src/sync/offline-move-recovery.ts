@@ -8,6 +8,7 @@ import {
   type SlateDatabase,
 } from "../storage/database";
 import type { LocalVault } from "../storage/local-vault";
+import { operationId } from "../ui/browser-crypto";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -62,7 +63,7 @@ export async function recoverOfflineMoves(
       )
         throw new Error("vault_path_already_exists");
       recovery = {
-        operationId: crypto.randomUUID(),
+        operationId: operationId(),
         destinationPath,
         entries: [],
         moveOperationIds: intents.map((intent) => intent.operationId),

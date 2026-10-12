@@ -35,6 +35,10 @@ import type {
   SyncOperationReceipt,
 } from "../storage/database";
 import type { LocalVault } from "../storage/local-vault";
+import {
+  operationId as newOperationId,
+  sha256Digest,
+} from "../ui/browser-crypto";
 
 export type RemoteEntry = {
   path: string;
@@ -89,6 +93,7 @@ export type SaveResult =
         serverMediaType?: string;
         serverLinkTarget?: string;
         serverUpdatedAt?: string;
+        serverTextFormat?: TextFormat;
       }>;
     }
   | { status: "trash_rejected" }
@@ -100,6 +105,7 @@ export type SaveResult =
       serverValue: string;
       serverRevision: string;
       serverUpdatedAt?: string;
+      serverTextFormat?: TextFormat;
       serverBytes?: Uint8Array;
       serverMediaType?: string;
     };
@@ -593,17 +599,6 @@ async function operationIdentityFingerprint(
   return sha256Digest(encoder.encode(serialized));
 }
 
-async function sha256Digest(content: Uint8Array): Promise<string> {
-  const digestSource =
-    content.buffer instanceof ArrayBuffer
-      ? new Uint8Array(content.buffer, content.byteOffset, content.byteLength)
-      : Uint8Array.from(content);
-  const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", digestSource),
-  );
-  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 async function isReceiptForOperation(
   receipt: SyncOperationReceipt,
   operation: PendingOperationRecord,
@@ -896,7 +891,7 @@ export class SyncEngine {
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
     if (this.#stopped) throw new Error("sync_stopped");
     const editing = this.#editingOperation;
-    const operationId = input.operationId ?? crypto.randomUUID();
+    const operationId = input.operationId ?? newOperationId();
     const pending = await this.#database.getAll("pendingOperations");
     const createdAt =
       input.createdAt ??
@@ -1658,6 +1653,9 @@ export class SyncEngine {
                       serverMediaType: server.serverMediaType,
                       serverLinkTarget: server.serverLinkTarget,
                       serverUpdatedAt: server.serverUpdatedAt,
+                      ...(server.serverTextFormat
+                        ? { serverTextFormat: server.serverTextFormat }
+                        : {}),
                     }
                   : { serverDeleted: true }),
               });
@@ -1845,6 +1843,9 @@ export class SyncEngine {
             : {}),
           ...(result.status === "conflict" && result.serverUpdatedAt
             ? { serverUpdatedAt: result.serverUpdatedAt }
+            : {}),
+          ...(result.status === "conflict" && result.serverTextFormat
+            ? { serverTextFormat: result.serverTextFormat }
             : {}),
           ...(result.status === "conflict" && result.serverBytes
             ? {
@@ -2090,6 +2091,9 @@ export class SyncEngine {
                     authoredAt: queued.authoredAt,
                     serverValue: canonicalContent,
                     serverRevision: result.revision,
+                    ...(current?.textFormat
+                      ? { serverTextFormat: current.textFormat }
+                      : {}),
                     createdAt: queued.createdAt,
                   }),
                 );
@@ -2605,6 +2609,7 @@ export class SyncEngine {
   async resolveConflict(
     operationId: string,
     choice: "local" | "server",
+    selectedContent?: string,
   ): Promise<SyncOperation | undefined> {
     return this.#mutationGate.runExclusive(async () => {
       const conflict = await this.#database.get("conflicts", operationId);
@@ -2619,6 +2624,33 @@ export class SyncEngine {
       if (conflict.serverBytes && choice === "local")
         throw new Error("binary_conflict_requires_copy");
 
+      const currentSelectionDraft = await this.#database.get(
+        "drafts",
+        conflict.path,
+      );
+      const draft =
+        selectedContent === undefined ||
+        currentSelectionDraft?.content === selectedContent
+          ? currentSelectionDraft
+          : undefined;
+      const pending = (await this.#database.getAll("pendingOperations"))
+        .filter(
+          (item) =>
+            item.path === conflict.path &&
+            !item.upload &&
+            !item.trash &&
+            !item.createDirectory &&
+            !item.createFile &&
+            (selectedContent === undefined ||
+              (item.resolvedContent ?? item.content) === selectedContent ||
+              item.createdAt <= (draft?.updatedAt ?? conflict.createdAt)),
+        )
+        .sort(byCreatedAt);
+      const latestPending = pending.at(-1);
+      const latestDraft =
+        draft && (!latestPending || draft.updatedAt >= latestPending.createdAt)
+          ? draft
+          : undefined;
       let replacement: SyncOperation | undefined;
       if (choice === "server") {
         const content =
@@ -2627,7 +2659,7 @@ export class SyncEngine {
           await this.#vault.write(conflict.path, content);
         const current = await this.#database.get("replica", conflict.path);
         const transaction = this.#database.transaction(
-          ["conflicts", "replica", "drafts"],
+          ["conflicts", "replica", "drafts", "pendingOperations"],
           "readwrite",
         );
         await transaction.objectStore("replica").put({
@@ -2654,33 +2686,65 @@ export class SyncEngine {
             : {}),
           hidden: current?.hidden,
           updatedAt: conflict.serverUpdatedAt ?? current?.updatedAt,
+          ...(conflict.serverTextFormat
+            ? { textFormat: conflict.serverTextFormat }
+            : {}),
           ...(conflict.serverBytes || conflict.upload || conflict.trash
             ? { mediaType: conflict.serverMediaType ?? current?.mediaType }
             : {}),
         });
         await transaction.objectStore("conflicts").delete(operationId);
+        const currentDraft = await transaction
+          .objectStore("drafts")
+          .get(conflict.path);
         if (
-          conflict.serverBytes ||
-          conflict.createFile ||
-          conflict.upload?.copy
+          draft &&
+          currentDraft?.revision === draft.revision &&
+          currentDraft.updatedAt === draft.updatedAt &&
+          currentDraft.content === draft.content
         )
           await transaction.objectStore("drafts").delete(conflict.path);
+        for (const item of pending)
+          await transaction
+            .objectStore("pendingOperations")
+            .delete(item.operationId);
         await transaction.done;
       } else {
         replacement = {
-          operationId: crypto.randomUUID(),
+          operationId: newOperationId(),
           path: conflict.path,
           baseRevision: conflict.serverRevision,
-          content: conflict.localValue,
-          authoredAt: conflict.authoredAt,
+          content:
+            latestDraft?.content ??
+            latestPending?.resolvedContent ??
+            latestPending?.content ??
+            conflict.localValue,
+          authoredAt:
+            latestDraft?.authoredAt ??
+            latestPending?.authoredAt ??
+            conflict.authoredAt,
           createdAt: Date.now(),
         };
         const transaction = this.#database.transaction(
-          ["conflicts", "pendingOperations"],
+          ["conflicts", "pendingOperations", "drafts"],
           "readwrite",
         );
         await transaction.objectStore("pendingOperations").put(replacement);
         await transaction.objectStore("conflicts").delete(operationId);
+        const currentDraft = await transaction
+          .objectStore("drafts")
+          .get(conflict.path);
+        if (
+          draft &&
+          currentDraft?.revision === draft.revision &&
+          currentDraft.updatedAt === draft.updatedAt &&
+          currentDraft.content === draft.content
+        )
+          await transaction.objectStore("drafts").delete(conflict.path);
+        for (const item of pending)
+          await transaction
+            .objectStore("pendingOperations")
+            .delete(item.operationId);
         await transaction.done;
       }
 
@@ -2907,13 +2971,16 @@ export class SyncEngine {
           );
           await this.#vault.write(draft.path, encoder.encode(draft.content));
           const conflict: ConflictRecord = {
-            operationId: crypto.randomUUID(),
+            operationId: newOperationId(),
             path: draft.path,
             baseRevision: "legacy-draft-base-unknown",
             localValue: draft.content,
             authoredAt: draft.authoredAt,
             serverValue: serverContent,
             serverRevision: remote.revision,
+            ...(remote.textFormat
+              ? { serverTextFormat: remote.textFormat }
+              : {}),
             ...(remote.updatedAt ? { serverUpdatedAt: remote.updatedAt } : {}),
             createdAt: draft.updatedAt,
           };
@@ -2928,7 +2995,7 @@ export class SyncEngine {
           return;
         }
         const operation: SyncOperation = {
-          operationId: crypto.randomUUID(),
+          operationId: newOperationId(),
           path: draft.path,
           baseRevision: prior
             ? prior.createFile || prior.upload

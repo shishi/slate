@@ -131,6 +131,8 @@ test("shares property display types offline and confirms a recoverable Vault-wid
       .poll(() => readFile(first, "utf8"))
       .toContain("typed_score: 12 # retain");
     expect(await readFile(second, "utf8")).toBe(source("unknown"));
+    await page.locator(".operation-notice summary").press("Escape");
+    await page.locator(".operation-notice summary").click();
     await page
       .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
       .click();

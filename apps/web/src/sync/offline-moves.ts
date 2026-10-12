@@ -22,6 +22,7 @@ import {
   type SlateDatabase,
 } from "../storage/database";
 import type { LocalVault } from "../storage/local-vault";
+import { operationId, sha256Digest } from "../ui/browser-crypto";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -53,11 +54,7 @@ async function directoryRevision(
             entry.revision,
           ],
     );
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    encoder.encode(serializeDirectoryContent(descendants)),
-  );
-  return `tree-v1:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  return `tree-v1:${await sha256Digest(encoder.encode(serializeDirectoryContent(descendants)))}`;
 }
 
 /** Persists the original bytes before publishing an optimistic move. */
@@ -331,7 +328,7 @@ export class OfflineMoves {
     return this.gate.runExclusive(async () => {
       const intent = await this.#prepare(actor, client, moves);
       if (!batch) intent.moves = undefined;
-      const confirmationId = `offline-move:${crypto.randomUUID()}`;
+      const confirmationId = `offline-move:${operationId()}`;
       const expiresAt = Date.now() + 5 * 60 * 1000;
       for (const [id, confirmation] of this.#confirmations)
         if (confirmation.expiresAt < Date.now()) this.#confirmations.delete(id);
@@ -396,14 +393,7 @@ export class OfflineMoves {
               offline.entries.map(async (entry) => ({
                 ...entry,
                 content: entry.content
-                  ? Array.from(
-                      new Uint8Array(
-                        await crypto.subtle.digest(
-                          "SHA-256",
-                          entry.content.slice().buffer,
-                        ),
-                      ),
-                    )
+                  ? await sha256Digest(entry.content)
                   : undefined,
               })),
             ),

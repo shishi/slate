@@ -2807,6 +2807,7 @@ describe("BrowserSyncTransport", () => {
         status: "conflict",
         serverValue: "",
         serverRevision: "server-2",
+        serverTextFormat: { encoding: "utf-8", bom: false, newline: "lf" },
       },
     ],
     [

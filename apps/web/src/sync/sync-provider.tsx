@@ -78,6 +78,7 @@ import {
   eraseLocalVault,
   type LocalVault,
 } from "../storage/local-vault";
+import { sha256Digest } from "../ui/browser-crypto";
 import { ja } from "../ui/ja";
 import { recoverOfflineMoves } from "./offline-move-recovery";
 import { OfflineMoves } from "./offline-moves";
@@ -113,6 +114,7 @@ export type SyncServices = {
   resolveConflict: (
     operationId: string,
     choice: "local" | "server",
+    selectedContent?: string,
   ) => Promise<{ value: string; revision: string; queuedOperationId?: string }>;
   restoreDeletedConflict: (
     operationId: string,
@@ -269,17 +271,6 @@ async function staleMutationRecoveries(
         ? claim.payload.updatedAt
         : claim.payload.createdAt,
   }));
-}
-
-async function sha256Digest(value: Uint8Array): Promise<string> {
-  const digestSource =
-    value.buffer instanceof ArrayBuffer
-      ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-      : Uint8Array.from(value);
-  const digest = await crypto.subtle.digest("SHA-256", digestSource);
-  return Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
 }
 
 async function sha256Fingerprint(value: string): Promise<string> {
@@ -878,6 +869,17 @@ export class BrowserSyncTransport implements SyncTransport {
                   serverValue: server.content,
                   serverRevision: server.revision,
                   serverUpdatedAt: server.updatedAt,
+                  ...(server.encoding &&
+                  server.bom !== undefined &&
+                  server.newline
+                    ? {
+                        serverTextFormat: {
+                          encoding: server.encoding,
+                          bom: server.bom,
+                          newline: server.newline,
+                        },
+                      }
+                    : {}),
                 });
               else if (server.kind === "binary") {
                 const serverBytes = await this.api.readFileBytes?.(item.path);
@@ -1002,6 +1004,15 @@ export class BrowserSyncTransport implements SyncTransport {
           serverValue: server.content,
           serverRevision: server.revision,
           serverUpdatedAt: server.updatedAt,
+          ...(server.encoding && server.bom !== undefined && server.newline
+            ? {
+                serverTextFormat: {
+                  encoding: server.encoding,
+                  bom: server.bom,
+                  newline: server.newline,
+                },
+              }
+            : {}),
         };
       } catch (readError) {
         return transportFailure(readError);
@@ -2488,7 +2499,13 @@ export function createOfflineApi(
       const pending = new Map(
         (await database.getAll("pendingOperations"))
           .sort((a, b) => a.createdAt - b.createdAt)
-          .map((operation) => [operation.path, operation]),
+          .flatMap((operation) =>
+            (
+              operation.upload?.files?.map((file) => file.path) ?? [
+                operation.path,
+              ]
+            ).map((path) => [path, operation] as const),
+          ),
       );
       const conflicts = new Map(
         (await database.getAll("conflicts"))
@@ -2512,11 +2529,22 @@ export function createOfflineApi(
         const draft = drafts.get(path);
         const operation = pending.get(path);
         const conflict = conflicts.get(path);
+        const upload =
+          operation?.upload?.files?.find((file) => file.path === path) ??
+          operation?.upload;
         if (localOnly && !draft && !operation && !conflict) continue;
         let content =
           draft && (!operation || draft.updatedAt >= operation.createdAt)
             ? draft.content
-            : (operation?.content ?? conflict?.localValue);
+            : operation?.upload
+              ? upload?.textFormat
+                ? new TextDecoder(upload.textFormat.encoding).decode(
+                    upload.content,
+                  )
+                : undefined
+              : (operation?.resolvedContent ??
+                operation?.content ??
+                conflict?.localValue);
         if (
           content === undefined &&
           entry &&
@@ -4171,12 +4199,17 @@ export function SyncProvider({
             content,
           );
         },
-        resolveConflict: async (operationId, choice) => {
+        resolveConflict: async (operationId, choice, selectedContent) => {
+          await queue.flush();
           const conflict = engine.state.conflicts.find(
             (candidate) => candidate.operationId === operationId,
           );
           if (!conflict) throw new Error("conflict_not_found");
-          const replacement = await engine.resolveConflict(operationId, choice);
+          const replacement = await engine.resolveConflict(
+            operationId,
+            choice,
+            selectedContent,
+          );
           if (choice === "local") {
             await engine.synchronize();
             if (
@@ -4195,7 +4228,9 @@ export function SyncProvider({
             : undefined;
           return {
             value:
-              choice === "local" ? conflict.localValue : conflict.serverValue,
+              choice === "local"
+                ? (replacement?.content ?? conflict.localValue)
+                : conflict.serverValue,
             revision:
               pending?.baseRevision ??
               replica?.revision ??

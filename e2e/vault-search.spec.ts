@@ -73,6 +73,8 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
       index === 0 ? "BatchDone1 VaultBatch2" : "BatchDone3",
     );
   }
+  await page.locator(".operation-notice summary").press("Escape");
+  await page.locator(".operation-notice summary").click();
   await page
     .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
     .click();

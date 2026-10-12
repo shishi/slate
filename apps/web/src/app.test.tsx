@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import "fake-indexeddb/auto";
 import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import {
@@ -12,6 +13,10 @@ import {
 } from "@testing-library/react";
 import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { ApiError, NetworkError } from "./api/client";
+import { deleteSlateDatabase, openSlateDatabase } from "./storage/database";
+import * as localVaultStorage from "./storage/local-vault";
+import { SyncProvider, useSyncServices } from "./sync/sync-provider";
 import "./test/setup";
 import { App, type BrowserApi } from "./app";
 import { DEFAULT_LAYOUT_STATE } from "./features/workspace/layout-state";
@@ -2891,7 +2896,166 @@ describe("App", () => {
     expect(resolveConflict).toHaveBeenCalledWith(
       conflict.operationId,
       "server",
+      conflict.serverValue,
     );
+  });
+
+  test("keeps a conflicting edit made during server selection on its original revision", async () => {
+    const databaseName = "app-conflict-selection";
+    const database = await openSlateDatabase(databaseName);
+    const initialConflict = {
+      operationId: "selected-conflict",
+      path: "note.md",
+      baseRevision: "revision-1",
+      localValue: "local baseline",
+      serverValue: "server replacement",
+      serverRevision: "revision-2",
+      createdAt: 1,
+    };
+    await database.put("conflicts", initialConflict);
+    await database.put("drafts", {
+      path: "note.md",
+      revision: 1,
+      baseRevision: "revision-1",
+      content: initialConflict.localValue,
+      updatedAt: 2,
+    });
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      entryType: "file",
+      revision: "revision-1",
+      size: 14,
+      onlineOnly: false,
+      synced: false,
+      lastAccessed: 1,
+      textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+    });
+    database.close();
+    const files = new Map<string, Uint8Array>([
+      ["note.md", new TextEncoder().encode(initialConflict.localValue)],
+    ]);
+    const selecting = Promise.withResolvers<void>();
+    const releaseSelection = Promise.withResolvers<void>();
+    let holdSelection = true;
+    vi.spyOn(localVaultStorage, "createLocalVault").mockResolvedValue({
+      read: async (path: string) => files.get(path),
+      write: async (path: string, bytes: Uint8Array) => {
+        if (
+          holdSelection &&
+          path === "note.md" &&
+          new TextDecoder().decode(bytes) === initialConflict.serverValue
+        ) {
+          holdSelection = false;
+          selecting.resolve();
+          await releaseSelection.promise;
+        }
+        files.set(path, bytes);
+      },
+      list: async () => [...files.keys()],
+      remove: async (path: string) => {
+        files.delete(path);
+      },
+      close: async () => {},
+    } as Awaited<ReturnType<typeof localVaultStorage.createLocalVault>>);
+    let serverContent = initialConflict.serverValue;
+    let serverRevision = initialConflict.serverRevision;
+    let online = false;
+    const saveText = vi.fn<BrowserApi["saveText"]>(async (request) => {
+      if (request.baseRevision !== serverRevision)
+        throw new ApiError(409, "revision_conflict");
+      serverContent = request.content;
+      serverRevision = "revision-3";
+      return operationResult(
+        request.operationId,
+        "save",
+        request.path,
+        serverRevision,
+        serverContent,
+      );
+    });
+    const api = createApi({
+      getTree: async () => ({
+        entries: [{ path: "note.md", type: "file", hidden: false, size: 14 }],
+      }),
+      readFile: async () => {
+        if (!online) throw new NetworkError(new TypeError("offline"));
+        return {
+          kind: "text",
+          content: serverContent,
+          revision: serverRevision,
+          size: serverContent.length,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText,
+    });
+    function SyncedApp() {
+      const sync = useSyncServices();
+      return sync ? <App api={sync.api} sync={sync} /> : null;
+    }
+    const rendered = render(
+      <SyncProvider
+        api={api}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <SyncedApp />
+      </SyncProvider>,
+    );
+    try {
+      fireEvent.click(await screen.findByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      online = true;
+      fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
+      await selecting.promise;
+      const view = EditorView.findFromDOM(editor);
+      act(() =>
+        view?.dispatch({
+          changes: {
+            from: 0,
+            to: view.state.doc.length,
+            insert: "local further",
+          },
+        }),
+      );
+      await act(async () => {
+        releaseSelection.resolve();
+        await releaseSelection.promise;
+      });
+      await waitFor(() => expect(saveText).toHaveBeenCalled(), {
+        timeout: 2000,
+      });
+      expect(saveText.mock.calls[0]?.[0]).toMatchObject({
+        baseRevision: "revision-1",
+        content: "local further",
+      });
+      expect(serverContent).toBe(initialConflict.serverValue);
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveTextContent("local further");
+      await waitFor(() =>
+        expect(
+          screen.getByRole("region", { name: "ローカル版" }),
+        ).toHaveTextContent("local further"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "ローカル版を保持" }));
+      await waitFor(() => expect(serverContent).toBe("local further"));
+      expect(saveText.mock.calls.at(-1)?.[0]).toMatchObject({
+        baseRevision: "revision-2",
+        content: "local further",
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("region", { name: "ローカル版" })).toBeNull(),
+      );
+    } finally {
+      releaseSelection.resolve();
+      rendered.unmount();
+      await deleteSlateDatabase(databaseName);
+    }
   });
 
   test("retains the latest edit when a coalesced save fails", async () => {
@@ -3788,81 +3952,123 @@ describe("App", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  test("closes the operation notice after one second and keeps Undo available", async () => {
-    const creates: Parameters<BrowserApi["createFile"]>[0][] = [];
-    const undoOperation = vi.fn(async (request) => ({
-      ...operationResult(request.operationId, "undo", "notes/new.md"),
-      undoneOperationId: request.targetOperationId,
-    }));
-    const getTree = vi.fn(async () => tree);
-    render(
-      <App
-        api={createApi({
-          createFile: async (request) => {
-            creates.push(request);
-            return operationResult(
-              request.operationId,
-              "create_file",
-              request.path,
-            );
-          },
-          getTree,
-          undoOperation,
-        })}
-      />,
-    );
-    await settleEffects();
+  test.each([false, true])(
+    "closes untouched notices after one second and preserves manual reopening: %s",
+    async (reopenEarly) => {
+      const creates: Parameters<BrowserApi["createFile"]>[0][] = [];
+      const undoOperation = vi.fn(async (request) => ({
+        ...operationResult(request.operationId, "undo", "notes/new.md"),
+        undoneOperationId: request.targetOperationId,
+      }));
+      let releaseRefresh: () => void = () => {};
+      const refreshed = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      let delayed = false;
+      const getTree = vi.fn(async () => {
+        if (reopenEarly && creates.length > 0 && !delayed) {
+          delayed = true;
+          await refreshed;
+        }
+        return tree;
+      });
+      render(
+        <App
+          api={createApi({
+            createFile: async (request) => {
+              creates.push(request);
+              return operationResult(
+                request.operationId,
+                "create_file",
+                request.path,
+              );
+            },
+            getTree,
+            undoOperation,
+          })}
+        />,
+      );
+      await settleEffects();
 
-    fireEvent.click(
-      openEntryActions("notes").getByRole("menuitem", {
-        name: "ファイルを作成",
-      }),
-    );
-    fireEvent.change(
-      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
-      { target: { value: "notes/new.md" } },
-    );
-    vi.useFakeTimers();
-    fireEvent.click(screen.getByRole("button", { name: "作成" }));
-    await settleEffects();
-    expect(creates).toHaveLength(1);
-    expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.click(
+        openEntryActions("notes").getByRole("menuitem", {
+          name: "ファイルを作成",
+        }),
+      );
+      fireEvent.change(
+        screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+        { target: { value: "notes/new.md" } },
+      );
+      vi.useFakeTimers();
+      fireEvent.click(screen.getByRole("button", { name: "作成" }));
+      await settleEffects();
+      expect(creates).toHaveLength(1);
+      expect(screen.queryByRole("dialog")).toBeNull();
 
-    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
-    await act(async () => vi.advanceTimersByTimeAsync(999));
-    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
-    await act(async () => vi.advanceTimersByTimeAsync(1));
-    expect(
-      screen.getByText("取り消し対象: 作成 — notes/new.md"),
-    ).not.toBeVisible();
-    fireEvent.click(screen.getByLabelText("操作通知", { selector: "summary" }));
-    await act(async () => vi.advanceTimersByTimeAsync(1_000));
-    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
-    vi.useRealTimers();
-    fireEvent.click(screen.getByRole("button", { name: "操作通知を閉じる" }));
-    expect(
-      screen.getByText("取り消し対象: 作成 — notes/new.md"),
-    ).not.toBeVisible();
-    fireEvent.click(screen.getByLabelText("操作通知", { selector: "summary" }));
-    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
-    ).toHaveAccessibleDescription(
-      "対象の変更や復元先の同名項目により、元に戻せない場合があります。",
-    );
+      expect(
+        screen.getByText("取り消し対象: 作成 — notes/new.md"),
+      ).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(999));
+      expect(
+        screen.getByText("取り消し対象: 作成 — notes/new.md"),
+      ).toBeVisible();
+      if (reopenEarly) {
+        fireEvent.click(
+          screen.getByRole("button", { name: "操作通知を閉じる" }),
+        );
+        fireEvent.click(
+          screen.getByLabelText("操作通知", { selector: "summary" }),
+        );
+        releaseRefresh();
+        await settleEffects();
+      }
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      if (reopenEarly) {
+        expect(
+          screen.getByText("取り消し対象: 作成 — notes/new.md"),
+        ).toBeVisible();
+      } else {
+        expect(
+          screen.getByText("取り消し対象: 作成 — notes/new.md"),
+        ).not.toBeVisible();
+        fireEvent.click(
+          screen.getByLabelText("操作通知", { selector: "summary" }),
+        );
+      }
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(
+        screen.getByText("取り消し対象: 作成 — notes/new.md"),
+      ).toBeVisible();
+      vi.useRealTimers();
+      fireEvent.click(screen.getByRole("button", { name: "操作通知を閉じる" }));
+      expect(
+        screen.getByText("取り消し対象: 作成 — notes/new.md"),
+      ).not.toBeVisible();
+      fireEvent.click(
+        screen.getByLabelText("操作通知", { selector: "summary" }),
+      );
+      expect(
+        screen.getByText("取り消し対象: 作成 — notes/new.md"),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+      ).toHaveAccessibleDescription(
+        "対象の変更や復元先の同名項目により、元に戻せない場合があります。",
+      );
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
-    );
+      fireEvent.click(
+        screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+      );
 
-    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
-    expect(undoOperation).toHaveBeenCalledWith(
-      expect.objectContaining({
-        targetOperationId: creates[0]?.operationId,
-      }),
-    );
-    expect(getTree).toHaveBeenCalledTimes(4);
-  });
+      await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+      expect(undoOperation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetOperationId: creates[0]?.operationId,
+        }),
+      );
+      expect(getTree).toHaveBeenCalledTimes(4);
+    },
+  );
 
   test("reports a completed file Undo when only the Explorer refresh fails", async () => {
     let treeReads = 0;
@@ -3959,50 +4165,97 @@ describe("App", () => {
     );
   });
 
-  test("offers operation Undo after duplicating an entry", async () => {
-    const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
-    const undoOperation = vi.fn(async (request) => ({
-      ...operationResult(request.operationId, "undo", "copy.md"),
-      undoneOperationId: request.targetOperationId,
-    }));
-    render(
-      <App
-        api={createApi({
-          duplicateEntry: async (request) => {
-            duplicates.push(request);
-            return operationResult(
-              request.operationId,
-              "duplicate",
-              request.destinationPath,
-            );
-          },
-          undoOperation,
-        })}
-      />,
-    );
-    await settleEffects();
+  test.each(["input", "tab"])(
+    "keeps new %s while Undo after duplication is pending",
+    async (change) => {
+      const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
+      const releaseUndo = Promise.withResolvers<void>();
+      const undoOperation = vi.fn(async (request) => {
+        await releaseUndo.promise;
+        return {
+          ...operationResult(request.operationId, "undo", "copy.md"),
+          undoneOperationId: request.targetOperationId,
+        };
+      });
+      render(
+        <App
+          api={createApi({
+            duplicateEntry: async (request) => {
+              duplicates.push(request);
+              return operationResult(
+                request.operationId,
+                "duplicate",
+                request.destinationPath,
+              );
+            },
+            undoOperation,
+            readFile: async (path) => ({
+              ...(await createApi().readFile(path)),
+              content: path,
+            }),
+          })}
+        />,
+      );
+      await settleEffects();
 
-    fireEvent.click(
-      openEntryActions("note.md").getByRole("menuitem", { name: "複製" }),
-    );
-    fireEvent.change(screen.getByRole("textbox", { name: "複製先のパス" }), {
-      target: { value: "copy.md" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "複製" }));
-    await waitFor(() => expect(duplicates).toHaveLength(1));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await screen.findByRole("textbox", { name: "本文エディター" });
+      fireEvent.click(
+        openEntryActions("note.md").getByRole("menuitem", { name: "複製" }),
+      );
+      fireEvent.change(screen.getByRole("textbox", { name: "複製先のパス" }), {
+        target: { value: "copy.md" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "複製" }));
+      await waitFor(() => expect(duplicates).toHaveLength(1));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
-    );
+      fireEvent.click(
+        screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+      );
 
-    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
-    expect(undoOperation).toHaveBeenCalledWith(
-      expect.objectContaining({
-        targetOperationId: duplicates[0]?.operationId,
-      }),
-    );
-  });
+      await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+      if (change === "input") {
+        const view = EditorView.findFromDOM(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        );
+        act(() =>
+          view?.dispatch({
+            changes: {
+              from: view.state.doc.length,
+              insert: " typed during undo",
+            },
+          }),
+        );
+      } else {
+        fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+        await waitFor(() =>
+          expect(
+            screen.getByRole("textbox", { name: "本文エディター" }),
+          ).toHaveTextContent("notes/day.md"),
+        );
+      }
+      await act(async () => {
+        releaseUndo.resolve();
+        await releaseUndo.promise;
+      });
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "ファイル操作を元に戻す" }),
+        ).toBeNull(),
+      );
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveTextContent(
+        change === "input" ? "note.md typed during undo" : "notes/day.md",
+      );
+      expect(undoOperation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetOperationId: duplicates[0]?.operationId,
+        }),
+      );
+    },
+  );
 
   test("offers operation Undo after moving an entry to Trash", async () => {
     const trashes: Parameters<BrowserApi["trashEntry"]>[0][] = [];

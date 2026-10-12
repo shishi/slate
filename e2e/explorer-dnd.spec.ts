@@ -86,6 +86,8 @@ test("moves a multi-selection together by dragging one selected entry", async ({
     directory.getByRole("treeitem", { name: "batch-two.txt", exact: true }),
   ).toBeVisible();
 
+  await page.locator(".operation-notice summary").press("Escape");
+  await page.locator(".operation-notice summary").click();
   await page.getByRole("button", { name: "移動を元に戻す" }).click();
 
   await expect(
@@ -346,6 +348,8 @@ for (const { collision, chain, trash, draft, partial } of [
         await expect(
           page.getByRole("treeitem", { name: destination, exact: true }),
         ).toBeVisible();
+        await page.locator(".operation-notice summary").press("Escape");
+        await page.locator(".operation-notice summary").click();
         await expect(
           page.getByRole("button", { name: "移動を元に戻す", exact: true }),
         ).toBeVisible();
@@ -536,6 +540,8 @@ for (const { collision, chain, trash, draft, partial } of [
           `[raw](${destination}/raw.html)`,
         );
       }
+      await page.locator(".operation-notice summary").press("Escape");
+      await page.locator(".operation-notice summary").click();
       await page
         .getByRole("button", {
           name: trash ? "ファイル操作を元に戻す" : "移動を元に戻す",
@@ -699,6 +705,8 @@ test("moves an offline-created folder after its pending uploads and preserves ra
     expect(await readFile(resolve(root, `${destination}/data.bin`))).toEqual(
       binary,
     );
+    await page.locator(".operation-notice summary").press("Escape");
+    await page.locator(".operation-notice summary").click();
     await page
       .getByRole("button", { name: "移動を元に戻す", exact: true })
       .click();

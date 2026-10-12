@@ -2866,7 +2866,27 @@ describe("SyncEngine", () => {
     });
     await engine.synchronize();
 
-    await engine.resolveConflict(serverChoice.operationId, "server");
+    for (const path of ["server.md", "local.md"]) {
+      await database?.put("drafts", {
+        path,
+        revision: 1,
+        baseRevision: "server-1",
+        content: `latest ${path}`,
+        updatedAt: Date.now() + 1,
+      });
+    }
+    await database?.put("pendingOperations", {
+      operationId: "older-server-edit",
+      path: "server.md",
+      baseRevision: "server-1",
+      content: "older than selected draft",
+      createdAt: serverChoice.createdAt + 1,
+    });
+    await engine.resolveConflict(
+      serverChoice.operationId,
+      "server",
+      "latest server.md",
+    );
     const replacement = await engine.resolveConflict(
       localChoice.operationId,
       "local",
@@ -2885,10 +2905,16 @@ describe("SyncEngine", () => {
     expect(replacement).toMatchObject({
       path: "local.md",
       baseRevision: "server-2",
-      content: "local retained by choice",
+      content: "latest local.md",
     });
     expect(replacement?.operationId).not.toBe(localChoice.operationId);
     expect(engine.state.pendingCount).toBe(1);
+    expect(await database?.getAll("drafts")).toEqual([]);
+    await engine.initializeLocal();
+    expect(decoder.decode(await vault.read("server.md"))).toBe("server choice");
+    expect(
+      (await database?.getAll("pendingOperations"))?.map((item) => item.path),
+    ).toEqual(["local.md"]);
   });
 
   test("evicts only confirmed-synced binaries in least-recently-used order", async () => {
