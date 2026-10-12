@@ -10,7 +10,7 @@ import { codeTheme, loadCodeHighlighter } from "./code-highlighter";
 import { SourceEditor } from "./source-editor";
 import { sourceLanguageForPath } from "./source-language";
 
-// Both language tables accepted by the user, including dialects and aliases.
+// Cover supported file languages and code-fence dialects and aliases.
 const examples = [
   ["Gemfile", "rb", 'source "https://example.test"', "source"],
   ["sample.js", "js", 'const value = "hello";', "const"],
