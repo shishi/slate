@@ -7,6 +7,7 @@ import type {
   RevisionReadResponse,
 } from "../../api/generated";
 import { ja } from "../../ui/ja";
+import { PreviewDialog } from "../../ui/preview-dialog";
 
 export type HistoryDocument = {
   path: string;
@@ -80,6 +81,7 @@ export function RevisionHistoryPane({
 }) {
   const [rows, setRows] = useState<RevisionListResponse["revisions"]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [historical, setHistorical] = useState<RevisionReadResponse | null>(
     null,
   );
@@ -106,6 +108,7 @@ export function RevisionHistoryPane({
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset file-specific history when the active path changes
   useEffect(() => {
     setSelected(null);
+    setPreviewOpen(false);
     setHistorical(null);
     setRows([]);
     setError(null);
@@ -227,7 +230,9 @@ export function RevisionHistoryPane({
           {loading || reading ? (
             <p role="status">{ja.history.loading}</p>
           ) : null}
-          {error ? <p role="alert">{error}</p> : null}
+          {error && (!previewOpen || error !== ja.history.versionFailed) ? (
+            <p role="alert">{error}</p>
+          ) : null}
           {notice ? <p role="status">{notice}</p> : null}
           {blockedReason ? <p>{blockedReason}</p> : null}
           {undoable ? (
@@ -257,6 +262,7 @@ export function RevisionHistoryPane({
                   disabled={!row.available || busy}
                   onClick={() => {
                     setSelected(row.revision);
+                    setPreviewOpen(true);
                     setNotice(null);
                   }}
                 >
@@ -276,23 +282,40 @@ export function RevisionHistoryPane({
               </li>
             ))}
           </ol>
+          {previewOpen && visible && selected ? (
+            <PreviewDialog
+              title={ja.history.comparison}
+              side="right"
+              onClose={() => setPreviewOpen(false)}
+            >
+              <strong>
+                {current.path} · {selected.slice(0, 12)}
+              </strong>
+              {reading ? <p role="status">{ja.history.loading}</p> : null}
+              {error === ja.history.versionFailed ? (
+                <p role="alert">{error}</p>
+              ) : null}
+              {historical ? (
+                historical.kind === "text" &&
+                historical.content !== undefined &&
+                current.content !== undefined ? (
+                  <TextComparison
+                    before={historical.content}
+                    current={current.content}
+                  />
+                ) : (
+                  <p>
+                    {ja.history.binaryInfo(
+                      historical.mediaType ?? ja.history.binary,
+                      historical.size.toLocaleString(),
+                    )}
+                  </p>
+                )
+              ) : null}
+            </PreviewDialog>
+          ) : null}
           {historical && selected ? (
             <>
-              {historical.kind === "text" &&
-              historical.content !== undefined &&
-              current.content !== undefined ? (
-                <TextComparison
-                  before={historical.content}
-                  current={current.content}
-                />
-              ) : (
-                <p>
-                  {ja.history.binaryInfo(
-                    historical.mediaType ?? ja.history.binary,
-                    historical.size.toLocaleString(),
-                  )}
-                </p>
-              )}
               <a
                 download
                 href={`/api/v1/revisions/content?${new URLSearchParams({ path: current.path, revision: selected })}`}

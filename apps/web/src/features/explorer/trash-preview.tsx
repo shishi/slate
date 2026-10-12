@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   TrashListResponseItemsItem,
   VaultEntry,
@@ -6,6 +6,7 @@ import type {
   VaultTreeResponse,
 } from "../../api/generated";
 import { ja } from "../../ui/ja";
+import { PreviewDialog } from "../../ui/preview-dialog";
 import { ImageViewer } from "../viewers/image-viewer";
 import { FileInfoViewer, MediaViewer } from "../viewers/media-viewer";
 import { PdfViewer } from "../viewers/pdf-viewer";
@@ -21,18 +22,12 @@ export function TrashPreview({
   listTree: () => Promise<VaultTreeResponse>;
   onClose: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [entries, setEntries] = useState<VaultEntry[] | null>(null);
   const [path, setPath] = useState<string | null>(
     item.type === "directory" ? null : item.trashId,
   );
   const [file, setFile] = useState<VaultFileResponse | null>(null);
   const [error, setError] = useState(false);
-  useLayoutEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, []);
   useEffect(() => {
     if (item.type !== "directory") return;
     let active = true;
@@ -75,21 +70,7 @@ export function TrashPreview({
   const url = `/api/v1/trash/content?path=${encodeURIComponent(path ?? item.trashId)}`;
   const mediaType = file?.mediaType ?? "application/octet-stream";
   return (
-    <dialog
-      ref={dialog}
-      className="operation-dialog trash-preview-dialog"
-      aria-labelledby="trash-preview-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-    >
-      <header>
-        <h2 id="trash-preview-title">{ja.trash.previewTitle}</h2>
-        <button type="button" onClick={onClose}>
-          {ja.common.close}
-        </button>
-      </header>
+    <PreviewDialog title={ja.trash.previewTitle} side="left" onClose={onClose}>
       <p>{ja.trash.previewHelp}</p>
       {item.type === "directory" ? (
         entries === null && !error ? (
@@ -154,6 +135,6 @@ export function TrashPreview({
           )}
         </div>
       ) : null}
-    </dialog>
+    </PreviewDialog>
   );
 }

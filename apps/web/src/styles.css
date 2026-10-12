@@ -584,7 +584,7 @@ select {
   overflow: auto;
 }
 
-.revision-history-pane [role="dialog"] {
+.revision-history-pane [role="dialog"]:not(.preview-dialog) {
   border: 1px solid var(--accent);
   padding: 0.75rem;
   margin-block: 0.75rem;
@@ -2602,18 +2602,36 @@ kbd {
   }
 }
 
-.trash-preview-dialog {
-  width: min(70rem, calc(100vw - 2rem));
+.preview-dialog {
+  inset: 4rem auto auto;
+  margin: 0;
+  transform: none;
+  max-height: calc(100dvh - 5rem);
+  max-width: 70rem;
 }
 
-.trash-preview-dialog > header {
+.preview-dialog::backdrop {
+  background: transparent;
+}
+
+.preview-dialog-left {
+  left: calc(48px + var(--explorer-width, 280px) + 1rem);
+  width: calc(100vw - 48px - var(--explorer-width, 280px) - 2rem);
+}
+
+.preview-dialog-right {
+  right: calc(var(--toc-width, 256px) + 1rem);
+  width: calc(100vw - var(--toc-width, 256px) - 2rem);
+}
+
+.preview-dialog > header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
 }
 
-.trash-preview-dialog > strong {
+.preview-dialog > strong {
   overflow-wrap: anywhere;
 }
 
@@ -2636,6 +2654,22 @@ kbd {
   display: flex;
   height: 60vh;
   min-width: 0;
+}
+
+@media (max-width: 800px) {
+  .preview-dialog {
+    inset: auto 1rem 1rem;
+    width: calc(100vw - 2rem);
+    height: 50dvh;
+    max-height: 50dvh;
+    padding: 1rem;
+    align-content: start;
+  }
+
+  .explorer-panel:has(.preview-dialog),
+  .status-panel:has(.preview-dialog) {
+    bottom: calc(50dvh + 2rem);
+  }
 }
 
 .shortcut-help-dialog {

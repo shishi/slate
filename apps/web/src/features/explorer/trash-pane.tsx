@@ -81,6 +81,10 @@ export function TrashPane({
     try {
       const next = await listTrash();
       setItems(next.items);
+      setPreview(
+        (current) =>
+          next.items.find((item) => item.trashId === current?.trashId) ?? null,
+      );
       setSelectedId((current) =>
         next.items.some(({ trashId }) => trashId === current)
           ? current
@@ -164,13 +168,12 @@ export function TrashPane({
               key={item.trashId}
               onClick={() => {
                 setSelectedId(item.trashId);
-                if (
-                  readFile &&
-                  listTree &&
-                  item.type !== "unsupported" &&
-                  !busy
-                )
-                  setPreview(item);
+                if (!busy)
+                  setPreview(
+                    readFile && listTree && item.type !== "unsupported"
+                      ? item
+                      : null,
+                  );
               }}
               role="option"
               type="button"
@@ -199,6 +202,7 @@ export function TrashPane({
       ) : null}
       {preview && readFile && listTree ? (
         <TrashPreview
+          key={preview.trashId}
           item={preview}
           readFile={readFile}
           listTree={listTree}
