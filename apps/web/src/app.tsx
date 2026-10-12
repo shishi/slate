@@ -3694,7 +3694,12 @@ export function App({
       }
       closeOperation();
       await refreshTree();
-      if (operation.kind === "create_file") await openFile(destinationPath);
+      if (
+        operation.kind === "create_file" &&
+        (await openFile(destinationPath))
+      ) {
+        setDocumentViewMode("source");
+      }
     } catch (operationError) {
       const operationCode =
         operationError &&

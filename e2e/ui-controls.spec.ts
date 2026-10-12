@@ -60,7 +60,12 @@ for (const mobile of [false, true]) {
             ).content,
         )
         .toContain(`# ${entry} から作成`);
+      if (entry !== "shortcut")
+        await page
+          .getByRole("button", { name: "プレビュー", exact: true })
+          .click();
     }
+    await page.getByRole("button", { name: "編集", exact: true }).click();
     await page.reload();
     await expect(
       page.getByRole("textbox", { name: "本文エディター" }),

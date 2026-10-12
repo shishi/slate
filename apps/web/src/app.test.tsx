@@ -14,6 +14,7 @@ import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import "./test/setup";
 import { App, type BrowserApi } from "./app";
+import { DEFAULT_LAYOUT_STATE } from "./features/workspace/layout-state";
 
 const tree = {
   entries: [
@@ -3472,6 +3473,14 @@ describe("App", () => {
   ])(
     "numbers a new file collision for %s and opens the created path",
     async (requested, existing, numbered, expected) => {
+      localStorage.setItem(
+        "slate.workspace-layout.v1",
+        JSON.stringify({
+          ...DEFAULT_LAYOUT_STATE,
+          markdownViewMode: "safe",
+          htmlViewMode: "safe",
+        }),
+      );
       const occupied = {
         entries: [
           ...tree.entries,
@@ -3522,6 +3531,16 @@ describe("App", () => {
       expect(
         screen.getByRole("tab", { name: expected.split("/").at(-1) }),
       ).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("button", { name: "編集" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toBeVisible();
+      expect(
+        JSON.parse(localStorage.getItem("slate.workspace-layout.v1") ?? "{}"),
+      ).toMatchObject({ markdownViewMode: "safe", htmlViewMode: "safe" });
       fireEvent.click(
         screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
       );
@@ -3535,6 +3554,10 @@ describe("App", () => {
   );
 
   test("creates an offline note after loading an empty Vault", async () => {
+    localStorage.setItem(
+      "slate.workspace-layout.v1",
+      JSON.stringify({ ...DEFAULT_LAYOUT_STATE, markdownViewMode: "safe" }),
+    );
     const getTree = vi
       .fn()
       .mockResolvedValueOnce({ entries: [] })
@@ -3565,6 +3588,10 @@ describe("App", () => {
     );
     expect(await screen.findByRole("tab", { name: "test.md" })).toHaveAttribute(
       "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "編集" })).toHaveAttribute(
+      "aria-pressed",
       "true",
     );
     expect(screen.queryByRole("dialog")).toBeNull();
