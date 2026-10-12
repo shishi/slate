@@ -123,6 +123,86 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test("reads only local edits for online search and includes cached files offline", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    for (const path of ["cached.md", "draft.md"]) {
+      await vault.write(path, new TextEncoder().encode("old keyword"));
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: "v1",
+        size: 11,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+      });
+    }
+    const draft: DraftSnapshot = {
+      path: "draft.md",
+      content: "new keyword",
+      revision: 1,
+      baseRevision: "v1",
+      updatedAt: 2,
+    };
+    await database.put("drafts", draft);
+    const remote = {
+      search: vi.fn(async () => {
+        // A completed sync can clear the draft while an older search is in flight.
+        await database?.delete("drafts", "draft.md");
+        return {
+          results: [
+            {
+              path: "cached.md",
+              score: 100,
+              snippet: "old keyword",
+              highlightStart: 4,
+              highlightEnd: 11,
+            },
+          ],
+          scope: "vault",
+          unavailablePaths: [],
+        };
+      }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      readPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const read = vi.spyOn(vault, "read");
+    const online = await api.search?.("keyword");
+    expect(online?.results.map((result) => result.path)).toEqual([
+      "cached.md",
+      "draft.md",
+    ]);
+    expect(
+      online?.results.find((result) => result.path === "draft.md"),
+    ).toMatchObject({ snippet: "new keyword", local: "draft" });
+    expect(read).not.toHaveBeenCalled();
+    await database.put("drafts", draft);
+    vi.mocked(
+      remote.search as NonNullable<BrowserApi["search"]>,
+    ).mockRejectedValue(new NetworkError(new TypeError("offline")));
+    const offline = await api.search?.("keyword");
+    expect(offline?.scope).toBe("local");
+    expect(offline?.results.map((result) => result.path)).toEqual([
+      "cached.md",
+      "draft.md",
+    ]);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith("cached.md");
+  });
+
   test.each(["metadata", "content"])(
     "continues real-Vault-style per-file failures, keeps cached bytes, and recovers on retry (%s)",
     async (failureStage) => {

@@ -92,6 +92,20 @@ async function openDescriptorCount(
 }
 
 describe("VaultReader", () => {
+  test("reads search text and unavailable metadata without revisions", async () => {
+    await withVault(async (root) => {
+      const reader = new VaultReader(root);
+      for (const path of ["Alpha/note.md", "binary.bin", "too-large.txt"]) {
+        const { revision: _revision, ...expected } = await reader.read(path);
+        expect(await reader.readForSearch(path)).toEqual(expected);
+      }
+      await symlink("/etc/passwd", join(root, "outside"));
+      await expect(reader.readForSearch("outside/file")).rejects.toMatchObject({
+        code: "symlink_unsupported",
+      });
+    });
+  });
+
   test("lists a deterministic tree while marking .git and .obsidian as hidden", async () => {
     await withVault(async (root) => {
       await writeFile(join(root, ".__smb0006"), "pending deletion");

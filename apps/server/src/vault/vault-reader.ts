@@ -275,9 +275,21 @@ export class VaultReader {
     return this.readAccess(() => this.readUnlocked(path, maxReadBytes));
   }
 
+  readForSearch(path: string) {
+    return this.readAccess(async () => {
+      const { revision: _revision, ...file } = await this.readUnlocked(
+        path,
+        this.maxReadBytes,
+        false,
+      );
+      return file;
+    });
+  }
+
   private async readUnlocked(
     path: string,
     maxReadBytes: number,
+    includeRevision = true,
   ): Promise<TextRead | BinaryRead | SymlinkRead> {
     const entry = await resolveVaultEntryPath(this.root, path);
     const status = await lstat(entry).catch((error) => {
@@ -298,7 +310,7 @@ export class VaultReader {
         updatedAt: link.updatedAt,
       };
     }
-    const file = await this.openFile(path);
+    const file = await this.openFile(path, includeRevision);
     try {
       if (file.size > Math.min(this.maxReadBytes, maxReadBytes)) {
         return {
@@ -399,7 +411,10 @@ export class VaultReader {
     };
   }
 
-  private async openFile(path: string): Promise<OpenedFile> {
+  private async openFile(
+    path: string,
+    includeRevision = true,
+  ): Promise<OpenedFile> {
     const absolute = await resolveExistingVaultPath(this.root, path);
     let handle: FileHandle | undefined;
     try {
@@ -409,7 +424,7 @@ export class VaultReader {
       return {
         absolute,
         handle,
-        revision: await revisionForHandle(handle),
+        revision: includeRevision ? await revisionForHandle(handle) : "",
         updatedAt: fileStatus.mtime.toISOString(),
         size: fileStatus.size,
         mediaType: mediaTypeFor(basename(absolute)),

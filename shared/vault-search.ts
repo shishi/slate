@@ -343,14 +343,6 @@ function originalRange(value: string, start: number, end: number) {
   return { start: originalStart, end: value.length };
 }
 
-function* bigrams(value: string): Generator<string> {
-  let previous: string | undefined;
-  for (const { segment } of segmenter.segment(value)) {
-    if (previous !== undefined) yield JSON.stringify([previous, segment]);
-    previous = segment;
-  }
-}
-
 export function compareSearchResults(
   left: SearchResult,
   right: SearchResult,
@@ -368,6 +360,72 @@ export function searchVault(
   documents: readonly SearchDocument[],
   query: string,
   options: SearchOptions = {},
+): SearchResult[] {
+  return searchDocuments(documents, query, options, documentFields);
+}
+
+export class VaultSearchIndex {
+  private readonly cache = new Map<
+    string,
+    {
+      content: string | undefined;
+      updatedAt: string | undefined;
+      parsed: ReturnType<typeof documentFields>;
+      bytes: number;
+    }
+  >();
+  private bytes = 0;
+
+  search(
+    documents: readonly SearchDocument[],
+    query: string,
+    options: SearchOptions = {},
+  ) {
+    return searchDocuments(documents, query, options, (document) => {
+      const cached = this.cache.get(document.path);
+      this.cache.delete(document.path);
+      if (cached) this.bytes -= cached.bytes;
+      const parsed =
+        cached &&
+        cached.content === document.content &&
+        cached.updatedAt === document.updatedAt
+          ? cached.parsed
+          : documentFields(document);
+      // Bound retained UTF-16 text, including normalized fields, to 16 MiB.
+      const bytes =
+        2 *
+        (document.path.length +
+          (document.content?.length ?? 0) +
+          parsed.fields.reduce(
+            (size, field) => size + field.value.length + field.text.length,
+            0,
+          ));
+      const limit = 16 * 1024 * 1024;
+      if (bytes <= limit) {
+        while (this.bytes + bytes > limit) {
+          const oldest = this.cache.entries().next().value;
+          if (!oldest) break;
+          this.cache.delete(oldest[0]);
+          this.bytes -= oldest[1].bytes;
+        }
+        this.cache.set(document.path, {
+          content: document.content,
+          updatedAt: document.updatedAt,
+          parsed,
+          bytes,
+        });
+        this.bytes += bytes;
+      }
+      return parsed;
+    });
+  }
+}
+
+function searchDocuments(
+  documents: readonly SearchDocument[],
+  query: string,
+  options: SearchOptions,
+  fieldsForDocument: typeof documentFields,
 ): SearchResult[] {
   if (new TextEncoder().encode(query).length > MAX_SEARCH_QUERY_BYTES)
     throw new Error("search_query_too_long");
@@ -399,41 +457,15 @@ export function searchVault(
   }
   const terms = searchTerms(query);
   if (terms.length === 0) return [];
-  const indexed = documents.map((document) => ({
-    document,
-    ...documentFields(document),
-  }));
-  const postings = new Map<string, Set<number>>();
-  const queryGrams = terms.flatMap((term) => [...bigrams(term.value)]);
-  if (queryGrams.length > 0)
-    indexed.forEach(({ fields }, index) => {
-      for (const { text } of fields)
-        for (const gram of bigrams(text)) {
-          let paths = postings.get(gram);
-          if (!paths) {
-            paths = new Set();
-            postings.set(gram, paths);
-          }
-          paths.add(index);
-        }
-    });
-  let candidates = new Set(indexed.map((_document, index) => index));
-  for (const gram of queryGrams) {
-    const matches = postings.get(gram);
-    candidates = new Set(
-      [...candidates].filter((index) => matches?.has(index)),
-    );
-  }
   const results: SearchResult[] = [];
-  for (const index of candidates) {
-    const { document, fields, updatedAt } = indexed[index];
+  for (const document of documents) {
+    const { fields, updatedAt } = fieldsForDocument(document);
     let score = 0;
     let matchedAll = true;
     let excerpt:
       | { value: string; start: number; end: number; weight: number }
       | undefined;
     for (const term of terms) {
-      // Bigrams narrow candidates; literal verification rejects reordered or separated grams.
       const match = fields
         .map((candidate) => ({ candidate, at: fieldMatch(candidate, term) }))
         .find(({ at }) => at >= 0);

@@ -31,6 +31,7 @@ import {
   type SearchDocument,
   type SearchResponse,
   searchVault,
+  VaultSearchIndex,
 } from "../../../../shared/vault-search";
 import { ApiError, NetworkError } from "../api/client";
 import type {
@@ -2461,8 +2462,9 @@ export function createOfflineApi(
       entries: tree.entries.filter((entry) => !paths.has(entry.path)),
     };
   };
+  const searchIndex = new VaultSearchIndex();
   // Read one durable snapshot so local drafts cannot be replaced by a remote match.
-  const readSearchDocuments = () =>
+  const readSearchDocuments = (localOnly = false, selectedPath?: string) =>
     mutationGate.runExclusive(async () => {
       const drafts = new Map(
         (await database.getAll("drafts")).map((draft) => [draft.path, draft]),
@@ -2489,22 +2491,25 @@ export function createOfflineApi(
         ...pending.keys(),
         ...conflicts.keys(),
       ])) {
+        if (selectedPath !== undefined && path !== selectedPath) continue;
         const entry = replica.get(path);
         const draft = drafts.get(path);
         const operation = pending.get(path);
         const conflict = conflicts.get(path);
-        const cached =
+        if (localOnly && !draft && !operation && !conflict) continue;
+        let content =
+          draft && (!operation || draft.updatedAt >= operation.createdAt)
+            ? draft.content
+            : (operation?.content ?? conflict?.localValue);
+        if (
+          content === undefined &&
           entry &&
           !entry.onlineOnly &&
           (entry.kind === "text" || entry.kind === "html")
-            ? await vault.read(path)
-            : undefined;
-        const content =
-          draft && (!operation || draft.updatedAt >= operation.createdAt)
-            ? draft.content
-            : (operation?.content ??
-              conflict?.localValue ??
-              (cached ? decoder.decode(cached) : undefined));
+        ) {
+          const cached = await vault.read(path);
+          if (cached) content = decoder.decode(cached);
+        }
         documents.push({
           path,
           content,
@@ -2741,16 +2746,18 @@ export function createOfflineApi(
         ),
       ].sort(),
     search: async (query, options): Promise<SearchResponse> => {
-      const documents = await readSearchDocuments();
-      const local = searchVault(documents, query, options);
+      searchVault([], query, options);
+      const documents = await readSearchDocuments(true, options?.path);
+      const local = searchIndex.search(documents, query, options);
       let result: SearchResponse;
       try {
         if (!remote.search) throw new Error("search_unavailable");
         result = await remote.search(query, options);
       } catch (error) {
         if (error instanceof ApiError && error.status < 500) throw error;
+        const documents = await readSearchDocuments(false, options?.path);
         return {
-          results: local,
+          results: searchIndex.search(documents, query, options),
           scope: "local",
           unavailablePaths: documents
             .filter(

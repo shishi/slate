@@ -1,5 +1,36 @@
 import { expect, test } from "bun:test";
-import { regexReplacementCandidates, searchVault } from "./vault-search";
+import {
+  regexReplacementCandidates,
+  searchVault,
+  VaultSearchIndex,
+} from "./vault-search";
+
+test("refreshes cached search fields after edits, metadata changes and removal", () => {
+  const index = new VaultSearchIndex();
+  const documents = [
+    { path: "note.md", content: "# before", updatedAt: "2026-01-01" },
+  ];
+  expect(index.search(documents, "before")).toEqual(
+    searchVault(documents, "before"),
+  );
+  documents[0].content = "# after";
+  documents[0].updatedAt = "2026-02-01";
+  expect(index.search(documents, "before")).toEqual([]);
+  expect(index.search(documents, "after")).toEqual(
+    searchVault(documents, "after"),
+  );
+  documents[0].updatedAt = "2026-03-01";
+  expect(index.search(documents, "after")[0]?.updatedAt).toBe("2026-03-01");
+  expect(index.search([], "after")).toEqual([]);
+});
+
+test("searches ten MiB of plain text within one second", () => {
+  const content = "ordinary searchable text\n".repeat(450_000);
+  const start = performance.now();
+  const results = searchVault([{ path: "large.txt", content }], "searchable");
+  expect(results.map((result) => result.path)).toEqual(["large.txt"]);
+  expect(performance.now() - start).toBeLessThan(1_000);
+});
 
 test("previews replacement captures and rejects more than 100000 candidates", () => {
   expect(
