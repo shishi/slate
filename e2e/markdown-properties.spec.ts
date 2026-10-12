@@ -177,15 +177,17 @@ test("edits Markdown properties through canonical save and reload", async ({
   });
   await expect(sourceEditor).toBeVisible();
   await expect(propertiesPane).toBeVisible();
-  const [editorBox, propertiesBox] = await Promise.all([
-    sourceEditor.boundingBox(),
-    propertiesPane.boundingBox(),
-  ]);
-  expect(editorBox).not.toBeNull();
-  expect(propertiesBox).not.toBeNull();
-  expect(propertiesBox?.x).toBeGreaterThan(
-    (editorBox?.x ?? 0) + (editorBox?.width ?? 0),
-  );
+  await expect(async () => {
+    const [editorBox, propertiesBox] = await Promise.all([
+      sourceEditor.boundingBox(),
+      propertiesPane.boundingBox(),
+    ]);
+    expect(editorBox).not.toBeNull();
+    expect(propertiesBox).not.toBeNull();
+    expect(propertiesBox?.x).toBeGreaterThan(
+      (editorBox?.x ?? 0) + (editorBox?.width ?? 0),
+    );
+  }).toPass({ timeout: 5000 });
   await expect(titleProperty.getByRole("textbox", { name: "値" })).toHaveValue(
     "Initial title",
   );

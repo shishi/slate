@@ -8378,7 +8378,7 @@ describe("App", () => {
     ).toBeVisible();
   });
 
-  test("shows foldable Markdown properties above editing and preview without a second form", async () => {
+  test("edits Markdown properties only inside the right pane", async () => {
     const source = "---\ntitle: Hello\n---\nBody\n";
     const { container } = render(
       <App
@@ -8399,20 +8399,18 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
 
-    const properties = container.querySelector(".document-properties");
-    expect(properties).not.toBeNull();
-    const details = properties?.querySelector("details");
-    expect(details).not.toHaveAttribute("open");
-    if (!details) throw new Error("Properties details was not created");
+    expect(container.querySelector(".document-properties")).toBeNull();
 
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-    fireEvent.click(
-      screen.getByRole("button", { name: "本文上部の属性を開く" }),
-    );
-    expect(details).toHaveAttribute("open");
+    const pane = screen.getByRole("tabpanel", { name: "属性" });
+    const property = within(pane).getByRole("region", { name: "属性 title" });
+    expect(property).toBeVisible();
+    fireEvent.change(within(property).getByRole("textbox", { name: "値" }), {
+      target: { value: "Sidebar title" },
+    });
     expect(
-      within(details).getByRole("region", { name: "属性 title" }),
-    ).toBeVisible();
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    ).toHaveTextContent("title: Sidebar title");
     expect(container.querySelectorAll(".markdown-properties")).toHaveLength(1);
     expect(
       screen.getByRole("textbox", { name: "本文エディター" }),
@@ -8454,7 +8452,7 @@ describe("App", () => {
     );
   });
 
-  test("preserves unfinished property form state while folded and switching right-pane tabs", async () => {
+  test("preserves unfinished property form state when switching right-pane tabs", async () => {
     const source = "---\ntitle: Hello\n---\nBody\n";
     render(
       <App
@@ -8479,19 +8477,9 @@ describe("App", () => {
       target: { value: "draft-property" },
     });
 
-    const details = screen.getByText("属性", {
-      selector: "summary",
-    }).parentElement;
-    if (!details) throw new Error("Properties details was not created");
-    fireEvent.click(screen.getByText("属性", { selector: "summary" }));
     fireEvent.click(screen.getByRole("tab", { name: "目次" }));
-    expect(
-      screen.getByRole("textbox", { name: "新しい属性名" }),
-    ).not.toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "新しい属性名" })).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-    fireEvent.click(
-      screen.getByRole("button", { name: "本文上部の属性を開く" }),
-    );
 
     expect(screen.getByRole("textbox", { name: "新しい属性名" })).toHaveValue(
       "draft-property",

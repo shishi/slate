@@ -41,8 +41,6 @@ Body
 
     render(<MarkdownProperties onChange={vi.fn()} source={source} />);
 
-    const summary = screen.getByText("属性");
-    expect(summary.closest("details")).toHaveAttribute("open");
     expect(
       within(propertyRegion("title")).getByRole("textbox", { name: "値" }),
     ).toHaveValue("Hello");

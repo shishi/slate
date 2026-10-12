@@ -815,7 +815,6 @@ export function App({
   const [explorerView, setExplorerView] = useState<"files" | "trash">("files");
   const [tocOpen, setTocOpen] = useState(false);
   const [rightPaneView, setRightPaneView] = useState<RightPaneView>("toc");
-  const propertiesPanelRef = useRef<HTMLFieldSetElement>(null);
   const [editorCommands, setEditorCommands] = useState<WorkspaceCommand[]>([]);
   const [fileCommands, setFileCommands] = useState<WorkspaceCommand[]>([]);
   const [viewerCommands, setViewerCommands] = useState<WorkspaceCommand[]>([]);
@@ -4449,11 +4448,7 @@ export function App({
       setTocOpen(true);
       setExplorerOpen(false);
     }
-    focusRegion(
-      view === "properties"
-        ? ".document-properties summary"
-        : `#right-pane-tab-${view}`,
-    );
+    focusRegion(`#right-pane-tab-${view}`);
   };
   const commandItems: SwitcherItem[] = [
     {
@@ -4985,13 +4980,10 @@ export function App({
   const documentProperties =
     documentLanguage === "markdown" && document && !document.readOnly ? (
       <fieldset
-        className="document-properties"
-        ref={propertiesPanelRef}
         disabled={!documentEditable}
         style={{ border: 0, margin: 0, padding: 0 }}
       >
         <MarkdownProperties
-          initiallyExpanded={rightPaneView === "properties"}
           api={api}
           onConvertProperty={
             api.readReplacementDocuments && api.replaceTexts
@@ -6264,7 +6256,6 @@ export function App({
               ) : null}
             </section>
           ) : null}
-          {documentProperties}
           {documentViewer === "image" && document ? (
             <ImageViewer
               onCommandsChange={setViewerCommands}
@@ -6636,12 +6627,7 @@ export function App({
                     setRightPaneView,
                   )
                 }
-                onClick={() => {
-                  setRightPaneView("properties");
-                  const details =
-                    propertiesPanelRef.current?.querySelector("details");
-                  if (details) details.open = true;
-                }}
+                onClick={() => setRightPaneView("properties")}
                 role="tab"
                 tabIndex={rightPaneView === "properties" ? 0 : -1}
                 type="button"
@@ -6716,29 +6702,15 @@ export function App({
               id="right-pane-properties"
               role="tabpanel"
             >
-              <section
-                aria-label={ja.properties.title}
-                className="markdown-properties-pane"
-              >
-                <h2>{ja.properties.title}</h2>
-                {documentProperties ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const details =
-                        propertiesPanelRef.current?.querySelector("details");
-                      if (!details) return;
-                      details.open = true;
-                      details.scrollIntoView?.({ block: "nearest" });
-                      details.querySelector("summary")?.focus();
-                    }}
-                  >
-                    {ja.app.openDocumentProperties}
-                  </button>
-                ) : (
+              {documentProperties ?? (
+                <section
+                  aria-label={ja.properties.title}
+                  className="markdown-properties-pane"
+                >
+                  <h2>{ja.properties.title}</h2>
                   <p>{ja.app.propertiesHelp}</p>
-                )}
-              </section>
+                </section>
+              )}
             </div>
             <div
               aria-labelledby="right-pane-tab-links"

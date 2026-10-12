@@ -513,7 +513,6 @@ export const ja = {
     refreshServer: "サーバー版を再取得",
     selectExplorerFile: "ファイル一覧からファイルを選択してください。",
     propertiesHelp: "編集可能なMarkdownファイルを開くと表示されます。",
-    openDocumentProperties: "本文上部の属性を開く",
     diagnostics: "診断情報",
   },
   status: {
