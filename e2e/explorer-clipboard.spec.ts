@@ -287,7 +287,7 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
     await expect(
       page.getByText("2項目を複製しました。", { exact: true }),
     ).toBeVisible();
-    await expect(page.getByText(/元に戻せる操作: 一括コピー/)).toBeVisible();
+    await expect(page.getByText(/取り消し対象: 一括コピー/)).toBeVisible();
     await page
       .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
       .click();
@@ -395,9 +395,7 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
     await page
       .getByRole("button", { name: "ごみ箱へ移動する", exact: true })
       .click();
-    await expect(
-      page.getByText(/元に戻せる操作: ごみ箱への移動/),
-    ).toBeVisible();
+    await expect(page.getByText(/取り消し対象: ごみ箱への移動/)).toBeVisible();
     await page.reload();
     await expect(
       page.getByRole("treeitem", { name: "offline-text-copy.md", exact: true }),

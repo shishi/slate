@@ -248,7 +248,9 @@ export const ja = {
       `${count}件のファイルを添付できませんでした。`,
     attached: (count: number) => `${count}件のファイルを添付しました。`,
     restored: (path: string) => `${path} を復元しました。`,
-    undoable: (action: string) => `元に戻せる操作: ${action} — `,
+    undoTarget: (action: string) => `取り消し対象: ${action} — `,
+    undoHelp:
+      "対象の変更や復元先の同名項目により、元に戻せない場合があります。",
     recoveryLabel: (path: string) => `移動前の編集 ${path}`,
     originalPath: "元のパス: ",
     unpinFile: (label: string) => `${label} の固定を解除`,

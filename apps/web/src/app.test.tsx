@@ -3635,6 +3635,13 @@ describe("App", () => {
     await waitFor(() => expect(creates).toHaveLength(1));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
+    expect(screen.getByText("取り消し対象: 作成 — notes/new.md")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+    ).toHaveAccessibleDescription(
+      "対象の変更や復元先の同名項目により、元に戻せない場合があります。",
+    );
+
     fireEvent.click(
       screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
     );
@@ -3889,7 +3896,7 @@ describe("App", () => {
       await screen.findByText("notes に2件のファイルをアップロードしました。"),
     ).toBeVisible();
     expect(
-      screen.getByText("元に戻せる操作: アップロード — notes の2件"),
+      screen.getByText("取り消し対象: アップロード — notes の2件"),
     ).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
@@ -4120,7 +4127,7 @@ describe("App", () => {
       }),
     );
     expect(
-      await screen.findByText("元に戻せる操作: 一括コピー — 2項目"),
+      await screen.findByText("取り消し対象: 一括コピー — 2項目"),
     ).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
@@ -5595,7 +5602,7 @@ describe("App", () => {
     await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
     expect(
       await screen.findByText(
-        "元に戻せる操作: 一括ごみ箱 — note.md、notes/day.md",
+        "取り消し対象: 一括ごみ箱 — note.md、notes/day.md",
       ),
     ).toBeVisible();
     fireEvent.click(

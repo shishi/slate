@@ -5509,14 +5509,22 @@ export function App({
       {notice || undoableOperation ? (
         <div className="operation-notice">
           {notice ? <p role="status">{notice}</p> : null}
-          {undoableOperation?.kind === "file" ? (
-            <p>
-              {ja.app.undoable(undoableOperation.action)}
-              {undoableOperation.path}
-            </p>
+          {undoableOperation ? (
+            <div>
+              {undoableOperation.kind === "file" ? (
+                <p>
+                  {ja.app.undoTarget(undoableOperation.action)}
+                  {undoableOperation.path}
+                </p>
+              ) : null}
+              <p id="operation-undo-help">
+                <small>{ja.app.undoHelp}</small>
+              </p>
+            </div>
           ) : null}
           {undoableOperation ? (
             <button
+              aria-describedby="operation-undo-help"
               disabled={undoBusy}
               onClick={() => void undoLastOperation()}
               type="button"
