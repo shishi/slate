@@ -106,7 +106,7 @@ docker compose up
 Compose は Main と Run を別のコンテナーで起動します。
 Run は `Containerfile` の `html-run` ターゲットで、静的な実行ホストだけを含みます。
 Vault、SQLite、環境ファイル、認証情報をマウントせず、ファイルシステムも読み取り専用です。
-Main は localhost の8787番、Run は8789番へ公開します。
+ブラウザーで `http://127.0.0.1:8787` を開きます。Run は `http://127.0.0.1:8789` です。
 
 Rootless Podman で Main だけを起動する場合は、別の保存先を用意します。
 この構成には Run がないため、HTML のスクリプト実行は利用できません。
