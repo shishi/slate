@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   cp,
   mkdir,
@@ -15,6 +16,55 @@ import { createBackup, restoreBackup } from "../src/backup";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { openRuntimeLedger } from "../src/change/runtime-lifecycle";
 import type { Ledger } from "../src/storage/ledger";
+
+test("backs up and restores 671 files within the bulk operation budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-bulk-"));
+  const vaultRoot = join(root, "vault");
+  const stateRoot = join(root, "state");
+  await mkdir(vaultRoot);
+  (await openRuntimeLedger(vaultRoot, stateRoot)).close();
+  try {
+    const hashes = new Map<string, string>();
+    for (let index = 0; index < 671; index++) {
+      const path = `${index}.${index < 324 ? "md" : "bin"}`;
+      const bytes = Buffer.alloc(index < 324 ? 7_000 : 133_000, index % 256);
+      await writeFile(join(vaultRoot, path), bytes);
+      hashes.set(path, createHash("sha256").update(bytes).digest("hex"));
+    }
+    const backup = join(root, "backup");
+    const started = performance.now();
+    await createBackup(
+      {
+        vaultRoot,
+        stateRoot,
+        host: "127.0.0.1",
+        port: 8787,
+        allowedOrigin: "http://localhost:5173",
+        version: "0.1.0",
+      },
+      backup,
+    );
+    const backupMs = performance.now() - started;
+    const restoreStarted = performance.now();
+    await restoreBackup(
+      backup,
+      join(root, "restored-vault"),
+      join(root, "restored-state"),
+    );
+    const restoreMs = performance.now() - restoreStarted;
+    for (const [path, expected] of hashes) {
+      expect(
+        createHash("sha256")
+          .update(await readFile(join(root, "restored-vault", path)))
+          .digest("hex"),
+      ).toBe(expected);
+    }
+    expect(backupMs).toBeLessThan(10_000);
+    expect(restoreMs).toBeLessThan(10_000);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("resumes a restore after state publication and blocks runtime startup until Vault is ready", async () => {
   const root = await mkdtemp(join(tmpdir(), "slate-backup-resume-"));

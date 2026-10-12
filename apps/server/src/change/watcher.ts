@@ -126,15 +126,40 @@ export class VaultWatcher {
       if (code === "ENOENT" || code === "ENOTDIR") return;
       throw error;
     }
-    for (const entry of entries) {
-      if (entry.type !== "file") continue;
+    const files = entries.filter((entry) => entry.type === "file");
+    if (initial) {
+      const baselines: Parameters<
+        Ledger["recordExternalRevisions"]
+      >[0][number][] = [];
+      try {
+        let next = 0;
+        const results = await Promise.allSettled(
+          Array.from({ length: Math.min(16, files.length) }, async () => {
+            while (next < files.length) {
+              const entry = files[next++];
+              await this.recordExternalRevision(
+                resolve(this.options.vaultRoot, entry.path),
+                true,
+                baselines,
+              );
+            }
+          }),
+        );
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed?.status === "rejected") throw failed.reason;
+      } finally {
+        // Every baseline is durably captured before its ledger transaction commits.
+        this.options.ledger.recordExternalRevisions(baselines);
+      }
+      return;
+    }
+    for (const entry of files) {
       try {
         await this.recordExternalRevision(
           resolve(this.options.vaultRoot, entry.path),
           initial,
         );
       } catch (error) {
-        if (initial) throw error;
         this.reportError(error);
       }
     }
@@ -143,6 +168,7 @@ export class VaultWatcher {
   private async recordExternalRevision(
     absolute: string,
     initial = false,
+    baselines?: Parameters<Ledger["recordExternalRevisions"]>[0][number][],
   ): Promise<void> {
     const path = relative(this.options.vaultRoot, resolve(absolute))
       .split(sep)
@@ -188,6 +214,15 @@ export class VaultWatcher {
         revision,
         content.stream(),
       );
+      if (initial && !latest && baselines) {
+        baselines.push({
+          path,
+          revision,
+          observedAt: this.options.now().toISOString(),
+          client: "baseline",
+        });
+        return;
+      }
       const record = this.options.ledger.recordExternalRevision(
         path,
         revision,

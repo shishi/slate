@@ -35,6 +35,43 @@ const pending = {
 };
 
 describe("Ledger", () => {
+  test("rolls back an external revision batch and persists its complete retry", async () => {
+    await withLedger(async (ledger, databasePath) => {
+      const records = ["first.md", "second.md"].map((path) => ({
+        path,
+        revision: path,
+        observedAt: "2026-10-12T00:00:00.000Z",
+        client: "baseline",
+      }));
+      const database = new Database(databasePath);
+      try {
+        database.exec(
+          "CREATE TRIGGER fail_second BEFORE INSERT ON revisions WHEN NEW.path = 'second.md' BEGIN SELECT RAISE(ABORT, 'capture_failed'); END",
+        );
+        expect(() => ledger.recordExternalRevisions(records)).toThrow(
+          "capture_failed",
+        );
+        expect(ledger.listOperations()).toEqual([]);
+        expect(ledger.revisionCount()).toBe(0);
+        database.exec("DROP TRIGGER fail_second");
+        expect(ledger.recordExternalRevisions(records)).toHaveLength(2);
+      } finally {
+        database.close();
+      }
+      ledger.close();
+      const reopened = Ledger.open(databasePath);
+      try {
+        expect(reopened.revisionCount()).toBe(2);
+        expect(reopened.listPending()).toEqual([]);
+        for (const record of records)
+          expect(reopened.latestRevision(record.path)).toMatchObject(record);
+        expect(reopened.recordExternalRevisions(records)).toEqual([]);
+      } finally {
+        reopened.close();
+      }
+    });
+  });
+
   test("opens with durable SQLite safety settings", async () => {
     await withLedger(async (ledger) => {
       expect(ledger.health()).toEqual({

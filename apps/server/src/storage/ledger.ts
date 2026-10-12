@@ -566,6 +566,30 @@ export class Ledger {
     );
   }
 
+  recordExternalRevisions(
+    inputs: readonly {
+      path: string;
+      revision: string;
+      observedAt: string;
+      client?: string;
+    }[],
+  ): RevisionRecord[] {
+    const records: RevisionRecord[] = [];
+    if (inputs.length)
+      this.transaction(() => {
+        for (const input of inputs) {
+          const record = this.recordExternalRevision(
+            input.path,
+            input.revision,
+            input.observedAt,
+            input.client,
+          );
+          if (record) records.push(record);
+        }
+      });
+    return records;
+  }
+
   recordExternalRevision(
     path: string,
     revision: string,
@@ -817,6 +841,10 @@ export class Ledger {
   }
 
   private transaction(run: () => void): void {
+    if (this.database.inTransaction) {
+      run();
+      return;
+    }
     this.database.exec("BEGIN IMMEDIATE");
     try {
       run();

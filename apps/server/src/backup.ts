@@ -178,31 +178,59 @@ async function copyEntries(
   entries: Entry[],
 ) {
   for (const entry of entries) {
-    const target = await resolveVaultEntryPath(destination, entry.path);
-    if (entry.kind === "directory") await mkdir(target);
-    else
-      await copyEntryDurable(
-        await resolveVaultEntryPath(source, entry.path),
-        target,
-      );
+    if (entry.kind === "directory")
+      await mkdir(await resolveVaultEntryPath(destination, entry.path));
   }
-  for (const entry of [...entries].reverse()) {
-    const target = await resolveVaultEntryPath(destination, entry.path);
-    const date = new Date(entry.modifiedAt);
-    if (entry.kind === "symlink") await lutimes(target, date, date);
-    else {
-      await chmod(target, entry.mode);
-      await utimes(target, date, date);
-      const handle = await open(
-        target,
-        constants.O_RDONLY | constants.O_NOFOLLOW,
-      );
-      try {
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-    }
+  const files = entries.filter((entry) => entry.kind !== "directory");
+  // Bound open descriptors while allowing independent durable copies to overlap.
+  for (let offset = 0; offset < files.length; offset += 16) {
+    const results = await Promise.allSettled(
+      files
+        .slice(offset, offset + 16)
+        .map(async (entry) =>
+          copyEntryDurable(
+            await resolveVaultEntryPath(source, entry.path),
+            await resolveVaultEntryPath(destination, entry.path),
+          ),
+        ),
+    );
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  }
+  const metadata = [...entries].reverse();
+  for (let offset = 0; offset < metadata.length; ) {
+    const batch = [metadata[offset]];
+    if (batch[0].kind !== "directory")
+      while (
+        batch.length < 16 &&
+        offset + batch.length < metadata.length &&
+        metadata[offset + batch.length].kind !== "directory"
+      )
+        batch.push(metadata[offset + batch.length]);
+    // Parent permissions and times are restored only after all children finish.
+    const results = await Promise.allSettled(
+      batch.map(async (entry) => {
+        const target = await resolveVaultEntryPath(destination, entry.path);
+        const date = new Date(entry.modifiedAt);
+        if (entry.kind === "symlink") await lutimes(target, date, date);
+        else {
+          await chmod(target, entry.mode);
+          await utimes(target, date, date);
+          const handle = await open(
+            target,
+            constants.O_RDONLY | constants.O_NOFOLLOW,
+          );
+          try {
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+        }
+      }),
+    );
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+    offset += batch.length;
   }
   await syncDirectory(destination);
   if (
