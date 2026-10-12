@@ -339,6 +339,7 @@ export function VaultSearch({
           >
             {ja.search.preview}
           </button>
+          {replacing ? <p role="status">{ja.app.operationProcessing}</p> : null}
           {replacementBlockedReason ? (
             <p role="status">{replacementBlockedReason}</p>
           ) : null}

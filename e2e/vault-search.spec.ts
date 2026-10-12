@@ -26,7 +26,7 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
     .getByRole("treeitem", { name: paths[0], exact: true })
     .press("Enter");
   const dialog = page.getByRole("dialog", { name: "全文検索", exact: true });
-  const preview = async () => {
+  const preview = async (holdRead = false) => {
     await page.getByRole("button", { name: "全文検索", exact: true }).click();
     await dialog
       .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
@@ -37,14 +37,90 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
     await dialog
       .getByRole("textbox", { name: "置換後", exact: true })
       .fill("BatchDone$1");
-    await dialog
-      .getByRole("button", { name: "置換をプレビュー", exact: true })
-      .click();
+    await expect(dialog.locator("ol > li")).toHaveCount(2);
+    await expect(
+      dialog.getByRole("status").filter({ hasText: "検索中です。" }),
+    ).toHaveCount(0);
+    const submit = dialog.getByRole("button", {
+      name: "置換をプレビュー",
+      exact: true,
+    });
+    const release = Promise.withResolvers<void>();
+    let readHeld = false;
+    if (holdRead) {
+      await page.route(
+        "**/api/v1/files?path=batch-replace-one.html",
+        async (route) => {
+          readHeld = true;
+          await release.promise;
+          await route.continue();
+        },
+      );
+      await submit.evaluate((button) => {
+        button.addEventListener(
+          "click",
+          () => {
+            const started = performance.now();
+            const dialog = button.closest("dialog");
+            if (!dialog) throw new Error("Search dialog is missing");
+            const observer = new MutationObserver(() => {
+              const processing = [
+                ...dialog.querySelectorAll('[role="status"]'),
+              ].some((status) => status.textContent === "処理中…");
+              if (!processing) return;
+              observer.disconnect();
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => {
+                  button.dataset.feedbackMs = String(
+                    performance.now() - started,
+                  );
+                }),
+              );
+            });
+            observer.observe(dialog, {
+              childList: true,
+              characterData: true,
+              subtree: true,
+            });
+          },
+          { once: true },
+        );
+      });
+    }
+    try {
+      await submit.click();
+      if (holdRead) {
+        const processing = dialog.getByRole("status").filter({
+          hasText: "処理中…",
+        });
+        await expect(processing).toBeVisible({ timeout: 200 });
+        await expect(submit).toHaveAttribute("data-feedback-ms", /\d/, {
+          timeout: 200,
+        });
+        const feedbackMs = Number(
+          await submit.getAttribute("data-feedback-ms"),
+        );
+        expect(
+          feedbackMs,
+          "preview click feedback must appear within 200 ms",
+        ).toBeLessThanOrEqual(200);
+        console.info(
+          `Replacement preview feedback: ${feedbackMs.toFixed(1)} ms`,
+        );
+        await expect.poll(() => readHeld).toBe(true);
+        await page.waitForTimeout(1200);
+        await expect(processing).toBeVisible();
+        await expect(submit).toBeDisabled();
+      }
+    } finally {
+      release.resolve();
+      if (holdRead) await page.unrouteAll({ behavior: "wait" });
+    }
     await expect(
       dialog.getByRole("checkbox", { name: "置換候補3", exact: true }),
     ).toBeVisible();
   };
-  await preview();
+  await preview(true);
   await dialog
     .getByRole("checkbox", { name: "置換候補2", exact: true })
     .uncheck();
