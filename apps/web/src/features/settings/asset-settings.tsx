@@ -28,10 +28,15 @@ export function AssetSettings({
   onSettingsChange?: (settings: ServerSettings) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const assetFoldersRef = useRef<HTMLDialogElement>(null);
+  const [showAssetFolders, setShowAssetFolders] = useState(false);
   const [assetDirectory, setAssetDirectory] = useState("");
   const [savedSettings, setSavedSettings] = useState<ServerSettings | null>(
     null,
   );
+  const assetDirectories = savedSettings
+    ? (savedSettings.assetDirectories ?? [savedSettings.assetDirectory])
+    : [];
   const [autoUpdateLinks, setAutoUpdateLinks] = useState(true);
   const [textWarningMiB, setTextWarningMiB] = useState(10);
   const [textMaxMiB, setTextMaxMiB] = useState(50);
@@ -145,6 +150,17 @@ export function AssetSettings({
       if (dialog.open && typeof dialog.close === "function") dialog.close();
     };
   }, [initialSection]);
+
+  useLayoutEffect(() => {
+    if (!showAssetFolders) return;
+    const dialog = assetFoldersRef.current;
+    if (!dialog) return;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    return () => {
+      if (dialog.open && typeof dialog.close === "function") dialog.close();
+    };
+  }, [showAssetFolders]);
 
   useEffect(() => {
     let active = true;
@@ -437,29 +453,62 @@ export function AssetSettings({
             </p>
             {savedSettings ? (
               <>
-                <h4 id="asset-folders-title">
-                  {ja.settings.assetFoldersTitle}
-                </h4>
-                <ul
-                  aria-labelledby="asset-folders-title"
-                  className="asset-folders"
+                <button
+                  type="button"
+                  className="asset-folders-button"
+                  aria-haspopup="dialog"
+                  onClick={() => setShowAssetFolders(true)}
                 >
-                  {(
-                    savedSettings.assetDirectories ?? [
-                      savedSettings.assetDirectory,
-                    ]
-                  ).map((directory) => (
-                    <li key={directory}>
-                      <code>{directory}</code>
-                      {directory === savedSettings.assetDirectory
-                        ? ` — ${ja.settings.currentAssetDirectory}`
-                        : null}
-                    </li>
-                  ))}
-                </ul>
-                <p className="settings-help">
-                  {ja.settings.assetFoldersDescription}
-                </p>
+                  {ja.settings.assetFoldersButton(assetDirectories.length)}
+                </button>
+                {showAssetFolders ? (
+                  <dialog
+                    ref={assetFoldersRef}
+                    aria-labelledby="asset-folders-title"
+                    className="operation-dialog asset-folders-dialog"
+                    onCancel={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      assetFoldersRef.current?.close?.();
+                      setShowAssetFolders(false);
+                    }}
+                  >
+                    <header className="asset-folders-heading">
+                      <h2 id="asset-folders-title">
+                        {ja.settings.assetFoldersTitle}
+                      </h2>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label={ja.common.close}
+                        onClick={() => {
+                          assetFoldersRef.current?.close?.();
+                          setShowAssetFolders(false);
+                        }}
+                      >
+                        <span aria-hidden="true">×</span>
+                      </button>
+                    </header>
+                    <p className="settings-help">
+                      {ja.settings.assetFoldersDescription}
+                    </p>
+                    <ul
+                      aria-labelledby="asset-folders-title"
+                      className="asset-folders"
+                      // biome-ignore lint/a11y/noNoninteractiveTabindex: The scrollable list must be reachable for keyboard scrolling.
+                      tabIndex={0}
+                    >
+                      {assetDirectories.map((directory) => (
+                        <li key={directory}>
+                          <code>{directory}</code>
+                          {directory === savedSettings.assetDirectory
+                            ? ` — ${ja.settings.currentAssetDirectory}`
+                            : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </dialog>
+                ) : null}
               </>
             ) : null}
             <label>

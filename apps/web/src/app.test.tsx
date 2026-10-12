@@ -1404,7 +1404,16 @@ describe("App", () => {
       ),
     );
     expect(within(dialog).getByText(/^すべての端末に適用します/)).toBeVisible();
-    const assetFolders = within(dialog).getByRole("list", {
+    expect(
+      within(dialog).queryByRole("list", {
+        name: "アセットとして扱うフォルダー",
+      }),
+    ).toBeNull();
+    const foldersButton = within(dialog).getByRole("button", {
+      name: "アセットとして扱うフォルダー（2）",
+    });
+    fireEvent.click(foldersButton);
+    let assetFolders = screen.getByRole("dialog", {
       name: "アセットとして扱うフォルダー",
     });
     expect(
@@ -1412,6 +1421,10 @@ describe("App", () => {
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual(["_assets — 現在の保存先", "images"]);
+    fireEvent.click(
+      within(assetFolders).getByRole("button", { name: "閉じる" }),
+    );
+    expect(assetFolders).not.toBeInTheDocument();
     const autoUpdateLinks = within(dialog).getByLabelText(
       "名前変更・移動時にリンクを自動更新",
     );
@@ -1420,8 +1433,15 @@ describe("App", () => {
     fireEvent.change(within(dialog).getByLabelText("添付先フォルダー"), {
       target: { value: "media/images" },
     });
+    fireEvent.click(foldersButton);
+    assetFolders = screen.getByRole("dialog", {
+      name: "アセットとして扱うフォルダー",
+    });
     expect(assetFolders).toHaveTextContent("_assets — 現在の保存先");
     expect(within(assetFolders).queryByText("media/images")).toBeNull();
+    fireEvent.click(
+      within(assetFolders).getByRole("button", { name: "閉じる" }),
+    );
     fireEvent.change(
       within(dialog).getByLabelText("大容量テキストの警告閾値 (MiB)"),
       { target: { value: "20" } },
@@ -1437,8 +1457,15 @@ describe("App", () => {
       ),
     );
     expect(within(dialog).queryByText("設定を保存しました。")).toBeNull();
+    fireEvent.click(foldersButton);
+    assetFolders = screen.getByRole("dialog", {
+      name: "アセットとして扱うフォルダー",
+    });
     expect(assetFolders).toHaveTextContent("_assets — 現在の保存先");
     expect(within(assetFolders).queryByText("media/images")).toBeNull();
+    fireEvent.click(
+      within(assetFolders).getByRole("button", { name: "閉じる" }),
+    );
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
     await waitFor(() =>
       expect(within(dialog).getByText("設定を保存しました。")).toBeVisible(),
@@ -1449,11 +1476,24 @@ describe("App", () => {
       textWarningMiB: 20,
       textMaxMiB: 80,
     });
+    expect(foldersButton).toHaveAccessibleName(
+      "アセットとして扱うフォルダー（3）",
+    );
+    fireEvent.click(foldersButton);
+    assetFolders = screen.getByRole("dialog", {
+      name: "アセットとして扱うフォルダー",
+    });
     expect(
       within(assetFolders)
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual(["_assets", "images", "media/images — 現在の保存先"]);
+    fireEvent(
+      assetFolders,
+      new Event("cancel", { bubbles: true, cancelable: true }),
+    );
+    expect(assetFolders).not.toBeInTheDocument();
+    expect(dialog).toBeVisible();
     fireEvent.click(within(dialog).getByRole("button", { name: /^閉じる$/ }));
     fireEvent.keyDown(window, {
       altKey: true,
