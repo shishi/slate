@@ -128,7 +128,10 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         navigateFallback: "index.html",
         navigateFallbackDenylist: [/^\/activity(?:\?|$)/],
-        globPatterns: ["**/*.{css,html,js,svg,png,ico,woff2}"],
+        globPatterns: [
+          "**/*.{css,html,js,mjs,svg,png,ico,woff2}",
+          "pdf-assets/**/*",
+        ],
         // Full Japanese variable fonts reach 5.7 MiB; keep them available offline.
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
       },
