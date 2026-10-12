@@ -41,6 +41,43 @@ import { Ledger } from "../src/storage/ledger";
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
 
+test("migrates legacy dates through retained history without stamping the current time", async () => {
+  await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+    const source =
+      "---\ncreated: 2021-07-26 16:42:04Z\nupdated: 2026-04-28T16:34\n---\nOriginal body\n";
+    await writeFile(join(vaultRoot, "migration.md"), source);
+    const baseRevision = createHash("sha256").update(source).digest("hex");
+    const input = {
+      ...audit,
+      operationId: "migrate-jst",
+      path: "migration.md",
+      baseRevision,
+    };
+    const migrated = await coordinator.migrateTimestampsToJst(input);
+    expect(migrated.content).toContain(
+      "created_at: 2021-07-27T01:42:04.000+09:00",
+    );
+    expect(migrated.content).toContain(
+      "updated_at: 2026-04-28T16:34:00.000+09:00",
+    );
+    expect(ledger.latestRevision("migration.md")?.observedAt).toBe(
+      now.toISOString(),
+    );
+    expect(await coordinator.migrateTimestampsToJst(input)).toMatchObject({
+      replayed: true,
+      revision: migrated.revision,
+    });
+    await coordinator.undoOperation({
+      ...audit,
+      operationId: "undo-migrate-jst",
+      targetOperationId: "migrate-jst",
+    });
+    expect(await readFile(join(vaultRoot, "migration.md"), "utf8")).toBe(
+      source,
+    );
+  });
+});
+
 test("keeps device creation and edit offsets separate from server observation", async () => {
   await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
     const createdAt = "2026-08-20T12:34:56.000+09:00";

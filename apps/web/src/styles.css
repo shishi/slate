@@ -919,6 +919,35 @@ select {
   color: var(--muted);
 }
 
+.managed-timestamps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 0;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.managed-timestamps > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.managed-timestamps dt {
+  flex-shrink: 0;
+}
+
+.managed-timestamps dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .mobile-save-button {
   display: none;
 }

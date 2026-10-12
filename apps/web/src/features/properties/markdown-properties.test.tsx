@@ -5,7 +5,7 @@ import { useState } from "react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
 import { parseFrontmatterProperties } from "./frontmatter-properties";
-import { MarkdownProperties } from "./markdown-properties";
+import { ManagedTimestamps, MarkdownProperties } from "./markdown-properties";
 
 function StatefulProperties({ initialSource }: { initialSource: string }) {
   const [source, setSource] = useState(initialSource);
@@ -22,7 +22,7 @@ function propertyRegion(key: string): HTMLElement {
 }
 
 describe("MarkdownProperties", () => {
-  test("renders every inferred control while keeping managed and unsupported values read-only", () => {
+  test("renders managed timestamps separately from editable properties while keeping stored offsets", () => {
     const source = `---
 created_at: "2026-08-28T00:00:00Z"
 updated_at: "2026-08-29T01:02:03+09:00"
@@ -39,7 +39,12 @@ nested:
 Body
 `;
 
-    render(<MarkdownProperties onChange={vi.fn()} source={source} />);
+    render(
+      <>
+        <ManagedTimestamps source={source} />
+        <MarkdownProperties onChange={vi.fn()} source={source} />
+      </>,
+    );
 
     expect(
       within(propertyRegion("title")).getByRole("textbox", { name: "値" }),
@@ -80,16 +85,39 @@ Body
       within(tags).getByRole("checkbox", { name: "項目 3" }),
     ).not.toBeChecked();
 
-    const createdAt = propertyRegion("created_at");
-    expect(within(createdAt).getByLabelText("値")).toHaveAttribute("readonly");
+    const timestamps = screen.getByLabelText("管理日時");
+    expect(timestamps).toHaveTextContent("作成日時2026-08-28 00:00:00 Z");
+    expect(timestamps).toHaveTextContent("更新日時2026-08-29 01:02:03 +09:00");
+    expect(timestamps.querySelector("time")).toHaveAttribute(
+      "datetime",
+      "2026-08-28T00:00:00Z",
+    );
+    expect(timestamps.querySelector("input, button, select")).toBeNull();
     expect(
-      within(createdAt).queryByRole("button", { name: /変更|削除/ }),
+      screen.queryByRole("region", { name: "属性 created_at" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("region", { name: "属性 updated_at" }),
     ).toBeNull();
     const unsupported = propertyRegion("nested");
     expect(
       within(unsupported).getByLabelText("読み取り専用のYAML"),
     ).toHaveTextContent("child: value");
     expect(within(unsupported).queryByRole("button")).toBeNull();
+  });
+
+  test("shows missing and invalid timestamps without inventing dates", () => {
+    const view = render(<ManagedTimestamps source="# Body\n" />);
+    expect(screen.getAllByText("未設定")).toHaveLength(2);
+    view.rerender(
+      <ManagedTimestamps
+        source={"---\ncreated_at: invalid\nupdated_at: [one]\n---\n"}
+      />,
+    );
+    expect(screen.getAllByText("日時が不正です")).toHaveLength(2);
+    view.rerender(<ManagedTimestamps source={"---\nbroken: [one\n---\n"} />);
+    expect(screen.getAllByText("YAMLが不正です")).toHaveLength(2);
+    expect(screen.getByLabelText("管理日時").querySelector("time")).toBeNull();
   });
 
   test("adds the first explicitly typed property without fabricating managed timestamps", () => {

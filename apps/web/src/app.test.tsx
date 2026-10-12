@@ -8378,8 +8378,9 @@ describe("App", () => {
     ).toBeVisible();
   });
 
-  test("edits Markdown properties only inside the right pane", async () => {
-    const source = "---\ntitle: Hello\n---\nBody\n";
+  test("shows managed timestamps above the editor and edits other properties in the right pane", async () => {
+    const source =
+      "---\ncreated_at: 2026-08-29T09:00:00+09:00\nupdated_at: 2026-08-29T10:00:00+09:00\ntitle: Hello\n---\nBody\n";
     const { container } = render(
       <App
         api={createApi({
@@ -8400,9 +8401,25 @@ describe("App", () => {
     await settleEffects();
 
     expect(container.querySelector(".document-properties")).toBeNull();
+    const timestamps = screen.getByLabelText("管理日時");
+    expect(timestamps).toHaveTextContent("作成日時2026-08-29 09:00:00 +09:00");
+    expect(timestamps).toHaveTextContent("更新日時2026-08-29 10:00:00 +09:00");
+    expect(timestamps.closest(".editor-panel")).not.toBeNull();
+    expect(
+      timestamps.compareDocumentPosition(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("tab", { name: "属性" }));
     const pane = screen.getByRole("tabpanel", { name: "属性" });
+    expect(pane).not.toContainElement(timestamps);
+    expect(
+      within(pane).queryByRole("region", { name: "属性 created_at" }),
+    ).toBeNull();
+    expect(
+      within(pane).queryByRole("region", { name: "属性 updated_at" }),
+    ).toBeNull();
     const property = within(pane).getByRole("region", { name: "属性 title" });
     expect(property).toBeVisible();
     fireEvent.change(within(property).getByRole("textbox", { name: "値" }), {

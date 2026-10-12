@@ -21,6 +21,7 @@ import {
 import {
   applyManagedTimestamps,
   duplicateMarkdown,
+  migrateManagedTimestampsToJst,
   normalizeNewlines,
   splitFrontmatter,
 } from "../../../../shared/frontmatter";
@@ -373,6 +374,10 @@ type MutationRequest =
   | { kind: "link_repair"; input: LinkRepairInput }
   | { kind: "discard_conflict"; input: AuditInput & { confirmationId: string } }
   | { kind: "timestamp_repair"; input: TimestampRepairInput }
+  | {
+      kind: "timestamp_migration";
+      input: AuditInput & { path: string; baseRevision: string };
+    }
   | { kind: "restore_revision"; input: RestoreRevisionInput }
   | { kind: "create_file"; input: CreateFileInput }
   | { kind: "upload"; input: UploadFileInput }
@@ -574,6 +579,12 @@ function requestFingerprint(request: MutationRequest): string {
   if ("authoredAt" in input && input.authoredAt !== undefined)
     fields.push(["authoredAt", "string", input.authoredAt]);
   switch (kind) {
+    case "timestamp_migration":
+      fields.push(
+        ["path", "string", input.path],
+        ["baseRevision", "string", input.baseRevision],
+      );
+      break;
     case "timestamp_repair":
       fields.push(
         ["path", "string", input.path],
@@ -1772,6 +1783,41 @@ export class ChangeCoordinator {
         this.ledger.markConflict(operation.operationId);
         return "conflict";
       }
+    });
+  }
+
+  async migrateTimestampsToJst(
+    input: AuditInput & { path: string; baseRevision: string },
+  ): Promise<ChangeResult> {
+    await this.mutationBarrier?.();
+    return this.runMutation(async () => {
+      const fingerprint = requestFingerprint({
+        kind: "timestamp_migration",
+        input,
+      });
+      const replay = this.replay(input.operationId, fingerprint);
+      if (replay) return replay;
+      this.assertNewOperation(input.operationId);
+      const path = validateMutationPath(input.path);
+      if (!isMarkdownPath(path)) throw new ChangeError("unsupported_file_type");
+      const current = await this.readEditable(path);
+      if (current.revision !== input.baseRevision)
+        throw new ChangeError("revision_conflict");
+      const content = migrateManagedTimestampsToJst(
+        current.content,
+        current.format.newline,
+      );
+      return this.writeFileChange({
+        input,
+        kind: "save",
+        path,
+        baseRevision: input.baseRevision,
+        bytes: encodeEditableText(content, current.format),
+        content,
+        warnings: [],
+        observedAt: this.now(),
+        requestFingerprint: fingerprint,
+      });
     });
   }
 

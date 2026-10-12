@@ -2,6 +2,76 @@ import { readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("shows managed dates above the editor on desktop and mobile", async ({
+  page,
+}, testInfo) => {
+  const authoredAt = "2025-08-02T00:00:00.000+09:00";
+  const created = await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "playwright",
+      path: "timestamp-header.md",
+      content: "---\ntitle: Header example\n---\n# Timestamp example\n",
+      authoredAt,
+    },
+  });
+  expect(created.ok()).toBe(true);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "timestamp-header.md", exact: true })
+    .press("Enter");
+  const header = page.locator(".managed-timestamps");
+  await expect(header).toContainText("作成日時");
+  await expect(header).toContainText("更新日時");
+  await expect(header.locator("time")).toHaveCount(2);
+  for (const time of await header.locator("time").all()) {
+    await expect(time).toHaveAttribute("datetime", authoredAt);
+    await expect(time).toHaveText("2025-08-02 00:00:00.000 +09:00");
+  }
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  const headerBounds = await header.boundingBox();
+  const editorBounds = await editor.boundingBox();
+  expect(
+    headerBounds &&
+      editorBounds &&
+      headerBounds.y + headerBounds.height <= editorBounds.y,
+  ).toBeTruthy();
+  await page.getByRole("tab", { name: "属性", exact: true }).click();
+  await expect(
+    page.getByRole("region", { name: "属性 title", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "属性 created_at", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("region", { name: "属性 updated_at", exact: true }),
+  ).toHaveCount(0);
+  await page.screenshot({
+    path: testInfo.outputPath("managed-timestamps-desktop.png"),
+    fullPage: true,
+  });
+  await page
+    .getByRole("button", { name: "右ペインを折りたたむ", exact: true })
+    .click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator(".explorer-panel")).not.toBeInViewport();
+  await expect(page.locator(".status-panel")).not.toBeInViewport();
+  await expect(header).toBeInViewport();
+  for (const time of await header.locator("time").all())
+    await expect(time).toBeInViewport();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    path: testInfo.outputPath("managed-timestamps-mobile.png"),
+    fullPage: true,
+  });
+});
+
 test("shares property display types offline and confirms a recoverable Vault-wide conversion", async ({
   page,
   context,

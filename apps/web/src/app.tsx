@@ -84,7 +84,10 @@ import {
 import { HtmlRunDialog } from "./features/preview/html-run-dialog";
 import { HtmlSafePreview } from "./features/preview/html-safe-preview";
 import { MarkdownPreview } from "./features/preview/markdown-preview";
-import { MarkdownProperties } from "./features/properties/markdown-properties";
+import {
+  ManagedTimestamps,
+  MarkdownProperties,
+} from "./features/properties/markdown-properties";
 import { PropertyConversionDialog } from "./features/properties/property-conversion-dialog";
 import { DocumentReferencesPane } from "./features/references/document-references-pane";
 import { LinkRepairDialog } from "./features/references/link-repair-dialog";
@@ -6112,6 +6115,9 @@ export function App({
               </button>
             ) : null}
           </div>
+          {documentLanguage === "markdown" && document && !document.readOnly ? (
+            <ManagedTimestamps source={document.value} />
+          ) : null}
           {fileLoading ? <p>{ja.app.loadingFile}</p> : null}
           {document && !document.readOnly ? (
             protectionAvailable ? (

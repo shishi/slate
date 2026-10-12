@@ -25,6 +25,40 @@ import {
 type EditableScalarKind = EditableScalarValue["kind"];
 type KindSelection = "" | EditableScalarKind;
 
+export function ManagedTimestamps({ source }: { source: string }) {
+  const model = parseFrontmatterProperties(source);
+  return (
+    <dl className="managed-timestamps" aria-label={ja.properties.timestamps}>
+      {(["created_at", "updated_at"] as const).map((key) => {
+        const property =
+          model.status === "valid"
+            ? model.properties.find((candidate) => candidate.key === key)
+            : undefined;
+        return (
+          <div key={key} title={`${key} · ${ja.properties.managed}`}>
+            <dt>{ja.properties.timestampLabels[key]}</dt>
+            <dd>
+              {property?.kind === "datetime" || property?.kind === "date" ? (
+                <time dateTime={property.value}>
+                  {property.value
+                    .replace(/[Tt]/, " ")
+                    .replace(/(Z|[+-]\d{2}:\d{2})$/, " $1")}
+                </time>
+              ) : model.status === "invalid" ? (
+                ja.properties.timestampInvalidYaml
+              ) : property ? (
+                ja.properties.timestampInvalid
+              ) : (
+                ja.properties.timestampMissing
+              )}
+            </dd>
+          </div>
+        );
+      })}
+    </dl>
+  );
+}
+
 function PropertiesContainer({ children }: { children: ReactNode }) {
   return (
     <section
@@ -572,6 +606,9 @@ export function MarkdownProperties({
       model.status === "absent" ||
       !model.properties.some((property) => property.key === key),
   );
+  const editableProperties = model.properties.filter(
+    (property) => !property.managed,
+  );
 
   return (
     <PropertiesContainer>
@@ -651,11 +688,11 @@ export function MarkdownProperties({
       ) : null}
       {repairMessage ? <p role="status">{repairMessage}</p> : null}
       {typeMessage ? <p role="status">{typeMessage}</p> : null}
-      {model.status === "absent" || model.properties.length === 0 ? (
+      {editableProperties.length === 0 ? (
         <p>{ja.properties.empty}</p>
       ) : (
         <div className="markdown-property-list">
-          {model.properties.map((property) => (
+          {editableProperties.map((property) => (
             <PropertyEditor
               types={types}
               typeBusy={typeBusy}
