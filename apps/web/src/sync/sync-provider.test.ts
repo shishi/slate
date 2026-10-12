@@ -22,6 +22,7 @@ import {
 import { DraftQueue, type DraftSnapshot } from "../storage/draft-queue";
 import type { LocalVault } from "../storage/local-vault";
 import { sha256Digest } from "../ui/browser-crypto";
+import { OfflineMoves } from "./offline-moves";
 import { SyncEngine } from "./sync-engine";
 import { BrowserSyncTransport, createOfflineApi } from "./sync-provider";
 
@@ -124,6 +125,150 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each([false, true])(
+    "keeps verified binary bytes after metadata reads only for the same revision (changed: %s)",
+    async (changed) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const content = new Uint8Array([0, 128, 255]);
+      const revision = createHash("sha256").update(content).digest("hex");
+      await vault.write("audio.wav", content);
+      await database.put("replica", {
+        path: "audio.wav",
+        kind: "binary",
+        entryType: "file",
+        revision,
+        size: content.length,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+        mediaType: "audio/wav",
+      });
+      let online = true;
+      const remote = {
+        readFile: async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return {
+            kind: "binary",
+            revision: changed ? "new-revision" : revision,
+            size: content.length,
+            mediaType: "audio/wav",
+          };
+        },
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        readPersistence: async () => true,
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await api.readFile("audio.wav");
+      expect(await database.get("replica", "audio.wav")).toMatchObject({
+        onlineOnly: changed,
+      });
+      expect(await vault.read("audio.wav")).toEqual(content);
+      online = false;
+      if (changed)
+        await expect(api.readFile("audio.wav")).rejects.toThrow(
+          "offline_file_unavailable",
+        );
+      else
+        await expect(api.readFile("audio.wav")).resolves.toMatchObject({
+          kind: "binary",
+          revision,
+        });
+      await engine.stop();
+    },
+  );
+
+  test("previews 324 cached Markdown files within two seconds and rechecks work at confirmation", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    await database.put("settings", { key: "autoUpdateLinks", value: true });
+    await database.put("replica", {
+      path: "folder",
+      entryType: "directory",
+      kind: "metadata",
+      revision: "directory",
+      size: 0,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    for (let index = 0; index < 324; index++) {
+      const path = index ? `reference-${index}.md` : "folder/note.md";
+      const content = index ? "[note](folder/note.md)\n" : "original\n";
+      await vault.write(path, new TextEncoder().encode(content));
+      await database.put("replica", {
+        path,
+        entryType: "file",
+        kind: "text",
+        revision: path,
+        size: content.length,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+        textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+      });
+    }
+    const delayedDatabase = new Proxy(database, {
+      get(target, property) {
+        if (property === "getAll")
+          return async (...args: Parameters<SlateDatabase["getAll"]>) => {
+            if (args[0] === "settings")
+              await new Promise((resolve) => setTimeout(resolve, 8));
+            return target.getAll(...args);
+          };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const moves = new OfflineMoves(
+      {} as BrowserApi,
+      delayedDatabase,
+      vault,
+      new TestMutationGateCoordinator().client(),
+      () => {},
+    );
+    const started = performance.now();
+    const preview = await moves.preview(
+      "user",
+      "web",
+      [{ sourcePath: "folder", destinationPath: "moved" }],
+      false,
+    );
+    expect(performance.now() - started).toBeLessThan(2_000);
+    expect(preview.files).toHaveLength(323);
+    await database.put("drafts", {
+      path: "reference-1.md",
+      content: "new draft",
+      baseRevision: "reference-1.md",
+      revision: 1,
+      updatedAt: 1,
+    });
+    await expect(
+      moves.confirm({
+        operationId: "confirm",
+        actor: "user",
+        client: "web",
+        sourcePath: "folder",
+        destinationPath: "moved",
+        confirmationId: preview.confirmationId,
+      }),
+    ).rejects.toThrow("move_blocked_by_unsynced_work");
+    expect(await vault.read("folder/note.md")).toEqual(
+      new TextEncoder().encode("original\n"),
+    );
+    expect(await vault.read("moved/note.md")).toBeUndefined();
+  });
+
   test("confirms HTTP saves without secure-context crypto APIs and recovers draft IDs", async () => {
     vi.stubGlobal("crypto", {
       getRandomValues: crypto.getRandomValues.bind(crypto),

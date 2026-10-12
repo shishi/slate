@@ -215,26 +215,40 @@ export class OfflineMoves {
     );
     const sources: ReferenceSource[] = [];
     const referenceRevisions: Record<string, string> = {};
-    if (mode.value)
-      for (const replica of replicas) {
-        if (replica.entryType !== "file" || !hasMarkdownExtension(replica.path))
-          continue;
-        const content = await this.vault.read(replica.path);
-        if (
-          (!replica.synced && !dependentPath(replica.path)) ||
-          replica.onlineOnly ||
-          !content ||
-          !replica.textFormat
-        )
-          throw new Error("offline_move_unavailable");
-        await this.#assertNoWork([replica.path], allowed);
-        sources.push({
-          kind: "markdown",
-          path: replica.path,
-          source: decoder.decode(content),
-        });
-        referenceRevisions[replica.path] = replica.revision;
+    if (mode.value) {
+      const references = replicas.filter(
+        (replica) =>
+          replica.entryType === "file" && hasMarkdownExtension(replica.path),
+      );
+      for (let offset = 0; offset < references.length; offset += 32) {
+        const batch = references.slice(offset, offset + 32);
+        const contents = await Promise.allSettled(
+          batch.map((replica) => this.vault.read(replica.path)),
+        );
+        for (const [index, replica] of batch.entries()) {
+          const result = contents[index];
+          if (result.status === "rejected") throw result.reason;
+          const content = result.value;
+          if (
+            (!replica.synced && !dependentPath(replica.path)) ||
+            replica.onlineOnly ||
+            !content ||
+            !replica.textFormat
+          )
+            throw new Error("offline_move_unavailable");
+          sources.push({
+            kind: "markdown",
+            path: replica.path,
+            source: decoder.decode(content),
+          });
+          referenceRevisions[replica.path] = replica.revision;
+        }
       }
+      await this.#assertNoWork(
+        references.map((replica) => replica.path),
+        allowed,
+      );
+    }
     const existingPaths = new Set(
       replicas
         .filter((entry) => entry.entryType !== "directory")

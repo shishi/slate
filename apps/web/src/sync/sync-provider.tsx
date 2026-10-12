@@ -64,6 +64,7 @@ import {
   moveIntentMoves,
   openSlateDatabase,
   type PendingMutationClaim,
+  type ReplicaRecord,
   type SettingRecord,
   type SlateDatabase,
   type UndoIntentRecord,
@@ -598,80 +599,91 @@ export class BrowserSyncTransport implements SyncTransport {
   async listEntries(): Promise<RemoteEntry[]> {
     const tree = await this.api.getTree();
     const entries: RemoteEntry[] = [];
-    for (const entry of tree.entries) {
-      if (entry.type === "symlink") {
-        if (!entry.revision || entry.linkTarget === undefined)
-          throw new Error("symlink_metadata_missing");
+    for (let offset = 0; offset < tree.entries.length; offset += 32) {
+      const batch = tree.entries.slice(offset, offset + 32);
+      const reads = await Promise.allSettled(
+        batch.map((entry) =>
+          entry.type === "file" ? this.api.readFile(entry.path) : undefined,
+        ),
+      );
+      for (const [index, entry] of batch.entries()) {
+        if (entry.type === "symlink") {
+          if (!entry.revision || entry.linkTarget === undefined)
+            throw new Error("symlink_metadata_missing");
+          entries.push({
+            path: entry.path,
+            kind: "metadata",
+            revision: entry.revision,
+            size: entry.size ?? 0,
+            entryType: "symlink",
+            linkTarget: entry.linkTarget,
+            ...(entry.linkTargetBase64
+              ? {
+                  linkTargetBytes: Uint8Array.from(
+                    atob(entry.linkTargetBase64),
+                    (character) => character.charCodeAt(0),
+                  ),
+                }
+              : {}),
+            hidden: entry.hidden,
+            updatedAt: entry.updatedAt,
+          });
+          continue;
+        }
+        if (entry.type === "directory") {
+          entries.push({
+            path: entry.path,
+            kind: "metadata",
+            revision: "directory",
+            size: 0,
+            entryType: "directory",
+            hidden: entry.hidden,
+            updatedAt: entry.updatedAt,
+          });
+          continue;
+        }
+        let file: VaultFileResponse;
+        try {
+          const read = reads[index];
+          if (read.status === "rejected") throw read.reason;
+          if (!read.value) throw new Error("replica_content_unavailable");
+          file = read.value;
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error;
+          entries.push({
+            ...entry,
+            kind: "metadata",
+            entryType: "file",
+            revision: entry.revision ?? "unavailable",
+            size: entry.size ?? 0,
+            unavailable: true,
+          });
+          continue;
+        }
+        this.#files.set(entry.path, file);
         entries.push({
           path: entry.path,
-          kind: "metadata",
-          revision: entry.revision,
-          size: entry.size ?? 0,
-          entryType: "symlink",
-          linkTarget: entry.linkTarget,
-          ...(entry.linkTargetBase64
+          kind: kindFor(entry.path, file),
+          ...(file.kind === "binary" ? { mediaType: file.mediaType } : {}),
+          ...(file.kind === "text" &&
+          file.encoding &&
+          file.bom !== undefined &&
+          file.newline
             ? {
-                linkTargetBytes: Uint8Array.from(
-                  atob(entry.linkTargetBase64),
-                  (character) => character.charCodeAt(0),
-                ),
+                textFormat: {
+                  encoding: file.encoding,
+                  bom: file.bom,
+                  newline: file.newline,
+                },
               }
             : {}),
-          hidden: entry.hidden,
-          updatedAt: entry.updatedAt,
-        });
-        continue;
-      }
-      if (entry.type === "directory") {
-        entries.push({
-          path: entry.path,
-          kind: "metadata",
-          revision: "directory",
-          size: 0,
-          entryType: "directory",
-          hidden: entry.hidden,
-          updatedAt: entry.updatedAt,
-        });
-        continue;
-      }
-      let file: VaultFileResponse;
-      try {
-        file = await this.api.readFile(entry.path);
-      } catch (error) {
-        if (!(error instanceof ApiError)) throw error;
-        entries.push({
-          ...entry,
-          kind: "metadata",
+          revision: file.revision,
+          size: file.size,
           entryType: "file",
-          revision: entry.revision ?? "unavailable",
-          size: entry.size ?? 0,
-          unavailable: true,
+          hidden: entry.hidden,
+          updatedAt: entry.updatedAt,
         });
-        continue;
       }
-      this.#files.set(entry.path, file);
-      entries.push({
-        path: entry.path,
-        kind: kindFor(entry.path, file),
-        ...(file.kind === "binary" ? { mediaType: file.mediaType } : {}),
-        ...(file.kind === "text" &&
-        file.encoding &&
-        file.bom !== undefined &&
-        file.newline
-          ? {
-              textFormat: {
-                encoding: file.encoding,
-                bom: file.bom,
-                newline: file.newline,
-              },
-            }
-          : {}),
-        revision: file.revision,
-        size: file.size,
-        entryType: "file",
-        hidden: entry.hidden,
-        updatedAt: entry.updatedAt,
-      });
     }
     return entries;
   }
@@ -1184,8 +1196,12 @@ async function cacheTree(
 ): Promise<void> {
   const remotePaths = new Set(tree.entries.map((entry) => entry.path));
   const protectedPaths = await protectedReplicaPaths(database);
+  const cachedEntries = await database.getAll("replica");
+  const currentEntries = new Map(
+    cachedEntries.map((entry) => [entry.path, entry]),
+  );
   let deletionRecorded = false;
-  for (const cached of await database.getAll("replica")) {
+  for (const cached of cachedEntries) {
     const neededLegacyAncestor =
       cached.entryType === undefined &&
       [...remotePaths, ...protectedPaths].some((path) =>
@@ -1211,12 +1227,13 @@ async function cacheTree(
     }
     await database.delete("replica", cached.path);
   }
+  const updates: ReplicaRecord[] = [];
   for (const entry of tree.entries) {
-    const current = await database.get("replica", entry.path);
+    const current = currentEntries.get(entry.path);
     if (entry.type === "symlink") {
       if (protectedPaths.has(entry.path)) continue;
       await vault.remove(entry.path);
-      await database.put("replica", {
+      updates.push({
         path: entry.path,
         kind: "metadata",
         revision: entry.revision ?? "metadata",
@@ -1239,7 +1256,7 @@ async function cacheTree(
       });
       continue;
     }
-    await database.put("replica", {
+    updates.push({
       path: entry.path,
       kind: current?.kind ?? "metadata",
       revision: current?.revision ?? "metadata",
@@ -1257,6 +1274,11 @@ async function cacheTree(
       textFormat: current?.textFormat,
     });
   }
+  const transaction = database.transaction("replica", "readwrite");
+  await Promise.all([
+    ...updates.map((entry) => transaction.store.put(entry)),
+    transaction.done,
+  ]);
 }
 
 async function cacheTreeAfterPartialMutation(
@@ -1789,6 +1811,16 @@ async function cacheFile(
   if (content !== undefined)
     await vault.write(path, new TextEncoder().encode(content));
   const current = await database.get("replica", path);
+  const cachedBinary =
+    file.kind === "binary" &&
+    current?.synced &&
+    !current.onlineOnly &&
+    current.revision === file.revision
+      ? await vault.read(path)
+      : undefined;
+  const binaryAvailable =
+    cachedBinary !== undefined &&
+    (await sha256Digest(cachedBinary)) === file.revision;
   if (file.kind === "symlink") await vault.remove(path);
   await database.put("replica", {
     path,
@@ -1797,7 +1829,10 @@ async function cacheFile(
     size: file.size,
     synced: true,
     lastAccessed: Date.now(),
-    onlineOnly: file.kind === "symlink" ? false : content === undefined,
+    onlineOnly:
+      file.kind === "symlink"
+        ? false
+        : content === undefined && !binaryAvailable,
     ...(content === undefined &&
     current?.onlineOnly &&
     current.revision === file.revision &&
@@ -2911,16 +2946,24 @@ export function createOfflineApi(
           if ((await protectedReplicaPaths(database)).size > 0)
             throw new Error("history_pending_edits");
           const tree = await remote.getTree();
-          for (const entry of tree.entries) {
-            if (entry.type !== "file") continue;
-            const file = await remote.readFile(entry.path);
-            if (!isActive()) throw new Error("sync_stopped");
-            if (file.kind === "text" && file.content !== undefined)
-              yield {
-                path: entry.path,
-                revision: file.revision,
-                content: file.content,
-              };
+          const entries = tree.entries.filter((entry) => entry.type === "file");
+          for (let offset = 0; offset < entries.length; offset += 32) {
+            const batch = entries.slice(offset, offset + 32);
+            const reads = await Promise.allSettled(
+              batch.map((entry) => remote.readFile(entry.path)),
+            );
+            for (const [index, entry] of batch.entries()) {
+              const read = reads[index];
+              if (read.status === "rejected") throw read.reason;
+              const file = read.value;
+              if (!isActive()) throw new Error("sync_stopped");
+              if (file.kind === "text" && file.content !== undefined)
+                yield {
+                  path: entry.path,
+                  revision: file.revision,
+                  content: file.content,
+                };
+            }
           }
         }
       : undefined,

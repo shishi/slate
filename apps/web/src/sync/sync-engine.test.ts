@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import "fake-indexeddb/auto";
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { createBrowserMutationGate } from "../storage/browser-mutation";
 import {
@@ -108,6 +109,110 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("refreshes verified cached bytes within two seconds and repairs missing, corrupt or reclassified copies", async () => {
+    const content: Record<string, Uint8Array> = {};
+    const entries: RemoteEntry[] = [];
+    for (let index = 0; index < 160; index++) {
+      const path = `${index}.bin`;
+      const bytes = new Uint8Array(64 * 1024).fill(index);
+      content[path] = bytes;
+      entries.push({
+        path,
+        kind: "binary",
+        entryType: "file",
+        size: bytes.length,
+        revision: createHash("sha256").update(bytes).digest("hex"),
+        mediaType: "application/octet-stream",
+        updatedAt: "2026-10-12T00:00:00.000Z",
+      });
+    }
+    const { engine, vault } = await createEngine({
+      remote: transport({
+        listEntries: async () => entries,
+        readEntry: async (entry) => {
+          await new Promise((resolve) => setTimeout(resolve, 16));
+          return entry.kind === "text"
+            ? new TextDecoder("utf-16le").decode(content[entry.path])
+            : content[entry.path].slice();
+        },
+      }),
+    });
+    const localDatabase = database as SlateDatabase;
+    for (const entry of entries) {
+      await vault.write(entry.path, content[entry.path]);
+      await localDatabase.put("replica", {
+        ...entry,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+        mediaType: "old/type",
+        updatedAt: "2020-01-01T00:00:00.000Z",
+      });
+    }
+    const utf16Original = Uint8Array.from([0xff, 0xfe, 0x68, 0, 0x69, 0]);
+    const reclassified: RemoteEntry = {
+      path: "text-limit.md",
+      kind: "binary",
+      entryType: "file",
+      size: utf16Original.length,
+      updatedAt: "2026-10-12T00:00:00.000Z",
+      revision: createHash("sha256").update(utf16Original).digest("hex"),
+      mediaType: "application/octet-stream",
+    };
+    content[reclassified.path] = utf16Original;
+    entries.push(reclassified);
+    await engine.refresh();
+    expect(await vault.read(reclassified.path)).toEqual(utf16Original);
+    expect(await localDatabase.get("replica", reclassified.path)).toMatchObject(
+      {
+        kind: "binary",
+        revision: reclassified.revision,
+      },
+    );
+    // Raising the editable-text size limit changes classification, not revision.
+    reclassified.kind = "text";
+    reclassified.mediaType = "text/markdown";
+    reclassified.textFormat = {
+      encoding: "utf-16le",
+      bom: true,
+      newline: "lf",
+    };
+    await vault.remove("0.bin");
+    await vault.write("1.bin", new Uint8Array([255]));
+    const started = performance.now();
+    await engine.refresh();
+    const elapsedMs = performance.now() - started;
+    expect(decoder.decode(await vault.read(reclassified.path))).toBe("hi");
+    for (const entry of entries) {
+      expect(
+        Buffer.from((await vault.read(entry.path)) ?? []).equals(
+          Buffer.from(
+            entry.kind === "text" ? encoder.encode("hi") : content[entry.path],
+          ),
+        ),
+      ).toBe(true);
+      expect(await localDatabase.get("replica", entry.path)).toMatchObject({
+        revision: entry.revision,
+        kind: entry.kind,
+        onlineOnly: false,
+        synced: true,
+        mediaType: entry.mediaType,
+        updatedAt: entry.updatedAt,
+      });
+    }
+    expect(content[reclassified.path]).toEqual(
+      Uint8Array.from([0xff, 0xfe, 0x68, 0, 0x69, 0]),
+    );
+    expect(await localDatabase.get("replica", reclassified.path)).toMatchObject(
+      {
+        textFormat: reclassified.textFormat,
+      },
+    );
+    expect(engine.state.status).toBe("synced");
+    await engine.stop();
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
+
   test.each(["listing", "content"])(
     "refreshes content when the file list updates metadata during %s",
     async (stage) => {

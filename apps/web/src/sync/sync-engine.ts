@@ -2839,9 +2839,22 @@ export class SyncEngine {
       )
         continue;
       let content: Uint8Array | undefined;
+      let reused = false;
       try {
-        content =
-          entry.kind === "metadata"
+        const cached =
+          entry.kind !== "metadata" &&
+          snapshot.replica?.synced &&
+          snapshot.replica.kind === entry.kind &&
+          !snapshot.replica.onlineOnly &&
+          snapshot.replica.revision === entry.revision
+            ? await this.#vault.read(entry.path).catch(() => undefined)
+            : undefined;
+        reused =
+          cached !== undefined &&
+          (await sha256Digest(cached)) === entry.revision;
+        content = reused
+          ? cached
+          : entry.kind === "metadata"
             ? undefined
             : bytes(await this.#transport.readEntry(entry));
       } catch (error) {
@@ -2876,7 +2889,7 @@ export class SyncEngine {
           )
         )
           return;
-        if (content) {
+        if (content && !reused) {
           try {
             await this.#vault.write(entry.path, content);
           } catch (error) {
