@@ -13,15 +13,19 @@ import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
 const batchPaths = [
-  "batch-one.txt",
+  "batch-folder",
   "batch-two.txt",
-  "web/batch-one.txt",
+  "web/batch-folder",
   "web/batch-two.txt",
 ].map((path) => resolve(process.cwd(), "data/e2e-vault", path));
 
 test.beforeEach(async () => {
+  await mkdir(batchPaths[0] as string, { recursive: true });
   await Promise.all([
-    writeFile(batchPaths[0] as string, "batch one"),
+    writeFile(
+      resolve(batchPaths[0] as string, "raw.bin"),
+      Buffer.from([0, 255, 12, 128]),
+    ),
     writeFile(batchPaths[1] as string, "batch two"),
   ]);
 });
@@ -35,12 +39,27 @@ test.afterEach(async () => {
 test("moves a file by dropping it on an Explorer directory", async ({
   page,
 }) => {
+  const original = await readFile(
+    resolve(process.cwd(), "data/e2e-vault/note.md"),
+  );
   await page.setViewportSize({ width: 1440, height: 1400 });
   await page.goto("/");
 
   const source = page.getByRole("treeitem", { name: "note.md" });
   const directory = page.getByRole("treeitem", { name: "web", exact: true });
-  await source.dragTo(directory.locator(":scope > .tree-entry-label"));
+  const preview = Promise.withResolvers<void>();
+  await page.route("**/api/v1/operations/move-preview", async (route) => {
+    await preview.promise;
+    await route.continue();
+  });
+  try {
+    await source.dragTo(directory.locator(":scope > .tree-entry-label"));
+    await expect(
+      page.getByText("移動しています…", { exact: true }),
+    ).toBeVisible({ timeout: 200 });
+  } finally {
+    preview.resolve();
+  }
 
   await expect(page.getByRole("treeitem", { name: "note.md" })).toBeVisible();
   await expect(
@@ -49,23 +68,32 @@ test("moves a file by dropping it on an Explorer directory", async ({
   await expect(
     page.getByRole("dialog", { name: "名前変更・移動" }),
   ).toHaveCount(0);
+  expect(
+    await readFile(resolve(process.cwd(), "data/e2e-vault/web/note.md")),
+  ).toEqual(original);
+  await page.reload();
+  await expect(
+    directory.getByRole("treeitem", { name: "note.md" }),
+  ).toBeVisible();
 });
 
-test("moves a multi-selection together by dragging one selected entry", async ({
+test("moves a folder and file together with immediate feedback and durable contents", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 1400 });
   await page.goto("/");
 
   const first = page.getByRole("treeitem", {
-    name: "batch-one.txt",
+    name: "batch-folder",
     exact: true,
   });
   const second = page.getByRole("treeitem", {
     name: "batch-two.txt",
     exact: true,
   });
-  await first.click({ modifiers: ["Control"] });
+  await first
+    .locator(":scope > .tree-entry-label")
+    .click({ modifiers: ["Control"] });
   await second.click({ modifiers: ["Control"] });
   await expect(first).toHaveAttribute("aria-selected", "true");
   await expect(second).toHaveAttribute("aria-selected", "true");
@@ -77,28 +105,109 @@ test("moves a multi-selection together by dragging one selected entry", async ({
   await expect(
     dialog.getByRole("textbox", { name: "移動先フォルダー" }),
   ).toHaveValue("web");
-  await dialog.getByRole("button", { name: "2項目を移動" }).click();
+  const preview = Promise.withResolvers<void>();
+  await page.route("**/api/v1/operations/move-batch-preview", async (route) => {
+    await preview.promise;
+    await route.continue();
+  });
+  const submit = dialog.getByRole("button", { name: "2項目を移動" });
+  await submit.evaluate((button) => {
+    button.addEventListener(
+      "click",
+      () => {
+        const started = performance.now();
+        const observer = new MutationObserver(() => {
+          if (button.textContent?.trim() !== "処理中…") return;
+          observer.disconnect();
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => {
+              button.dataset.feedbackMs = String(performance.now() - started);
+            }),
+          );
+        });
+        observer.observe(button, {
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
+      },
+      { once: true },
+    );
+  });
+  try {
+    await submit.click();
+    const processing = dialog.getByRole("button", { name: "処理中…" });
+    await expect(processing).toBeVisible({ timeout: 200 });
+    await expect(processing).toHaveAttribute("data-feedback-ms", /\d/, {
+      timeout: 200,
+    });
+    const feedbackMs = Number(
+      await processing.getAttribute("data-feedback-ms"),
+    );
+    expect(
+      feedbackMs,
+      "move click feedback must appear within 200 ms",
+    ).toBeLessThanOrEqual(200);
+    console.info(`Move click feedback: ${feedbackMs.toFixed(1)} ms`);
+    await expect(processing).toBeDisabled();
+    await expect(dialog.getByRole("textbox")).toBeDisabled();
+  } finally {
+    preview.resolve();
+  }
 
   await expect(
-    directory.getByRole("treeitem", { name: "batch-one.txt", exact: true }),
+    directory.getByRole("treeitem", { name: "batch-folder", exact: true }),
   ).toBeVisible();
-  await expect(
-    directory.getByRole("treeitem", { name: "batch-two.txt", exact: true }),
-  ).toBeVisible();
+  expect(await readFile(resolve(batchPaths[2] as string, "raw.bin"))).toEqual(
+    Buffer.from([0, 255, 12, 128]),
+  );
+  expect(await readFile(batchPaths[3] as string, "utf8")).toBe("batch two");
+  await expect(stat(batchPaths[0] as string)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  await expect(stat(batchPaths[1] as string)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  const reloaded = await page.context().newPage();
+  try {
+    await reloaded.goto("/");
+    const persistedDirectory = reloaded.getByRole("treeitem", {
+      name: "web",
+      exact: true,
+    });
+    await expect(
+      persistedDirectory.getByRole("treeitem", {
+        name: "batch-folder",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      persistedDirectory.getByRole("treeitem", {
+        name: "batch-two.txt",
+        exact: true,
+      }),
+    ).toBeVisible();
+  } finally {
+    await reloaded.close();
+  }
 
   await page.locator(".operation-notice summary").press("Escape");
   await page.locator(".operation-notice summary").click();
   await page.getByRole("button", { name: "移動を元に戻す" }).click();
 
   await expect(
-    page.getByRole("treeitem", { name: "batch-one.txt", exact: true }),
+    page.getByRole("treeitem", { name: "batch-folder", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("treeitem", { name: "batch-two.txt", exact: true }),
   ).toBeVisible();
   await expect(
-    directory.getByRole("treeitem", { name: "batch-one.txt", exact: true }),
+    directory.getByRole("treeitem", { name: "batch-folder", exact: true }),
   ).toHaveCount(0);
+  expect(await readFile(resolve(batchPaths[0] as string, "raw.bin"))).toEqual(
+    Buffer.from([0, 255, 12, 128]),
+  );
+  expect(await readFile(batchPaths[1] as string, "utf8")).toBe("batch two");
   await expect(
     directory.getByRole("treeitem", { name: "batch-two.txt", exact: true }),
   ).toHaveCount(0);
@@ -158,39 +267,81 @@ for (const { collision, chain, trash, draft, partial } of [
       await expect(
         page.getByRole("treeitem", { name: source, exact: true }),
       ).toBeVisible();
-      await page.waitForFunction(async (source) => {
-        const database = await new Promise<IDBDatabase>((resolve, reject) => {
-          const opening = indexedDB.open("slate");
-          opening.onsuccess = () => resolve(opening.result);
-          opening.onerror = () => reject(opening.error);
-        });
-        try {
-          return await new Promise<boolean>((resolve, reject) => {
-            const reading = database
-              .transaction("replica")
-              .objectStore("replica")
-              .getAll();
-            reading.onsuccess = () =>
-              resolve(
-                [
-                  `${source}/raw.html`,
-                  `${source}/data.bin`,
-                  `${source}-reference.md`,
-                ].every((path) =>
-                  reading.result.some(
-                    (entry) =>
-                      entry.path === path && entry.synced && !entry.onlineOnly,
-                  ),
-                ),
+      await expect
+        .poll(
+          () =>
+            page.evaluate(async (source) => {
+              const database = await new Promise<IDBDatabase>(
+                (resolve, reject) => {
+                  const opening = indexedDB.open("slate");
+                  opening.onsuccess = () => resolve(opening.result);
+                  opening.onerror = () => reject(opening.error);
+                },
               );
-            reading.onerror = () => reject(reading.error);
-          });
-        } finally {
-          database.close();
-        }
-      }, source);
+              try {
+                return await new Promise<boolean>((resolve, reject) => {
+                  const reading = database
+                    .transaction("replica")
+                    .objectStore("replica")
+                    .getAll();
+                  reading.onsuccess = () =>
+                    resolve(
+                      [
+                        `${source}/raw.html`,
+                        `${source}/data.bin`,
+                        `${source}-reference.md`,
+                      ].every((path) =>
+                        reading.result.some(
+                          (entry) =>
+                            entry.path === path &&
+                            entry.synced &&
+                            !entry.onlineOnly &&
+                            entry.kind !== "metadata",
+                        ),
+                      ) &&
+                        reading.result
+                          .filter(
+                            (entry) =>
+                              entry.entryType === "file" &&
+                              /\.(md|markdown)$/i.test(entry.path),
+                          )
+                          .every(
+                            (entry) =>
+                              entry.synced &&
+                              !entry.onlineOnly &&
+                              entry.kind === "text",
+                          ),
+                    );
+                  reading.onerror = () => reject(reading.error);
+                });
+              } finally {
+                database.close();
+              }
+            }, source),
+          { timeout: 30000 },
+        )
+        .toBe(true);
       const originalReference = await readFile(resolve(root, referencePath));
       await context.setOffline(true);
+      for (const [path, bytes] of [
+        [`${source}/raw.html`, raw],
+        [`${source}/data.bin`, binary],
+      ] as const) {
+        expect(
+          await page.evaluate(
+            async (path) => [
+              ...new Uint8Array(
+                await (
+                  await fetch(
+                    `/api/v1/content?path=${encodeURIComponent(path)}`,
+                  )
+                ).arrayBuffer(),
+              ),
+            ],
+            path,
+          ),
+        ).toEqual([...bytes]);
+      }
       if (draft)
         await page.evaluate(
           async ({ path, baseRevision, content }) => {
@@ -589,7 +740,8 @@ for (const { collision, chain, trash, draft, partial } of [
           ),
         ).toBe("server survives\n");
     } finally {
-      await context.setOffline(false);
+      await context.setOffline(true);
+      expect((await request.get("/api/v1/tree")).ok()).toBe(true);
       for (const path of [
         source,
         intermediate,
@@ -623,24 +775,72 @@ test("moves an offline-created folder after its pending uploads and preserves ra
     await expect(
       page.getByRole("region", { name: "ファイル一覧" }),
     ).toBeVisible();
-    // Settings are cached after initial replication, so wait for that publication.
-    await page.waitForFunction(async () => {
-      const database = await new Promise<IDBDatabase>((resolve) => {
-        const opening = indexedDB.open("slate");
-        opening.onsuccess = () => resolve(opening.result);
-      });
-      try {
-        return await new Promise<boolean>((resolve) => {
-          const reading = database
-            .transaction("settings")
-            .objectStore("settings")
-            .get("autoUpdateLinks");
-          reading.onsuccess = () => resolve(!!reading.result);
-        });
-      } finally {
-        database.close();
-      }
-    });
+    // Offline link repair also needs the cached contents of every Markdown file.
+    await expect
+      .poll(
+        () =>
+          page.evaluate(async () => {
+            const database = await new Promise<IDBDatabase>((resolve) => {
+              const opening = indexedDB.open("slate");
+              opening.onsuccess = () => resolve(opening.result);
+            });
+            try {
+              const settingsReady = await new Promise<boolean>((resolve) => {
+                const reading = database
+                  .transaction("settings")
+                  .objectStore("settings")
+                  .get("autoUpdateLinks");
+                reading.onsuccess = () => resolve(!!reading.result);
+              });
+              if (!settingsReady) return false;
+              const entries = await new Promise<
+                Array<{
+                  path: string;
+                  entryType: string;
+                  kind: string;
+                  synced: boolean;
+                  onlineOnly: boolean;
+                }>
+              >((resolve, reject) => {
+                const reading = database
+                  .transaction("replica")
+                  .objectStore("replica")
+                  .getAll();
+                reading.onsuccess = () => resolve(reading.result);
+                reading.onerror = () => reject(reading.error);
+              });
+              const markdown = entries.filter(
+                (entry) =>
+                  entry.entryType === "file" &&
+                  /\.(md|markdown)$/i.test(entry.path),
+              );
+              if (
+                !markdown.length ||
+                !markdown.every(
+                  (entry) =>
+                    entry.synced && !entry.onlineOnly && entry.kind === "text",
+                )
+              )
+                return false;
+              const root = await navigator.storage.getDirectory();
+              for (const entry of markdown) {
+                const parts = entry.path.split("/");
+                let directory = root;
+                for (const part of parts.slice(0, -1))
+                  directory = await directory.getDirectoryHandle(part);
+                const handle = await directory.getFileHandle(
+                  parts.at(-1) as string,
+                );
+                await (await handle.getFile()).arrayBuffer();
+              }
+              return true;
+            } finally {
+              database.close();
+            }
+          }),
+        { timeout: 30000 },
+      )
+      .toBe(true);
     await context.setOffline(true);
     const explorer = page.getByRole("region", { name: "ファイル一覧" });
     await explorer.focus();
@@ -716,7 +916,8 @@ test("moves an offline-created folder after its pending uploads and preserves ra
     expect(await readFile(resolve(root, `${source}/note.html`))).toEqual(raw);
     expect(await readFile(resolve(root, `${source}/data.bin`))).toEqual(binary);
   } finally {
-    await context.setOffline(false);
+    await context.setOffline(true);
+    expect((await request.get("/api/v1/tree")).ok()).toBe(true);
     for (const path of [source, destination])
       await rm(resolve(root, path), { recursive: true, force: true });
   }

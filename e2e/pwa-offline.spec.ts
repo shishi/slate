@@ -187,28 +187,35 @@ test("preserves an offline edit and a binary replacement through reload and adop
     await page
       .getByRole("textbox", { name: "本文エディター" })
       .fill(localContent);
-    await page.waitForFunction(async () => {
-      const database = await new Promise<IDBDatabase>((resolve) => {
-        const opening = indexedDB.open("slate");
-        opening.onsuccess = () => resolve(opening.result);
-      });
-      try {
-        return await new Promise<boolean>((resolve) => {
-          const reading = database
-            .transaction("pendingOperations")
-            .objectStore("pendingOperations")
-            .getAll();
-          reading.onsuccess = () =>
-            resolve(
-              reading.result.some(
-                (operation) => operation.path === "binary-replacement.html",
-              ),
-            );
-        });
-      } finally {
-        database.close();
-      }
-    });
+    await expect
+      .poll(
+        () =>
+          page.evaluate(async () => {
+            const database = await new Promise<IDBDatabase>((resolve) => {
+              const opening = indexedDB.open("slate");
+              opening.onsuccess = () => resolve(opening.result);
+            });
+            try {
+              return await new Promise<boolean>((resolve) => {
+                const reading = database
+                  .transaction("pendingOperations")
+                  .objectStore("pendingOperations")
+                  .getAll();
+                reading.onsuccess = () =>
+                  resolve(
+                    reading.result.some(
+                      (operation) =>
+                        operation.path === "binary-replacement.html",
+                    ),
+                  );
+              });
+            } finally {
+              database.close();
+            }
+          }),
+        { timeout: 30000 },
+      )
+      .toBe(true);
     await writeFile(file, serverBytes);
     await context.setOffline(false);
     await expect(

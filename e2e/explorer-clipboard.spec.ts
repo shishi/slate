@@ -194,30 +194,45 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
   ).body();
   await page.goto("/");
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
-  await page.waitForFunction(async () => {
-    const database = await new Promise<IDBDatabase>((resolve, reject) => {
-      const opening = indexedDB.open("slate");
-      opening.onsuccess = () => resolve(opening.result);
-      opening.onerror = () => reject(opening.error);
-    });
-    try {
-      return await new Promise<boolean>((resolve, reject) => {
-        const read = database
-          .transaction("replica")
-          .objectStore("replica")
-          .get("image.png");
-        read.onsuccess = () =>
-          resolve(
-            read.result?.synced === true && read.result?.onlineOnly === false,
-          );
-        read.onerror = () => reject(read.error);
-      });
-    } finally {
-      database.close();
-    }
-  });
+  await expect
+    .poll(
+      () =>
+        page.evaluate(async () => {
+          const database = await new Promise<IDBDatabase>((resolve, reject) => {
+            const opening = indexedDB.open("slate");
+            opening.onsuccess = () => resolve(opening.result);
+            opening.onerror = () => reject(opening.error);
+          });
+          try {
+            return await new Promise<boolean>((resolve, reject) => {
+              const read = database
+                .transaction("replica")
+                .objectStore("replica")
+                .get("image.png");
+              read.onsuccess = () =>
+                resolve(
+                  read.result?.synced === true &&
+                    read.result?.onlineOnly === false &&
+                    read.result?.kind === "binary",
+                );
+              read.onerror = () => reject(read.error);
+            });
+          } finally {
+            database.close();
+          }
+        }),
+      { timeout: 30000 },
+    )
+    .toBe(true);
   await context.setOffline(true);
   try {
+    expect(
+      await page.evaluate(async () => [
+        ...new Uint8Array(
+          await (await fetch("/api/v1/content?path=image.png")).arrayBuffer(),
+        ),
+      ]),
+    ).toEqual([...original]);
     const source = page.getByRole("treeitem", {
       name: "image.png",
       exact: true,
@@ -585,36 +600,65 @@ for (const collision of [false, true]) {
         page.getByRole("treeitem", { name: sourceLink, exact: true }),
       ).toBeVisible();
       if (!collision)
-        await page.waitForFunction(async (source) => {
-          const database = await new Promise<IDBDatabase>((resolve, reject) => {
-            const opening = indexedDB.open("slate");
-            opening.onsuccess = () => resolve(opening.result);
-            opening.onerror = () => reject(opening.error);
-          });
-          try {
-            const ready = await Promise.all(
-              [`${source}/raw.html`, `${source}/data.bin`].map(
-                (path) =>
-                  new Promise<boolean>((resolve, reject) => {
-                    const reading = database
-                      .transaction("replica")
-                      .objectStore("replica")
-                      .get(path);
-                    reading.onsuccess = () =>
-                      resolve(
-                        reading.result?.synced === true &&
-                          reading.result?.onlineOnly === false,
-                      );
-                    reading.onerror = () => reject(reading.error);
-                  }),
-              ),
-            );
-            return ready.every(Boolean);
-          } finally {
-            database.close();
-          }
-        }, source);
+        await expect
+          .poll(
+            () =>
+              page.evaluate(async (source) => {
+                const database = await new Promise<IDBDatabase>(
+                  (resolve, reject) => {
+                    const opening = indexedDB.open("slate");
+                    opening.onsuccess = () => resolve(opening.result);
+                    opening.onerror = () => reject(opening.error);
+                  },
+                );
+                try {
+                  const ready = await Promise.all(
+                    [`${source}/raw.html`, `${source}/data.bin`].map(
+                      (path) =>
+                        new Promise<boolean>((resolve, reject) => {
+                          const reading = database
+                            .transaction("replica")
+                            .objectStore("replica")
+                            .get(path);
+                          reading.onsuccess = () =>
+                            resolve(
+                              reading.result?.synced === true &&
+                                reading.result?.onlineOnly === false &&
+                                reading.result?.kind !== "metadata",
+                            );
+                          reading.onerror = () => reject(reading.error);
+                        }),
+                    ),
+                  );
+                  return ready.every(Boolean);
+                } finally {
+                  database.close();
+                }
+              }, source),
+            { timeout: 30000 },
+          )
+          .toBe(true);
       await context.setOffline(true);
+      if (!collision)
+        for (const [path, bytes] of [
+          [`${source}/raw.html`, raw],
+          [`${source}/data.bin`, binary],
+        ] as const) {
+          expect(
+            await page.evaluate(
+              async (path) => [
+                ...new Uint8Array(
+                  await (
+                    await fetch(
+                      `/api/v1/content?path=${encodeURIComponent(path)}`,
+                    )
+                  ).arrayBuffer(),
+                ),
+              ],
+              path,
+            ),
+          ).toEqual([...bytes]);
+        }
       await sourceEntry.locator(":scope > .tree-entry-label").click();
       await page
         .getByRole("treeitem", { name: sourceLink, exact: true })
