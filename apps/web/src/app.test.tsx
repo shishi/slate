@@ -4464,6 +4464,7 @@ describe("App", () => {
   });
 
   test("copies and cuts Explorer entries through a directory paste", async () => {
+    const moveGate = Promise.withResolvers<void>();
     const duplicates: Parameters<BrowserApi["duplicateEntry"]>[0][] = [];
     const moves: Parameters<BrowserApi["moveEntry"]>[0][] = [];
     let currentTree = tree;
@@ -4489,6 +4490,7 @@ describe("App", () => {
         );
       },
       moveEntry: async (request) => {
+        await moveGate.promise;
         moves.push(request);
         return operationResult(
           request.operationId,
@@ -4532,6 +4534,8 @@ describe("App", () => {
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
     );
+    expect(screen.getByText("移動しています…")).toBeVisible();
+    moveGate.resolve();
     await waitFor(() => expect(moves).toHaveLength(1));
     expect(moves[0]).toMatchObject({
       sourcePath: "note.md",
@@ -4893,6 +4897,7 @@ describe("App", () => {
     });
     render(<App api={api} />);
     await settleEffects();
+    vi.useFakeTimers();
 
     fireEvent.click(
       openEntryActions("day.md").getByRole("menuitem", { name: "コピー" }),
@@ -4900,11 +4905,16 @@ describe("App", () => {
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
     );
-    await waitFor(() => expect(duplicates).toHaveLength(1));
+    await settleEffects();
+    expect(duplicates).toHaveLength(1);
+    expect(screen.getByText("コピーしています…")).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(1_100));
+    expect(screen.getByText("コピーしています…")).toBeVisible();
     fireEvent.click(
       openEntryActions("notes").getByRole("menuitem", { name: "貼り付け" }),
     );
-    await waitFor(() => expect(duplicates).toHaveLength(2));
+    await settleEffects();
+    expect(duplicates).toHaveLength(2);
     expect(duplicates.map(({ destinationPath }) => destinationPath)).toEqual([
       "notes/day copy.md",
       "notes/day copy 2.md",
@@ -5457,15 +5467,19 @@ describe("App", () => {
   });
 
   test("executes an Explorer drop immediately without opening the move dialog", async () => {
+    const previewGate = Promise.withResolvers<void>();
     const moves: Parameters<BrowserApi["moveEntry"]>[0][] = [];
-    const previewMove = vi.fn(async (request) => ({
-      confirmationId: "00000000-0000-4000-8000-000000000003",
-      expiresAt: "2026-08-28T01:07:03.000Z",
-      sourcePath: request.sourcePath,
-      destinationPath: request.destinationPath,
-      files: [],
-      totalOccurrences: 0,
-    }));
+    const previewMove = vi.fn(async (request) => {
+      await previewGate.promise;
+      return {
+        confirmationId: "00000000-0000-4000-8000-000000000003",
+        expiresAt: "2026-08-28T01:07:03.000Z",
+        sourcePath: request.sourcePath,
+        destinationPath: request.destinationPath,
+        files: [],
+        totalOccurrences: 0,
+      };
+    });
     const api = createApi({
       previewMove,
       moveEntry: async (request) => {
@@ -5479,6 +5493,7 @@ describe("App", () => {
     });
     render(<App api={api} />);
     await settleEffects();
+    vi.useFakeTimers();
     const dataTransfer = {
       effectAllowed: "",
       dropEffect: "",
@@ -5491,6 +5506,11 @@ describe("App", () => {
     const destination = screen.getByRole("treeitem", { name: "notes" });
     fireEvent.dragOver(destination, { dataTransfer });
     fireEvent.drop(destination, { dataTransfer });
+    expect(screen.getByText("移動しています…")).toBeVisible();
+    expect(moves).toHaveLength(0);
+    await act(async () => vi.advanceTimersByTimeAsync(1_100));
+    expect(screen.getByText("移動しています…")).toBeVisible();
+    previewGate.resolve();
     await settleEffects();
 
     expect(moves).toHaveLength(1);
@@ -5501,6 +5521,7 @@ describe("App", () => {
     });
     expect(previewMove).toHaveBeenCalledOnce();
     expect(screen.queryByRole("dialog", { name: "名前変更・移動" })).toBeNull();
+    expect(screen.queryByText("移動しています…")).toBeNull();
   });
 
   test("moves a multi-selection into one directory", async () => {
@@ -6443,34 +6464,17 @@ describe("App", () => {
     });
   });
 
-  test("submits a confirmed move only once while it is pending", async () => {
+  test("acknowledges a pending move immediately and submits it only once", async () => {
+    const pendingPreview =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["previewMove"]>>>();
     const pendingMove =
       Promise.withResolvers<Awaited<ReturnType<BrowserApi["moveEntry"]>>>();
+    const previewMove = vi.fn(() => pendingPreview.promise);
     const moveEntry = vi.fn(() => pendingMove.promise);
     render(
       <App
         api={createApi({
-          previewMove: async (request) => ({
-            confirmationId: "00000000-0000-4000-8000-000000000009",
-            expiresAt: "2026-08-28T01:07:03.000Z",
-            sourcePath: request.sourcePath,
-            destinationPath: request.destinationPath,
-            totalOccurrences: 1,
-            files: [
-              {
-                path: "index.md",
-                movedPath: "index.md",
-                rewrites: [
-                  {
-                    kind: "wiki" as const,
-                    oldTarget: "note",
-                    newTarget: "moved",
-                    occurrences: 1,
-                  },
-                ],
-              },
-            ],
-          }),
+          previewMove,
           moveEntry,
         })}
       />,
@@ -6481,20 +6485,51 @@ describe("App", () => {
         name: "名前変更・移動",
       }),
     );
-    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
-      target: { value: "moved.md" },
+    const destination = screen.getByRole("textbox", { name: "移動先のパス" });
+    fireEvent.change(destination, { target: { value: "moved.md" } });
+    const submit = screen.getByRole("button", { name: "移動" });
+    fireEvent.click(submit);
+    expect(submit).toHaveAccessibleName("処理中…");
+    expect(submit).toBeDisabled();
+    expect(destination).toBeDisabled();
+    fireEvent.submit(submit.closest("form") as HTMLFormElement);
+    expect(previewMove).toHaveBeenCalledOnce();
+    expect(moveEntry).not.toHaveBeenCalled();
+    pendingPreview.resolve({
+      confirmationId: "00000000-0000-4000-8000-000000000009",
+      expiresAt: "2026-08-28T01:07:03.000Z",
+      sourcePath: "note.md",
+      destinationPath: "moved.md",
+      totalOccurrences: 1,
+      files: [
+        {
+          path: "index.md",
+          movedPath: "index.md",
+          rewrites: [
+            {
+              kind: "wiki" as const,
+              oldTarget: "note",
+              newTarget: "moved",
+              occurrences: 1,
+            },
+          ],
+        },
+      ],
     });
-    fireEvent.click(screen.getByRole("button", { name: "移動" }));
     const confirm = await screen.findByRole("button", {
       name: "リンクを更新して移動",
     });
+    expect(destination).toBeEnabled();
     fireEvent.click(confirm);
     fireEvent.click(confirm);
 
     expect(moveEntry).toHaveBeenCalledOnce();
+    expect(confirm).toHaveAccessibleName("処理中…");
     expect(confirm).toBeDisabled();
+    expect(destination).toBeDisabled();
     pendingMove.resolve(operationResult("move-once", "move", "moved.md"));
     await settleEffects();
+    expect(screen.queryByRole("dialog", { name: "名前変更・移動" })).toBeNull();
   });
 
   test("keeps a committed move successful when a rewritten open file cannot be reloaded", async () => {

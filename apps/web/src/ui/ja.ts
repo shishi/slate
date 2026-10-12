@@ -256,6 +256,7 @@ export const ja = {
     restored: (path: string) => `${path} を復元しました。`,
     undoTarget: (action: string) => `取り消し対象: ${action} — `,
     operationNotice: "操作通知",
+    operationProcessing: "処理中…",
     closeOperationNotice: "操作通知を閉じる",
     undoHelp:
       "対象の変更や復元先の同名項目により、元に戻せない場合があります。",
@@ -334,6 +335,8 @@ export const ja = {
       "移動は完了しましたが、更新したファイルを再読み込みできませんでした。",
     fileOperation: "ファイル操作",
     move: "移動",
+    moving: "移動しています…",
+    copying: "コピーしています…",
     undoneFile: "ファイル操作を元に戻しました。",
     undoFileRefreshFailed:
       "ファイル操作は元に戻りましたが、ファイル一覧を更新できませんでした。",

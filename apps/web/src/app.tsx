@@ -756,17 +756,19 @@ export function App({
   const [noticeState, setNotice] = useReducer(
     (
       current: { text: string | null; sequence: number },
-      text: string | null,
-    ) => ({
-      text,
-      sequence: current.sequence + (text === null ? 0 : 1),
-    }),
+      update: string | null | ((text: string | null) => string | null),
+    ) => {
+      const text = typeof update === "function" ? update(current.text) : update;
+      if (typeof update === "function" && text === current.text) return current;
+      return { text, sequence: current.sequence + (text === null ? 0 : 1) };
+    },
     { text: null, sequence: 0 },
   );
   const notice = noticeState.text;
   const autoCloseOperationNotice = useCallback(
     (details: HTMLDetailsElement | null) => {
-      if (!details) return;
+      if (!details || notice === ja.app.copying || notice === ja.app.moving)
+        return;
       const timer = setTimeout(() => {
         details.open = false;
       }, 1_000);
@@ -777,7 +779,7 @@ export function App({
         details.removeEventListener("click", cancelAutomaticClose);
       };
     },
-    [],
+    [notice],
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<
@@ -3099,6 +3101,7 @@ export function App({
     }
     try {
       let completed: boolean;
+      setNotice(clipboard.kind === "copy" ? ja.app.copying : ja.app.moving);
       if (clipboard.kind === "copy") {
         completed =
           items.length === 1
@@ -3118,6 +3121,7 @@ export function App({
           );
           if (!preview) return;
           if (preview.totalOccurrences > 0) {
+            setNotice(null);
             showOperation({
               kind: "move",
               sourcePath: item.sourcePath,
@@ -3136,6 +3140,7 @@ export function App({
           const preview = await prepareBatchMovePreview(items);
           if (!preview) return;
           if (preview.totalOccurrences > 0) {
+            setNotice(null);
             showOperation({
               kind: "batch_move",
               sourcePaths: clipboard.sourcePaths,
@@ -3227,14 +3232,22 @@ export function App({
           ? ja.app.copyUnavailable
           : ja.app.pasteFailed,
       );
+    } finally {
+      setNotice((current) =>
+        current === ja.app.copying || current === ja.app.moving
+          ? null
+          : current,
+      );
     }
   }
 
   async function submitDirectMove(sourcePath: string, destinationPath: string) {
+    setNotice(ja.app.moving);
     try {
       const preview = await prepareMovePreview(sourcePath, destinationPath);
       if (!preview) return;
       if (preview.totalOccurrences > 0) {
+        setNotice(null);
         showOperation({ kind: "move", sourcePath, destinationPath });
         setMovePreview(preview);
         return;
@@ -3248,7 +3261,14 @@ export function App({
         },
         preview,
       );
-      if (moved) await refreshTree();
+      if (moved) {
+        setNotice(
+          preview.confirmationId.startsWith("offline-move:")
+            ? ja.app.moveQueued
+            : ja.app.moved(sourcePath, destinationPath),
+        );
+        await refreshTree();
+      }
     } catch (operationError) {
       const operationCode =
         operationError &&
@@ -3283,6 +3303,8 @@ export function App({
                 ? ja.app.batchTrashPartialRefreshed
                 : ja.app.operationFailed,
       );
+    } finally {
+      setNotice((current) => (current === ja.app.moving ? null : current));
     }
   }
 
@@ -7149,6 +7171,7 @@ export function App({
                         : ja.app.duplicatePath}
                 <input
                   data-initial-focus="true"
+                  disabled={operationSubmitting}
                   onChange={(event) => {
                     setOperationPath(event.currentTarget.value);
                     setMovePreview(null);
@@ -7211,6 +7234,7 @@ export function App({
                 {ja.common.cancel}
               </button>
               <button
+                aria-live="polite"
                 disabled={operationSubmitting}
                 data-initial-focus={
                   operation.kind === "trash" || operation.kind === "batch_trash"
@@ -7219,19 +7243,21 @@ export function App({
                 }
                 type="submit"
               >
-                {operation.kind === "trash"
-                  ? ja.app.executeTrash
-                  : operation.kind === "batch_trash"
-                    ? ja.app.executeTrashItems(operation.paths.length)
-                    : operation.kind === "move"
-                      ? movePreview
-                        ? ja.app.moveWithLinks
-                        : ja.app.move
-                      : operation.kind === "batch_move"
-                        ? ja.app.moveItems(operation.sourcePaths.length)
-                        : operation.kind === "duplicate"
-                          ? ja.explorer.duplicate
-                          : ja.app.create}
+                {operationSubmitting
+                  ? ja.app.operationProcessing
+                  : operation.kind === "trash"
+                    ? ja.app.executeTrash
+                    : operation.kind === "batch_trash"
+                      ? ja.app.executeTrashItems(operation.paths.length)
+                      : operation.kind === "move"
+                        ? movePreview
+                          ? ja.app.moveWithLinks
+                          : ja.app.move
+                        : operation.kind === "batch_move"
+                          ? ja.app.moveItems(operation.sourcePaths.length)
+                          : operation.kind === "duplicate"
+                            ? ja.explorer.duplicate
+                            : ja.app.create}
               </button>
             </div>
           </form>
