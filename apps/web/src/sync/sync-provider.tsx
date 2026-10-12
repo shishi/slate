@@ -2579,6 +2579,12 @@ export function createOfflineApi(
                 value: settings.assetDirectory,
               });
               await transaction.store.put({
+                key: "assetDirectories",
+                value: JSON.stringify(
+                  settings.assetDirectories ?? [settings.assetDirectory],
+                ),
+              });
+              await transaction.store.put({
                 key: "autoUpdateLinks",
                 value: settings.autoUpdateLinks ?? true,
               });
@@ -2597,11 +2603,19 @@ export function createOfflineApi(
             if (!isActive()) throw error;
             const cached = await database.get("settings", "assetDirectory");
             if (cached?.key === "assetDirectory") {
+              const directories = await database.get(
+                "settings",
+                "assetDirectories",
+              );
               const mode = await database.get("settings", "autoUpdateLinks");
               const warning = await database.get("settings", "textWarningMiB");
               const maximum = await database.get("settings", "textMaxMiB");
               return {
                 assetDirectory: cached.value,
+                assetDirectories:
+                  directories?.key === "assetDirectories"
+                    ? (JSON.parse(directories.value) as string[])
+                    : [cached.value],
                 autoUpdateLinks:
                   mode?.key === "autoUpdateLinks" ? mode.value : true,
                 textWarningMiB:
@@ -2622,6 +2636,12 @@ export function createOfflineApi(
             await transaction.store.put({
               key: "assetDirectory",
               value: settings.assetDirectory,
+            });
+            await transaction.store.put({
+              key: "assetDirectories",
+              value: JSON.stringify(
+                settings.assetDirectories ?? [settings.assetDirectory],
+              ),
             });
             await transaction.store.put({
               key: "autoUpdateLinks",

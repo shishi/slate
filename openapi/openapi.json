@@ -2238,6 +2238,13 @@
             "type": "string",
             "minLength": 1
           },
+          "assetDirectories": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
           "autoUpdateLinks": {
             "type": "boolean"
           },

@@ -403,6 +403,7 @@ export const ja = {
     closePending: "未解決の編集があるため、タブを閉じませんでした。",
     closeSaveFailed: "保存できなかったため、タブを閉じませんでした。",
     quickOpen: "クイックオープン",
+    includeAssets: "添付ファイルを含める",
     newNote: "新しいノートを作成",
     saveFile: "現在のファイルを保存",
     togglePreview: "編集とプレビューを切り替える",

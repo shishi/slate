@@ -424,6 +424,44 @@ describe("createOfflineApi", () => {
     });
   });
 
+  test.each(["get", "update"])(
+    "retains asset directory history offline after settings %s",
+    async (operation) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const settings = {
+        assetDirectory: "media/images",
+        assetDirectories: ["_assets", "media/images"],
+      };
+      let online = true;
+      const remote = {
+        getSettings: async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return settings;
+        },
+        updateSettings: async () => settings,
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        readPersistence: async () => true,
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      if (operation === "get") await api.getSettings?.();
+      else
+        await api.updateSettings?.({ assetDirectory: settings.assetDirectory });
+      online = false;
+      expect(await api.getSettings?.()).toMatchObject(settings);
+    },
+  );
+
   test("offers tags from cached Markdown and its latest draft while offline", async () => {
     vi.stubGlobal("navigator", { onLine: false });
     database = await openSlateDatabase(databaseName);

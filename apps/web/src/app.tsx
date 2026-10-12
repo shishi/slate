@@ -762,12 +762,16 @@ export function App({
     textMaxMiB: 50,
   });
   const [textSizeLimitsKnown, setTextSizeLimitsKnown] = useState(false);
+  const [assetDirectories, setAssetDirectories] = useState(["_assets"]);
   useEffect(() => {
     let active = true;
     void api
       .getSettings?.()
       .then((settings) => {
         if (active) {
+          setAssetDirectories(
+            settings.assetDirectories ?? [settings.assetDirectory],
+          );
           setTextSizeLimits({
             textWarningMiB: settings.textWarningMiB ?? 10,
             textMaxMiB: settings.textMaxMiB ?? 50,
@@ -801,6 +805,7 @@ export function App({
   const [undoBusy, setUndoBusy] = useState(false);
   const [operationSubmitting, setOperationSubmitting] = useState(false);
   const [switcherMode, setSwitcherMode] = useState<SwitcherMode | null>(null);
+  const [quickOpenIncludeAssets, setQuickOpenIncludeAssets] = useState(false);
   const [operationPath, setOperationPath] = useState("");
   const [explorerClipboard, setExplorerClipboard] = useState<{
     kind: "copy" | "cut";
@@ -4367,14 +4372,21 @@ export function App({
   const quickOpenItems: SwitcherItem[] = useMemo(
     () =>
       tree.entries
-        .filter((entry) => entry.type !== "directory")
+        .filter(
+          (entry) =>
+            entry.type !== "directory" &&
+            (quickOpenIncludeAssets ||
+              !assetDirectories.some((directory) =>
+                entry.path.startsWith(`${directory}/`),
+              )),
+        )
         .map((entry) => ({
           id: `open:${entry.path}`,
           label: pathBasename(entry.path),
           detail: entry.path,
           searchText: entry.path,
         })),
-    [tree.entries],
+    [tree.entries, assetDirectories, quickOpenIncludeAssets],
   );
   const synchronizeVault = async () => {
     if (!sync) return;
@@ -5328,8 +5340,14 @@ export function App({
         <AssetSettings
           initialSection={settingsSection}
           api={api}
-          onTextSizeChange={(limits) => {
-            setTextSizeLimits(limits);
+          onSettingsChange={(settings) => {
+            setAssetDirectories(
+              settings.assetDirectories ?? [settings.assetDirectory],
+            );
+            setTextSizeLimits({
+              textWarningMiB: settings.textWarningMiB ?? 10,
+              textMaxMiB: settings.textMaxMiB ?? 50,
+            });
             setTextSizeLimitsKnown(true);
           }}
           layout={layoutState}
@@ -5402,7 +5420,18 @@ export function App({
             void openFile(item.id.slice("open:".length));
           }}
           placeholder={ja.app.searchFiles}
-        />
+        >
+          <label className="quick-open-options">
+            <input
+              type="checkbox"
+              checked={quickOpenIncludeAssets}
+              onChange={(event) =>
+                setQuickOpenIncludeAssets(event.currentTarget.checked)
+              }
+            />
+            {ja.app.includeAssets}
+          </label>
+        </CommandSwitcher>
       ) : null}
       {error && !operation ? <p role="alert">{error}</p> : null}
       {pendingMove?.status === "conflict" &&

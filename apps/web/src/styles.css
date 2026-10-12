@@ -982,6 +982,21 @@ select {
   color: var(--muted);
 }
 
+.quick-open-options {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0.75rem 0.65rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.quick-open-options input {
+  flex: none;
+  width: auto;
+  margin: 0;
+}
+
 .command-switcher-results {
   max-height: 60vh;
   overflow-y: auto;

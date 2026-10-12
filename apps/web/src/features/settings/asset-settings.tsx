@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ServerSettings } from "../../api/generated";
 import type { BrowserApi } from "../../app";
 import type { StorageOverview } from "../../sync/sync-engine";
 import { ja } from "../../ui/ja";
@@ -15,7 +16,7 @@ export function AssetSettings({
   eraseLocalData,
   layout,
   onLayoutChange,
-  onTextSizeChange,
+  onSettingsChange,
 }: {
   initialSection?: "persistence" | "erase";
   api: BrowserApi;
@@ -24,10 +25,7 @@ export function AssetSettings({
   eraseLocalData?: () => Promise<void>;
   layout: LayoutState;
   onLayoutChange: (layout: LayoutState) => void;
-  onTextSizeChange?: (limits: {
-    textWarningMiB: number;
-    textMaxMiB: number;
-  }) => void;
+  onSettingsChange?: (settings: ServerSettings) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assetDirectory, setAssetDirectory] = useState("");
@@ -185,10 +183,7 @@ export function AssetSettings({
       setAutoUpdateLinks(settings.autoUpdateLinks ?? true);
       setTextWarningMiB(settings.textWarningMiB ?? 10);
       setTextMaxMiB(settings.textMaxMiB ?? 50);
-      onTextSizeChange?.({
-        textWarningMiB: settings.textWarningMiB ?? 10,
-        textMaxMiB: settings.textMaxMiB ?? 50,
-      });
+      onSettingsChange?.(settings);
       setNotice(ja.settings.saved);
     } catch {
       setError(ja.settings.saveFailed);

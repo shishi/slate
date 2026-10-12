@@ -14,6 +14,7 @@ import { isExcludedVaultEntry } from "../vault/vault-reader";
 const serverSettings = z
   .object({
     assetDirectory: z.string().min(1),
+    assetDirectories: z.array(z.string().min(1)).optional(),
     autoUpdateLinks: z.boolean().optional(),
     textWarningMiB: z.number().positive().optional(),
     textMaxMiB: z.number().positive().optional(),
@@ -133,6 +134,7 @@ export function registerSettingsRoutes(
       return context.json(
         {
           assetDirectory: ledger.getAssetDirectory(),
+          assetDirectories: ledger.listAssetDirectories(),
           autoUpdateLinks: ledger.getAutoUpdateLinks(),
           ...ledger.getTextReadSettings(),
         },
@@ -174,6 +176,7 @@ export function registerSettingsRoutes(
       return context.json(
         {
           assetDirectory,
+          assetDirectories: ledger.listAssetDirectories(),
           autoUpdateLinks: ledger.getAutoUpdateLinks(),
           ...ledger.getTextReadSettings(),
         },

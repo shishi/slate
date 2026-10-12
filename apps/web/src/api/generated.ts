@@ -1018,6 +1018,8 @@ export interface PropertyTypeRequest {
 export interface ServerSettings {
   /** @minLength 1 */
   assetDirectory: string;
+  /** @items.minLength 1 */
+  assetDirectories?: string[];
   autoUpdateLinks?: boolean;
   /** @exclusiveMinimum 0 */
   textWarningMiB?: number;

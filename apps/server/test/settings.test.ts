@@ -53,6 +53,7 @@ describe("server asset directory settings", () => {
     expect(initial.status).toBe(200);
     expect(await initial.json()).toEqual({
       assetDirectory: "_assets",
+      assetDirectories: ["_assets"],
       autoUpdateLinks: true,
       textWarningMiB: 10,
       textMaxMiB: 50,
@@ -68,6 +69,7 @@ describe("server asset directory settings", () => {
     expect(updated.status).toBe(200);
     expect(await updated.json()).toEqual({
       assetDirectory: "notes/添付/images",
+      assetDirectories: ["_assets", "notes/添付/images"],
       autoUpdateLinks: false,
       textWarningMiB: 10,
       textMaxMiB: 50,
@@ -77,6 +79,7 @@ describe("server asset directory settings", () => {
     app = createApp(config(), { ledger });
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "notes/添付/images",
+      assetDirectories: ["_assets", "notes/添付/images"],
       autoUpdateLinks: false,
       textWarningMiB: 10,
       textMaxMiB: 50,
@@ -87,6 +90,7 @@ describe("server asset directory settings", () => {
     );
     expect(await legacyUpdate.json()).toEqual({
       assetDirectory: "attachments",
+      assetDirectories: ["_assets", "attachments", "notes/添付/images"],
       autoUpdateLinks: false,
       textWarningMiB: 10,
       textMaxMiB: 50,
@@ -305,6 +309,7 @@ describe("server asset directory settings", () => {
     }
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
+      assetDirectories: ["_assets"],
       autoUpdateLinks: true,
       textWarningMiB: 10,
       textMaxMiB: 50,
@@ -329,6 +334,7 @@ describe("server asset directory settings", () => {
     }
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
+      assetDirectories: ["_assets"],
       autoUpdateLinks: true,
       textWarningMiB: 10,
       textMaxMiB: 50,
@@ -349,6 +355,7 @@ describe("server asset directory settings", () => {
     }
     expect(await (await app.request("/api/v1/settings")).json()).toEqual({
       assetDirectory: "_assets",
+      assetDirectories: ["_assets"],
       autoUpdateLinks: true,
       textWarningMiB: 10,
       textMaxMiB: 50,

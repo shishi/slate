@@ -1361,6 +1361,7 @@ describe("App", () => {
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce({
         assetDirectory: "media/images",
+        assetDirectories: ["_assets", "media/images"],
         autoUpdateLinks: true,
         textWarningMiB: 20,
         textMaxMiB: 80,
@@ -1371,6 +1372,21 @@ describe("App", () => {
           getSettings: async () => ({
             assetDirectory: "_assets",
             autoUpdateLinks: false,
+          }),
+          getTree: async () => ({
+            entries: [
+              ...tree.entries,
+              { path: "_assets", type: "directory", hidden: false },
+              { path: "_assets/old.png", type: "file", hidden: false, size: 4 },
+              { path: "media", type: "directory", hidden: false },
+              { path: "media/images", type: "directory", hidden: false },
+              {
+                path: "media/images/photo.png",
+                type: "file",
+                hidden: false,
+                size: 4,
+              },
+            ],
           }),
           updateSettings,
         })}
@@ -1418,6 +1434,29 @@ describe("App", () => {
       textWarningMiB: 20,
       textMaxMiB: 80,
     });
+    fireEvent.click(within(dialog).getByRole("button", { name: /^閉じる$/ }));
+    fireEvent.keyDown(window, {
+      altKey: true,
+      shiftKey: true,
+      code: "KeyO",
+      key: "o",
+    });
+    const switcher = screen.getByRole("dialog", { name: "クイックオープン" });
+    expect(
+      within(switcher).queryByRole("option", { name: /photo.png/ }),
+    ).toBeNull();
+    expect(
+      within(switcher).queryByRole("option", { name: /old.png/ }),
+    ).toBeNull();
+    fireEvent.click(
+      within(switcher).getByRole("checkbox", { name: "添付ファイルを含める" }),
+    );
+    expect(
+      within(switcher).getByRole("option", { name: /photo.png/ }),
+    ).toBeVisible();
+    expect(
+      within(switcher).getByRole("option", { name: /old.png/ }),
+    ).toBeVisible();
   });
 
   test("does not allow saving asset settings when the current server settings cannot be loaded", async () => {
@@ -9135,45 +9174,92 @@ describe("App", () => {
     }
   });
 
-  test("quick-opens Vault files from the app ribbon and the keyboard", async () => {
-    const readFile = vi.fn(createApi().readFile);
-    render(<App api={createApi({ readFile })} />);
-    await settleEffects();
+  test.each(["_assets", "media/images"])(
+    "quick-opens Vault files with optional assets from %s",
+    async (assetDirectory) => {
+      const readFile = vi.fn(createApi().readFile);
+      render(
+        <App
+          api={createApi({
+            readFile,
+            getSettings: async () => ({ assetDirectory }),
+            getTree: async () => ({
+              entries: [
+                ...tree.entries,
+                { path: assetDirectory, type: "directory", hidden: false },
+                {
+                  path: `${assetDirectory}/day.txt`,
+                  type: "file",
+                  hidden: false,
+                  size: 4,
+                },
+                {
+                  path: `${assetDirectory}-notes.txt`,
+                  type: "file",
+                  hidden: false,
+                  size: 4,
+                },
+              ],
+            }),
+          })}
+        />,
+      );
+      await settleEffects();
 
-    fireEvent.click(
-      within(screen.getByRole("banner")).getByRole("button", {
+      fireEvent.click(
+        within(screen.getByRole("banner")).getByRole("button", {
+          name: "クイックオープン",
+        }),
+      );
+      fireEvent.keyDown(
+        screen.getByRole("combobox", { name: "クイックオープン" }),
+        { key: "Escape" },
+      );
+      fireEvent.keyDown(window, {
+        altKey: true,
+        shiftKey: true,
+        code: "KeyO",
+        key: "o",
+      });
+      const switcher = screen.getByRole("dialog", { name: "クイックオープン" });
+      const query = within(switcher).getByRole("combobox", {
         name: "クイックオープン",
-      }),
-    );
-    fireEvent.keyDown(
-      screen.getByRole("combobox", { name: "クイックオープン" }),
-      { key: "Escape" },
-    );
-    fireEvent.keyDown(window, {
-      altKey: true,
-      shiftKey: true,
-      code: "KeyO",
-      key: "o",
-    });
-    const switcher = screen.getByRole("dialog", { name: "クイックオープン" });
-    const query = within(switcher).getByRole("combobox", {
-      name: "クイックオープン",
-    });
-    expect(query).toHaveFocus();
-    expect(
-      within(switcher)
-        .getAllByRole("option")
-        .map((option) => option.textContent),
-    ).toEqual(["note.mdnote.md", "day.mdnotes/day.md"]);
+      });
+      expect(query).toHaveFocus();
+      expect(
+        within(switcher)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual([
+        "note.mdnote.md",
+        "day.mdnotes/day.md",
+        `${assetDirectory.split("/").at(-1)}-notes.txt${assetDirectory}-notes.txt`,
+      ]);
 
-    fireEvent.change(query, { target: { value: "day" } });
-    fireEvent.keyDown(query, { key: "Enter" });
+      const includeAssets = within(switcher).getByRole("checkbox", {
+        name: "添付ファイルを含める",
+      });
+      expect(includeAssets).not.toBeChecked();
 
-    await waitFor(() => expect(readFile).toHaveBeenCalledWith("notes/day.md"));
-    expect(
-      screen.queryByRole("dialog", { name: "クイックオープン" }),
-    ).toBeNull();
-  });
+      fireEvent.change(query, { target: { value: "day" } });
+      expect(within(switcher).getAllByRole("option")).toHaveLength(1);
+      fireEvent.click(includeAssets);
+      expect(query).toHaveValue("day");
+      expect(within(switcher).getAllByRole("option")).toHaveLength(2);
+      fireEvent.click(includeAssets);
+      expect(within(switcher).getAllByRole("option")).toHaveLength(1);
+      fireEvent.click(includeAssets);
+      fireEvent.keyDown(query, { key: "ArrowDown" });
+      fireEvent.keyDown(query, { key: "Enter" });
+
+      await waitFor(() =>
+        expect(readFile).toHaveBeenCalledWith(`${assetDirectory}/day.txt`),
+      );
+      expect(
+        screen.queryByRole("dialog", { name: "クイックオープン" }),
+      ).toBeNull();
+    },
+  );
 
   test("overrides browser defaults for available shortcuts from Explorer and restores focus across nested dialogs", async () => {
     render(<App api={createApi()} />);

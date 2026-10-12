@@ -1,5 +1,6 @@
 import {
   type KeyboardEvent,
+  type ReactNode,
   useEffect,
   useId,
   useLayoutEffect,
@@ -84,6 +85,7 @@ export function rankSwitcherItems(
 }
 
 export function CommandSwitcher({
+  children,
   emptyMessage = ja.workspace.noMatches,
   items,
   label,
@@ -91,6 +93,7 @@ export function CommandSwitcher({
   onSelect,
   placeholder,
 }: {
+  children?: ReactNode;
   emptyMessage?: string;
   items: readonly SwitcherItem[];
   label: string;
@@ -197,6 +200,7 @@ export function CommandSwitcher({
         role="combobox"
         value={query}
       />
+      {children}
       {results.length === 0 ? (
         <p role="status">{emptyMessage}</p>
       ) : (

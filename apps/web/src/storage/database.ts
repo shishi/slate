@@ -136,6 +136,7 @@ export type SettingRecord =
   | { key: "runOrigin"; value: string }
   | { key: "propertyTypes"; value: string }
   | { key: "assetDirectory"; value: string }
+  | { key: "assetDirectories"; value: string }
   | { key: "autoUpdateLinks"; value: boolean }
   | { key: "textWarningMiB" | "textMaxMiB"; value: number }
   | {
