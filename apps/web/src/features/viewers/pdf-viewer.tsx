@@ -13,6 +13,7 @@ import { DownloadLink } from "./media-viewer";
 import "pdfjs-dist/web/pdf_viewer.css";
 
 type Match = { page: number; start: number; end: number };
+const scales = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 
 function PdfPage({
   pdf,
@@ -165,8 +166,13 @@ export function PdfViewer({
   const [fullscreen, setFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   const viewerRef = useRef<HTMLElement>(null);
+  const pagesRef = useRef<HTMLDivElement>(null);
   const texts = useRef(new Map<number, string>());
   const searchInputRef = useRef<HTMLInputElement>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new page starts at the top of the reading area.
+  useEffect(() => {
+    if (pagesRef.current) pagesRef.current.scrollTop = 0;
+  }, [page]);
   useEffect(() => {
     const updateFullscreen = () =>
       setFullscreen(document.fullscreenElement === viewerRef.current);
@@ -331,7 +337,16 @@ export function PdfViewer({
   }, [matches, pdf, page, selected, fullscreen]);
   useEffect(() => {
     onCommandsChange?.(
-      Object.values(commands).map((command) => ({ ...command, detail: path })),
+      Object.values(commands).map((command) => ({
+        ...command,
+        detail: path,
+        run: async () => {
+          if (command.disabled) return;
+          await command.run();
+          if (command !== commands.search)
+            pagesRef.current?.focus({ preventScroll: true });
+        },
+      })),
     );
     return () => onCommandsChange?.([]);
   }, [commands, path, onCommandsChange]);
@@ -340,6 +355,80 @@ export function PdfViewer({
       ref={viewerRef}
       aria-label={ja.pdf.title}
       className="media-viewer pdf-viewer"
+      onKeyDown={(event) => {
+        if (
+          !pdf ||
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          event.nativeEvent.keyCode === 229
+        )
+          return;
+        const target = event.target;
+        if (!(target instanceof HTMLElement)) return;
+        const modifier = event.ctrlKey || event.metaKey;
+        if (modifier && !event.altKey && event.key.toLowerCase() === "f") {
+          event.preventDefault();
+          commands.search.run();
+          searchInputRef.current?.select();
+          return;
+        }
+        if (target === searchInputRef.current && !modifier && !event.altKey) {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            (event.shiftKey
+              ? commands.previousMatch
+              : commands.nextMatch
+            ).run();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            setQuery("");
+            pagesRef.current?.focus({ preventScroll: true });
+          }
+          return;
+        }
+        if (
+          target.closest(
+            'input, textarea, select, button, a, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="combobox"]',
+          ) ||
+          event.altKey
+        )
+          return;
+        if (["+", "=", "-", "0"].includes(event.key)) {
+          event.preventDefault();
+          setScale((current) => {
+            if (event.key === "0") return 1;
+            const index = scales.indexOf(current);
+            return scales[index + (event.key === "-" ? -1 : 1)] ?? current;
+          });
+          return;
+        }
+        if (modifier) return;
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          if (pagesRef.current)
+            pagesRef.current.scrollTop += event.key === "ArrowDown" ? 40 : -40;
+        } else if (
+          event.key === "ArrowRight" ||
+          event.key === "PageDown" ||
+          (event.key === " " && !event.shiftKey)
+        ) {
+          event.preventDefault();
+          commands.nextPage.run();
+        } else if (
+          event.key === "ArrowLeft" ||
+          event.key === "PageUp" ||
+          (event.key === " " && event.shiftKey)
+        ) {
+          event.preventDefault();
+          commands.previousPage.run();
+        } else if (event.key === "Home" || event.key === "End") {
+          event.preventDefault();
+          setPage(event.key === "Home" ? 1 : pdf.numPages);
+        } else if (event.key === "Escape" && query) {
+          event.preventDefault();
+          setQuery("");
+        }
+      }}
     >
       <div className="viewer-toolbar">
         <button
@@ -389,7 +478,7 @@ export function PdfViewer({
             value={scale}
             onChange={(event) => setScale(Number(event.currentTarget.value))}
           >
-            {[0.5, 0.75, 1, 1.25, 1.5, 2, 3].map((value) => (
+            {scales.map((value) => (
               <option key={value} value={value}>
                 {value * 100}%
               </option>
@@ -481,7 +570,17 @@ export function PdfViewer({
               </button>
             ))}
           </aside>
-          <div className="pdf-pages">
+          <div
+            ref={pagesRef}
+            className="pdf-pages"
+            role="document"
+            aria-label={ja.pdf.pageCanvas(page)}
+            // biome-ignore lint/a11y/noNoninteractiveTabindex: the reading area receives native scrolling and PDF keyboard shortcuts.
+            tabIndex={0}
+            onPointerDown={(event) =>
+              event.currentTarget.focus({ preventScroll: true })
+            }
+          >
             <PdfPage
               pdf={pdf}
               pageNumber={page}

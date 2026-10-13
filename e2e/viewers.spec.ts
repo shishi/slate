@@ -212,6 +212,12 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   page,
   request,
 }) => {
+  const browserProblems: string[] = [];
+  page.on("pageerror", (error) => browserProblems.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "warning" || message.type() === "error")
+      browserProblems.push(message.text());
+  });
   await page.addInitScript(() =>
     Object.defineProperty(crypto, "randomUUID", {
       configurable: true,
@@ -228,7 +234,11 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
           client: "pdf-viewer",
         },
         headers: { "Content-Type": "application/octet-stream" },
-        data: pdfFixture(["First page Slate", "Second page needle needle"]),
+        data: pdfFixture([
+          "First page Slate",
+          "Second page needle needle",
+          "Third page Slate",
+        ]),
       })
     ).ok(),
   ).toBe(true);
@@ -241,6 +251,113 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
     exact: true,
   });
   const text = viewer.locator(".textLayer");
+  await expect(text).toContainText("First page Slate");
+  const pages = viewer.locator(".pdf-pages");
+  const pageInput = viewer.getByRole("spinbutton", {
+    name: "ページ",
+    exact: true,
+  });
+  const scaleInput = viewer.getByRole("combobox", {
+    name: "拡大率",
+    exact: true,
+  });
+  const searchInput = viewer.getByRole("textbox", {
+    name: "PDF内検索",
+    exact: true,
+  });
+  const pdfEntry = page.getByRole("treeitem", {
+    name: "two-pages.pdf",
+    exact: true,
+  });
+  await expect(pdfEntry).toBeFocused();
+  await pdfEntry.press("ArrowRight");
+  await expect(pageInput).toHaveValue("1");
+  const nextPageButton = viewer.getByRole("button", {
+    name: "次のページ",
+    exact: true,
+  });
+  await pageInput.click();
+  await page.keyboard.press("Tab");
+  await expect(nextPageButton).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(pageInput).toHaveValue("2");
+  await expect(nextPageButton).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(pageInput).toHaveValue("3");
+  const previousPageButton = viewer.getByRole("button", {
+    name: "前のページ",
+    exact: true,
+  });
+  await pageInput.click();
+  await page.keyboard.press("Shift+Tab");
+  await expect(previousPageButton).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(pageInput).toHaveValue("2");
+  await expect(previousPageButton).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(pageInput).toHaveValue("1");
+  await viewer
+    .getByRole("button", { name: "3ページのサムネイル", exact: true })
+    .click();
+  await page.keyboard.press("Tab");
+  await expect(pages).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(pageInput).toHaveValue("1");
+  await pages.click({ position: { x: 20, y: 20 } });
+  await expect(pages).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect
+    .poll(() => pages.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(0);
+  await page.keyboard.press("ArrowRight");
+  await expect(pageInput).toHaveValue("2");
+  await expect(text).toContainText("Second page needle needle");
+  await page.keyboard.press("Home");
+  await expect(pageInput).toHaveValue("1");
+  await expect
+    .poll(() => pages.evaluate((element) => element.scrollTop))
+    .toBe(0);
+  await page.keyboard.press("PageDown");
+  await expect(pageInput).toHaveValue("2");
+  await page.keyboard.press("PageUp");
+  await expect(pageInput).toHaveValue("1");
+  await page.keyboard.press("Space");
+  await expect(pageInput).toHaveValue("2");
+  await page.keyboard.press("Shift+Space");
+  await expect(pageInput).toHaveValue("1");
+  await page.keyboard.press("End");
+  await expect(pageInput).toHaveValue("3");
+  await page.keyboard.press("ArrowLeft");
+  await expect(pageInput).toHaveValue("2");
+  await page.keyboard.press("Home");
+  await expect(pageInput).toHaveValue("1");
+  await page.keyboard.press("+");
+  await expect(scaleInput).toHaveValue("1.25");
+  await expect
+    .poll(() =>
+      viewer
+        .locator(".pdf-page canvas")
+        .evaluate((element) => element.getBoundingClientRect().width),
+    )
+    .toBe(765);
+  await page.keyboard.press("-");
+  await expect(scaleInput).toHaveValue("1");
+  await page.keyboard.press("Control++");
+  await expect(scaleInput).toHaveValue("1.25");
+  await page.keyboard.press("Control+0");
+  await expect(scaleInput).toHaveValue("1");
+  await page.keyboard.press("Control+f");
+  await expect(searchInput).toBeFocused();
+  await searchInput.fill("needle");
+  await expect(viewer.getByRole("status")).toHaveText("1 / 2件");
+  await searchInput.press("Enter");
+  await expect(viewer.getByRole("status")).toHaveText("2 / 2件");
+  await searchInput.press("Shift+Enter");
+  await expect(viewer.getByRole("status")).toHaveText("1 / 2件");
+  await searchInput.press("Escape");
+  await expect(searchInput).toHaveValue("");
+  await expect(pages).toBeFocused();
+  await page.keyboard.press("Home");
   await expect(text).toContainText("First page Slate");
   await viewer.getByRole("button", { name: "全画面", exact: true }).click();
   await expect
@@ -329,7 +446,11 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   const downloaded = await downloading;
   expect(downloaded.suggestedFilename()).toBe("two-pages.pdf");
   expect(await readFile((await downloaded.path()) ?? "")).toEqual(
-    pdfFixture(["First page Slate", "Second page needle needle"]),
+    pdfFixture([
+      "First page Slate",
+      "Second page needle needle",
+      "Third page Slate",
+    ]),
   );
   await viewer
     .getByRole("button", { name: "全画面を解除", exact: true })
@@ -359,6 +480,16 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   await expect(
     viewer.getByRole("button", { name: "全画面", exact: true }),
   ).toBeVisible();
+  await page
+    .getByRole("button", { name: "コマンドパレット", exact: true })
+    .click();
+  await palette.getByRole("combobox").fill("前のページ");
+  await palette.getByRole("option").first().click();
+  await expect(pageInput).toHaveValue("1");
+  await expect(pages).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(pageInput).toHaveValue("2");
+  expect(browserProblems).toEqual([]);
 });
 
 test("browses relative HTML and CSS without running scripts or leaving Slate", async ({
