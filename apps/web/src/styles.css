@@ -2338,6 +2338,7 @@ kbd {
     inset: 0 0 auto;
     width: 100%;
     height: 48px;
+    touch-action: pan-y pinch-zoom;
     padding: 2px 4px;
     border-inline-end: 0;
     border-bottom: 1px solid var(--border);
@@ -2352,6 +2353,9 @@ kbd {
     justify-content: space-between;
     gap: 0;
     overflow-x: auto;
+  }
+  .app-header-actions > .icon-button {
+    flex-shrink: 1;
   }
   .app-header nav {
     display: flex;

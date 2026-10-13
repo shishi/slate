@@ -4674,30 +4674,31 @@ export function App({
     }
     focusRegion(`#right-pane-tab-${view}`);
   };
-  const appShellRef = useRef<HTMLDivElement>(null);
+  const appHeaderRef = useRef<HTMLElement>(null);
   const openMobilePanel = useEffectEvent((side: "left" | "right") => {
     if (side === "left") showExplorer(explorerView);
     else showRightPane(rightPaneView);
   });
   useEffect(() => {
-    const shell = appShellRef.current;
-    if (!compactViewport || !shell) return;
-    let start: { x: number; y: number; side: "left" | "right" } | null = null;
+    const header = appHeaderRef.current;
+    if (!compactViewport || !header) return;
+    let start: { x: number; y: number } | null = null;
     const touchStart = (event: TouchEvent) => {
       start = null;
       if (event.touches.length !== 1) return;
       if (
         event.target instanceof Element &&
-        event.target.closest("input, textarea, select, dialog, [role='dialog']")
+        event.target.closest(
+          "input, textarea, select, dialog, [role='dialog'], .operation-notice-content",
+        )
       )
         return;
       const touch = event.touches[0];
       const width = window.innerWidth;
-      if (touch.clientX > 24 && touch.clientX < width - 24) return;
+      if (touch.clientX <= 32 || touch.clientX >= width - 32) return;
       start = {
         x: touch.clientX,
         y: touch.clientY,
-        side: touch.clientX <= 24 ? "left" : "right",
       };
     };
     const touchMove = (event: TouchEvent) => {
@@ -4713,30 +4714,30 @@ export function App({
         start = null;
         return;
       }
-      const inward = start.side === "left" ? dx : -dx;
-      if (inward < 48 || inward < dy * 1.5) return;
+      if (Math.abs(dx) < 10 || Math.abs(dx) < dy * 1.5) return;
       event.preventDefault();
-      openMobilePanel(start.side);
+      if (Math.abs(dx) < 48) return;
+      openMobilePanel(dx > 0 ? "left" : "right");
       start = null;
     };
     const touchEnd = () => {
       start = null;
     };
-    shell.addEventListener("touchstart", touchStart, {
+    header.addEventListener("touchstart", touchStart, {
       capture: true,
       passive: true,
     });
-    shell.addEventListener("touchmove", touchMove, {
+    header.addEventListener("touchmove", touchMove, {
       capture: true,
       passive: false,
     });
-    shell.addEventListener("touchend", touchEnd, true);
-    shell.addEventListener("touchcancel", touchEnd, true);
+    header.addEventListener("touchend", touchEnd, true);
+    header.addEventListener("touchcancel", touchEnd, true);
     return () => {
-      shell.removeEventListener("touchstart", touchStart, true);
-      shell.removeEventListener("touchmove", touchMove, true);
-      shell.removeEventListener("touchend", touchEnd, true);
-      shell.removeEventListener("touchcancel", touchEnd, true);
+      header.removeEventListener("touchstart", touchStart, true);
+      header.removeEventListener("touchmove", touchMove, true);
+      header.removeEventListener("touchend", touchEnd, true);
+      header.removeEventListener("touchcancel", touchEnd, true);
     };
   }, [compactViewport]);
   const commandItems: SwitcherItem[] = [
@@ -5400,8 +5401,8 @@ export function App({
                   : null;
 
   return (
-    <div className="app-shell" ref={appShellRef}>
-      <header className="app-header">
+    <div className="app-shell">
+      <header className="app-header" ref={appHeaderRef}>
         <h1 title="Slate">
           <img src="/icon.svg" width={32} height={32} alt="" />
           <span className="sr-only">Slate</span>

@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import { TextWriter, Uint8ArrayReader, ZipReader } from "@zip.js/zip.js";
 
-test("opens mobile sidebars only with inward edge swipes and rotates the busy sync indicator", async ({
+test("opens mobile sidebars only with interior header swipes and rotates the busy sync indicator", async ({
   page,
   browserName,
 }) => {
@@ -96,7 +96,11 @@ test("opens mobile sidebars only with inward edge swipes and rotates the busy sy
     await expect(left).toHaveAttribute("aria-expanded", "false");
     await swipe(150, 100, 280, 100);
     await expect(left).toHaveAttribute("aria-expanded", "false");
-    await swipe(2, 100, 120, 105);
+    await swipe(2, 24, 120, 24);
+    await expect(left).toHaveAttribute("aria-expanded", "false");
+    await swipe(388, 24, 270, 24);
+    await expect(right).toHaveAttribute("aria-expanded", "false");
+    await swipe(150, 24, 270, 24);
     await expect(left).toHaveAttribute("aria-expanded", "true");
     const sync = page.locator('.sync-button[aria-busy="true"] svg');
     await expect(sync).toBeVisible();
@@ -115,7 +119,7 @@ test("opens mobile sidebars only with inward edge swipes and rotates the busy sy
       ).not.toBe(first);
     }
     await left.click();
-    await swipe(388, 100, 270, 105);
+    await swipe(240, 24, 120, 24);
     await expect(right).toHaveAttribute("aria-expanded", "true");
     await expect(left).toHaveAttribute("aria-expanded", "false");
     await right.click();
@@ -135,9 +139,13 @@ test("opens mobile sidebars only with inward edge swipes and rotates the busy sy
         .toBeGreaterThan(0);
     await expect(right).toHaveAttribute("aria-expanded", "false");
     await swipe(388, 300, 270, 305);
+    await expect(right).toHaveAttribute("aria-expanded", "false");
+    await swipe(240, 24, 120, 24);
     await expect(right).toHaveAttribute("aria-expanded", "true");
     await right.click();
     await swipe(2, 300, 120, 305);
+    await expect(left).toHaveAttribute("aria-expanded", "false");
+    await swipe(150, 24, 270, 24);
     await expect(left).toHaveAttribute("aria-expanded", "true");
     await left.click();
     expect(
@@ -149,8 +157,39 @@ test("opens mobile sidebars only with inward edge swipes and rotates the busy sy
         ).json()
       ).content,
     ).toBe(originalContent);
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page
+      .getByRole("button", { name: "新しいノートを作成", exact: true })
+      .click();
+    const createDialog = page.getByRole("dialog", {
+      name: "ファイルを作成",
+      exact: true,
+    });
+    await createDialog
+      .getByRole("textbox")
+      .fill(`swipe-notice-${crypto.randomUUID()}`);
+    await createDialog
+      .getByRole("button", { name: "作成", exact: true })
+      .click();
+    await expect(createDialog).toBeHidden();
+    await page
+      .getByRole("button", { name: "操作通知を閉じる", exact: true })
+      .click();
+    const settings = page.locator('.app-header button[aria-label="設定"]');
+    expect(
+      await settings.evaluate((button) => button.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(320);
+    await settings.click();
+    const settingsDialog = page.getByRole("dialog", {
+      name: "設定",
+      exact: true,
+    });
+    await expect(settingsDialog).toBeVisible();
+    await settingsDialog
+      .getByRole("button", { name: "閉じる", exact: true })
+      .click();
     await page.setViewportSize({ width: 1000, height: 844 });
-    await swipe(2, 100, 120, 105);
+    await swipe(24, 200, 144, 200);
     await expect(left).toHaveAttribute("aria-expanded", "false");
   } finally {
     release.resolve();
