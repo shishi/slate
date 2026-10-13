@@ -125,6 +125,161 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each(["success", "failure", "close"])(
+    "resumes background metadata and bytes after foreground download %s",
+    async (outcome) => {
+      const bytes = new Uint8Array([0, 128, 255]);
+      const revision = createHash("sha256").update(bytes).digest("hex");
+      const firstRead = deferred<void>();
+      const releaseFirstBatch = deferred<void>();
+      const releaseDownload = deferred<void>();
+      let pauseExpected = false;
+      const readsDuringPause: string[] = [];
+      const paths = Array.from(
+        { length: 33 },
+        (_, index) => `raw-${index}.bin`,
+      );
+      const remote = {
+        getTree: async () => ({
+          entries: paths.map((path) => ({ path, type: "file", hidden: false })),
+        }),
+        readFile: async (path: string) => {
+          if (pauseExpected) readsDuringPause.push(path);
+          firstRead.resolve();
+          if (path !== "raw-32.bin") await releaseFirstBatch.promise;
+          return { kind: "binary", revision, size: bytes.length };
+        },
+      } as unknown as BrowserApi;
+      vi.stubGlobal("fetch", async (input: string) => {
+        if (pauseExpected) readsDuringPause.push(input);
+        return new Response(bytes);
+      });
+      const transport = new BrowserSyncTransport(remote);
+      let listed = false;
+      const listing = transport.listEntries().then((entries) => {
+        listed = true;
+        return entries;
+      });
+      let download: Promise<unknown> | undefined;
+      let reading: Promise<string | Uint8Array> | undefined;
+      try {
+        await firstRead.promise;
+        pauseExpected = true;
+        download = transport
+          .withForegroundDownload(async () => {
+            await releaseDownload.promise;
+            if (outcome === "failure") throw new Error("ZIP failed");
+            return "downloaded";
+          })
+          .catch((error: Error) => error.message);
+        reading = transport.readEntry({
+          path: "raw.bin",
+          kind: "binary",
+          revision,
+          size: bytes.length,
+        });
+        releaseFirstBatch.resolve();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(listed).toBe(false);
+        expect(readsDuringPause).toEqual([]);
+        pauseExpected = false;
+        if (outcome === "close") transport.resumeBackgroundReads();
+        else releaseDownload.resolve();
+        expect(
+          (await listing).map((entry) => [entry.path, entry.revision]),
+        ).toEqual(paths.map((path) => [path, revision]));
+        expect(await reading).toEqual(bytes);
+        releaseDownload.resolve();
+        expect(await download).toBe(
+          outcome === "failure" ? "ZIP failed" : "downloaded",
+        );
+      } finally {
+        pauseExpected = false;
+        releaseFirstBatch.resolve();
+        releaseDownload.resolve();
+        await Promise.allSettled([listing, download, reading]);
+      }
+    },
+  );
+
+  test("deprioritizes background file requests while preserving foreground requests and bytes", async () => {
+    const bytes = new Uint8Array([0, 128, 255]);
+    const revision = createHash("sha256").update(bytes).digest("hex");
+    const file = {
+      kind: "binary",
+      revision,
+      size: bytes.length,
+      mediaType: "application/octet-stream",
+    };
+    const requests: Array<{ path: string; init?: RequestInit }> = [];
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      requests.push({ path: input, init });
+      if (input === "/api/v1/tree") {
+        return Response.json({
+          entries: [
+            {
+              path: "raw.bin",
+              type: "file",
+              hidden: false,
+              size: bytes.length,
+            },
+          ],
+        });
+      }
+      if (input.startsWith("/api/v1/files?")) return Response.json(file);
+      if (input.startsWith("/api/v1/content?")) return new Response(bytes);
+      throw new Error(`unexpected request: ${input}`);
+    });
+
+    const transport = new BrowserSyncTransport(browserApi);
+    const entries = await transport.listEntries();
+    expect(entries).toEqual([
+      expect.objectContaining({ path: "raw.bin", revision, kind: "binary" }),
+    ]);
+    for (const entry of entries) {
+      expect(await transport.readEntry(entry)).toEqual(bytes);
+    }
+    expect(await browserApi.readFile("raw.bin")).toEqual(file);
+    expect(await browserApi.readFileBytes?.("raw.bin")).toEqual(bytes);
+    expect(
+      requests
+        .filter(({ path }) => path !== "/api/v1/tree")
+        .map(({ path, init }) => ({
+          path,
+          priority: init?.priority,
+          credentials: init?.credentials,
+          serverContent: new Headers(init?.headers).get(
+            "X-Slate-Server-Content",
+          ),
+        })),
+    ).toEqual([
+      {
+        path: "/api/v1/files?path=raw.bin",
+        priority: "low",
+        credentials: "same-origin",
+        serverContent: null,
+      },
+      {
+        path: "/api/v1/content?path=raw.bin",
+        priority: "low",
+        credentials: "same-origin",
+        serverContent: "true",
+      },
+      {
+        path: "/api/v1/files?path=raw.bin",
+        priority: undefined,
+        credentials: "same-origin",
+        serverContent: null,
+      },
+      {
+        path: "/api/v1/content?path=raw.bin",
+        priority: undefined,
+        credentials: "same-origin",
+        serverContent: "true",
+      },
+    ]);
+  });
+
   test.each([false, true])(
     "keeps verified binary bytes after metadata reads only for the same revision (changed: %s)",
     async (changed) => {

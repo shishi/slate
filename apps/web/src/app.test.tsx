@@ -16,7 +16,11 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { ApiError, NetworkError } from "./api/client";
 import { deleteSlateDatabase, openSlateDatabase } from "./storage/database";
 import * as localVaultStorage from "./storage/local-vault";
-import { SyncProvider, useSyncServices } from "./sync/sync-provider";
+import {
+  BrowserSyncTransport,
+  SyncProvider,
+  useSyncServices,
+} from "./sync/sync-provider";
 import "./test/setup";
 import { App, type BrowserApi } from "./app";
 import { DEFAULT_LAYOUT_STATE } from "./features/workspace/layout-state";
@@ -6226,12 +6230,26 @@ describe("App", () => {
   test("downloads a selected folder and file in one ZIP", async () => {
     const { Blob: NativeBlob } = await import("node:buffer");
     vi.stubGlobal("Blob", NativeBlob);
+    const api = createApi();
+    const transport = new BrowserSyncTransport(api);
+    const zipRequested = Promise.withResolvers<void>();
+    const releaseZip = Promise.withResolvers<void>();
+    let background: ReturnType<BrowserSyncTransport["listEntries"]> | undefined;
+    let backgroundFinished = false;
     const anchorClick = vi
       .spyOn(HTMLAnchorElement.prototype, "click")
       .mockImplementation(() => undefined);
     const fetchFile = vi
       .spyOn(globalThis, "fetch")
-      .mockImplementation(async (url) => new Response(String(url)));
+      .mockImplementation(async (url) => {
+        background ??= transport.listEntries().then((entries) => {
+          backgroundFinished = true;
+          return entries;
+        });
+        zipRequested.resolve();
+        await releaseZip.promise;
+        return new Response(String(url));
+      });
     const originalCreate = URL.createObjectURL;
     const originalRevoke = URL.revokeObjectURL;
     let serial = 0;
@@ -6239,7 +6257,17 @@ describe("App", () => {
     URL.createObjectURL = createUrl;
     URL.revokeObjectURL = vi.fn();
     try {
-      render(<App api={createApi()} />);
+      render(
+        <App
+          api={api}
+          sync={{
+            enqueueDraft: async () => {},
+            flushDrafts: async () => {},
+            withForegroundDownload: (operation) =>
+              transport.withForegroundDownload(operation),
+          }}
+        />,
+      );
       await settleEffects();
 
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
@@ -6256,6 +6284,10 @@ describe("App", () => {
         ),
       );
 
+      await zipRequested.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(backgroundFinished).toBe(false);
+      releaseZip.resolve();
       await waitFor(() => expect(anchorClick).toHaveBeenCalledTimes(1));
       expect(
         anchorClick.mock.instances.map((instance) =>
@@ -6283,7 +6315,12 @@ describe("App", () => {
           );
       }
       await reader.close();
+      expect(await background).toEqual(
+        expect.arrayContaining([expect.objectContaining({ path: "note.md" })]),
+      );
     } finally {
+      releaseZip.resolve();
+      await background;
       anchorClick.mockRestore();
       fetchFile.mockRestore();
       URL.createObjectURL = originalCreate;

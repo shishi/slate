@@ -74,10 +74,10 @@ test("downloads mixed selections as one ZIP preserving paths, empty directories,
     0o120777,
   );
   await reader.close();
-  expect(fetchContent.mock.calls).toEqual([
-    ["/api/v1/content?path=notes%2Fday.md"],
-    ["/api/v1/content?path=notes%2Fimage.bin"],
-    ["/api/v1/content?path=day.md"],
+  expect(fetchContent.mock.calls.map(([url]) => url)).toEqual([
+    "/api/v1/content?path=notes%2Fday.md",
+    "/api/v1/content?path=notes%2Fimage.bin",
+    "/api/v1/content?path=day.md",
   ]);
 });
 
@@ -94,4 +94,38 @@ test("does not save a partial ZIP when selected content is unavailable", async (
     ),
   ).rejects.toThrow("download_failed");
   expect(downloadFile).not.toHaveBeenCalled();
+});
+
+test("downloads 336 files within two seconds despite content request latency and preserves every original", async () => {
+  const entries: VaultEntry[] = [
+    { path: "assets", type: "directory", hidden: false },
+    ...Array.from({ length: 336 }, (_, index) => ({
+      path: `assets/${index}.bin`,
+      type: "file" as const,
+      hidden: false,
+    })),
+  ];
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url, "https://slate.test").searchParams.get("path");
+    const index = Number(path?.match(/\/(\d+)\.bin$/)?.[1]);
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    return new Response(new Uint8Array([index % 251, 0, 255, 128]));
+  });
+
+  const started = performance.now();
+  await downloadSelection(["assets"], entries);
+  expect(performance.now() - started).toBeLessThan(2_000);
+
+  const [filename, archive] = vi.mocked(downloadFile).mock.calls[0] ?? [];
+  expect(filename).toBe("slate-selection.zip");
+  const reader = new ZipReader(new BlobReader(archive as Blob));
+  const files = (await reader.getEntries()).filter((file) => !file.directory);
+  expect(files).toHaveLength(336);
+  for (const [index, file] of files.entries()) {
+    expect(file.filename).toBe(`assets/${index}.bin`);
+    expect(await file.getData(new Uint8ArrayWriter())).toEqual(
+      new Uint8Array([index % 251, 0, 255, 128]),
+    );
+  }
+  await reader.close();
 });

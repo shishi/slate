@@ -69,7 +69,7 @@ async function fixture() {
   };
 }
 
-test("responds to folder preview, move and Undo within two seconds with network-file read latency", async () => {
+test("completes folder preview plus move, and Undo, within two seconds with network-file read latency", async () => {
   const f = await fixture();
   const original = VaultReader.prototype.read;
   const note = Buffer.from("# Kept note\n");
@@ -111,11 +111,9 @@ test("responds to folder preview, move and Undo within two seconds with network-
       );
       expect(previewResponse.status).toBe(200);
       const preview = await previewResponse.json();
-      expect(performance.now() - started).toBeLessThan(2_000);
       expect(preview.totalOccurrences).toBe(1);
 
       const operationId = crypto.randomUUID();
-      const moving = performance.now();
       const response = await f.post(batch ? "move-batch" : "move", {
         ...request,
         operationId,
@@ -123,7 +121,10 @@ test("responds to folder preview, move and Undo within two seconds with network-
       });
       expect(response.status).toBe(200);
       expect((await response.json()).operationId).toBe(operationId);
-      expect(performance.now() - moving).toBeLessThan(2_000);
+      expect(await new VaultReader(f.vaultRoot).listTree()).toContainEqual(
+        expect.objectContaining({ path: "moved/note.md", type: "file" }),
+      );
+      expect(performance.now() - started).toBeLessThan(2_000);
       expect(await Bun.file(join(f.vaultRoot, "folder/note.md")).exists()).toBe(
         false,
       );

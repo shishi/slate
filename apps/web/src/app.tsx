@@ -201,6 +201,7 @@ export type BrowserApi = {
   getTree: () => Promise<VaultTreeResponse>;
   readFile: (
     path: string,
+    priority?: RequestPriority,
   ) => Promise<
     VaultFileResponse & { queuedOperationId?: string; authoredAt?: string }
   >;
@@ -692,6 +693,7 @@ export function App({
             | "state"
             | "synchronize"
             | "synchronizing"
+            | "withForegroundDownload"
           >
         >)
     | null;
@@ -2491,7 +2493,11 @@ export function App({
       setError(null);
       setNotice(null);
       void (async () => {
-        await downloadSelection(nextOperation.paths, tree.entries);
+        const download = () =>
+          downloadSelection(nextOperation.paths, tree.entries);
+        if (sync?.withForegroundDownload)
+          await sync.withForegroundDownload(download);
+        else await download();
         setNotice(ja.app.downloadsStarted(nextOperation.paths.length));
       })().catch(() => setError(ja.common.downloadFailed));
       return;

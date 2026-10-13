@@ -61,6 +61,17 @@ async function canonicalizeWriteTarget(path: string): Promise<string> {
     }
   }
 
+  if (existingStatus.isSymbolicLink()) {
+    throw new VaultError("symlink_unsupported");
+  }
+  if (unresolved.length > 0 && !existingStatus.isDirectory()) {
+    throw new VaultError("vault_path_not_found");
+  }
+  const canonical = await realpath(existing);
+  // A canonical path identical to the absolute input has no symlink segments.
+  // Keep the explicit walk when spelling/case differs across filesystems.
+  if (canonical === existing) return resolve(canonical, ...unresolved);
+
   const parsed = parse(existing);
   let current = parsed.root;
   const segments = relative(parsed.root, existing).split(sep).filter(Boolean);
@@ -74,13 +85,6 @@ async function canonicalizeWriteTarget(path: string): Promise<string> {
       throw new VaultError("vault_path_not_found");
     }
   }
-  if (existingStatus.isSymbolicLink()) {
-    throw new VaultError("symlink_unsupported");
-  }
-  if (unresolved.length > 0 && !existingStatus.isDirectory()) {
-    throw new VaultError("vault_path_not_found");
-  }
-
   return resolve(await realpath(existing), ...unresolved);
 }
 

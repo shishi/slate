@@ -418,45 +418,47 @@ export class VaultScanner {
         this.addIssue("vault_unavailable", directoryPath);
         return;
       }
-      for (const entry of entries) {
-        if (isExcluded(entry.name)) continue;
-        const absolute = resolve(directory, entry.name);
-        const path = relative(root, absolute).split(sep).join("/");
-        if (entry.name.includes("\\")) {
-          if (entry.isDirectory() || isReferenceSourcePath(path)) {
-            this.referenceTraversalComplete = false;
+      await Promise.all(
+        entries.map(async (entry) => {
+          if (isExcluded(entry.name)) return;
+          const absolute = resolve(directory, entry.name);
+          const path = relative(root, absolute).split(sep).join("/");
+          if (entry.name.includes("\\")) {
+            if (entry.isDirectory() || isReferenceSourcePath(path)) {
+              this.referenceTraversalComplete = false;
+            }
+            this.addIssue("unsupported_path", path);
+            return;
           }
-          this.addIssue("unsupported_path", path);
-          continue;
-        }
-        let status: Awaited<ReturnType<typeof lstat>>;
-        try {
-          status = await lstat(absolute);
-        } catch {
-          if (isReferenceSourcePath(path)) {
-            this.referenceTraversalComplete = false;
+          let status: Awaited<ReturnType<typeof lstat>>;
+          try {
+            status = await lstat(absolute);
+          } catch {
+            if (isReferenceSourcePath(path)) {
+              this.referenceTraversalComplete = false;
+            }
+            this.addIssue("vault_unavailable", path);
+            return;
           }
-          this.addIssue("vault_unavailable", path);
-          continue;
-        }
-        if (status.isSymbolicLink()) {
-          candidates.push({
-            path,
-            symlink: true,
-            size: status.size,
-            updatedAt: status.mtime.toISOString(),
-          });
-        } else if (status.isDirectory()) {
-          await visit(absolute);
-        } else if (status.isFile()) {
-          candidates.push({
-            path,
-            symlink: false,
-            size: status.size,
-            updatedAt: status.mtime.toISOString(),
-          });
-        }
-      }
+          if (status.isSymbolicLink()) {
+            candidates.push({
+              path,
+              symlink: true,
+              size: status.size,
+              updatedAt: status.mtime.toISOString(),
+            });
+          } else if (status.isDirectory()) {
+            await visit(absolute);
+          } else if (status.isFile()) {
+            candidates.push({
+              path,
+              symlink: false,
+              size: status.size,
+              updatedAt: status.mtime.toISOString(),
+            });
+          }
+        }),
+      );
     };
     await visit(root);
     return candidates.sort((left, right) => comparePath(left.path, right.path));

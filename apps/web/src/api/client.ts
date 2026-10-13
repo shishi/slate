@@ -177,8 +177,11 @@ export const browserApi: BrowserApi = {
   updateSettings: async (settings) =>
     unwrap(await putApiV1Settings(settings, sameOrigin, networkFetch), 200),
   getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),
-  readFile: async (path) =>
-    unwrap(await getApiV1Files({ path }, sameOrigin, networkFetch), 200),
+  readFile: async (path, priority) =>
+    unwrap(
+      await getApiV1Files({ path }, { ...sameOrigin, priority }, networkFetch),
+      200,
+    ),
   listRevisions: async (path) =>
     unwrap(await getApiV1Revisions({ path }, sameOrigin, networkFetch), 200),
   readRevision: async (path, revision) =>

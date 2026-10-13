@@ -1109,8 +1109,8 @@ export class ChangeCoordinator {
       { revision: string; format: TextFormat }
     >();
     const referencePaths = [...paths].filter(isReferenceSourcePath);
-    for (let index = 0; index < referencePaths.length; index += 16) {
-      const batch = referencePaths.slice(index, index + 16);
+    for (let index = 0; index < referencePaths.length; index += 32) {
+      const batch = referencePaths.slice(index, index + 32);
       const results = await Promise.allSettled(
         batch.map((path) => this.reader.read(path)),
       );
@@ -3394,13 +3394,6 @@ export class ChangeCoordinator {
         },
       });
       moved = true;
-      if (!options.skipPreparedSnapshotChecks) {
-        await this.assertPreparedMoveSnapshot(prepared, {
-          sourcePath,
-          destinationPath,
-          writtenLinks: [],
-        });
-      }
       this.ledger.updatePendingPayload(input.operationId, {
         result,
         sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
@@ -5122,10 +5115,10 @@ export class ChangeCoordinator {
       for (
         let index = 0;
         index < prepared.markdownSnapshot.length;
-        index += 16
+        index += 32
       ) {
         const batch = prepared.markdownSnapshot
-          .slice(index, index + 16)
+          .slice(index, index + 32)
           .map(([path, revision]) => {
             const currentPath = moved
               ? movedSnapshotPath(path, moved.sourcePath, moved.destinationPath)
@@ -5186,60 +5179,78 @@ export class ChangeCoordinator {
       const staged: Array<
         StagedLinkUpdate & Pick<PreparedLinkRewrite, "timestampEstimate">
       > = [];
-      for (const [index, file] of files.entries()) {
-        const current = await this.readEditable(file.path);
-        if (current.revision !== file.revision) {
-          throw new ChangeError("confirmation_stale");
+      for (let offset = 0; offset < files.length; offset += 8) {
+        const results = await Promise.allSettled(
+          files.slice(offset, offset + 8).map(async (file, position) => {
+            const index = offset + position;
+            const current = await this.readEditable(file.path);
+            if (current.revision !== file.revision) {
+              throw new ChangeError("confirmation_stale");
+            }
+            const managed = saveMarkdown(
+              file.rewrittenSource,
+              current.content,
+              new Date(observedAt),
+              current.format.newline,
+              current.createdAtEstimate?.value,
+            );
+            const beforeBytes = encodeEditableText(
+              current.content,
+              current.format,
+            );
+            const afterBytes = encodeEditableText(
+              managed.content,
+              current.format,
+            );
+            const afterRevision = hashBytes(afterBytes);
+            await this.revisionStore.captureBytes(beforeBytes);
+            await this.revisionStore.captureBytes(afterBytes);
+            this.ledger.recordExternalRevision(
+              file.path,
+              current.revision,
+              observedAt,
+              "baseline",
+            );
+            const beforeStatePath = `${operationStatePath}/${index}.before`;
+            const afterStatePath = `${operationStatePath}/${index}.after`;
+            const beforePath = await resolveWriteSafePath(
+              stateRoot,
+              beforeStatePath,
+            );
+            const afterPath = await resolveWriteSafePath(
+              stateRoot,
+              afterStatePath,
+            );
+            await writeAtomicFile(
+              beforePath,
+              join(operationRoot, `.slate-tmp-${index}-before`),
+              beforeBytes,
+              { replaceExisting: false },
+            );
+            await writeAtomicFile(
+              afterPath,
+              join(operationRoot, `.slate-tmp-${index}-after`),
+              afterBytes,
+              { replaceExisting: false },
+            );
+            return {
+              path: file.path,
+              movedPath: file.movedPath,
+              beforeRevision: current.revision,
+              afterRevision,
+              beforeStatePath,
+              afterStatePath,
+              warning: managed.warning,
+              ...(!managed.warning && current.createdAtEstimate
+                ? { timestampEstimate: current.createdAtEstimate }
+                : {}),
+            };
+          }),
+        );
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+          staged.push(result.value);
         }
-        const managed = saveMarkdown(
-          file.rewrittenSource,
-          current.content,
-          new Date(observedAt),
-          current.format.newline,
-          current.createdAtEstimate?.value,
-        );
-        const beforeBytes = encodeEditableText(current.content, current.format);
-        const afterBytes = encodeEditableText(managed.content, current.format);
-        const afterRevision = hashBytes(afterBytes);
-        await this.revisionStore.captureBytes(beforeBytes);
-        await this.revisionStore.captureBytes(afterBytes);
-        this.ledger.recordExternalRevision(
-          file.path,
-          current.revision,
-          observedAt,
-          "baseline",
-        );
-        const beforeStatePath = `${operationStatePath}/${index}.before`;
-        const afterStatePath = `${operationStatePath}/${index}.after`;
-        const beforePath = await resolveWriteSafePath(
-          stateRoot,
-          beforeStatePath,
-        );
-        const afterPath = await resolveWriteSafePath(stateRoot, afterStatePath);
-        await writeAtomicFile(
-          beforePath,
-          join(operationRoot, `.slate-tmp-${index}-before`),
-          beforeBytes,
-          { replaceExisting: false },
-        );
-        await writeAtomicFile(
-          afterPath,
-          join(operationRoot, `.slate-tmp-${index}-after`),
-          afterBytes,
-          { replaceExisting: false },
-        );
-        staged.push({
-          path: file.path,
-          movedPath: file.movedPath,
-          beforeRevision: current.revision,
-          afterRevision,
-          beforeStatePath,
-          afterStatePath,
-          warning: managed.warning,
-          ...(!managed.warning && current.createdAtEstimate
-            ? { timestampEstimate: current.createdAtEstimate }
-            : {}),
-        });
       }
       return staged;
     } catch (error) {

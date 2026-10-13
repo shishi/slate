@@ -101,6 +101,7 @@ export type SyncServices = {
   enqueueDraft: (snapshot: DraftSnapshot) => Promise<void>;
   flushDrafts: () => Promise<void>;
   synchronize: () => Promise<void>;
+  withForegroundDownload: <T>(operation: () => Promise<T>) => Promise<T>;
   synchronizing: boolean;
   readStorageOverview: () => Promise<StorageOverview>;
   eraseLocalData?: () => Promise<void>;
@@ -593,17 +594,48 @@ function transportFailure(error: unknown): SaveResult {
 
 export class BrowserSyncTransport implements SyncTransport {
   readonly #files = new Map<string, VaultFileResponse>();
+  #foregroundDownloads = 0;
+  #backgroundReadPause: Promise<void> | undefined;
+  #resumeBackground: (() => void) | undefined;
 
   constructor(private readonly api: BrowserApi) {}
 
+  async withForegroundDownload<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.#foregroundDownloads++ === 0) {
+      this.#backgroundReadPause = new Promise<void>((resolve) => {
+        this.#resumeBackground = resolve;
+      });
+    }
+    try {
+      return await operation();
+    } finally {
+      if (--this.#foregroundDownloads === 0) this.resumeBackgroundReads();
+    }
+  }
+
+  resumeBackgroundReads(): void {
+    const resume = this.#resumeBackground;
+    this.#backgroundReadPause = undefined;
+    this.#resumeBackground = undefined;
+    resume?.();
+  }
+
+  async #waitForForegroundDownload(): Promise<void> {
+    while (this.#backgroundReadPause) await this.#backgroundReadPause;
+  }
+
   async listEntries(): Promise<RemoteEntry[]> {
+    await this.#waitForForegroundDownload();
     const tree = await this.api.getTree();
     const entries: RemoteEntry[] = [];
     for (let offset = 0; offset < tree.entries.length; offset += 32) {
+      await this.#waitForForegroundDownload();
       const batch = tree.entries.slice(offset, offset + 32);
       const reads = await Promise.allSettled(
         batch.map((entry) =>
-          entry.type === "file" ? this.api.readFile(entry.path) : undefined,
+          entry.type === "file"
+            ? this.api.readFile(entry.path, "low")
+            : undefined,
         ),
       );
       for (const [index, entry] of batch.entries()) {
@@ -689,6 +721,7 @@ export class BrowserSyncTransport implements SyncTransport {
   }
 
   async readEntry(entry: RemoteEntry): Promise<string | Uint8Array> {
+    await this.#waitForForegroundDownload();
     const file = this.#files.get(entry.path);
     if (file?.kind === "text" && file.content !== undefined)
       return file.content;
@@ -696,6 +729,7 @@ export class BrowserSyncTransport implements SyncTransport {
       `/api/v1/content?path=${encodeURIComponent(entry.path)}`,
       {
         credentials: "same-origin",
+        priority: "low",
         headers: { "X-Slate-Server-Content": "true" },
       },
     );
@@ -1327,16 +1361,26 @@ async function moveCachedEntries(
   const cachedEntries = (await database.getAll("replica")).filter((entry) =>
     isPathAtOrBelow(entry.path, source),
   );
+  for (let offset = 0; offset < cachedEntries.length; offset += 8) {
+    const writes = await Promise.allSettled(
+      cachedEntries.slice(offset, offset + 8).map(async (cached) => {
+        if (cached.entryType !== "file") return;
+        const nextPath = movedPath(cached.path, source, destination);
+        const content = await vault.read(cached.path);
+        if (content) await vault.write(nextPath, content);
+        await vault.remove(cached.path);
+      }),
+    );
+    const failure = writes.find((write) => write.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
+  }
+  const transaction = database.transaction("replica", "readwrite");
   for (const cached of cachedEntries) {
     const nextPath = movedPath(cached.path, source, destination);
-    if (cached.entryType === "file") {
-      const content = await vault.read(cached.path);
-      if (content) await vault.write(nextPath, content);
-      await vault.remove(cached.path);
-    }
-    await database.put("replica", { ...cached, path: nextPath });
-    await database.delete("replica", cached.path);
+    await transaction.store.put({ ...cached, path: nextPath });
+    await transaction.store.delete(cached.path);
   }
+  await transaction.done;
 }
 
 function mutationClaim(record: SettingRecord): MutationClaim | undefined {
@@ -3977,6 +4021,7 @@ export function SyncProvider({
     let ownedDatabase: SlateDatabase | undefined;
     let ownedVault: Awaited<ReturnType<typeof createLocalVault>> | undefined;
     let ownedEngine: SyncEngine | undefined;
+    let ownedTransport: BrowserSyncTransport | undefined;
     let ownedQueue: DraftQueue | undefined;
     let releaseSession: (() => Promise<void>) | undefined;
     let unsubscribe: (() => void) | undefined;
@@ -3987,6 +4032,7 @@ export function SyncProvider({
       active = false;
       detachAutomaticSync?.();
       unsubscribe?.();
+      ownedTransport?.resumeBackgroundReads();
       const stopping = ownedEngine?.stop();
       closing ??= (async () => {
         await initializing.catch(() => undefined);
@@ -4023,10 +4069,12 @@ export function SyncProvider({
         const recoveries = await staleMutationRecoveries(database);
         if (active) setStaleRecoveries(recoveries);
       };
+      const transport = new BrowserSyncTransport(api);
+      ownedTransport = transport;
       const engine = new SyncEngine({
         database,
         vault,
-        transport: new BrowserSyncTransport(api),
+        transport,
         mutationGate,
       });
       ownedEngine = engine;
@@ -4130,6 +4178,10 @@ export function SyncProvider({
         state: engine.state,
         draftStatus: null,
         synchronize,
+        withForegroundDownload: (operation) =>
+          active
+            ? transport.withForegroundDownload(operation)
+            : Promise.reject(new Error("sync_stopped")),
         synchronizing: false,
         staleRecoveries: [],
         enqueueDraft: (snapshot) =>

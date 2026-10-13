@@ -221,13 +221,10 @@ export class VaultReader {
     const rootStatus = await lstat(root);
     if (rootStatus.isSymbolicLink())
       throw new VaultError("symlink_unsupported");
-    const directories: VaultEntry[] = [];
-    const files: VaultEntry[] = [];
-
     const visit = async (
       directory: string,
       inheritedHidden: boolean,
-    ): Promise<void> => {
+    ): Promise<{ directories: VaultEntry[]; files: VaultEntry[] }> => {
       const children = await readdir(directory, { withFileTypes: true });
       const inspected = await Promise.all(
         children
@@ -254,44 +251,55 @@ export class VaultReader {
           return false;
         })
         .sort(compareEntries);
-      for (const child of visible) {
-        const path = relative(root, child.absolute).split(sep).join("/");
-        const hidden = inheritedHidden || child.name.startsWith(".");
-        if (child.directory) {
-          directories.push({
-            path,
-            type: "directory",
-            hidden,
-            updatedAt: child.status.mtime.toISOString(),
-          });
-          await visit(child.absolute, hidden);
-        } else if (child.status.isSymbolicLink()) {
-          const link = await readSymlinkEntry(child.absolute);
-          files.push({
-            path,
-            type: "symlink",
-            hidden,
-            linkTarget: link.linkTarget,
-            ...(link.linkTargetBase64
-              ? { linkTargetBase64: link.linkTargetBase64 }
-              : {}),
-            revision: link.revision,
-            size: link.size,
-            updatedAt: link.updatedAt,
-          });
-        } else if (child.status.isFile()) {
-          files.push({
-            path,
-            type: "file",
-            hidden,
-            updatedAt: child.status.mtime.toISOString(),
-            size: child.status.size,
-          });
-        }
-      }
+      const subtrees = await Promise.all(
+        visible.map(async (child) => {
+          const directories: VaultEntry[] = [];
+          const files: VaultEntry[] = [];
+          const path = relative(root, child.absolute).split(sep).join("/");
+          const hidden = inheritedHidden || child.name.startsWith(".");
+          if (child.directory) {
+            directories.push({
+              path,
+              type: "directory",
+              hidden,
+              updatedAt: child.status.mtime.toISOString(),
+            });
+            const subtree = await visit(child.absolute, hidden);
+            directories.push(...subtree.directories);
+            files.push(...subtree.files);
+          } else if (child.status.isSymbolicLink()) {
+            const link = await readSymlinkEntry(child.absolute);
+            files.push({
+              path,
+              type: "symlink",
+              hidden,
+              linkTarget: link.linkTarget,
+              ...(link.linkTargetBase64
+                ? { linkTargetBase64: link.linkTargetBase64 }
+                : {}),
+              revision: link.revision,
+              size: link.size,
+              updatedAt: link.updatedAt,
+            });
+          } else if (child.status.isFile()) {
+            files.push({
+              path,
+              type: "file",
+              hidden,
+              updatedAt: child.status.mtime.toISOString(),
+              size: child.status.size,
+            });
+          }
+          return { directories, files };
+        }),
+      );
+      return {
+        directories: subtrees.flatMap((subtree) => subtree.directories),
+        files: subtrees.flatMap((subtree) => subtree.files),
+      };
     };
 
-    await visit(root, false);
+    const { directories, files } = await visit(root, false);
     return [...directories, ...files];
   }
 
@@ -337,7 +345,7 @@ export class VaultReader {
         updatedAt: link.updatedAt,
       };
     }
-    const file = await this.openFile(path, false);
+    const file = await this.openFile(entry, false);
     try {
       if (
         includeRevision &&
@@ -400,7 +408,10 @@ export class VaultReader {
   }
 
   private async readRawUnlocked(path: string): Promise<RawRead> {
-    const file = await this.openFile(path, false);
+    const file = await this.openFile(
+      await resolveExistingVaultPath(this.root, path),
+      false,
+    );
     try {
       const bytes = await readBytesForHandle(file.handle, file.status);
       return {
@@ -420,7 +431,9 @@ export class VaultReader {
   }
 
   private async openContentUnlocked(path: string): Promise<OpenedContent> {
-    const file = await this.openFile(path);
+    const file = await this.openFile(
+      await resolveExistingVaultPath(this.root, path),
+    );
     let closed = false;
     const close = async (): Promise<void> => {
       if (closed) return;
@@ -467,10 +480,9 @@ export class VaultReader {
   }
 
   private async openFile(
-    path: string,
+    absolute: string,
     includeRevision = true,
   ): Promise<OpenedFile> {
-    const absolute = await resolveExistingVaultPath(this.root, path);
     let handle: FileHandle | undefined;
     try {
       handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);

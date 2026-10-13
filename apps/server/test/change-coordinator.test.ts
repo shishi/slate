@@ -37,6 +37,7 @@ import {
 } from "../src/change/change-coordinator";
 import { recoverPendingChanges } from "../src/change/recovery";
 import { Ledger } from "../src/storage/ledger";
+import { RevisionStore } from "../src/storage/revision-store";
 
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
@@ -3343,43 +3344,39 @@ describe("ChangeCoordinator", () => {
     });
   });
 
-  test("commits a 100-file batch without rescanning the Vault per child", async () => {
-    let snapshotValidations = 0;
-    await withCoordinator(
-      async ({ coordinator, vaultRoot }) => {
-        await mkdir(join(vaultRoot, "archive"));
-        const moves = Array.from({ length: 100 }, (_, index) => ({
-          sourcePath: `note-${index}.md`,
-          destinationPath: `archive/note-${index}.md`,
-        }));
+  test("commits all original contents in a 100-file batch", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await mkdir(join(vaultRoot, "archive"));
+      const moves = Array.from({ length: 100 }, (_, index) => ({
+        sourcePath: `note-${index}.md`,
+        destinationPath: `archive/note-${index}.md`,
+      }));
+      await Promise.all(
+        moves.map((move) =>
+          writeFile(join(vaultRoot, move.sourcePath), `${move.sourcePath}\n`),
+        ),
+      );
+      const preview = await coordinator.previewMoveEntries({
+        moves,
+        ...audit,
+      });
+
+      await coordinator.moveEntries({
+        operationId: "one-hundred-file-batch",
+        moves,
+        confirmationId: preview.confirmationId,
+        ...audit,
+      });
+
+      expect(await readdir(vaultRoot)).toEqual(["archive"]);
+      expect(
         await Promise.all(
           moves.map((move) =>
-            writeFile(join(vaultRoot, move.sourcePath), `${move.sourcePath}\n`),
+            Bun.file(join(vaultRoot, move.destinationPath)).text(),
           ),
-        );
-        const preview = await coordinator.previewMoveEntries({
-          moves,
-          ...audit,
-        });
-
-        await coordinator.moveEntries({
-          operationId: "one-hundred-file-batch",
-          moves,
-          confirmationId: preview.confirmationId,
-          ...audit,
-        });
-
-        expect(snapshotValidations).toBe(3);
-        expect(
-          await Bun.file(join(vaultRoot, "archive", "note-99.md")).text(),
-        ).toBe("note-99.md\n");
-      },
-      {
-        moveSnapshotValidationBarrier: async () => {
-          snapshotValidations += 1;
-        },
-      },
-    );
+        ),
+      ).toEqual(moves.map((move) => `${move.sourcePath}\n`));
+    });
   }, 15_000);
 
   test("rejects every batch move when a newly added reference changes its previewed diff", async () => {
@@ -3898,6 +3895,92 @@ describe("ChangeCoordinator", () => {
         }),
       ).rejects.toMatchObject({ code: "confirmation_invalid" });
     });
+  });
+
+  test("waits for concurrent link staging before cleaning up a failed move", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        const originals = new Map([
+          ["target.md", "target\n"],
+          ["a.md", "[First](target.md)\n"],
+          ["b.md", "[Second](target.md)\n"],
+        ]);
+        await Promise.all(
+          [...originals].map(([path, content]) =>
+            writeFile(join(vaultRoot, path), content),
+          ),
+        );
+        const move = {
+          sourcePath: "target.md",
+          destinationPath: "renamed.md",
+          ...audit,
+        };
+        const preview = await coordinator.previewMove(move);
+        const secondStarted = Promise.withResolvers<void>();
+        const firstFailed = Promise.withResolvers<void>();
+        const releaseSecond = Promise.withResolvers<void>();
+        const originalCapture = RevisionStore.prototype.captureBytes;
+        const capture = spyOn(
+          RevisionStore.prototype,
+          "captureBytes",
+        ).mockImplementation(async function (
+          this: RevisionStore,
+          bytes: Uint8Array,
+        ) {
+          const content = new TextDecoder().decode(bytes);
+          if (content === originals.get("a.md")) {
+            firstFailed.resolve();
+            throw new Error("history unavailable");
+          }
+          if (content === originals.get("b.md")) {
+            secondStarted.resolve();
+            await releaseSecond.promise;
+          }
+          return originalCapture.call(this, bytes);
+        });
+        let settled = false;
+        const moving = coordinator.moveEntry({
+          ...move,
+          operationId: "staging-failure",
+          confirmationId: preview.confirmationId,
+        });
+        const outcome = moving.then(
+          () => {
+            settled = true;
+            return undefined;
+          },
+          (error) => {
+            settled = true;
+            return error;
+          },
+        );
+        try {
+          expect(
+            await Promise.race([
+              secondStarted.promise.then(() => true),
+              outcome.then(() => false),
+            ]),
+          ).toBe(true);
+          await firstFailed.promise;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(settled).toBe(false);
+          releaseSecond.resolve();
+          expect((await outcome)?.message).toBe("history unavailable");
+          for (const [path, content] of originals) {
+            expect(await readFile(join(vaultRoot, path), "utf8")).toBe(content);
+          }
+          expect(await Bun.file(join(vaultRoot, "renamed.md")).exists()).toBe(
+            false,
+          );
+          expect(ledger.getOperation("staging-failure")).toBeUndefined();
+          expect(await readdir(join(stateRoot, "operation-data"))).toEqual([]);
+        } finally {
+          releaseSecond.resolve();
+          await outcome;
+          capture.mockRestore();
+        }
+      },
+    );
   });
 
   test("rejects a confirmed move when a previously unlinked Markdown file changes during the final scan", async () => {

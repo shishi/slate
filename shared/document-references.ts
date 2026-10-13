@@ -514,12 +514,10 @@ export function webReferenceOccurrences(
 ): WebReferenceOccurrence[] {
   if (source.kind === "html") return htmlReferenceOccurrences(source.source);
   if (source.kind === "css") return cssReferenceOccurrences(source.source);
-  const initial = markdownParser.parse(source.source) as MarkdownNode;
+  const initial = parseReferenceMarkdown(source.source);
   const masked = maskObsidianComments(initial, source.source);
   const root =
-    masked === source.source
-      ? initial
-      : (markdownParser.parse(masked) as MarkdownNode);
+    masked === source.source ? initial : parseReferenceMarkdown(masked);
   const references: WebReferenceOccurrence[] = [];
   const visit = (node: MarkdownNode) => {
     if (
@@ -557,6 +555,43 @@ const markdownParser = unified()
   .use(remarkGfm)
   .use(remarkFrontmatter)
   .use(remarkMath);
+
+// Indexing and move previews inspect the same bytes. Cache only the syntax tree,
+// never file metadata or resolved targets, so each caller still sees its current
+// Vault layout. Bound text and nodes as well as the number of documents.
+const markdownTrees = new Map<string, { root: MarkdownNode; nodes: number }>();
+let markdownTreeCharacters = 0;
+let markdownTreeNodes = 0;
+
+function parseReferenceMarkdown(source: string): MarkdownNode {
+  const cached = markdownTrees.get(source);
+  if (cached) return cached.root;
+  const root = markdownParser.parse(source) as MarkdownNode;
+  if (source.length > 2 * 1024 * 1024) return root;
+  const pending = [root];
+  let nodes = 0;
+  while (pending.length > 0) {
+    const node = pending.pop();
+    nodes += 1;
+    if (nodes > 50_000) return root;
+    for (const child of node?.children ?? []) pending.push(child);
+  }
+  while (
+    markdownTrees.size >= 512 ||
+    markdownTreeCharacters + source.length > 2 * 1024 * 1024 ||
+    markdownTreeNodes + nodes > 50_000
+  ) {
+    const oldest = markdownTrees.entries().next().value;
+    if (!oldest) break;
+    markdownTrees.delete(oldest[0]);
+    markdownTreeCharacters -= oldest[0].length;
+    markdownTreeNodes -= oldest[1].nodes;
+  }
+  markdownTrees.set(source, { root, nodes });
+  markdownTreeCharacters += source.length;
+  markdownTreeNodes += nodes;
+  return root;
+}
 
 function isEscapedAt(source: string, index: number): boolean {
   let precedingBackslashes = 0;
@@ -783,12 +818,15 @@ function markdownDestinationRange(
 export function markdownReferenceOccurrences(
   source: string,
 ): MarkdownReferenceOccurrence[] {
-  const initialRoot = markdownParser.parse(source) as MarkdownNode;
+  // Every rewritable destination has a literal Markdown/wiki bracket or an
+  // autolink opener. Bare GFM URLs do not have a destination range to rewrite.
+  if (!source.includes("[") && !source.includes("<")) return [];
+  const initialRoot = parseReferenceMarkdown(source);
   const parsedSource = maskObsidianComments(initialRoot, source);
   const root =
     parsedSource === source
       ? initialRoot
-      : (markdownParser.parse(parsedSource) as MarkdownNode);
+      : parseReferenceMarkdown(parsedSource);
   const definitions = new Map<string, MarkdownNode>();
   const definitionUses = new Map<string, number>();
   const references: MarkdownReferenceOccurrence[] = [];
@@ -883,12 +921,12 @@ function yamlWikiReferenceCandidates(
 function markdownReferenceCandidates(
   source: string,
 ): VaultReferenceCandidate[] {
-  const initialRoot = markdownParser.parse(source) as MarkdownNode;
+  const initialRoot = parseReferenceMarkdown(source);
   const parsedSource = maskObsidianComments(initialRoot, source);
   const root =
     parsedSource === source
       ? initialRoot
-      : (markdownParser.parse(parsedSource) as MarkdownNode);
+      : parseReferenceMarkdown(parsedSource);
   const definitions = new Map<string, string>();
   const collectDefinitions = (node: MarkdownNode): void => {
     if (node.type === "definition" && node.identifier && node.url) {
