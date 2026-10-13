@@ -350,9 +350,24 @@ describe("VaultScanner", () => {
       "notes/child/target.md",
       "notes/bad%ZZ.md",
       "notes/https:foo.md",
+      "notes/www.example.com",
+      "notes/me@example.com",
     ]);
 
-    expect(indexDocumentLinks([source], existingPaths)).toEqual([
+    expect(
+      indexDocumentLinks(
+        [
+          source,
+          {
+            kind: "markdown",
+            path: "notes/plain.md",
+            source:
+              "https://example.com/target.md www.example.com me@example.com",
+          },
+        ],
+        existingPaths,
+      ),
+    ).toEqual([
       {
         kind: "markdown",
         sourcePath: "notes/current.md",
@@ -751,23 +766,28 @@ describe("VaultScanner", () => {
     try {
       await writeFile(join(root, "note.md"), "[[target]]\n[[missing]]\n");
       await writeFile(join(root, "target.md"), "[[note]]\n");
-      const app = createApp({
-        host: "127.0.0.1",
-        port: 8787,
-        vaultRoot: root,
-        stateRoot: root,
-        allowedOrigin: "http://localhost:5173",
-        version: "0.1.0",
-      });
+      const scanner = new VaultScanner(new VaultReader(root));
+      await scanner.start();
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot: root,
+          stateRoot: root,
+          allowedOrigin: "http://localhost:5173",
+          version: "0.1.0",
+        },
+        { scanner },
+      );
 
       expect(
-        (await app.request("/api/v1/scan", { method: "POST" })).status,
-      ).toBe(202);
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const status = await app.request("/api/v1/scan/status");
-        if ((await status.json()).status === "complete") break;
-        await Bun.sleep(1);
-      }
+        await (await app.request("/api/v1/scan/status")).json(),
+      ).toMatchObject({
+        status: "complete",
+        issues: expect.arrayContaining([
+          { code: "broken_wikilink", path: "note.md" },
+        ]),
+      });
 
       const response = await app.request("/api/v1/references?path=note.md");
       expect(response.status).toBe(200);

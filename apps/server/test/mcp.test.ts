@@ -23,6 +23,7 @@ import { createApp } from "../src/app";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { Ledger } from "../src/storage/ledger";
 import { MAX_READ_BYTES, VaultReader } from "../src/vault/vault-reader";
+import { VaultScanner } from "../src/vault/vault-scanner";
 
 let root: string;
 let vaultRoot: string;
@@ -829,6 +830,12 @@ test("discards a confirmed operation conflict without deleting Vault or recovery
 });
 
 test("serves published Vault resources and tools, exact binary reads and idempotent revision-checked editing", async () => {
+  const scanner = new VaultScanner(new VaultReader(vaultRoot), { ledger });
+  await scanner.start();
+  app = createApp(config(), { ledger, coordinator, scanner });
+  expect(await (await app.request("/api/v1/reference-index")).json()).toEqual(
+    scanner.referenceIndex(),
+  );
   const discovered = await rpc(
     "server/discover",
     {
@@ -885,10 +892,17 @@ test("serves published Vault resources and tools, exact binary reads and idempot
     (await call("search", { query: "mcp-readable" })).structuredContent
       .results[0],
   ).toMatchObject({ size: 52, mediaType: "text/plain; charset=utf-8" });
+  await writeFile(join(vaultRoot, "late.md"), "[original](note.html)\n");
   expect(
     (await call("get_links", { path: "folder/é%20.md" })).structuredContent
       .outgoing[0].targetPath,
   ).toBe("note.html");
+  expect(scanner.referencesFor("late.md").outgoing).toMatchObject([
+    { targetPath: "note.html" },
+  ]);
+  expect(await (await app.request("/api/v1/reference-index")).json()).toEqual(
+    scanner.referenceIndex(),
+  );
   const files = await call("list_files");
   expect(
     files.structuredContent.entries.find(

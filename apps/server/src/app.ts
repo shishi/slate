@@ -43,6 +43,7 @@ const statusRoute = createRoute({
 export type AppServices = {
   coordinator?: ChangeCoordinator;
   ledger?: Ledger;
+  scanner?: VaultScanner;
 };
 
 export function createApp(config: ServerConfig, services: AppServices = {}) {
@@ -75,7 +76,8 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
     ledger ? () => ledger.getTextReadSettings() : undefined,
     readAccess,
   );
-  const scanner = new VaultScanner(reader, { ledger, readAccess });
+  const scanner =
+    services.scanner ?? new VaultScanner(reader, { ledger, readAccess });
   registerVaultReadRoutes(app, reader);
   registerLinkMetadataRoutes(app, config.allowedOrigin);
   registerVaultReadRoutes(

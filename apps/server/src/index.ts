@@ -10,6 +10,8 @@ import { startVaultWatcher, type VaultWatcher } from "./change/watcher";
 import { loadConfig } from "./config";
 import { registerStaticWeb } from "./static";
 import type { Ledger } from "./storage/ledger";
+import { VaultReader } from "./vault/vault-reader";
+import { VaultScanner } from "./vault/vault-scanner";
 
 const config = loadConfig();
 let ledger: Ledger | undefined;
@@ -22,12 +24,14 @@ try {
     stateRoot: config.stateRoot,
     ledger,
   });
+  const readAccess = <T>(operation: () => Promise<T>) =>
+    coordinator.readVault(operation);
   await recoverPendingChanges(coordinator);
   watcher = await startVaultWatcher({
     vaultRoot: config.vaultRoot,
     ledger,
     revisionStore: coordinator.revisionStore,
-    readAccess: (operation) => coordinator.readVault(operation),
+    readAccess,
     onRevision: (record) => coordinator.normalizeExternalRevision(record),
     onError: (error) =>
       console.error({
@@ -36,7 +40,16 @@ try {
         error,
       }),
   });
-  const app = createApp(config, { coordinator, ledger });
+  const reader = new VaultReader(
+    config.vaultRoot,
+    () => coordinator.ledger.getTextReadSettings(),
+    readAccess,
+  );
+  const scanner = new VaultScanner(reader, { ledger, readAccess });
+  const initialScanStartedAt = performance.now();
+  await scanner.start();
+  const initialScanMs = Math.round(performance.now() - initialScanStartedAt);
+  const app = createApp(config, { coordinator, ledger, scanner });
   await registerStaticWeb(app, process.env.SLATE_WEB_ROOT, config.runOrigin);
   const server = serve({
     fetch: app.fetch,
@@ -58,7 +71,15 @@ try {
       });
     });
   }
-  console.log(`Slate server listening on http://${config.host}:${config.port}`);
+  console.log(
+    JSON.stringify({
+      message: `Slate server listening on http://${config.host}:${config.port}`,
+      initialScanMs,
+      vaultUnavailable: scanner.state.issues.some(
+        (issue) => issue.code === "vault_unavailable",
+      ),
+    }),
+  );
 } catch (error) {
   try {
     await watcher?.close();

@@ -565,7 +565,11 @@ let markdownTreeNodes = 0;
 
 function parseReferenceMarkdown(source: string): MarkdownNode {
   const cached = markdownTrees.get(source);
-  if (cached) return cached.root;
+  if (cached) {
+    markdownTrees.delete(source);
+    markdownTrees.set(source, cached);
+    return cached.root;
+  }
   const root = markdownParser.parse(source) as MarkdownNode;
   if (source.length > 2 * 1024 * 1024) return root;
   const pending = [root];
@@ -635,6 +639,7 @@ function obsidianCommentMarkers(node: MarkdownNode, source: string): number[] {
 }
 
 function maskObsidianComments(root: MarkdownNode, source: string): string {
+  if (!source.includes("%%")) return source;
   const markers = obsidianCommentMarkers(root, source);
   const pairedLength = markers.length - (markers.length % 2);
   if (pairedLength === 0) return source;
@@ -921,6 +926,8 @@ function yamlWikiReferenceCandidates(
 function markdownReferenceCandidates(
   source: string,
 ): VaultReferenceCandidate[] {
+  // Bare GFM URLs and emails are external targets rejected by the index.
+  if (!source.includes("[") && !source.includes("<")) return [];
   const initialRoot = parseReferenceMarkdown(source);
   const parsedSource = maskObsidianComments(initialRoot, source);
   const root =
