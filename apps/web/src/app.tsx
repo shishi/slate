@@ -562,8 +562,10 @@ function initialOperationPath(operation: FileTreeOperation): string {
   ) {
     return operation.parentPath ? `${operation.parentPath}/` : "";
   }
+  if (operation.kind === "move") {
+    return operation.destinationPath ?? operation.sourcePath;
+  }
   if (
-    operation.kind === "move" ||
     operation.kind === "duplicate" ||
     operation.kind === "cut" ||
     operation.kind === "copy"
@@ -3401,6 +3403,7 @@ export function App({
         }
         case "move":
           {
+            if (operation.sourcePath === operationPath) break;
             const preview =
               movePreview?.sourcePath === operation.sourcePath &&
               movePreview.destinationPath === operationPath
@@ -7249,6 +7252,7 @@ export function App({
                   disabled={operationSubmitting}
                   onChange={(event) => {
                     setOperationPath(event.currentTarget.value);
+                    setError(null);
                     setMovePreview(null);
                     setBatchMovePreview(null);
                   }}

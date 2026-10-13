@@ -6355,6 +6355,123 @@ describe("App", () => {
     ).toBeVisible();
   });
 
+  test("preserves the drop destination while confirming affected links", async () => {
+    const api = createApi();
+    const previewMove = vi.fn(async (request) => ({
+      ...(await api.previewMove(request)),
+      totalOccurrences: 1,
+      files: [
+        {
+          path: "notes/day.md",
+          movedPath: "notes/day.md",
+          rewrites: [
+            {
+              kind: "wiki" as const,
+              oldTarget: "note",
+              newTarget: "notes/note",
+              occurrences: 1,
+            },
+          ],
+        },
+      ],
+    }));
+    const moveEntry = vi.fn(api.moveEntry);
+    render(<App api={createApi({ previewMove, moveEntry })} />);
+    await settleEffects();
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      setData: vi.fn(),
+    };
+    fireEvent.dragStart(screen.getByRole("treeitem", { name: "note.md" }), {
+      dataTransfer,
+    });
+    const destination = screen.getByRole("treeitem", { name: "notes" });
+    fireEvent.dragOver(destination, { dataTransfer });
+    fireEvent.drop(destination, { dataTransfer });
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "名前変更・移動",
+    });
+    expect(
+      within(dialog).getByRole("textbox", { name: "移動先のパス" }),
+    ).toHaveValue("notes/note.md");
+    expect(within(dialog).getByText("note → notes/note")).toBeVisible();
+    expect(moveEntry).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "リンクを更新して移動" }),
+    );
+    await waitFor(() =>
+      expect(moveEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sourcePath: "note.md",
+          destinationPath: "notes/note.md",
+          confirmationId: "00000000-0000-4000-8000-000000000001",
+        }),
+      ),
+    );
+    expect(previewMove).toHaveBeenCalledOnce();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "名前変更・移動" }),
+      ).toBeNull(),
+    );
+  });
+
+  test.each(["note.md", "notes"])(
+    "closes an unchanged move without submitting a mutation: %s",
+    async (path) => {
+      const previewMove = vi.fn(createApi().previewMove);
+      const moveEntry = vi.fn(createApi().moveEntry);
+      render(<App api={createApi({ previewMove, moveEntry })} />);
+      await settleEffects();
+
+      fireEvent.click(
+        openEntryActions(path).getByRole("menuitem", {
+          name: "名前変更・移動",
+        }),
+      );
+      expect(screen.getByRole("textbox", { name: "移動先のパス" })).toHaveValue(
+        path,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "移動" }));
+
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "名前変更・移動" }),
+        ).toBeNull(),
+      );
+      expect(previewMove).not.toHaveBeenCalled();
+      expect(moveEntry).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole("button", { name: "移動を元に戻す" }),
+      ).toBeNull();
+    },
+  );
+
+  test("clears a move collision when the destination is edited", async () => {
+    const previewMove = vi.fn(async () => {
+      throw new ApiError(409, "destination_exists");
+    });
+    render(<App api={createApi({ previewMove })} />);
+    await settleEffects();
+    fireEvent.click(
+      openEntryActions("note.md").getByRole("menuitem", {
+        name: "名前変更・移動",
+      }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
+      target: { value: "notes/day.md" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "移動" }));
+    expect(await screen.findByText(/同じ名前の項目があります/)).toBeVisible();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "移動先のパス" }), {
+      target: { value: "moved.md" },
+    });
+    expect(screen.queryByText(/同じ名前の項目があります/)).toBeNull();
+  });
+
   test("shows affected links and waits for explicit confirmation before moving", async () => {
     const previewMove = vi.fn(async (request) => ({
       confirmationId: "00000000-0000-4000-8000-000000000002",
