@@ -967,13 +967,7 @@ export function FileTree({
         }}
         onDragEnd={clearDragState}
         onDragOver={(event) => {
-          if (isDirectory) dragOverDirectory(event, entry.path);
-          else if (event.dataTransfer.types?.includes("Files"))
-            dragOverDirectory(event, parent ?? "");
-          else {
-            event.stopPropagation();
-            setDropTargetPath(null);
-          }
+          dragOverDirectory(event, isDirectory ? entry.path : (parent ?? ""));
         }}
         onDragStart={(event) => {
           event.stopPropagation();
@@ -997,13 +991,7 @@ export function FileTree({
           dismissContextMenu();
         }}
         onDrop={(event) => {
-          if (isDirectory) dropInDirectory(event, entry.path);
-          else if (event.dataTransfer.types?.includes("Files"))
-            dropInDirectory(event, parent ?? "");
-          else {
-            event.stopPropagation();
-            clearDragState();
-          }
+          dropInDirectory(event, isDirectory ? entry.path : (parent ?? ""));
         }}
         onPointerCancel={cancelLongPress}
         onPointerDown={(event) => {

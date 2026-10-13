@@ -151,6 +151,125 @@ test("moves a file by dropping it on an Explorer directory", async ({
   ).toBeVisible();
 });
 
+test("moves through file-row parents and Explorer blank space with durable contents", async ({
+  page,
+}) => {
+  const root = resolve(process.cwd(), "data/e2e-vault");
+  const name = `hierarchy-drop-${crypto.randomUUID()}.txt`;
+  const original = Buffer.from("hierarchy drop contents\n");
+  await writeFile(resolve(root, name), original);
+  await page.setViewportSize({ width: 1440, height: 1400 });
+  await page.goto("/");
+  const directory = page.getByRole("treeitem", { name: "web", exact: true });
+  const explorer = page.locator(".file-tree");
+  let previousPath = name;
+  try {
+    for (const [target, parent, label] of [
+      [
+        page.getByRole("treeitem", { name: "index.html", exact: true }),
+        "web",
+        "nested file row",
+      ],
+      [
+        page.getByRole("treeitem", { name: "properties.md", exact: true }),
+        "",
+        "root file row",
+      ],
+      [
+        page.getByRole("treeitem", { name: "index.html", exact: true }),
+        "web",
+        "nested file row again",
+      ],
+      [explorer, "", "Explorer blank space"],
+    ] as const) {
+      const highlight = parent ? directory : explorer;
+      await target.evaluate(
+        (element, selector) => {
+          delete (element as HTMLElement).dataset.feedbackMs;
+          element.addEventListener(
+            "dragover",
+            () => {
+              const started = performance.now();
+              const observePaint = () => {
+                if (
+                  document
+                    .querySelector(selector)
+                    ?.getAttribute("data-drop-target") !== "true"
+                ) {
+                  requestAnimationFrame(observePaint);
+                  return;
+                }
+                requestAnimationFrame(() => {
+                  (element as HTMLElement).dataset.feedbackMs = String(
+                    performance.now() - started,
+                  );
+                });
+              };
+              requestAnimationFrame(observePaint);
+            },
+            { once: true },
+          );
+        },
+        parent ? '[role="treeitem"][aria-label="web"]' : ".file-tree",
+      );
+      const source = page.getByRole("treeitem", { name, exact: true });
+      const sourceBox = await source.boundingBox();
+      const targetBox = await target.boundingBox();
+      expect(sourceBox).not.toBeNull();
+      expect(targetBox).not.toBeNull();
+      if (!sourceBox || !targetBox) throw new Error("missing drag bounds");
+      await page.mouse.move(
+        sourceBox.x + sourceBox.width / 2,
+        sourceBox.y + sourceBox.height / 2,
+      );
+      await page.mouse.down();
+      const x = targetBox.x + targetBox.width / 2;
+      const y =
+        targetBox.y +
+        (target === explorer ? targetBox.height - 10 : targetBox.height / 2);
+      await page.mouse.move(x, y, { steps: 5 });
+      await page.mouse.move(x, y);
+      await expect(highlight).toHaveAttribute("data-drop-target", "true", {
+        timeout: 1000,
+      });
+      await expect(target).toHaveAttribute("data-feedback-ms", /\d/, {
+        timeout: 1000,
+      });
+      const feedbackMs = Number(await target.getAttribute("data-feedback-ms"));
+      const started = performance.now();
+      await page.mouse.up();
+      const destination = parent
+        ? directory.getByRole("treeitem", { name, exact: true })
+        : page
+            .getByRole("tree")
+            .locator(`:scope > [role=treeitem][aria-label="${name}"]`);
+      await expect(destination).toBeVisible({ timeout: 2000 });
+      const path = parent ? `${parent}/${name}` : name;
+      expect(await readFile(resolve(root, path))).toEqual(original);
+      await expect(stat(resolve(root, previousPath))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      const completedMs = performance.now() - started;
+      console.info(
+        `Hierarchy drop ${label}: painted feedback ${feedbackMs.toFixed(1)} ms, persisted and visible ${completedMs.toFixed(1)} ms`,
+      );
+      expect(feedbackMs).toBeLessThanOrEqual(100);
+      expect(completedMs).toBeLessThanOrEqual(2000);
+      previousPath = path;
+      await page.reload();
+      await expect(destination).toBeVisible();
+      expect(await readFile(resolve(root, path))).toEqual(original);
+    }
+  } finally {
+    await page.mouse.up();
+    await Promise.all(
+      [name, `web/${name}`].map((path) =>
+        rm(resolve(root, path), { force: true }),
+      ),
+    );
+  }
+});
+
 test("moves a folder and file together with immediate feedback and durable contents", async ({
   page,
 }) => {

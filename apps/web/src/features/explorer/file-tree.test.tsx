@@ -1052,41 +1052,51 @@ describe("FileTree", () => {
     expect(onOperation).not.toHaveBeenCalled();
   });
 
-  test("moves an entry directly when it is dropped on a directory", () => {
-    const operations: FileTreeOperation[] = [];
-    const dataTransfer = {
-      effectAllowed: "",
-      dropEffect: "",
-      setData: vi.fn(),
-    };
-    render(
-      <FileTree
-        entries={entries}
-        selectedPath={null}
-        showHidden={false}
-        onOpen={() => undefined}
-        onOperation={(operation) => operations.push(operation)}
-      />,
-    );
+  test.each(["notes", "day.md"])(
+    "moves an entry into a directory when dropped on %s",
+    (targetName) => {
+      const operations: FileTreeOperation[] = [];
+      const dataTransfer = {
+        effectAllowed: "",
+        dropEffect: "",
+        setData: vi.fn(),
+      };
+      render(
+        <FileTree
+          entries={entries}
+          selectedPath={null}
+          showHidden={false}
+          onOpen={() => undefined}
+          onOperation={(operation) => operations.push(operation)}
+        />,
+      );
 
-    const source = screen.getByRole("treeitem", { name: "readme.md" });
-    const destination = screen.getByRole("treeitem", { name: "notes" });
-    fireEvent.dragStart(source, { dataTransfer });
-    fireEvent.dragOver(destination, { dataTransfer });
+      const source = screen.getByRole("treeitem", { name: "readme.md" });
+      const destination = screen.getByRole("treeitem", { name: "notes" });
+      const target = within(
+        screen.getByRole("treeitem", { name: targetName }),
+      ).getByText(targetName, { exact: true });
+      fireEvent.dragStart(source, { dataTransfer });
+      fireEvent.dragOver(target, {
+        dataTransfer,
+      });
 
-    expect(destination).toHaveAttribute("data-drop-target", "true");
+      expect(destination).toHaveAttribute("data-drop-target", "true");
 
-    fireEvent.drop(destination, { dataTransfer });
+      fireEvent.drop(target, {
+        dataTransfer,
+      });
 
-    expect(operations).toEqual([
-      {
-        kind: "move",
-        sourcePath: "readme.md",
-        destinationPath: "notes/readme.md",
-      },
-    ]);
-    expect(destination).not.toHaveAttribute("data-drop-target");
-  });
+      expect(operations).toEqual([
+        {
+          kind: "move",
+          sourcePath: "readme.md",
+          destinationPath: "notes/readme.md",
+        },
+      ]);
+      expect(destination).not.toHaveAttribute("data-drop-target");
+    },
+  );
 
   test("keeps the drag source when dragover and drop happen before a render", () => {
     const operations: FileTreeOperation[] = [];
@@ -1122,38 +1132,48 @@ describe("FileTree", () => {
     ]);
   });
 
-  test("moves a nested entry to the Explorer root", () => {
-    const operations: FileTreeOperation[] = [];
-    const dataTransfer = {
-      effectAllowed: "",
-      dropEffect: "",
-      setData: vi.fn(),
-    };
-    render(
-      <FileTree
-        entries={entries}
-        selectedPath={null}
-        showHidden={false}
-        onOpen={() => undefined}
-        onOperation={(operation) => operations.push(operation)}
-      />,
-    );
+  test.each(["blank space", "file row"])(
+    "moves a nested entry to the Explorer root via %s",
+    (targetKind) => {
+      const operations: FileTreeOperation[] = [];
+      const dataTransfer = {
+        effectAllowed: "",
+        dropEffect: "",
+        setData: vi.fn(),
+      };
+      render(
+        <FileTree
+          entries={entries}
+          selectedPath={null}
+          showHidden={false}
+          onOpen={() => undefined}
+          onOperation={(operation) => operations.push(operation)}
+        />,
+      );
 
-    fireEvent.dragStart(screen.getByRole("treeitem", { name: "day.md" }), {
-      dataTransfer,
-    });
-    const explorer = screen.getByRole("region", { name: "ファイル一覧" });
-    fireEvent.dragOver(explorer, { dataTransfer });
-    fireEvent.drop(explorer, { dataTransfer });
+      fireEvent.dragStart(screen.getByRole("treeitem", { name: "day.md" }), {
+        dataTransfer,
+      });
+      const explorer =
+        targetKind === "blank space"
+          ? screen.getByRole("region", { name: "ファイル一覧" })
+          : screen.getByRole("treeitem", { name: "readme.md" });
+      fireEvent.dragOver(explorer, { dataTransfer });
+      expect(screen.getByRole("tree")).toHaveAttribute(
+        "data-drop-target",
+        "true",
+      );
+      fireEvent.drop(explorer, { dataTransfer });
 
-    expect(operations).toEqual([
-      {
-        kind: "move",
-        sourcePath: "notes/day.md",
-        destinationPath: "day.md",
-      },
-    ]);
-  });
+      expect(operations).toEqual([
+        {
+          kind: "move",
+          sourcePath: "notes/day.md",
+          destinationPath: "day.md",
+        },
+      ]);
+    },
+  );
 
   test("does not offer invalid or no-op Explorer drops", () => {
     const operations: FileTreeOperation[] = [];
@@ -1177,6 +1197,7 @@ describe("FileTree", () => {
     fireEvent.dragStart(notes, { dataTransfer });
     fireEvent.dragOver(notes, { dataTransfer });
     fireEvent.drop(notes, { dataTransfer });
+    fireEvent.dragStart(notes, { dataTransfer });
     fireEvent.dragOver(day, { dataTransfer });
     fireEvent.drop(day, { dataTransfer });
 
@@ -1205,8 +1226,7 @@ describe("FileTree", () => {
             type: "file",
             hidden: false,
           },
-          { path: "archive", type: "directory", hidden: false },
-          { path: "archive/file.md", type: "file", hidden: false },
+          { path: "grand/parent/file.md", type: "file", hidden: false },
         ]}
         selectedPath={null}
         showHidden={false}
