@@ -849,6 +849,22 @@ export function App({
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [explorerView, setExplorerView] = useState<"files" | "trash">("files");
   const [tocOpen, setTocOpen] = useState(false);
+  useEffect(() => {
+    if (!compactViewport || (!explorerOpen && !tocOpen)) return;
+    const closeOnOutside = (event: PointerEvent) => {
+      if (
+        !(event.target instanceof Element) ||
+        event.target.closest(
+          ".explorer-panel, .status-panel, .mobile-panel-backdrop, .app-header nav, .operation-notice-content, dialog, [role='dialog'], [role='menu']",
+        )
+      )
+        return;
+      setExplorerOpen(false);
+      setTocOpen(false);
+    };
+    window.addEventListener("pointerdown", closeOnOutside);
+    return () => window.removeEventListener("pointerdown", closeOnOutside);
+  }, [compactViewport, explorerOpen, tocOpen]);
   const [rightPaneView, setRightPaneView] = useState<RightPaneView>("toc");
   const [editorCommands, setEditorCommands] = useState<WorkspaceCommand[]>([]);
   const [fileCommands, setFileCommands] = useState<WorkspaceCommand[]>([]);
@@ -5918,6 +5934,17 @@ export function App({
             );
           })}
         </section>
+      ) : null}
+      {compactViewport && (explorerOpen || tocOpen) ? (
+        <button
+          className="mobile-panel-backdrop"
+          aria-label={ja.common.close}
+          type="button"
+          onClick={() => {
+            setExplorerOpen(false);
+            setTocOpen(false);
+          }}
+        />
       ) : null}
       <div
         className={`workspace-layout ${layoutState.explorerCollapsed ? "explorer-collapsed" : ""} ${layoutState.tocCollapsed ? "status-collapsed" : ""}`}

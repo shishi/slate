@@ -24,6 +24,16 @@ test("opens mobile sidebars only with interior header swipes and rotates the bus
       await page.request.get("/api/v1/files", { params: { path: notePath } })
     ).json()
   ).content;
+  const htmlPath = `mobile-panels-${crypto.randomUUID()}.html`;
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path: htmlPath,
+      content: "<h1>Panel dismissal preview</h1>",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "swipe",
+    },
+  });
   const release = Promise.withResolvers<void>();
   await page.route("**/api/v1/files?*", async (route) => {
     await release.promise;
@@ -118,11 +128,17 @@ test("opens mobile sidebars only with interior header swipes and rotates the bus
         `${reducedMotion}: busy indicator must visibly rotate`,
       ).not.toBe(first);
     }
-    await left.click();
+    await page.locator(".explorer-panel .panel-heading h2").click();
+    await expect(left).toHaveAttribute("aria-expanded", "true");
+    await page.mouse.click(380, 400);
+    await expect(left).toHaveAttribute("aria-expanded", "false");
     await swipe(240, 24, 120, 24);
     await expect(right).toHaveAttribute("aria-expanded", "true");
     await expect(left).toHaveAttribute("aria-expanded", "false");
-    await right.click();
+    await page.locator(".status-panel .panel-heading h2").click();
+    await expect(right).toHaveAttribute("aria-expanded", "true");
+    await page.mouse.click(10, 400);
+    await expect(right).toHaveAttribute("aria-expanded", "false");
     await swipe(388, 400, 386, 200);
     await expect(right).toHaveAttribute("aria-expanded", "false");
     release.resolve();
@@ -147,7 +163,20 @@ test("opens mobile sidebars only with interior header swipes and rotates the bus
     await expect(left).toHaveAttribute("aria-expanded", "false");
     await swipe(150, 24, 270, 24);
     await expect(left).toHaveAttribute("aria-expanded", "true");
-    await left.click();
+    if (touch) {
+      await touch.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: 380, y: 400 }],
+      });
+      await touch.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+      });
+      await expect(left).toHaveAttribute("aria-expanded", "false");
+      await expect(editor).not.toBeFocused();
+    } else {
+      await left.click();
+    }
     expect(
       (
         await (
@@ -172,9 +201,12 @@ test("opens mobile sidebars only with interior header swipes and rotates the bus
       .getByRole("button", { name: "作成", exact: true })
       .click();
     await expect(createDialog).toBeHidden();
+    await left.click();
+    await expect(left).toHaveAttribute("aria-expanded", "true");
     await page
       .getByRole("button", { name: "操作通知を閉じる", exact: true })
       .click();
+    await expect(left).toHaveAttribute("aria-expanded", "true");
     const settings = page.locator('.app-header button[aria-label="設定"]');
     expect(
       await settings.evaluate((button) => button.getBoundingClientRect().right),
@@ -188,6 +220,25 @@ test("opens mobile sidebars only with interior header swipes and rotates the bus
     await settingsDialog
       .getByRole("button", { name: "閉じる", exact: true })
       .click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await left.click();
+    await page.getByRole("treeitem", { name: htmlPath, exact: true }).click();
+    await page.getByRole("button", { name: "プレビュー", exact: true }).click();
+    const frame = page.getByTitle("HTML プレビュー", { exact: true });
+    await expect(frame).toBeVisible();
+    const frameBounds = await frame.boundingBox();
+    if (!frameBounds) throw new Error("Missing HTML preview bounds");
+    await left.click();
+    await expect(left).toHaveAttribute("aria-expanded", "true");
+    await page.mouse.click(
+      frameBounds.x + frameBounds.width - 2,
+      frameBounds.y + 100,
+    );
+    await expect(left).toHaveAttribute("aria-expanded", "false");
+    await right.click();
+    await expect(right).toHaveAttribute("aria-expanded", "true");
+    await page.mouse.click(frameBounds.x + 2, frameBounds.y + 100);
+    await expect(right).toHaveAttribute("aria-expanded", "false");
     await page.setViewportSize({ width: 1000, height: 844 });
     await swipe(24, 200, 144, 200);
     await expect(left).toHaveAttribute("aria-expanded", "false");
