@@ -54,3 +54,9 @@ HTML 実行用の Run とブラウザー検証の起動は[開発ガイド](docs
 | ChatGPT から接続する | [ChatGPT 接続ガイド](docs/chatgpt-private-mcp.md) |
 | 実装済み機能と残っている制限を確認する | [実装状況](docs/implementation-status.md) |
 | 設計判断の理由を調べる | [設計判断の記録](docs/ADR/) |
+
+## ライセンス
+
+Slate 本体は [MIT License](LICENSE) で提供します。
+同梱フォントには、それぞれの [SIL Open Font License 1.1](apps/web/public/font-licenses/README.md) が適用されます。
+その他の第三者ライブラリーには、それぞれのライセンスが適用されます。
