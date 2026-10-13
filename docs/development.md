@@ -139,6 +139,8 @@ Edge、iPhone、iPad は上のリリース検査で実行します。
 
 ## NAS の実機検証
 
-実際の共有を検証するには、`SLATE_TEST_VAULT_PARENT` に書き込み可能なマウント先を指定して
+実際の共有を検証するには、`SLATE_TEST_VAULT_PARENT` に同じ共有上の書き込み可能なフォルダーを指定して
 `bun test apps/server/test/nas-vault.test.ts` を実行します。
-検証はその配下に専用の一時 Vault を作成し、ローカルの状態フォルダーとともに終了時に削除します。
+利用中の Vault やその配下は指定せず、Vault の親や検証専用のフォルダーを使います。
+検証は指定先に `.slate-nas-test-*` の一時 Vault を作成し、ローカルの状態フォルダーとともに終了時に削除します。
+実行後は一時 Vault が残っていないことも確認してください。
