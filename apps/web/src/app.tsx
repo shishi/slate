@@ -3,6 +3,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useReducer,
@@ -4664,6 +4665,71 @@ export function App({
     }
     focusRegion(`#right-pane-tab-${view}`);
   };
+  const appShellRef = useRef<HTMLDivElement>(null);
+  const openMobilePanel = useEffectEvent((side: "left" | "right") => {
+    if (side === "left") showExplorer(explorerView);
+    else showRightPane(rightPaneView);
+  });
+  useEffect(() => {
+    const shell = appShellRef.current;
+    if (!compactViewport || !shell) return;
+    let start: { x: number; y: number; side: "left" | "right" } | null = null;
+    const touchStart = (event: TouchEvent) => {
+      start = null;
+      if (event.touches.length !== 1) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest("input, textarea, select, dialog, [role='dialog']")
+      )
+        return;
+      const touch = event.touches[0];
+      const width = window.innerWidth;
+      if (touch.clientX > 24 && touch.clientX < width - 24) return;
+      start = {
+        x: touch.clientX,
+        y: touch.clientY,
+        side: touch.clientX <= 24 ? "left" : "right",
+      };
+    };
+    const touchMove = (event: TouchEvent) => {
+      if (!start) return;
+      if (event.touches.length !== 1) {
+        start = null;
+        return;
+      }
+      const touch = event.touches[0];
+      const dx = touch.clientX - start.x;
+      const dy = Math.abs(touch.clientY - start.y);
+      if (dy > 10 && dy >= Math.abs(dx)) {
+        start = null;
+        return;
+      }
+      const inward = start.side === "left" ? dx : -dx;
+      if (inward < 48 || inward < dy * 1.5) return;
+      event.preventDefault();
+      openMobilePanel(start.side);
+      start = null;
+    };
+    const touchEnd = () => {
+      start = null;
+    };
+    shell.addEventListener("touchstart", touchStart, {
+      capture: true,
+      passive: true,
+    });
+    shell.addEventListener("touchmove", touchMove, {
+      capture: true,
+      passive: false,
+    });
+    shell.addEventListener("touchend", touchEnd, true);
+    shell.addEventListener("touchcancel", touchEnd, true);
+    return () => {
+      shell.removeEventListener("touchstart", touchStart, true);
+      shell.removeEventListener("touchmove", touchMove, true);
+      shell.removeEventListener("touchend", touchEnd, true);
+      shell.removeEventListener("touchcancel", touchEnd, true);
+    };
+  }, [compactViewport]);
   const commandItems: SwitcherItem[] = [
     {
       id: "shortcut-help",
@@ -5325,7 +5391,7 @@ export function App({
                   : null;
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" ref={appShellRef}>
       <header className="app-header">
         <h1 title="Slate">
           <img src="/icon.svg" width={32} height={32} alt="" />

@@ -2626,7 +2626,7 @@ kbd {
 }
 @media (prefers-reduced-motion: reduce) {
   .sync-button[aria-busy="true"] .ui-icon {
-    animation: none;
+    animation-duration: 4s;
   }
 
   button,

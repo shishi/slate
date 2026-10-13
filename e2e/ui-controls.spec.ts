@@ -3,6 +3,161 @@ import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import { TextWriter, Uint8ArrayReader, ZipReader } from "@zip.js/zip.js";
 
+test("opens mobile sidebars only with inward edge swipes and rotates the busy sync indicator", async ({
+  page,
+  browserName,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const content = `# Mobile swipe note\n\n${"A line of editable text\n".repeat(200)}`;
+  const notePath = `mobile-swipe-${crypto.randomUUID()}.md`;
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path: notePath,
+      content,
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "swipe",
+    },
+  });
+  const originalContent = (
+    await (
+      await page.request.get("/api/v1/files", { params: { path: notePath } })
+    ).json()
+  ).content;
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/v1/files?*", async (route) => {
+    await release.promise;
+    await route.continue();
+  });
+  const touch =
+    browserName === "chromium"
+      ? await page.context().newCDPSession(page)
+      : null;
+  const swipe = async (
+    startX: number,
+    startY: number,
+    endX: number,
+    endY: number,
+  ) => {
+    if (touch) {
+      await touch.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: startX, y: startY }],
+      });
+      for (let step = 1; step <= 8; step++) {
+        await touch.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [
+            {
+              x: startX + ((endX - startX) * step) / 8,
+              y: startY + ((endY - startY) * step) / 8,
+            },
+          ],
+        });
+        await page.waitForTimeout(20);
+      }
+      await touch.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+      });
+    } else {
+      await page.evaluate(
+        ({ startX, startY, endX, endY }) => {
+          const target = document.elementFromPoint(startX, startY);
+          if (!target) throw new Error("Missing touch target");
+          const dispatch = (type: string, x: number, y: number) => {
+            const point = { identifier: 1, target, clientX: x, clientY: y };
+            const event = new Event(type, { bubbles: true, cancelable: true });
+            Object.defineProperties(event, {
+              touches: { value: type === "touchend" ? [] : [point] },
+              changedTouches: { value: [point] },
+            });
+            target.dispatchEvent(event);
+          };
+          dispatch("touchstart", startX, startY);
+          dispatch("touchmove", endX, endY);
+          dispatch("touchend", endX, endY);
+        },
+        { startX, startY, endX, endY },
+      );
+    }
+  };
+  try {
+    await page.goto("/");
+    const left = page.getByRole("button", {
+      name: "ファイル一覧を開く",
+      exact: true,
+      includeHidden: true,
+    });
+    const right = page.locator(
+      '.app-header button[aria-controls="right-pane-panel"]',
+    );
+    await swipe(2, 400, 4, 200);
+    await expect(left).toHaveAttribute("aria-expanded", "false");
+    await swipe(150, 100, 280, 100);
+    await expect(left).toHaveAttribute("aria-expanded", "false");
+    await swipe(2, 100, 120, 105);
+    await expect(left).toHaveAttribute("aria-expanded", "true");
+    const sync = page.locator('.sync-button[aria-busy="true"] svg');
+    await expect(sync).toBeVisible();
+    for (const reducedMotion of ["no-preference", "reduce"] as const) {
+      await page.emulateMedia({ reducedMotion });
+      const first = await sync.evaluate(
+        (icon) => getComputedStyle(icon).transform,
+      );
+      await page.waitForTimeout(180);
+      const second = await sync.evaluate(
+        (icon) => getComputedStyle(icon).transform,
+      );
+      expect(
+        second,
+        `${reducedMotion}: busy indicator must visibly rotate`,
+      ).not.toBe(first);
+    }
+    await left.click();
+    await swipe(388, 100, 270, 105);
+    await expect(right).toHaveAttribute("aria-expanded", "true");
+    await expect(left).toHaveAttribute("aria-expanded", "false");
+    await right.click();
+    await swipe(388, 400, 386, 200);
+    await expect(right).toHaveAttribute("aria-expanded", "false");
+    release.resolve();
+    await left.click();
+    await page.getByRole("treeitem", { name: notePath, exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
+    await expect(editor).toBeEditable();
+    await swipe(388, 600, 386, 300);
+    if (touch)
+      await expect
+        .poll(() =>
+          page.locator(".cm-scroller").evaluate((element) => element.scrollTop),
+        )
+        .toBeGreaterThan(0);
+    await expect(right).toHaveAttribute("aria-expanded", "false");
+    await swipe(388, 300, 270, 305);
+    await expect(right).toHaveAttribute("aria-expanded", "true");
+    await right.click();
+    await swipe(2, 300, 120, 305);
+    await expect(left).toHaveAttribute("aria-expanded", "true");
+    await left.click();
+    expect(
+      (
+        await (
+          await page.request.get("/api/v1/files", {
+            params: { path: notePath },
+          })
+        ).json()
+      ).content,
+    ).toBe(originalContent);
+    await page.setViewportSize({ width: 1000, height: 844 });
+    await swipe(2, 100, 120, 105);
+    await expect(left).toHaveAttribute("aria-expanded", "false");
+  } finally {
+    release.resolve();
+    await touch?.detach();
+  }
+});
+
 for (const mobile of [false, true]) {
   test(`creates and edits notes from welcome, ribbon, palette, and shortcut (${mobile ? "mobile" : "desktop"})`, async ({
     page,
