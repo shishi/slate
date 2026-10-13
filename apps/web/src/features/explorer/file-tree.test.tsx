@@ -1020,6 +1020,38 @@ describe("FileTree", () => {
     expect(notes).toHaveFocus();
   });
 
+  test("uploads external files into directories, file parents, and the Explorer root", () => {
+    const onUpload = vi.fn();
+    const onOperation = vi.fn();
+    render(
+      <FileTree
+        entries={entries}
+        selectedPath={null}
+        showHidden={false}
+        onOpen={() => undefined}
+        onOperation={onOperation}
+        onUpload={onUpload}
+      />,
+    );
+    const files = [new File([new Uint8Array([0, 255, 128])], "raw.bin")];
+    const dataTransfer = { types: ["Files"], files, dropEffect: "" };
+    const folder = screen.getByRole("treeitem", { name: "notes" });
+    const file = screen.getByRole("treeitem", { name: "day.md" });
+    const root = screen.getByRole("tree");
+    for (const [target, parent] of [
+      [folder, "notes"],
+      [file, "notes"],
+      [root, ""],
+    ] as const) {
+      fireEvent.dragOver(target, { dataTransfer });
+      expect(dataTransfer.dropEffect).toBe("copy");
+      fireEvent.drop(target, { dataTransfer });
+      expect(onUpload).toHaveBeenLastCalledWith(files, parent);
+    }
+    expect(onUpload).toHaveBeenCalledTimes(3);
+    expect(onOperation).not.toHaveBeenCalled();
+  });
+
   test("moves an entry directly when it is dropped on a directory", () => {
     const operations: FileTreeOperation[] = [];
     const dataTransfer = {

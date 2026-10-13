@@ -6091,6 +6091,9 @@ export function App({
                     return openFile(path);
                   }}
                   onOperation={beginOperation}
+                  onUpload={(files, parentPath) => {
+                    void uploadExplorerFiles(files, parentPath);
+                  }}
                   selectedPath={document?.path ?? null}
                   showHidden
                 />

@@ -42,6 +42,7 @@ export type FileTreeProps = {
   showHidden: boolean;
   onOpen: (path: string) => boolean | undefined | Promise<boolean | undefined>;
   onOperation: (operation: FileTreeOperation) => void;
+  onUpload?: (files: File[], parentPath: string) => void;
   onCommandsChange?: (commands: WorkspaceCommand[]) => void;
 };
 
@@ -297,6 +298,7 @@ export function FileTree({
   showHidden,
   onOpen,
   onOperation,
+  onUpload,
   onCommandsChange,
 }: FileTreeProps) {
   const [initialPreferences] = useState(() => loadPreferences(showHidden));
@@ -768,6 +770,12 @@ export function FileTree({
     directoryPath: string,
   ) => {
     event.stopPropagation();
+    if (onUpload && event.dataTransfer.types?.includes("Files")) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      setDropTargetPath(directoryPath);
+      return;
+    }
     const sourcePaths = draggedPathsRef.current.filter(
       (sourcePath) => destinationPath(sourcePath, directoryPath) !== sourcePath,
     );
@@ -788,6 +796,13 @@ export function FileTree({
     directoryPath: string,
   ) => {
     event.stopPropagation();
+    if (onUpload && event.dataTransfer.types?.includes("Files")) {
+      event.preventDefault();
+      const files = Array.from(event.dataTransfer.files);
+      if (files.length > 0) onUpload(files, directoryPath);
+      clearDragState();
+      return;
+    }
     const sourcePaths = draggedPathsRef.current.filter(
       (sourcePath) => destinationPath(sourcePath, directoryPath) !== sourcePath,
     );
@@ -953,6 +968,8 @@ export function FileTree({
         onDragEnd={clearDragState}
         onDragOver={(event) => {
           if (isDirectory) dragOverDirectory(event, entry.path);
+          else if (event.dataTransfer.types?.includes("Files"))
+            dragOverDirectory(event, parent ?? "");
           else {
             event.stopPropagation();
             setDropTargetPath(null);
@@ -981,6 +998,8 @@ export function FileTree({
         }}
         onDrop={(event) => {
           if (isDirectory) dropInDirectory(event, entry.path);
+          else if (event.dataTransfer.types?.includes("Files"))
+            dropInDirectory(event, parent ?? "");
           else {
             event.stopPropagation();
             clearDragState();

@@ -19,6 +19,80 @@ const batchPaths = [
   "web/batch-two.txt",
 ].map((path) => resolve(process.cwd(), "data/e2e-vault", path));
 
+test("uploads OS files dropped on folders, file rows, and Explorer blank space with durable bytes", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const bytes = [0, 255, 12, 128];
+  const suffix = crypto.randomUUID();
+  await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path: "web/drop-target.md",
+      content: "# Drop target",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "drop",
+    },
+  });
+  await page.goto("/");
+  const paths: string[] = [];
+  for (const [target, parent, name] of [
+    [
+      page
+        .getByRole("treeitem", { name: "web", exact: true })
+        .locator(":scope > .tree-entry-label"),
+      "web",
+      `folder-drop-${suffix}.bin`,
+    ],
+    [
+      page.getByRole("treeitem", { name: "drop-target.md", exact: true }),
+      "web",
+      `file-drop-${suffix}.bin`,
+    ],
+    [page.locator(".file-tree"), "", `root-drop-${suffix}.bin`],
+  ] as const) {
+    const transfer = await page.evaluateHandle(
+      ({ bytes, name }) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(
+          new File([new Uint8Array(bytes)], name, {
+            type: "application/octet-stream",
+          }),
+        );
+        return transfer;
+      },
+      { bytes, name },
+    );
+    const started = performance.now();
+    await target.dispatchEvent("dragover", { dataTransfer: transfer });
+    await target.dispatchEvent("drop", { dataTransfer: transfer });
+    await transfer.dispose();
+    await expect(
+      page.getByRole("treeitem", { name, exact: true }),
+    ).toBeVisible();
+    const path = parent ? `${parent}/${name}` : name;
+    paths.push(path);
+    const response = await page.request.get("/api/v1/content", {
+      params: { path },
+    });
+    expect(response.ok()).toBe(true);
+    expect([...(await response.body())]).toEqual(bytes);
+    console.info(
+      `OS drop ${path}: persisted bytes after ${(performance.now() - started).toFixed(1)} ms`,
+    );
+  }
+  await page.reload();
+  for (const path of paths) {
+    await expect(
+      page.getByRole("treeitem", { name: path.split("/").at(-1), exact: true }),
+    ).toBeVisible();
+    const response = await page.request.get("/api/v1/content", {
+      params: { path },
+    });
+    expect([...(await response.body())]).toEqual(bytes);
+  }
+});
+
 test.beforeEach(async () => {
   await mkdir(batchPaths[0] as string, { recursive: true });
   await Promise.all([
