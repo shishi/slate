@@ -34,7 +34,7 @@ import {
   searchVault,
   VaultSearchIndex,
 } from "../../../../shared/vault-search";
-import { ApiError, NetworkError } from "../api/client";
+import { ApiError, NetworkError, PendingMutationError } from "../api/client";
 import type {
   BatchDuplicateRequest,
   CreateFileRequest,
@@ -53,12 +53,14 @@ import {
   createBrowserMutationGate,
   isSamePendingOperation,
   listStaleMutationClaims,
+  pendingUploadBlocksPath,
   readMutationClaim,
 } from "../storage/browser-mutation";
 import {
   DatabaseUpgradeBlockedError,
   type DraftMutationClaim,
   deleteSlateDatabase,
+  type LocalPendingOperationRecord,
   type MoveIntentRecord,
   type MutationClaim,
   moveIntentMoves,
@@ -105,6 +107,9 @@ export type SyncServices = {
   synchronizing: boolean;
   replicaVersion?: number;
   readStorageOverview: () => Promise<StorageOverview>;
+  readRetainedUploadFiles: (
+    operationId: string,
+  ) => Promise<Array<{ path: string; content: Uint8Array }>>;
   eraseLocalData?: () => Promise<void>;
   staleRecoveries: StaleMutationRecovery[];
   recoverStaleMutation: (
@@ -595,6 +600,11 @@ function transportFailure(error: unknown): SaveResult {
 
 export class BrowserSyncTransport implements SyncTransport {
   readonly #files = new Map<string, VaultFileResponse>();
+  readonly #requests = new Set<AbortController>();
+
+  cancelPendingRequests(): void {
+    for (const controller of this.#requests) controller.abort();
+  }
   #foregroundDownloads = 0;
   #backgroundReadPause: Promise<void> | undefined;
   #resumeBackground: (() => void) | undefined;
@@ -626,8 +636,18 @@ export class BrowserSyncTransport implements SyncTransport {
   }
 
   async listEntries(): Promise<RemoteEntry[]> {
+    const controller = new AbortController();
+    this.#requests.add(controller);
+    try {
+      return await this.#listEntries(controller.signal);
+    } finally {
+      this.#requests.delete(controller);
+    }
+  }
+
+  async #listEntries(signal: AbortSignal): Promise<RemoteEntry[]> {
     await this.#waitForForegroundDownload();
-    const tree = await this.api.getTree("low");
+    const tree = await this.api.getTree("low", signal);
     const entries: RemoteEntry[] = [];
     for (let offset = 0; offset < tree.entries.length; offset += 32) {
       await this.#waitForForegroundDownload();
@@ -635,7 +655,7 @@ export class BrowserSyncTransport implements SyncTransport {
       const reads = await Promise.allSettled(
         batch.map((entry) =>
           entry.type === "file"
-            ? this.api.readFile(entry.path, "low")
+            ? this.api.readFile(entry.path, "low", signal)
             : undefined,
         ),
       );
@@ -726,25 +746,136 @@ export class BrowserSyncTransport implements SyncTransport {
     const file = this.#files.get(entry.path);
     if (file?.kind === "text" && file.content !== undefined)
       return file.content;
-    const response = await fetch(
-      `/api/v1/content?path=${encodeURIComponent(entry.path)}`,
-      {
-        credentials: "same-origin",
-        priority: "low",
-        headers: { "X-Slate-Server-Content": "true" },
-      },
-    );
-    if (!response.ok)
-      throw new ApiError(response.status, "replica_content_unavailable");
-    return new Uint8Array(await response.arrayBuffer());
+    const controller = new AbortController();
+    this.#requests.add(controller);
+    try {
+      const response = await fetch(
+        `/api/v1/content?path=${encodeURIComponent(entry.path)}`,
+        {
+          credentials: "same-origin",
+          signal: controller.signal,
+          priority: "low",
+          headers: { "X-Slate-Server-Content": "true" },
+        },
+      );
+      if (!response.ok)
+        throw new ApiError(response.status, "replica_content_unavailable");
+      return new Uint8Array(await response.arrayBuffer());
+    } finally {
+      this.#requests.delete(controller);
+    }
   }
 
   async save(
     operation: Parameters<SyncTransport["save"]>[0],
   ): Promise<SaveResult> {
+    const controller = new AbortController();
+    this.#requests.add(controller);
+    try {
+      return await this.#save(operation, controller.signal);
+    } finally {
+      this.#requests.delete(controller);
+    }
+  }
+
+  async #save(
+    operation: Parameters<SyncTransport["save"]>[0],
+    signal: AbortSignal,
+  ): Promise<SaveResult> {
     let result: OperationResult;
     try {
-      if (operation.upload?.copyItems && operation.upload.files) {
+      if (operation.serverRequest) {
+        const { kind, request, paths } = operation.serverRequest;
+        switch (kind) {
+          case "replaceText":
+            result = await this.api.saveText(request, signal);
+            break;
+          case "replaceTexts":
+            if (!this.api.replaceTexts)
+              return { status: "failed", kind: "protocol" };
+            result = await this.api.replaceTexts(request, signal);
+            break;
+          case "restoreRevision":
+            if (!this.api.restoreRevision)
+              return { status: "failed", kind: "protocol" };
+            result = await this.api.restoreRevision(request, signal);
+            break;
+          case "repairTimestamps":
+            if (!this.api.repairTimestamps)
+              return { status: "failed", kind: "protocol" };
+            result = await this.api.repairTimestamps(request, signal);
+            break;
+          case "repairLinks":
+            if (!this.api.repairLinks)
+              return { status: "failed", kind: "protocol" };
+            result = await this.api.repairLinks(request, paths, signal);
+            break;
+          case "restoreTrash":
+            result = await this.api.restoreTrash(request, signal);
+            break;
+          case "purgeTrash":
+            result = await this.api.purgeTrash(request, signal);
+            break;
+          case "duplicateEntry":
+            result = await this.api.duplicateEntry(request, signal);
+            break;
+          case "duplicateEntries":
+            result = await this.api.duplicateEntries(request, signal);
+            break;
+          case "trashEntry":
+            result = await this.api.trashEntry(request, signal);
+            break;
+          case "trashEntries":
+            result = await this.api.trashEntries(request, signal);
+            break;
+          case "createFile":
+            result = await this.api.createFile(request, signal);
+            break;
+          case "createDirectory":
+            result = await this.api.createDirectory(request, signal);
+            break;
+        }
+      } else if (operation.upload?.request) {
+        const upload = operation.upload;
+        const request = operation.upload.request;
+        const audit = {
+          operationId: operation.operationId,
+          actor: upload.actor,
+          client: upload.client,
+        };
+        if (request.kind === "upload") {
+          const { kind: _, ...params } = request;
+          result = (await this.api.uploadFile?.(
+            {
+              ...audit,
+              ...params,
+              content: new Blob([Uint8Array.from(upload.content).buffer], {
+                type: upload.mediaType,
+              }),
+            },
+            signal,
+          )) as OperationResult;
+        } else {
+          result = (await this.api.uploadFiles?.(
+            {
+              ...audit,
+              parentPath: request.parentPath,
+              ...(request.exactPath !== undefined
+                ? { exactPath: request.exactPath }
+                : {}),
+              files: (upload.files ?? []).map(
+                (file, index) =>
+                  new File(
+                    [Uint8Array.from(file.content).buffer],
+                    request.names[index],
+                    { type: file.mediaType },
+                  ),
+              ),
+            },
+            signal,
+          )) as OperationResult;
+        }
+      } else if (operation.upload?.copyItems && operation.upload.files) {
         const files = operation.upload.files;
         const items = operation.upload.copyItems.map((item) => ({
           ...item,
@@ -797,87 +928,129 @@ export class BrowserSyncTransport implements SyncTransport {
         };
         result =
           operation.upload.copy === "batch"
-            ? await this.api.duplicateEntries({ ...audit, items })
-            : await this.api.duplicateEntry({ ...audit, ...items[0] });
+            ? await this.api.duplicateEntries({ ...audit, items }, signal)
+            : await this.api.duplicateEntry({ ...audit, ...items[0] }, signal);
       } else
         result = operation.trash
           ? operation.trash.batch
-            ? await this.api.trashEntries({
-                operationId: operation.operationId,
-                actor: operation.trash.actor,
-                client: operation.trash.client,
-                items: (operation.trash.roots ?? operation.trash.items).map(
-                  ({ path, baseRevision }) => ({
-                    path,
-                    baseRevision:
-                      operation.trash?.items.find((item) => item.path === path)
-                        ?.confirmed?.revision ?? baseRevision,
-                  }),
-                ),
-              })
-            : await this.api.trashEntry({
-                operationId: operation.operationId,
-                actor: operation.trash.actor,
-                client: operation.trash.client,
-                path: operation.path,
-                baseRevision:
-                  operation.trash.items[0]?.confirmed?.revision ??
-                  operation.trash.items[0]?.baseRevision,
-              })
+            ? await this.api.trashEntries(
+                {
+                  operationId: operation.operationId,
+                  actor: operation.trash.actor,
+                  client: operation.trash.client,
+                  items: (operation.trash.roots ?? operation.trash.items).map(
+                    ({ path, baseRevision }) => ({
+                      path,
+                      baseRevision:
+                        operation.trash?.items.find(
+                          (item) => item.path === path,
+                        )?.confirmed?.revision ?? baseRevision,
+                    }),
+                  ),
+                },
+                signal,
+              )
+            : await this.api.trashEntry(
+                {
+                  operationId: operation.operationId,
+                  actor: operation.trash.actor,
+                  client: operation.trash.client,
+                  path: operation.path,
+                  baseRevision:
+                    operation.trash.items[0]?.confirmed?.revision ??
+                    operation.trash.items[0]?.baseRevision,
+                },
+                signal,
+              )
           : operation.upload?.files
-            ? ((await this.api.uploadFiles?.({
-                operationId: operation.operationId,
-                actor: operation.upload.actor,
-                client: operation.upload.client,
-                parentPath: operation.path.split("/").slice(0, -1).join("/"),
-                exactPath: true,
-                files: operation.upload.files.map(
-                  (file) =>
-                    new File(
-                      [Uint8Array.from(file.content).buffer],
-                      file.path.split("/").at(-1) ?? "",
-                      { type: file.mediaType },
-                    ),
-                ),
-              })) as OperationResult)
-            : operation.upload
-              ? ((await this.api.uploadFile?.({
+            ? ((await this.api.uploadFiles?.(
+                {
                   operationId: operation.operationId,
                   actor: operation.upload.actor,
                   client: operation.upload.client,
-                  path: operation.path,
-                  exactPath: "true",
-                  content: new Blob([
-                    Uint8Array.from(operation.upload.content).buffer,
-                  ]),
-                })) as OperationResult)
-              : operation.createDirectory
-                ? await this.api.createDirectory({
+                  parentPath: operation.path.split("/").slice(0, -1).join("/"),
+                  exactPath: true,
+                  files: operation.upload.files.map(
+                    (file) =>
+                      new File(
+                        [Uint8Array.from(file.content).buffer],
+                        file.path.split("/").at(-1) ?? "",
+                        { type: file.mediaType },
+                      ),
+                  ),
+                },
+                signal,
+              )) as OperationResult)
+            : operation.upload
+              ? ((await this.api.uploadFile?.(
+                  {
                     operationId: operation.operationId,
-                    ...operation.createDirectory,
+                    actor: operation.upload.actor,
+                    client: operation.upload.client,
                     path: operation.path,
-                  })
+                    exactPath: "true",
+                    content: new Blob([
+                      Uint8Array.from(operation.upload.content).buffer,
+                    ]),
+                  },
+                  signal,
+                )) as OperationResult)
+              : operation.createDirectory
+                ? await this.api.createDirectory(
+                    {
+                      operationId: operation.operationId,
+                      ...operation.createDirectory,
+                      path: operation.path,
+                    },
+                    signal,
+                  )
                 : operation.createFile
-                  ? await this.api.createFile({
-                      operationId: operation.operationId,
-                      ...operation.createFile,
-                      path: operation.path,
-                      content: operation.content,
-                      authoredAt: operation.authoredAt,
-                    })
-                  : await this.api.saveText({
-                      operationId: operation.operationId,
-                      actor: "user",
-                      client: "slate-web",
-                      path: operation.path,
-                      baseRevision: operation.baseRevision,
-                      content: operation.content,
-                      authoredAt: operation.authoredAt,
-                      ...(operation.autoMerge !== undefined
-                        ? { autoMerge: operation.autoMerge }
-                        : {}),
-                    });
+                  ? await this.api.createFile(
+                      {
+                        operationId: operation.operationId,
+                        actor: operation.createFile.actor,
+                        client: operation.createFile.client,
+                        path: operation.path,
+                        content: operation.createFile.contentOmitted
+                          ? undefined
+                          : operation.content,
+                        authoredAt: operation.authoredAt,
+                      },
+                      signal,
+                    )
+                  : await this.api.saveText(
+                      {
+                        operationId: operation.operationId,
+                        actor: "user",
+                        client: "slate-web",
+                        path: operation.path,
+                        baseRevision: operation.baseRevision,
+                        content: operation.content,
+                        authoredAt: operation.authoredAt,
+                        ...(operation.autoMerge !== undefined
+                          ? { autoMerge: operation.autoMerge }
+                          : {}),
+                      },
+                      signal,
+                    );
     } catch (error) {
+      if (signal.aborted) return { status: "failed", kind: "network" };
+      if (operation.serverRequest || operation.upload?.request) {
+        if (
+          isDefinitiveMutationRejection(error) ||
+          (error instanceof ApiError && error.code.endsWith("_partial"))
+        ) {
+          return {
+            status: "server_rejected",
+            statusCode: (error as ApiError).status,
+            code: mutationErrorCode(error) ?? "api_request_failed",
+            ...(mutationErrorCode(error)?.endsWith("_partial")
+              ? { partial: true as const }
+              : {}),
+          };
+        }
+        return transportFailure(error);
+      }
       if (operation.upload?.copyItems) {
         if (error instanceof ApiError && error.code === "destination_exists")
           return { status: "copy_rejected" };
@@ -909,7 +1082,11 @@ export class BrowserSyncTransport implements SyncTransport {
           for (const item of operation.trash.items) {
             if (item.replica.entryType === "directory") continue;
             try {
-              const server = await this.api.readFile(item.path);
+              const server = await this.api.readFile(
+                item.path,
+                undefined,
+                signal,
+              );
               if (server.kind === "text")
                 files.push({
                   path: item.path,
@@ -929,7 +1106,10 @@ export class BrowserSyncTransport implements SyncTransport {
                     : {}),
                 });
               else if (server.kind === "binary") {
-                const serverBytes = await this.api.readFileBytes?.(item.path);
+                const serverBytes = await this.api.readFileBytes?.(
+                  item.path,
+                  signal,
+                );
                 if (!serverBytes) return { status: "failed", kind: "protocol" };
                 files.push({
                   path: item.path,
@@ -971,8 +1151,15 @@ export class BrowserSyncTransport implements SyncTransport {
         try {
           for (const file of operation.upload.files) {
             try {
-              const server = await this.api.readFile(file.path);
-              const serverBytes = await this.api.readFileBytes?.(file.path);
+              const server = await this.api.readFile(
+                file.path,
+                undefined,
+                signal,
+              );
+              const serverBytes = await this.api.readFileBytes?.(
+                file.path,
+                signal,
+              );
               if (!serverBytes) return { status: "failed", kind: "protocol" };
               files.push({
                 path: file.path,
@@ -995,8 +1182,15 @@ export class BrowserSyncTransport implements SyncTransport {
       }
       if (operation.upload) {
         try {
-          const server = await this.api.readFile(operation.path);
-          const serverBytes = await this.api.readFileBytes?.(operation.path);
+          const server = await this.api.readFile(
+            operation.path,
+            undefined,
+            signal,
+          );
+          const serverBytes = await this.api.readFileBytes?.(
+            operation.path,
+            signal,
+          );
           if (!serverBytes) return { status: "failed", kind: "protocol" };
           return {
             status: "conflict",
@@ -1013,7 +1207,7 @@ export class BrowserSyncTransport implements SyncTransport {
       }
       if (operation.createDirectory) {
         try {
-          const tree = await this.api.getTree();
+          const tree = await this.api.getTree(undefined, signal);
           const entry = tree.entries.find(
             (candidate) => candidate.path === operation.path,
           );
@@ -1025,9 +1219,16 @@ export class BrowserSyncTransport implements SyncTransport {
         }
       }
       try {
-        const server = await this.api.readFile(operation.path);
+        const server = await this.api.readFile(
+          operation.path,
+          undefined,
+          signal,
+        );
         if (server.kind === "binary") {
-          const serverBytes = await this.api.readFileBytes?.(operation.path);
+          const serverBytes = await this.api.readFileBytes?.(
+            operation.path,
+            signal,
+          );
           if (!serverBytes) return { status: "failed", kind: "protocol" };
           return {
             status: "conflict",
@@ -1065,6 +1266,16 @@ export class BrowserSyncTransport implements SyncTransport {
         return transportFailure(readError);
       }
     }
+    if (operation.serverRequest) {
+      if (
+        !result ||
+        result.operationId !== operation.operationId ||
+        !result.path ||
+        !Array.isArray(result.warnings)
+      )
+        return { status: "failed", kind: "protocol" };
+      return { status: "server_saved", result };
+    }
     if (operation.trash) {
       if (
         result.operationId !== operation.operationId ||
@@ -1084,6 +1295,43 @@ export class BrowserSyncTransport implements SyncTransport {
       return {
         status: "saved",
         revision: result.revision ?? result.trashedEntries?.[0]?.revision ?? "",
+      };
+    }
+    if (operation.upload?.request) {
+      const upload = operation.upload;
+      const request = operation.upload.request;
+      if (
+        !result ||
+        result.operationId !== operation.operationId ||
+        result.kind !== request.kind ||
+        !result.path
+      )
+        return { status: "failed", kind: "protocol" };
+      if (
+        request.kind === "upload" &&
+        result.revision !== (await sha256Digest(upload.content))
+      )
+        return { status: "failed", kind: "protocol" };
+      if (request.kind === "batch_upload") {
+        if (result.uploadedEntries?.length !== upload.files?.length)
+          return { status: "failed", kind: "protocol" };
+        for (const [index, file] of (upload.files ?? []).entries())
+          if (
+            result.uploadedEntries?.[index]?.revision !==
+            (await sha256Digest(file.content))
+          )
+            return { status: "failed", kind: "protocol" };
+      }
+      return {
+        status: "saved",
+        revision:
+          result.revision ??
+          result.uploadedEntries?.[0]?.revision ??
+          "directory",
+        ...(result.uploadedEntries
+          ? { uploadedEntries: result.uploadedEntries }
+          : {}),
+        result,
       };
     }
     if (operation.upload?.copyItems && operation.upload.files) {
@@ -1177,18 +1425,29 @@ export class BrowserSyncTransport implements SyncTransport {
 
 async function protectedReplicaPaths(
   database: SlateDatabase,
+  completedMoveOperationId?: string,
 ): Promise<Set<string>> {
-  const conflicts = await database.getAll("conflicts");
+  const conflicts = (await database.getAll("conflicts")).filter(
+    (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+  );
   const roots = conflicts.flatMap(
     (conflict) => conflict.trash?.roots?.map((root) => root.path) ?? [],
   );
   const protectedPaths = new Set([
     ...(await database.getAll("drafts")).map((draft) => draft.path),
-    ...(await database.getAll("pendingOperations")).flatMap(
-      (operation) =>
-        operation.trash?.items.map((item) => item.path) ??
-        operation.upload?.files?.map((file) => file.path) ?? [operation.path],
+    ...(await database.getAll("pendingOperations")).flatMap((operation) =>
+      operation.serverRequest ? operation.serverRequest.paths : [],
     ),
+    ...(await database.getAll("pendingOperations"))
+      .filter(
+        (operation): operation is LocalPendingOperationRecord =>
+          !operation.upload?.request && !operation.serverRequest,
+      )
+      .flatMap(
+        (operation) =>
+          operation.trash?.items.map((item) => item.path) ??
+          operation.upload?.files?.map((file) => file.path) ?? [operation.path],
+      ),
     ...conflicts.map((conflict) => conflict.path),
     ...(roots.length
       ? (await database.getAll("replica"))
@@ -1205,7 +1464,11 @@ async function protectedReplicaPaths(
     protectedPaths.add(claim.effectivePath);
   }
   for (const intent of await database.getAll("moveIntents")) {
-    if (intent.status === "conflict") continue;
+    if (
+      intent.status === "conflict" ||
+      intent.operationId === completedMoveOperationId
+    )
+      continue;
     for (const move of moveIntentMoves(intent)) {
       protectedPaths.add(move.sourcePath);
       protectedPaths.add(move.destinationPath);
@@ -1387,7 +1650,8 @@ async function moveCachedEntries(
 
 function mutationClaim(record: SettingRecord): MutationClaim | undefined {
   return record.key.startsWith("mutationClaim:") &&
-    typeof record.value === "object"
+    typeof record.value === "object" &&
+    "kind" in record.value
     ? record.value
     : undefined;
 }
@@ -1435,11 +1699,16 @@ async function createMoveIntent(
   });
   const hasUnsyncedWork = [
     ...drafts.map((record) => record.path),
-    ...pendingOperations.flatMap(
-      (record) =>
-        record.trash?.items.map((item) => item.path) ??
-        record.upload?.files?.map((file) => file.path) ?? [record.path],
-    ),
+    ...pendingOperations
+      .filter(
+        (record): record is LocalPendingOperationRecord =>
+          !record.upload?.request && !record.serverRequest,
+      )
+      .flatMap(
+        (record) =>
+          record.trash?.items.map((item) => item.path) ??
+          record.upload?.files?.map((file) => file.path) ?? [record.path],
+      ),
     ...conflicts.map((record) => record.path),
     ...claims.flatMap((claim) => [
       claim.requestedPath,
@@ -1451,7 +1720,19 @@ async function createMoveIntent(
   ].some((path) =>
     moves.some(({ sourcePath }) => isPathAtOrBelow(path, sourcePath)),
   );
-  if (hasUnsyncedWork) {
+  if (
+    hasUnsyncedWork ||
+    pendingOperations.some((operation) =>
+      moves.some((move) =>
+        pendingUploadBlocksPath(
+          operation,
+          move.sourcePath,
+          replicas.find((replica) => replica.path === move.sourcePath)
+            ?.entryType,
+        ),
+      ),
+    )
+  ) {
     await transaction.done;
     throw new Error("move_blocked_by_unsynced_work");
   }
@@ -1501,6 +1782,7 @@ async function completeMoveIntent(
   database: SlateDatabase,
   intent: MoveIntentRecord,
   result?: OperationResult,
+  retainForCache = false,
 ): Promise<void> {
   const completion = database.transaction(
     ["settings", "moveIntents"],
@@ -1515,6 +1797,7 @@ async function completeMoveIntent(
     .objectStore("moveIntents")
     .put({ ...intent, status: "completed", result });
   await completion.done;
+  if (retainForCache) return;
   const transaction = database.transaction(
     ["settings", "moveIntents"],
     "readwrite",
@@ -1603,10 +1886,50 @@ async function retireConflictedMoveIntents(
 async function persistUndoIntent(
   database: SlateDatabase,
   request: Parameters<BrowserApi["undoOperation"]>[0],
+  paths?: string[],
 ): Promise<UndoIntentRecord> {
-  const intent: UndoIntentRecord = { ...request, createdAt: Date.now() };
+  const intent: UndoIntentRecord = {
+    ...request,
+    createdAt: Date.now(),
+    ...(paths ? { paths } : {}),
+  };
   await database.put("undoIntents", intent);
   return intent;
+}
+
+async function persistUndoResultScope(
+  database: SlateDatabase,
+  result: OperationResult,
+): Promise<void> {
+  const tx = database.transaction("undoIntents", "readwrite");
+  const intent = await tx.store.get(result.operationId);
+  if (intent) {
+    const inferred =
+      result.revision ||
+      result.movedEntries ||
+      result.savedEntries ||
+      (result.originalPath && result.destinationPath);
+    if (intent.paths || inferred) {
+      const paths = [
+        ...new Set(
+          [
+            ...(intent.paths ?? []),
+            result.path,
+            ...(result.originalPath ? [result.originalPath] : []),
+            ...(result.destinationPath ? [result.destinationPath] : []),
+            ...(result.movedEntries?.flatMap((move) => [
+              move.sourcePath,
+              move.destinationPath,
+            ]) ?? []),
+            ...(result.savedEntries?.map((entry) => entry.path) ?? []),
+            ...(result.updatedLinks?.map((entry) => entry.path) ?? []),
+          ].filter(Boolean),
+        ),
+      ];
+      await tx.store.put({ ...intent, paths });
+    }
+  }
+  await tx.done;
 }
 
 async function deleteUndoIntent(
@@ -1621,20 +1944,26 @@ async function refreshAfterPartialUndo(
   database: SlateDatabase,
   vault: LocalVault,
   operationId: string,
+  signal: AbortSignal | undefined,
+  mutationGate: BrowserMutationGate,
 ): Promise<void> {
-  const tree = await remote.getTree();
-  await cacheTreeAfterPartialMutation(database, vault, tree);
-  const transaction = database.transaction(
-    ["settings", "undoIntents"],
-    "readwrite",
+  await fetchAndCacheCoherently(
+    database,
+    mutationGate,
+    () => remote.getTree(undefined, signal),
+    async (tree) => {
+      signal?.throwIfAborted();
+      await cacheTreeAfterPartialMutation(database, vault, tree);
+      const tx = database.transaction(["settings", "undoIntents"], "readwrite");
+      const epoch = await tx.objectStore("settings").get("mutationEpoch");
+      await tx.objectStore("settings").put({
+        key: "mutationEpoch",
+        value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+      });
+      await tx.objectStore("undoIntents").delete(operationId);
+      await tx.done;
+    },
   );
-  const epoch = await transaction.objectStore("settings").get("mutationEpoch");
-  await transaction.objectStore("settings").put({
-    key: "mutationEpoch",
-    value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
-  });
-  await transaction.objectStore("undoIntents").delete(operationId);
-  await transaction.done;
 }
 
 async function applyUndoResult(
@@ -1642,7 +1971,10 @@ async function applyUndoResult(
   database: SlateDatabase,
   vault: LocalVault,
   result: OperationResult,
+  signal: AbortSignal | undefined,
+  mutationGate: BrowserMutationGate,
 ): Promise<void> {
+  await mutationGate.runExclusive(() => advanceMutationEpoch(database));
   if (
     result.revision &&
     !result.originalPath &&
@@ -1650,45 +1982,58 @@ async function applyUndoResult(
     !result.destinationPath
   ) {
     try {
-      await advanceMutationEpoch(database);
-      if ((await protectedReplicaPaths(database)).has(result.path)) return;
-      let file: VaultFileResponse;
-      try {
-        file = await remote.readFile(result.path);
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 404) throw error;
-        await cacheTree(database, vault, await remote.getTree());
-        return;
-      }
-      if ((await protectedReplicaPaths(database)).has(result.path)) return;
-      await cacheFile(database, vault, result.path, file);
+      await fetchAndCacheCoherently(
+        database,
+        mutationGate,
+        () => remote.readFile(result.path, undefined, signal),
+        async (file) => {
+          if (!(await protectedReplicaPaths(database)).has(result.path))
+            await cacheFile(database, vault, result.path, file);
+        },
+      );
     } catch (error) {
-      throw new Error("history_refresh_failed", { cause: error });
+      if (error instanceof ApiError && error.status === 404) {
+        await fetchAndCacheCoherently(
+          database,
+          mutationGate,
+          () => remote.getTree(undefined, signal),
+          (tree) => cacheTree(database, vault, tree),
+        );
+      } else throw new Error("history_refresh_failed", { cause: error });
     }
     return;
   }
-  await advanceMutationEpoch(database);
   if (result.movedEntries) {
-    for (const move of result.movedEntries) {
-      await moveCachedEntries(
-        database,
-        vault,
-        move.sourcePath,
-        move.destinationPath,
-      );
-    }
+    await mutationGate.runExclusive(async () => {
+      for (const move of result.movedEntries ?? [])
+        await moveCachedEntries(
+          database,
+          vault,
+          move.sourcePath,
+          move.destinationPath,
+        );
+    });
   } else if (result.originalPath && result.destinationPath) {
-    await moveCachedEntries(
-      database,
-      vault,
-      result.originalPath,
-      result.destinationPath,
+    const { originalPath, destinationPath } = result;
+    await mutationGate.runExclusive(() =>
+      moveCachedEntries(database, vault, originalPath, destinationPath),
     );
   } else {
-    const tree = await remote.getTree();
-    await cacheTree(database, vault, tree);
+    await fetchAndCacheCoherently(
+      database,
+      mutationGate,
+      () => remote.getTree(undefined, signal),
+      (tree) => cacheTree(database, vault, tree),
+    );
   }
-  await refreshUpdatedLinkCaches(remote, database, vault, result);
+  await refreshUpdatedLinkCaches(
+    remote,
+    database,
+    vault,
+    result,
+    signal,
+    mutationGate,
+  );
 }
 
 async function reconcileUndoIntents(
@@ -1696,45 +2041,64 @@ async function reconcileUndoIntents(
   database: SlateDatabase,
   vault: LocalVault,
   mutationGate: BrowserMutationGate,
+  signal?: AbortSignal,
 ): Promise<OperationResult[]> {
-  return mutationGate.runExclusive(async () => {
-    const completed: OperationResult[] = [];
-    const intents = await database.getAll("undoIntents");
-    for (const intent of intents) {
-      let result: OperationResult;
-      try {
-        result = await remote.undoOperation({
+  const completed: OperationResult[] = [];
+  const intents = await database.getAll("undoIntents");
+  for (const intent of intents) {
+    signal?.throwIfAborted();
+    if (!(await database.get("undoIntents", intent.operationId))) continue;
+    let result: OperationResult;
+    try {
+      result = await remote.undoOperation(
+        {
           operationId: intent.operationId,
           actor: intent.actor,
           client: intent.client,
           targetOperationId: intent.targetOperationId,
-        });
-      } catch (error) {
-        if (isPartialBatchUndo(error)) {
-          try {
-            await refreshAfterPartialUndo(
-              remote,
-              database,
-              vault,
-              intent.operationId,
-            );
-          } catch {
-            throw error;
-          }
-          continue;
-        }
-        if (isDefinitiveMutationRejection(error)) {
-          await deleteUndoIntent(database, intent.operationId);
-          continue;
-        }
-        throw error;
+        },
+        undefined,
+        signal,
+      );
+    } catch (error) {
+      if (isPartialBatchUndo(error)) {
+        await refreshAfterPartialUndo(
+          remote,
+          database,
+          vault,
+          intent.operationId,
+          signal,
+          mutationGate,
+        );
+        continue;
       }
-      await applyUndoResult(remote, database, vault, result);
-      await deleteUndoIntent(database, intent.operationId);
-      completed.push(result);
+      if (isDefinitiveMutationRejection(error)) {
+        await mutationGate.runExclusive(() =>
+          deleteUndoIntent(database, intent.operationId),
+        );
+        continue;
+      }
+      if (
+        error instanceof NetworkError ||
+        (error instanceof ApiError && error.status >= 500)
+      )
+        throw new PendingMutationError(intent.operationId);
+      throw error;
     }
-    return completed;
-  });
+    await applyUndoResult(
+      remote,
+      database,
+      vault,
+      result,
+      signal,
+      mutationGate,
+    );
+    await mutationGate.runExclusive(() =>
+      deleteUndoIntent(database, intent.operationId),
+    );
+    completed.push(result);
+  }
+  return completed;
 }
 
 async function reconcileMoveIntents(
@@ -1742,47 +2106,54 @@ async function reconcileMoveIntents(
   database: SlateDatabase,
   vault: LocalVault,
   mutationGate: BrowserMutationGate,
+  signal?: AbortSignal,
 ): Promise<Array<{ intent: MoveIntentRecord; result: OperationResult }>> {
-  return mutationGate.runExclusive(async () => {
-    const completed: Array<{
-      intent: MoveIntentRecord;
-      result: OperationResult;
-    }> = [];
-    const intents = await database.getAll("moveIntents");
-    for (const intent of intents) {
-      if (intent.offline) continue;
-      if (intent.status === "completed") {
-        if (intent.result) completed.push({ intent, result: intent.result });
-        continue;
-      }
-      if (intent.status === "conflict") continue;
+  const completed: Array<{
+    intent: MoveIntentRecord;
+    result: OperationResult;
+  }> = [];
+  const intents = await database.getAll("moveIntents");
+  for (const original of intents) {
+    signal?.throwIfAborted();
+    const confirmed = await mutationGate.runExclusive(async () => {
+      const intent = await database.get("moveIntents", original.operationId);
+      if (!intent || intent.offline || intent.status === "conflict")
+        return null;
+      if (intent.status === "completed")
+        return intent.result ? { intent, result: intent.result } : null;
       let result: OperationResult;
       try {
         result = intent.moves
-          ? await remote.moveEntries({
-              operationId: intent.operationId,
-              actor: intent.actor,
-              client: intent.client,
-              moves: intent.moves,
-              confirmationId: intent.confirmationId,
-            })
-          : await remote.moveEntry({
-              operationId: intent.operationId,
-              actor: intent.actor,
-              client: intent.client,
-              sourcePath: intent.sourcePath,
-              destinationPath: intent.destinationPath,
-              baseRevision: intent.baseRevision,
-              confirmationId: intent.confirmationId,
-            });
+          ? await remote.moveEntries(
+              {
+                operationId: intent.operationId,
+                actor: intent.actor,
+                client: intent.client,
+                moves: intent.moves,
+                confirmationId: intent.confirmationId,
+              },
+              signal,
+            )
+          : await remote.moveEntry(
+              {
+                operationId: intent.operationId,
+                actor: intent.actor,
+                client: intent.client,
+                sourcePath: intent.sourcePath,
+                destinationPath: intent.destinationPath,
+                baseRevision: intent.baseRevision,
+                confirmationId: intent.confirmationId,
+              },
+              signal,
+            );
       } catch (error) {
         if (isPartialBatchMove(error)) {
           await markMoveIntentConflict(database, intent);
-          continue;
+          return null;
         }
         if (isDefinitiveMutationRejection(error)) {
           await rollBackMoveClaims(database, intent);
-          continue;
+          return null;
         }
         throw error;
       }
@@ -1794,12 +2165,26 @@ async function reconcileMoveIntents(
           move.destinationPath,
         );
       }
-      await refreshUpdatedLinkCaches(remote, database, vault, result);
-      await completeMoveIntent(database, intent, result);
-      completed.push({ intent, result });
-    }
-    return completed;
-  });
+      await completeMoveIntent(database, intent, result, true);
+      return { intent, result };
+    });
+    if (!confirmed) continue;
+    await refreshUpdatedLinkCaches(
+      remote,
+      database,
+      vault,
+      confirmed.result,
+      signal,
+      mutationGate,
+      confirmed.intent.operationId,
+    );
+    signal?.throwIfAborted();
+    await mutationGate.runExclusive(() =>
+      completeMoveIntent(database, confirmed.intent, confirmed.result),
+    );
+    completed.push(confirmed);
+  }
+  return completed;
 }
 
 async function refreshUpdatedLinkCaches(
@@ -1807,35 +2192,56 @@ async function refreshUpdatedLinkCaches(
   database: SlateDatabase,
   vault: LocalVault,
   result: OperationResult,
+  signal: AbortSignal | undefined,
+  mutationGate: BrowserMutationGate,
+  completedMoveOperationId?: string,
 ): Promise<void> {
   const updatedLinks = [
     ...(result.updatedLinks ?? []),
     ...(result.savedEntries ?? []),
   ];
   for (const updated of updatedLinks) {
-    await vault.remove(updated.path);
-    const current = await database.get("replica", updated.path);
-    await database.put("replica", {
-      path: updated.path,
-      kind: "metadata",
-      revision: updated.revision,
-      size: current?.size ?? 0,
-      synced: true,
-      lastAccessed: Date.now(),
-      onlineOnly: true,
-      entryType: "file",
-      hidden:
-        current?.hidden ??
-        updated.path.split("/").some((part) => part.startsWith(".")),
-      updatedAt: current?.updatedAt,
+    await mutationGate.runExclusive(async () => {
+      if (
+        (await protectedReplicaPaths(database, completedMoveOperationId)).has(
+          updated.path,
+        )
+      )
+        return;
+      await vault.remove(updated.path);
+      const current = await database.get("replica", updated.path);
+      await database.put("replica", {
+        path: updated.path,
+        kind: "metadata",
+        revision: updated.revision,
+        size: current?.size ?? 0,
+        synced: true,
+        lastAccessed: Date.now(),
+        onlineOnly: true,
+        entryType: "file",
+        hidden:
+          current?.hidden ??
+          updated.path.split("/").some((part) => part.startsWith(".")),
+        updatedAt: current?.updatedAt,
+      });
     });
   }
   for (const updated of updatedLinks) {
     try {
-      const file = await remote.readFile(updated.path);
-      if (file.revision === updated.revision) {
-        await cacheFile(database, vault, updated.path, file);
-      }
+      await fetchAndCacheCoherently(
+        database,
+        mutationGate,
+        () => remote.readFile(updated.path, undefined, signal),
+        async (file) => {
+          if (
+            file.revision === updated.revision &&
+            !(
+              await protectedReplicaPaths(database, completedMoveOperationId)
+            ).has(updated.path)
+          )
+            await cacheFile(database, vault, updated.path, file);
+        },
+      );
     } catch {
       // The canonical revision remains metadata-only instead of serving stale bytes.
     }
@@ -1992,6 +2398,7 @@ export function createOfflineApi(
   mutationGate: BrowserMutationGate = createBrowserMutationGate(),
   isActive: () => boolean = () => true,
   onCacheUpdated?: () => void,
+  getRecoverySignal: () => AbortSignal | undefined = () => undefined,
 ): BrowserApi {
   // Check again at the network boundary: an existing action can resume after
   // awaiting drafts or a mutation lock, after this session has been stopped.
@@ -2014,9 +2421,14 @@ export function createOfflineApi(
     mutationGate,
     (intent, confirmed) => engine.observeOfflineMove(intent, confirmed),
   );
-  engine.setOfflineMoveReconciler((localOnly) =>
-    offlineMoves.reconcile(localOnly),
-  );
+  engine.setOfflineMoveReconciler(async (localOnly) => {
+    if (!localOnly) {
+      const signal = getRecoverySignal();
+      await reconcileMoveIntents(remote, database, vault, mutationGate, signal);
+      await reconcileUndoIntents(remote, database, vault, mutationGate, signal);
+    }
+    await offlineMoves.reconcile(localOnly);
+  });
   const repairLinks = remote.repairLinks;
   let referenceScanGeneration = 0;
   let referenceIndexCachedForCurrentScan = false;
@@ -2045,13 +2457,18 @@ export function createOfflineApi(
     }
   };
   const reconcileMutationIntents = async (): Promise<void> => {
-    await reconcileMoveIntents(remote, database, vault, mutationGate);
-    await reconcileUndoIntents(remote, database, vault, mutationGate);
+    const signal = getRecoverySignal();
+    await reconcileMoveIntents(remote, database, vault, mutationGate, signal);
+    await reconcileUndoIntents(remote, database, vault, mutationGate, signal);
     await engine.resumeAfterMoveRecovery();
   };
   const readDurableEditingFile = async (path: string) => {
     const draft = await database.get("drafts", path);
     const pending = (await database.getAll("pendingOperations"))
+      .filter(
+        (operation): operation is LocalPendingOperationRecord =>
+          !operation.upload?.request && !operation.serverRequest,
+      )
       .filter(
         (operation) =>
           !operation.trash &&
@@ -2083,7 +2500,9 @@ export function createOfflineApi(
           pending.upload
         ).mediaType,
       };
-    const conflicts = await database.getAll("conflicts");
+    const conflicts = (await database.getAll("conflicts")).filter(
+      (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+    );
     const linkConflict = conflicts.find(
       (conflict) =>
         conflict.path === path &&
@@ -2231,6 +2650,10 @@ export function createOfflineApi(
     const value = decoder.decode(content);
     const pending = (await database.getAll("pendingOperations"))
       .filter(
+        (operation): operation is LocalPendingOperationRecord =>
+          !operation.upload?.request && !operation.serverRequest,
+      )
+      .filter(
         (operation) => operation.path === path && operation.content === value,
       )
       .sort((left, right) => right.createdAt - left.createdAt)[0];
@@ -2323,7 +2746,14 @@ export function createOfflineApi(
         ? { upload }
         : directory
           ? { createDirectory: audit }
-          : { createFile: audit }),
+          : {
+              createFile: {
+                ...audit,
+                ...(request.content === undefined
+                  ? { contentOmitted: true as const }
+                  : {}),
+              },
+            }),
     });
     return {
       operationId: operation.operationId,
@@ -2351,6 +2781,7 @@ export function createOfflineApi(
     },
     items: BatchDuplicateRequest["items"],
     copy: "single" | "batch",
+    serverCopy = false,
   ) => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
@@ -2365,8 +2796,13 @@ export function createOfflineApi(
         NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>["files"]
       > = [];
       let structural = false;
-      const pending = await database.getAll("pendingOperations");
-      const conflicts = await database.getAll("conflicts");
+      const pending = (await database.getAll("pendingOperations")).filter(
+        (operation): operation is LocalPendingOperationRecord =>
+          !operation.upload?.request && !operation.serverRequest,
+      );
+      const conflicts = (await database.getAll("conflicts")).filter(
+        (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+      );
       const warnings = new Set<"invalid_frontmatter">();
       const parent = items[0]?.destinationPath
         .split("/")
@@ -2486,7 +2922,7 @@ export function createOfflineApi(
         actor: request.actor,
         client: request.client,
         copy,
-        ...(snapshot.structural
+        ...(snapshot.structural || serverCopy
           ? {
               copyItems: items.map(({ sourcePath, destinationPath }) => ({
                 sourcePath,
@@ -2519,7 +2955,10 @@ export function createOfflineApi(
       Parameters<SyncEngine["enqueue"]>[0]["trash"]
     >["items"] = [];
     const replicas = await database.getAll("replica");
-    const pending = await database.getAll("pendingOperations");
+    const pending = (await database.getAll("pendingOperations")).filter(
+      (operation): operation is LocalPendingOperationRecord =>
+        !operation.upload?.request && !operation.serverRequest,
+    );
     const moved = (await database.getAll("moveIntents"))
       .filter((intent) => intent.offline?.applied)
       .sort((left, right) => left.createdAt - right.createdAt);
@@ -2625,6 +3064,167 @@ export function createOfflineApi(
       queued: true,
     };
   };
+  const sendQueuedMutation = async <
+    T extends OperationResult & { queued?: boolean },
+  >(
+    result: T,
+  ): Promise<OperationResult & { queued?: boolean }> => {
+    if (typeof navigator !== "undefined" && navigator.onLine === false)
+      return result;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settled = await Promise.race([
+      engine.synchronizeOperation(result.operationId),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 500);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (!settled || settled.status === "retryable") return result;
+    if (settled.status === "conflict") throw { status: 409 };
+    if (settled.status === "server_saved") return settled.result;
+    return {
+      ...result,
+      queued: false,
+      revision: settled.revision,
+      ...(settled.content !== undefined ? { content: settled.content } : {}),
+    };
+  };
+  const sendCanonicalOperation = async (
+    input: Omit<LocalPendingOperationRecord, "createdAt">,
+  ) => {
+    const operation = await engine.enqueue(input);
+    const completion = new Promise<OperationResult>((resolve, reject) => {
+      let unsubscribe: (() => void) | undefined;
+      const inspect = async () => {
+        if (!isActive()) {
+          unsubscribe?.();
+          reject(new Error("sync_stopped"));
+          return;
+        }
+        const outcome = await engine.operationOutcome(operation.operationId);
+        if (outcome?.status === "saved" && outcome.result) {
+          unsubscribe?.();
+          resolve(outcome.result);
+        } else if (outcome?.status === "retryable" && outcome.rejection) {
+          unsubscribe?.();
+          reject(
+            new ApiError(outcome.rejection.status, outcome.rejection.code),
+          );
+        } else if (outcome?.status === "conflict") {
+          unsubscribe?.();
+          reject(new Error("upload_conflict"));
+        }
+      };
+      unsubscribe = engine.subscribe(() => {
+        void inspect().catch(reject);
+      });
+    });
+    void completion.catch(() => undefined);
+    const sending = engine.synchronizeOperation(operation.operationId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settled = operation.upload?.attachment
+      ? undefined
+      : await Promise.race([
+          sending,
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => resolve(undefined), 500);
+          }),
+        ]).finally(() => clearTimeout(timer));
+    void sending.catch(() => undefined);
+    if (settled?.status === "saved" && settled.result)
+      return { ...settled.result, queued: false as const };
+    if (settled?.status === "conflict") throw { status: 409 };
+    if (settled?.status === "retryable" && settled.rejection)
+      throw new ApiError(settled.rejection.status, settled.rejection.code);
+    return {
+      operationId: operation.operationId,
+      kind: operation.upload?.request?.kind ?? "upload",
+      path: operation.path,
+      replayed: false,
+      warnings: [],
+      queued: true as const,
+      canonicalPending: true as const,
+      completion,
+    };
+  };
+  const sendServerOperation = async (
+    serverRequest: NonNullable<
+      Parameters<SyncEngine["enqueue"]>[0]["serverRequest"]
+    >,
+  ): Promise<OperationResult> => {
+    if (typeof navigator !== "undefined" && navigator.onLine === false)
+      throw new NetworkError(new TypeError("online_required"));
+    const operation = await engine.enqueue({
+      operationId: serverRequest.request.operationId,
+      serverRequest,
+    });
+    let confirmed: OperationResult | undefined;
+    const signal = getRecoverySignal();
+    const completing = (async () => {
+      const outcome = await engine.synchronizeOperation(operation.operationId);
+      if (outcome.status !== "server_saved") {
+        if (outcome.status === "retryable" && outcome.rejection)
+          throw new ApiError(outcome.rejection.status, outcome.rejection.code);
+        throw new PendingMutationError(operation.operationId);
+      }
+      confirmed = outcome.result;
+      try {
+        const result = outcome.result;
+        const files =
+          result.savedEntries ??
+          result.updatedLinks ??
+          (result.revision &&
+          ["replaceText", "restoreRevision", "repairTimestamps"].includes(
+            serverRequest.kind,
+          )
+            ? [{ path: result.path, revision: result.revision }]
+            : []);
+        for (const entry of files) {
+          await fetchAndCacheCoherently(
+            database,
+            mutationGate,
+            () => remote.readFile(entry.path, undefined, signal),
+            async (file) => {
+              if (
+                file.revision !== entry.revision ||
+                (await protectedReplicaPaths(database)).has(entry.path)
+              )
+                return;
+              await cacheFile(database, vault, entry.path, file);
+            },
+          );
+        }
+        await fetchAndCacheCoherently(
+          database,
+          mutationGate,
+          () => remote.getTree(undefined, signal),
+          (tree) => cacheTree(database, vault, tree),
+        );
+        onCacheUpdated?.();
+      } catch {
+        /* The confirmed result remains available while replica refresh retries. */
+      }
+      return outcome.result;
+    })();
+    void completing.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const completed = await Promise.race([
+      completing,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 500);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (completed) return completed;
+    if (confirmed)
+      return {
+        ...confirmed,
+        warnings: [...confirmed.warnings, "replica_refresh_pending"],
+      };
+    throw new PendingMutationError(operation.operationId);
+  };
+
+  let recoveringMove:
+    | { destinationPath: string; promise: Promise<{ path: string }> }
+    | undefined;
   const hidePendingTrash = async (
     tree: VaultTreeResponse,
   ): Promise<VaultTreeResponse> => {
@@ -2647,6 +3247,10 @@ export function createOfflineApi(
       );
       const pending = new Map(
         (await database.getAll("pendingOperations"))
+          .filter(
+            (operation): operation is LocalPendingOperationRecord =>
+              !operation.upload?.request && !operation.serverRequest,
+          )
           .sort((a, b) => a.createdAt - b.createdAt)
           .flatMap((operation) =>
             (
@@ -2658,6 +3262,9 @@ export function createOfflineApi(
       );
       const conflicts = new Map(
         (await database.getAll("conflicts"))
+          .filter(
+            (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+          )
           .sort((a, b) => a.createdAt - b.createdAt)
           .map((conflict) => [conflict.path, conflict]),
       );
@@ -2736,18 +3343,33 @@ export function createOfflineApi(
     },
     recoverOfflineMoves: async (destinationPath) => {
       await queue.flush();
-      const result = await recoverOfflineMoves(
-        remote,
-        database,
-        vault,
-        mutationGate,
-        destinationPath,
-        (tree) => cacheTree(database, vault, tree),
-      );
-      engine.observeOfflineMove(undefined);
-      await engine.resumeAfterMoveRecovery();
-      await engine.initialize();
-      return result;
+      if (recoveringMove && recoveringMove.destinationPath !== destinationPath)
+        throw new Error("move_recovery_destination_locked");
+      if (!recoveringMove) {
+        const signal = getRecoverySignal();
+        const promise = (async () => {
+          const result = await recoverOfflineMoves(
+            remote,
+            database,
+            vault,
+            mutationGate,
+            destinationPath,
+            (tree) => cacheTree(database, vault, tree),
+            signal,
+          );
+          engine.observeOfflineMove(undefined);
+          await engine.resumeAfterMoveRecovery();
+          await engine.initialize();
+          return result;
+        })();
+        recoveringMove = { destinationPath, promise };
+        void promise
+          .finally(() => {
+            recoveringMove = undefined;
+          })
+          .catch(() => undefined);
+      }
+      return recoveringMove.promise;
     },
     previewMove: async (request) => {
       await queue.flush();
@@ -3007,22 +3629,10 @@ export function createOfflineApi(
       ? async (request) => {
           await reconcileMutationIntents();
           await queue.flush();
-          return mutationGate.runExclusive(async () => {
-            if ((await protectedReplicaPaths(database)).has(request.path))
-              throw new Error("history_pending_edits");
-            if (!remote.repairTimestamps)
-              throw new Error("timestamp_repair_unavailable");
-            const result = await remote.repairTimestamps(request);
-            try {
-              await advanceMutationEpoch(database);
-              const file = await remote.readFile(result.path);
-              if (file.revision !== result.revision)
-                throw new Error("history_current_revision_changed");
-              await cacheFile(database, vault, result.path, file);
-            } catch (error) {
-              throw new Error("history_refresh_failed", { cause: error });
-            }
-            return result;
+          return sendServerOperation({
+            kind: "repairTimestamps",
+            request,
+            paths: [request.path],
           });
         }
       : undefined,
@@ -3030,41 +3640,20 @@ export function createOfflineApi(
       ? async (request) => {
           await reconcileMutationIntents();
           await queue.flush();
-          return mutationGate.runExclusive(async () => {
-            if ((await protectedReplicaPaths(database)).has(request.path))
-              throw new Error("history_pending_edits");
-            if (!remote.restoreRevision) throw new Error("history_unavailable");
-            const result = await remote.restoreRevision(request);
-            try {
-              await advanceMutationEpoch(database);
-              const file = await remote.readFile(result.path);
-              if (file.revision !== result.revision)
-                throw new Error("history_current_revision_changed");
-              await cacheFile(database, vault, result.path, file);
-            } catch (error) {
-              throw new Error("history_refresh_failed", { cause: error });
-            }
-            return result;
+          return sendServerOperation({
+            kind: "restoreRevision",
+            request,
+            paths: [request.path],
           });
         }
       : undefined,
     replaceText: async (request) => {
       await reconcileMutationIntents();
       await queue.flush();
-      return mutationGate.runExclusive(async () => {
-        if ((await protectedReplicaPaths(database)).has(request.path))
-          throw new Error("history_pending_edits");
-        const result = await remote.saveText({ ...request, autoMerge: false });
-        try {
-          await advanceMutationEpoch(database);
-          const file = await remote.readFile(result.path);
-          if (file.revision !== result.revision)
-            throw new Error("history_current_revision_changed");
-          await cacheFile(database, vault, result.path, file);
-        } catch (error) {
-          throw new Error("history_refresh_failed", { cause: error });
-        }
-        return result;
+      return sendServerOperation({
+        kind: "replaceText",
+        request: { ...request, autoMerge: false },
+        paths: [request.path],
       });
     },
     readReplacementDocuments: remote.readReplacementDocuments
@@ -3099,18 +3688,10 @@ export function createOfflineApi(
       ? async (request) => {
           await reconcileMutationIntents();
           await queue.flush();
-          return mutationGate.runExclusive(async () => {
-            const protectedPaths = await protectedReplicaPaths(database);
-            if (request.items.some((item) => protectedPaths.has(item.path)))
-              throw new Error("history_pending_edits");
-            const result = await replaceTexts(request);
-            try {
-              await advanceMutationEpoch(database);
-              await refreshUpdatedLinkCaches(remote, database, vault, result);
-            } catch (error) {
-              throw new Error("history_refresh_failed", { cause: error });
-            }
-            return result;
+          return sendServerOperation({
+            kind: "replaceTexts",
+            request,
+            paths: request.items.map((item) => item.path),
           });
         }
       : undefined,
@@ -3118,19 +3699,7 @@ export function createOfflineApi(
       ? async (request, paths) => {
           await reconcileMutationIntents();
           await queue.flush();
-          return mutationGate.runExclusive(async () => {
-            const protectedPaths = await protectedReplicaPaths(database);
-            if (paths.some((path) => protectedPaths.has(path)))
-              throw new Error("history_pending_edits");
-            const result = await repairLinks(request, paths);
-            try {
-              await advanceMutationEpoch(database);
-              await refreshUpdatedLinkCaches(remote, database, vault, result);
-            } catch (error) {
-              throw new Error("history_refresh_failed", { cause: error });
-            }
-            return result;
-          });
+          return sendServerOperation({ kind: "repairLinks", request, paths });
         }
       : undefined,
     createFile: async (request) => {
@@ -3140,16 +3709,98 @@ export function createOfflineApi(
       };
       await reconcileMutationIntents();
       try {
-        return await remote.createFile(request);
+        return await sendQueuedMutation(
+          await queueOfflineCreation(request, false),
+        );
       } catch (error) {
-        if (!(error instanceof NetworkError)) throw error;
-        return queueOfflineCreation(request, false);
+        if (
+          !(error instanceof Error) ||
+          error.message !== "offline_parent_unavailable"
+        )
+          throw error;
+        return sendServerOperation({
+          kind: "createFile",
+          request,
+          paths: [request.path],
+        });
       }
     },
     uploadFile: uploadFile
       ? async (request) => {
-          await reconcileMutationIntents();
-          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          const pending = await database.get(
+            "pendingOperations",
+            request.operationId,
+          );
+          const outcome = await engine.operationOutcome(request.operationId);
+          const conflict = await database.get("conflicts", request.operationId);
+          const offlineRequest =
+            pending?.upload?.offlineRequest ??
+            conflict?.upload?.offlineRequest ??
+            (outcome?.status === "saved"
+              ? outcome.offlineUpload?.request
+              : undefined);
+          if (offlineRequest) {
+            const { content: blob, ...params } = request;
+            const normalized = (value: typeof params) =>
+              JSON.stringify(
+                Object.entries(value)
+                  .filter(([, entry]) => entry !== undefined)
+                  .sort(([left], [right]) => left.localeCompare(right)),
+              );
+            const content = new Uint8Array(await blob.arrayBuffer());
+            const upload = pending?.upload ?? conflict?.upload;
+            const path =
+              pending?.path ??
+              conflict?.path ??
+              (outcome?.status === "saved" ? outcome.path : request.path);
+            const mediaType = mediaTypeForPath(path, blob.type);
+            if (
+              normalized(params) !== normalized(offlineRequest) ||
+              (upload
+                ? mediaType !== upload.mediaType ||
+                  content.length !== upload.content.length ||
+                  !content.every(
+                    (byte, index) => byte === upload.content[index],
+                  )
+                : outcome?.status !== "saved" ||
+                  mediaType !== outcome.offlineUpload?.mediaType ||
+                  (await sha256Digest(content)) !== outcome.contentDigest)
+            )
+              throw new Error("operation_id_reused");
+            if (conflict?.upload?.offlineRequest)
+              throw new ApiError(409, "upload_conflict");
+            if (outcome?.status === "saved")
+              return {
+                operationId: request.operationId,
+                kind: "upload" as const,
+                path: outcome.path,
+                revision: outcome.revision,
+                replayed: true,
+                warnings: [],
+                queued: false,
+              };
+            if (!pending || pending.serverRequest)
+              throw new Error("offline_upload_unavailable");
+            return sendQueuedMutation({
+              operationId: pending.operationId,
+              kind: "upload" as const,
+              path: pending.path,
+              revision: pending.baseRevision,
+              replayed: false,
+              warnings: [],
+              queued: true,
+            });
+          }
+          const originalCanonical =
+            Boolean(pending?.upload?.request) ||
+            outcome?.status === "saved" ||
+            (outcome?.status === "retryable" && Boolean(outcome.rejection));
+          if (!originalCanonical) await reconcileMutationIntents();
+          if (
+            !originalCanonical &&
+            typeof navigator !== "undefined" &&
+            navigator.onLine === false
+          ) {
             const content = new Uint8Array(await request.content.arrayBuffer());
             const occupied = new Set(
               (await database.getAll("replica")).map((entry) =>
@@ -3157,6 +3808,7 @@ export function createOfflineApi(
               ),
             );
             const path = availableFilePath(request.path, occupied);
+            const { content: _, ...offlineRequest } = request;
             return queueOfflineCreation(
               {
                 operationId: request.operationId,
@@ -3170,10 +3822,33 @@ export function createOfflineApi(
                 client: request.client,
                 content,
                 mediaType: mediaTypeForPath(path, request.content.type),
+                offlineRequest,
               },
             );
           }
-          return uploadFile(request);
+          const {
+            content: blob,
+            operationId,
+            actor,
+            client,
+            attachment,
+            ...params
+          } = request;
+          const content = new Uint8Array(await blob.arrayBuffer());
+          return sendCanonicalOperation({
+            operationId,
+            path: request.path,
+            baseRevision: `local-upload:${operationId}`,
+            content: "",
+            upload: {
+              actor,
+              client,
+              content,
+              mediaType: mediaTypeForPath(request.path, blob.type),
+              ...(attachment ? { attachment: true } : {}),
+              request: { kind: "upload", ...params },
+            },
+          });
         }
       : undefined,
     uploadFiles: uploadFiles
@@ -3211,16 +3886,57 @@ export function createOfflineApi(
               },
             );
           }
-          return uploadFiles(request);
+          const files = await Promise.all(
+            request.files.map(async (file) => ({
+              path: request.parentPath
+                ? `${request.parentPath}/${file.name}`
+                : file.name,
+              content: new Uint8Array(await file.arrayBuffer()),
+              mediaType: mediaTypeForPath(file.name, file.type),
+            })),
+          );
+          const first = files[0];
+          if (!first) throw new Error("upload_requires_files");
+          return sendCanonicalOperation({
+            operationId: request.operationId,
+            path: first.path,
+            baseRevision: `local-upload:${request.operationId}`,
+            content: "",
+            upload: {
+              actor: request.actor,
+              client: request.client,
+              content: first.content,
+              mediaType: first.mediaType,
+              files,
+              request: {
+                kind: "batch_upload",
+                parentPath: request.parentPath,
+                names: request.files.map((file) => file.name),
+                ...(request.exactPath !== undefined
+                  ? { exactPath: request.exactPath }
+                  : {}),
+              },
+            },
+          });
         }
       : undefined,
     createDirectory: async (request) => {
       await reconcileMutationIntents();
       try {
-        return await remote.createDirectory(request);
+        return await sendQueuedMutation(
+          await queueOfflineCreation(request, true),
+        );
       } catch (error) {
-        if (!(error instanceof NetworkError)) throw error;
-        return queueOfflineCreation(request, true);
+        if (
+          !(error instanceof Error) ||
+          error.message !== "offline_parent_unavailable"
+        )
+          throw error;
+        return sendServerOperation({
+          kind: "createDirectory",
+          request,
+          paths: [request.path],
+        });
       }
     },
     duplicateEntry: async (request) => {
@@ -3229,9 +3945,30 @@ export function createOfflineApi(
         authoredAt: request.authoredAt ?? localTimestamp(),
       };
       await reconcileMutationIntents();
-      if (typeof navigator !== "undefined" && navigator.onLine === false)
-        return queueOfflineCopy(request, [request], "single");
-      return remote.duplicateEntry(request);
+      const online =
+        typeof navigator === "undefined" || navigator.onLine !== false;
+      try {
+        return await sendQueuedMutation(
+          await queueOfflineCopy(request, [request], "single", online),
+        );
+      } catch (error) {
+        if (
+          !online ||
+          !(error instanceof Error) ||
+          ![
+            "offline_copy_unavailable",
+            "offline_file_unavailable",
+            "offline_parent_unavailable",
+            "invalid_vault_path",
+          ].includes(error.message)
+        )
+          throw error;
+        return sendServerOperation({
+          kind: "duplicateEntry",
+          request,
+          paths: [request.sourcePath, request.destinationPath],
+        });
+      }
     },
     duplicateEntries: async (request) => {
       request = {
@@ -3239,29 +3976,90 @@ export function createOfflineApi(
         authoredAt: request.authoredAt ?? localTimestamp(),
       };
       await reconcileMutationIntents();
-      if (typeof navigator !== "undefined" && navigator.onLine === false)
-        return queueOfflineCopy(request, request.items, "batch");
-      return remote.duplicateEntries(request);
+      const online =
+        typeof navigator === "undefined" || navigator.onLine !== false;
+      try {
+        return await sendQueuedMutation(
+          await queueOfflineCopy(request, request.items, "batch", online),
+        );
+      } catch (error) {
+        if (
+          !online ||
+          !(error instanceof Error) ||
+          ![
+            "offline_copy_unavailable",
+            "offline_file_unavailable",
+            "offline_parent_unavailable",
+            "invalid_vault_path",
+          ].includes(error.message)
+        )
+          throw error;
+        const first = request.items[0];
+        if (!first) throw error;
+        return sendServerOperation({
+          kind: "duplicateEntries",
+          request,
+          paths: request.items.flatMap((item) => [
+            item.sourcePath,
+            item.destinationPath,
+          ]),
+        });
+      }
     },
     trashEntry: async (request) => {
       await reconcileMutationIntents();
-      if (typeof navigator !== "undefined" && navigator.onLine === false)
-        return queueOfflineTrash(request, [request], false);
-      return remote.trashEntry(request);
+      try {
+        return await sendQueuedMutation(
+          await queueOfflineTrash(request, [request], false),
+        );
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !["offline_trash_unavailable", "offline_file_unavailable"].includes(
+            error.message,
+          )
+        )
+          throw error;
+        return sendServerOperation({
+          kind: "trashEntry",
+          request,
+          paths: [request.path],
+        });
+      }
     },
     trashEntries: async (request) => {
       await reconcileMutationIntents();
-      if (typeof navigator !== "undefined" && navigator.onLine === false)
-        return queueOfflineTrash(request, request.items, true);
-      return remote.trashEntries(request);
+      try {
+        return await sendQueuedMutation(
+          await queueOfflineTrash(request, request.items, true),
+        );
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !["offline_trash_unavailable", "offline_file_unavailable"].includes(
+            error.message,
+          )
+        )
+          throw error;
+        return sendServerOperation({
+          kind: "trashEntries",
+          request,
+          paths: request.items.map((item) => item.path),
+        });
+      }
     },
-    restoreTrash: async (request) => {
+    restoreTrash: async (request, _signal, originalPath) => {
       await reconcileMutationIntents();
-      return remote.restoreTrash(request);
+      const destination = request.destinationPath ?? originalPath;
+      return sendServerOperation({
+        kind: "restoreTrash",
+        request,
+        paths: destination ? [destination] : [],
+      });
     },
     purgeTrash: async (request) => {
       await reconcileMutationIntents();
-      return remote.purgeTrash(request);
+      return sendServerOperation({ kind: "purgeTrash", request, paths: [] });
     },
     getScanStatus: async () => {
       const status = await remote.getScanStatus();
@@ -3329,7 +4127,9 @@ export function createOfflineApi(
         );
         await engine.resumeAfterMoveRecovery();
         return mutationGate.runExclusive(async () => {
-          const conflicts = await database.getAll("conflicts");
+          const conflicts = (await database.getAll("conflicts")).filter(
+            (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+          );
           const directoryRecoveryRoots = conflicts.flatMap(
             (conflict) =>
               conflict.trash?.roots
@@ -3344,6 +4144,10 @@ export function createOfflineApi(
             .map((conflict) => conflict.path);
           deletedPaths.push(
             ...(await database.getAll("pendingOperations"))
+              .filter(
+                (operation): operation is LocalPendingOperationRecord =>
+                  !operation.upload?.request && !operation.serverRequest,
+              )
               .filter(
                 (operation) =>
                   operation.createFile ||
@@ -3440,7 +4244,9 @@ export function createOfflineApi(
     readFile: async (path) => {
       const moved = await offlineMoves.readFile(path);
       if (moved) return moved;
-      const conflicts = await database.getAll("conflicts");
+      const conflicts = (await database.getAll("conflicts")).filter(
+        (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+      );
       if (
         conflicts.some(
           (conflict) =>
@@ -3470,12 +4276,17 @@ export function createOfflineApi(
           updatedAt: replica?.updatedAt,
         };
       }
-      const upload = (await database.getAll("pendingOperations")).find(
-        (operation) =>
-          operation.upload &&
-          (operation.path === path ||
-            operation.upload.files?.some((file) => file.path === path)),
-      );
+      const upload = (await database.getAll("pendingOperations"))
+        .filter(
+          (operation): operation is LocalPendingOperationRecord =>
+            !operation.upload?.request && !operation.serverRequest,
+        )
+        .find(
+          (operation) =>
+            operation.upload &&
+            (operation.path === path ||
+              operation.upload.files?.some((file) => file.path === path)),
+        );
       if (
         upload?.upload?.textFormat ||
         upload?.upload?.files?.find((file) => file.path === path)?.textFormat ||
@@ -3534,7 +4345,6 @@ export function createOfflineApi(
       return references;
     },
     saveText: async (request) => {
-      await reconcileMutationIntents();
       await queue.flush();
       const creationConflict =
         request.baseRevision.startsWith("local-create:") &&
@@ -3627,6 +4437,10 @@ export function createOfflineApi(
                 const { confirmationRequired: _, ...accepted } = pending;
                 await transaction.store.put(accepted);
                 await transaction.done;
+                engine.observeEditingOperation(
+                  accepted,
+                  await database.count("pendingOperations"),
+                );
                 return true;
               })
               .then(async (queued) => {
@@ -3694,6 +4508,8 @@ export function createOfflineApi(
         }
         throw new Error("sync_save_failed");
       }
+      if (settled.status === "server_saved")
+        throw new Error("sync_save_failed");
       const saved = settled;
       let savedContent = saved.content;
       if (savedContent === undefined) {
@@ -3721,6 +4537,7 @@ export function createOfflineApi(
       );
     },
     moveEntry: async (request) => {
+      const signal = getRecoverySignal();
       if (request.confirmationId?.startsWith("offline-move:")) {
         await queue.flush();
         return offlineMoves.confirm(request);
@@ -3730,8 +4547,9 @@ export function createOfflineApi(
         database,
         vault,
         mutationGate,
+        signal,
       );
-      await reconcileUndoIntents(remote, database, vault, mutationGate);
+      await reconcileUndoIntents(remote, database, vault, mutationGate, signal);
       await engine.resumeAfterMoveRecovery();
       const matching = reconciledMoves.find(
         ({ intent }) =>
@@ -3746,15 +4564,17 @@ export function createOfflineApi(
         return matching.result;
       }
       await queue.flush();
-      return mutationGate.runExclusive(async () => {
+      const confirmed = await mutationGate.runExclusive(async () => {
         const intent = await createMoveIntent(database, request);
         let result: Awaited<ReturnType<BrowserApi["moveEntry"]>>;
         try {
-          result = await remote.moveEntry(request);
+          result = await remote.moveEntry(request, signal);
         } catch (error) {
           if (isDefinitiveMutationRejection(error)) {
             await rollBackMoveClaims(database, intent);
           }
+          if (error instanceof NetworkError)
+            throw new PendingMutationError(request.operationId);
           throw error;
         }
         await moveCachedEntries(
@@ -3763,12 +4583,42 @@ export function createOfflineApi(
           request.sourcePath,
           request.destinationPath,
         );
-        await refreshUpdatedLinkCaches(remote, database, vault, result);
-        await completeMoveIntent(database, intent, result);
-        return result;
+        await completeMoveIntent(database, intent, result, true);
+        return { intent, result };
       });
+      const completing = (async () => {
+        await refreshUpdatedLinkCaches(
+          remote,
+          database,
+          vault,
+          confirmed.result,
+          signal,
+          mutationGate,
+          confirmed.intent.operationId,
+        );
+        signal?.throwIfAborted();
+        await mutationGate.runExclusive(() =>
+          completeMoveIntent(database, confirmed.intent, confirmed.result),
+        );
+        onCacheUpdated?.();
+        return confirmed.result;
+      })();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const completed = await Promise.race([
+        completing.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 500);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      return (
+        completed ?? {
+          ...confirmed.result,
+          warnings: [...confirmed.result.warnings, "replica_refresh_pending"],
+        }
+      );
     },
     moveEntries: async (request) => {
+      const signal = getRecoverySignal();
       if (request.confirmationId?.startsWith("offline-move:")) {
         await queue.flush();
         return offlineMoves.confirm(request);
@@ -3778,8 +4628,9 @@ export function createOfflineApi(
         database,
         vault,
         mutationGate,
+        signal,
       );
-      await reconcileUndoIntents(remote, database, vault, mutationGate);
+      await reconcileUndoIntents(remote, database, vault, mutationGate, signal);
       await engine.resumeAfterMoveRecovery();
       const matching = reconciledMoves.find(
         ({ intent }) =>
@@ -3798,17 +4649,19 @@ export function createOfflineApi(
         return matching.result;
       }
       await queue.flush();
-      return mutationGate.runExclusive(async () => {
+      const confirmed = await mutationGate.runExclusive(async () => {
         const intent = await createMoveIntent(database, request);
         let result: OperationResult;
         try {
-          result = await remote.moveEntries(request);
+          result = await remote.moveEntries(request, signal);
         } catch (error) {
           if (isPartialBatchMove(error)) {
             await markMoveIntentConflict(database, intent);
           } else if (isDefinitiveMutationRejection(error)) {
             await rollBackMoveClaims(database, intent);
           }
+          if (error instanceof NetworkError)
+            throw new PendingMutationError(request.operationId);
           throw error;
         }
         for (const move of request.moves) {
@@ -3819,12 +4672,42 @@ export function createOfflineApi(
             move.destinationPath,
           );
         }
-        await refreshUpdatedLinkCaches(remote, database, vault, result);
-        await completeMoveIntent(database, intent, result);
-        return result;
+        await completeMoveIntent(database, intent, result, true);
+        return { intent, result };
       });
+      const completing = (async () => {
+        await refreshUpdatedLinkCaches(
+          remote,
+          database,
+          vault,
+          confirmed.result,
+          signal,
+          mutationGate,
+          confirmed.intent.operationId,
+        );
+        signal?.throwIfAborted();
+        await mutationGate.runExclusive(() =>
+          completeMoveIntent(database, confirmed.intent, confirmed.result),
+        );
+        onCacheUpdated?.();
+        return confirmed.result;
+      })();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const completed = await Promise.race([
+        completing.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 500);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      return (
+        completed ?? {
+          ...confirmed.result,
+          warnings: [...confirmed.result.warnings, "replica_refresh_pending"],
+        }
+      );
     },
     undoOperation: async (request, contentPath) => {
+      const signal = getRecoverySignal();
       await queue.flush();
       const localMove = await database.get(
         "moveIntents",
@@ -3859,12 +4742,13 @@ export function createOfflineApi(
           replayed: false,
           warnings: [],
         };
-      await reconcileMoveIntents(remote, database, vault, mutationGate);
+      await reconcileMoveIntents(remote, database, vault, mutationGate, signal);
       const reconciled = await reconcileUndoIntents(
         remote,
         database,
         vault,
         mutationGate,
+        signal,
       );
       const matching = reconciled.find(
         (result) => result.undoneOperationId === request.targetOperationId,
@@ -3872,39 +4756,100 @@ export function createOfflineApi(
       if (matching) return matching;
       await engine.resumeAfterMoveRecovery();
       await queue.flush();
-      return mutationGate.runExclusive(async () => {
+      await mutationGate.runExclusive(async () => {
         const protectedPaths = await protectedReplicaPaths(database);
         const paths =
           typeof contentPath === "string" ? [contentPath] : (contentPath ?? []);
         if (paths.some((path) => protectedPaths.has(path)))
           throw new Error("history_pending_edits");
-        await persistUndoIntent(database, request);
+        const movePaths = localMove
+          ? [
+              ...moveIntentMoves(localMove).flatMap((move) => [
+                move.sourcePath,
+                move.destinationPath,
+              ]),
+              ...localMove.mappings.flatMap((mapping) => [
+                mapping.sourcePath,
+                mapping.destinationPath,
+              ]),
+            ]
+          : undefined;
+        await persistUndoIntent(
+          database,
+          request,
+          contentPath !== undefined ? paths : movePaths,
+        );
+      });
+      let confirmed: OperationResult | undefined;
+      let partial: unknown;
+      const completing = (async () => {
         let result: OperationResult;
         try {
-          result = await remote.undoOperation(request);
+          result = await remote.undoOperation(request, undefined, signal);
         } catch (error) {
           if (isPartialBatchUndo(error)) {
-            try {
-              await refreshAfterPartialUndo(
-                remote,
-                database,
-                vault,
-                request.operationId,
-              );
-            } catch {
-              // Keep the intent so the authoritative refresh can be retried.
-            }
+            partial = error;
+            await refreshAfterPartialUndo(
+              remote,
+              database,
+              vault,
+              request.operationId,
+              signal,
+              mutationGate,
+            ).catch(() => undefined);
             throw error;
           }
-          if (isDefinitiveMutationRejection(error)) {
-            await deleteUndoIntent(database, request.operationId);
-          }
+          if (isDefinitiveMutationRejection(error))
+            await mutationGate.runExclusive(() =>
+              deleteUndoIntent(database, request.operationId),
+            );
+          if (
+            error instanceof NetworkError ||
+            (error instanceof ApiError && error.status >= 500)
+          )
+            throw new PendingMutationError(request.operationId);
           throw error;
         }
-        await applyUndoResult(remote, database, vault, result);
-        await deleteUndoIntent(database, request.operationId);
-        return result;
-      });
+        confirmed = result;
+        await mutationGate.runExclusive(() =>
+          persistUndoResultScope(database, result),
+        );
+        try {
+          await applyUndoResult(
+            remote,
+            database,
+            vault,
+            result,
+            signal,
+            mutationGate,
+          );
+          await mutationGate.runExclusive(() =>
+            deleteUndoIntent(database, request.operationId),
+          );
+          return result;
+        } catch {
+          return {
+            ...result,
+            warnings: [...result.warnings, "replica_refresh_pending"],
+          };
+        }
+      })();
+      void completing.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const completed = await Promise.race([
+        completing,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 500);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (completed) return completed;
+      if (partial) throw partial;
+      if (confirmed)
+        return {
+          ...confirmed,
+          warnings: [...confirmed.warnings, "replica_refresh_pending"],
+        };
+      throw new PendingMutationError(request.operationId);
     },
   };
   return offlineApi;
@@ -3941,9 +4886,11 @@ export function startAutomaticSync(
   engine: SyncEngine,
   isOnline = () => navigator.onLine,
   browserWindow: Window = window,
+  reconnect?: () => Promise<void>,
 ): () => void {
   let synchronizing: Promise<void> | null = null;
   let rerunRequested = false;
+  let wasOnline = isOnline();
   const canSynchronize = () => {
     const state = engine.state;
     return !(
@@ -3951,40 +4898,62 @@ export function startAutomaticSync(
       (state.status !== "offline" && state.status !== "syncing")
     );
   };
-  const synchronize = () => {
-    if (!canSynchronize()) return;
-    if (synchronizing) {
+  const synchronize = (restart?: () => Promise<void>) => {
+    if (!restart && !canSynchronize()) return;
+    if (synchronizing && !restart) {
       rerunRequested = true;
       return;
     }
-    const running = (async () => {
+    const running = Promise.resolve().then(async () => {
       let passes = 0;
       do {
         rerunRequested = false;
         passes += 1;
-        await engine.synchronize();
+        if (passes === 1 && restart) await restart();
+        else await engine.synchronize();
       } while (
+        synchronizing === running &&
         rerunRequested &&
         canSynchronize() &&
         passes < MAX_AUTOMATIC_SYNCHRONIZATION_PASSES
       );
-      rerunRequested = false;
-    })();
+      if (synchronizing === running) rerunRequested = false;
+    });
     synchronizing = running;
     const clear = () => {
       if (synchronizing === running) synchronizing = null;
     };
     void running.then(clear, clear);
   };
-  const handleOnline = () => synchronize();
+  const handleOffline = () => {
+    wasOnline = false;
+  };
+  const handleOnline = () => {
+    const reconnected = !wasOnline;
+    wasOnline = isOnline();
+    if (!wasOnline) return;
+    synchronize(
+      reconnected
+        ? (reconnect ??
+            (async () => {
+              await engine.interruptSynchronization();
+              await engine.synchronize();
+            }))
+        : undefined,
+    );
+  };
   const retryTimer = browserWindow.setInterval(() => {
     if (isOnline()) synchronize();
+    else wasOnline = false;
   }, 1_000);
   browserWindow.addEventListener("online", handleOnline);
+  browserWindow.addEventListener("offline", handleOffline);
 
   return () => {
     browserWindow.clearInterval(retryTimer);
     browserWindow.removeEventListener("online", handleOnline);
+    browserWindow.removeEventListener("offline", handleOffline);
+    synchronizing = null;
   };
 }
 
@@ -4093,14 +5062,21 @@ export function SyncProvider({
     let ownedEngine: SyncEngine | undefined;
     let ownedTransport: BrowserSyncTransport | undefined;
     let ownedQueue: DraftQueue | undefined;
+    let recoveryController = new AbortController();
     let releaseSession: (() => Promise<void>) | undefined;
     let unsubscribe: (() => void) | undefined;
     let detachAutomaticSync: (() => void) | undefined;
+    const syncControl =
+      typeof BroadcastChannel !== "undefined"
+        ? new BroadcastChannel("slate-sync-control")
+        : undefined;
     const mutationGate = createBrowserMutationGate();
     let closing: Promise<void> | undefined;
     const close = (): Promise<void> => {
       active = false;
+      recoveryController.abort();
       detachAutomaticSync?.();
+      syncControl?.close();
       unsubscribe?.();
       ownedTransport?.resumeBackgroundReads();
       const stopping = ownedEngine?.stop();
@@ -4161,8 +5137,17 @@ export function SyncProvider({
         },
       });
       ownedQueue = queue;
+      let publishedResults = "";
       unsubscribe = engine.subscribe((state) => {
         if (active) setSyncState(state);
+        const results = JSON.stringify([
+          state.uploadRequests,
+          state.serverRequests,
+        ]);
+        if (results !== publishedResults) {
+          publishedResults = results;
+          syncControl?.postMessage({ type: "results" });
+        }
       });
       const offlineApi = createOfflineApi(
         api,
@@ -4175,6 +5160,7 @@ export function SyncProvider({
         () => {
           if (active) setCacheVersion((version) => version + 1);
         },
+        () => recoveryController.signal,
       );
       await engine.initializeLocal();
       if (!active) {
@@ -4182,18 +5168,30 @@ export function SyncProvider({
       }
       await refreshStaleRecoveries();
       if (!active) return;
-      detachAutomaticSync = startAutomaticSync(engine);
       let backgroundSync: Promise<void> | null = null;
       const synchronize = (sendPending = true): Promise<void> => {
         if (!active) return Promise.reject(new Error("sync_stopped"));
         if (backgroundSync) return backgroundSync;
         setSynchronizing(true);
         const running = (async () => {
+          const signal = recoveryController.signal;
           await queue.flush();
           try {
-            await reconcileMoveIntents(api, database, vault, mutationGate);
+            await reconcileMoveIntents(
+              api,
+              database,
+              vault,
+              mutationGate,
+              signal,
+            );
             if (!active) return;
-            await reconcileUndoIntents(api, database, vault, mutationGate);
+            await reconcileUndoIntents(
+              api,
+              database,
+              vault,
+              mutationGate,
+              signal,
+            );
           } catch (error) {
             engine.markMoveRecoveryBlocked();
             throw error;
@@ -4223,6 +5221,44 @@ export function SyncProvider({
         void running.then(clear, clear);
         return running;
       };
+      let resetting: Promise<void> | undefined;
+      const retrySynchronization = async (notify = true): Promise<void> => {
+        if (!active) throw new Error("sync_stopped");
+        if (notify) syncControl?.postMessage({ type: "retry" });
+        if (!resetting) {
+          const previous = backgroundSync;
+          const interrupting = engine.interruptSynchronization();
+          recoveryController.abort();
+          resetting = (async () => {
+            await Promise.all([previous?.catch(() => undefined), interrupting]);
+            recoveryController = new AbortController();
+          })().finally(() => {
+            resetting = undefined;
+          });
+        }
+        await resetting;
+        return synchronize();
+      };
+      if (syncControl)
+        syncControl.onmessage = (event: MessageEvent<unknown>) => {
+          if (
+            !active ||
+            !event.data ||
+            typeof event.data !== "object" ||
+            !("type" in event.data)
+          )
+            return;
+          if (event.data.type === "retry")
+            void retrySynchronization(false).catch(() => undefined);
+          if (event.data.type === "results")
+            void engine.refreshOperationResults().catch(() => undefined);
+        };
+      detachAutomaticSync = startAutomaticSync(
+        engine,
+        () => navigator.onLine,
+        window,
+        retrySynchronization,
+      );
       const staleClaim = async (
         claimId: string,
         kind: MutationClaim["kind"],
@@ -4250,7 +5286,7 @@ export function SyncProvider({
         api: offlineApi,
         state: engine.state,
         draftStatus: null,
-        synchronize,
+        synchronize: retrySynchronization,
         withForegroundDownload: (operation) =>
           active
             ? transport.withForegroundDownload(operation)
@@ -4262,6 +5298,8 @@ export function SyncProvider({
             ? queue.enqueue(snapshot)
             : Promise.reject(new Error("sync_stopped")),
         flushDrafts: () => queue.flush(),
+        readRetainedUploadFiles: (operationId) =>
+          engine.readRetainedUploadFiles(operationId),
         readStorageOverview: () => engine.getStorageOverview(),
         eraseLocalData: navigator.locks ? eraseLocalData : undefined,
         discardStaleMutation: retireStaleClaim,
@@ -4287,29 +5325,49 @@ export function SyncProvider({
             ),
           );
           if (mode === "copy") {
-            const created = await offlineApi.createFile({
-              operationId,
-              actor: "user",
-              client: "slate-web",
-              path: destinationPath,
-              content,
-              authoredAt: claim.payload.authoredAt,
-            });
-            const file = await offlineApi.readFile(created.path);
-            if (file.kind !== "text" || file.content === undefined) {
-              throw new Error("stale_recovery_target_not_text");
-            }
-            await mutationGate.runExclusive(() =>
-              consumeMutationClaim(database, claim, {
-                retirePendingOperation: true,
+            const signal = recoveryController.signal;
+            const completing = (async () => {
+              const created = await api.createFile(
+                {
+                  operationId,
+                  actor: "user",
+                  client: "slate-web",
+                  path: destinationPath,
+                  content,
+                  authoredAt: claim.payload.authoredAt,
+                },
+                signal,
+              );
+              await mutationGate.runExclusive(() =>
+                advanceMutationEpoch(database),
+              );
+              const file = await offlineApi.readFile(created.path);
+              if (file.kind !== "text" || file.content === undefined) {
+                throw new Error("stale_recovery_target_not_text");
+              }
+              await mutationGate.runExclusive(() =>
+                consumeMutationClaim(database, claim, {
+                  retirePendingOperation: true,
+                }),
+              );
+              if (active) setCacheVersion((version) => version + 1);
+              await refreshStaleRecoveries();
+              return {
+                path: created.path,
+                content,
+                revision: file.revision,
+              };
+            })();
+            void completing.catch(() => undefined);
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const completed = await Promise.race([
+              completing,
+              new Promise<undefined>((resolve) => {
+                timer = setTimeout(() => resolve(undefined), 500);
               }),
-            );
-            await refreshStaleRecoveries();
-            return {
-              path: created.path,
-              content,
-              revision: file.revision,
-            };
+            ]).finally(() => clearTimeout(timer));
+            if (completed) return completed;
+            throw new PendingMutationError(operationId);
           }
           await mutationGate.runExclusive(() =>
             retireMatchingStaleSourceOperation(database, claim),

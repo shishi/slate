@@ -102,50 +102,118 @@ describe("startAutomaticSync", () => {
     expect(engine.state.status).toBe("synced");
   });
 
-  test("caps one automatic trigger at its initial pass plus one requested follow-up", async () => {
+  test.each([false, true])(
+    "caps one automatic trigger at its initial pass plus one requested follow-up with reconnect=%s",
+    async (withReconnect) => {
+      const attempts: string[] = [];
+      let engine!: SyncEngine;
+      engine = await engineWith({
+        listEntries: async () => [],
+        readEntry: async () => new Uint8Array(),
+        save: async (operation) => {
+          attempts.push(operation.operationId);
+          if (attempts.length <= 2) {
+            const next = attempts.length + 1;
+            await engine.enqueue({
+              operationId: `automatic-chain-${next}`,
+              path: `automatic-chain-${next}.md`,
+              baseRevision: `server-${next}`,
+              content: `literal ${next}`,
+            });
+            window.dispatchEvent(new Event("online"));
+          }
+          return {
+            status: "saved",
+            revision: `${operation.operationId}-saved`,
+          };
+        },
+      });
+      await engine.initialize();
+      await engine.enqueue({
+        operationId: "automatic-chain-1",
+        path: "automatic-chain-1.md",
+        baseRevision: "server-1",
+        content: "literal 1",
+      });
+      stopAutomaticSync = startAutomaticSync(
+        engine,
+        () => true,
+        window,
+        withReconnect
+          ? async () => {
+              await engine.interruptSynchronization();
+              await engine.synchronize();
+            }
+          : undefined,
+      );
+
+      window.dispatchEvent(new Event("online"));
+      await vi.waitFor(() => expect(attempts.length).toBeGreaterThanOrEqual(2));
+
+      await vi.waitFor(async () => {
+        expect(engine.state).toMatchObject({
+          status: "offline",
+          pendingCount: 1,
+        });
+        expect(await database?.getAll("pendingOperations")).toEqual([
+          expect.objectContaining({ operationId: "automatic-chain-3" }),
+        ]);
+      });
+
+      expect(attempts).toEqual(["automatic-chain-1", "automatic-chain-2"]);
+    },
+  );
+
+  test("interrupts a stalled automatic flight only after an offline to online transition", async () => {
+    const began = Promise.withResolvers<void>();
+    const stalled = Promise.withResolvers<import("./sync-engine").SaveResult>();
     const attempts: string[] = [];
-    let engine!: SyncEngine;
-    engine = await engineWith({
+    let online = true;
+    const engine = await engineWith({
       listEntries: async () => [],
       readEntry: async () => new Uint8Array(),
       save: async (operation) => {
         attempts.push(operation.operationId);
-        if (attempts.length <= 2) {
-          const next = attempts.length + 1;
-          await engine.enqueue({
-            operationId: `automatic-chain-${next}`,
-            path: `automatic-chain-${next}.md`,
-            baseRevision: `server-${next}`,
-            content: `literal ${next}`,
-          });
-          window.dispatchEvent(new Event("online"));
+        if (attempts.length === 1) {
+          began.resolve();
+          return stalled.promise;
         }
-        return { status: "saved", revision: `${operation.operationId}-saved` };
+        return { status: "saved", revision: "confirmed" };
       },
+      cancelPendingRequests: () =>
+        stalled.resolve({ status: "failed", kind: "network" }),
     });
     await engine.initialize();
     await engine.enqueue({
-      operationId: "automatic-chain-1",
-      path: "automatic-chain-1.md",
-      baseRevision: "server-1",
-      content: "literal 1",
+      operationId: "reconnected",
+      path: "note.md",
+      baseRevision: "base",
+      content: "retained",
     });
-    stopAutomaticSync = startAutomaticSync(engine, () => true, window);
-
-    window.dispatchEvent(new Event("online"));
-    await vi.waitFor(() => expect(attempts.length).toBeGreaterThanOrEqual(2));
-
-    await vi.waitFor(async () => {
-      expect(engine.state).toMatchObject({
-        status: "offline",
-        pendingCount: 1,
-      });
-      expect(await database?.getAll("pendingOperations")).toEqual([
-        expect.objectContaining({ operationId: "automatic-chain-3" }),
-      ]);
+    const reconnect = vi.fn(async () => {
+      await engine.interruptSynchronization();
+      await engine.synchronize();
     });
-
-    expect(attempts).toEqual(["automatic-chain-1", "automatic-chain-2"]);
+    stopAutomaticSync = startAutomaticSync(
+      engine,
+      () => online,
+      window,
+      reconnect,
+    );
+    try {
+      window.dispatchEvent(new Event("online"));
+      await began.promise;
+      online = false;
+      window.dispatchEvent(new Event("offline"));
+      online = true;
+      window.dispatchEvent(new Event("online"));
+      await vi.waitFor(() => expect(engine.state.pendingCount).toBe(0));
+      expect(attempts).toEqual(["reconnected", "reconnected"]);
+      expect(reconnect).toHaveBeenCalled();
+    } finally {
+      stalled.resolve({ status: "failed", kind: "network" });
+      await engine.stop();
+    }
   });
 
   test("does not retry save_error pending work on the interval", async () => {

@@ -166,7 +166,7 @@ for (const restoreAsCopy of [false, true]) {
     }
     await expect(
       page.getByText(
-        "復元できませんでした。編集内容は保持しています。接続と復元先を確認して再試行してください。",
+        "復元の結果を確認できていません。元の内容は端末に保持しています。同じ復元先で再試行して結果を確認できます。",
         { exact: true },
       ),
     ).toBeVisible();
@@ -252,14 +252,17 @@ test("deleted edits can be discarded offline after confirmation without changing
     page.getByRole("tab", { name: otherPath, exact: true }),
   ).toHaveAttribute("aria-selected", "true");
   await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
+  await expect(page.locator(".editor-toolbar strong")).toHaveText(path);
   await page.getByRole("button", { name: "編集", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  await expect(editor).toHaveText(original);
+  await expect(editor).toHaveAttribute("contenteditable", "true");
   await expect
     .poll(() =>
       page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
     )
     .toBe(true);
   await page.context().setOffline(true);
-  const editor = page.getByRole("textbox", { name: "本文エディター" });
   await editor.fill(local);
   await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
   expect(

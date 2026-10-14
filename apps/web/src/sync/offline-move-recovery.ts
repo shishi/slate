@@ -3,6 +3,7 @@ import { encodeEditableText } from "../../../../shared/text-codec";
 import type { BrowserApi } from "../app";
 import type { BrowserMutationGate } from "../storage/browser-mutation";
 import {
+  type LocalPendingOperationRecord,
   moveIntentMoves,
   type ReplicaRecord,
   type SlateDatabase,
@@ -25,8 +26,9 @@ export async function recoverOfflineMoves(
   publishTree: (
     tree: Awaited<ReturnType<BrowserApi["getTree"]>>,
   ) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<{ path: string }> {
-  return gate.runExclusive(async () => {
+  const snapshot = await gate.runExclusive(async () => {
     const intents = (await database.getAll("moveIntents"))
       .filter((intent) => intent.offline?.applied)
       .sort((left, right) => left.createdAt - right.createdAt);
@@ -55,7 +57,7 @@ export async function recoverOfflineMoves(
         )
       )
         throw new Error("invalid_vault_path");
-      const tree = await remote.getTree();
+      const tree = await remote.getTree(undefined, signal);
       if (
         tree.entries.some(
           (entry) => entry.path.toLowerCase() === destinationPath.toLowerCase(),
@@ -180,14 +182,21 @@ export async function recoverOfflineMoves(
           ) ?? [],
       ),
     );
-    const pending = (await database.getAll("pendingOperations")).filter(
-      (operation) =>
-        dependencyIds.has(operation.operationId) ||
-        (
-          operation.trash?.items.map((item) => item.path) ??
-          operation.upload?.files?.map((file) => file.path) ?? [operation.path]
-        ).some(touched),
-    );
+    const pending = (await database.getAll("pendingOperations"))
+      .filter(
+        (operation): operation is LocalPendingOperationRecord =>
+          !operation.serverRequest,
+      )
+      .filter(
+        (operation) =>
+          dependencyIds.has(operation.operationId) ||
+          (
+            operation.trash?.items.map((item) => item.path) ??
+            operation.upload?.files?.map((file) => file.path) ?? [
+              operation.path,
+            ]
+          ).some(touched),
+      );
     const newPending = pending.filter(
       (operation) =>
         !recovery.pendingOperationIds.includes(operation.operationId),
@@ -280,29 +289,47 @@ export async function recoverOfflineMoves(
     recovery.entries = [...entries.values()];
     owner.offline.recovery = recovery;
     await database.put("moveIntents", owner);
-    for (const [index, entry] of recovery.entries.entries()) {
-      const audit = {
-        operationId: `${recovery.operationId}:${index}`,
-        actor: owner.actor,
-        client: owner.client,
-      };
-      if (entry.entryType === "directory")
-        await remote.createDirectory({ ...audit, path: entry.path });
-      else if (entry.entryType === "file") {
-        if (!remote.uploadFile || !entry.content)
-          throw new Error("upload_unavailable");
-        await remote.uploadFile({
+    return {
+      owner,
+      recovery,
+      metadata,
+      touched,
+      pending,
+      drafts,
+      conflicts,
+      replicas,
+      dependencyIds,
+    };
+  });
+  const { owner, recovery, metadata, touched, dependencyIds } = snapshot;
+  for (const [index, entry] of recovery.entries.entries()) {
+    signal?.throwIfAborted();
+    const audit = {
+      operationId: `${recovery.operationId}:${index}`,
+      actor: owner.actor,
+      client: owner.client,
+    };
+    if (entry.entryType === "directory")
+      await remote.createDirectory({ ...audit, path: entry.path }, signal);
+    else if (entry.entryType === "file") {
+      if (!remote.uploadFile || !entry.content)
+        throw new Error("upload_unavailable");
+      await remote.uploadFile(
+        {
           ...audit,
           path: entry.path,
           exactPath: "true",
           content: new Blob([entry.content.slice().buffer]),
-        });
-      } else {
-        let binary = "";
-        const raw = entry.content ?? new Uint8Array();
-        for (let offset = 0; offset < raw.length; offset += 8192)
-          binary += String.fromCharCode(...raw.subarray(offset, offset + 8192));
-        await remote.duplicateEntry({
+        },
+        signal,
+      );
+    } else {
+      let binary = "";
+      const raw = entry.content ?? new Uint8Array();
+      for (let offset = 0; offset < raw.length; offset += 8192)
+        binary += String.fromCharCode(...raw.subarray(offset, offset + 8192));
+      await remote.duplicateEntry(
+        {
           ...audit,
           sourcePath: owner.sourcePath,
           destinationPath: entry.path,
@@ -314,10 +341,48 @@ export async function recoverOfflineMoves(
               targetBase64: btoa(binary),
             },
           ],
-        });
-      }
+        },
+        signal,
+      );
     }
-    const tree = await remote.getTree();
+  }
+  const tree = await remote.getTree(undefined, signal);
+  return gate.runExclusive(async () => {
+    signal?.throwIfAborted();
+    const currentPending = (await database.getAll("pendingOperations"))
+      .filter(
+        (operation): operation is LocalPendingOperationRecord =>
+          !operation.serverRequest,
+      )
+      .filter(
+        (operation) =>
+          dependencyIds.has(operation.operationId) ||
+          (
+            operation.trash?.items.map((item) => item.path) ??
+            operation.upload?.files?.map((file) => file.path) ?? [
+              operation.path,
+            ]
+          ).some(touched),
+      );
+    const currentDrafts = (await database.getAll("drafts")).filter((draft) =>
+      touched(draft.path),
+    );
+    const currentConflicts = (await database.getAll("conflicts")).filter(
+      (conflict) => touched(conflict.path),
+    );
+    const currentReplicas = (await database.getAll("replica")).filter(
+      (replica) => touched(replica.path),
+    );
+    if (
+      JSON.stringify(currentPending) !== JSON.stringify(snapshot.pending) ||
+      JSON.stringify(currentDrafts) !== JSON.stringify(snapshot.drafts) ||
+      JSON.stringify(currentConflicts) !== JSON.stringify(snapshot.conflicts) ||
+      JSON.stringify(currentReplicas) !==
+        JSON.stringify(
+          snapshot.replicas.filter((replica) => touched(replica.path)),
+        )
+    )
+      throw new Error("move_recovery_changed");
     await publishTree(tree);
     for (const path of recovery.replicaPaths)
       if (metadata.get(path)?.entryType === "file") await vault.remove(path);
@@ -367,7 +432,8 @@ export async function recoverOfflineMoves(
     for (const record of await transaction.objectStore("settings").getAll()) {
       if (
         !record.key.startsWith("mutationClaim:") ||
-        typeof record.value !== "object"
+        typeof record.value !== "object" ||
+        !("kind" in record.value)
       )
         continue;
       if (
@@ -376,7 +442,7 @@ export async function recoverOfflineMoves(
       )
         continue;
       await transaction.objectStore("settings").put({
-        ...record,
+        key: `mutationClaim:${record.key.slice("mutationClaim:".length)}`,
         value: {
           ...record.value,
           moveIntentId: undefined,

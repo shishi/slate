@@ -1282,6 +1282,33 @@ test("keeps a pending cursor attachment valid when text is inserted at the same 
   );
 });
 
+test("does not insert a delayed attachment after the same view loses editing ownership", async () => {
+  const upload = Promise.withResolvers<string>();
+  const props = {
+    documentKey: "note-session",
+    language: "markdown" as const,
+    onAttachFiles: vi.fn(() => upload.promise),
+    onBlur: vi.fn(),
+    onChange: vi.fn(),
+    value: "before",
+  };
+  const rendered = render(<SourceEditor {...props} readOnly={false} />);
+  const editor = screen.getByRole("textbox", { name: "本文エディター" });
+  const view = EditorView.findFromDOM(editor);
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+    target: { files: [new File(["pending"], "pending.txt")] },
+  });
+  await waitFor(() => expect(props.onAttachFiles).toHaveBeenCalled());
+  rendered.rerender(<SourceEditor {...props} readOnly />);
+  await waitFor(() => expect(view.state.readOnly).toBe(true));
+  upload.resolve("[pending](pending.txt)");
+  await upload.promise;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(view.state.doc.toString()).toBe("before");
+  expect(props.onChange).not.toHaveBeenCalled();
+});
+
 test("preserves text typed over a pending attachment selection", async () => {
   const upload = Promise.withResolvers<string>();
   render(

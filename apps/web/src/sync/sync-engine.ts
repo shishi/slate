@@ -8,12 +8,15 @@ import {
   normalizeNewlines,
 } from "../../../../shared/frontmatter";
 import { hasMarkdownExtension } from "../../../../shared/markdown-path";
+import { mediaKind } from "../../../../shared/media-kind";
 import {
+  decodeEditableText,
   encodeEditableText,
   type TextFormat,
 } from "../../../../shared/text-codec";
 import { mergeText } from "../../../../shared/text-merge";
 import { ApiError, NetworkError } from "../api/client";
+import type { OperationResult } from "../api/generated";
 import { DOCUMENT_EDIT_LOCK_PREFIX } from "../features/workspace/document-ownership";
 import {
   type BrowserMutationGate,
@@ -22,15 +25,19 @@ import {
   isSameTrash,
   isSameUpload,
   MutationPathError,
+  pendingUploadBlocksPath,
   readMutationClaim,
   registerPendingMutationClaim,
 } from "../storage/browser-mutation";
 import type {
   ConflictRecord,
+  LocalPendingOperationRecord,
   MoveIntentRecord,
   MutationClaim,
+  OfflineUploadConfirmation,
   PendingOperationRecord,
   ReplicaRecord,
+  ServerPendingOperationRecord,
   SlateDatabase,
   SyncOperationReceipt,
 } from "../storage/database";
@@ -56,21 +63,25 @@ export type RemoteEntry = {
 };
 
 export type SyncOperation = PendingOperationRecord;
-export type EnqueueOperation = Omit<
-  SyncOperation,
+type LocalEnqueueOperation = Omit<
+  LocalPendingOperationRecord,
   "operationId" | "createdAt"
-> & {
-  operationId?: string;
-  createdAt?: number;
-};
+> & { operationId?: string; createdAt?: number };
+type ServerEnqueueOperation = Omit<
+  ServerPendingOperationRecord,
+  "operationId" | "createdAt"
+> & { operationId?: string; createdAt?: number };
+export type EnqueueOperation = LocalEnqueueOperation | ServerEnqueueOperation;
 
 export type SaveResult =
+  | { status: "server_saved"; result: OperationResult }
   | {
       status: "saved";
       revision: string;
       content?: string;
       updatedAt?: string;
       merged?: boolean;
+      result?: OperationResult;
       uploadedEntries?: Array<{ path: string; revision: string }>;
     }
   | {
@@ -96,6 +107,12 @@ export type SaveResult =
         serverTextFormat?: TextFormat;
       }>;
     }
+  | {
+      status: "server_rejected";
+      statusCode: number;
+      code: string;
+      partial?: true;
+    }
   | { status: "trash_rejected" }
   | { status: "copy_rejected" }
   | { status: "failed"; kind: "network" | "server" | "protocol" }
@@ -111,6 +128,7 @@ export type SaveResult =
     };
 
 export type OperationSynchronizationOutcome =
+  | { status: "server_saved"; operationId: string; result: OperationResult }
   | {
       status: "saved";
       operationId: string;
@@ -119,12 +137,15 @@ export type OperationSynchronizationOutcome =
       content?: string;
       contentDigest?: string;
       merged?: boolean;
+      result?: OperationResult;
+      offlineUpload?: OfflineUploadConfirmation;
     }
   | { status: "conflict"; operationId: string }
   | {
       status: "retryable";
       operationId: string;
       kind: "network" | "server" | "protocol" | "transport" | "deferred";
+      rejection?: { status: number; code: string };
     }
   | { status: "pending"; operationId: string };
 
@@ -139,12 +160,30 @@ type TransientOperationOutcome = {
 };
 
 export interface SyncTransport {
+  cancelPendingRequests?(): void;
   listEntries(): Promise<RemoteEntry[]>;
   readEntry(entry: RemoteEntry): Promise<string | Uint8Array>;
   save(operation: SyncOperation): Promise<SaveResult>;
 }
 
 export type SyncState = {
+  serverRequests?: Array<{
+    operationId: string;
+    kind: NonNullable<PendingOperationRecord["serverRequest"]>["kind"];
+    createdAt: number;
+    paths: string[];
+    status: "pending" | "saved" | "rejected" | "partial";
+    result?: OperationResult;
+    code?: string;
+  }>;
+  uploadRequests?: Array<{
+    operationId: string;
+    paths: string[];
+    pending: boolean;
+    attachment?: true;
+    kind?: OperationResult["kind"];
+    rejection?: { code: string; partial?: true };
+  }>;
   pendingMove?: MoveIntentRecord;
   confirmedMove?: MoveIntentRecord;
   rejectedMove?: MoveIntentRecord;
@@ -158,6 +197,7 @@ export type SyncState = {
   confirmedTrash?: { operationId: string; paths: string[]; batch: boolean };
   rejectedTrash?: { operationId: string; paths: string[] };
   confirmedUploadBatch?: {
+    reused?: true;
     operationId: string;
     paths: string[];
     copy?: "single" | "batch";
@@ -212,7 +252,10 @@ const MAX_REPLICA_REFRESH_RETRIES = 2;
 let synchronizationFallbackTail: Promise<void> = Promise.resolve();
 
 type SynchronizationGate = {
-  runExclusive<T>(operation: () => Promise<T>): Promise<T>;
+  runExclusive<T>(
+    operation: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T>;
 };
 
 function availableLockManager(): LockManager | undefined {
@@ -224,10 +267,10 @@ function createSynchronizationGate(
 ): SynchronizationGate {
   if (lockManager) {
     return {
-      runExclusive: (operation) =>
+      runExclusive: (operation, signal) =>
         lockManager.request(
           synchronizationLockName,
-          { mode: "exclusive" },
+          { mode: "exclusive", signal },
           operation,
         ),
     };
@@ -306,7 +349,7 @@ export function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
 }
 
 function creationReplica(
-  operation: SyncOperation,
+  operation: LocalPendingOperationRecord,
   file?: NonNullable<NonNullable<SyncOperation["upload"]>["files"]>[number],
 ): ReplicaRecord {
   const textFormat =
@@ -356,6 +399,7 @@ function creationReplica(
 }
 
 function creationReplicas(operation: SyncOperation): ReplicaRecord[] {
+  if (operation.upload?.request || operation.serverRequest) return [];
   const upload = operation.upload;
   return upload?.files
     ? upload.files.map((file) =>
@@ -374,6 +418,7 @@ function operationContentFiles(
   operation: SyncOperation,
   content = operation.resolvedContent ?? operation.content,
 ) {
+  if (operation.upload?.request || operation.serverRequest) return [];
   if (operation.trash)
     return operation.trash.items
       .filter((item) => item.replica.entryType === "file")
@@ -415,9 +460,34 @@ function operationOutcomeKey(
 function parseOperationReceipt(
   value: unknown,
 ): SyncOperationReceipt | undefined {
-  if (typeof value !== "string") return undefined;
   try {
-    const receipt: unknown = JSON.parse(value);
+    const receipt: unknown =
+      typeof value === "string" ? JSON.parse(value) : value;
+    if (
+      receipt &&
+      typeof receipt === "object" &&
+      "operationId" in receipt &&
+      typeof receipt.operationId === "string" &&
+      (("serverRequest" in receipt && receipt.serverRequest) ||
+        ("retainedUpload" in receipt && receipt.retainedUpload))
+    ) {
+      const result = "result" in receipt ? receipt.result : undefined;
+      const rejection = "rejection" in receipt ? receipt.rejection : undefined;
+      if (
+        (result &&
+          typeof result === "object" &&
+          "operationId" in result &&
+          result.operationId === receipt.operationId) ||
+        (rejection &&
+          typeof rejection === "object" &&
+          "status" in rejection &&
+          typeof rejection.status === "number" &&
+          "code" in rejection &&
+          typeof rejection.code === "string")
+      )
+        return receipt as SyncOperationReceipt;
+      return undefined;
+    }
     if (
       !receipt ||
       typeof receipt !== "object" ||
@@ -448,6 +518,26 @@ function parseOperationReceipt(
       revision: receipt.revision,
       ...(operationFingerprint ? { operationFingerprint } : {}),
       ...(contentDigest ? { contentDigest } : {}),
+      ...("offlineUpload" in receipt &&
+      receipt.offlineUpload &&
+      typeof receipt.offlineUpload === "object" &&
+      "request" in receipt.offlineUpload &&
+      "mediaType" in receipt.offlineUpload
+        ? { offlineUpload: receipt.offlineUpload as OfflineUploadConfirmation }
+        : {}),
+      ...("createdAt" in receipt && typeof receipt.createdAt === "number"
+        ? { createdAt: receipt.createdAt }
+        : {}),
+      ...("attachment" in receipt && receipt.attachment === true
+        ? { attachment: true as const }
+        : {}),
+      ...("result" in receipt &&
+      receipt.result &&
+      typeof receipt.result === "object" &&
+      "operationId" in receipt.result &&
+      receipt.result.operationId === receipt.operationId
+        ? { result: receipt.result as OperationResult }
+        : {}),
       ...("merged" in receipt && receipt.merged === true
         ? { merged: true }
         : {}),
@@ -489,9 +579,12 @@ function isSameOperationIdentity(
       left.content === right.content &&
       left.authoredAt === right.authoredAt &&
       left.createFile?.actor === right.createFile?.actor &&
+      left.createFile?.contentOmitted === right.createFile?.contentOmitted &&
       left.createFile?.client === right.createFile?.client &&
       left.createDirectory?.actor === right.createDirectory?.actor &&
       left.createDirectory?.client === right.createDirectory?.client &&
+      JSON.stringify(left.serverRequest) ===
+        JSON.stringify(right.serverRequest) &&
       isSameUpload(left.upload, right.upload) &&
       isSameTrash(left.trash, right.trash) &&
       (left.autoMerge === true) === (right.autoMerge === true) &&
@@ -516,6 +609,16 @@ function isConflictForOperation(
 async function operationIdentityFingerprint(
   operation: PendingOperationRecord,
 ): Promise<string> {
+  if (operation.serverRequest)
+    return sha256Digest(
+      encoder.encode(
+        JSON.stringify([
+          operation.operationId,
+          operation.createdAt,
+          operation.serverRequest,
+        ]),
+      ),
+    );
   const serialized = JSON.stringify([
     "slate-content-operation-v1",
     ["operationId", "string", operation.operationId],
@@ -551,6 +654,7 @@ async function operationIdentityFingerprint(
             "createFile",
             operation.createFile.actor,
             operation.createFile.client,
+            ...(operation.createFile.contentOmitted ? [true] : []),
           ],
         ]
       : []),
@@ -569,6 +673,11 @@ async function operationIdentityFingerprint(
             "upload",
             operation.upload.actor,
             operation.upload.client,
+            ...(operation.upload.request ? [operation.upload.request] : []),
+            ...(operation.upload.offlineRequest
+              ? [["offlineRequest", operation.upload.offlineRequest]]
+              : []),
+            ...(operation.upload.attachment ? ["attachment"] : []),
             operation.upload.mediaType,
             await sha256Digest(operation.upload.content),
             ...(operation.upload.textFormat
@@ -606,7 +715,11 @@ async function isReceiptForOperation(
 ): Promise<boolean> {
   return (
     receipt.operationId === operation.operationId &&
-    receipt.path === operation.path &&
+    (operation.serverRequest
+      ? Boolean(receipt.serverRequest)
+      : receipt.retainedUpload
+        ? receipt.retainedUpload.path === operation.path
+        : receipt.path === operation.path) &&
     receipt.operationFingerprint !== undefined &&
     receipt.operationFingerprint ===
       (await operationIdentityFingerprint(operation))
@@ -626,9 +739,15 @@ export class SyncEngine {
   #synchronizing: Promise<void> | null = null;
   #refreshing: Promise<void> | null = null;
   #synchronizationRequested = false;
+  #interrupting = false;
+  #synchronizationController = new AbortController();
+  #recoveries = new Map<
+    AbortController,
+    Promise<{ path: string; content: string; revision: string }>
+  >();
   #stopped = false;
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
-  #editingOperation: PendingOperationRecord | null = null;
+  #editingOperation: LocalPendingOperationRecord | null = null;
   #lastEnqueuedAt = 0;
   #state: SyncState = {
     status: "idle",
@@ -698,6 +817,118 @@ export class SyncEngine {
     this.#listeners.add(listener);
     listener(this.state);
     return () => this.#listeners.delete(listener);
+  }
+
+  async #publishUploadRequests(): Promise<void> {
+    const operations = await this.#database.getAll("pendingOperations");
+    const pending = operations.filter(
+      (operation): operation is LocalPendingOperationRecord =>
+        !operation.serverRequest && Boolean(operation.upload?.request),
+    );
+    const receipts = (await this.#database.getAll("settings"))
+      .filter((entry) => entry.key.startsWith("syncOperationOutcome:"))
+      .flatMap((entry) => {
+        const receipt = parseOperationReceipt(entry.value);
+        return receipt?.result || receipt?.rejection ? [receipt] : [];
+      });
+    const serverPending = operations.filter(
+      (operation) => operation.serverRequest,
+    );
+    this.#update({
+      serverRequests: [
+        ...serverPending.flatMap((operation) =>
+          operation.serverRequest
+            ? [
+                {
+                  operationId: operation.operationId,
+                  kind: operation.serverRequest.kind,
+                  createdAt: operation.createdAt,
+                  paths: operation.serverRequest.paths,
+                  status: "pending" as const,
+                },
+              ]
+            : [],
+        ),
+        ...receipts.flatMap((receipt) =>
+          receipt.serverRequest
+            ? [
+                {
+                  operationId: receipt.operationId,
+                  kind: receipt.serverRequest.kind,
+                  createdAt: receipt.createdAt,
+                  paths: receipt.serverRequest.paths,
+                  ...(receipt.result ? { result: receipt.result } : {}),
+                  status: receipt.partial
+                    ? ("partial" as const)
+                    : receipt.rejection
+                      ? ("rejected" as const)
+                      : ("saved" as const),
+                  ...(receipt.rejection
+                    ? { code: receipt.rejection.code }
+                    : {}),
+                },
+              ]
+            : [],
+        ),
+      ],
+      uploadRequests: [
+        ...pending.map((operation) => ({
+          operationId: operation.operationId,
+          paths: operation.upload?.files?.map((file) => file.path) ?? [
+            operation.path,
+          ],
+          pending: true,
+          ...(operation.upload?.attachment
+            ? { attachment: true as const }
+            : {}),
+          kind: operation.upload?.request?.kind,
+        })),
+        ...receipts
+          .filter((receipt) => !receipt.serverRequest)
+          .map((receipt) => ({
+            operationId: receipt.operationId,
+            paths: receipt.retainedUpload
+              ? (receipt.retainedUpload.upload?.files?.map(
+                  (file) => file.path,
+                ) ?? [receipt.retainedUpload.path])
+              : (receipt.result?.uploadedEntries?.map((file) => file.path) ?? [
+                  receipt.result?.path ?? receipt.path,
+                ]),
+            pending: false,
+            ...(receipt.rejection
+              ? {
+                  rejection: {
+                    code: receipt.rejection.code,
+                    ...(receipt.partial ? { partial: true as const } : {}),
+                  },
+                }
+              : {}),
+            ...(receipt.attachment ? { attachment: true as const } : {}),
+            kind: receipt.result?.kind,
+          })),
+      ],
+    });
+  }
+
+  async readRetainedUploadFiles(
+    operationId: string,
+  ): Promise<Array<{ path: string; content: Uint8Array }>> {
+    const record = await this.#database.get(
+      "settings",
+      operationOutcomeKey(operationId),
+    );
+    const receipt = parseOperationReceipt(record?.value);
+    const operation = receipt?.retainedUpload;
+    if (!operation?.upload) throw new Error("upload_recovery_unavailable");
+    return (
+      operation.upload.files ?? [
+        { path: operation.path, content: operation.upload.content },
+      ]
+    ).map((file) => ({ path: file.path, content: file.content.slice() }));
+  }
+
+  refreshOperationResults(): Promise<void> {
+    return this.#publishUploadRequests();
   }
 
   async initialize(): Promise<void> {
@@ -799,10 +1030,11 @@ export class SyncEngine {
       status: conflicts.length > 0 ? "conflict" : "idle",
     });
     await this.#mutationGate.runExclusive(() => this.#recoverDrafts([]));
+    await this.#publishUploadRequests();
   }
 
   refresh(): Promise<void> {
-    if (this.#stopped) return Promise.resolve();
+    if (this.#stopped || this.#interrupting) return Promise.resolve();
     if (this.#refreshing) return this.#refreshing;
     const running = this.#refreshReplica();
     this.#refreshing = running;
@@ -828,14 +1060,24 @@ export class SyncEngine {
       );
       const fetched = await this.#initialReplica(
         new Set([
-          ...pending.flatMap(
-            (operation) =>
-              operation.trash?.items.map((item) => item.path) ??
-              operation.upload?.files?.map((file) => file.path) ?? [
-                operation.path,
-              ],
-          ),
-          ...conflicts.map((conflict) => conflict.path),
+          ...pending
+            .filter(
+              (operation): operation is LocalPendingOperationRecord =>
+                !operation.upload?.request && !operation.serverRequest,
+            )
+            .flatMap(
+              (operation) =>
+                operation.trash?.items.map((item) => item.path) ??
+                operation.upload?.files?.map((file) => file.path) ?? [
+                  operation.path,
+                ],
+            ),
+          ...conflicts
+            .filter(
+              (conflict) =>
+                !conflict.upload?.request && !conflict.serverRequest,
+            )
+            .map((conflict) => conflict.path),
           ...(roots.length
             ? (await this.#database.getAll("replica"))
                 .filter((entry) =>
@@ -857,7 +1099,11 @@ export class SyncEngine {
         ]),
       );
       if (fetched === null) {
-        if (retries < MAX_REPLICA_REFRESH_RETRIES && !this.#stopped)
+        if (
+          retries < MAX_REPLICA_REFRESH_RETRIES &&
+          !this.#stopped &&
+          !this.#interrupting
+        )
           return this.#refreshReplica(retries + 1);
         throw new Error("replica_changed_during_refresh");
       }
@@ -891,6 +1137,13 @@ export class SyncEngine {
     );
   }
 
+  async enqueue(
+    input: LocalEnqueueOperation,
+  ): Promise<LocalPendingOperationRecord>;
+  async enqueue(
+    input: ServerEnqueueOperation,
+  ): Promise<ServerPendingOperationRecord>;
+  async enqueue(input: EnqueueOperation): Promise<SyncOperation>;
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
     if (this.#stopped) throw new Error("sync_stopped");
     const editing = this.#editingOperation;
@@ -904,6 +1157,98 @@ export class SyncEngine {
         ...pending.map((operation) => operation.createdAt + 1),
       );
     this.#lastEnqueuedAt = Math.max(this.#lastEnqueuedAt, createdAt);
+    if (input.upload?.request || input.serverRequest) {
+      return this.#mutationGate.runExclusive(async () => {
+        if (this.#stopped) throw new Error("sync_stopped");
+        const current = await this.#database.get(
+          "pendingOperations",
+          operationId,
+        );
+        const receipt = parseOperationReceipt(
+          (
+            await this.#database.get(
+              "settings",
+              operationOutcomeKey(operationId),
+            )
+          )?.value,
+        );
+        const acceptedAt =
+          receipt?.retainedUpload?.createdAt ??
+          (receipt && "createdAt" in receipt ? receipt.createdAt : undefined);
+        const operation: SyncOperation = {
+          ...input,
+          operationId,
+          createdAt: current?.createdAt ?? acceptedAt ?? createdAt,
+        };
+        if (receipt) {
+          if (!(await isReceiptForOperation(receipt, operation)))
+            throw new Error("operation_id_reused");
+          return operation;
+        }
+        if (operation.serverRequest && !current) {
+          const otherPending = (
+            await this.#database.getAll("pendingOperations")
+          ).filter((entry) => entry.operationId !== operationId);
+          const protectedPaths = [
+            ...(await this.#database.getAll("drafts")).map(
+              (draft) => draft.path,
+            ),
+            ...(await this.#database.getAll("conflicts")).map(
+              (conflict) => conflict.path,
+            ),
+            ...otherPending.flatMap((entry) =>
+              entry.serverRequest
+                ? entry.serverRequest.paths
+                : entry.upload?.request
+                  ? []
+                  : (entry.upload?.files?.map((file) => file.path) ?? [
+                      entry.path,
+                    ]),
+            ),
+            ...(await this.#database.getAll("moveIntents")).flatMap((intent) =>
+              intent.mappings.flatMap((mapping) => [
+                mapping.sourcePath,
+                mapping.destinationPath,
+              ]),
+            ),
+          ];
+          const trashId =
+            "trashId" in operation.serverRequest.request
+              ? operation.serverRequest.request.trashId
+              : undefined;
+          if (
+            trashId &&
+            otherPending.some(
+              (entry) =>
+                entry.serverRequest &&
+                "trashId" in entry.serverRequest.request &&
+                entry.serverRequest.request.trashId === trashId,
+            )
+          )
+            throw new Error("history_pending_edits");
+          if (
+            operation.serverRequest.paths.some((root) =>
+              protectedPaths.some(
+                (path) =>
+                  path === root ||
+                  path.startsWith(`${root}/`) ||
+                  root.startsWith(`${path}/`),
+              ),
+            )
+          )
+            throw new Error("history_pending_edits");
+        }
+        if (current && !isSameOperationIdentity(operation, current))
+          throw new Error("operation_id_reused");
+        if (!current) await this.#database.put("pendingOperations", operation);
+        this.#update({
+          pendingCount: await this.#database.count("pendingOperations"),
+          status: "offline",
+        });
+        await this.#publishUploadRequests();
+        return current ?? operation;
+      });
+    }
     const registered = await registerPendingMutationClaim(this.#database, {
       operationId,
       path: input.path,
@@ -988,8 +1333,36 @@ export class SyncEngine {
         if (replica?.revision.startsWith("local-create:"))
           operation.baseRevision = replica.revision;
       }
+      if (
+        operation.createFile ||
+        operation.createDirectory ||
+        operation.upload
+      ) {
+        const pending = await this.#database.getAll("pendingOperations");
+        if (
+          pending.some(
+            (entry) =>
+              entry.serverRequest &&
+              entry.operationId !== operation.operationId &&
+              pendingUploadBlocksPath(entry, operation.path),
+          )
+        ) {
+          await consumeMutationClaim(this.#database, claim);
+          throw new Error("history_pending_edits");
+        }
+      }
       if (operation.trash) {
         const pending = await this.#database.getAll("pendingOperations");
+        if (
+          operation.trash.items.some((item) =>
+            pending.some((other) =>
+              pendingUploadBlocksPath(other, item.path, item.replica.entryType),
+            ),
+          )
+        ) {
+          await consumeMutationClaim(this.#database, claim);
+          throw new Error("trash_blocked_by_unsynced_work");
+        }
         const moved = (await this.#database.getAll("moveIntents"))
           .filter((intent) => intent.offline?.applied)
           .sort((left, right) => left.createdAt - right.createdAt);
@@ -1050,18 +1423,23 @@ export class SyncEngine {
           }
         }
         const work = [
-          ...pending.flatMap(
-            (entry) =>
-              entry.trash?.items.map((item) => item.path) ??
-              (
-                entry.upload?.files?.map((file) => file.path) ?? [entry.path]
-              ).filter(
-                (path) =>
-                  !operation.trash?.items.some(
-                    (item) => item.path === path && item.pendingOperationId,
-                  ),
-              ),
-          ),
+          ...pending
+            .filter(
+              (operation): operation is LocalPendingOperationRecord =>
+                !operation.upload?.request && !operation.serverRequest,
+            )
+            .flatMap(
+              (entry) =>
+                entry.trash?.items.map((item) => item.path) ??
+                (
+                  entry.upload?.files?.map((file) => file.path) ?? [entry.path]
+                ).filter(
+                  (path) =>
+                    !operation.trash?.items.some(
+                      (item) => item.path === path && item.pendingOperationId,
+                    ),
+                ),
+            ),
           ...(await this.#database.getAll("drafts")).map((entry) => entry.path),
           ...(await this.#database.getAll("conflicts")).map(
             (entry) => entry.path,
@@ -1176,9 +1554,13 @@ export class SyncEngine {
     this.#synchronizationRequested = true;
     if (this.#synchronizing) return this.#synchronizing;
     this.#operationOutcomes.clear();
-    const running = this.#synchronizationGate.runExclusive(() =>
-      this.#drainSynchronizationRequests(),
-    );
+    this.#synchronizationController = new AbortController();
+    const signal = this.#synchronizationController.signal;
+    const running = this.#synchronizationGate
+      .runExclusive(() => this.#drainSynchronizationRequests(), signal)
+      .catch((error) => {
+        if (!signal.aborted) throw error;
+      });
     this.#synchronizing = running;
     void running.then(
       () => {
@@ -1191,11 +1573,30 @@ export class SyncEngine {
     return running;
   }
 
+  async interruptSynchronization(): Promise<void> {
+    this.#interrupting = true;
+    this.#synchronizationController.abort();
+    for (const controller of this.#recoveries.keys()) controller.abort();
+    this.#synchronizationRequested = false;
+    this.#transport.cancelPendingRequests?.();
+    try {
+      await this.#synchronizing;
+      await this.#refreshing;
+      await Promise.allSettled(this.#recoveries.values());
+    } finally {
+      this.#interrupting = false;
+    }
+  }
+
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#synchronizationController.abort();
+    for (const controller of this.#recoveries.keys()) controller.abort();
+    this.#transport.cancelPendingRequests?.();
     this.#synchronizationRequested = false;
     await this.#synchronizing;
     await this.#refreshing;
+    await Promise.allSettled(this.#recoveries.values());
   }
 
   async operationOutcome(
@@ -1227,19 +1628,43 @@ export class SyncEngine {
       saved?.operationId === operationId &&
       (!identity || (await isReceiptForOperation(saved, identity)))
     ) {
-      return {
-        outcome: {
-          status: "saved",
-          operationId: saved.operationId,
-          path: saved.path,
-          revision: saved.revision,
-          ...(saved.merged === true ? { merged: true } : {}),
-          ...(saved.contentDigest
-            ? { contentDigest: saved.contentDigest }
-            : {}),
-        },
-        pending,
-      };
+      if (saved.rejection)
+        return {
+          outcome: {
+            status: "retryable",
+            operationId,
+            kind: "server",
+            rejection: saved.rejection,
+          },
+          pending,
+        };
+      if (saved.serverRequest && saved.result)
+        return {
+          outcome: {
+            status: "server_saved",
+            operationId,
+            result: saved.result,
+          },
+          pending,
+        };
+      if (!saved.serverRequest && !saved.retainedUpload)
+        return {
+          outcome: {
+            status: "saved",
+            operationId: saved.operationId,
+            path: saved.path,
+            revision: saved.revision,
+            ...(saved.result ? { result: saved.result } : {}),
+            ...(saved.offlineUpload
+              ? { offlineUpload: saved.offlineUpload }
+              : {}),
+            ...(saved.merged === true ? { merged: true } : {}),
+            ...(saved.contentDigest
+              ? { contentDigest: saved.contentDigest }
+              : {}),
+          },
+          pending,
+        };
     }
     if (conflict && (!identity || isConflictForOperation(identity, conflict))) {
       return { outcome: { status: "conflict", operationId }, pending };
@@ -1255,7 +1680,12 @@ export class SyncEngine {
   ): Promise<Exclude<OperationSynchronizationOutcome, { status: "pending" }>> {
     const { outcome: before, pending: expectedOperation } =
       await this.#operationSnapshot(operationId);
-    if (before?.status === "saved" || before?.status === "conflict") {
+    if (
+      before?.status === "server_saved" ||
+      before?.status === "saved" ||
+      before?.status === "conflict" ||
+      (before?.status === "retryable" && before.rejection)
+    ) {
       return before;
     }
     if (!before || !expectedOperation) {
@@ -1274,7 +1704,12 @@ export class SyncEngine {
     ) {
       return explicit.outcome;
     }
-    if (after?.status === "saved" || after?.status === "conflict") {
+    if (
+      after?.status === "server_saved" ||
+      after?.status === "saved" ||
+      after?.status === "conflict" ||
+      (after?.status === "retryable" && after.rejection)
+    ) {
       return after;
     }
     return !explicit ||
@@ -1288,7 +1723,7 @@ export class SyncEngine {
   }
 
   observeEditingOperation(
-    operation: PendingOperationRecord,
+    operation: LocalPendingOperationRecord,
     pendingCount: number,
   ): void {
     this.#editingOperation = { ...operation };
@@ -1332,6 +1767,7 @@ export class SyncEngine {
     let passes = 0;
     while (
       !this.#stopped &&
+      !this.#interrupting &&
       this.#synchronizationRequested &&
       passes < MAX_SYNCHRONIZATION_PASSES
     ) {
@@ -1430,84 +1866,89 @@ export class SyncEngine {
     this.#update({ status: "syncing", pendingCount: pending.length });
 
     for (const operation of pending) {
-      if (this.#stopped) return;
-      let currentOperation = operation.trash
-        ? await this.#mutationGate.runExclusive(async () => {
-            const current = await this.#database.get(
-              "pendingOperations",
-              operation.operationId,
-            );
-            if (!current?.trash || !isSameOperationIdentity(operation, current))
-              return undefined;
-            if (
-              current.trash.items.some(
-                (item) => item.pendingOperationId && !item.confirmed,
-              )
-            )
-              return undefined;
-            if (!current.trash.started) {
-              for (const root of current.trash.roots ?? current.trash.items) {
-                const item = current.trash.items.find(
-                  (item) => item.path === root.path,
-                );
-                if (item?.replica.entryType !== "directory") continue;
-                const descendants = current.trash.items.filter((entry) =>
-                  entry.path.startsWith(`${root.path}/`),
-                );
-                if (
-                  ![item, ...descendants].some(
-                    (entry) => entry.pendingOperationId,
-                  )
-                )
-                  continue;
-                const snapshot = descendants.map(
-                  (entry): DirectoryContentEntry =>
-                    entry.replica.entryType === "directory"
-                      ? [entry.path.slice(root.path.length + 1), "directory"]
-                      : [
-                          entry.path.slice(root.path.length + 1),
-                          entry.replica.entryType === "symlink"
-                            ? "symlink"
-                            : "file",
-                          entry.confirmed?.revision ?? entry.baseRevision,
-                        ],
-                );
-                item.confirmed = {
-                  revision: `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`,
-                  content: new Uint8Array(),
-                };
-              }
-              current.trash.started = true;
-              await this.#database.put("pendingOperations", current);
-            }
-            return current;
-          })
-        : operation.baseRevision.startsWith("local-create:")
+      if (this.#stopped || this.#interrupting) return;
+      let currentOperation = operation.serverRequest
+        ? operation
+        : operation.trash
           ? await this.#mutationGate.runExclusive(async () => {
               const current = await this.#database.get(
                 "pendingOperations",
                 operation.operationId,
               );
-              if (!isSameOperationIdentity(operation, current))
-                return undefined;
-              if (!current) return undefined;
               if (
-                !current.createFile &&
-                current.baseRevision.startsWith("local-create:")
-              ) {
-                if (!current.resolvedBaseRevision) {
-                  const revision = await this.#database.get(
-                    "settings",
-                    `createdRevision:${current.baseRevision}`,
+                !current?.trash ||
+                !isSameOperationIdentity(operation, current)
+              )
+                return undefined;
+              if (
+                current.trash.items.some(
+                  (item) => item.pendingOperationId && !item.confirmed,
+                )
+              )
+                return undefined;
+              if (!current.trash.started) {
+                for (const root of current.trash.roots ?? current.trash.items) {
+                  const item = current.trash.items.find(
+                    (item) => item.path === root.path,
                   );
-                  if (typeof revision?.value !== "string") return undefined;
-                  current.resolvedBaseRevision = revision.value;
-                  await this.#database.put("pendingOperations", current);
+                  if (item?.replica.entryType !== "directory") continue;
+                  const descendants = current.trash.items.filter((entry) =>
+                    entry.path.startsWith(`${root.path}/`),
+                  );
+                  if (
+                    ![item, ...descendants].some(
+                      (entry) => entry.pendingOperationId,
+                    )
+                  )
+                    continue;
+                  const snapshot = descendants.map(
+                    (entry): DirectoryContentEntry =>
+                      entry.replica.entryType === "directory"
+                        ? [entry.path.slice(root.path.length + 1), "directory"]
+                        : [
+                            entry.path.slice(root.path.length + 1),
+                            entry.replica.entryType === "symlink"
+                              ? "symlink"
+                              : "file",
+                            entry.confirmed?.revision ?? entry.baseRevision,
+                          ],
+                  );
+                  item.confirmed = {
+                    revision: `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`,
+                    content: new Uint8Array(),
+                  };
                 }
+                current.trash.started = true;
+                await this.#database.put("pendingOperations", current);
               }
               return current;
             })
-          : operation;
+          : operation.baseRevision.startsWith("local-create:")
+            ? await this.#mutationGate.runExclusive(async () => {
+                const current = await this.#database.get(
+                  "pendingOperations",
+                  operation.operationId,
+                );
+                if (!isSameOperationIdentity(operation, current))
+                  return undefined;
+                if (!current || current.serverRequest) return undefined;
+                if (
+                  !current.createFile &&
+                  current.baseRevision.startsWith("local-create:")
+                ) {
+                  if (!current.resolvedBaseRevision) {
+                    const revision = await this.#database.get(
+                      "settings",
+                      `createdRevision:${current.baseRevision}`,
+                    );
+                    if (typeof revision?.value !== "string") return undefined;
+                    current.resolvedBaseRevision = revision.value;
+                    await this.#database.put("pendingOperations", current);
+                  }
+                }
+                return current;
+              })
+            : operation;
       if (operation.upload?.copy) {
         currentOperation = await this.#mutationGate.runExclusive(async () => {
           const current = await this.#database.get(
@@ -1525,13 +1966,18 @@ export class SyncEngine {
       if (!currentOperation) continue;
       let result: SaveResult;
       try {
-        result = await this.#transport.save({
-          ...currentOperation,
-          content: currentOperation.resolvedContent ?? currentOperation.content,
-          baseRevision:
-            currentOperation.resolvedBaseRevision ??
-            currentOperation.baseRevision,
-        });
+        result = await this.#transport.save(
+          currentOperation.serverRequest
+            ? currentOperation
+            : {
+                ...currentOperation,
+                content:
+                  currentOperation.resolvedContent ?? currentOperation.content,
+                baseRevision:
+                  currentOperation.resolvedBaseRevision ??
+                  currentOperation.baseRevision,
+              },
+        );
       } catch {
         this.#operationOutcomes.set(operation.operationId, {
           operation,
@@ -1541,6 +1987,129 @@ export class SyncEngine {
             kind: "transport",
           },
         });
+        this.#update({ status: "save_error" });
+        return;
+      }
+
+      if (
+        result.status === "server_rejected" &&
+        (operation.serverRequest || operation.upload?.request)
+      ) {
+        const fingerprint = await operationIdentityFingerprint(operation);
+        await this.#mutationGate.runExclusive(async () => {
+          const current = await this.#database.get(
+            "pendingOperations",
+            operation.operationId,
+          );
+          if (!current || !isSameOperationIdentity(operation, current)) return;
+          const tx = this.#database.transaction(
+            ["settings", "pendingOperations"],
+            "readwrite",
+          );
+          if (result.partial) {
+            const epoch = await tx.objectStore("settings").get("mutationEpoch");
+            await tx.objectStore("settings").put({
+              key: "mutationEpoch",
+              value: (typeof epoch?.value === "number" ? epoch.value : 0) + 1,
+            });
+          }
+          const receipt: SyncOperationReceipt = {
+            operationId: operation.operationId,
+            operationFingerprint: fingerprint,
+            ...(operation.serverRequest
+              ? {
+                  serverRequest: operation.serverRequest,
+                  createdAt: operation.createdAt,
+                }
+              : { retainedUpload: operation }),
+            rejection: { status: result.statusCode, code: result.code },
+            ...(result.partial ? { partial: true as const } : {}),
+          };
+          await tx.objectStore("settings").put({
+            key: operationOutcomeKey(operation.operationId),
+            value: operation.serverRequest ? JSON.stringify(receipt) : receipt,
+          });
+          await tx
+            .objectStore("pendingOperations")
+            .delete(operation.operationId);
+          await tx.done;
+        });
+        await this.#publishUploadRequests();
+        if (result.partial) void this.refresh();
+        continue;
+      }
+      if (result.status === "server_rejected") {
+        this.#update({ status: "save_error" });
+        return;
+      }
+      if (
+        result.status === "server_saved" &&
+        operation.serverRequest &&
+        result.result
+      ) {
+        const fingerprint = await operationIdentityFingerprint(operation);
+        await this.#mutationGate.runExclusive(async () => {
+          const current = await this.#database.get(
+            "pendingOperations",
+            operation.operationId,
+          );
+          if (!isSameOperationIdentity(operation, current))
+            throw new Error("server_request_changed");
+          const tx = this.#database.transaction(
+            ["settings", "pendingOperations"],
+            "readwrite",
+          );
+          const epoch = await tx.objectStore("settings").get("mutationEpoch");
+          await tx.objectStore("settings").put({
+            key: "mutationEpoch",
+            value: (typeof epoch?.value === "number" ? epoch.value : 0) + 1,
+          });
+          await tx.objectStore("settings").put({
+            key: operationOutcomeKey(operation.operationId),
+            value: JSON.stringify({
+              operationId: operation.operationId,
+              operationFingerprint: fingerprint,
+              result: result.result,
+              serverRequest: operation.serverRequest,
+              createdAt: operation.createdAt,
+            }),
+          });
+          await tx
+            .objectStore("pendingOperations")
+            .delete(operation.operationId);
+          await tx.done;
+        });
+        this.#operationOutcomes.set(operation.operationId, {
+          operation,
+          outcome: {
+            status: "server_saved",
+            operationId: operation.operationId,
+            result: result.result,
+          },
+        });
+        await this.#publishUploadRequests();
+        void this.refresh();
+        continue;
+      }
+
+      if (operation.serverRequest) {
+        this.#operationOutcomes.set(operation.operationId, {
+          operation,
+          outcome: {
+            status: "retryable",
+            operationId: operation.operationId,
+            kind: result.status === "failed" ? result.kind : "protocol",
+          },
+        });
+        this.#update({
+          status:
+            result.status === "failed" && result.kind === "network"
+              ? "offline"
+              : "save_error",
+        });
+        return;
+      }
+      if (result.status === "server_saved") {
         this.#update({ status: "save_error" });
         return;
       }
@@ -1691,10 +2260,13 @@ export class SyncEngine {
             ),
             ...(await this.#database.getAll("pendingOperations"))
               .filter((entry) => entry.operationId !== operation.operationId)
-              .flatMap(
-                (entry) =>
-                  entry.trash?.items.map((item) => item.path) ??
-                  entry.upload?.files?.map((file) => file.path) ?? [entry.path],
+              .flatMap((entry) =>
+                entry.serverRequest
+                  ? entry.serverRequest.paths
+                  : (entry.trash?.items.map((item) => item.path) ??
+                    entry.upload?.files?.map((file) => file.path) ?? [
+                      entry.path,
+                    ]),
               ),
           ]);
           const removed = trash.items.filter(
@@ -1910,6 +2482,166 @@ export class SyncEngine {
           }
           await transaction.done;
         });
+        continue;
+      }
+
+      if (
+        result.status === "saved" &&
+        operation.upload?.request &&
+        result.result
+      ) {
+        const upload = operation.upload;
+        const canonical = result.result;
+        const originalFiles = upload.files ?? [
+          {
+            path: operation.path,
+            content: upload.content,
+            mediaType: upload.mediaType,
+            textFormat: upload.textFormat,
+          },
+        ];
+        const canonicalEntries = canonical.uploadedEntries ?? [
+          { path: canonical.path, revision: result.revision },
+        ];
+        const fingerprint = await operationIdentityFingerprint(operation);
+        const digest = await sha256Digest(upload.content);
+        try {
+          await this.#mutationGate.runExclusive(async () => {
+            const pending = await this.#database.get(
+              "pendingOperations",
+              operation.operationId,
+            );
+            if (!isSameOperationIdentity(operation, pending))
+              throw new Error("upload_changed");
+            const protectedPaths = new Set([
+              ...(await this.#database.getAll("drafts")).map(
+                (draft) => draft.path,
+              ),
+              ...(await this.#database.getAll("pendingOperations"))
+                .filter(
+                  (other) =>
+                    other.operationId !== operation.operationId &&
+                    !other.upload?.request &&
+                    !other.serverRequest,
+                )
+                .flatMap(
+                  (other) =>
+                    other.trash?.items.map((item) => item.path) ??
+                    other.upload?.files?.map((file) => file.path) ?? [
+                      other.path,
+                    ],
+                ),
+              ...(await this.#database.getAll("conflicts"))
+                .filter(
+                  (conflict) =>
+                    !conflict.upload?.request && !conflict.serverRequest,
+                )
+                .map((conflict) => conflict.path),
+            ]);
+            const replicas: ReplicaRecord[] = [];
+            if (
+              upload.request?.kind === "upload" ||
+              upload.request?.kind === "batch_upload"
+            ) {
+              for (const [index, originalFile] of originalFiles.entries()) {
+                const entry = canonicalEntries[index];
+                if (!entry || protectedPaths.has(entry.path)) continue;
+                const decoded =
+                  !originalFile.textFormat && !mediaKind(originalFile.mediaType)
+                    ? decodeEditableText(originalFile.content)
+                    : undefined;
+                const file = decoded?.editable
+                  ? {
+                      ...originalFile,
+                      textFormat: {
+                        encoding: decoded.encoding,
+                        bom: decoded.bom,
+                        newline: decoded.newline,
+                      },
+                    }
+                  : originalFile;
+                const bytes = file.textFormat
+                  ? encoder.encode(
+                      new TextDecoder(file.textFormat.encoding).decode(
+                        file.content,
+                      ),
+                    )
+                  : file.content;
+                await this.#vault.write(entry.path, bytes);
+                replicas.push({
+                  ...creationReplica({ ...operation, path: entry.path }, file),
+                  revision: entry.revision,
+                  synced: true,
+                  uploadOperationId: undefined,
+                  updatedAt: canonical.updatedAt,
+                });
+              }
+            }
+            const transaction = this.#database.transaction(
+              ["replica", "settings", "pendingOperations"],
+              "readwrite",
+            );
+            const epoch = await transaction
+              .objectStore("settings")
+              .get("mutationEpoch");
+            await Promise.all([
+              transaction.objectStore("settings").put({
+                key: "mutationEpoch",
+                value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+              }),
+              ...replicas.map((replica) =>
+                transaction.objectStore("replica").put(replica),
+              ),
+              transaction.objectStore("settings").put({
+                key: operationOutcomeKey(operation.operationId),
+                value: JSON.stringify({
+                  operationId: operation.operationId,
+                  path: operation.path,
+                  revision: result.revision,
+                  operationFingerprint: fingerprint,
+                  contentDigest: digest,
+                  createdAt: operation.createdAt,
+                  result: canonical,
+                  ...(upload.attachment ? { attachment: true } : {}),
+                }),
+              }),
+              transaction
+                .objectStore("pendingOperations")
+                .delete(operation.operationId),
+              transaction.done,
+            ]);
+          });
+        } catch {
+          this.#update({ status: "save_error" });
+          return;
+        }
+        this.#operationOutcomes.set(operation.operationId, {
+          operation,
+          outcome: {
+            status: "saved",
+            operationId: operation.operationId,
+            path: operation.path,
+            revision: result.revision,
+            result: canonical,
+          },
+        });
+        this.#update({
+          ...(!upload.attachment
+            ? {
+                confirmedUploadBatch: {
+                  operationId: operation.operationId,
+                  paths: canonicalEntries.map((entry) => entry.path),
+                  ...(upload.copy ? { copy: upload.copy } : {}),
+                  ...(canonical.warnings.includes("asset_reused")
+                    ? { reused: true as const }
+                    : {}),
+                },
+              }
+            : {}),
+          replicaVersion: (this.#state.replicaVersion ?? 0) + 1,
+        });
+        await this.#publishUploadRequests();
+        if (upload.copy) void this.refresh();
         continue;
       }
 
@@ -2162,7 +2894,10 @@ export class SyncEngine {
                 value: result.revision,
               }),
             );
-          if (currentPending?.confirmationRequired === true) {
+          if (
+            currentPending?.confirmationRequired === true ||
+            operation.upload?.offlineRequest
+          ) {
             requests.push(
               transaction.objectStore("settings").put({
                 key: operationOutcomeKey(operation.operationId),
@@ -2172,6 +2907,14 @@ export class SyncEngine {
                   revision: result.revision,
                   operationFingerprint,
                   contentDigest,
+                  ...(operation.upload?.offlineRequest
+                    ? {
+                        offlineUpload: {
+                          request: operation.upload.offlineRequest,
+                          mediaType: operation.upload.mediaType,
+                        },
+                      }
+                    : {}),
                   ...(contentMerged ? { merged: true } : {}),
                 }),
               }),
@@ -2296,8 +3039,10 @@ export class SyncEngine {
         pending.some(
           (entry) =>
             entry.operationId !== operationId &&
-            (inside(entry.path) ||
-              entry.upload?.files?.some((file) => inside(file.path))),
+            (entry.serverRequest
+              ? entry.serverRequest.paths.some(inside)
+              : inside(entry.path) ||
+                entry.upload?.files?.some((file) => inside(file.path))),
         ) ||
         (await this.#database.getAll("drafts")).some((draft) =>
           inside(draft.path),
@@ -2470,8 +3215,9 @@ export class SyncEngine {
     destinationPath: string,
     content: string,
   ): Promise<{ path: string; content: string; revision: string }> {
-    return this.#synchronizationGate.runExclusive(() =>
-      this.#mutationGate.runExclusive(async () => {
+    const controller = new AbortController();
+    const running = this.#synchronizationGate.runExclusive(async () => {
+      const snapshot = await this.#mutationGate.runExclusive(async () => {
         if (this.#stopped) throw new Error("sync_stopped");
         const conflict = await this.#database.get("conflicts", operationId);
         if (
@@ -2549,27 +3295,77 @@ export class SyncEngine {
             JSON.stringify([operationId, destinationPath, content]),
           ),
         )}`;
-        const result = await this.#transport.save({
-          operationId: recoveryId,
-          path: destinationPath,
+        return {
+          recoveryId,
+          conflict,
+          draft,
+          sourceConflicts,
+          sourcePending,
+          bytes,
           content,
-          baseRevision: conflict.baseRevision,
-          createdAt: Date.now(),
-          upload: {
-            actor: "user",
-            client: "slate-web",
-            content: bytes,
-            mediaType: "text/plain",
-          },
-        });
-        if (result.status === "conflict") throw new Error("destination_exists");
-        if (result.status !== "saved")
-          throw new Error("deleted_recovery_failed");
+          destinationReplica: await this.#database.get(
+            "replica",
+            destinationPath,
+          ),
+        };
+      });
+      const { recoveryId, conflict, sourceConflicts, sourcePending, bytes } =
+        snapshot;
+      content = snapshot.content;
+      const result = await this.#transport.save({
+        operationId: recoveryId,
+        path: destinationPath,
+        content,
+        baseRevision: conflict.baseRevision,
+        createdAt: Date.now(),
+        upload: {
+          actor: "user",
+          client: "slate-web",
+          content: bytes,
+          mediaType: "text/plain",
+        },
+      });
+      if (result.status === "conflict") throw new Error("destination_exists");
+      if (result.status === "failed")
+        throw new NetworkError(new TypeError("recovery_confirmation_pending"));
+      if (result.status !== "saved") throw new Error("deleted_recovery_failed");
+      return this.#mutationGate.runExclusive(async () => {
+        controller.signal.throwIfAborted();
+        const currentPending = (
+          await this.#database.getAll("pendingOperations")
+        ).filter((item) => item.path === conflict.path);
+        const currentConflicts = (
+          await this.#database.getAll("conflicts")
+        ).filter((item) => item.path === conflict.path);
+        if (
+          JSON.stringify(currentPending) !== JSON.stringify(sourcePending) ||
+          JSON.stringify(currentConflicts) !==
+            JSON.stringify(sourceConflicts) ||
+          JSON.stringify(await this.#database.get("drafts", conflict.path)) !==
+            JSON.stringify(snapshot.draft) ||
+          JSON.stringify(
+            await this.#database.get("replica", destinationPath),
+          ) !== JSON.stringify(snapshot.destinationReplica)
+        )
+          throw new Error("deleted_recovery_changed");
+        if (
+          destinationPath !== conflict.path &&
+          ((await this.#database.get("drafts", destinationPath)) ||
+            (await this.#database.getAll("pendingOperations")).some(
+              (item) =>
+                item.path === destinationPath ||
+                pendingUploadBlocksPath(item, destinationPath),
+            ) ||
+            (await this.#database.getAll("conflicts")).some(
+              (item) => item.path === destinationPath,
+            ))
+        )
+          throw new Error("deleted_recovery_changed");
         await this.#vault.write(destinationPath, bytes);
         if (destinationPath !== conflict.path)
           await this.#vault.remove(conflict.path);
         const transaction = this.#database.transaction(
-          ["conflicts", "drafts", "replica", "pendingOperations"],
+          ["conflicts", "drafts", "replica", "pendingOperations", "settings"],
           "readwrite",
         );
         for (const item of sourceConflicts)
@@ -2593,20 +3389,34 @@ export class SyncEngine {
           updatedAt: result.updatedAt,
           textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
         });
+        const epoch = await transaction
+          .objectStore("settings")
+          .get("mutationEpoch");
+        await transaction.objectStore("settings").put({
+          key: "mutationEpoch",
+          value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
+        });
         await transaction.done;
         const remaining = await this.#database.getAll("conflicts");
+        const pendingCount = await this.#database.count("pendingOperations");
         this.#update({
           conflicts: remaining,
-          pendingCount: pending.length - sourcePending.length,
+          pendingCount,
           status: remaining.length
             ? "conflict"
-            : pending.length > sourcePending.length
+            : pendingCount > 0
               ? "offline"
               : "synced",
         });
         return { path: destinationPath, content, revision: result.revision };
-      }),
-    );
+      });
+    }, controller.signal);
+    this.#recoveries.set(controller, running);
+    try {
+      return await running;
+    } finally {
+      this.#recoveries.delete(controller);
+    }
   }
 
   async resolveConflict(
@@ -2769,11 +3579,18 @@ export class SyncEngine {
 
   async evictSyncedBinaries(bytesToFree: number): Promise<string[]> {
     const protectedPaths = new Set([
-      ...(await this.#database.getAll("pendingOperations")).flatMap(
-        (operation) =>
-          operation.trash?.items.map((item) => item.path) ??
-          operation.upload?.files?.map((file) => file.path) ?? [operation.path],
-      ),
+      ...(await this.#database.getAll("pendingOperations"))
+        .filter(
+          (operation): operation is LocalPendingOperationRecord =>
+            !operation.upload?.request && !operation.serverRequest,
+        )
+        .flatMap(
+          (operation) =>
+            operation.trash?.items.map((item) => item.path) ??
+            operation.upload?.files?.map((file) => file.path) ?? [
+              operation.path,
+            ],
+        ),
       ...(await this.#database.getAll("drafts")).map((draft) => draft.path),
       ...(await this.#database.getAll("conflicts")).map(
         (conflict) => conflict.path,
@@ -2827,6 +3644,7 @@ export class SyncEngine {
         left.path.localeCompare(right.path),
     );
     for (const entry of entries) {
+      if (this.#interrupting) return null;
       if (this.#stopped) break;
       if (entry.unavailable) continue;
       if (protectedPaths.has(entry.path)) continue;
@@ -2891,14 +3709,20 @@ export class SyncEngine {
             "settings",
             `mutationClaim:draft:${encodeURIComponent(entry.path)}`,
           )) ||
-          (await this.#database.getAll("pendingOperations")).some((operation) =>
-            (
-              operation.trash?.items ??
-              operation.upload?.files ?? [operation]
-            ).some((file) => file.path === entry.path),
+          (await this.#database.getAll("pendingOperations")).some(
+            (operation) =>
+              !operation.upload?.request &&
+              !operation.serverRequest &&
+              (
+                operation.trash?.items ??
+                operation.upload?.files ?? [operation]
+              ).some((file) => file.path === entry.path),
           ) ||
           (await this.#database.getAll("conflicts")).some(
-            (conflict) => conflict.path === entry.path,
+            (conflict) =>
+              !conflict.upload?.request &&
+              !conflict.serverRequest &&
+              conflict.path === entry.path,
           )
         )
           return;
@@ -2942,7 +3766,10 @@ export class SyncEngine {
     remoteEntries: RemoteEntry[],
     paths?: Set<string>,
   ): Promise<void> {
-    const preceding = await this.#database.getAll("pendingOperations");
+    const preceding = (await this.#database.getAll("pendingOperations")).filter(
+      (operation): operation is LocalPendingOperationRecord =>
+        !operation.upload?.request && !operation.serverRequest,
+    );
     const conflicts = await this.#database.getAll("conflicts");
     const protectedPaths = new Set([
       ...preceding.flatMap(
@@ -2950,7 +3777,11 @@ export class SyncEngine {
           operation.trash?.items.map((item) => item.path) ??
           operation.upload?.files?.map((file) => file.path) ?? [operation.path],
       ),
-      ...conflicts.map((conflict) => conflict.path),
+      ...conflicts
+        .filter(
+          (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+        )
+        .map((conflict) => conflict.path),
     ]);
     for (const draft of await this.#database.getAll("drafts")) {
       if (paths && !paths.has(draft.path)) continue;
@@ -3085,7 +3916,8 @@ export class SyncEngine {
     for (const record of await settings.getAll()) {
       if (
         !record.key.startsWith("mutationClaim:") ||
-        typeof record.value !== "object"
+        typeof record.value !== "object" ||
+        !("kind" in record.value)
       ) {
         continue;
       }

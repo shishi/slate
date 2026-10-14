@@ -891,7 +891,7 @@ describe("SyncProvider", () => {
     );
     try {
       expect(await screen.findByText("Undo復旧後に同期可能")).toBeVisible();
-      expect(undoOperation).toHaveBeenCalledOnce();
+      await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
 
       await act(async () => {
         window.dispatchEvent(new Event("online"));
@@ -1196,6 +1196,7 @@ describe("SyncProvider", () => {
       (record) =>
         record.key.startsWith("mutationClaim:") &&
         typeof record.value === "object" &&
+        "kind" in record.value &&
         record.value.errorCode === "stale_mutation_path",
     );
     expect(staleClaims).toEqual([
@@ -1566,7 +1567,8 @@ describe("SyncProvider", () => {
       "pendingOperations",
       firstOperationId,
     );
-    if (!stalePending) throw new Error("stale recovery pending unavailable");
+    if (!stalePending || stalePending.serverRequest)
+      throw new Error("stale recovery pending unavailable");
     await Promise.all([
       staleAttemptDatabase.put("conflicts", {
         operationId: stalePending.operationId,

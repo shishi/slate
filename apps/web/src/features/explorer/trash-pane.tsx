@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ApiError, PendingMutationError } from "../../api/client";
 import type {
   OperationResult,
   TrashListResponse,
@@ -17,6 +18,7 @@ type TrashPaneProps = {
     trashId: string,
     baseRevision: string,
     destinationPath?: string,
+    originalPath?: string,
   ) => Promise<OperationResult>;
   purgeTrash: (
     trashId: string,
@@ -91,8 +93,8 @@ export function TrashPane({
           : (next.items[0]?.trashId ?? null),
       );
       setError(null);
-    } catch (nextError) {
-      setError(displayError(errorCode(nextError)));
+    } catch {
+      setError(ja.trash.loadFailed);
     } finally {
       setLoading(false);
     }
@@ -111,14 +113,26 @@ export function TrashPane({
         target.trashId,
         target.revision,
         destination,
+        target.originalPath,
       );
       setPendingAction(null);
       setPendingTarget(null);
+      if (result.warnings.includes("replica_refresh_pending")) {
+        void refresh();
+        onRestored(result);
+        return;
+      }
       await refresh();
       onRestored(result);
     } catch (nextError) {
       const code = errorCode(nextError);
-      setError(displayError(code));
+      setError(
+        nextError instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : nextError instanceof ApiError && nextError.code.endsWith("_partial")
+            ? ja.app.operationPartiallyCompleted
+            : displayError(code),
+      );
       if (code === "destination_exists") {
         setDestinationPath(target.originalPath ?? "");
         setPendingAction("restore_as");
@@ -134,12 +148,21 @@ export function TrashPane({
     setBusy(true);
     setError(null);
     try {
-      await purgeTrash(target.trashId, target.revision);
+      const result = await purgeTrash(target.trashId, target.revision);
       setPendingAction(null);
       setPendingTarget(null);
+      if (result.warnings.includes("replica_refresh_pending")) {
+        void refresh();
+        setError(ja.app.operationRefreshPending);
+        return;
+      }
       await refresh();
     } catch (nextError) {
-      setError(displayError(errorCode(nextError)));
+      setError(
+        nextError instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : displayError(errorCode(nextError)),
+      );
     } finally {
       setBusy(false);
     }

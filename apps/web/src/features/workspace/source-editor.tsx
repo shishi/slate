@@ -615,7 +615,7 @@ export function SourceEditor({
         .then((markup) => {
           const pending = pendingAttachments.get(attachmentId);
           pendingAttachments.delete(attachmentId);
-          if (!active || !pending || !markup) return;
+          if (!active || !pending || !markup || view.state.readOnly) return;
           const before = view.state.doc.sliceString(
             Math.max(0, pending.from - 1),
             pending.from,
@@ -631,9 +631,16 @@ export function SourceEditor({
           });
           view.focus();
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           pendingAttachments.delete(attachmentId);
-          if (active) onAttachmentErrorRef.current?.();
+          if (
+            active &&
+            !(
+              error instanceof Error &&
+              error.message === "attachment_document_changed"
+            )
+          )
+            onAttachmentErrorRef.current?.();
         });
     };
     attachFilesAtRef.current = attachFiles;

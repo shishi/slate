@@ -50,6 +50,11 @@ describe("browserApi", () => {
     ["trash tree", () => browserApi.listTrashTree?.()],
     ["repair candidates", () => browserApi.findLinkRepairs?.()],
     [
+      "settings write",
+      () => browserApi.updateSettings?.({ assetDirectory: "_assets" }),
+    ],
+    ["property write", () => browserApi.setPropertyType?.("status", "text")],
+    [
       "move preview",
       () =>
         browserApi.previewMove({

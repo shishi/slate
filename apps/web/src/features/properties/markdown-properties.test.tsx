@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, test, vi } from "vitest";
 import "../../test/setup";
+import { NetworkError, PendingMutationError } from "../../api/client";
 import { parseFrontmatterProperties } from "./frontmatter-properties";
 import { ManagedTimestamps, MarkdownProperties } from "./markdown-properties";
 
@@ -23,6 +24,60 @@ function propertyRegion(key: string): HTMLElement {
 }
 
 describe("MarkdownProperties", () => {
+  test("keeps an unconfirmed timestamp repair distinct from a failed preview", async () => {
+    const user = userEvent.setup();
+    render(
+      <MarkdownProperties
+        source="# Note\n"
+        onChange={vi.fn()}
+        onPreviewTimestampRepair={async () => ({
+          path: "note.md",
+          baseRevision: "before",
+          confirmationId: "token",
+          expiresAt: "2099-01-01T00:00:00Z",
+          content: "# repaired\n",
+          estimates: [],
+        })}
+        onRepairTimestamps={async () => {
+          throw new PendingMutationError("retained-repair");
+        }}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "管理日時の修復プレビュー" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "確認した推定値で修復" }),
+    );
+    expect(
+      await screen.findByText(/操作の結果を確認できていません/),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/プレビューからやり直してください/),
+    ).not.toBeInTheDocument();
+  });
+  test("reports an unconfirmed shared type when the save response is lost", async () => {
+    const setPropertyType = vi
+      .fn()
+      .mockRejectedValue(new NetworkError(new TypeError("offline")));
+    render(
+      <MarkdownProperties
+        source={"---\ntitle: Hello\n---\n"}
+        onChange={vi.fn()}
+        api={{ getPropertyTypes: async () => ({}), setPropertyType }}
+      />,
+    );
+    const select = await screen.findByRole("combobox", { name: "Vault共通型" });
+    fireEvent.change(select, { target: { value: "text" } });
+    expect(
+      await screen.findByText(
+        "共通型の保存結果を確認できませんでした。接続が戻ったら現在の型を確認し、必要なら設定し直してください。",
+      ),
+    ).toBeVisible();
+    expect(select).toBeEnabled();
+    expect(setPropertyType).toHaveBeenCalledWith("title", "text");
+  });
+
   test("keeps focus while typing successive characters into a list item", async () => {
     render(<StatefulProperties initialSource={"---\ntags: [one]\n---\n"} />);
     const input = screen.getByRole("textbox", { name: "項目 1" });

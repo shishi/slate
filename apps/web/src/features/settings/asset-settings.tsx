@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { NetworkError } from "../../api/client";
 import type { ServerSettings } from "../../api/generated";
 import type { BrowserApi } from "../../app";
 import type { StorageOverview } from "../../sync/sync-engine";
@@ -206,8 +207,12 @@ export function AssetSettings({
       setTextMaxMiB(settings.textMaxMiB ?? 50);
       onSettingsChange?.(settings);
       setNotice(ja.settings.saved);
-    } catch {
-      setError(ja.settings.saveFailed);
+    } catch (error) {
+      setError(
+        error instanceof NetworkError
+          ? ja.settings.saveUnconfirmed
+          : ja.settings.saveFailed,
+      );
     } finally {
       setSaving(false);
     }

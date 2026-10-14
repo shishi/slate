@@ -59,6 +59,13 @@ export class NetworkError extends Error {
   }
 }
 
+export class PendingMutationError extends NetworkError {
+  constructor(readonly operationId: string) {
+    super(new TypeError("operation_confirmation_pending"));
+    this.name = "PendingMutationError";
+  }
+}
+
 const sameOrigin: RequestInit = {
   credentials: "same-origin",
   headers: { Accept: "application/json" },
@@ -82,6 +89,10 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
     return await fetch(input, init);
   } catch (error) {
     if (error instanceof TypeError) throw new NetworkError(error);
+    if (init?.signal?.aborted)
+      throw new NetworkError(
+        new TypeError("request_aborted", { cause: error }),
+      );
     throw error;
   }
 };
@@ -89,15 +100,19 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
 async function foregroundRequest<T>(
   read: (options: RequestInit) => Promise<T>,
   timeoutMs = 1_500,
+  signal?: AbortSignal,
 ): Promise<T> {
   if (typeof navigator !== "undefined" && navigator.onLine === false)
     throw new NetworkError(new TypeError("offline"));
   const controller = new AbortController();
+  const requestSignal = signal
+    ? AbortSignal.any([controller.signal, signal])
+    : controller.signal;
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await read({ ...sameOrigin, signal: controller.signal });
+    return await read({ ...sameOrigin, signal: requestSignal });
   } catch (error) {
-    if (controller.signal.aborted)
+    if (requestSignal.aborted)
       throw new NetworkError(
         new TypeError("request_timed_out", { cause: error }),
       );
@@ -112,10 +127,10 @@ export const browserApi: BrowserApi = {
     foregroundRequest(async (options) =>
       unwrap(await postApiV1LinkMetadata({ url }, options, networkFetch), 200),
     ),
-  readFileBytes: async (path) => {
+  readFileBytes: async (path, signal) => {
     const response = await networkFetch(
       `/api/v1/content?path=${encodeURIComponent(path)}`,
-      { ...sameOrigin, headers: { "X-Slate-Server-Content": "true" } },
+      { ...sameOrigin, signal, headers: { "X-Slate-Server-Content": "true" } },
     );
     if (!response.ok)
       throw new ApiError(response.status, "content_unavailable");
@@ -140,14 +155,22 @@ export const browserApi: BrowserApi = {
         200,
       ),
     ),
-  repairLinks: async (request) =>
+  repairLinks: async (request, _paths, signal) =>
     unwrap(
-      await postApiV1OperationsLinkRepair(request, sameOrigin, networkFetch),
+      await postApiV1OperationsLinkRepair(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
       200,
     ),
-  replaceTexts: async (request) =>
+  replaceTexts: async (request, signal) =>
     unwrap(
-      await postApiV1OperationsSaveBatch(request, sameOrigin, networkFetch),
+      await postApiV1OperationsSaveBatch(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
       200,
     ),
   readReplacementDocuments: async function* () {
@@ -185,11 +208,11 @@ export const browserApi: BrowserApi = {
         200,
       ),
     ),
-  repairTimestamps: async (request) =>
+  repairTimestamps: async (request, signal) =>
     unwrap(
       await postApiV1OperationsTimestampRepair(
         request,
-        sameOrigin,
+        { ...sameOrigin, signal },
         networkFetch,
       ),
       200,
@@ -206,44 +229,54 @@ export const browserApi: BrowserApi = {
       return response.data.runOrigin ?? null;
     }),
   setPropertyType: async (key, kind) =>
-    unwrap(
-      await putApiV1PropertyTypes({ key, kind }, sameOrigin, networkFetch),
-      200,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await putApiV1PropertyTypes({ key, kind }, options, networkFetch),
+        200,
+      ),
     ),
   getSettings: async () =>
     foregroundRequest(async (options) =>
       unwrap(await getApiV1Settings(options, networkFetch), 200),
     ),
   updateSettings: async (settings) =>
-    unwrap(await putApiV1Settings(settings, sameOrigin, networkFetch), 200),
-  getTree: async (priority) =>
+    foregroundRequest(async (options) =>
+      unwrap(await putApiV1Settings(settings, options, networkFetch), 200),
+    ),
+  getTree: async (priority, signal) =>
     priority === "low"
       ? unwrap(
-          await getApiV1Tree({ ...sameOrigin, priority }, networkFetch),
+          await getApiV1Tree({ ...sameOrigin, priority, signal }, networkFetch),
           200,
         )
-      : foregroundRequest(async (options) =>
-          unwrap(await getApiV1Tree(options, networkFetch), 200),
+      : foregroundRequest(
+          async (options) =>
+            unwrap(await getApiV1Tree(options, networkFetch), 200),
+          1_500,
+          signal,
         ),
-  readFile: async (path, priority) =>
+  readFile: async (path, priority, signal) =>
     priority === "low"
       ? unwrap(
           await getApiV1Files(
             { path },
-            { ...sameOrigin, priority },
+            { ...sameOrigin, priority, signal },
             networkFetch,
           ),
           200,
         )
-      : foregroundRequest(async (options) =>
-          unwrap(
-            await getApiV1Files(
-              { path },
-              { ...options, priority },
-              networkFetch,
+      : foregroundRequest(
+          async (options) =>
+            unwrap(
+              await getApiV1Files(
+                { path },
+                { ...options, priority },
+                networkFetch,
+              ),
+              200,
             ),
-            200,
-          ),
+          1_500,
+          signal,
         ),
   listRevisions: async (path) =>
     foregroundRequest(async (options) =>
@@ -262,11 +295,11 @@ export const browserApi: BrowserApi = {
         ),
       30_000,
     ),
-  restoreRevision: async (request) =>
+  restoreRevision: async (request, signal) =>
     unwrap(
       await postApiV1OperationsRestoreRevision(
         request,
-        sameOrigin,
+        { ...sameOrigin, signal },
         networkFetch,
       ),
       200,
@@ -287,53 +320,64 @@ export const browserApi: BrowserApi = {
     foregroundRequest(async (options) =>
       unwrap(await getApiV1ReferenceIndex(options, networkFetch), 200),
     ),
-  saveText: async (request) =>
+  saveText: async (request, signal) =>
     unwrap(
-      await postApiV1OperationsSave(request, sameOrigin, networkFetch),
-      200,
-    ),
-  createFile: async (request) =>
-    unwrap(
-      await postApiV1OperationsCreateFile(request, sameOrigin, networkFetch),
-      200,
-    ),
-  uploadFile: async ({ content, ...request }) =>
-    unwrap(
-      await postApiV1OperationsUpload(
-        content,
+      await postApiV1OperationsSave(
         request,
-        sameOrigin,
+        { ...sameOrigin, signal },
         networkFetch,
       ),
       200,
     ),
-  uploadFiles: async ({ files, exactPath, ...request }) => {
+  createFile: async (request, signal) =>
+    unwrap(
+      await postApiV1OperationsCreateFile(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
+      200,
+    ),
+  uploadFile: async ({ content, attachment: _, ...request }, signal) =>
+    unwrap(
+      await postApiV1OperationsUpload(
+        content,
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
+      200,
+    ),
+  uploadFiles: async ({ files, exactPath, ...request }, signal) => {
     const query = new URLSearchParams(request);
     if (exactPath) query.set("exactPath", "true");
     const form = new FormData();
     for (const file of files) form.append("files", file);
     const response = await networkFetch(
       `/api/v1/operations/upload-batch?${query.toString()}`,
-      { ...sameOrigin, method: "POST", body: form },
+      { ...sameOrigin, signal, method: "POST", body: form },
     );
     const data = await response.json();
     return unwrap({ data, status: response.status }, 200);
   },
-  createDirectory: async (request) =>
+  createDirectory: async (request, signal) =>
     unwrap(
       await postApiV1OperationsCreateDirectory(
         request,
-        sameOrigin,
+        { ...sameOrigin, signal },
         networkFetch,
       ),
       200,
     ),
-  moveEntry: async (request) =>
-    foregroundRequest(async (options) =>
-      unwrap(
-        await postApiV1OperationsMove(request, options, networkFetch),
-        200,
-      ),
+  moveEntry: async (request, signal) =>
+    foregroundRequest(
+      async (options) =>
+        unwrap(
+          await postApiV1OperationsMove(request, options, networkFetch),
+          200,
+        ),
+      1_500,
+      signal,
     ),
   previewMove: async (request) =>
     foregroundRequest(async (options) =>
@@ -342,12 +386,15 @@ export const browserApi: BrowserApi = {
         200,
       ),
     ),
-  moveEntries: async (request) =>
-    foregroundRequest(async (options) =>
-      unwrap(
-        await postApiV1OperationsMoveBatch(request, options, networkFetch),
-        200,
-      ),
+  moveEntries: async (request, signal) =>
+    foregroundRequest(
+      async (options) =>
+        unwrap(
+          await postApiV1OperationsMoveBatch(request, options, networkFetch),
+          200,
+        ),
+      1_500,
+      signal,
     ),
   previewMoveEntries: async (request) =>
     foregroundRequest(async (options) =>
@@ -360,22 +407,40 @@ export const browserApi: BrowserApi = {
         200,
       ),
     ),
-  duplicateEntry: async (request) =>
-    unwrap(await postApiV1OperationsDuplicate(request, sameOrigin), 200),
-  duplicateEntries: async (request) =>
+  duplicateEntry: async (request, signal) =>
     unwrap(
-      await postApiV1OperationsDuplicateBatch(
+      await postApiV1OperationsDuplicate(
         request,
-        sameOrigin,
+        { ...sameOrigin, signal },
         networkFetch,
       ),
       200,
     ),
-  trashEntry: async (request) =>
-    unwrap(await postApiV1OperationsTrash(request, sameOrigin), 200),
-  trashEntries: async (request) =>
+  duplicateEntries: async (request, signal) =>
     unwrap(
-      await postApiV1OperationsTrashBatch(request, sameOrigin, networkFetch),
+      await postApiV1OperationsDuplicateBatch(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
+      200,
+    ),
+  trashEntry: async (request, signal) =>
+    unwrap(
+      await postApiV1OperationsTrash(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
+      200,
+    ),
+  trashEntries: async (request, signal) =>
+    unwrap(
+      await postApiV1OperationsTrashBatch(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
       200,
     ),
   readTrashFile: async (path) =>
@@ -392,21 +457,32 @@ export const browserApi: BrowserApi = {
     foregroundRequest(async (options) =>
       unwrap(await getApiV1Trash(options, networkFetch), 200),
     ),
-  restoreTrash: async (request) =>
+  restoreTrash: async (request, signal) =>
     unwrap(
-      await postApiV1OperationsRestoreTrash(request, sameOrigin, networkFetch),
-      200,
-    ),
-  purgeTrash: async (request) =>
-    unwrap(
-      await postApiV1OperationsPurgeTrash(request, sameOrigin, networkFetch),
-      200,
-    ),
-  undoOperation: async (request) =>
-    foregroundRequest(async (options) =>
-      unwrap(
-        await postApiV1OperationsUndo(request, options, networkFetch),
-        200,
+      await postApiV1OperationsRestoreTrash(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
       ),
+      200,
+    ),
+  purgeTrash: async (request, signal) =>
+    unwrap(
+      await postApiV1OperationsPurgeTrash(
+        request,
+        { ...sameOrigin, signal },
+        networkFetch,
+      ),
+      200,
+    ),
+  undoOperation: async (request, _contentPath, signal) =>
+    foregroundRequest(
+      async (options) =>
+        unwrap(
+          await postApiV1OperationsUndo(request, options, networkFetch),
+          200,
+        ),
+      1_500,
+      signal,
     ),
 };

@@ -3,6 +3,7 @@
 import "fake-indexeddb/auto";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { NetworkError } from "../api/client";
 import { createBrowserMutationGate } from "../storage/browser-mutation";
 import {
   deleteSlateDatabase,
@@ -109,6 +110,109 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("keeps unrelated local saves available while restoring deleted edits waits for the server", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<SaveResult>();
+    const { engine } = await createEngine({
+      remote: transport({
+        save: () => {
+          started.resolve();
+          return release.promise;
+        },
+      }),
+    });
+    await database?.put("conflicts", {
+      operationId: "deleted",
+      path: "deleted.md",
+      baseRevision: "old",
+      localValue: "retained edit",
+      serverValue: "",
+      serverRevision: "",
+      serverDeleted: true,
+      createdAt: 1,
+    });
+    const restoring = engine.restoreDeletedConflict(
+      "deleted",
+      "restored.md",
+      "retained edit",
+    );
+    void restoring.catch(() => undefined);
+    await started.promise;
+    const localSave = engine.enqueue({
+      operationId: "unrelated",
+      path: "other.md",
+      baseRevision: "other-base",
+      content: "other edit",
+    });
+    const availability = await Promise.race([
+      localSave.then(() => "available"),
+      new Promise((resolve) => setTimeout(() => resolve("blocked"), 100)),
+    ]);
+    release.resolve({ status: "failed", kind: "network" });
+    await restoring.catch(() => undefined);
+    await localSave;
+    expect(availability).toBe("available");
+    expect(await database?.get("conflicts", "deleted")).toMatchObject({
+      localValue: "retained edit",
+    });
+    await engine.stop();
+  });
+
+  test("interrupts the current flight without starting its already requested rerun", async () => {
+    const started = Promise.withResolvers<void>();
+    const first = Promise.withResolvers<SaveResult>();
+    const later = Promise.withResolvers<SaveResult>();
+    let attempts = 0;
+    let finishing = false;
+    const { engine } = await createEngine({
+      remote: transport({
+        save: async () => {
+          attempts += 1;
+          started.resolve();
+          return finishing
+            ? { status: "failed", kind: "network" }
+            : attempts === 1
+              ? first.promise
+              : later.promise;
+        },
+        cancelPendingRequests: () =>
+          first.resolve({ status: "failed", kind: "network" }),
+      }),
+    });
+    await engine.enqueue({
+      operationId: "retained-flight",
+      path: "note.md",
+      baseRevision: "base-1",
+      content: "retained bytes",
+    });
+    const sending = engine.synchronize();
+    await started.promise;
+    await engine.enqueue({
+      operationId: "later-flight",
+      path: "other.md",
+      baseRevision: "other-base",
+      content: "later retained bytes",
+    });
+    const rerun = engine.synchronize();
+    const interrupting = engine.interruptSynchronization();
+    const outcome = await Promise.race([
+      interrupting.then(() => "released"),
+      new Promise((resolve) => setTimeout(() => resolve("blocked"), 100)),
+    ]);
+    finishing = true;
+    later.resolve({ status: "failed", kind: "network" });
+    await Promise.all([sending, rerun, interrupting]);
+    expect(outcome).toBe("released");
+    expect(attempts).toBe(1);
+    expect(
+      await database?.get("pendingOperations", "retained-flight"),
+    ).toMatchObject({ content: "retained bytes", baseRevision: "base-1" });
+    expect(
+      await database?.get("pendingOperations", "later-flight"),
+    ).toMatchObject({ content: "later retained bytes" });
+    await engine.stop();
+  });
+
   test.each(["listing", "content"])(
     "downloads binary bytes when a foreground metadata read races with initial %s",
     async (stage) => {
@@ -513,7 +617,7 @@ describe("SyncEngine", () => {
           restoredPath,
           content,
         ),
-      ).rejects.toThrow("deleted_recovery_failed");
+      ).rejects.toBeInstanceOf(NetworkError);
       expect(
         await localDatabase.get("conflicts", candidate.operationId),
       ).toEqual(candidate);
@@ -1533,6 +1637,8 @@ describe("SyncEngine", () => {
           vault: new MemoryVault(),
           transport: transport({
             save: async (operation) => {
+              if (operation.serverRequest)
+                throw new Error("expected_local_operation");
               attempts.push(operation.content);
               if (operation.content === oldOperation.content) {
                 oldSaveStarted.resolve();

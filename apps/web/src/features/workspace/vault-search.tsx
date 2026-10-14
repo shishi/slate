@@ -7,6 +7,7 @@ import {
   type SearchOptions,
   type SearchResponse,
 } from "../../../../../shared/vault-search";
+import { ApiError, PendingMutationError } from "../../api/client";
 import { Icon } from "../../ui/icon";
 import { ja } from "../../ui/ja";
 import {
@@ -189,8 +190,14 @@ export function VaultSearch({
         setError(warning);
         setPreview(null);
       } else onClose();
-    } catch {
-      setError(ja.search.replacementFailed);
+    } catch (error) {
+      setError(
+        error instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : error instanceof ApiError && error.code.endsWith("_partial")
+            ? ja.app.operationPartiallyCompleted
+            : ja.search.replacementFailed,
+      );
     } finally {
       setReplacing(false);
     }

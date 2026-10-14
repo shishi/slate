@@ -6,7 +6,24 @@ import {
   openDB,
 } from "idb";
 import type { TextFormat } from "../../../../shared/text-codec";
-import type { MovePreviewResponse, OperationResult } from "../api/generated";
+import type {
+  BatchDuplicateRequest,
+  BatchSaveTextRequest,
+  BatchTrashRequest,
+  CreateDirectoryRequest,
+  CreateFileRequest,
+  DuplicateEntryRequest,
+  LinkRepairRequest,
+  MovePreviewResponse,
+  OperationResult,
+  PostApiV1OperationsUploadParams,
+  PurgeTrashRequest,
+  RestoreRevisionRequest,
+  RestoreTrashRequest,
+  SaveTextRequest,
+  TimestampRepairRequest,
+  TrashEntryRequest,
+} from "../api/generated";
 import type { DraftSnapshot } from "./draft-queue";
 
 export type ReplicaRecord = {
@@ -28,7 +45,39 @@ export type ReplicaRecord = {
   uploadOperationId?: string;
 };
 
-export type PendingOperationRecord = {
+type ServerMutationRequests = {
+  replaceText: SaveTextRequest;
+  replaceTexts: BatchSaveTextRequest;
+  restoreRevision: RestoreRevisionRequest;
+  repairTimestamps: TimestampRepairRequest;
+  repairLinks: LinkRepairRequest;
+  restoreTrash: RestoreTrashRequest;
+  purgeTrash: PurgeTrashRequest;
+  duplicateEntry: DuplicateEntryRequest;
+  duplicateEntries: BatchDuplicateRequest;
+  trashEntry: TrashEntryRequest;
+  trashEntries: BatchTrashRequest;
+  createFile: CreateFileRequest;
+  createDirectory: CreateDirectoryRequest;
+};
+
+export type ServerMutationRequest = {
+  [K in keyof ServerMutationRequests]: {
+    kind: K;
+    request: ServerMutationRequests[K];
+    paths: string[];
+  };
+}[keyof ServerMutationRequests];
+
+export type OfflineUploadRequest = PostApiV1OperationsUploadParams & {
+  attachment?: true;
+};
+export type OfflineUploadConfirmation = {
+  request: OfflineUploadRequest;
+  mediaType: string;
+};
+
+export type LocalPendingOperationRecord = {
   authoredAt?: string;
   operationId: string;
   path: string;
@@ -37,11 +86,25 @@ export type PendingOperationRecord = {
   createdAt: number;
   autoMerge?: boolean;
   confirmationRequired?: boolean;
-  createFile?: { actor: string; client: string };
+  serverRequest?: never;
+  createFile?: { actor: string; client: string; contentOmitted?: true };
   createDirectory?: { actor: string; client: string };
   upload?: {
     actor: string;
     client: string;
+    attachment?: true;
+    offlineRequest?: OfflineUploadRequest;
+    request?:
+      | ({ kind: "upload" } & Omit<
+          PostApiV1OperationsUploadParams,
+          "operationId" | "actor" | "client"
+        >)
+      | {
+          kind: "batch_upload";
+          parentPath: string;
+          names: string[];
+          exactPath?: boolean;
+        };
     copy?: "single" | "batch";
     copyItems?: Array<{ sourcePath: string; destinationPath: string }>;
     started?: true;
@@ -79,16 +142,72 @@ export type PendingOperationRecord = {
   resolvedContent?: string;
 };
 
+export type ServerPendingOperationRecord = {
+  operationId: string;
+  createdAt: number;
+  serverRequest: ServerMutationRequest;
+} & Partial<
+  Record<
+    Exclude<
+      keyof LocalPendingOperationRecord,
+      "operationId" | "createdAt" | "serverRequest"
+    >,
+    never
+  >
+>;
+
+export type PendingOperationRecord =
+  | LocalPendingOperationRecord
+  | ServerPendingOperationRecord;
+
+type MutationReceiptResult =
+  | { result: OperationResult; rejection?: never; partial?: never }
+  | {
+      result?: never;
+      rejection: { status: number; code: string };
+      partial?: true;
+    };
+
 export type SyncOperationReceipt = {
   operationId: string;
-  path: string;
-  revision: string;
   operationFingerprint?: string;
-  contentDigest?: string;
-  merged?: boolean;
-};
+} & (
+  | {
+      path: string;
+      revision: string;
+      contentDigest?: string;
+      merged?: boolean;
+      createdAt?: number;
+      offlineUpload?: OfflineUploadConfirmation;
+      result?: OperationResult;
+      attachment?: true;
+      serverRequest?: never;
+      retainedUpload?: never;
+      rejection?: never;
+      partial?: never;
+    }
+  | (MutationReceiptResult & {
+      serverRequest: ServerMutationRequest;
+      createdAt: number;
+      retainedUpload?: never;
+      path?: never;
+      revision?: never;
+      contentDigest?: never;
+      merged?: never;
+      attachment?: never;
+    })
+  | (MutationReceiptResult & {
+      retainedUpload: LocalPendingOperationRecord;
+      serverRequest?: never;
+      path?: never;
+      revision?: never;
+      contentDigest?: never;
+      merged?: never;
+      attachment?: never;
+    })
+);
 
-export type ConflictRecord = Omit<PendingOperationRecord, "content"> & {
+export type ConflictRecord = Omit<LocalPendingOperationRecord, "content"> & {
   localValue: string;
   serverValue: string;
   serverRevision: string;
@@ -128,7 +247,7 @@ export type PendingMutationClaim = {
     | "move_reconciliation_pending"
     | "move_reconciliation_conflict"
     | "stale_mutation_path";
-  payload: PendingOperationRecord;
+  payload: LocalPendingOperationRecord;
 };
 
 export type MutationClaim = DraftMutationClaim | PendingMutationClaim;
@@ -156,7 +275,7 @@ export type SettingRecord =
     }
   | {
       key: `syncOperationOutcome:${string}`;
-      value: string;
+      value: string | SyncOperationReceipt;
     }
   | {
       key: "mutationEpoch";
@@ -244,6 +363,7 @@ export type UndoIntentRecord = {
   client: string;
   targetOperationId: string;
   createdAt: number;
+  paths?: string[];
 };
 
 export interface SlateDatabaseSchema extends DBSchema {
@@ -291,7 +411,7 @@ export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
   const blocked = new Promise<never>((_resolve, reject) => {
     rejectBlocked = reject;
   });
-  const opening = openDB<SlateDatabaseSchema>(name, 4, {
+  const opening = openDB<SlateDatabaseSchema>(name, 5, {
     upgrade(database, oldVersion) {
       if (oldVersion < 1) {
         database.createObjectStore("drafts", { keyPath: "path" });

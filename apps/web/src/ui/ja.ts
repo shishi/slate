@@ -161,6 +161,8 @@ export const ja = {
       "設定を読み込めませんでした。接続を確認して開き直してください。",
     saved: "設定を保存しました。",
     saveFailed: "設定を保存できませんでした。接続と添付先を確認してください。",
+    saveUnconfirmed:
+      "設定の保存結果を確認できませんでした。入力内容を保持しています。接続が戻ったら同じ内容で再試行してください。",
   },
   app: {
     activity: "アクティビティ",
@@ -250,6 +252,10 @@ export const ja = {
     recovered: (path: string) => `${path} に復旧内容を適用しました。`,
     uploadsQueued: (count: number) =>
       `${count}件のファイルを端末に保持しました。再接続後にアップロードします。`,
+    attachmentsPending:
+      "添付ファイルを端末に保持しています。この編集画面で待つと、送信先の確定後にリンクを挿入します。画面を切り替えた場合は、同期の詳細から添付できます。",
+    attachmentsReady:
+      "送信が完了しました。同期の詳細から、現在の文書の末尾へ添付できます。",
     attachmentsFailed: (count: number) =>
       `${count}件のファイルを添付できませんでした。`,
     attached: (count: number) => `${count}件のファイルを添付しました。`,
@@ -372,6 +378,16 @@ export const ja = {
       "一括移動の一部だけが完了し、元に戻せませんでした。ファイル一覧を更新したので対象を確認してください。",
     batchTrashPartialRefreshed:
       "一括ごみ箱の一部だけが完了し、元の場所へ戻せませんでした。ファイル一覧とごみ箱を確認してください。",
+    recoveryUnconfirmed:
+      "復元の結果を確認できていません。元の内容は端末に保持しています。同じ復元先で再試行して結果を確認できます。",
+    operationPartiallyCompleted:
+      "一部の変更が完了しています。同期の詳細と一覧を確認してください。",
+    operationRefreshPending:
+      "操作はサーバーで完了しています。最新の表示を取得中です。ほかの作業を続けられます。",
+    operationUnconfirmed:
+      "操作の結果を確認できていません。要求は端末に保持しています。同期の詳細から送信を再試行して確認できます。",
+    scanUnconfirmed:
+      "スキャンの開始結果を取得できていません。取得済みの一覧はそのまま使えます。通信が戻った後に、必要に応じて再実行できます。",
     operationFailed: "操作を完了できませんでした。",
     fileCreatedOffline:
       "ファイルをこの端末に作成しました。再接続後に同期します。",
@@ -608,6 +624,15 @@ export const ja = {
     synchronize: "Vault 全体を同期",
     syncing: "Vault 全体を同期中",
     vaultStatus: "Vault 全体の同期",
+    pendingOperation: "操作結果の確認待ち",
+    confirmedOperation: "操作を確認しました",
+    rejectedOperation:
+      "操作は受け付けられませんでした。対象の画面で内容を確認し、操作し直してください。",
+    downloadRetainedUpload: "元のファイルをダウンロード",
+    retrySending: "送信を再試行",
+    pendingUpload: "送信結果の確認待ちです。保存先はまだ確定していません。",
+    confirmedUpload: "送信済み",
+    insertUpload: "現在の文書の末尾に添付",
     partial:
       "一部のファイルを取得できませんでした。同期ボタンで再試行できます。",
     unavailableFiles: "取得できなかったファイル",
@@ -696,6 +721,8 @@ export const ja = {
       "Vault共通型を取得できませんでした。型の設定は接続後に行えます。",
     savedType: "共通型を保存しました。文書の値は自動変換しません。",
     saveTypeFailed: "共通型を保存できませんでした。接続を確認してください。",
+    saveTypeUnconfirmed:
+      "共通型の保存結果を確認できませんでした。接続が戻ったら現在の型を確認し、必要なら設定し直してください。",
     repairPreviewFailed: (error: string) =>
       `修復プレビューを取得できませんでした: ${error}`,
     repaired: "管理日時を修復しました。履歴から元に戻せます。",
@@ -775,6 +802,7 @@ export const ja = {
     files: "ファイル一覧",
   },
   trash: {
+    loadFailed: "ごみ箱の一覧を取得できませんでした。",
     title: "ごみ箱",
     previewTitle: "ごみ箱の内容",
     previewHelp: "復元せずに内容を確認できます。編集するには復元してください。",
@@ -998,6 +1026,8 @@ export const ja = {
     sharesOpenDocument: "添付先の文書を開いてください。",
     sharesOffline: "オフラインで添付し、再接続後に同期できます。",
     sharesAppend: "この文書の末尾に添付",
+    sharesPending:
+      "添付の結果を確認中です。元のファイルは保持しています。ほかの文書で作業できます。このボタンで同じ要求を再試行できます。",
   },
   preview: {
     embedLoading: "埋め込みを読み込み中…",

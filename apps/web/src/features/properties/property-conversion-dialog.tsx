@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PropertyType } from "../../../../../shared/property-types";
+import { ApiError, PendingMutationError } from "../../api/client";
 import type { BatchSaveTextRequest } from "../../api/generated";
 import type { BrowserApi } from "../../app";
 import { ja } from "../../ui/ja";
@@ -115,8 +116,14 @@ export function PropertyConversionDialog({
         setFiles([]);
         setSelected(new Set());
       } else onClose();
-    } catch {
-      setError(ja.conversion.failed);
+    } catch (error) {
+      setError(
+        error instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : error instanceof ApiError && error.code.endsWith("_partial")
+            ? ja.app.operationPartiallyCompleted
+            : ja.conversion.failed,
+      );
       setFiles([]);
       setSelected(new Set());
     } finally {

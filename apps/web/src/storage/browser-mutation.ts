@@ -1,5 +1,6 @@
 import type {
   DraftMutationClaim,
+  LocalPendingOperationRecord,
   MoveIntentRecord,
   MutationClaim,
   PendingMutationClaim,
@@ -73,6 +74,61 @@ function byCreatedAt(left: MoveIntentRecord, right: MoveIntentRecord): number {
 
 function isPathAtOrBelow(path: string, ancestor: string): boolean {
   return path === ancestor || path.startsWith(`${ancestor}/`);
+}
+
+export function pendingUploadBlocksPath(
+  operation: PendingOperationRecord,
+  path: string,
+  entryType?: ReplicaRecord["entryType"],
+): boolean {
+  if (operation.serverRequest) {
+    return operation.serverRequest.paths.some(
+      (root) => isPathAtOrBelow(root, path) || isPathAtOrBelow(path, root),
+    );
+  }
+  const request = operation.upload?.request;
+  if (!request) return false;
+  const requested =
+    request.kind === "upload"
+      ? [request.path]
+      : request.names.map((name) =>
+          request.parentPath ? `${request.parentPath}/${name}` : name,
+        );
+  return requested.some((target) => {
+    const parent = target.split("/").slice(0, -1).join("/");
+    if (isPathAtOrBelow(parent, path)) return true;
+    if (
+      entryType !== "file" ||
+      path.split("/").slice(0, -1).join("/") !== parent
+    )
+      return false;
+    const name = (path.split("/").at(-1) ?? "")
+      .normalize("NFC")
+      .toLocaleLowerCase("en-US");
+    const wanted = (target.split("/").at(-1) ?? "")
+      .normalize("NFC")
+      .toLocaleLowerCase("en-US");
+    const extension = (value: string) =>
+      value.lastIndexOf(".") > 0 ? value.slice(value.lastIndexOf(".")) : "";
+    if (
+      request.kind === "upload" &&
+      request.deduplicate !== "false" &&
+      request.exactPath !== "true"
+    )
+      return (
+        !name.startsWith(".slate-tmp-") && extension(name) === extension(wanted)
+      );
+    if (name === wanted) return true;
+    if (request.exactPath === true || request.exactPath === "true")
+      return false;
+    const suffix = extension(wanted);
+    const stem = suffix ? wanted.slice(0, -suffix.length) : wanted;
+    const numbered =
+      name.startsWith(`${stem}-`) && (!suffix || name.endsWith(suffix))
+        ? name.slice(stem.length + 1, suffix ? -suffix.length : undefined)
+        : "";
+    return /^\d+$/.test(numbered) && Number(numbered) >= 2;
+  });
 }
 
 function movedPath(path: string, source: string, destination: string): string {
@@ -223,7 +279,7 @@ export async function registerDraftMutationClaim(
 ): Promise<DraftMutationClaim> {
   const claimId = draftClaimId(snapshot.path);
   const transaction = database.transaction(
-    ["settings", "moveIntents", "replica"],
+    ["settings", "moveIntents", "replica", "undoIntents"],
     "readwrite",
   );
   const settings = transaction.objectStore("settings");
@@ -247,6 +303,7 @@ export async function registerDraftMutationClaim(
   const rawClaimGeneration =
     existing &&
     typeof existing.value === "object" &&
+    "kind" in existing.value &&
     existing.value.kind === "draft"
       ? existing.value.generation
       : undefined;
@@ -267,6 +324,7 @@ export async function registerDraftMutationClaim(
   if (
     existing &&
     typeof existing.value === "object" &&
+    "kind" in existing.value &&
     existing.value.kind === "pending"
   ) {
     const namespacedKey = pendingClaimKey(existing.value.claimId);
@@ -274,6 +332,7 @@ export async function registerDraftMutationClaim(
     if (
       namespaced &&
       (typeof namespaced.value !== "object" ||
+        !("kind" in namespaced.value) ||
         namespaced.value.kind !== "pending")
     ) {
       throw new Error("mutation_claim_kind_mismatch");
@@ -293,13 +352,21 @@ export async function registerDraftMutationClaim(
     snapshot.path,
     snapshot.baseRevision,
   );
-  const error = stalePathError(
-    typeof epochRecord?.value === "number" ? epochRecord.value : 0,
-    replicas,
-    resolution,
-    snapshot.path,
-    snapshot.baseRevision,
+  const undoIntents = await transaction.objectStore("undoIntents").getAll();
+  const blockedUndo = undoIntents.some(
+    (intent) =>
+      !intent.paths ||
+      intent.paths.some((root) => isPathAtOrBelow(snapshot.path, root)),
   );
+  const error = blockedUndo
+    ? new MutationPathError("stale_mutation_path")
+    : stalePathError(
+        typeof epochRecord?.value === "number" ? epochRecord.value : 0,
+        replicas,
+        resolution,
+        snapshot.path,
+        snapshot.baseRevision,
+      );
   const claim: DraftMutationClaim = {
     claimId,
     kind: "draft",
@@ -319,11 +386,18 @@ export async function registerDraftMutationClaim(
 
 export async function registerPendingMutationClaim(
   database: SlateDatabase,
-  operation: PendingOperationRecord,
+  operation: LocalPendingOperationRecord,
 ): Promise<PendingMutationClaim> {
   const claimId = operation.operationId;
   const transaction = database.transaction(
-    ["settings", "moveIntents", "replica", "pendingOperations", "conflicts"],
+    [
+      "settings",
+      "moveIntents",
+      "replica",
+      "pendingOperations",
+      "conflicts",
+      "undoIntents",
+    ],
     "readwrite",
   );
   const settings = transaction.objectStore("settings");
@@ -338,7 +412,11 @@ export async function registerPendingMutationClaim(
       transaction.objectStore("pendingOperations").getAll(),
       transaction.objectStore("conflicts").getAll(),
     ]);
-  if (existing && typeof existing.value === "object") {
+  if (
+    existing &&
+    typeof existing.value === "object" &&
+    "kind" in existing.value
+  ) {
     await transaction.done;
     if (existing.value.kind !== "pending") {
       throw new Error("mutation_claim_kind_mismatch");
@@ -348,6 +426,7 @@ export async function registerPendingMutationClaim(
   if (
     legacy &&
     typeof legacy.value === "object" &&
+    "kind" in legacy.value &&
     legacy.value.kind === "pending"
   ) {
     await settings.put({ key, value: legacy.value });
@@ -366,17 +445,27 @@ export async function registerPendingMutationClaim(
     operation.path,
     operation.baseRevision,
   );
-  const error = stalePathError(
-    typeof epochRecord?.value === "number" ? epochRecord.value : 0,
-    replicas,
-    resolution,
-    operation.path,
-    operation.createFile || operation.createDirectory || operation.upload
-      ? undefined
-      : operation.baseRevision,
+  const undoIntents = await transaction.objectStore("undoIntents").getAll();
+  const blockedUndo = undoIntents.some(
+    (intent) =>
+      !intent.paths ||
+      intent.paths.some((root) => isPathAtOrBelow(operation.path, root)),
   );
+  const error = blockedUndo
+    ? new MutationPathError("stale_mutation_path")
+    : stalePathError(
+        typeof epochRecord?.value === "number" ? epochRecord.value : 0,
+        replicas,
+        resolution,
+        operation.path,
+        operation.createFile || operation.createDirectory || operation.upload
+          ? undefined
+          : operation.baseRevision,
+      );
   const hasPriorLocalSave = [...pending, ...conflicts].some(
     (record) =>
+      !record.upload?.request &&
+      !record.serverRequest &&
       record.operationId !== operation.operationId &&
       record.path === resolution.path,
   );
@@ -407,6 +496,7 @@ export async function readMutationClaim(
     const record = await database.get("settings", legacyClaimKey(claimId));
     return record &&
       typeof record.value === "object" &&
+      "kind" in record.value &&
       record.value.kind === "draft"
       ? record.value
       : undefined;
@@ -415,6 +505,7 @@ export async function readMutationClaim(
   if (
     record &&
     typeof record.value === "object" &&
+    "kind" in record.value &&
     record.value.kind === "pending"
   ) {
     return record.value;
@@ -422,6 +513,7 @@ export async function readMutationClaim(
   const legacy = await database.get("settings", legacyClaimKey(claimId));
   return legacy &&
     typeof legacy.value === "object" &&
+    "kind" in legacy.value &&
     legacy.value.kind === "pending"
     ? legacy.value
     : undefined;
@@ -433,6 +525,7 @@ export async function listStaleMutationClaims(
   return (await database.getAll("settings")).flatMap((record) =>
     record.key.startsWith("mutationClaim:") &&
     typeof record.value === "object" &&
+    "kind" in record.value &&
     record.value.errorCode === "stale_mutation_path"
       ? [record.value]
       : [],
@@ -447,6 +540,10 @@ export function isSameUpload(
   return (
     left.actor === right.actor &&
     left.client === right.client &&
+    left.attachment === right.attachment &&
+    JSON.stringify(left.request) === JSON.stringify(right.request) &&
+    JSON.stringify(left.offlineRequest) ===
+      JSON.stringify(right.offlineRequest) &&
     left.copy === right.copy &&
     (left.copyItems?.length ?? 0) === (right.copyItems?.length ?? 0) &&
     (left.copyItems ?? []).every(
@@ -516,6 +613,7 @@ export function isSamePendingOperation(
       right.baseRevision === left.baseRevision &&
       right.content === left.content &&
       right.createFile?.actor === left.createFile?.actor &&
+      right.createFile?.contentOmitted === left.createFile?.contentOmitted &&
       right.createFile?.client === left.createFile?.client &&
       right.createDirectory?.actor === left.createDirectory?.actor &&
       right.createDirectory?.client === left.createDirectory?.client &&
@@ -576,6 +674,7 @@ export async function consumeMutationClaim(
     claim.kind === "pending" &&
     (!current ||
       typeof current.value !== "object" ||
+      !("kind" in current.value) ||
       current.value.kind !== "pending")
   ) {
     key = legacyClaimKey(claim.claimId);
@@ -584,6 +683,7 @@ export async function consumeMutationClaim(
   const canConsume =
     current &&
     typeof current.value === "object" &&
+    "kind" in current.value &&
     current.value.kind === claim.kind &&
     (claim.kind === "pending"
       ? current.value.kind === "pending" &&

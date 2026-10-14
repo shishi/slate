@@ -4,6 +4,7 @@ import {
   type PropertyType,
   type PropertyTypes,
 } from "../../../../../shared/property-types";
+import { NetworkError, PendingMutationError } from "../../api/client";
 import type { TimestampRepairPreviewResponse } from "../../api/generated";
 import type { BrowserApi } from "../../app";
 import { ja } from "../../ui/ja";
@@ -510,8 +511,12 @@ export function MarkdownProperties({
       const result = await api.setPropertyType(key, kind);
       if (generation === typesGeneration.current) setTypes(result);
       setTypeMessage(ja.properties.savedType);
-    } catch {
-      setTypeMessage(ja.properties.saveTypeFailed);
+    } catch (error) {
+      setTypeMessage(
+        error instanceof NetworkError
+          ? ja.properties.saveTypeUnconfirmed
+          : ja.properties.saveTypeFailed,
+      );
     } finally {
       setTypeBusy(false);
     }
@@ -567,9 +572,11 @@ export function MarkdownProperties({
     } catch (error) {
       setRepairPreview(null);
       setRepairMessage(
-        ja.properties.repairFailed(
-          error instanceof Error ? error.message : String(error),
-        ),
+        error instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : ja.properties.repairFailed(
+              error instanceof Error ? error.message : String(error),
+            ),
       );
     } finally {
       setRepairBusy(false);

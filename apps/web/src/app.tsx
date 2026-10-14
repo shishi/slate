@@ -13,7 +13,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { localTimestamp } from "../../../shared/frontmatter";
-import { mediaKind } from "../../../shared/media-kind";
+import { mediaKind, mediaTypeForPath } from "../../../shared/media-kind";
 import type {
   PropertyType,
   PropertyTypes,
@@ -23,6 +23,7 @@ import type {
   SearchOptions,
   SearchResponse,
 } from "../../../shared/vault-search";
+import { NetworkError, PendingMutationError } from "./api/client";
 import type {
   BatchDuplicateRequest,
   BatchMovePreviewRequest,
@@ -136,7 +137,10 @@ import {
   sourceOffsetAtPreviewTop,
 } from "./features/workspace/markdown-scroll-sync";
 import { SaveState } from "./features/workspace/save-state";
-import { SharedAttachments } from "./features/workspace/shared-attachments";
+import {
+  type SharedAttachmentContext,
+  SharedAttachments,
+} from "./features/workspace/shared-attachments";
 import { ShortcutHelp } from "./features/workspace/shortcut-help";
 import {
   SourceEditor,
@@ -173,7 +177,7 @@ export type BrowserApi = {
   ) => Promise<import("./api/generated").LinkMetadata>;
   getRunOrigin?: () => Promise<string | null>;
   readRunDependency?: (path: string) => Promise<Uint8Array>;
-  readFileBytes?: (path: string) => Promise<Uint8Array>;
+  readFileBytes?: (path: string, signal?: AbortSignal) => Promise<Uint8Array>;
   getPropertyTypes?: () => Promise<PropertyTypes>;
   setPropertyType?: (
     key: string,
@@ -186,6 +190,7 @@ export type BrowserApi = {
   repairLinks?: (
     request: LinkRepairRequest,
     paths: string[],
+    signal?: AbortSignal,
   ) => Promise<OperationResult>;
   search?: (query: string, options?: SearchOptions) => Promise<SearchResponse>;
   listTags?: () => Promise<readonly string[]>;
@@ -194,16 +199,21 @@ export type BrowserApi = {
   ) => Promise<TimestampRepairPreviewResponse>;
   repairTimestamps?: (
     request: TimestampRepairRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult>;
   getSettings?: () => Promise<ServerSettings>;
   recoverOfflineMoves?: (destinationPath: string) => Promise<{ path: string }>;
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
-  getTree: (priority?: RequestPriority) => Promise<VaultTreeResponse>;
+  getTree: (
+    priority?: RequestPriority,
+    signal?: AbortSignal,
+  ) => Promise<VaultTreeResponse>;
   getCachedTree?: () => Promise<VaultTreeResponse>;
   readCachedFile?: (path: string) => ReturnType<BrowserApi["readFile"]>;
   readFile: (
     path: string,
     priority?: RequestPriority,
+    signal?: AbortSignal,
   ) => Promise<
     VaultFileResponse & { queuedOperationId?: string; authoredAt?: string }
   >;
@@ -225,6 +235,7 @@ export type BrowserApi = {
   ) => Promise<RevisionReadResponse>;
   restoreRevision?: (
     request: RestoreRevisionRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult>;
   getScanStatus: () => Promise<ScanStatusResponse>;
   startScan: () => Promise<ScanStatusResponse>;
@@ -232,59 +243,98 @@ export type BrowserApi = {
   getReferenceIndex: () => Promise<DocumentReferenceIndexResponse>;
   saveText: (
     request: SaveTextRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   replaceText?: (request: SaveTextRequest) => Promise<OperationResult>;
-  replaceTexts?: (request: BatchSaveTextRequest) => Promise<OperationResult>;
+  replaceTexts?: (
+    request: BatchSaveTextRequest,
+    signal?: AbortSignal,
+  ) => Promise<OperationResult>;
   readReplacementDocuments?: () => AsyncIterable<
     HistoryDocument & { content: string }
   >;
   createFile: (
     request: CreateFileRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   uploadFile?: (
-    request: PostApiV1OperationsUploadParams & { content: Blob },
-  ) => Promise<OperationResult & { queued?: boolean }>;
-  uploadFiles?: (request: {
-    operationId: string;
-    actor: string;
-    client: string;
-    parentPath: string;
-    files: File[];
-    exactPath?: boolean;
-  }) => Promise<OperationResult & { queued?: boolean }>;
+    request: PostApiV1OperationsUploadParams & {
+      content: Blob;
+      attachment?: true;
+    },
+    signal?: AbortSignal,
+  ) => Promise<
+    OperationResult & {
+      queued?: boolean;
+      canonicalPending?: true;
+      completion?: Promise<OperationResult>;
+    }
+  >;
+  uploadFiles?: (
+    request: {
+      operationId: string;
+      actor: string;
+      client: string;
+      parentPath: string;
+      files: File[];
+      exactPath?: boolean;
+    },
+    signal?: AbortSignal,
+  ) => Promise<
+    OperationResult & {
+      queued?: boolean;
+      canonicalPending?: true;
+      completion?: Promise<OperationResult>;
+    }
+  >;
   createDirectory: (
     request: CreateDirectoryRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   moveEntry: (
     request: MoveEntryRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   previewMove: (request: MovePreviewRequest) => Promise<MovePreviewResponse>;
   moveEntries: (
     request: BatchMoveRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   previewMoveEntries: (
     request: BatchMovePreviewRequest,
   ) => Promise<BatchMovePreviewResponse>;
   duplicateEntry: (
     request: DuplicateEntryRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   duplicateEntries: (
     request: BatchDuplicateRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   trashEntry: (
     request: TrashEntryRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   trashEntries: (
     request: BatchTrashRequest,
+    signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   listTrash: () => Promise<TrashListResponse>;
   readTrashFile?: (path: string) => Promise<VaultFileResponse>;
   listTrashTree?: () => Promise<VaultTreeResponse>;
-  restoreTrash: (request: RestoreTrashRequest) => Promise<OperationResult>;
-  purgeTrash: (request: PurgeTrashRequest) => Promise<OperationResult>;
+  restoreTrash: (
+    request: RestoreTrashRequest,
+    signal?: AbortSignal,
+    originalPath?: string,
+  ) => Promise<OperationResult>;
+  purgeTrash: (
+    request: PurgeTrashRequest,
+    signal?: AbortSignal,
+  ) => Promise<OperationResult>;
   undoOperation: (
     request: UndoOperationRequest,
     contentPath?: string | string[],
+    signal?: AbortSignal,
   ) => Promise<OperationResult>;
 };
 
@@ -350,11 +400,56 @@ type UndoableOperation =
         | typeof ja.app.replaceBatch
         | typeof ja.app.convertBatch
         | typeof ja.app.repairBatch
-        | typeof ja.app.restore;
+        | typeof ja.app.restore
+        | typeof ja.app.fileOperation;
       path: string;
       paths?: string[];
       queued?: boolean;
     };
+
+function fileUndoForResult(
+  result: OperationResult,
+): Extract<UndoableOperation, { kind: "file" }> | null {
+  if (result.warnings.includes("asset_reused")) return null;
+  let action: Extract<UndoableOperation, { kind: "file" }>["action"];
+  switch (result.kind) {
+    case "duplicate":
+      action = ja.explorer.duplicate;
+      break;
+    case "batch_duplicate":
+      action = ja.app.copyBatch;
+      break;
+    case "trash":
+      action = ja.app.trashAction;
+      break;
+    case "batch_trash":
+      action = ja.app.trashBatch;
+      break;
+    case "create_file":
+    case "create_directory":
+      action = ja.app.create;
+      break;
+    case "restore":
+      action = ja.app.restore;
+      break;
+    case "batch_save":
+      action = ja.app.fileOperation;
+      break;
+    default:
+      return null;
+  }
+  const paths =
+    result.savedEntries?.map((entry) => entry.path) ??
+    result.duplicatedEntries?.map((entry) => entry.destinationPath) ??
+    result.trashedEntries?.map((entry) => entry.originalPath);
+  return {
+    kind: "file",
+    operationId: result.operationId,
+    action,
+    path: paths?.join("、") ?? result.path,
+    ...(paths ? { paths } : {}),
+  };
+}
 
 const RIGHT_PANE_VIEWS: readonly RightPaneView[] = [
   "toc",
@@ -692,6 +787,7 @@ export function App({
             | "draftStatus"
             | "recoverStaleMutation"
             | "readStorageOverview"
+            | "readRetainedUploadFiles"
             | "eraseLocalData"
             | "resolveConflict"
             | "restoreDeletedConflict"
@@ -907,6 +1003,7 @@ export function App({
   const [conflictResolving, setConflictResolving] = useState(false);
   const [deletedRecoveryPath, setDeletedRecoveryPath] = useState("");
   const [deletedRecoveryBusy, setDeletedRecoveryBusy] = useState(false);
+  const deletedRecoveryTaskRef = useRef<Promise<void> | null>(null);
   const [conflictReload, setConflictReload] = useState(0);
   const [conflictPanelClosed, setConflictPanelClosed] = useState(false);
   const [recoveryDestinations, setRecoveryDestinations] = useState<
@@ -1105,11 +1202,16 @@ export function App({
     }
   }, [tree.entries]);
 
-  const refreshTree = useCallback(async () => {
-    const nextTree = await api.getTree();
-    setTree(nextTree);
-    return nextTree;
-  }, [api]);
+  const refreshTree = useCallback(
+    async (local = false) => {
+      const nextTree = await (local && api.getCachedTree
+        ? api.getCachedTree()
+        : api.getTree());
+      setTree(nextTree);
+      return nextTree;
+    },
+    [api],
+  );
 
   function adoptRefreshedDocument(
     selected: OpenDocument,
@@ -1217,8 +1319,14 @@ export function App({
         try {
           next = await api.startScan();
         } catch (scanStartError) {
-          if (!isScanInProgressError(scanStartError)) throw scanStartError;
-          next = await api.getScanStatus();
+          if (scanStartError instanceof NetworkError) {
+            const observed = await api.getScanStatus().catch(() => undefined);
+            if (observed?.status !== "running") throw scanStartError;
+            next = observed;
+          } else {
+            if (!isScanInProgressError(scanStartError)) throw scanStartError;
+            next = await api.getScanStatus();
+          }
         }
       }
       while (next.status === "running") {
@@ -1543,25 +1651,61 @@ export function App({
     () => `recovered-move-${operationId()}`,
   );
   const [moveRecoveryBusy, setMoveRecoveryBusy] = useState(false);
+  const moveRecoveryTaskRef = useRef<Promise<void> | null>(null);
   useEffect(() => {
     if (pendingMove?.offline?.recovery)
       setMoveRecoveryPath(pendingMove.offline.recovery.destinationPath);
   }, [pendingMove?.offline?.recovery]);
   const recoverOfflineMove = async () => {
     if (!api.recoverOfflineMoves || moveRecoveryBusy) return;
+    if (moveRecoveryTaskRef.current) {
+      void sync
+        ?.synchronize?.()
+        .then(() => {
+          if (!moveRecoveryTaskRef.current) void recoverOfflineMove();
+        })
+        .catch(() => undefined);
+      return;
+    }
     setMoveRecoveryBusy(true);
     setError(null);
     fileMutationBusyRef.current++;
+    const running = (async () => {
+      try {
+        await sync?.flushDrafts?.();
+        const result = await api.recoverOfflineMoves?.(moveRecoveryPath);
+        if (!result) return;
+        setUndoableOperation(null);
+        const refreshed = await refreshAuthoritativeWorkspace(true);
+        setError((current) =>
+          current === ja.app.recoveryUnconfirmed ? null : current,
+        );
+        setNotice(ja.app.moveRecovered(result.path));
+        if (!refreshed) setError(ja.app.moveRecoveryRefreshFailed);
+      } catch (error) {
+        setError(
+          error instanceof NetworkError
+            ? ja.app.recoveryUnconfirmed
+            : ja.app.moveRecoveryFailed,
+        );
+      }
+    })();
+    moveRecoveryTaskRef.current = running;
+    void running.finally(() => {
+      if (moveRecoveryTaskRef.current === running)
+        moveRecoveryTaskRef.current = null;
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await sync?.flushDrafts?.();
-      const result = await api.recoverOfflineMoves(moveRecoveryPath);
-      setUndoableOperation(null);
-      const refreshed = await refreshAuthoritativeWorkspace();
-      setNotice(ja.app.moveRecovered(result.path));
-      if (!refreshed) setError(ja.app.moveRecoveryRefreshFailed);
-    } catch {
-      setError(ja.app.moveRecoveryFailed);
+      const completed = await Promise.race([
+        running.then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), 500);
+        }),
+      ]);
+      if (!completed) setError(ja.app.recoveryUnconfirmed);
     } finally {
+      clearTimeout(timer);
       fileMutationBusyRef.current--;
       setMoveRecoveryBusy(false);
     }
@@ -1693,25 +1837,54 @@ export function App({
         current?.kind === "file" && current.queued ? null : current,
       );
   }, [pendingTrash, pendingCopy]);
+  const serverRequests = sync?.state?.serverRequests;
+  const observedServerResults = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    const completed =
+      serverRequests?.filter(
+        (request) => request.status === "saved" && request.result,
+      ) ?? [];
+    if (!observedServerResults.current) {
+      observedServerResults.current = new Set(
+        completed.map((request) => request.operationId),
+      );
+      return;
+    }
+    for (const request of [...completed].sort(
+      (left, right) => left.createdAt - right.createdAt,
+    )) {
+      if (observedServerResults.current.has(request.operationId)) continue;
+      observedServerResults.current.add(request.operationId);
+      const undo = request.result ? fileUndoForResult(request.result) : null;
+      if (undo) setUndoableOperation(undo);
+    }
+  }, [serverRequests]);
   const confirmedUploadBatch = sync?.state?.confirmedUploadBatch;
   useEffect(() => {
     if (!confirmedUploadBatch) return;
     const parentPath =
       confirmedUploadBatch.paths[0]?.split("/").slice(0, -1).join("/") ?? "";
-    setUndoableOperation({
-      kind: "file",
-      operationId: confirmedUploadBatch.operationId,
-      action:
-        confirmedUploadBatch.copy === "single"
-          ? ja.explorer.duplicate
-          : confirmedUploadBatch.copy === "batch"
-            ? ja.app.copyBatch
-            : ja.app.upload,
-      path: confirmedUploadBatch.copy
-        ? confirmedUploadBatch.paths.join("、")
-        : ja.app.uploadTarget(parentPath, confirmedUploadBatch.paths.length),
-      paths: confirmedUploadBatch.paths,
-    });
+    setUndoableOperation(
+      confirmedUploadBatch.reused
+        ? null
+        : {
+            kind: "file",
+            operationId: confirmedUploadBatch.operationId,
+            action:
+              confirmedUploadBatch.copy === "single"
+                ? ja.explorer.duplicate
+                : confirmedUploadBatch.copy === "batch"
+                  ? ja.app.copyBatch
+                  : ja.app.upload,
+            path: confirmedUploadBatch.copy
+              ? confirmedUploadBatch.paths.join("、")
+              : ja.app.uploadTarget(
+                  parentPath,
+                  confirmedUploadBatch.paths.length,
+                ),
+            paths: confirmedUploadBatch.paths,
+          },
+    );
     setNotice(
       confirmedUploadBatch.copy
         ? ja.app.copiedItems(confirmedUploadBatch.paths.length)
@@ -1937,6 +2110,8 @@ export function App({
         throw error;
       }
       setHistoryRefresh((value) => value + 1);
+      if (result.warnings.includes("replica_refresh_pending"))
+        return ja.app.operationRefreshPending;
       let file: VaultFileResponse;
       try {
         file = await api.readFile(result.path);
@@ -1945,13 +2120,16 @@ export function App({
       } catch {
         return ja.app.operationRefreshFailed;
       }
+      const next = toOpenDocument(result.path, file);
+      const latest = currentDocumentRef.current;
       if (
         generation !== documentGenerationRef.current ||
-        !isSameDocumentIdentity(currentDocumentRef.current, identity)
-      ) {
+        latest?.sessionId !== current.sessionId
+      )
         return ja.app.operationEditsRetained;
-      }
-      const next = toOpenDocument(result.path, file);
+      if (isSameDocumentIdentity(latest, documentIdentity(next))) return;
+      if (!isSameDocumentIdentity(latest, identity))
+        return ja.app.operationEditsRetained;
       currentDocumentRef.current = next;
       effectiveSavePathRef.current = result.path;
       setDocument(next);
@@ -1990,6 +2168,8 @@ export function App({
         paths: result.savedEntries?.map((entry) => entry.path),
       });
       setHistoryRefresh((value) => value + 1);
+      if (result.warnings.includes("replica_refresh_pending"))
+        return ja.app.operationRefreshPending;
       try {
         await refreshTree();
       } catch {
@@ -2005,9 +2185,13 @@ export function App({
           const file = await api.readFile(current.path);
           if (file.revision !== updated.revision)
             throw new Error("history_current_revision_changed");
-          if (!isSameDocumentIdentity(currentDocumentRef.current, identity))
-            return ja.app.batchEditsRetained(action);
           const next = toOpenDocument(current.path, file);
+          const latest = currentDocumentRef.current;
+          if (latest?.sessionId !== current.sessionId)
+            return ja.app.batchEditsRetained(action);
+          if (isSameDocumentIdentity(latest, documentIdentity(next))) return;
+          if (!isSameDocumentIdentity(latest, identity))
+            return ja.app.batchEditsRetained(action);
           currentDocumentRef.current = next;
           setDocument(next);
         } catch {
@@ -2077,7 +2261,7 @@ export function App({
           .enqueueDraft({
             path: current.path,
             revision: draftRevisionRef.current,
-            baseRevision: autosave.revision,
+            baseRevision: autosave.snapshot().revision,
             content: value,
             authoredAt,
             updatedAt: Date.now(),
@@ -2100,7 +2284,7 @@ export function App({
           : candidate,
       );
     },
-    [autosave.revision, sync],
+    [autosave.snapshot, sync],
   );
 
   useEffect(() => {
@@ -2654,6 +2838,10 @@ export function App({
       const rewrittenActive = preview.files.find(
         (file) => file.path === selectedPath,
       );
+      if (result.warnings.includes("replica_refresh_pending")) {
+        setNotice(ja.app.operationRefreshPending);
+        return true;
+      }
       if (rewrittenActive && selectedPath) {
         try {
           const file = await api.readFile(rewrittenActive.movedPath);
@@ -2705,15 +2893,40 @@ export function App({
         operationId: operationId(),
         targetOperationId: undo.operationId,
       };
-      if (undo.kind === "file" && undo.paths)
-        await api.undoOperation(undoRequest, undo.paths);
-      else await api.undoOperation(undoRequest);
+      const undoPaths =
+        undo.kind === "file"
+          ? (undo.paths ?? [undo.path])
+          : undo.kind === "single"
+            ? [
+                undo.sourcePath,
+                undo.destinationPath,
+                ...undo.preview.files.flatMap((file) => [
+                  file.path,
+                  file.movedPath,
+                ]),
+              ]
+            : [
+                ...undo.moves.flatMap((move) => [
+                  move.sourcePath,
+                  move.destinationPath,
+                ]),
+                ...undo.preview.files.flatMap((file) => [
+                  file.path,
+                  file.movedPath,
+                ]),
+              ];
+      const undone = await api.undoOperation(undoRequest, undoPaths);
+      if (undone.warnings.includes("replica_refresh_pending")) {
+        setUndoableOperation(null);
+        setNotice(ja.app.operationRefreshPending);
+        return;
+      }
 
       if (undo.kind === "file") {
         setUndoableOperation(null);
         setNotice(ja.app.undoneFile);
         try {
-          const nextTree = await refreshTree();
+          const nextTree = await refreshTree(true);
           const existingFiles = nextTree.entries
             .filter((entry) => entry.type !== "directory")
             .map((entry) => entry.path);
@@ -2723,7 +2936,9 @@ export function App({
           );
           if (selected && existingFileSet.has(selected.path)) {
             try {
-              const file = await api.readFile(selected.path);
+              const file = await (api.readCachedFile ?? api.readFile)(
+                selected.path,
+              );
               const refreshed = toOpenDocument(selected.path, file);
               adoptRefreshedDocument(selected, refreshed);
             } catch {
@@ -2755,7 +2970,9 @@ export function App({
             selected.path,
           );
           try {
-            const file = await api.readFile(restoredPath);
+            const file = await (api.readCachedFile ?? api.readFile)(
+              restoredPath,
+            );
             const refreshed = toOpenDocument(restoredPath, file);
             adoptRefreshedDocument(selected, refreshed);
           } catch {
@@ -2777,7 +2994,9 @@ export function App({
                 : current,
             );
             try {
-              const file = await api.readFile(rewrittenActive.path);
+              const file = await (api.readCachedFile ?? api.readFile)(
+                rewrittenActive.path,
+              );
               const refreshed = toOpenDocument(rewrittenActive.path, file);
               adoptRefreshedDocument(selected, refreshed);
             } catch {
@@ -2802,7 +3021,7 @@ export function App({
       setUndoableOperation(null);
       setNotice(ja.app.undoneMove);
       try {
-        await refreshTree();
+        await refreshTree(true);
       } catch {
         setError(ja.app.refreshExplorerFailed);
       }
@@ -2835,7 +3054,11 @@ export function App({
         );
         return;
       }
-      setError(ja.app.undoFailed(operationLabel));
+      setError(
+        operationError instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : ja.app.undoFailed(operationLabel),
+      );
     } finally {
       fileMutationBusyRef.current -= 1;
       setUndoBusy(false);
@@ -2966,6 +3189,15 @@ export function App({
               : path,
           activeDocument.path,
         );
+        if (result.warnings.includes("replica_refresh_pending")) {
+          setDocument((current) =>
+            current?.sessionId === activeDocument.sessionId
+              ? { ...current, path: finalPath }
+              : current,
+          );
+          setNotice(ja.app.operationRefreshPending);
+          return true;
+        }
         try {
           const file = await api.readFile(finalPath);
           const refreshed = toOpenDocument(finalPath, file);
@@ -3084,6 +3316,7 @@ export function App({
           operationId: result.operationId,
           action: ja.app.copyBatch,
           path: ja.explorer.selectedItems(items.length),
+          paths: items.map((item) => item.destinationPath),
         });
       return true;
     } finally {
@@ -3236,7 +3469,7 @@ export function App({
             ),
       );
       try {
-        await refreshTree();
+        await refreshTree(true);
       } catch {
         setError(ja.app.refreshExplorerFailed);
       }
@@ -3352,15 +3585,17 @@ export function App({
         return;
       }
       setError(
-        operationMessage === "move_blocked_by_unsynced_work"
-          ? ja.app.moveLocalPending
-          : operationMessage === "offline_move_unavailable"
-            ? ja.app.moveUnavailable
-            : operationMessage === "batch_move_partial"
-              ? ja.app.batchMovePartialRefreshed
-              : operationMessage === "batch_trash_partial"
-                ? ja.app.batchTrashPartialRefreshed
-                : ja.app.operationFailed,
+        operationError instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : operationMessage === "move_blocked_by_unsynced_work"
+            ? ja.app.moveLocalPending
+            : operationMessage === "offline_move_unavailable"
+              ? ja.app.moveUnavailable
+              : operationMessage === "batch_move_partial"
+                ? ja.app.batchMovePartialRefreshed
+                : operationMessage === "batch_trash_partial"
+                  ? ja.app.batchTrashPartialRefreshed
+                  : ja.app.operationFailed,
       );
     } finally {
       setNotice((current) => (current === ja.app.moving ? null : current));
@@ -3399,7 +3634,7 @@ export function App({
       switch (operation.kind) {
         case "create_file":
           {
-            const currentTree = await refreshTree().catch((error) => {
+            const currentTree = await refreshTree(true).catch((error) => {
               if (
                 error instanceof Error &&
                 error.message === "offline_tree_unavailable"
@@ -3732,6 +3967,7 @@ export function App({
                 operationId: result.operationId,
                 action: ja.app.trashBatch,
                 path: operation.paths.join("、"),
+                paths: operation.paths,
                 queued: result.queued,
               });
               setScan((current) =>
@@ -3789,7 +4025,7 @@ export function App({
           return;
       }
       closeOperation();
-      await refreshTree();
+      await refreshTree(true);
       if (
         operation.kind === "create_file" &&
         (await openFile(destinationPath))
@@ -3869,20 +4105,22 @@ export function App({
         return;
       }
       setError(
-        operationMessage === "move_blocked_by_unsynced_work"
-          ? ja.app.moveLocalPending
-          : operationMessage === "offline_move_unavailable"
-            ? ja.app.moveUnavailable
-            : operationMessage === "trash_blocked_by_unsynced_work"
-              ? ja.app.trashUnsynced
-              : operationMessage === "offline_trash_unavailable"
-                ? ja.app.trashRequiresCache
-                : operation.kind === "duplicate" &&
-                    (operationMessage === "offline_copy_unavailable" ||
-                      operationMessage === "offline_file_unavailable" ||
-                      operationMessage === "offline_parent_unavailable")
-                  ? ja.app.copyUnavailable
-                  : ja.app.operationFailed,
+        operationError instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : operationMessage === "move_blocked_by_unsynced_work"
+            ? ja.app.moveLocalPending
+            : operationMessage === "offline_move_unavailable"
+              ? ja.app.moveUnavailable
+              : operationMessage === "trash_blocked_by_unsynced_work"
+                ? ja.app.trashUnsynced
+                : operationMessage === "offline_trash_unavailable"
+                  ? ja.app.trashRequiresCache
+                  : operation.kind === "duplicate" &&
+                      (operationMessage === "offline_copy_unavailable" ||
+                        operationMessage === "offline_file_unavailable" ||
+                        operationMessage === "offline_parent_unavailable")
+                    ? ja.app.copyUnavailable
+                    : ja.app.operationFailed,
       );
     } finally {
       operationSubmittingRef.current = false;
@@ -3957,13 +4195,17 @@ export function App({
         return;
       }
       adoptRecoveredDocument(recovered);
-      await refreshTree();
-    } catch {
+      await refreshTree(true);
+    } catch (error) {
       if (
         generation === documentGenerationRef.current &&
         isSameDocumentIdentity(currentDocumentRef.current, identity)
       ) {
-        setRecoveryError(ja.app.recoveryFailed);
+        setRecoveryError(
+          error instanceof PendingMutationError
+            ? ja.app.recoveryUnconfirmed
+            : ja.app.recoveryFailed,
+        );
       }
     } finally {
       setRecoveryBusy((current) => {
@@ -3986,40 +4228,77 @@ export function App({
       !deletedRecoveryPath.trim()
     )
       return;
+    if (deletedRecoveryTaskRef.current) {
+      void sync
+        .synchronize?.()
+        .then(() => {
+          if (!deletedRecoveryTaskRef.current) void restoreDeletedConflict();
+        })
+        .catch(() => undefined);
+      return;
+    }
     fileMutationBusyRef.current += 1;
     setDeletedRecoveryBusy(true);
     setConflictError(null);
     const generation = ++documentGenerationRef.current;
     const identity = documentIdentity(current);
-    try {
-      const recovered = await sync.restoreDeletedConflict(
-        syncConflict.operationId,
-        deletedRecoveryPath.trim(),
-        current.value,
-      );
-      if (
-        generation === documentGenerationRef.current &&
-        isSameDocumentIdentity(currentDocumentRef.current, identity)
-      ) {
-        if (recovered.path !== current.path)
-          setWorkspace((workspace) =>
-            closeWorkspacePath(workspace, current.path),
+    const running = (async () => {
+      try {
+        const recovered = await sync.restoreDeletedConflict?.(
+          syncConflict.operationId,
+          deletedRecoveryPath.trim(),
+          current.value,
+        );
+        if (!recovered) return;
+        if (
+          generation === documentGenerationRef.current &&
+          isSameDocumentIdentity(currentDocumentRef.current, identity) &&
+          canEditDocumentRef.current()
+        ) {
+          setConflictError(null);
+          if (recovered.path !== current.path)
+            setWorkspace((workspace) =>
+              closeWorkspacePath(workspace, current.path),
+            );
+          adoptRecoveredDocument(recovered);
+          setConflictPanelClosed(true);
+        }
+        await refreshTree(true);
+      } catch (error) {
+        if (
+          generation === documentGenerationRef.current &&
+          isSameDocumentIdentity(currentDocumentRef.current, identity)
+        )
+          setConflictError(
+            error instanceof NetworkError
+              ? ja.app.recoveryUnconfirmed
+              : error instanceof Error && error.message === "destination_exists"
+                ? ja.app.deletedRecoveryOccupied
+                : ja.app.deletedRecoveryFailed,
           );
-        adoptRecoveredDocument(recovered);
-        setConflictPanelClosed(true);
       }
-      await refreshTree();
-    } catch (error) {
+    })();
+    deletedRecoveryTaskRef.current = running;
+    void running.finally(() => {
+      if (deletedRecoveryTaskRef.current === running)
+        deletedRecoveryTaskRef.current = null;
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const completed = await Promise.race([
+        running.then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), 500);
+        }),
+      ]);
       if (
+        !completed &&
         generation === documentGenerationRef.current &&
         isSameDocumentIdentity(currentDocumentRef.current, identity)
       )
-        setConflictError(
-          error instanceof Error && error.message === "destination_exists"
-            ? ja.app.deletedRecoveryOccupied
-            : ja.app.deletedRecoveryFailed,
-        );
+        setConflictError(ja.app.recoveryUnconfirmed);
     } finally {
+      clearTimeout(timer);
       fileMutationBusyRef.current -= 1;
       setDeletedRecoveryBusy(false);
     }
@@ -4300,7 +4579,7 @@ export function App({
           return;
         }
         try {
-          await refreshTree();
+          await refreshTree(true);
         } catch {
           setError(ja.app.refreshExplorerFailed);
         }
@@ -4309,12 +4588,17 @@ export function App({
           setNotice(ja.app.uploadsQueued(portableFiles.length));
           return;
         }
-        setUndoableOperation({
-          kind: "file",
-          operationId: result.operationId,
-          action: ja.app.upload,
-          path: ja.app.uploadTarget(parentPath, portableFiles.length),
-        });
+        setUndoableOperation(
+          result.warnings.includes("asset_reused")
+            ? null
+            : {
+                kind: "file",
+                operationId: result.operationId,
+                action: ja.app.upload,
+                path: ja.app.uploadTarget(parentPath, portableFiles.length),
+                paths: result.uploadedEntries?.map((entry) => entry.path),
+              },
+        );
         setNotice(ja.app.uploadedFiles(parentPath, portableFiles.length));
       } finally {
         attachmentBusyRef.current -= 1;
@@ -4342,8 +4626,13 @@ export function App({
     }
   }, [activeWorkspaceTab, document?.sessionId]);
   const uploadAttachments = useCallback(
-    async (files: File[]): Promise<string> => {
+    async (
+      files: File[],
+      shared?: SharedAttachmentContext,
+    ): Promise<string> => {
       const current = currentDocumentRef.current;
+      if (shared && current?.sessionId !== shared.target)
+        throw new Error("attachment_document_changed");
       if (
         !current ||
         current.readOnly ||
@@ -4354,34 +4643,78 @@ export function App({
         throw new Error("attachment_unavailable");
       }
       attachmentBusyRef.current += 1;
-      try {
-        const { assetDirectory } = api.getSettings
-          ? await api.getSettings()
-          : { assetDirectory: "_assets" };
-        await ensureAssetDirectory(assetDirectory);
-        const uploaded = [];
-        let failed = 0;
-        for (const file of files) {
-          try {
-            const result = await api.uploadFile({
-              ...audit,
-              operationId: operationId(),
-              path: `${assetDirectory}/${safeAttachmentName(file.name)}`,
-              content: file,
-            });
-            uploaded.push({
-              name: file.name,
-              type: file.type,
-              path: result.path,
-            });
-          } catch {
-            failed += 1;
-          }
+      let holdsBusy = true;
+      const releaseBusy = () => {
+        if (holdsBusy) {
+          holdsBusy = false;
+          attachmentBusyRef.current -= 1;
         }
+      };
+      try {
+        const { assetDirectory } = shared?.request
+          ? {
+              assetDirectory: shared.request.path
+                .split("/")
+                .slice(0, -1)
+                .join("/"),
+            }
+          : api.getSettings
+            ? await api.getSettings()
+            : { assetDirectory: "_assets" };
+        if (!shared?.request) await ensureAssetDirectory(assetDirectory);
+        const upload = api.uploadFile;
+        const started = await Promise.all(
+          files.map(async (file) => {
+            try {
+              const request = shared?.request ?? {
+                ...audit,
+                operationId: operationId(),
+                path: `${assetDirectory}/${safeAttachmentName(file.name)}`,
+              };
+              await shared?.rememberRequest(request);
+              const result = await upload({
+                ...request,
+                content: file,
+                attachment: true,
+              });
+              return { file, result };
+            } catch (error) {
+              if (shared) throw error;
+              return { file, result: null };
+            }
+          }),
+        );
+        if (started.some(({ result }) => result?.canonicalPending)) {
+          releaseBusy();
+          shared?.onPending();
+          setNotice(ja.app.attachmentsPending);
+        }
+        const completed = await Promise.all(
+          started.map(async ({ file, result }) => {
+            if (!result) return null;
+            try {
+              if (result.canonicalPending && !result.completion)
+                throw new Error("upload_confirmation_unavailable");
+              const canonical = result.canonicalPending
+                ? await result.completion
+                : result;
+              if (!canonical?.path)
+                throw new Error("upload_confirmation_unavailable");
+              return { name: file.name, type: file.type, path: canonical.path };
+            } catch (error) {
+              if (shared) throw error;
+              return null;
+            }
+          }),
+        );
+        const uploaded = completed.flatMap((result) =>
+          result ? [result] : [],
+        );
+        const failed = files.length - uploaded.length;
         if (uploaded.length === 0) throw new Error("attachment_upload_failed");
         let refreshFailed = false;
         try {
-          await refreshTree();
+          await refreshTree(true);
         } catch {
           refreshFailed = true;
           setError(ja.app.refreshExplorerFailed);
@@ -4391,11 +4724,16 @@ export function App({
         } else if (!refreshFailed) {
           setError(null);
         }
-        setNotice(ja.app.attached(uploaded.length));
         const latest = currentDocumentRef.current;
-        if (!latest || latest.sessionId !== current.sessionId) {
+        if (
+          !latest ||
+          latest.sessionId !== current.sessionId ||
+          !canEditDocumentRef.current()
+        ) {
+          setNotice(ja.app.attachmentsReady);
           throw new Error("attachment_document_changed");
         }
+        setNotice(ja.app.attached(uploaded.length));
         const attachmentLanguage = sourceLanguageForPath(latest.path);
         return attachmentMarkup(
           latest.path,
@@ -4405,7 +4743,7 @@ export function App({
           uploaded,
         );
       } finally {
-        attachmentBusyRef.current -= 1;
+        releaseBusy();
       }
     },
     [api, ensureAssetDirectory, refreshTree],
@@ -5261,14 +5599,23 @@ export function App({
   ]);
   const listTrashItems = useCallback(() => api.listTrash(), [api]);
   const restoreTrashItem = useCallback(
-    (trashId: string, baseRevision: string, destinationPath?: string) =>
-      api.restoreTrash({
-        ...audit,
-        operationId: operationId(),
-        trashId,
-        baseRevision,
-        destinationPath,
-      }),
+    (
+      trashId: string,
+      baseRevision: string,
+      destinationPath?: string,
+      originalPath?: string,
+    ) =>
+      api.restoreTrash(
+        {
+          ...audit,
+          operationId: operationId(),
+          trashId,
+          baseRevision,
+          destinationPath,
+        },
+        undefined,
+        originalPath,
+      ),
     [api],
   );
   const purgeTrashItem = useCallback(
@@ -5290,7 +5637,11 @@ export function App({
         action: ja.app.restore,
         path,
       });
-      void refreshTree()
+      if (result.warnings.includes("replica_refresh_pending")) {
+        setNotice(ja.app.operationRefreshPending);
+        return;
+      }
+      void refreshTree(true)
         .then((nextTree) => {
           setExplorerView("files");
           setNotice(ja.app.restored(path));
@@ -5638,15 +5989,29 @@ export function App({
         canAttach={Boolean(
           document && !document.readOnly && documentEditable && api.uploadFile,
         )}
-        onAttach={async (file) => {
-          const markup = await uploadAttachments([file]);
+        getTarget={() => currentDocumentRef.current?.sessionId ?? null}
+        onRetry={() => sync?.synchronize?.() ?? Promise.resolve()}
+        onAttach={async (file, shared) => {
+          const markup = await uploadAttachments([file], shared);
           const current = currentDocumentRef.current;
           if (!current || current.readOnly || !canEditDocumentRef.current())
             throw new Error("attachment_document_changed");
-          updateDocumentValue(
-            `${current.value}${current.value.endsWith("\n") ? "" : "\n"}${markup}\n`,
-          );
-          await sync?.flushDrafts();
+          const inserted = `${current.value}${current.value.endsWith("\n") ? "" : "\n"}${markup}\n`;
+          updateDocumentValue(inserted);
+          try {
+            await sync?.flushDrafts();
+          } catch (error) {
+            const latest = currentDocumentRef.current;
+            if (
+              latest?.sessionId === current.sessionId &&
+              latest.path === current.path &&
+              latest.revision === current.revision &&
+              latest.value === inserted &&
+              canEditDocumentRef.current()
+            )
+              updateDocumentValue(current.value, false);
+            throw error;
+          }
         }}
       />
       {linkRepairOpen &&
@@ -6113,6 +6478,122 @@ export function App({
                   <strong>{ja.sync.vaultStatus}</strong>
                   <span>{vaultSyncStatus ?? ja.workspace.synced}</span>
                 </output>
+                {vaultSyncBusy ||
+                sync?.state?.serverRequests?.some(
+                  (request) => request.status === "pending",
+                ) ||
+                sync?.state?.uploadRequests?.some(
+                  (request) => request.pending,
+                ) ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualSyncError(null);
+                      void sync
+                        ?.synchronize?.()
+                        .catch(() => setManualSyncError(ja.sync.failed));
+                    }}
+                  >
+                    {ja.sync.retrySending}
+                  </button>
+                ) : null}
+                {sync?.state?.serverRequests?.length ? (
+                  <ul>
+                    {sync.state.serverRequests.map((request) => (
+                      <li key={request.operationId}>
+                        <span>
+                          {request.status === "pending"
+                            ? ja.sync.pendingOperation
+                            : request.status === "saved"
+                              ? ja.sync.confirmedOperation
+                              : request.status === "partial"
+                                ? ja.app.operationPartiallyCompleted
+                                : ja.sync.rejectedOperation}
+                        </span>
+                        <ul>
+                          {request.paths.map((path) => (
+                            <li key={path}>{path}</li>
+                          ))}
+                        </ul>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {sync?.state?.uploadRequests?.length ? (
+                  <ul>
+                    {sync.state.uploadRequests.map((request) => (
+                      <li key={request.operationId}>
+                        <span>
+                          {request.rejection
+                            ? request.rejection.partial
+                              ? ja.app.operationPartiallyCompleted
+                              : ja.sync.rejectedOperation
+                            : request.pending
+                              ? ja.sync.pendingUpload
+                              : ja.sync.confirmedUpload}
+                        </span>
+                        <ul>
+                          {request.paths.map((path) => (
+                            <li key={path}>{path}</li>
+                          ))}
+                        </ul>
+                        {request.rejection && sync.readRetainedUploadFiles ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void sync
+                                .readRetainedUploadFiles?.(request.operationId)
+                                .then(async (files) => {
+                                  for (const file of files)
+                                    await downloadFile(file.path, file.content);
+                                })
+                                .catch(() =>
+                                  setError(ja.common.downloadFailed),
+                                );
+                            }}
+                          >
+                            {ja.sync.downloadRetainedUpload}
+                          </button>
+                        ) : null}
+                        {!request.pending &&
+                        !request.rejection &&
+                        request.attachment &&
+                        (request.kind === "upload" ||
+                          request.kind === "batch_upload") ? (
+                          <button
+                            type="button"
+                            disabled={!documentEditable}
+                            onClick={() => {
+                              const current = currentDocumentRef.current;
+                              if (!current || !canEditDocumentRef.current())
+                                return;
+                              const language = sourceLanguageForPath(
+                                current.path,
+                              );
+                              const markup = attachmentMarkup(
+                                current.path,
+                                language === "markdown" || language === "html"
+                                  ? language
+                                  : "plain",
+                                request.paths.map((path) => ({
+                                  name: path.split("/").at(-1) ?? path,
+                                  path,
+                                  type: mediaTypeForPath(path),
+                                })),
+                              );
+                              updateDocumentValue(
+                                `${current.value}${current.value.endsWith("\n") ? "" : "\n"}${markup}`,
+                              );
+                              setNotice(ja.app.attached(request.paths.length));
+                            }}
+                          >
+                            {ja.sync.insertUpload}
+                          </button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
                 {sync?.state?.unavailablePaths?.length ? (
                   <details>
                     <summary>{ja.sync.unavailableFiles}</summary>
@@ -6648,6 +7129,7 @@ export function App({
                         {ja.app.deletedRecoveryPath}
                         <input
                           value={deletedRecoveryPath}
+                          disabled={Boolean(deletedRecoveryTaskRef.current)}
                           onChange={(event) =>
                             setDeletedRecoveryPath(event.target.value)
                           }
@@ -7125,7 +7607,11 @@ export function App({
                   setScanError(null);
                   void refreshScan().catch((error) => {
                     recordScanFailure(error, "rescan");
-                    setScanError(ja.app.scanFailed);
+                    setScanError(
+                      error instanceof NetworkError
+                        ? ja.app.scanUnconfirmed
+                        : ja.app.scanFailed,
+                    );
                   });
                 }}
                 onOpen={(path) => {
@@ -7255,7 +7741,11 @@ export function App({
                   setScanError(null);
                   void refreshScan().catch((error) => {
                     recordScanFailure(error, "rescan");
-                    setScanError(ja.app.scanFailed);
+                    setScanError(
+                      error instanceof NetworkError
+                        ? ja.app.scanUnconfirmed
+                        : ja.app.scanFailed,
+                    );
                   });
                 }}
                 onOpenIssue={async (issue) => {

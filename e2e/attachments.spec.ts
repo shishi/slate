@@ -291,24 +291,64 @@ test("receives shared files, retains them offline and retries failed attachments
   await page
     .getByRole("treeitem", { name: "attachment.md", exact: true })
     .press("Enter");
+  const attempts: Array<{
+    params: [string, string][];
+    content: number[] | null;
+    mediaType: string | undefined;
+  }> = [];
+  context.on("request", (request) => {
+    const url = new URL(request.url());
+    if (
+      request.method() === "POST" &&
+      url.pathname === "/api/v1/operations/upload" &&
+      url.searchParams.get("path")?.endsWith("shared-second.bin")
+    ) {
+      const body = request.postDataBuffer();
+      attempts.push({
+        params: [...url.searchParams].sort(([left], [right]) =>
+          left.localeCompare(right),
+        ),
+        content: body === null ? null : [...body],
+        mediaType: request.headers()["content-type"],
+      });
+    }
+  });
+  let holdRetry = false;
+  let releaseUpload!: () => void;
+  let uploadStarted!: () => void;
+  const held = new Promise<void>((resolve) => {
+    releaseUpload = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    uploadStarted = resolve;
+  });
   await page.route("**/api/v1/operations/upload?*", async (route) => {
     if (
-      new URL(route.request().url()).searchParams
+      !new URL(route.request().url()).searchParams
         .get("path")
         ?.endsWith("shared-second.bin")
-    )
-      await route.abort();
-    else await route.continue();
+    ) {
+      await route.continue();
+    } else if (!holdRetry) await route.abort();
+    else {
+      uploadStarted();
+      await held;
+      await route.continue();
+    }
   });
   await inbox.getByRole("button", { name: "この文書の末尾に添付" }).click();
   await expect(inbox).not.toContainText("shared-first.txt");
   await expect(inbox).toContainText("shared-second.bin");
-  await expect(inbox).toContainText("添付できなかったファイルは保持しています");
+  await expect(inbox).toContainText(
+    "添付の結果を確認中です。元のファイルは保持しています。",
+  );
+  await expect(
+    inbox.getByRole("button", { name: "この文書の末尾に添付" }),
+  ).toBeEnabled();
   const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toContainText(
     "[shared-first.txt](_assets/shared-first.txt)",
   );
-  await page.unroute("**/api/v1/operations/upload?*");
   const other = await context.newPage();
   await other.goto("/");
   await other
@@ -319,19 +359,7 @@ test("receives shared files, retains them offline and retries failed attachments
     exact: true,
   });
   await expect(otherInbox).toContainText("shared-second.bin");
-  let releaseUpload!: () => void;
-  let uploadStarted!: () => void;
-  const held = new Promise<void>((resolve) => {
-    releaseUpload = resolve;
-  });
-  const started = new Promise<void>((resolve) => {
-    uploadStarted = resolve;
-  });
-  await page.route("**/api/v1/operations/upload?*", async (route) => {
-    uploadStarted();
-    await held;
-    await route.continue();
-  });
+  holdRetry = true;
   await inbox.getByRole("button", { name: "この文書の末尾に添付" }).click();
   await started;
   await otherInbox
@@ -340,6 +368,16 @@ test("receives shared files, retains them offline and retries failed attachments
   releaseUpload();
   await expect(inbox).toHaveCount(0);
   await expect(otherInbox).toHaveCount(0);
+  expect(attempts.length).toBeGreaterThanOrEqual(2);
+  for (const attempt of attempts) {
+    expect(attempt.params).toEqual(attempts[0].params);
+    expect(attempt.mediaType).toBe(attempts[0].mediaType);
+    if (attempt.content !== null) expect(attempt.content).toEqual([0, 255, 1]);
+  }
+  test.info().annotations.push({
+    type: "upload-body-observation",
+    description: `${attempts.filter((attempt) => attempt.content !== null).length}/${attempts.length} request bodies captured. Uncaptured bodies are not compared; final file bytes are checked separately.`,
+  });
   await expect(
     other.getByRole("textbox", { name: "本文エディター" }),
   ).not.toContainText("shared-second.bin");

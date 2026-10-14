@@ -10,7 +10,10 @@ import {
 import { afterEach, expect, test, vi } from "vitest";
 import "../../test/setup";
 import type { WorkspaceCommand } from "./command-switcher";
-import { SharedAttachments } from "./shared-attachments";
+import {
+  type SharedAttachmentContext,
+  SharedAttachments,
+} from "./shared-attachments";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -81,4 +84,58 @@ test("opens the shared inbox without consuming files and unregisters when empty 
   );
   unmount();
   expect(onCommandsChange).toHaveBeenLastCalledWith([]);
+});
+
+test("refreshes consumed shares and releases pending feedback without starting a second consumer", async () => {
+  const entries = new Map(
+    ["資料.txt", "second.bin"].map((name) => [
+      `https://slate.test/shared/${name}`,
+      new Response(name, {
+        headers: { "X-Slate-File-Name": encodeURIComponent(name) },
+      }),
+    ]),
+  );
+  const cache = {
+    keys: async () => [...entries.keys()].map((url) => ({ url })),
+    match: async (request: string | { url: string }) =>
+      entries.get(typeof request === "string" ? request : request.url)?.clone(),
+    put: async (url: string, response: Response) => {
+      entries.set(url, response);
+    },
+    delete: async (url: string) => entries.delete(url),
+  };
+  vi.stubGlobal("caches", { has: async () => true, open: async () => cache });
+  const release = Promise.withResolvers<void>();
+  const onRetry = vi.fn(async () => undefined);
+  const onAttach = vi.fn(
+    async (file: File, context?: SharedAttachmentContext) => {
+      await context?.rememberRequest({
+        operationId: `share-${file.name}`,
+        actor: "user",
+        client: "slate-web",
+        path: `_assets/${file.name}`,
+      });
+      if (file.name === "second.bin") {
+        context?.onPending();
+        await release.promise;
+      }
+    },
+  );
+  render(<SharedAttachments canAttach onAttach={onAttach} onRetry={onRetry} />);
+  const inbox = await screen.findByRole("region", {
+    name: "共有されたファイル",
+  });
+  const button = screen.getByRole("button", { name: "この文書の末尾に添付" });
+  fireEvent.click(button);
+  try {
+    await waitFor(() => expect(inbox).not.toHaveTextContent("資料.txt"));
+    expect(inbox).toHaveTextContent("second.bin");
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    await waitFor(() => expect(onRetry).toHaveBeenCalledOnce());
+    expect(onAttach).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => release.resolve());
+  }
+  await waitFor(() => expect(inbox).not.toBeInTheDocument());
 });

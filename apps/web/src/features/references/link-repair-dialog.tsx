@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ApiError, PendingMutationError } from "../../api/client";
 import type {
   LinkRepairCandidatesResponse,
   LinkRepairPreviewResponse,
@@ -100,9 +101,14 @@ export function LinkRepairDialog({
     } catch (error) {
       setPreview(null);
       setError(
-        error instanceof Error && error.message === "history_refresh_failed"
-          ? ja.repair.refreshFailed
-          : ja.repair.failed,
+        error instanceof PendingMutationError
+          ? ja.app.operationUnconfirmed
+          : error instanceof ApiError && error.code.endsWith("_partial")
+            ? ja.app.operationPartiallyCompleted
+            : error instanceof Error &&
+                error.message === "history_refresh_failed"
+              ? ja.repair.refreshFailed
+              : ja.repair.failed,
       );
     } finally {
       setBusy(false);

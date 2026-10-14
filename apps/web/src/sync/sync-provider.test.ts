@@ -11,6 +11,7 @@ import { mergeText } from "../../../../shared/text-merge";
 import { ApiError, browserApi, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
 import {
+  readMutationClaim,
   registerDraftMutationClaim,
   registerPendingMutationClaim,
 } from "../storage/browser-mutation";
@@ -125,6 +126,1549 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each(["single", "batch"])(
+    "keeps cached work available after a confirmed %s Move while reference reads wait",
+    async (mode) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      for (const path of ["source.html", "other.html", "third.html"]) {
+        await database.put("replica", {
+          path,
+          revision: "base",
+          kind: "html",
+          entryType: "file",
+          size: 8,
+          synced: true,
+          onlineOnly: false,
+          lastAccessed: 1,
+        });
+        await vault.write(path, new TextEncoder().encode("original"));
+      }
+      const release = deferred<void>();
+      const move = vi.fn(async (request: { operationId: string }) => ({
+        operationId: request.operationId,
+        kind: mode === "single" ? "move" : "batch_move",
+        path: "source.html",
+        destinationPath: "moved.html",
+        movedEntries:
+          mode === "batch"
+            ? [{ sourcePath: "source.html", destinationPath: "moved.html" }]
+            : undefined,
+        updatedLinks: [
+          { path: "reference.html", revision: "reference-new" },
+          { path: "reference-2.html", revision: "reference-2-new" },
+        ],
+        replayed: false,
+        warnings: [],
+      }));
+      const save = vi.fn(
+        async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
+          operationId: request.operationId,
+          kind: "save",
+          path: request.path,
+          revision: "saved",
+          content: request.content,
+          replayed: false,
+          warnings: [],
+        }),
+      );
+      const remote = {
+        moveEntry: move,
+        moveEntries: move,
+        saveText: save,
+        readFile: async (path: string) => {
+          await release.promise;
+          return {
+            kind: "text",
+            content: "new reference",
+            revision:
+              path === "reference.html" ? "reference-new" : "reference-2-new",
+            size: 13,
+          };
+        },
+        getTree: async () => ({ entries: [] }),
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const audit = {
+        operationId: "confirmed-move",
+        actor: "user",
+        client: "slate-web",
+        confirmationId: "confirmed",
+      };
+      let moving: ReturnType<BrowserApi["moveEntry"]> | undefined;
+      try {
+        moving =
+          mode === "single"
+            ? api.moveEntry({
+                ...audit,
+                sourcePath: "source.html",
+                destinationPath: "moved.html",
+                baseRevision: "base",
+              })
+            : api.moveEntries({
+                ...audit,
+                moves: [
+                  {
+                    sourcePath: "source.html",
+                    destinationPath: "moved.html",
+                    baseRevision: "base",
+                  },
+                ],
+              });
+        const outcome = await Promise.race([
+          moving,
+          new Promise((resolve) => setTimeout(() => resolve("blocked"), 900)),
+        ]);
+        expect(outcome).toMatchObject({
+          operationId: audit.operationId,
+          warnings: ["replica_refresh_pending"],
+        });
+        await expect(api.readCachedFile?.("other.html")).resolves.toMatchObject(
+          { content: "original" },
+        );
+        await expect(
+          api.saveText({
+            operationId: "other-edit-after-move",
+            actor: "user",
+            client: "slate-web",
+            path: "other.html",
+            baseRevision: "base",
+            content: "retained edit",
+          }),
+        ).resolves.toMatchObject({ queued: true });
+        const next = api.readCachedFile?.("third.html");
+        const availability = await Promise.race([
+          next,
+          new Promise((resolve) => setTimeout(() => resolve("blocked"), 100)),
+        ]);
+        expect(availability).toMatchObject({ content: "original" });
+        expect(save).not.toHaveBeenCalled();
+        expect(
+          await database.get("pendingOperations", "other-edit-after-move"),
+        ).toMatchObject({ content: "retained edit" });
+        release.resolve();
+        await engine.synchronize();
+        expect(move).toHaveBeenCalledTimes(1);
+        expect(save.mock.calls[0]?.[0]).toMatchObject({
+          operationId: "other-edit-after-move",
+          content: "retained edit",
+        });
+      } finally {
+        release.resolve();
+        await moving?.catch(() => undefined);
+        await engine.stop();
+      }
+    },
+    3_000,
+  );
+  test.each(["periodic", "restart"])(
+    "keeps edits durable behind Undo readback during %s without sending them early",
+    async (mode) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      for (const path of ["other.html", "third.html"]) {
+        await database.put("replica", {
+          path,
+          revision: "base",
+          kind: "html",
+          entryType: "file",
+          size: 8,
+          synced: true,
+          onlineOnly: false,
+          lastAccessed: 1,
+        });
+        await vault.write(path, new TextEncoder().encode("original"));
+      }
+      const reads = deferred<{
+        kind: "text";
+        content: string;
+        revision: string;
+        size: number;
+      }>();
+      const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+        async (request) => ({
+          operationId: request.operationId,
+          kind: "undo",
+          path: "undone.html",
+          revision: "restored",
+          warnings: [],
+          replayed: false,
+        }),
+      );
+      const saveText = vi.fn<BrowserApi["saveText"]>(async (request) => ({
+        operationId: request.operationId,
+        kind: "save",
+        path: request.path,
+        revision: "saved",
+        content: request.content,
+        warnings: [],
+        replayed: false,
+      }));
+      const remote = {
+        undoOperation,
+        saveText,
+        getTree: async () => ({ entries: [] }),
+        readFile: (_path: string, _priority: unknown, signal?: AbortSignal) =>
+          new Promise((resolve, reject) => {
+            reads.promise.then(resolve, reject);
+            signal?.addEventListener(
+              "abort",
+              () => reject(new NetworkError(new TypeError("interrupted"))),
+              { once: true },
+            );
+          }),
+      } as unknown as BrowserApi;
+      let controller = new AbortController();
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+        undefined,
+        () => true,
+        undefined,
+        () => controller.signal,
+      );
+      const originalUndo = "held-undo";
+      let saving: ReturnType<BrowserApi["saveText"]> | undefined;
+      try {
+        await api.undoOperation({
+          operationId: originalUndo,
+          actor: "user",
+          client: "slate-web",
+          targetOperationId: "original",
+        });
+        saving = api.saveText({
+          operationId: "other-edit",
+          actor: "user",
+          client: "slate-web",
+          path: "other.html",
+          baseRevision: "base",
+          content: "retained edit",
+        });
+        const outcome = await Promise.race([
+          saving,
+          new Promise((resolve) => setTimeout(() => resolve("blocked"), 900)),
+        ]);
+        expect(outcome).toMatchObject({
+          queued: true,
+          operationId: "other-edit",
+        });
+        expect(
+          await database.get("pendingOperations", "other-edit"),
+        ).toMatchObject({ content: "retained edit" });
+        if (mode === "restart") {
+          controller.abort();
+          await engine.stop();
+          database.close();
+          database = await openSlateDatabase(databaseName);
+          controller = new AbortController();
+          engine = new SyncEngine({
+            database,
+            vault,
+            transport: new BrowserSyncTransport(remote),
+          });
+          api = createOfflineApi(
+            remote,
+            database,
+            vault,
+            engine,
+            new DraftQueue({ database }),
+            undefined,
+            () => true,
+            undefined,
+            () => controller.signal,
+          );
+          await engine.initializeLocal();
+        }
+        const sending = engine.synchronize();
+        await vi.waitFor(() =>
+          expect(undoOperation.mock.calls.length).toBeGreaterThan(1),
+        );
+        expect(saveText).not.toHaveBeenCalled();
+        await expect(api.readCachedFile?.("third.html")).resolves.toMatchObject(
+          { content: "original" },
+        );
+        reads.resolve({
+          kind: "text",
+          content: "restored",
+          revision: "restored",
+          size: 8,
+        });
+        await sending;
+        await vi.waitFor(() => expect(saveText).toHaveBeenCalled());
+        expect(saveText.mock.calls[0]?.[0]).toMatchObject({
+          operationId: "other-edit",
+          content: "retained edit",
+        });
+        expect(
+          undoOperation.mock.calls.every(
+            ([request]) => request.operationId === originalUndo,
+          ),
+        ).toBe(true);
+        expect(await database.get("undoIntents", originalUndo)).toBeUndefined();
+      } finally {
+        reads.resolve({
+          kind: "text",
+          content: "restored",
+          revision: "restored",
+          size: 8,
+        });
+        controller.abort();
+        await saving?.catch(() => undefined);
+        await engine.stop();
+      }
+    },
+    3_000,
+  );
+  test("returns a confirmed Undo while a follow-up read waits and keeps cached reads available", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    await database.put("replica", {
+      path: "other.html",
+      revision: "other-1",
+      kind: "html",
+      entryType: "file",
+      size: 5,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    await vault.write("other.html", new TextEncoder().encode("other"));
+    const reads = deferred<never>();
+    void reads.promise.catch(() => undefined);
+    const gate = new TestMutationGateCoordinator().client();
+    const result = {
+      operationId: "confirmed-undo",
+      kind: "undo",
+      path: "note.html",
+      revision: "restored",
+      warnings: [],
+      replayed: false,
+    };
+    const remote = {
+      undoOperation: async () => result,
+      readFile: () => reads.promise,
+      getTree: async () => ({ entries: [] }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+    const sending = api.undoOperation({
+      operationId: result.operationId,
+      actor: "user",
+      client: "slate-web",
+      targetOperationId: "original",
+    });
+    const outcome = await Promise.race([
+      sending,
+      new Promise((resolve) => setTimeout(() => resolve("blocked"), 900)),
+    ]);
+    const cached = api.readCachedFile?.("other.html");
+    const availability = await Promise.race([
+      cached,
+      new Promise((resolve) => setTimeout(() => resolve("blocked"), 100)),
+    ]);
+    reads.reject(new NetworkError(new TypeError("unavailable")));
+    await sending.catch(() => undefined);
+    await cached;
+    expect(outcome).toMatchObject({
+      operationId: result.operationId,
+      warnings: ["replica_refresh_pending"],
+    });
+    expect(availability).toMatchObject({ content: "other" });
+    expect(await database.get("undoIntents", result.operationId)).toBeDefined();
+    await engine.stop();
+  });
+  test.each([
+    ["single", 404, "vault_path_not_found"],
+    ["batch", 409, "batch_upload_partial"],
+  ] as const)(
+    "retains original %s upload bytes after terminal %s/%s without a local file conflict",
+    async (mode, status, code) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const send = vi.fn().mockRejectedValue(new ApiError(status, code));
+      const remote = {
+        uploadFile: send,
+        uploadFiles: send,
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const bytes = Uint8Array.from([0, 128, 255]);
+      const audit = {
+        operationId: "terminal-upload",
+        actor: "user",
+        client: "slate-web",
+      };
+      const sending =
+        mode === "single"
+          ? api.uploadFile?.({
+              ...audit,
+              path: "removed/raw.bin",
+              content: new Blob([bytes]),
+            })
+          : api.uploadFiles?.({
+              ...audit,
+              parentPath: "removed",
+              files: [new File([bytes], "raw.bin")],
+            });
+      await expect(sending).rejects.toMatchObject({ status, code });
+      expect(await database.count("pendingOperations")).toBe(0);
+      expect(await database.count("conflicts")).toBe(0);
+      expect(await database.get("replica", "removed/raw.bin")).toBeUndefined();
+      expect(await vault.read("removed/raw.bin")).toBeUndefined();
+      await engine.synchronize();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(await engine.readRetainedUploadFiles(audit.operationId)).toEqual([
+        { path: "removed/raw.bin", content: bytes },
+      ]);
+      await engine.stop();
+    },
+  );
+  test("preserves a confirmed canonical upload when an older tree response arrives afterwards", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const oldTree = deferred<{ entries: [] }>();
+    const began = deferred<void>();
+    const bytes = new TextEncoder().encode("uploaded content");
+    const revision = await sha256Digest(bytes);
+    const getTree = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        began.resolve();
+        return oldTree.promise;
+      })
+      .mockResolvedValue({
+        entries: [
+          {
+            path: "canonical.html",
+            type: "file",
+            revision,
+            size: bytes.length,
+            hidden: false,
+          },
+        ],
+      });
+    const remote = {
+      getTree,
+      uploadFile: async () => ({
+        operationId: "race-upload",
+        kind: "upload",
+        path: "canonical.html",
+        revision,
+        warnings: [],
+        replayed: false,
+      }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const stale = api.getTree();
+    await began.promise;
+    await expect(
+      api.uploadFile?.({
+        operationId: "race-upload",
+        actor: "user",
+        client: "slate-web",
+        path: "requested.html",
+        content: new Blob([bytes], { type: "text/html" }),
+      }),
+    ).resolves.toMatchObject({ path: "canonical.html", queued: false });
+    oldTree.resolve({ entries: [] });
+    await stale;
+    expect(await database.get("replica", "canonical.html")).toMatchObject({
+      revision,
+      synced: true,
+    });
+    expect(await vault.read("canonical.html")).toEqual(bytes);
+    await engine.stop();
+  });
+
+  test("returns a confirmed batch result while follow-up cache reads are still waiting", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const reads = deferred<never>();
+    void reads.promise.catch(() => undefined);
+    const result = {
+      operationId: "confirmed-batch",
+      kind: "batch_save",
+      path: "one.html",
+      savedEntries: [
+        { path: "one.html", revision: "one-2" },
+        { path: "two.html", revision: "two-2" },
+      ],
+      warnings: [],
+      replayed: false,
+    };
+    const remote = {
+      replaceTexts: async () => result,
+      readFile: () => reads.promise,
+      getTree: async () => ({ entries: [] }),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const request = {
+      operationId: result.operationId,
+      actor: "user",
+      client: "slate-web",
+      items: result.savedEntries.map((entry) => ({
+        path: entry.path,
+        baseRevision: "old",
+        content: "new",
+      })),
+    };
+    const sending = api.replaceTexts?.(request);
+    const outcome = await Promise.race([
+      sending,
+      new Promise((resolve) => setTimeout(() => resolve("blocked"), 900)),
+    ]);
+    reads.reject(new NetworkError(new TypeError("read unavailable")));
+    await sending;
+    expect(outcome).toMatchObject({
+      operationId: result.operationId,
+      warnings: ["replica_refresh_pending"],
+    });
+    expect(
+      await database.get("pendingOperations", result.operationId),
+    ).toBeUndefined();
+    await engine.stop();
+  });
+
+  test("identifies only a durably queued server request as an unconfirmed mutation", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {
+      replaceTexts: async () => {
+        throw new NetworkError(new TypeError("response lost"));
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const request = {
+      operationId: "retained-request",
+      actor: "user",
+      client: "slate-web",
+      items: [{ path: "note.html", baseRevision: "base", content: "new" }],
+    };
+    await expect(api.replaceTexts?.(request)).rejects.toMatchObject({
+      name: "PendingMutationError",
+      operationId: request.operationId,
+    });
+    vi.stubGlobal("navigator", { onLine: false });
+    await expect(
+      api.replaceTexts?.({ ...request, operationId: "not-started" }),
+    ).rejects.not.toMatchObject({ name: "PendingMutationError" });
+    expect(
+      await database.get("pendingOperations", "not-started"),
+    ).toBeUndefined();
+    await engine.stop();
+  });
+  test("keeps a partial batch result as a receipt and releases its targets instead of endlessly replaying", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const send = vi
+      .fn()
+      .mockRejectedValue(new ApiError(409, "batch_save_partial"));
+    const remote = { replaceTexts: send } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const request = {
+      operationId: "partial-batch",
+      actor: "user",
+      client: "slate-web",
+      items: [
+        { path: "note.html", baseRevision: "before", content: "replacement" },
+      ],
+    };
+    await expect(api.replaceTexts?.(request)).rejects.toMatchObject({
+      code: "batch_save_partial",
+    });
+    expect(await database.count("pendingOperations")).toBe(0);
+    const receipt = await database.get(
+      "settings",
+      "syncOperationOutcome:partial-batch",
+    );
+    expect(JSON.parse(String(receipt?.value))).toMatchObject({
+      serverRequest: { request },
+      partial: true,
+    });
+    expect(engine.state.serverRequests).toContainEqual(
+      expect.objectContaining({
+        operationId: request.operationId,
+        status: "partial",
+      }),
+    );
+    await engine.synchronize();
+    expect(send).toHaveBeenCalledTimes(1);
+    await expect(
+      api.replaceTexts?.({
+        ...request,
+        operationId: "fresh-batch",
+        items: [{ ...request.items[0], baseRevision: "new-server-revision" }],
+      }),
+    ).rejects.toMatchObject({ code: "batch_save_partial" });
+    expect(send).toHaveBeenCalledTimes(2);
+    await engine.stop();
+  });
+  test.each([
+    [503, "operation_pending"],
+    [500, "internal_error"],
+  ] as const)(
+    "replays an ambiguous server response %s/%s with the original request after reload",
+    async (status, code) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const request = {
+        operationId: "original-online",
+        actor: "user",
+        client: "slate-web",
+        items: [
+          {
+            path: "target.html",
+            baseRevision: "base",
+            content: "selected replacement",
+          },
+        ],
+      };
+      const send = vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(status, code))
+        .mockResolvedValue({
+          operationId: request.operationId,
+          kind: "batch_save",
+          path: "target.html",
+          savedEntries: [{ path: "target.html", revision: "confirmed" }],
+          warnings: [],
+          replayed: true,
+        });
+      const remote = { replaceTexts: send } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await expect(api.replaceTexts?.(request)).rejects.toBeInstanceOf(
+        NetworkError,
+      );
+      expect(
+        await database.get("pendingOperations", request.operationId),
+      ).toMatchObject({ serverRequest: { request } });
+      await engine.stop();
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await engine.initializeLocal();
+      await engine.synchronize();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[0][0]).toEqual(request);
+      expect(send.mock.calls[1][0]).toEqual(request);
+      expect(
+        await database.get("pendingOperations", request.operationId),
+      ).toBeUndefined();
+      expect(engine.state.serverRequests).toContainEqual(
+        expect.objectContaining({
+          operationId: request.operationId,
+          status: "saved",
+        }),
+      );
+      await engine.stop();
+    },
+  );
+
+  test.each([
+    "confirmation_expired",
+    "confirmation_stale",
+    "confirmation_invalid",
+  ])(
+    "retires a definitive %s result with the original request and permits a new confirmation",
+    async (code) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const send = vi.fn().mockRejectedValue(new ApiError(409, code));
+      const remote = { repairLinks: send } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const request = {
+        operationId: "expired-request",
+        actor: "user",
+        client: "slate-web",
+        confirmationId: "expired-token",
+      };
+      await expect(
+        api.repairLinks?.(request, ["target.html"]),
+      ).rejects.toMatchObject({ status: 409, code });
+      expect(await database.count("pendingOperations")).toBe(0);
+      const receipt = await database.get(
+        "settings",
+        `syncOperationOutcome:${request.operationId}`,
+      );
+      expect(JSON.parse(String(receipt?.value))).toMatchObject({
+        serverRequest: { request },
+        rejection: { status: 409, code },
+      });
+      await engine.synchronize();
+      expect(send).toHaveBeenCalledTimes(1);
+      const fresh = {
+        ...request,
+        operationId: "fresh-request",
+        confirmationId: "fresh-token",
+      };
+      send.mockResolvedValueOnce({
+        operationId: fresh.operationId,
+        kind: "batch_save",
+        path: "target.html",
+        warnings: [],
+        replayed: false,
+      });
+      await expect(
+        api.repairLinks?.(fresh, ["target.html"]),
+      ).resolves.toMatchObject({ operationId: fresh.operationId });
+      await engine.stop();
+    },
+  );
+
+  test.each(["revision_conflict", "destination_exists"])(
+    "keeps a remote-only copy's definitive %s rejection out of file conflicts",
+    async (code) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      await database.put("replica", {
+        path: "source.bin",
+        kind: "binary",
+        revision: "base",
+        size: 7,
+        synced: true,
+        onlineOnly: true,
+        lastAccessed: 1,
+        entryType: "file",
+      });
+      const read = vi.fn();
+      const remote = {
+        duplicateEntry: vi.fn().mockRejectedValue(new ApiError(409, code)),
+        readFile: read,
+        readFileBytes: read,
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await expect(
+        api.duplicateEntry({
+          operationId: "rejected-copy",
+          actor: "user",
+          client: "slate-web",
+          sourcePath: "source.bin",
+          destinationPath: "destination.bin",
+        }),
+      ).rejects.toMatchObject({ code });
+      expect(read).not.toHaveBeenCalled();
+      expect(await database.count("pendingOperations")).toBe(0);
+      expect(await database.count("conflicts")).toBe(0);
+      expect(await database.get("replica", "destination.bin")).toBeUndefined();
+      await engine.stop();
+    },
+  );
+  test.each([
+    "replaceText",
+    "replaceTexts",
+    "restoreRevision",
+    "repairTimestamps",
+    "repairLinks",
+    "restoreTrash",
+    "purgeTrash",
+  ] as const)(
+    "retains an unconfirmed online-only %s request without blocking cached reads",
+    async (kind) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      await vault.write("other.html", new TextEncoder().encode("other"));
+      await database.put("replica", {
+        path: "other.html",
+        kind: "html",
+        revision: "other-1",
+        size: 5,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+        entryType: "file",
+      });
+      const sending = deferred<never>();
+      const remote = {
+        [kind === "replaceText" ? "saveText" : kind]: () => sending.promise,
+      } as unknown as BrowserApi;
+      const gate = new TestMutationGateCoordinator().client();
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        mutationGate: gate,
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database, mutationGate: gate }),
+        gate,
+      );
+      const audit = {
+        operationId: "server-request",
+        actor: "user",
+        client: "slate-web",
+      };
+      const request =
+        kind === "replaceTexts"
+          ? {
+              ...audit,
+              items: [
+                { path: "target.html", baseRevision: "base", content: "new" },
+              ],
+            }
+          : kind === "restoreTrash" || kind === "purgeTrash"
+            ? { ...audit, trashId: "trash-1" }
+            : {
+                ...audit,
+                path: "target.html",
+                baseRevision: "base",
+                content: "new",
+                revision: "old",
+                confirmationId: "confirmed",
+              };
+      const call = (
+        api[kind] as (request: unknown, paths?: string[]) => Promise<unknown>
+      )(request, ["target.html"]);
+      try {
+        await expect(call).rejects.toBeInstanceOf(NetworkError);
+        expect(
+          await database.get("pendingOperations", audit.operationId),
+        ).toMatchObject({ serverRequest: { kind, request } });
+        await expect(api.readCachedFile?.("other.html")).resolves.toMatchObject(
+          { content: "other" },
+        );
+      } finally {
+        sending.reject(new NetworkError(new TypeError("offline")));
+        await engine.stop();
+      }
+    },
+    2_000,
+  );
+
+  test.each(["duplicateEntry", "trashEntry"] as const)(
+    "keeps online-only %s available without projecting an unconfirmed target",
+    async (kind) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      await database.put("replica", {
+        path: "remote.bin",
+        kind: "binary",
+        revision: "remote-1",
+        size: 10,
+        synced: true,
+        onlineOnly: true,
+        lastAccessed: 1,
+        entryType: "file",
+      });
+      const sending = deferred<never>();
+      const remote = { [kind]: () => sending.promise } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const audit = {
+        operationId: "remote-only",
+        actor: "user",
+        client: "slate-web",
+      };
+      const request =
+        kind === "duplicateEntry"
+          ? { ...audit, sourcePath: "remote.bin", destinationPath: "copy.bin" }
+          : { ...audit, path: "remote.bin", baseRevision: "remote-1" };
+      try {
+        await expect(
+          (api[kind] as (r: unknown) => Promise<unknown>)(request),
+        ).rejects.toBeInstanceOf(NetworkError);
+        expect(
+          await database.get("pendingOperations", audit.operationId),
+        ).toMatchObject({ serverRequest: { kind } });
+        expect(await database.get("replica", "remote.bin")).toMatchObject({
+          onlineOnly: true,
+          synced: true,
+        });
+        expect(await database.get("replica", "copy.bin")).toBeUndefined();
+      } finally {
+        sending.reject(new NetworkError(new TypeError("offline")));
+        await engine.stop();
+      }
+    },
+    2_000,
+  );
+
+  test.each(["file", "directory", "copy", "trash"])(
+    "keeps a %s mutation durable without waiting for a stalled server",
+    async (kind) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const content = "original local content";
+      await database.put("replica", {
+        path: "source.html",
+        kind: "html",
+        revision: "source-1",
+        size: content.length,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+        entryType: "file",
+        textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+      });
+      await vault.write("source.html", new TextEncoder().encode(content));
+      const sending = deferred<never>();
+      const remote = {
+        createFile: () => sending.promise,
+        createDirectory: () => sending.promise,
+        duplicateEntry: () => sending.promise,
+        uploadFiles: () => sending.promise,
+        trashEntry: () => sending.promise,
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const audit = {
+        operationId: "stalled-mutation",
+        actor: "user",
+        client: "slate-web",
+      };
+      const result =
+        kind === "file"
+          ? await api.createFile({ ...audit, path: "new.html" })
+          : kind === "directory"
+            ? await api.createDirectory({ ...audit, path: "new-folder" })
+            : kind === "copy"
+              ? await api.duplicateEntry({
+                  ...audit,
+                  sourcePath: "source.html",
+                  destinationPath: "copy.html",
+                })
+              : await api.trashEntry({
+                  ...audit,
+                  path: "source.html",
+                  baseRevision: "source-1",
+                });
+      expect(result).toMatchObject({
+        operationId: "stalled-mutation",
+        queued: true,
+      });
+      expect(
+        await database.get("pendingOperations", "stalled-mutation"),
+      ).toBeDefined();
+      expect(new TextDecoder().decode(await vault.read("source.html"))).toBe(
+        content,
+      );
+      sending.reject(new NetworkError(new TypeError("offline")));
+      await engine.stop();
+    },
+    2_000,
+  );
+
+  test.each([
+    { collision: false, external: false },
+    { collision: true, external: false },
+    { collision: false, external: true },
+  ])(
+    "reuses an offline upload's fixed path and ID through confirmation/reload/conflict: %j",
+    async ({ collision, external }) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const bytes = Uint8Array.from([0, 255, 3]);
+      const existing = Uint8Array.from([0, 128, 7]);
+      const originalPath = "_assets/share.bin";
+      const effectivePath = collision ? "_assets/share-2.bin" : originalPath;
+      const server = new Map<string, Uint8Array>(
+        collision ? [[originalPath, existing]] : [],
+      );
+      await database.put("replica", {
+        path: "_assets",
+        kind: "metadata",
+        entryType: "directory",
+        revision: "directory",
+        size: 0,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+      });
+      if (collision) {
+        await database.put("replica", {
+          path: originalPath,
+          kind: "binary",
+          entryType: "file",
+          revision: await sha256Digest(existing),
+          size: existing.length,
+          synced: true,
+          onlineOnly: false,
+          lastAccessed: 1,
+        });
+        await vault.write(originalPath, existing);
+      }
+      const upload = vi.fn<NonNullable<BrowserApi["uploadFile"]>>(
+        async (request) => {
+          expect(request.operationId).toBe("retained-offline-share");
+          expect(request.path).toBe(effectivePath);
+          expect(request.exactPath).toBe("true");
+          const content = new Uint8Array(await request.content.arrayBuffer());
+          expect(content).toEqual(bytes);
+          if (server.has(request.path))
+            throw new ApiError(409, "destination_exists");
+          server.set(request.path, content);
+          return {
+            operationId: request.operationId,
+            kind: "upload",
+            path: request.path,
+            revision: await sha256Digest(content),
+            replayed: false,
+            warnings: [],
+          };
+        },
+      );
+      const remote = {
+        uploadFile: upload,
+        getTree: async () => ({
+          entries: [
+            { path: "_assets", type: "directory", hidden: false },
+            ...(await Promise.all(
+              [...server].map(async ([path, content]) => ({
+                path,
+                type: "file",
+                revision: await sha256Digest(content),
+                size: content.length,
+                hidden: false,
+              })),
+            )),
+          ],
+        }),
+        readFile: async (path: string) => ({
+          kind: "binary",
+          revision: await sha256Digest(server.get(path) as Uint8Array),
+          size: server.get(path)?.length ?? 0,
+          mediaType: "application/octet-stream",
+        }),
+        readFileBytes: async (path: string) => server.get(path),
+      } as unknown as BrowserApi;
+      const makeEngine = () =>
+        new SyncEngine({
+          database: database as SlateDatabase,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+        });
+      let engine = makeEngine();
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const request = {
+        operationId: "retained-offline-share",
+        actor: "user",
+        client: "slate-web",
+        path: originalPath,
+        deduplicate: "true" as const,
+        attachment: true as const,
+        content: new Blob([bytes], { type: "application/octet-stream" }),
+      };
+      vi.stubGlobal("navigator", { onLine: false });
+      try {
+        await expect(api.uploadFile?.(request)).resolves.toMatchObject({
+          queued: true,
+          path: effectivePath,
+        });
+        const pending = await database.get(
+          "pendingOperations",
+          request.operationId,
+        );
+        await expect(api.uploadFile?.(request)).resolves.toMatchObject({
+          queued: true,
+          path: effectivePath,
+        });
+        expect(
+          await database.get("pendingOperations", request.operationId),
+        ).toEqual(pending);
+        expect(upload).not.toHaveBeenCalled();
+        await expect(
+          api.uploadFile?.({ ...request, deduplicate: "false" }),
+        ).rejects.toThrow("operation_id_reused");
+        await expect(
+          api.uploadFile?.({ ...request, content: new Blob(["changed"]) }),
+        ).rejects.toThrow("operation_id_reused");
+        vi.stubGlobal("navigator", { onLine: true });
+        if (external) {
+          server.set(effectivePath, existing);
+          await engine.synchronize();
+          const conflict = await database.get("conflicts", request.operationId);
+          expect(conflict).toMatchObject({
+            upload: {
+              offlineRequest: {
+                operationId: request.operationId,
+                path: originalPath,
+              },
+              content: bytes,
+            },
+            serverBytes: existing,
+          });
+          await expect(api.uploadFile?.(request)).rejects.toMatchObject({
+            status: 409,
+            code: "upload_conflict",
+          });
+          await expect(
+            api.uploadFile?.({ ...request, deduplicate: "false" }),
+          ).rejects.toThrow("operation_id_reused");
+          await expect(
+            api.uploadFile?.({ ...request, content: new Blob(["changed"]) }),
+          ).rejects.toThrow("operation_id_reused");
+          expect(await database.get("conflicts", request.operationId)).toEqual(
+            conflict,
+          );
+          expect(await database.count("pendingOperations")).toBe(0);
+          expect(upload).toHaveBeenCalledOnce();
+          await engine.stop();
+          database.close();
+          database = await openSlateDatabase(databaseName);
+          engine = makeEngine();
+          await engine.initializeLocal();
+          api = createOfflineApi(
+            remote,
+            database,
+            vault,
+            engine,
+            new DraftQueue({ database }),
+          );
+          vi.stubGlobal("navigator", { onLine: false });
+          await expect(api.uploadFile?.(request)).rejects.toMatchObject({
+            status: 409,
+            code: "upload_conflict",
+          });
+          expect(await database.get("conflicts", request.operationId)).toEqual(
+            conflict,
+          );
+          expect(upload).toHaveBeenCalledOnce();
+          await engine.resolveConflict(request.operationId, "server");
+          expect(await database.count("conflicts")).toBe(0);
+          expect(await vault.read(effectivePath)).toEqual(existing);
+          return;
+        }
+        await expect(api.uploadFile?.(request)).resolves.toMatchObject({
+          queued: false,
+          path: effectivePath,
+        });
+        await engine.synchronize();
+        expect(await database.count("pendingOperations")).toBe(0);
+        expect(upload).toHaveBeenCalledOnce();
+        await engine.stop();
+        database.close();
+        database = await openSlateDatabase(databaseName);
+        engine = makeEngine();
+        await engine.initializeLocal();
+        api = createOfflineApi(
+          remote,
+          database,
+          vault,
+          engine,
+          new DraftQueue({ database }),
+        );
+        vi.stubGlobal("navigator", { onLine: false });
+        await expect(api.uploadFile?.(request)).resolves.toMatchObject({
+          queued: false,
+          path: effectivePath,
+        });
+        await expect(
+          api.uploadFile?.({ ...request, path: "_assets/other.bin" }),
+        ).rejects.toThrow("operation_id_reused");
+        expect(await database.count("pendingOperations")).toBe(0);
+        expect(upload).toHaveBeenCalledOnce();
+        expect(await vault.read(effectivePath)).toEqual(bytes);
+        if (collision) expect(await vault.read(originalPath)).toEqual(existing);
+      } finally {
+        await engine.stop();
+      }
+    },
+  );
+
+  test("retains an upload's original request while its canonical path is unknown", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const original = Uint8Array.from([0, 10, 255]);
+    const incoming = Uint8Array.from([0, 20, 255]);
+    await database.put("replica", {
+      path: "image.png",
+      kind: "binary",
+      revision: "original-1",
+      size: 3,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+      entryType: "file",
+    });
+    await vault.write("image.png", original);
+    const sending = deferred<never>();
+    const remote = {
+      uploadFile: () => sending.promise,
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const result = await api.uploadFile?.({
+      operationId: "stalled-upload",
+      actor: "user",
+      client: "slate-web",
+      path: "image.png",
+      deduplicate: "true",
+      content: new Blob([incoming], { type: "image/png" }),
+    });
+    expect(result).toMatchObject({ queued: true, canonicalPending: true });
+    expect(await vault.read("image.png")).toEqual(original);
+    expect(
+      await database.get("pendingOperations", "stalled-upload"),
+    ).toMatchObject({
+      upload: {
+        content: incoming,
+        request: { path: "image.png", deduplicate: "true" },
+      },
+    });
+    await expect(
+      api.readEditingFile?.("image.png", false),
+    ).resolves.toMatchObject({ kind: "binary", revision: "original-1" });
+    try {
+      await expect(
+        api.trashEntry({
+          operationId: "trash-original",
+          actor: "user",
+          client: "slate-web",
+          path: "image.png",
+          baseRevision: "original-1",
+        }),
+      ).rejects.toThrow("trash_blocked_by_unsynced_work");
+    } finally {
+      sending.reject(new NetworkError(new TypeError("offline")));
+      await engine.stop();
+    }
+  }, 2_000);
+
+  test.each(["rename", "dedup"])(
+    "recovers an upload's %s result with its original request after reload",
+    async (mode) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const old = new TextEncoder().encode("old asset");
+      const incoming = new TextEncoder().encode("new upload");
+      const oldRevision = createHash("sha256").update(old).digest("hex");
+      const revision = createHash("sha256").update(incoming).digest("hex");
+      const canonical = mode === "rename" ? "original-2.html" : "reused.html";
+      for (const path of [
+        "original.html",
+        ...(mode === "dedup" ? [canonical] : []),
+      ]) {
+        await database.put("replica", {
+          path,
+          kind: "html",
+          revision: oldRevision,
+          size: old.length,
+          synced: true,
+          onlineOnly: false,
+          lastAccessed: 1,
+          entryType: "file",
+          textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+        });
+        await vault.write(path, old);
+      }
+      if (mode === "dedup")
+        await database.put("drafts", {
+          path: canonical,
+          revision: 1,
+          baseRevision: oldRevision,
+          content: "unsynced local edit",
+          updatedAt: 1,
+        });
+      const lost = deferred<never>();
+      const requests: string[] = [];
+      const response = {
+        operationId: "same-upload",
+        kind: "upload" as const,
+        path: canonical,
+        revision,
+        replayed: true,
+        warnings: [],
+      };
+      const remote = {
+        uploadFile: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0],
+        ) => {
+          const serialized = JSON.stringify([
+            request.operationId,
+            request.path,
+            request.deduplicate,
+            request.exactPath,
+            [...new Uint8Array(await request.content.arrayBuffer())],
+          ]);
+          requests.push(serialized);
+          if (requests.length === 1) return lost.promise;
+          if (serialized !== requests[0])
+            throw new ApiError(409, "operation_id_reused");
+          return response;
+        },
+      } as unknown as BrowserApi;
+      let engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await expect(
+        api.uploadFile?.({
+          operationId: "same-upload",
+          actor: "user",
+          client: "slate-web",
+          path: "original.html",
+          deduplicate: "true",
+          attachment: true,
+          content: new Blob([incoming], { type: "text/html" }),
+        }),
+      ).resolves.toMatchObject({ canonicalPending: true });
+      await vi.waitFor(() => expect(requests).toHaveLength(1));
+      lost.reject(new NetworkError(new TypeError("response lost")));
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await engine.initializeLocal();
+      await engine.synchronize();
+      expect(
+        await database.get("pendingOperations", "same-upload"),
+      ).toBeUndefined();
+      expect((await engine.operationOutcome("same-upload"))?.status).toBe(
+        "saved",
+      );
+      expect(engine.state.uploadRequests).toContainEqual(
+        expect.objectContaining({
+          operationId: "same-upload",
+          paths: [canonical],
+          pending: false,
+          attachment: true,
+        }),
+      );
+      expect(await vault.read("original.html")).toEqual(old);
+      if (mode === "rename") {
+        expect(await vault.read(canonical)).toEqual(incoming);
+        await expect(
+          api.readEditingFile?.(canonical, false),
+        ).resolves.toMatchObject({ content: "new upload", revision });
+      } else {
+        expect(new TextDecoder().decode(await vault.read(canonical))).toBe(
+          "unsynced local edit",
+        );
+        expect(await database.get("replica", canonical)).toMatchObject({
+          revision: oldRevision,
+        });
+      }
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toBe(requests[0]);
+      const pendingBeforeResume = await database.count("pendingOperations");
+      const stateBeforeResume = engine.state.pendingCount;
+      vi.stubGlobal("navigator", { onLine: false });
+      const resumed = await api.uploadFile?.({
+        operationId: "same-upload",
+        actor: "user",
+        client: "slate-web",
+        path: "original.html",
+        deduplicate: "true",
+        attachment: true,
+        content: new Blob([incoming], { type: "text/html" }),
+      });
+      const confirmation = resumed?.canonicalPending
+        ? resumed.completion
+        : resumed;
+      await expect(
+        Promise.race([
+          confirmation,
+          new Promise((resolve) => setTimeout(() => resolve("blocked"), 900)),
+        ]),
+      ).resolves.toMatchObject({ path: canonical });
+      expect(
+        await database.get("pendingOperations", "same-upload"),
+      ).toBeUndefined();
+      expect(await database.count("pendingOperations")).toBe(
+        pendingBeforeResume,
+      );
+      expect(engine.state.pendingCount).toBe(stateBeforeResume);
+      expect(requests).toHaveLength(2);
+      await expect(
+        api.uploadFile?.({
+          operationId: "same-upload",
+          actor: "user",
+          client: "slate-web",
+          path: "original.html",
+          deduplicate: "true",
+          attachment: true,
+          content: new Blob(["changed"], { type: "text/html" }),
+        }),
+      ).rejects.toThrow("operation_id_reused");
+      await engine.stop();
+    },
+  );
+
   test.each(["move", "undo"])(
     "keeps cached files usable while a stalled %s recovery remains pending",
     async (kind) => {
@@ -6618,6 +8162,7 @@ describe("createOfflineApi", () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
     let undoCalls = 0;
+    const undoIds: string[] = [];
     let saveCalls = 0;
     let moveCalls = 0;
     let trashCalls = 0;
@@ -6625,6 +8170,7 @@ describe("createOfflineApi", () => {
     const remote = {
       undoOperation: async (request: { operationId: string }) => {
         undoCalls += 1;
+        undoIds.push(request.operationId);
         if (!online) {
           throw new NetworkError(new TypeError("response lost"));
         }
@@ -6731,8 +8277,14 @@ describe("createOfflineApi", () => {
         baseRevision: "revision-target",
         content: "must not be sent",
       }),
-    ).rejects.toThrow("network_request_failed");
+    ).rejects.toThrow("stale_mutation_path");
     expect(saveCalls).toBe(0);
+    expect(
+      await readMutationClaim(database, "stale-save-after-undo", "pending"),
+    ).toMatchObject({
+      errorCode: "stale_mutation_path",
+      payload: { content: "must not be sent" },
+    });
 
     await expect(
       api.moveEntry({
@@ -6761,7 +8313,8 @@ describe("createOfflineApi", () => {
     await expect(api.getTree()).resolves.toMatchObject({
       entries: [expect.objectContaining({ path: "target.md" })],
     });
-    expect(undoCalls).toBe(5);
+    expect(undoCalls).toBeGreaterThan(1);
+    expect([...new Set(undoIds)]).toEqual(["ambiguous-undo"]);
     expect(await database.get("undoIntents", "ambiguous-undo")).toBeUndefined();
     expect(await database.get("replica", "renamed.md")).toBeUndefined();
     expect(new TextDecoder().decode(await vault.read("target.md"))).toBe(
@@ -9176,70 +10729,103 @@ describe("createOfflineApi", () => {
     }
   }, 2_000);
 
-  test("accepts a durable save without waiting for a stalled server and later synchronizes it", async () => {
-    database = await openSlateDatabase(databaseName);
-    const vault = new MemoryVault();
-    const release = deferred<void>();
-    const remote = {
-      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
-        await release.promise;
-        return {
-          operationId: request.operationId,
-          kind: "save" as const,
-          path: request.path,
-          replayed: false,
-          warnings: [],
-          revision: "server-2",
-          content: request.content,
-        };
-      },
-    } as unknown as BrowserApi;
-    const engine = new SyncEngine({
-      database,
-      vault,
-      transport: new BrowserSyncTransport(remote),
-      readPersistence: async () => true,
-    });
-    const api = createOfflineApi(
-      remote,
-      database,
-      vault,
-      engine,
-      new DraftQueue({ database }),
-    );
-    try {
-      const result = await api.saveText({
-        operationId: "slow-save",
-        actor: "user",
-        client: "slate-web",
-        path: "note.md",
-        baseRevision: "server-1",
-        content: "durable edit",
+  test.each(["pending", "confirmed"])(
+    "accepts a stalled durable save and rebases newer input after the preceding operation is %s",
+    async (preceding) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const release = deferred<void>();
+      const requests: Array<Parameters<BrowserApi["saveText"]>[0]> = [];
+      const remote = {
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          requests.push(request);
+          if (request.operationId === "slow-save") await release.promise;
+          else
+            expect(request).toMatchObject({
+              baseRevision: "server-2",
+              content: "remote head\nmiddle newer\nremote tail",
+            });
+          return {
+            operationId: request.operationId,
+            kind: "save" as const,
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision:
+              request.operationId === "slow-save" ? "server-2" : "server-3",
+            content:
+              request.operationId === "slow-save"
+                ? "remote head\nmiddle local\nremote tail"
+                : request.content,
+            ...(request.operationId === "slow-save" ? { merged: true } : {}),
+          };
+        },
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+        readPersistence: async () => true,
       });
-      expect(result).toMatchObject({
-        queued: true,
-        operationId: "slow-save",
-        revision: "server-1",
-      });
-      expect(
-        await database.get("pendingOperations", "slow-save"),
-      ).toMatchObject({ content: "durable edit" });
-      expect(
-        await database.get("pendingOperations", "slow-save"),
-      ).not.toHaveProperty("confirmationRequired");
-      release.resolve();
-      await engine.synchronize();
-      expect(await database.getAll("pendingOperations")).toEqual([]);
-      expect(engine.state.confirmedSave).toMatchObject({
-        operationId: "slow-save",
-        content: "durable edit",
-        revision: "server-2",
-      });
-    } finally {
-      release.resolve();
-      await engine.synchronize();
-    }
-  }, 2_000);
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      try {
+        const result = await api.saveText({
+          operationId: "slow-save",
+          actor: "user",
+          client: "slate-web",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "head\nmiddle local\ntail",
+        });
+        expect(result).toMatchObject({
+          queued: true,
+          operationId: "slow-save",
+          revision: "server-1",
+        });
+        expect(
+          await database.get("pendingOperations", "slow-save"),
+        ).toMatchObject({ content: "head\nmiddle local\ntail" });
+        expect(
+          await database.get("pendingOperations", "slow-save"),
+        ).not.toHaveProperty("confirmationRequired");
+        if (preceding === "confirmed") {
+          release.resolve();
+          await engine.synchronize();
+        }
+        const newer = api.saveText({
+          operationId: "newer-save",
+          actor: "user",
+          client: "slate-web",
+          path: "note.md",
+          baseRevision: "server-1",
+          content: "head\nmiddle newer\ntail",
+          autoMerge: false,
+        });
+        if (preceding === "pending") {
+          await expect(newer).resolves.toMatchObject({ queued: true });
+          release.resolve();
+        } else
+          await expect(newer).resolves.toMatchObject({ revision: "server-3" });
+        await engine.synchronize();
+        expect(await database.getAll("pendingOperations")).toEqual([]);
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toMatchObject({
+          baseRevision: "server-2",
+          content: "remote head\nmiddle newer\nremote tail",
+        });
+      } finally {
+        release.resolve();
+        await engine.synchronize();
+      }
+    },
+    3_000,
+  );
 
   test.each([false, true])(
     "accepts a durably queued offline save with a preceding operation: %s",

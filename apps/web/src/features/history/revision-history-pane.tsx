@@ -2,6 +2,7 @@ import { MergeView } from "@codemirror/merge";
 import { EditorState } from "@codemirror/state";
 import { EditorView, lineNumbers } from "@codemirror/view";
 import { useEffect, useRef, useState } from "react";
+import { ApiError, PendingMutationError } from "../../api/client";
 import type {
   RevisionListResponse,
   RevisionReadResponse,
@@ -197,9 +198,15 @@ export function RevisionHistoryPane({
         );
         setRefresh((value) => value + 1);
       }
-    } catch {
+    } catch (error) {
       if (latest.current.current?.path === pending.expected.path)
-        setError(ja.history.operationFailed);
+        setError(
+          error instanceof PendingMutationError
+            ? ja.app.operationUnconfirmed
+            : error instanceof ApiError && error.code.endsWith("_partial")
+              ? ja.app.operationPartiallyCompleted
+              : ja.history.operationFailed,
+        );
     } finally {
       setBusy(false);
     }

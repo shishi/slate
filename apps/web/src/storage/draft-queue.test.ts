@@ -10,8 +10,8 @@ import {
 } from "./browser-mutation";
 import {
   deleteSlateDatabase,
+  type LocalPendingOperationRecord,
   openSlateDatabase,
-  type PendingOperationRecord,
   type SlateDatabase,
   writeDraft,
 } from "./database";
@@ -50,42 +50,42 @@ describe("DraftQueue", () => {
   test.each([
     [
       "operationId",
-      (operation: PendingOperationRecord) => ({
+      (operation: LocalPendingOperationRecord) => ({
         ...operation,
         operationId: "other-operation",
       }),
     ],
     [
       "path",
-      (operation: PendingOperationRecord) => ({
+      (operation: LocalPendingOperationRecord) => ({
         ...operation,
         path: "other.md",
       }),
     ],
     [
       "baseRevision",
-      (operation: PendingOperationRecord) => ({
+      (operation: LocalPendingOperationRecord) => ({
         ...operation,
         baseRevision: "other-revision",
       }),
     ],
     [
       "content",
-      (operation: PendingOperationRecord) => ({
+      (operation: LocalPendingOperationRecord) => ({
         ...operation,
         content: "other literal",
       }),
     ],
     [
       "createdAt",
-      (operation: PendingOperationRecord) => ({
+      (operation: LocalPendingOperationRecord) => ({
         ...operation,
         createdAt: 2,
       }),
     ],
     [
       "confirmationRequired",
-      (operation: PendingOperationRecord) => ({
+      (operation: LocalPendingOperationRecord) => ({
         ...operation,
         confirmationRequired: false,
       }),
@@ -93,7 +93,7 @@ describe("DraftQueue", () => {
   ])(
     "compares complete pending operation identity when %s differs",
     (_field, change) => {
-      const operation: PendingOperationRecord = {
+      const operation: LocalPendingOperationRecord = {
         operationId: "operation-1",
         path: "note.md",
         baseRevision: "revision-1",

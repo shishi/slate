@@ -193,6 +193,384 @@ function openEntryActions(label: string) {
 }
 
 describe("App", () => {
+  test("uses the confirmed baseline when a retained share callback resumes after an earlier save", async () => {
+    const combined = "combined pending work";
+    const canonical = "canonical header\ncombined pending work";
+    const entries = new Map([
+      [
+        "https://slate.test/shared/file",
+        new Response("asset", { headers: { "X-Slate-File-Name": "new.bin" } }),
+      ],
+    ]);
+    const cache = {
+      keys: async () => [...entries.keys()].map((url) => ({ url })),
+      match: async (request: string | { url: string }) =>
+        entries
+          .get(typeof request === "string" ? request : request.url)
+          ?.clone(),
+      put: async (url: string, response: Response) => {
+        entries.set(url, response);
+      },
+      delete: async (url: string) => entries.delete(url),
+    };
+    vi.stubGlobal("caches", { has: async () => true, open: async () => cache });
+    const finished =
+      Promise.withResolvers<
+        Awaited<ReturnType<NonNullable<BrowserApi["uploadFile"]>>>
+      >();
+    const upload = vi.fn<NonNullable<BrowserApi["uploadFile"]>>(
+      async (request) => ({
+        operationId: request.operationId,
+        kind: "upload",
+        path: request.path,
+        replayed: false,
+        warnings: [],
+        queued: true,
+        canonicalPending: true,
+        completion: finished.promise,
+      }),
+    );
+    const api = createApi({
+      getTree: async () => ({
+        entries: [
+          ...tree.entries,
+          { path: "_assets", type: "directory", hidden: false },
+        ],
+      }),
+      readCachedFile: async () => ({
+        kind: "text",
+        content: combined,
+        baselineValue: combined,
+        revision: "base",
+        queuedOperationId: "combined-save",
+        size: combined.length,
+      }),
+      uploadFile: upload,
+    });
+    const enqueueDraft = vi.fn(async () => undefined);
+    const sync = {
+      enqueueDraft,
+      flushDrafts: async () => undefined,
+      state: {
+        status: "offline" as const,
+        pendingCount: 1,
+        persistentStorage: true,
+        conflicts: [],
+      },
+    };
+    const mounted = render(<App api={api} sync={sync} />);
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      const inbox = await screen.findByRole("region", {
+        name: "共有されたファイル",
+      });
+      const button = within(inbox).getByRole("button", {
+        name: "この文書の末尾に添付",
+      });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+      mounted.rerender(
+        <App
+          api={api}
+          sync={{
+            ...sync,
+            state: {
+              ...sync.state,
+              status: "synced",
+              pendingCount: 0,
+              confirmedSave: {
+                operationId: "combined-save",
+                path: "note.md",
+                baseRevision: "base",
+                savedValue: combined,
+                revision: "confirmed",
+                content: canonical,
+              },
+            },
+          }}
+        />,
+      );
+      await waitFor(() =>
+        expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+          canonical,
+        ),
+      );
+      await act(async () =>
+        finished.resolve({
+          operationId: upload.mock.calls[0]?.[0].operationId ?? "share",
+          kind: "upload",
+          path: "_assets/new.bin",
+          revision: "asset",
+          replayed: false,
+          warnings: [],
+        }),
+      );
+      await waitFor(() => expect(inbox).not.toBeInTheDocument());
+      expect(enqueueDraft).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseRevision: "confirmed",
+          content: `${canonical}\n[new.bin](_assets/new.bin)\n`,
+        }),
+      );
+    } finally {
+      mounted.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each([false, true])(
+    "rolls back only its own uncommitted shared insertion and retains later input (%s)",
+    async (editDuringFailure) => {
+      const assetPath = "_assets/資料-2.bin";
+      const markup = `[資料.bin](${encodeURI(assetPath)})`;
+      const initial = `body\n${markup}\n`;
+      const entries = new Map([
+        [
+          "https://slate.test/shared/file",
+          new Response(Uint8Array.from([0, 255, 3]), {
+            headers: {
+              "X-Slate-File-Name": encodeURIComponent("資料.bin"),
+              "Content-Type": "application/octet-stream",
+            },
+          }),
+        ],
+      ]);
+      const cache = {
+        keys: async () => [...entries.keys()].map((url) => ({ url })),
+        match: async (request: string | { url: string }) =>
+          entries
+            .get(typeof request === "string" ? request : request.url)
+            ?.clone(),
+        put: async (url: string, response: Response) => {
+          entries.set(url, response);
+        },
+        delete: async (url: string) => entries.delete(url),
+      };
+      vi.stubGlobal("caches", {
+        has: async () => true,
+        open: async () => cache,
+      });
+      const failure = Promise.withResolvers<void>();
+      let injected = false;
+      let latestDraft = "";
+      const upload = vi.fn<NonNullable<BrowserApi["uploadFile"]>>(
+        async (request) => ({
+          operationId: request.operationId,
+          kind: "upload",
+          path: assetPath,
+          revision: "asset",
+          replayed: false,
+          warnings: [],
+        }),
+      );
+      const mounted = render(
+        <App
+          api={createApi({
+            getTree: async () => ({
+              entries: [
+                ...tree.entries,
+                { path: "_assets", type: "directory", hidden: false },
+              ],
+            }),
+            readFile: async () => ({
+              kind: "text",
+              content: initial,
+              revision: "base",
+              size: initial.length,
+            }),
+            uploadFile: upload,
+          })}
+          sync={{
+            enqueueDraft: async (draft) => {
+              latestDraft = draft.content;
+            },
+            flushDrafts: async () => {
+              if (!injected && latestDraft.split(markup).length - 1 === 2) {
+                injected = true;
+                await failure.promise;
+              }
+            },
+          }}
+        />,
+      );
+      try {
+        await settleEffects();
+        fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+        const editor = await screen.findByRole("textbox", {
+          name: "本文エディター",
+        });
+        const inbox = await screen.findByRole("region", {
+          name: "共有されたファイル",
+        });
+        const button = within(inbox).getByRole("button", {
+          name: "この文書の末尾に添付",
+        });
+        await waitFor(() => expect(button).toBeEnabled());
+        fireEvent.click(button);
+        await waitFor(() => expect(injected).toBe(true));
+        if (editDuringFailure) {
+          const view = EditorView.findFromDOM(editor);
+          act(() =>
+            view?.dispatch({
+              changes: { from: view.state.doc.length, insert: "new input" },
+            }),
+          );
+        }
+        await act(async () =>
+          failure.reject(new DOMException("draft quota", "QuotaExceededError")),
+        );
+        await waitFor(() =>
+          expect(within(inbox).getByRole("alert")).toHaveTextContent(
+            "添付できなかったファイルは保持しています",
+          ),
+        );
+        if (editDuringFailure) {
+          expect(
+            EditorView.findFromDOM(editor)?.state.doc.toString(),
+          ).toContain("new input");
+          expect(
+            EditorView.findFromDOM(editor)?.state.doc.toString().split(markup)
+              .length,
+          ).toBe(3);
+        } else {
+          await waitFor(() =>
+            expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+              initial,
+            ),
+          );
+          await waitFor(() => expect(button).toBeEnabled());
+          fireEvent.click(button);
+          await waitFor(() => expect(inbox).not.toBeInTheDocument());
+          expect(
+            EditorView.findFromDOM(editor)?.state.doc.toString().split(markup)
+              .length,
+          ).toBe(3);
+          expect(upload.mock.calls[1]?.[0].operationId).toBe(
+            upload.mock.calls[0]?.[0].operationId,
+          );
+        }
+      } finally {
+        failure.reject(new DOMException("draft quota", "QuotaExceededError"));
+        mounted.unmount();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  test("chooses the latest accepted operation when several late receipts arrive in UUID order", async () => {
+    const undoOperation = vi.fn<BrowserApi["undoOperation"]>(async (request) =>
+      operationResult(request.operationId, "undo", "target.md"),
+    );
+    const api = createApi({ undoOperation });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      state: {
+        status: "synced" as const,
+        persistentStorage: true,
+        pendingCount: 0,
+        conflicts: [],
+      },
+    };
+    const rendered = render(<App api={api} sync={sync} />);
+    await settleEffects();
+    const results = [
+      { operationId: "a-newer", createdAt: 2 },
+      { operationId: "z-older", createdAt: 1 },
+    ].map(({ operationId, createdAt }) => ({
+      operationId,
+      createdAt,
+      kind: "duplicateEntry" as const,
+      paths: ["target.md"],
+      status: "saved" as const,
+      result: operationResult(operationId, "duplicate", "target.md"),
+    }));
+    rendered.rerender(
+      <App
+        api={api}
+        sync={{ ...sync, state: { ...sync.state, serverRequests: results } }}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "ファイル操作を元に戻す" }),
+    );
+    await waitFor(() => expect(undoOperation).toHaveBeenCalled());
+    expect(undoOperation.mock.calls[0]?.[0]).toMatchObject({
+      targetOperationId: "a-newer",
+    });
+  });
+  test.each([
+    ["duplicateEntry", "duplicate"],
+    ["duplicateEntries", "batch_duplicate"],
+    ["trashEntry", "trash"],
+    ["trashEntries", "batch_trash"],
+    ["replaceTexts", "batch_save"],
+    ["restoreTrash", "restore"],
+  ] as const)(
+    "connects a late %s confirmation to the original Undo operation",
+    async (kind, resultKind) => {
+      const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+        async (request) =>
+          operationResult(request.operationId, "undo", "target.md"),
+      );
+      const api = createApi({ undoOperation });
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        state: {
+          status: "synced" as const,
+          persistentStorage: true,
+          pendingCount: 0,
+          conflicts: [],
+        },
+      };
+      const rendered = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      const result = {
+        operationId: "original-confirmed",
+        kind: resultKind,
+        path: "target.md",
+        revision: "confirmed",
+        warnings: [],
+        replayed: true,
+      };
+      rendered.rerender(
+        <App
+          api={api}
+          sync={{
+            ...sync,
+            state: {
+              ...sync.state,
+              serverRequests: [
+                {
+                  operationId: result.operationId,
+                  createdAt: 1,
+                  kind,
+                  paths: [result.path],
+                  status: "saved",
+                  result,
+                },
+              ],
+            },
+          }}
+        />,
+      );
+      const undoButton = await screen.findByRole("button", {
+        name: "ファイル操作を元に戻す",
+      });
+      fireEvent.click(undoButton);
+      await waitFor(() => expect(undoOperation).toHaveBeenCalled());
+      expect(undoOperation.mock.calls[0]?.[0]).toMatchObject({
+        targetOperationId: result.operationId,
+      });
+      expect(undoOperation.mock.calls[0]?.[1]).toEqual([result.path]);
+    },
+  );
   test("opens cached editing content while the server read is stalled", async () => {
     render(
       <App
@@ -778,95 +1156,265 @@ describe("App", () => {
   );
   afterEach(() => vi.useRealTimers());
 
-  test("previews, cancels and confirms managed timestamp repair without autosaving the estimates", async () => {
-    let content = "# original\n";
-    let revision = "revision-1";
-    const proposed =
-      "---\ncreated_at: 2020-01-01T00:00:00.000Z\nupdated_at: 2020-01-01T00:00:00.000Z\n---\n# original\n";
-    const preview = vi.fn(async () => ({
-      path: "note.md",
-      baseRevision: revision,
-      confirmationId: "00000000-0000-4000-8000-000000000001",
-      expiresAt: "2030-01-01T00:00:00.000Z",
-      content: proposed,
-      estimates: [
-        {
-          field: "created_at" as const,
-          value: "2020-01-01T00:00:00.000Z",
-          source: "filesystem_mtime" as const,
-        },
-      ],
-    }));
-    const repair = vi.fn(async (request: { operationId: string }) => {
-      content = proposed;
-      revision = "repaired";
-      return operationResult(
-        request.operationId,
-        "save",
-        "note.md",
-        revision,
-        content,
-      );
-    });
-    const save = vi.fn(createApi().saveText);
-    render(
-      <App
-        api={createApi({
+  test.each([false, true])(
+    "recognizes a batch's own canonical adoption while retaining later input (%s)",
+    async (editAfterAdoption) => {
+      const showModal = HTMLDialogElement.prototype.showModal;
+      const close = HTMLDialogElement.prototype.close;
+      HTMLDialogElement.prototype.showModal = function () {
+        this.setAttribute("open", "");
+      };
+      HTMLDialogElement.prototype.close = function () {
+        this.removeAttribute("open");
+      };
+      let unmount = () => {};
+      try {
+        let content = "[old](old.md)";
+        let revision = "revision-1";
+        const release = Promise.withResolvers<void>();
+        const repair = vi.fn(async (request: { operationId: string }) => {
+          content = "[old](new.md)";
+          revision = "repaired";
+          await release.promise;
+          return {
+            operationId: request.operationId,
+            kind: "batch_save" as const,
+            path: "note.md",
+            savedEntries: [{ path: "note.md", revision }],
+            replayed: false,
+            warnings: [],
+          };
+        });
+        const api = createApi({
           readFile: async () => ({
             kind: "text",
             content,
             revision,
             size: content.length,
-            encoding: "utf-8",
-            bom: false,
-            newline: "lf",
           }),
-          previewTimestampRepair: preview,
-          repairTimestamps: repair,
-          saveText: save,
-        })}
-      />,
-    );
-    await settleEffects();
-    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
-    await settleEffects();
-    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-    fireEvent.click(
-      screen.getByRole("button", { name: "管理日時の修復プレビュー" }),
-    );
-    await waitFor(() =>
-      expect(screen.getByText("ファイル更新日時")).toBeVisible(),
-    );
-    expect(save).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "修復をキャンセル" }));
-    expect(repair).not.toHaveBeenCalled();
-    fireEvent.click(
-      screen.getByRole("button", { name: "管理日時の修復プレビュー" }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "確認した推定値で修復" }),
-      ).toBeVisible(),
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "確認した推定値で修復" }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByText("管理日時を修復しました。履歴から元に戻せます。"),
-      ).toBeVisible(),
-    );
-    expect(repair).toHaveBeenCalledWith(
-      expect.objectContaining({
+          findLinkRepairs: async () => ({
+            targets: [
+              {
+                oldPath: "old.md",
+                references: [],
+                candidates: [
+                  {
+                    path: "new.md",
+                    revision: "target",
+                    evidence: "latest_retained_revision",
+                  },
+                ],
+              },
+            ],
+          }),
+          previewLinkRepair: async () => ({
+            confirmationId: "confirmed",
+            expiresAt: "2030-01-01T00:00:00.000Z",
+            moves: [{ sourcePath: "old.md", destinationPath: "new.md" }],
+            totalOccurrences: 1,
+            files: [
+              {
+                path: "note.md",
+                revision,
+                before: content,
+                after: "[old](new.md)",
+                beforeSize: content.length,
+                afterSize: 13,
+                rewrites: [
+                  {
+                    kind: "markdown",
+                    oldTarget: "old.md",
+                    newTarget: "new.md",
+                    occurrences: 1,
+                  },
+                ],
+              },
+            ],
+          }),
+          repairLinks: repair,
+        });
+        const sync = {
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          replicaVersion: 0,
+        };
+        const mounted = render(<App api={api} sync={sync} />);
+        unmount = mounted.unmount;
+        await settleEffects();
+        fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+        await settleEffects();
+        fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
+        await waitFor(() =>
+          expect(
+            screen.getByRole("button", { name: "修復候補を探す" }),
+          ).toBeEnabled(),
+        );
+        fireEvent.click(screen.getByRole("button", { name: "修復候補を探す" }));
+        const dialog = await screen.findByRole("dialog", {
+          name: "壊れたリンクを修復",
+        });
+        fireEvent.change(
+          await within(dialog).findByRole("combobox", {
+            name: "old.md の移動先",
+          }),
+          { target: { value: "new.md" } },
+        );
+        fireEvent.click(
+          within(dialog).getByRole("button", { name: "修復をプレビュー" }),
+        );
+        fireEvent.click(
+          await within(dialog).findByRole("button", {
+            name: "確認したリンクを一括修復",
+          }),
+        );
+        await waitFor(() => expect(repair).toHaveBeenCalled());
+        mounted.rerender(
+          <App api={api} sync={{ ...sync, replicaVersion: 1 }} />,
+        );
+        const editor = screen.getByRole("textbox", { name: "本文エディター" });
+        await waitFor(() => expect(editor).toHaveTextContent("new.md"));
+        if (editAfterAdoption) {
+          const view = EditorView.findFromDOM(editor);
+          act(() =>
+            view?.dispatch({
+              changes: {
+                from: view.state.doc.length,
+                insert: "\nretained input",
+              },
+            }),
+          );
+        }
+        await act(async () => release.resolve());
+        if (editAfterAdoption) {
+          await waitFor(() =>
+            expect(within(dialog).getByRole("status")).toHaveTextContent(
+              "操作中の編集を保持",
+            ),
+          );
+          expect(editor).toHaveTextContent("retained input");
+        } else await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      } finally {
+        unmount();
+        if (showModal) HTMLDialogElement.prototype.showModal = showModal;
+        else Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+        if (close) HTMLDialogElement.prototype.close = close;
+        else Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+      }
+    },
+  );
+
+  test.each([false, true])(
+    "previews, cancels and confirms managed timestamp repair without autosaving the estimates (background adoption=%s)",
+    async (backgroundAdoption) => {
+      let content = "# original\n";
+      let revision = "revision-1";
+      const proposed =
+        "---\ncreated_at: 2020-01-01T00:00:00.000Z\nupdated_at: 2020-01-01T00:00:00.000Z\n---\n# original\n";
+      const preview = vi.fn(async () => ({
         path: "note.md",
-        baseRevision: "revision-1",
+        baseRevision: revision,
         confirmationId: "00000000-0000-4000-8000-000000000001",
-      }),
-    );
-    const editor = screen.getByRole("textbox", { name: "本文エディター" });
-    expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(proposed);
-    expect(save).not.toHaveBeenCalled();
-  });
+        expiresAt: "2030-01-01T00:00:00.000Z",
+        content: proposed,
+        estimates: [
+          {
+            field: "created_at" as const,
+            value: "2020-01-01T00:00:00.000Z",
+            source: "filesystem_mtime" as const,
+          },
+        ],
+      }));
+      const release = Promise.withResolvers<void>();
+      const repair = vi.fn(async (request: { operationId: string }) => {
+        content = proposed;
+        revision = "repaired";
+        if (backgroundAdoption) await release.promise;
+        return operationResult(
+          request.operationId,
+          "save",
+          "note.md",
+          revision,
+          content,
+        );
+      });
+      const save = vi.fn(createApi().saveText);
+      const api = createApi({
+        readFile: async () => ({
+          kind: "text",
+          content,
+          revision,
+          size: content.length,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        }),
+        previewTimestampRepair: preview,
+        repairTimestamps: repair,
+        saveText: save,
+      });
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        replicaVersion: 0,
+      };
+      const mounted = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: "管理日時の修復プレビュー" }),
+      );
+      await waitFor(() =>
+        expect(screen.getByText("ファイル更新日時")).toBeVisible(),
+      );
+      expect(save).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "修復をキャンセル" }));
+      expect(repair).not.toHaveBeenCalled();
+      fireEvent.click(
+        screen.getByRole("button", { name: "管理日時の修復プレビュー" }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "確認した推定値で修復" }),
+        ).toBeVisible(),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "確認した推定値で修復" }),
+      );
+      if (backgroundAdoption) {
+        await waitFor(() => expect(repair).toHaveBeenCalled());
+        mounted.rerender(
+          <App api={api} sync={{ ...sync, replicaVersion: 1 }} />,
+        );
+        await waitFor(() =>
+          expect(
+            screen.getByRole("textbox", { name: "本文エディター" }),
+          ).toHaveTextContent("created_at"),
+        );
+        await act(async () => release.resolve());
+      }
+      await waitFor(() =>
+        expect(
+          within(
+            screen.getByLabelText("操作通知").closest("details") as HTMLElement,
+          ).getByText("管理日時を修復しました。履歴から元に戻せます。"),
+        ).toBeVisible(),
+      );
+      expect(repair).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: "note.md",
+          baseRevision: "revision-1",
+          confirmationId: "00000000-0000-4000-8000-000000000001",
+        }),
+      );
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
+      expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+        proposed,
+      );
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
 
   test("shows hidden Vault entries by default", async () => {
     const api = createApi({
@@ -953,6 +1501,8 @@ describe("App", () => {
     await waitFor(() => expect(restoreTrash).toHaveBeenCalledOnce());
     expect(restoreTrash).toHaveBeenCalledWith(
       expect.objectContaining({ baseRevision: "revision-deleted" }),
+      undefined,
+      "deleted.md",
     );
     await waitFor(() =>
       expect(
@@ -966,6 +1516,7 @@ describe("App", () => {
     await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
     expect(undoOperation).toHaveBeenCalledWith(
       expect.objectContaining({ targetOperationId: restoreOperationId }),
+      expect.any(Array),
     );
   });
 
@@ -1525,7 +2076,7 @@ describe("App", () => {
   test("loads shared asset settings and only reports a successful save after the server accepts it", async () => {
     const updateSettings = vi
       .fn()
-      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new NetworkError(new TypeError("offline")))
       .mockResolvedValueOnce({
         assetDirectory: "media/images",
         assetDirectories: ["_assets", "images", "media/images"],
@@ -1618,7 +2169,7 @@ describe("App", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
     await waitFor(() =>
       expect(within(dialog).getByRole("alert")).toHaveTextContent(
-        "設定を保存できませんでした。接続と添付先を確認してください。",
+        "設定の保存結果を確認できませんでした。入力内容を保持しています。接続が戻ったら同じ内容で再試行してください。",
       ),
     );
     expect(within(dialog).queryByText("設定を保存しました。")).toBeNull();
@@ -2017,6 +2568,139 @@ describe("App", () => {
     );
     expect(screen.getByText("1件のファイルを添付しました。")).toBeVisible();
   });
+
+  test("inserts a confirmed upload into the current document after its original view was lost", async () => {
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "synced",
+            persistentStorage: true,
+            pendingCount: 0,
+            conflicts: [],
+            uploadRequests: [
+              {
+                operationId: "restored-upload",
+                paths: ["_assets/canonical.bin"],
+                pending: false,
+                kind: "upload",
+                attachment: true,
+              },
+            ],
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "Vault 全体を同期" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "現在の文書の末尾に添付" }),
+    );
+    await waitFor(() => {
+      const view = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      );
+      expect(view?.state.doc.toString()).toBe(
+        "text\n[canonical.bin](../_assets/canonical.bin)",
+      );
+    });
+  });
+
+  test.each(["live", "switched"])(
+    "keeps canonical pending attachments safe for the %s document",
+    async (mode) => {
+      const first = Promise.withResolvers<ReturnType<typeof operationResult>>();
+      const second =
+        Promise.withResolvers<ReturnType<typeof operationResult>>();
+      const requests: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0][] =
+        [];
+      render(
+        <App
+          api={createApi({
+            getTree: async () => ({
+              entries: [
+                ...tree.entries,
+                { path: "_assets", type: "directory", hidden: false },
+              ],
+            }),
+            uploadFile: async (request) => {
+              requests.push(request);
+              return {
+                ...operationResult(request.operationId, "upload", request.path),
+                queued: true,
+                canonicalPending: true,
+                completion:
+                  requests.length === 1 ? first.promise : second.promise,
+              };
+            },
+          })}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+      await settleEffects();
+      const view = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      );
+      if (!view) throw new Error("editor missing");
+      view.dispatch({ selection: { anchor: view.state.doc.length } });
+      fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+        target: {
+          files: [
+            new File(["first"], "a.png", { type: "image/png" }),
+            new File(["second"], "b.png", { type: "image/png" }),
+          ],
+        },
+      });
+      await waitFor(() => expect(requests).toHaveLength(2));
+      await settleEffects();
+      expect(view.state.doc.toString()).toBe("text");
+      if (mode === "switched") {
+        fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+        await waitFor(() =>
+          expect(
+            screen.getByRole("treeitem", { name: "note.md" }),
+          ).toHaveAttribute("aria-selected", "true"),
+        );
+      }
+      await act(async () => {
+        second.resolve(
+          operationResult(
+            requests[1]?.operationId ?? "",
+            "upload",
+            "_assets/b-2.png",
+            "b-2",
+          ),
+        );
+        first.resolve(
+          operationResult(
+            requests[0]?.operationId ?? "",
+            "upload",
+            "_assets/reused.png",
+            "a-reused",
+          ),
+        );
+      });
+      if (mode === "live") {
+        await waitFor(() =>
+          expect(view.state.doc.toString()).toBe(
+            "text\n![a.png](../_assets/reused.png)\n![b.png](../_assets/b-2.png)",
+          ),
+        );
+      } else {
+        await settleEffects();
+        const current = EditorView.findFromDOM(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        );
+        expect(current?.state.doc.toString()).toBe("text");
+      }
+    },
+  );
 
   test("keeps the current document open until its attachment finishes", async () => {
     const upload =
@@ -2778,93 +3462,191 @@ describe("App", () => {
     });
   });
 
-  test("stops both property and source editing while restoring deleted edits", async () => {
-    const content = "---\ntitle: Kept\n---\n# Note";
-    let complete!: (value: {
-      path: string;
-      content: string;
-      revision: string;
-    }) => void;
-    const restoreDeletedConflict = vi.fn(
-      () =>
-        new Promise<{ path: string; content: string; revision: string }>(
-          (resolve) => {
-            complete = resolve;
-          },
-        ),
-    );
+  test("observes a Move recovery completion after releasing foreground controls", async () => {
+    const finished = Promise.withResolvers<{ path: string }>();
+    const recover = vi.fn(() => finished.promise);
     render(
       <App
-        api={createApi({
-          readFile: async () => ({
-            kind: "text",
-            content,
-            revision: "old",
-            size: content.length,
-            encoding: "utf-8",
-            bom: false,
-            newline: "lf",
-          }),
-        })}
+        api={createApi({ recoverOfflineMoves: recover })}
         sync={{
           enqueueDraft: async () => undefined,
           flushDrafts: async () => undefined,
-          restoreDeletedConflict,
           state: {
-            status: "conflict",
+            status: "save_error",
             persistentStorage: true,
-            pendingCount: 0,
-            conflicts: [
-              {
-                operationId: "deleted-edit",
-                path: "note.md",
-                baseRevision: "old",
-                localValue: content,
-                serverValue: "",
-                serverRevision: "",
-                serverDeleted: true,
-                createdAt: 1,
+            pendingCount: 1,
+            conflicts: [],
+            pendingMove: {
+              operationId: "partial-move",
+              actor: "user",
+              client: "slate-web",
+              sourcePath: "source",
+              destinationPath: "moved",
+              createdAt: 1,
+              status: "conflict",
+              mappings: [],
+              offline: {
+                applied: true,
+                autoUpdateLinks: false,
+                referenceRevisions: {},
+                previewFiles: [],
+                entries: [],
               },
-            ],
+            },
           },
         }}
       />,
     );
     await settleEffects();
-    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
-    await settleEffects();
-    fireEvent.click(screen.getByRole("tab", { name: "属性" }));
-    const property = within(
-      screen.getByRole("region", { name: "属性 title" }),
-    ).getByRole("textbox", { name: "値" });
-    expect(property).not.toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "編集内容を復元" }));
-    await waitFor(() =>
-      expect(restoreDeletedConflict).toHaveBeenCalledWith(
-        "deleted-edit",
-        "note.md",
-        content,
-      ),
+    fireEvent.change(
+      screen.getByRole("textbox", {
+        name: "復旧先のフォルダー名（Vault直下）",
+      }),
+      { target: { value: "recovered" } },
     );
-    expect(property).toBeDisabled();
-    expect(
-      screen.getByRole("textbox", { name: "本文エディター" }),
-    ).toHaveAttribute("contenteditable", "false");
-    await act(async () => {
-      complete({ path: "note.md", content, revision: "restored" });
+    const button = screen.getByRole("button", {
+      name: "復旧コピーを保存して競合を解消",
     });
+    fireEvent.click(button);
+    await waitFor(() => expect(recover).toHaveBeenCalledOnce());
+    try {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      });
+      expect(button).toBeEnabled();
+      expect(
+        screen.getByText(
+          "復元の結果を確認できていません。元の内容は端末に保持しています。同じ復元先で再試行して結果を確認できます。",
+        ),
+      ).toBeVisible();
+    } finally {
+      await act(async () => finished.resolve({ path: "recovered" }));
+    }
     await waitFor(() =>
       expect(
-        within(screen.getByRole("region", { name: "属性 title" })).getByRole(
-          "textbox",
-          { name: "値" },
+        screen.getByText(
+          "端末の内容をrecoveredへ保存し、移動の保留を解消しました。",
         ),
-      ).not.toBeDisabled(),
+      ).toBeVisible(),
     );
     expect(
-      screen.getByRole("textbox", { name: "本文エディター" }),
-    ).toHaveAttribute("contenteditable", "true");
+      screen.queryByText(
+        "復元の結果を確認できていません。元の内容は端末に保持しています。同じ復元先で再試行して結果を確認できます。",
+      ),
+    ).not.toBeInTheDocument();
   });
+
+  test.each([false, true])(
+    "stops editing during foreground restoration and observes a later completion (%s)",
+    async (late) => {
+      const content = "---\ntitle: Kept\n---\n# Note";
+      let complete!: (value: {
+        path: string;
+        content: string;
+        revision: string;
+      }) => void;
+      const restoreDeletedConflict = vi.fn(
+        () =>
+          new Promise<{ path: string; content: string; revision: string }>(
+            (resolve) => {
+              complete = resolve;
+            },
+          ),
+      );
+      render(
+        <App
+          api={createApi({
+            readFile: async () => ({
+              kind: "text",
+              content,
+              revision: "old",
+              size: content.length,
+              encoding: "utf-8",
+              bom: false,
+              newline: "lf",
+            }),
+          })}
+          sync={{
+            enqueueDraft: async () => undefined,
+            flushDrafts: async () => undefined,
+            restoreDeletedConflict,
+            state: {
+              status: "conflict",
+              persistentStorage: true,
+              pendingCount: 0,
+              conflicts: [
+                {
+                  operationId: "deleted-edit",
+                  path: "note.md",
+                  baseRevision: "old",
+                  localValue: content,
+                  serverValue: "",
+                  serverRevision: "",
+                  serverDeleted: true,
+                  createdAt: 1,
+                },
+              ],
+            },
+          }}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      fireEvent.click(screen.getByRole("tab", { name: "属性" }));
+      const property = within(
+        screen.getByRole("region", { name: "属性 title" }),
+      ).getByRole("textbox", { name: "値" });
+      expect(property).not.toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "編集内容を復元" }));
+      await waitFor(() =>
+        expect(restoreDeletedConflict).toHaveBeenCalledWith(
+          "deleted-edit",
+          "note.md",
+          content,
+        ),
+      );
+      expect(property).toBeDisabled();
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveAttribute("contenteditable", "false");
+      try {
+        if (late) {
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+          });
+          expect(
+            screen.getByRole("textbox", { name: "本文エディター" }),
+          ).toHaveAttribute("contenteditable", "true");
+          expect(
+            screen.getByText(
+              "復元の結果を確認できていません。元の内容は端末に保持しています。同じ復元先で再試行して結果を確認できます。",
+            ),
+          ).toBeVisible();
+        }
+      } finally {
+        await act(async () => {
+          complete({ path: "note.md", content, revision: "restored" });
+        });
+      }
+      await waitFor(() =>
+        expect(
+          within(screen.getByRole("region", { name: "属性 title" })).getByRole(
+            "textbox",
+            { name: "値" },
+          ),
+        ).not.toBeDisabled(),
+      );
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveAttribute("contenteditable", "true");
+      expect(
+        screen.queryByText(
+          "復元の結果を確認できていません。元の内容は端末に保持しています。同じ復元先で再試行して結果を確認できます。",
+        ),
+      ).not.toBeInTheDocument();
+    },
+  );
 
   test("resolves a restored sync conflict only through an explicit choice", async () => {
     const conflict = {
@@ -3931,6 +4713,7 @@ describe("App", () => {
         expect.objectContaining({
           targetOperationId: createFile.mock.calls[0]?.[0].operationId,
         }),
+        expect.any(Array),
       );
     },
   );
@@ -4092,6 +4875,7 @@ describe("App", () => {
         expect.objectContaining({
           targetOperationId: creates[0]?.operationId,
         }),
+        expect.any(Array),
       );
       expect(getTree).toHaveBeenCalledTimes(4);
     },
@@ -4189,6 +4973,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: creates[0]?.operationId,
       }),
+      expect.any(Array),
     );
   });
 
@@ -4280,6 +5065,7 @@ describe("App", () => {
         expect.objectContaining({
           targetOperationId: duplicates[0]?.operationId,
         }),
+        expect.any(Array),
       );
     },
   );
@@ -4321,6 +5107,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: trashes[0]?.operationId,
       }),
+      expect.any(Array),
     );
   });
 
@@ -4395,6 +5182,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: uploads[0]?.operationId,
       }),
+      expect.any(Array),
     );
   });
 
@@ -4630,6 +5418,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: duplicateEntries.mock.calls[0]?.[0].operationId,
       }),
+      expect.any(Array),
     );
   });
 
@@ -4711,6 +5500,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: moveEntries.mock.calls[0]?.[0].operationId,
       }),
+      expect.any(Array),
     );
   });
 
@@ -5668,6 +6458,7 @@ describe("App", () => {
     await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
     expect(undoOperation).toHaveBeenCalledWith(
       expect.objectContaining({ targetOperationId: batches[0]?.operationId }),
+      expect.any(Array),
     );
   });
 
@@ -6183,6 +6974,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: "completed-batch-trash",
       }),
+      expect.any(Array),
     );
   });
 
@@ -6615,6 +7407,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: moveEntry.mock.calls[0]?.[0].operationId,
       }),
+      expect.any(Array),
     );
   });
 

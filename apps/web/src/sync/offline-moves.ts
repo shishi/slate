@@ -13,8 +13,12 @@ import type {
   VaultFileResponse,
 } from "../api/generated";
 import type { BrowserApi } from "../app";
-import type { BrowserMutationGate } from "../storage/browser-mutation";
 import {
+  type BrowserMutationGate,
+  pendingUploadBlocksPath,
+} from "../storage/browser-mutation";
+import {
+  type LocalPendingOperationRecord,
   type MoveIntentMove,
   type MoveIntentRecord,
   moveIntentMoves,
@@ -87,22 +91,46 @@ export class OfflineMoves {
     const workPaths = [
       ...drafts.map((item) => item.path),
       ...pending
-        .filter((item) => !allowed.has(item.operationId))
+        .filter(
+          (item): item is LocalPendingOperationRecord =>
+            !item.upload?.request &&
+            !item.serverRequest &&
+            !allowed.has(item.operationId),
+        )
         .flatMap(
           (item) =>
             item.trash?.items.map((item) => item.path) ??
             item.upload?.files?.map((item) => item.path) ?? [item.path],
         ),
       ...conflicts
-        .filter((item) => !allowed.has(item.operationId))
+        .filter(
+          (item) =>
+            !item.upload?.request &&
+            !item.serverRequest &&
+            !allowed.has(item.operationId),
+        )
         .map((item) => item.path),
       ...settings.flatMap((item) =>
-        item.key.startsWith("mutationClaim:") && typeof item.value === "object"
+        item.key.startsWith("mutationClaim:") &&
+        typeof item.value === "object" &&
+        "kind" in item.value
           ? [item.value.effectivePath, item.value.requestedPath]
           : [],
       ),
     ];
-    if (workPaths.some((path) => paths.some((root) => atOrBelow(path, root))))
+    const replicas = await this.database.getAll("replica");
+    if (
+      workPaths.some((path) => paths.some((root) => atOrBelow(path, root))) ||
+      pending.some((operation) =>
+        paths.some((path) =>
+          pendingUploadBlocksPath(
+            operation,
+            path,
+            replicas.find((replica) => replica.path === path)?.entryType,
+          ),
+        ),
+      )
+    )
       throw new Error("move_blocked_by_unsynced_work");
   }
 
@@ -124,7 +152,10 @@ export class OfflineMoves {
     const mode = await this.database.get("settings", "autoUpdateLinks");
     if (mode?.key !== "autoUpdateLinks")
       throw new Error("offline_move_unavailable");
-    const pending = await this.database.getAll("pendingOperations");
+    const pending = (await this.database.getAll("pendingOperations")).filter(
+      (operation): operation is LocalPendingOperationRecord =>
+        !operation.upload?.request && !operation.serverRequest,
+    );
     const relevantPath = (path: string) =>
       moves.some(
         (move) =>
@@ -525,7 +556,12 @@ export class OfflineMoves {
         this.observe(intent);
         if (localOnly || intent.status === "conflict") continue;
         if (offline.dependencies?.length && !offline.dependenciesReady) {
-          const pending = await this.database.getAll("pendingOperations");
+          const pending = (
+            await this.database.getAll("pendingOperations")
+          ).filter(
+            (operation): operation is LocalPendingOperationRecord =>
+              !operation.upload?.request && !operation.serverRequest,
+          );
           const moves = await this.database.getAll("moveIntents");
           if (
             offline.dependencies.some((dependency) =>
@@ -720,7 +756,10 @@ export class OfflineMoves {
       await this.database.put("moveIntents", intent);
       return false;
     }
-    const pending = await this.database.getAll("pendingOperations");
+    const pending = (await this.database.getAll("pendingOperations")).filter(
+      (operation): operation is LocalPendingOperationRecord =>
+        !operation.upload?.request && !operation.serverRequest,
+    );
     const drafts = await this.database.getAll("drafts");
     const edited = new Set([
       ...pending.map((operation) => operation.path),
@@ -752,7 +791,10 @@ export class OfflineMoves {
     result: OperationResult,
   ): Promise<void> {
     if (!intent.offline) return;
-    const pending = await this.database.getAll("pendingOperations");
+    const pending = (await this.database.getAll("pendingOperations")).filter(
+      (operation): operation is LocalPendingOperationRecord =>
+        !operation.upload?.request && !operation.serverRequest,
+    );
     const drafts = await this.database.getAll("drafts");
     const settings = await this.database.getAll("settings");
     const dependents = (await this.database.getAll("moveIntents")).filter(
@@ -769,7 +811,9 @@ export class OfflineMoves {
           later.offline?.entries.map((entry) => entry.replica.path) ?? [],
       ),
       ...settings.flatMap((item) =>
-        item.key.startsWith("mutationClaim:") && typeof item.value === "object"
+        item.key.startsWith("mutationClaim:") &&
+        typeof item.value === "object" &&
+        "kind" in item.value
           ? [item.value.effectivePath]
           : [],
       ),
