@@ -2008,6 +2008,8 @@ kbd {
   inset: 50% auto auto 50%;
   display: grid;
   width: min(30rem, calc(100vw - 2rem));
+  /* WebKit stretches fixed grids with the native dialog's fit-content height. */
+  height: auto;
   gap: 1rem;
   transform: translate(-50%, -50%);
   border: 1px solid var(--border);
