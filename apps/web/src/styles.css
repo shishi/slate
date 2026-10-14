@@ -2023,6 +2023,7 @@ kbd {
 .operation-dialog > form {
   display: grid;
   gap: inherit;
+  min-width: 0;
 }
 
 .operation-dialog::backdrop {
@@ -2247,6 +2248,7 @@ kbd {
 }
 
 .operation-dialog input {
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: 0.35rem;
   padding: 0.5rem;
@@ -2882,4 +2884,26 @@ kbd {
   color: var(--muted);
   font-size: 0.85rem;
   font-style: normal;
+}
+
+@media (max-width: 800px) {
+  .operation-dialog:not(.preview-dialog):not(.asset-settings-dialog),
+  .vault-search-dialog {
+    padding: 16px;
+    gap: 12px;
+  }
+
+  .dialog-actions {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 800px), (pointer: coarse) {
+  /* Small form text makes iOS zoom the page when a dialog takes focus. */
+  :is(dialog, [role="dialog"]) input,
+  :is(dialog, [role="dialog"]) textarea,
+  :is(dialog, [role="dialog"]) select,
+  .source-editor .cm-editor {
+    font-size: 16px;
+  }
 }

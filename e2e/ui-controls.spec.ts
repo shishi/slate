@@ -260,7 +260,8 @@ for (const mobile of [false, true]) {
       .locator(".workspace-layout")
       .boundingBox();
     for (const entry of ["welcome", "ribbon", "palette", "shortcut"]) {
-      const path = `操作確認-${mobile ? "mobile" : "desktop"}-${entry}.md`;
+      const path = `操作確認-${mobile ? "mobile" : "desktop"}-${entry}-${crypto.randomUUID()}.md`;
+      const scaleBefore = await page.evaluate(() => visualViewport?.scale);
       if (entry === "welcome" || entry === "ribbon") {
         await page
           .locator(entry === "welcome" ? ".empty-workspace" : ".app-header")
@@ -277,6 +278,26 @@ for (const mobile of [false, true]) {
         await page.keyboard.press("Alt+Shift+KeyN");
       }
       const dialog = page.getByRole("dialog", { name: "ファイルを作成" });
+      if (mobile) {
+        const geometry = await dialog.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          const input = element.querySelector("input");
+          if (!input) throw new Error("Missing file name input");
+          return {
+            x: bounds.x,
+            right: bounds.right,
+            height: bounds.height,
+            fontSize: Number.parseFloat(getComputedStyle(input).fontSize),
+          };
+        });
+        expect.soft(geometry.x).toBeGreaterThanOrEqual(12);
+        expect.soft(geometry.right).toBeLessThanOrEqual(378);
+        expect.soft(geometry.height).toBeLessThanOrEqual(200);
+        expect.soft(geometry.fontSize).toBeGreaterThanOrEqual(16);
+        expect(await page.evaluate(() => visualViewport?.scale)).toBe(
+          scaleBefore,
+        );
+      }
       await dialog
         .getByRole("textbox")
         .fill(
@@ -287,6 +308,9 @@ for (const mobile of [false, true]) {
       else
         await dialog.getByRole("button", { name: "作成", exact: true }).click();
       await expect(dialog).toBeHidden();
+      expect(await page.evaluate(() => visualViewport?.scale)).toBe(
+        scaleBefore,
+      );
       const notice = page.locator(".operation-notice");
       await expect(notice).toBeVisible();
       await expect(page.locator(".app-header .operation-notice")).toHaveCount(
