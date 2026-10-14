@@ -25,6 +25,7 @@ export function LinkRepairDialog({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const findRef = useRef(findCandidates);
+  const activeRef = useRef(true);
   const [candidates, setCandidates] =
     useState<LinkRepairCandidatesResponse | null>(null);
   const [selected, setSelected] = useState<Record<string, string>>({});
@@ -33,6 +34,7 @@ export function LinkRepairDialog({
   );
   const [previewPath, setPreviewPath] = useState("");
   const [busy, setBusy] = useState(true);
+  const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   useLayoutEffect(() => {
@@ -43,23 +45,23 @@ export function LinkRepairDialog({
     };
   }, []);
   useEffect(() => {
-    let active = true;
+    activeRef.current = true;
     void findRef.current().then(
       (result) => {
-        if (active) {
+        if (activeRef.current) {
           setCandidates(result);
           setBusy(false);
         }
       },
       () => {
-        if (active) {
+        if (activeRef.current) {
           setError(ja.repair.loadFailed);
           setBusy(false);
         }
       },
     );
     return () => {
-      active = false;
+      activeRef.current = false;
     };
   }, []);
   const prepare = async () => {
@@ -75,17 +77,19 @@ export function LinkRepairDialog({
             destinationPath,
           })),
       );
+      if (!activeRef.current) return;
       setPreview(result);
       setPreviewPath(result.files[0]?.path ?? "");
     } catch {
-      setError(ja.repair.previewFailed);
+      if (activeRef.current) setError(ja.repair.previewFailed);
     } finally {
-      setBusy(false);
+      if (activeRef.current) setBusy(false);
     }
   };
   const apply = async () => {
     if (!preview || busy || blockedReason) return;
     setBusy(true);
+    setApplying(true);
     setError(null);
     try {
       const message = await applyRepair(preview);
@@ -102,6 +106,7 @@ export function LinkRepairDialog({
       );
     } finally {
       setBusy(false);
+      setApplying(false);
     }
   };
   const file = preview?.files.find((entry) => entry.path === previewPath);
@@ -111,7 +116,7 @@ export function LinkRepairDialog({
       aria-labelledby="link-repair-title"
       className="vault-search-dialog"
       onCancel={(event) => {
-        if (busy) event.preventDefault();
+        if (applying) event.preventDefault();
         else onClose();
       }}
     >
@@ -214,7 +219,7 @@ export function LinkRepairDialog({
           </button>
         </>
       ) : null}
-      <button type="button" disabled={busy} onClick={onClose}>
+      <button type="button" disabled={applying} onClick={onClose}>
         {ja.common.close}
       </button>
     </dialog>

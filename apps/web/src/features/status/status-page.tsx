@@ -1,15 +1,20 @@
+import type { ReactNode } from "react";
 import type { ScanIssue, ScanStatusResponse } from "../../api/generated";
 import { ja } from "../../ui/ja";
 
 export function StatusPage({
   scan,
+  offline = false,
   unavailable = false,
+  errorDetails,
   refreshing = false,
   onRefresh,
   onOpenIssue,
 }: {
   scan: ScanStatusResponse | null;
+  offline?: boolean;
   unavailable?: boolean;
+  errorDetails?: ReactNode;
   refreshing?: boolean;
   onRefresh?: () => void;
   onOpenIssue?: (issue: ScanIssue) => void;
@@ -20,23 +25,28 @@ export function StatusPage({
       {onRefresh ? (
         <button
           type="button"
-          disabled={refreshing || scan?.status === "running"}
+          disabled={offline || refreshing || scan?.status === "running"}
           onClick={onRefresh}
         >
-          {refreshing || scan?.status === "running"
+          {!offline && (refreshing || scan?.status === "running")
             ? ja.status.refreshing
             : ja.status.refresh}
         </button>
       ) : null}
-      {unavailable ? (
-        <p role="alert">
-          {ja.status.unavailable} {scan ? ja.status.previousResults : null}
+      {offline ? (
+        <p>
+          {ja.status.offline} {scan ? ja.status.previousResults : null}
         </p>
+      ) : unavailable ? (
+        <div role="alert">
+          {errorDetails ?? ja.status.unavailable}
+          {scan ? <p>{ja.status.previousResults}</p> : null}
+        </div>
       ) : null}
       {scan ? (
         <>
           <p>{ja.status.scan(scan.progress.completed, scan.progress.total)}</p>
-          {scan.status === "running" ? (
+          {!offline && scan.status === "running" ? (
             <p>{ja.status.running}</p>
           ) : scan.status === "idle" ? (
             <p>{ja.status.idle}</p>
@@ -88,7 +98,7 @@ export function StatusPage({
             })}
           </ul>
         </>
-      ) : !unavailable ? (
+      ) : !unavailable && !offline ? (
         <p>{ja.status.checking}</p>
       ) : null}
     </section>

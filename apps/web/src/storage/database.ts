@@ -140,6 +140,7 @@ export type SettingRecord =
   | { key: "assetDirectory"; value: string }
   | { key: "assetDirectories"; value: string }
   | { key: "autoUpdateLinks"; value: boolean }
+  | { key: "treeCached"; value: boolean }
   | { key: "textWarningMiB" | "textMaxMiB"; value: number }
   | {
       key: "persistentStorage";

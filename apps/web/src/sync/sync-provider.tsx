@@ -103,6 +103,7 @@ export type SyncServices = {
   synchronize: () => Promise<void>;
   withForegroundDownload: <T>(operation: () => Promise<T>) => Promise<T>;
   synchronizing: boolean;
+  replicaVersion?: number;
   readStorageOverview: () => Promise<StorageOverview>;
   eraseLocalData?: () => Promise<void>;
   staleRecoveries: StaleMutationRecovery[];
@@ -626,7 +627,7 @@ export class BrowserSyncTransport implements SyncTransport {
 
   async listEntries(): Promise<RemoteEntry[]> {
     await this.#waitForForegroundDownload();
-    const tree = await this.api.getTree();
+    const tree = await this.api.getTree("low");
     const entries: RemoteEntry[] = [];
     for (let offset = 0; offset < tree.entries.length; offset += 32) {
       await this.#waitForForegroundDownload();
@@ -1313,6 +1314,7 @@ async function cacheTree(
     ...updates.map((entry) => transaction.store.put(entry)),
     transaction.done,
   ]);
+  await database.put("settings", { key: "treeCached", value: true });
 }
 
 async function cacheTreeAfterPartialMutation(
@@ -1989,6 +1991,7 @@ export function createOfflineApi(
   queue: DraftQueue,
   mutationGate: BrowserMutationGate = createBrowserMutationGate(),
   isActive: () => boolean = () => true,
+  onCacheUpdated?: () => void,
 ): BrowserApi {
   // Check again at the network boundary: an existing action can resume after
   // awaiting drafts or a mutation lock, after this session has been stopped.
@@ -2181,6 +2184,73 @@ export function createOfflineApi(
       };
     }
     return undefined;
+  };
+  const readCachedTree = async () => {
+    const entries = (await database.getAll("replica"))
+      .filter((entry) => entry.entryType !== undefined)
+      .map((entry) => ({
+        path: entry.path,
+        type: entry.entryType as "directory" | "file" | "symlink",
+        hidden: entry.hidden ?? false,
+        updatedAt: entry.updatedAt,
+        size: entry.entryType !== "directory" ? entry.size : undefined,
+        ...(entry.entryType === "symlink"
+          ? { linkTarget: entry.linkTarget, revision: entry.revision }
+          : {}),
+      }));
+    if (
+      entries.length === 0 &&
+      !(await database.get("settings", "treeCached"))?.value
+    )
+      throw new Error("offline_tree_unavailable");
+    return hidePendingTrash({ entries });
+  };
+  const readCachedFile = async (
+    path: string,
+  ): ReturnType<BrowserApi["readFile"]> => {
+    const replica = await database.get("replica", path);
+    if (replica?.entryType === "symlink" && replica.linkTarget !== undefined)
+      return {
+        kind: "symlink" as const,
+        linkTarget: replica.linkTarget,
+        revision: replica.revision,
+        size: replica.size,
+        updatedAt: replica.updatedAt,
+      };
+    const content = await vault.read(path);
+    if (!replica || !content || replica.onlineOnly) {
+      throw new Error("offline_file_unavailable");
+    }
+    if (replica.kind === "binary")
+      return {
+        kind: "binary",
+        revision: replica.revision,
+        size: replica.size,
+        mediaType: replica.mediaType ?? "application/octet-stream",
+      };
+    const value = decoder.decode(content);
+    const pending = (await database.getAll("pendingOperations"))
+      .filter(
+        (operation) => operation.path === path && operation.content === value,
+      )
+      .sort((left, right) => right.createdAt - left.createdAt)[0];
+    return {
+      kind: "text",
+      content: value,
+      revision: pending?.baseRevision ?? replica.revision,
+      ...(pending
+        ? {
+            queuedOperationId: pending.operationId,
+            authoredAt: pending.authoredAt,
+          }
+        : {}),
+      size: replica.size,
+      ...(replica.textFormat ?? {
+        encoding: "utf-8" as const,
+        bom: false,
+        newline: "lf" as const,
+      }),
+    };
   };
   const uploadFile = remote.uploadFile;
   const uploadFiles = remote.uploadFiles;
@@ -2648,8 +2718,22 @@ export function createOfflineApi(
       }
       return documents;
     });
-  return {
+  const offlineApi: BrowserApi = {
     ...remote,
+    getCachedTree: async () => {
+      try {
+        return await readCachedTree();
+      } catch {
+        return offlineApi.getTree();
+      }
+    },
+    readCachedFile: async (path) => {
+      try {
+        return await mutationGate.runExclusive(() => readCachedFile(path));
+      } catch {
+        return offlineApi.readFile(path);
+      }
+    },
     recoverOfflineMoves: async (destinationPath) => {
       await queue.flush();
       const result = await recoverOfflineMoves(
@@ -3308,81 +3392,50 @@ export function createOfflineApi(
           (intent) => intent.status === "conflict",
         );
         if (hasPartialMove) throw error;
-        const entries = (await database.getAll("replica"))
-          .filter((entry) => entry.entryType !== undefined)
-          .map((entry) => ({
-            path: entry.path,
-            type: entry.entryType as "directory" | "file" | "symlink",
-            hidden: entry.hidden ?? false,
-            updatedAt: entry.updatedAt,
-            size: entry.entryType !== "directory" ? entry.size : undefined,
-            ...(entry.entryType === "symlink"
-              ? { linkTarget: entry.linkTarget, revision: entry.revision }
-              : {}),
-          }));
-        if (entries.length === 0) throw new Error("offline_tree_unavailable");
-        return hidePendingTrash({ entries });
+        return readCachedTree();
       }
     },
     releaseEditingFile: (path) => engine.releaseEditingOperation(path),
-    readEditingFile: async (path) => {
+    readEditingFile: async (path, refreshRemote = true) => {
       const durable = await mutationGate.runExclusive(() =>
         readDurableEditingFile(path),
       );
       if (durable) return durable;
       const moved = await offlineMoves.readFile(path);
       if (moved) return moved;
-      let latest: Awaited<ReturnType<typeof readDurableEditingFile>>;
-      try {
-        const file = await fetchAndCacheCoherently(
-          database,
-          mutationGate,
-          () => remote.readFile(path),
-          async (file) => {
-            latest = await readDurableEditingFile(path);
-            if (!latest) await cacheFile(database, vault, path, file);
-          },
-        );
-        return latest ?? file;
-      } catch {
-        return mutationGate.runExclusive(async () => {
-          const durable = await readDurableEditingFile(path);
-          if (durable) return durable;
-          const replica = await database.get("replica", path);
-          if (
-            replica?.entryType === "symlink" &&
-            replica.linkTarget !== undefined
-          )
-            return {
-              kind: "symlink" as const,
-              linkTarget: replica.linkTarget,
-              revision: replica.revision,
-              size: replica.size,
-              updatedAt: replica.updatedAt,
-            };
-          const content = await vault.read(path);
-          if (!replica || !content || replica.onlineOnly)
-            throw new Error("offline_file_unavailable");
-          if (replica.kind === "binary")
-            return {
-              kind: "binary" as const,
-              revision: replica.revision,
-              size: replica.size,
-              mediaType: replica.mediaType ?? "application/octet-stream",
-            };
-          return {
-            kind: "text" as const,
-            content: decoder.decode(content),
-            revision: replica.revision,
-            size: replica.size,
-            ...(replica.textFormat ?? {
-              encoding: "utf-8" as const,
-              bom: false,
-              newline: "lf" as const,
-            }),
-          };
-        });
+      const cached = await mutationGate.runExclusive(() =>
+        readCachedFile(path).catch(() => undefined),
+      );
+      if (!refreshRemote) {
+        if (cached) return cached;
+        throw new Error("offline_file_unavailable");
       }
+      const reading = (async () => {
+        let latest: Awaited<ReturnType<typeof readDurableEditingFile>>;
+        try {
+          const file = await fetchAndCacheCoherently(
+            database,
+            mutationGate,
+            () => remote.readFile(path, cached ? "low" : undefined),
+            async (file) => {
+              latest = await readDurableEditingFile(path);
+              if (!latest) await cacheFile(database, vault, path, file);
+            },
+          );
+          if (cached && !latest && file.revision !== cached.revision)
+            onCacheUpdated?.();
+          return latest ?? file;
+        } catch {
+          return mutationGate.runExclusive(async () => {
+            const durable = await readDurableEditingFile(path);
+            if (durable) return durable;
+            return readCachedFile(path);
+          });
+        }
+      })();
+      if (!cached) return reading;
+      void reading.catch(() => undefined);
+      return cached;
     },
     readFile: async (path) => {
       const moved = await offlineMoves.readFile(path);
@@ -3455,53 +3508,7 @@ export function createOfflineApi(
           (file) => cacheFile(database, vault, path, file),
         );
       } catch {
-        const replica = await database.get("replica", path);
-        if (
-          replica?.entryType === "symlink" &&
-          replica.linkTarget !== undefined
-        )
-          return {
-            kind: "symlink" as const,
-            linkTarget: replica.linkTarget,
-            revision: replica.revision,
-            size: replica.size,
-            updatedAt: replica.updatedAt,
-          };
-        const content = await vault.read(path);
-        if (!replica || !content || replica.onlineOnly) {
-          throw new Error("offline_file_unavailable");
-        }
-        if (replica.kind === "binary")
-          return {
-            kind: "binary",
-            revision: replica.revision,
-            size: replica.size,
-            mediaType: replica.mediaType ?? "application/octet-stream",
-          };
-        const value = decoder.decode(content);
-        const pending = (await database.getAll("pendingOperations"))
-          .filter(
-            (operation) =>
-              operation.path === path && operation.content === value,
-          )
-          .sort((left, right) => right.createdAt - left.createdAt)[0];
-        return {
-          kind: "text",
-          content: value,
-          revision: pending?.baseRevision ?? replica.revision,
-          ...(pending
-            ? {
-                queuedOperationId: pending.operationId,
-                authoredAt: pending.authoredAt,
-              }
-            : {}),
-          size: replica.size,
-          ...(replica.textFormat ?? {
-            encoding: "utf-8" as const,
-            bom: false,
-            newline: "lf" as const,
-          }),
-        };
+        return readCachedFile(path);
       }
     },
     getReferences: async (path) => {
@@ -3582,10 +3589,71 @@ export function createOfflineApi(
           }
         }
       }
-      const settled =
+      const synchronization =
         outcome.status === "pending"
-          ? await engine.synchronizeOperation(request.operationId)
-          : outcome;
+          ? engine.synchronizeOperation(request.operationId)
+          : Promise.resolve(outcome);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        synchronization,
+        new Promise<
+          | "queued"
+          | Exclude<OperationSynchronizationOutcome, { status: "pending" }>
+        >((resolve, reject) => {
+          // Keep the upload running, but release the editor once its durable
+          // local operation is ready. Slow transfers must not block navigation.
+          timer = setTimeout(() => {
+            void mutationGate
+              .runExclusive(async () => {
+                const transaction = database.transaction(
+                  "pendingOperations",
+                  "readwrite",
+                );
+                const pending = await transaction.store.get(
+                  request.operationId,
+                );
+                if (!pending) {
+                  await transaction.done;
+                  return false;
+                }
+                if (
+                  pending.path !== effectivePath ||
+                  pending.baseRevision !== effectiveBaseRevision ||
+                  pending.content !== request.content
+                ) {
+                  await transaction.done;
+                  throw new Error("sync_save_failed");
+                }
+                const { confirmationRequired: _, ...accepted } = pending;
+                await transaction.store.put(accepted);
+                await transaction.done;
+                return true;
+              })
+              .then(async (queued) => {
+                if (queued) return "queued" as const;
+                const completed = await engine.operationOutcome(
+                  request.operationId,
+                );
+                if (
+                  completed?.status === "saved" ||
+                  completed?.status === "conflict"
+                )
+                  return completed;
+                throw new Error("sync_save_failed");
+              })
+              .then(resolve, reject);
+          }, 500);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (settled === "queued") {
+        return {
+          ...operationResult(
+            { ...request, path: effectivePath },
+            effectiveBaseRevision,
+          ),
+          queued: true,
+        };
+      }
       if (settled.status === "conflict") throw { status: 409 };
       if (settled.status === "retryable") {
         if (
@@ -3839,6 +3907,7 @@ export function createOfflineApi(
       });
     },
   };
+  return offlineApi;
 }
 
 export function UpdateBanner({
@@ -3930,6 +3999,7 @@ export function SyncProvider({
 }) {
   const [services, setServices] = useState<SyncServices | null>(null);
   const [syncState, setSyncState] = useState<SyncState | null>(null);
+  const [cacheVersion, setCacheVersion] = useState(0);
   const [draftStatus, setDraftStatus] = useState<DraftStatus | null>(null);
   const [synchronizing, setSynchronizing] = useState(false);
   const [staleRecoveries, setStaleRecoveries] = useState<
@@ -4102,6 +4172,9 @@ export function SyncProvider({
         queue,
         mutationGate,
         () => active,
+        () => {
+          if (active) setCacheVersion((version) => version + 1);
+        },
       );
       await engine.initializeLocal();
       if (!active) {
@@ -4429,11 +4502,19 @@ export function SyncProvider({
     return {
       ...services,
       state: syncState,
+      replicaVersion: (syncState.replicaVersion ?? 0) + cacheVersion,
       draftStatus,
       staleRecoveries,
       synchronizing,
     };
-  }, [services, syncState, draftStatus, staleRecoveries, synchronizing]);
+  }, [
+    services,
+    syncState,
+    cacheVersion,
+    draftStatus,
+    staleRecoveries,
+    synchronizing,
+  ]);
   const hasPendingWork = Boolean(
     value &&
       (value.state.pendingCount > 0 ||

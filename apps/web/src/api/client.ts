@@ -86,9 +86,32 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
   }
 };
 
+async function foregroundRequest<T>(
+  read: (options: RequestInit) => Promise<T>,
+  timeoutMs = 1_500,
+): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false)
+    throw new NetworkError(new TypeError("offline"));
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await read({ ...sameOrigin, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted)
+      throw new NetworkError(
+        new TypeError("request_timed_out", { cause: error }),
+      );
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export const browserApi: BrowserApi = {
   readLinkMetadata: async (url) =>
-    unwrap(await postApiV1LinkMetadata({ url }, sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await postApiV1LinkMetadata({ url }, options, networkFetch), 200),
+    ),
   readFileBytes: async (path) => {
     const response = await networkFetch(
       `/api/v1/content?path=${encodeURIComponent(path)}`,
@@ -100,18 +123,22 @@ export const browserApi: BrowserApi = {
     return bytes;
   },
   findLinkRepairs: async () =>
-    unwrap(
-      await postApiV1OperationsLinkRepairCandidates(sameOrigin, networkFetch),
-      200,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsLinkRepairCandidates(options, networkFetch),
+        200,
+      ),
     ),
   previewLinkRepair: async (request) =>
-    unwrap(
-      await postApiV1OperationsLinkRepairPreview(
-        request,
-        sameOrigin,
-        networkFetch,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsLinkRepairPreview(
+          request,
+          options,
+          networkFetch,
+        ),
+        200,
       ),
-      200,
     ),
   repairLinks: async (request) =>
     unwrap(
@@ -137,18 +164,26 @@ export const browserApi: BrowserApi = {
     }
   },
   search: async (query, options) =>
-    unwrap(
-      await getApiV1Search({ query, ...options }, sameOrigin, networkFetch),
-      200,
+    foregroundRequest(async (requestOptions) =>
+      unwrap(
+        await getApiV1Search(
+          { query, ...options },
+          requestOptions,
+          networkFetch,
+        ),
+        200,
+      ),
     ),
   previewTimestampRepair: async (request) =>
-    unwrap(
-      await postApiV1OperationsTimestampRepairPreview(
-        request,
-        sameOrigin,
-        networkFetch,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsTimestampRepairPreview(
+          request,
+          options,
+          networkFetch,
+        ),
+        200,
       ),
-      200,
     ),
   repairTimestamps: async (request) =>
     unwrap(
@@ -160,34 +195,72 @@ export const browserApi: BrowserApi = {
       200,
     ),
   getPropertyTypes: async () =>
-    unwrap(await getApiV1PropertyTypes(sameOrigin, networkFetch), 200),
-  getRunOrigin: async () => {
-    const response = await getApiV1Status(sameOrigin, networkFetch);
-    if (response.status !== 200)
-      throw new ApiError(response.status, "run_host_unavailable");
-    return response.data.runOrigin ?? null;
-  },
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1PropertyTypes(options, networkFetch), 200),
+    ),
+  getRunOrigin: async () =>
+    foregroundRequest(async (options) => {
+      const response = await getApiV1Status(options, networkFetch);
+      if (response.status !== 200)
+        throw new ApiError(response.status, "run_host_unavailable");
+      return response.data.runOrigin ?? null;
+    }),
   setPropertyType: async (key, kind) =>
     unwrap(
       await putApiV1PropertyTypes({ key, kind }, sameOrigin, networkFetch),
       200,
     ),
   getSettings: async () =>
-    unwrap(await getApiV1Settings(sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1Settings(options, networkFetch), 200),
+    ),
   updateSettings: async (settings) =>
     unwrap(await putApiV1Settings(settings, sameOrigin, networkFetch), 200),
-  getTree: async () => unwrap(await getApiV1Tree(sameOrigin), 200),
+  getTree: async (priority) =>
+    priority === "low"
+      ? unwrap(
+          await getApiV1Tree({ ...sameOrigin, priority }, networkFetch),
+          200,
+        )
+      : foregroundRequest(async (options) =>
+          unwrap(await getApiV1Tree(options, networkFetch), 200),
+        ),
   readFile: async (path, priority) =>
-    unwrap(
-      await getApiV1Files({ path }, { ...sameOrigin, priority }, networkFetch),
-      200,
-    ),
+    priority === "low"
+      ? unwrap(
+          await getApiV1Files(
+            { path },
+            { ...sameOrigin, priority },
+            networkFetch,
+          ),
+          200,
+        )
+      : foregroundRequest(async (options) =>
+          unwrap(
+            await getApiV1Files(
+              { path },
+              { ...options, priority },
+              networkFetch,
+            ),
+            200,
+          ),
+        ),
   listRevisions: async (path) =>
-    unwrap(await getApiV1Revisions({ path }, sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1Revisions({ path }, options, networkFetch), 200),
+    ),
   readRevision: async (path, revision) =>
-    unwrap(
-      await getApiV1RevisionsRead({ path, revision }, sameOrigin, networkFetch),
-      200,
+    foregroundRequest(
+      async (options) =>
+        unwrap(
+          await getApiV1RevisionsRead(
+            { path, revision },
+            options,
+            networkFetch,
+          ),
+          200,
+        ),
+      30_000,
     ),
   restoreRevision: async (request) =>
     unwrap(
@@ -199,13 +272,21 @@ export const browserApi: BrowserApi = {
       200,
     ),
   getScanStatus: async () =>
-    unwrap(await getApiV1ScanStatus(sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1ScanStatus(options, networkFetch), 200),
+    ),
   startScan: async () =>
-    unwrap(await postApiV1Scan(sameOrigin, networkFetch), 202),
+    foregroundRequest(async (options) =>
+      unwrap(await postApiV1Scan(options, networkFetch), 202),
+    ),
   getReferences: async (path) =>
-    unwrap(await getApiV1References({ path }, sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1References({ path }, options, networkFetch), 200),
+    ),
   getReferenceIndex: async () =>
-    unwrap(await getApiV1ReferenceIndex(sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1ReferenceIndex(options, networkFetch), 200),
+    ),
   saveText: async (request) =>
     unwrap(
       await postApiV1OperationsSave(request, sameOrigin, networkFetch),
@@ -248,28 +329,36 @@ export const browserApi: BrowserApi = {
       200,
     ),
   moveEntry: async (request) =>
-    unwrap(
-      await postApiV1OperationsMove(request, sameOrigin, networkFetch),
-      200,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsMove(request, options, networkFetch),
+        200,
+      ),
     ),
   previewMove: async (request) =>
-    unwrap(
-      await postApiV1OperationsMovePreview(request, sameOrigin, networkFetch),
-      200,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsMovePreview(request, options, networkFetch),
+        200,
+      ),
     ),
   moveEntries: async (request) =>
-    unwrap(
-      await postApiV1OperationsMoveBatch(request, sameOrigin, networkFetch),
-      200,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsMoveBatch(request, options, networkFetch),
+        200,
+      ),
     ),
   previewMoveEntries: async (request) =>
-    unwrap(
-      await postApiV1OperationsMoveBatchPreview(
-        request,
-        sameOrigin,
-        networkFetch,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsMoveBatchPreview(
+          request,
+          options,
+          networkFetch,
+        ),
+        200,
       ),
-      200,
     ),
   duplicateEntry: async (request) =>
     unwrap(await postApiV1OperationsDuplicate(request, sameOrigin), 200),
@@ -290,11 +379,19 @@ export const browserApi: BrowserApi = {
       200,
     ),
   readTrashFile: async (path) =>
-    unwrap(await getApiV1TrashFiles({ path }, sameOrigin, networkFetch), 200),
+    foregroundRequest(
+      async (options) =>
+        unwrap(await getApiV1TrashFiles({ path }, options, networkFetch), 200),
+      30_000,
+    ),
   listTrashTree: async () =>
-    unwrap(await getApiV1TrashTree(sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1TrashTree(options, networkFetch), 200),
+    ),
   listTrash: async () =>
-    unwrap(await getApiV1Trash(sameOrigin, networkFetch), 200),
+    foregroundRequest(async (options) =>
+      unwrap(await getApiV1Trash(options, networkFetch), 200),
+    ),
   restoreTrash: async (request) =>
     unwrap(
       await postApiV1OperationsRestoreTrash(request, sameOrigin, networkFetch),
@@ -306,8 +403,10 @@ export const browserApi: BrowserApi = {
       200,
     ),
   undoOperation: async (request) =>
-    unwrap(
-      await postApiV1OperationsUndo(request, sameOrigin, networkFetch),
-      200,
+    foregroundRequest(async (options) =>
+      unwrap(
+        await postApiV1OperationsUndo(request, options, networkFetch),
+        200,
+      ),
     ),
 };

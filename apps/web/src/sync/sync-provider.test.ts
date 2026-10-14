@@ -125,6 +125,163 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each(["move", "undo"])(
+    "keeps cached files usable while a stalled %s recovery remains pending",
+    async (kind) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      await database.put("replica", {
+        path: "cached.md",
+        kind: "text",
+        revision: "cached-1",
+        size: 6,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+      });
+      await vault.write("cached.md", new TextEncoder().encode("cached"));
+      if (kind === "move") {
+        await database.put("moveIntents", {
+          operationId: "recovering",
+          actor: "user",
+          client: "slate-web",
+          sourcePath: "cached.md",
+          destinationPath: "renamed.md",
+          baseRevision: "cached-1",
+          createdAt: 1,
+          status: "moving",
+          mappings: [],
+        });
+      } else {
+        await database.put("undoIntents", {
+          operationId: "recovering",
+          actor: "user",
+          client: "slate-web",
+          targetOperationId: "previous-move",
+          createdAt: 1,
+        });
+      }
+      const started = deferred<void>();
+      vi.stubGlobal("fetch", (_input: unknown, init?: RequestInit) => {
+        started.resolve();
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          );
+        });
+      });
+      const gate = new TestMutationGateCoordinator().client();
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(browserApi),
+        mutationGate: gate,
+      });
+      const api = createOfflineApi(
+        browserApi,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database, mutationGate: gate }),
+        gate,
+      );
+      const recovering = api.getTree().catch(() => undefined);
+      await started.promise;
+
+      await expect(
+        api.readEditingFile?.("cached.md", false),
+      ).resolves.toMatchObject({ content: "cached", revision: "cached-1" });
+      await recovering;
+      expect(
+        await database.get(
+          kind === "move" ? "moveIntents" : "undoIntents",
+          "recovering",
+        ),
+      ).toBeDefined();
+      expect(new TextDecoder().decode(await vault.read("cached.md"))).toBe(
+        "cached",
+      );
+    },
+    2_000,
+  );
+
+  test("opens a previously synchronized empty tree without waiting for the server", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    let available = true;
+    const remote = {
+      getTree: () =>
+        available ? Promise.resolve({ entries: [] }) : new Promise(() => {}),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    await api.getTree();
+    available = false;
+    await expect(api.getCachedTree?.()).resolves.toEqual({ entries: [] });
+  }, 2_000);
+
+  test.each(["tree", "editing file"])(
+    "opens the cached %s without waiting for the server",
+    async (kind) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      await database.put("replica", {
+        path: "cached.md",
+        kind: "text",
+        revision: "cached-revision",
+        size: 12,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+        hidden: false,
+      });
+      await vault.write("cached.md", new TextEncoder().encode("cached value"));
+      const remote = {
+        getTree: () => new Promise(() => {}),
+        readFile: () => new Promise(() => {}),
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+
+      if (kind === "tree") {
+        await expect(api.getCachedTree?.()).resolves.toMatchObject({
+          entries: [{ path: "cached.md", type: "file" }],
+        });
+      } else {
+        await expect(api.readEditingFile?.("cached.md")).resolves.toMatchObject(
+          {
+            kind: "text",
+            content: "cached value",
+            revision: "cached-revision",
+          },
+        );
+      }
+    },
+    2_000,
+  );
+
   test.each(["success", "failure", "close"])(
     "resumes background metadata and bytes after foreground download %s",
     async (outcome) => {
@@ -8944,6 +9101,145 @@ describe("createOfflineApi", () => {
       content: "local literal",
     });
   });
+
+  test("returns a completed save while a following file is still synchronizing", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const firstStarted = deferred<void>();
+    const releaseFirst = deferred<void>();
+    const followingStarted = deferred<void>();
+    const releaseFollowing = deferred<void>();
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+        if (request.path === "first.md") {
+          firstStarted.resolve();
+          await releaseFirst.promise;
+        } else {
+          followingStarted.resolve();
+          await releaseFollowing.promise;
+        }
+        return {
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "saved",
+          content: request.content,
+        };
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      readPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    try {
+      const first = api.saveText({
+        operationId: "first-save",
+        actor: "user",
+        client: "slate-web",
+        path: "first.md",
+        baseRevision: "base",
+        content: "first edit",
+      });
+      await firstStarted.promise;
+      await engine.enqueue({
+        operationId: "following-save",
+        path: "following.md",
+        baseRevision: "base",
+        content: "following edit",
+      });
+      void engine.synchronize();
+      releaseFirst.resolve();
+      await followingStarted.promise;
+      await expect(first).resolves.toMatchObject({
+        path: "first.md",
+        revision: "saved",
+        content: "first edit",
+      });
+      expect(
+        await database.get("pendingOperations", "following-save"),
+      ).toBeDefined();
+    } finally {
+      releaseFirst.resolve();
+      releaseFollowing.resolve();
+      await engine.synchronize();
+    }
+  }, 2_000);
+
+  test("accepts a durable save without waiting for a stalled server and later synchronizes it", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const release = deferred<void>();
+    const remote = {
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+        await release.promise;
+        return {
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-2",
+          content: request.content,
+        };
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      readPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    try {
+      const result = await api.saveText({
+        operationId: "slow-save",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "durable edit",
+      });
+      expect(result).toMatchObject({
+        queued: true,
+        operationId: "slow-save",
+        revision: "server-1",
+      });
+      expect(
+        await database.get("pendingOperations", "slow-save"),
+      ).toMatchObject({ content: "durable edit" });
+      expect(
+        await database.get("pendingOperations", "slow-save"),
+      ).not.toHaveProperty("confirmationRequired");
+      release.resolve();
+      await engine.synchronize();
+      expect(await database.getAll("pendingOperations")).toEqual([]);
+      expect(engine.state.confirmedSave).toMatchObject({
+        operationId: "slow-save",
+        content: "durable edit",
+        revision: "server-2",
+      });
+    } finally {
+      release.resolve();
+      await engine.synchronize();
+    }
+  }, 2_000);
 
   test.each([false, true])(
     "accepts a durably queued offline save with a preceding operation: %s",

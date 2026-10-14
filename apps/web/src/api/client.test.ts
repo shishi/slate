@@ -5,9 +5,78 @@ import { browserApi } from "./client";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("browserApi", () => {
+  test("lets background tree transfers complete after the foreground deadline", async () => {
+    vi.useFakeTimers();
+    const response = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", (_input: unknown, init?: RequestInit) => {
+      init?.signal?.addEventListener("abort", () =>
+        response.reject(init.signal?.reason),
+      );
+      return response.promise;
+    });
+    const reading = browserApi.getTree("low").then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await vi.advanceTimersByTimeAsync(3_000);
+    response.resolve(
+      new Response(
+        JSON.stringify({
+          entries: [{ path: "slow.md", type: "file", hidden: false }],
+        }),
+        { status: 200 },
+      ),
+    );
+    await expect(reading).resolves.toEqual({
+      value: { entries: [{ path: "slow.md", type: "file", hidden: false }] },
+    });
+  });
+
+  test.each([
+    ["tree", () => browserApi.getTree()],
+    ["file", () => browserApi.readFile("note.md")],
+    ["scan status", () => browserApi.getScanStatus()],
+    ["scan start", () => browserApi.startScan()],
+    ["run origin", () => browserApi.getRunOrigin?.()],
+    ["references", () => browserApi.getReferences("note.md")],
+    ["reference index", () => browserApi.getReferenceIndex()],
+    ["search", () => browserApi.search?.("note")],
+    ["revisions", () => browserApi.listRevisions?.("note.md")],
+    ["trash", () => browserApi.listTrash()],
+    ["trash tree", () => browserApi.listTrashTree?.()],
+    ["repair candidates", () => browserApi.findLinkRepairs?.()],
+    [
+      "move preview",
+      () =>
+        browserApi.previewMove({
+          actor: "user",
+          client: "slate-web",
+          sourcePath: "note.md",
+          destinationPath: "renamed.md",
+          baseRevision: "cached-1",
+        }),
+    ],
+  ] as const)(
+    "ends a stalled %s read with a network error",
+    async (_name, read) => {
+      vi.stubGlobal(
+        "fetch",
+        (_input: unknown, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(init.signal?.reason),
+            );
+          }),
+      );
+      await expect(read()).rejects.toMatchObject({ name: "NetworkError" });
+    },
+    2_000,
+  );
+
   test("uploads attachment bytes as an octet-stream with audit query fields", async () => {
     const request = vi.fn().mockResolvedValue(
       new Response(

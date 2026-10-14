@@ -2,6 +2,93 @@ import { readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+for (const delayed of [false, true]) {
+  test(`uses cached files while online API responses ${delayed ? "take three seconds" : "never arrive"}, retaining edits through reload and reconnect`, async ({
+    page,
+    context,
+  }) => {
+    const firstPath = `weak-connection-${delayed}-first.md`;
+    const secondPath = `weak-connection-${delayed}-second.md`;
+    const first = resolve("data/e2e-vault", firstPath);
+    const second = resolve("data/e2e-vault", secondPath);
+    const release = Promise.withResolvers<void>();
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
+    const firstEntry = page.getByRole("treeitem", {
+      name: firstPath,
+      exact: true,
+    });
+    const secondEntry = page.getByRole("treeitem", {
+      name: secondPath,
+      exact: true,
+    });
+    await writeFile(first, "# First cached note\n");
+    await writeFile(second, "# Second cached note\n");
+    try {
+      await page.goto("/");
+      await firstEntry.press("Enter");
+      await expect(editor).toContainText("First cached note");
+      await secondEntry.press("Enter");
+      await expect(editor).toContainText("Second cached note");
+      await page.waitForFunction(
+        () => navigator.serviceWorker.controller !== null,
+      );
+      await expect(
+        page.getByRole("button", { name: "Vault 全体を同期", exact: true }),
+      ).toBeEnabled();
+      await page.route("**/api/v1/**", async (route) => {
+        if (delayed)
+          await Promise.race([
+            release.promise,
+            new Promise((resolve) => setTimeout(resolve, 3000)),
+          ]);
+        else await release.promise;
+        await route.continue().catch(() => {});
+      });
+      expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+      let started = Date.now();
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(firstEntry).toBeVisible({ timeout: 2000 });
+      expect(Date.now() - started).toBeLessThan(2000);
+      started = Date.now();
+      await firstEntry.press("Enter");
+      await expect(editor).toContainText("First cached note", {
+        timeout: 2000,
+      });
+      expect(Date.now() - started).toBeLessThan(2000);
+      await editor.fill("# Edited while the connection is unresponsive\n");
+      started = Date.now();
+      await secondEntry.press("Enter");
+      await expect(editor).toContainText("Second cached note", {
+        timeout: 2000,
+      });
+      expect(Date.now() - started).toBeLessThan(2000);
+      await firstEntry.press("Enter");
+      await expect(editor).toContainText("Edited while the connection", {
+        timeout: 2000,
+      });
+      started = Date.now();
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(editor).toContainText("Edited while the connection", {
+        timeout: 2000,
+      });
+      expect(Date.now() - started).toBeLessThan(2000);
+      release.resolve();
+      await page.unroute("**/api/v1/**");
+      await context.setOffline(true);
+      await context.setOffline(false);
+      await expect
+        .poll(() => readFile(first, "utf8"), { timeout: 15_000 })
+        .toContain("Edited while the connection is unresponsive");
+      await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+    } finally {
+      release.resolve();
+      await context.setOffline(false);
+      await rm(first, { force: true });
+      await rm(second, { force: true });
+    }
+  });
+}
+
 test("edits during startup downloads and manually refreshes offline files", async ({
   page,
   context,

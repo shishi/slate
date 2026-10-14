@@ -198,14 +198,19 @@ export type BrowserApi = {
   getSettings?: () => Promise<ServerSettings>;
   recoverOfflineMoves?: (destinationPath: string) => Promise<{ path: string }>;
   updateSettings?: (settings: ServerSettings) => Promise<ServerSettings>;
-  getTree: () => Promise<VaultTreeResponse>;
+  getTree: (priority?: RequestPriority) => Promise<VaultTreeResponse>;
+  getCachedTree?: () => Promise<VaultTreeResponse>;
+  readCachedFile?: (path: string) => ReturnType<BrowserApi["readFile"]>;
   readFile: (
     path: string,
     priority?: RequestPriority,
   ) => Promise<
     VaultFileResponse & { queuedOperationId?: string; authoredAt?: string }
   >;
-  readEditingFile?: (path: string) => Promise<
+  readEditingFile?: (
+    path: string,
+    refreshRemote?: boolean,
+  ) => Promise<
     VaultFileResponse & {
       queuedOperationId?: string;
       baselineValue?: string;
@@ -695,6 +700,7 @@ export function App({
             | "state"
             | "synchronize"
             | "synchronizing"
+            | "replicaVersion"
             | "withForegroundDownload"
           >
         >)
@@ -702,6 +708,7 @@ export function App({
 }) {
   const [tree, setTree] = useState<VaultTreeResponse>({ entries: [] });
   const [scan, setScan] = useState<ScanStatusResponse | null>(null);
+  const [online, setOnline] = useState(() => navigator.onLine);
   const [document, setDocument] = useState<OpenDocument | null>(null);
   const [workspace, setWorkspace] = useState(loadWorkspaceState);
   const [documentViewMode, setDocumentViewMode] =
@@ -1155,10 +1162,16 @@ export function App({
     setDocument(null);
   }
 
-  async function refreshAuthoritativeWorkspace(): Promise<boolean> {
+  async function refreshAuthoritativeWorkspace(
+    local = false,
+  ): Promise<boolean> {
     const activeDocument = currentDocumentRef.current;
     try {
-      const nextTree = await refreshTree();
+      const nextTree =
+        local && api.getCachedTree
+          ? await api.getCachedTree()
+          : await refreshTree();
+      if (local) setTree(nextTree);
       const existingFiles = nextTree.entries
         .filter((entry) => entry.type !== "directory")
         .map((entry) => entry.path);
@@ -1168,21 +1181,32 @@ export function App({
       );
       if (activeDocument && existingFileSet.has(activeDocument.path)) {
         try {
-          const file = await api.readFile(activeDocument.path);
+          const file =
+            local && api.readEditingFile
+              ? await api.readEditingFile(activeDocument.path, false)
+              : await api.readFile(activeDocument.path);
           const canonical = toOpenDocument(activeDocument.path, file);
           adoptRefreshedDocument(activeDocument, canonical);
         } catch {
-          clearRefreshedDocument(activeDocument);
+          if (!local) clearRefreshedDocument(activeDocument);
         }
       } else if (activeDocument) {
         clearRefreshedDocument(activeDocument);
       }
       return true;
     } catch {
-      clearRefreshedDocument(activeDocument);
+      if (!local) clearRefreshedDocument(activeDocument);
       return false;
     }
   }
+
+  const refreshSyncedWorkspace = useEffectEvent(() =>
+    refreshAuthoritativeWorkspace(true),
+  );
+  const replicaVersion = sync?.replicaVersion;
+  useEffect(() => {
+    if (replicaVersion) void refreshSyncedWorkspace();
+  }, [replicaVersion]);
 
   const refreshScan = useCallback(async (): Promise<ScanStatusResponse> => {
     if (scanRefreshPromiseRef.current) return scanRefreshPromiseRef.current;
@@ -1288,8 +1312,7 @@ export function App({
 
   useEffect(() => {
     let active = true;
-    void api
-      .getTree()
+    void (api.getCachedTree ?? api.getTree)()
       .then((nextTree) => {
         if (active) {
           setTree(nextTree);
@@ -1312,6 +1335,11 @@ export function App({
     let active = true;
     let checking = false;
     const checkStatus = async () => {
+      setOnline(navigator.onLine);
+      if (!navigator.onLine) {
+        setScanStatusLoading(false);
+        return;
+      }
       if (checking) return;
       checking = true;
       setScanStatusLoading(true);
@@ -1332,18 +1360,24 @@ export function App({
         if (active) setScanStatusLoading(false);
       }
     };
+    const wentOffline = () => {
+      setOnline(false);
+      setScanStatusLoading(false);
+    };
     void checkStatus();
     window.addEventListener("online", checkStatus);
+    window.addEventListener("offline", wentOffline);
     return () => {
       active = false;
       window.removeEventListener("online", checkStatus);
+      window.removeEventListener("offline", wentOffline);
     };
   }, [api, scanStatusAttempt]);
 
   const scanStatus = scan?.status;
 
   useEffect(() => {
-    if (!scanStatus) return;
+    if (!online || !scanStatus) return;
     if (!initialScanRequestedRef.current) {
       initialScanRequestedRef.current = true;
       if (scanStatus !== "running") {
@@ -1380,7 +1414,7 @@ export function App({
       active = false;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [api, refreshScan, scanStatus]);
+  }, [api, refreshScan, scanStatus, online]);
 
   const saveDocument = useCallback(
     async ({
@@ -2148,7 +2182,7 @@ export function App({
           return false;
         }
         setFileLoading(true);
-        const file = await api.readFile(path);
+        const file = await (api.readCachedFile ?? api.readFile)(path);
         if (
           request !== selectionRequestRef.current ||
           generation !== documentGenerationRef.current
@@ -5800,23 +5834,6 @@ export function App({
           </button>
         </section>
       ) : null}
-      {scanError ? (
-        <div className="update-banner" role="alert">
-          <div>
-            <p>{scanError}</p>
-            <p>{ja.app.scanRecoveryHelp}</p>
-          </div>
-          <button
-            type="button"
-            disabled={scanStatusLoading || scanRefreshing}
-            onClick={() => setScanStatusAttempt((attempt) => attempt + 1)}
-          >
-            {scanStatusLoading || scanRefreshing
-              ? ja.app.checkingScanStatus
-              : ja.app.retryScanStatus}
-          </button>
-        </div>
-      ) : null}
       {sync?.staleRecoveries?.length ? (
         <section
           aria-labelledby="stale-recovery-heading"
@@ -7197,7 +7214,27 @@ export function App({
             >
               <StatusPage
                 scan={scan}
-                unavailable={Boolean(scanError) && !scanStatusLoading}
+                offline={!online}
+                unavailable={Boolean(scanError)}
+                errorDetails={
+                  scanError ? (
+                    <>
+                      <p>{scanError}</p>
+                      <p>{ja.app.scanRecoveryHelp}</p>
+                      <button
+                        type="button"
+                        disabled={scanStatusLoading || scanRefreshing}
+                        onClick={() =>
+                          setScanStatusAttempt((attempt) => attempt + 1)
+                        }
+                      >
+                        {scanStatusLoading || scanRefreshing
+                          ? ja.app.checkingScanStatus
+                          : ja.app.retryScanStatus}
+                      </button>
+                    </>
+                  ) : undefined
+                }
                 refreshing={scanRefreshing}
                 onRefresh={() => {
                   setScanError(null);

@@ -193,6 +193,29 @@ function openEntryActions(label: string) {
 }
 
 describe("App", () => {
+  test("opens cached editing content while the server read is stalled", async () => {
+    render(
+      <App
+        api={createApi({
+          readFile: () => new Promise(() => {}),
+          readCachedFile: async () => ({
+            kind: "text",
+            content: "cached body without network",
+            revision: "cached-1",
+            size: 27,
+          }),
+        })}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("treeitem", { name: "note.md" }));
+    await waitFor(() => {
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
+      expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+        "cached body without network",
+      );
+    });
+  });
+
   test("keeps selected file commands available when the Explorer is collapsed", async () => {
     const moveEntries = vi.fn();
     render(<App api={createApi({ moveEntries })} />);
@@ -5128,6 +5151,51 @@ describe("App", () => {
     }
   });
 
+  test("keeps offline startup usable and explains server diagnostics inside its pane", async () => {
+    const online = Object.getOwnPropertyDescriptor(navigator, "onLine");
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      value: false,
+    });
+    try {
+      const getScanStatus = vi.fn(async () => ({
+        ...scan,
+        status: "complete" as const,
+      }));
+      const startScan = vi.fn(async () => ({
+        ...scan,
+        status: "complete" as const,
+      }));
+      render(<App api={createApi({ getScanStatus, startScan })} />);
+      await settleEffects();
+      expect(screen.getByRole("treeitem", { name: "note.md" })).toBeVisible();
+      expect(getScanStatus).not.toHaveBeenCalled();
+      expect(startScan).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
+      const diagnostics = screen.getByRole("tabpanel", { name: "診断情報" });
+      expect(diagnostics).toHaveTextContent(
+        "診断の更新にはサーバーへの接続が必要です。",
+      );
+      expect(
+        within(diagnostics).getByRole("button", { name: "再確認" }),
+      ).toBeDisabled();
+      Object.defineProperty(navigator, "onLine", {
+        configurable: true,
+        value: true,
+      });
+      fireEvent(window, new Event("online"));
+      await settleEffects();
+      expect(getScanStatus).toHaveBeenCalled();
+      expect(diagnostics).not.toHaveTextContent(
+        "診断の更新にはサーバーへの接続が必要です。",
+      );
+    } finally {
+      if (online) Object.defineProperty(navigator, "onLine", online);
+      else Reflect.deleteProperty(navigator, "onLine");
+    }
+  });
+
   test("recovers unavailable scan status on retry while keeping the loaded document", async () => {
     let resolveStatus: ((value: typeof scan) => void) | undefined;
     const getScanStatus = vi
@@ -5146,6 +5214,8 @@ describe("App", () => {
     await settleEffects();
 
     expect(screen.getByRole("treeitem", { name: "note.md" })).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
       "スキャン状態を確認できませんでした。",
     );
@@ -5186,6 +5256,7 @@ describe("App", () => {
     }));
     render(<App api={createApi({ getScanStatus, startScan })} />);
     await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
     expect(screen.getByRole("alert")).toBeVisible();
 
     fireEvent(window, new Event("online"));
@@ -5214,6 +5285,7 @@ describe("App", () => {
     }));
     render(<App api={createApi({ getScanStatus, startScan })} />);
     await settleEffects();
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
       "スキャン状態を更新できませんでした。",
     );
@@ -6951,6 +7023,7 @@ describe("App", () => {
     await settleEffects();
 
     await act(async () => vi.advanceTimersByTime(1_000));
+    fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
       "スキャン状態を更新できませんでした。",
     );

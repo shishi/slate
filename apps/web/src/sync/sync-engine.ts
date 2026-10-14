@@ -185,6 +185,7 @@ export type SyncState = {
   pendingCount: number;
   conflicts: ConflictRecord[];
   unavailablePaths?: string[];
+  replicaVersion?: number;
 };
 
 export type SyncEngineOptions = {
@@ -861,7 +862,9 @@ export class SyncEngine {
         throw new Error("replica_changed_during_refresh");
       }
       remoteEntries = fetched;
+      await this.#database.put("settings", { key: "treeCached", value: true });
       this.#update({
+        replicaVersion: (this.#state.replicaVersion ?? 0) + 1,
         unavailablePaths: fetched
           .filter((entry) => entry.unavailable)
           .map((entry) => entry.path),
@@ -2835,7 +2838,12 @@ export class SyncEngine {
       if (snapshot.epoch !== before.epoch) return null;
       if (
         snapshot.replica?.kind !== "metadata" &&
-        !isSameReplicaVersion(original, snapshot.replica)
+        !isSameReplicaVersion(original, snapshot.replica) &&
+        !(
+          snapshot.replica?.synced &&
+          snapshot.replica.onlineOnly &&
+          snapshot.replica.revision === entry.revision
+        )
       )
         continue;
       let content: Uint8Array | undefined;
@@ -2868,7 +2876,12 @@ export class SyncEngine {
         if (
           this.#stopped ||
           currentEpoch !== snapshot.epoch ||
-          !isSameReplicaVersion(currentReplica, snapshot.replica)
+          (!isSameReplicaVersion(currentReplica, snapshot.replica) &&
+            !(
+              currentReplica?.synced &&
+              currentReplica.onlineOnly &&
+              currentReplica.revision === entry.revision
+            ))
         ) {
           return;
         }

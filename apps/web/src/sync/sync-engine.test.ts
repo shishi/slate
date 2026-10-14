@@ -109,6 +109,62 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test.each(["listing", "content"])(
+    "downloads binary bytes when a foreground metadata read races with initial %s",
+    async (stage) => {
+      const listing = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const content = Uint8Array.from([0, 128, 255]);
+      const revision = createHash("sha256").update(content).digest("hex");
+      const entry: RemoteEntry = {
+        path: "raw.bin",
+        kind: "binary",
+        revision,
+        size: content.length,
+        entryType: "file",
+        mediaType: "application/octet-stream",
+      };
+      const { engine, vault } = await createEngine({
+        remote: transport({
+          listEntries: async () => {
+            if (stage === "listing") {
+              listing.resolve();
+              await release.promise;
+            }
+            return [entry];
+          },
+          readEntry: async () => {
+            if (stage === "content") {
+              listing.resolve();
+              await release.promise;
+            }
+            return content;
+          },
+        }),
+      });
+      const initializing = engine.initialize();
+      await listing.promise;
+      await database?.put("replica", {
+        ...entry,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: true,
+      });
+      release.resolve();
+      await initializing;
+
+      expect(await vault.read("raw.bin")).toEqual(
+        Uint8Array.from([0, 128, 255]),
+      );
+      expect(await database?.get("replica", "raw.bin")).toMatchObject({
+        revision,
+        synced: true,
+        onlineOnly: false,
+      });
+      await engine.stop();
+    },
+  );
+
   test("refreshes verified cached bytes within two seconds and repairs missing, corrupt or reclassified copies", async () => {
     const content: Record<string, Uint8Array> = {};
     const entries: RemoteEntry[] = [];

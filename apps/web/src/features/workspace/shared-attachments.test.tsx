@@ -42,8 +42,12 @@ test("opens the shared inbox without consuming files and unregisters when empty 
   });
   const scrollIntoView = vi.fn();
   inbox.scrollIntoView = scrollIntoView;
+  await waitFor(() =>
+    expect(onCommandsChange.mock.lastCall?.[0][0]?.id).toBe(
+      "shared:show-inbox",
+    ),
+  );
   const command = onCommandsChange.mock.lastCall?.[0][0];
-  expect(command?.id).toBe("shared:show-inbox");
   if (!command) throw new Error("Shared inbox command is missing");
   act(() => command.run());
   await waitFor(() => expect(inbox).toHaveFocus());

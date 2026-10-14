@@ -537,6 +537,8 @@ export const ja = {
       `スキャン: ${completed} / ${total}`,
     issues: (count: number) => `確認が必要な項目: ${count} 件`,
     checking: "スキャン状態を確認中",
+    offline:
+      "診断の更新にはサーバーへの接続が必要です。接続が戻ると状態を再確認します。",
     running: "スキャン中です。項目は順次更新されます。",
     idle: "まだスキャンしていません。「再確認」で開始してください。",
     unavailable:

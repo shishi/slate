@@ -160,6 +160,14 @@ test("moves through file-row parents and Explorer blank space with durable conte
   await writeFile(resolve(root, name), original);
   await page.setViewportSize({ width: 1440, height: 1400 });
   await page.goto("/");
+  await expect(page.getByRole("treeitem", { name, exact: true })).toBeVisible();
+  const lastEntry = await page.getByRole("treeitem").last().boundingBox();
+  if (lastEntry && lastEntry.y + lastEntry.height >= 1352) {
+    await page.setViewportSize({
+      width: 1440,
+      height: Math.ceil(lastEntry.y + lastEntry.height + 96),
+    });
+  }
   const directory = page.getByRole("treeitem", { name: "web", exact: true });
   const explorer = page.locator(".file-tree");
   let previousPath = name;

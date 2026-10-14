@@ -2,6 +2,53 @@ import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("closes link repair while a candidate lookup is unresponsive", async ({
+  page,
+}) => {
+  await page.goto("/");
+  for (const closeWithEscape of [false, true]) {
+    const release = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    let requested = false;
+    const routePattern = "**/api/v1/operations/link-repair-candidates";
+    await page.route(routePattern, async (route) => {
+      requested = true;
+      await release.promise;
+      try {
+        await route.continue();
+      } finally {
+        handled.resolve();
+      }
+    });
+    try {
+      await page
+        .getByRole("button", { name: "コマンドパレット", exact: true })
+        .click();
+      const palette = page.getByRole("dialog", {
+        name: "コマンドパレット",
+        exact: true,
+      });
+      await palette.getByRole("combobox").fill("リンクの修復候補を探す");
+      await palette.getByRole("option").first().click();
+      const repair = page.getByRole("dialog", {
+        name: "壊れたリンクを修復",
+        exact: true,
+      });
+      await expect.poll(() => requested).toBe(true);
+      expect(
+        await repair.getByRole("button", { name: "閉じる" }).isEnabled(),
+      ).toBe(true);
+      if (closeWithEscape) await page.keyboard.press("Escape");
+      else await repair.getByRole("button", { name: "閉じる" }).click();
+      await expect(repair).toHaveCount(0);
+    } finally {
+      release.resolve();
+      if (requested) await handled.promise;
+      await page.unroute(routePattern);
+    }
+  }
+});
+
 test("repairs externally renamed link targets from retained hashes after diff confirmation and undoes together", async ({
   page,
   request,
