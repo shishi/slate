@@ -4824,6 +4824,13 @@ export function App({
       disabled: !document || document.readOnly,
     },
     {
+      id: "delete-current",
+      label: ja.app.deleteFile,
+      detail: document?.path,
+      searchText: "delete file trash remove",
+      disabled: !document || fileLoading,
+    },
+    {
       id: "toggle-preview",
       label: ja.app.togglePreview,
       detail: "Alt+Shift+E",
@@ -5147,6 +5154,14 @@ export function App({
       case "save":
         closeSwitcher();
         void flushDocument();
+        return;
+      case "delete-current":
+        {
+          const returnFocus = switcherTriggerRef.current;
+          closeSwitcher(false);
+          if (document)
+            showOperation({ kind: "trash", path: document.path }, returnFocus);
+        }
         return;
       case "toggle-preview":
         closeSwitcher();

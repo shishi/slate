@@ -419,6 +419,7 @@ export const ja = {
     includeAssets: "添付ファイルを含める",
     newNote: "新しいノートを作成",
     saveFile: "現在のファイルを保存",
+    deleteFile: "現在のファイルを削除",
     togglePreview: "編集とプレビューを切り替える",
     splitView: "分割表示にする",
     closeTab: "現在のタブを閉じる",

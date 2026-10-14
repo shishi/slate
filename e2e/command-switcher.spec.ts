@@ -1,5 +1,182 @@
 import { expect, test } from "@playwright/test";
 
+test("deletes the current file from the command palette with confirmation and Undo", async ({
+  page,
+  request,
+}, testInfo) => {
+  const path = "palette-delete.md";
+  const content = "# Content preserved by palette deletion Undo";
+  const created = await request.post("/api/v1/operations/create-file", {
+    data: {
+      path,
+      content,
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "command-palette",
+    },
+  });
+  expect(created.ok()).toBe(true);
+  await page.goto("/");
+  const palette = page.getByRole("dialog", { name: "コマンドパレット" });
+  const confirmation = page.getByRole("dialog", {
+    name: "ごみ箱への移動を確認",
+    exact: true,
+  });
+  const chooseDelete = async () => {
+    await page
+      .getByRole("button", { name: "コマンドパレット", exact: true })
+      .click();
+    await palette.getByRole("combobox").fill("現在のファイルを削除");
+    return palette.getByRole("option", { name: /現在のファイルを削除/ });
+  };
+  await expect(await chooseDelete()).toBeDisabled();
+  await palette.getByRole("combobox").press("Enter");
+  await expect(confirmation).toHaveCount(0);
+  await palette.getByRole("combobox").press("Escape");
+
+  await page.getByRole("treeitem", { name: path, exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  await expect(editor).toContainText(content);
+  await page
+    .getByRole("treeitem", { name: "note.md", exact: true })
+    .click({ modifiers: ["Control"] });
+  await expect(page.locator(".editor-toolbar strong")).toHaveText(path);
+  await expect(await chooseDelete()).toBeEnabled();
+
+  const armTiming = async (action: "palette" | "submit") => {
+    await page.evaluate(
+      ({ action, path }) => {
+        const timings: {
+          reactionMs: number | null;
+          completeMs: number | null;
+        } = {
+          reactionMs: null,
+          completeMs: null,
+        };
+        Object.assign(window, { paletteDeleteTiming: timings });
+        const eventType = action === "palette" ? "keydown" : "click";
+        const begin = (event: Event) => {
+          if (
+            action === "palette" &&
+            (!(event instanceof KeyboardEvent) || event.key !== "Enter")
+          )
+            return;
+          document.removeEventListener(eventType, begin, true);
+          const started = performance.now();
+          const observe = () => {
+            const dialog =
+              document.querySelector<HTMLDialogElement>(".operation-dialog");
+            const elapsed = performance.now() - started;
+            const reacted =
+              action === "palette"
+                ? Boolean(dialog?.open)
+                : !dialog ||
+                  Boolean(
+                    dialog.querySelector<HTMLButtonElement>(
+                      'button[type="submit"]',
+                    )?.disabled,
+                  );
+            if (reacted && timings.reactionMs === null)
+              timings.reactionMs = elapsed;
+            const complete =
+              action === "palette"
+                ? Boolean(dialog?.open)
+                : !dialog &&
+                  !Array.from(
+                    document.querySelectorAll('[role="treeitem"]'),
+                  ).some(
+                    (item) =>
+                      item.getAttribute("aria-label") === path ||
+                      item.textContent?.trim() === path,
+                  );
+            if (complete) timings.completeMs = elapsed;
+            else if (elapsed < 2_500) requestAnimationFrame(observe);
+          };
+          requestAnimationFrame(observe);
+        };
+        document.addEventListener(eventType, begin, true);
+      },
+      { action, path },
+    );
+  };
+  const recordTiming = async (action: string) => {
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            (
+              window as Window & {
+                paletteDeleteTiming: { completeMs: number | null };
+              }
+            ).paletteDeleteTiming.completeMs,
+        ),
+      )
+      .not.toBeNull();
+    const timing = await page.evaluate(
+      () =>
+        (
+          window as Window & {
+            paletteDeleteTiming: { reactionMs: number; completeMs: number };
+          }
+        ).paletteDeleteTiming,
+    );
+    testInfo.annotations.push({
+      type: action,
+      description: JSON.stringify(timing),
+    });
+    expect(timing.reactionMs).toBeLessThanOrEqual(100);
+    expect(timing.completeMs).toBeLessThanOrEqual(2_000);
+  };
+  await armTiming("palette");
+  await palette.getByRole("combobox").press("Enter");
+  await expect(confirmation).toBeVisible();
+  await expect(confirmation).toContainText(path);
+  await recordTiming("palette-delete-confirmation");
+  await confirmation
+    .getByRole("button", { name: "キャンセル", exact: true })
+    .click();
+  await expect(editor).toContainText(content);
+  await expect(
+    page.getByRole("treeitem", { name: path, exact: true }),
+  ).toBeVisible();
+
+  await (await chooseDelete()).click();
+  await expect(confirmation).toContainText(path);
+  await armTiming("submit");
+  await confirmation
+    .getByRole("button", { name: "ごみ箱へ移動する", exact: true })
+    .click();
+  await expect(confirmation).toHaveCount(0);
+  await expect(
+    page.getByRole("treeitem", { name: path, exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: path, exact: true })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("treeitem", { name: "note.md", exact: true }),
+  ).toBeVisible();
+  await recordTiming("palette-delete-completion");
+  expect(
+    (await (await request.get("/api/v1/trash")).json()).items.some(
+      (item: { originalPath: string }) => item.originalPath === path,
+    ),
+  ).toBe(true);
+
+  await page.locator(".operation-notice summary").press("Escape");
+  await page.locator(".operation-notice summary").click();
+  await page
+    .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
+    .click();
+  await expect(
+    page.getByRole("treeitem", { name: path, exact: true }),
+  ).toBeVisible();
+  await page.getByRole("treeitem", { name: path, exact: true }).click();
+  await expect(editor).toContainText(content);
+  await page.reload();
+  await expect(editor).toContainText(content);
+});
+
 test("quick-opens files and runs fixed workspace commands", async ({
   page,
 }) => {
