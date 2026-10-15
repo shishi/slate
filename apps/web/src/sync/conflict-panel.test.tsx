@@ -728,6 +728,139 @@ describe("UpdateBanner", () => {
 });
 
 describe("SyncProvider", () => {
+  test.each(["online", "offline", "peer-first"])(
+    "returns matching content and revision after keeping a local conflict (%s)",
+    async (mode) => {
+      const databaseName = `conflict-saved-content-${crypto.randomUUID()}`;
+      const database = await openSlateDatabase(databaseName);
+      const localValue =
+        "---\nupdated_at: 2026-10-16T05:56:54.762+09:00\n---\ndog sun cat";
+      const savedValue =
+        "---\nupdated_at: 2026-10-16T05:58:57.196+09:00\n---\ndog sun cat";
+      await database.put("conflicts", { ...conflict, localValue });
+      await database.put("replica", {
+        path: conflict.path,
+        kind: "text",
+        revision: conflict.serverRevision,
+        size: conflict.serverValue.length,
+        synced: false,
+        lastAccessed: 1,
+        onlineOnly: false,
+      });
+      const saveText = vi.fn(
+        async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          if (mode === "offline")
+            throw new NetworkError(new TypeError("connection lost"));
+          return {
+            operationId: request.operationId,
+            kind: "save" as const,
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision: "saved-canonical-revision",
+            content: savedValue,
+          };
+        },
+      );
+      const api = transportApi(saveText);
+      const synchronizeOperation = SyncEngine.prototype.synchronizeOperation;
+      const peerVault =
+        mode === "peer-first"
+          ? await localVaultStorage.createLocalVault()
+          : undefined;
+      const peer = peerVault
+        ? new SyncEngine({
+            database,
+            vault: peerVault,
+            transport: new BrowserSyncTransport(api),
+          })
+        : undefined;
+      const synchronizeSpy = peer
+        ? vi
+            .spyOn(SyncEngine.prototype, "synchronizeOperation")
+            .mockImplementationOnce(async function (
+              this: SyncEngine,
+              operationId,
+            ) {
+              await peer.synchronize();
+              expect(
+                await database.get("pendingOperations", operationId),
+              ).toBeUndefined();
+              expect(
+                await database.get(
+                  "settings",
+                  `syncOperationOutcome:${operationId}`,
+                ),
+              ).toBeDefined();
+              return synchronizeOperation.call(this, operationId);
+            })
+        : undefined;
+      capturedSyncServices = null;
+      const view = render(
+        <SyncProvider api={api} openDatabase={async () => database}>
+          <RecoveryProbe />
+        </SyncProvider>,
+      );
+      try {
+        await waitFor(() =>
+          expect(capturedSyncServices?.synchronizing).toBe(false),
+        );
+        const services = capturedSyncServices as SyncServices | null;
+        if (!services) throw new Error("sync services unavailable");
+        let resolved:
+          | Awaited<ReturnType<SyncServices["resolveConflict"]>>
+          | undefined;
+        await act(async () => {
+          resolved = await services.resolveConflict(
+            conflict.operationId,
+            "local",
+            localValue,
+          );
+        });
+        expect(saveText).toHaveBeenCalledWith(
+          expect.objectContaining({
+            content: localValue,
+            baseRevision: conflict.serverRevision,
+          }),
+          expect.any(AbortSignal),
+        );
+        const pending = await database.getAll("pendingOperations");
+        if (mode === "offline") {
+          expect(pending).toHaveLength(1);
+          expect(pending[0]).toMatchObject({
+            content: localValue,
+            baseRevision: conflict.serverRevision,
+            confirmationRequired: true,
+          });
+          expect(resolved).toEqual({
+            value: localValue,
+            revision: conflict.serverRevision,
+            queuedOperationId: pending[0]?.operationId,
+            authoredAt: pending[0]?.authoredAt,
+          });
+        } else {
+          expect(resolved).toEqual({
+            value: savedValue,
+            revision: "saved-canonical-revision",
+          });
+          expect(pending).toEqual([]);
+        }
+        expect(
+          (await database.getAll("settings")).filter((setting) =>
+            setting.key.startsWith("syncOperationOutcome:"),
+          ),
+        ).toEqual([]);
+        expect(await database.getAll("conflicts")).toEqual([]);
+      } finally {
+        synchronizeSpy?.mockRestore();
+        view.unmount();
+        await peer?.stop();
+        await peerVault?.close();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
+
   test("defers background result reads and shows the latest queue when visible again", async () => {
     const databaseName = "background-result-refresh";
     const database = await openSlateDatabase(databaseName);
@@ -808,56 +941,196 @@ describe("SyncProvider", () => {
     }
   });
 
-  test("renders usable children while startup downloads wait and allows a manual sync", async () => {
-    const databaseName = "startup-background-sync";
-    const waiting = Promise.withResolvers<void>();
-    let downloading = true;
-    let contents = "first";
-    const api = transportApi(vi.fn());
-    api.getTree = vi.fn(async () => {
-      if (downloading) await waiting.promise;
-      return {
-        entries: [{ path: "note.md", type: "file" as const, hidden: false }],
+  test.each([false, true])(
+    "confirms a pending save on restart while preserving conflicts on another path (offline start: %s)",
+    async (offlineStart) => {
+      let online = !offlineStart;
+      const connectivity = vi
+        .spyOn(navigator, "onLine", "get")
+        .mockImplementation(() => online);
+      const databaseName = `startup-pending-conflict-${crypto.randomUUID()}`;
+      const database = await openSlateDatabase(databaseName);
+      const pending = {
+        operationId: "unconfirmed-save-before-restart",
+        path: "restarted.md",
+        baseRevision: "before-save",
+        content: "---\nupdated_at: old\n---\nretained body",
+        createdAt: 1,
+        confirmationRequired: true,
       };
-    });
-    api.readFile = async () => ({
-      kind: "text",
-      content: contents,
-      revision: contents,
-      size: contents.length,
-    });
-    const view = render(
-      <SyncProvider
-        api={api}
-        openDatabase={() => openSlateDatabase(databaseName)}
-      >
-        <RecoveryProbe />
-      </SyncProvider>,
-    );
-    try {
-      await screen.findByRole("status", { name: "復旧編集" });
-      expect(screen.queryByText("ローカルデータを準備中")).toBeNull();
-      expect(capturedSyncServices?.synchronizing).toBe(true);
-      downloading = false;
-      waiting.resolve();
-      await waitFor(() =>
-        expect(capturedSyncServices?.synchronizing).toBe(false),
+      const otherConflict = { ...conflict, path: "other.md" };
+      const canonical = "---\nupdated_at: saved\n---\nretained body";
+      await database.put("pendingOperations", pending);
+      await database.put("conflicts", otherConflict);
+      const saveText = vi.fn(
+        async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: true,
+          warnings: [],
+          revision: "saved-revision",
+          content: canonical,
+        }),
       );
-      contents = "second";
-      await act(async () => {
-        await capturedSyncServices?.synchronize();
+      const api = transportApi(saveText);
+      api.getTree = async () => ({
+        entries: [{ path: pending.path, type: "file", hidden: false }],
       });
-      const vault = await localVaultStorage.createLocalVault();
-      expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
-        "second",
+      api.readFile = async () => ({
+        kind: "text",
+        content: canonical,
+        revision: "saved-revision",
+        size: canonical.length,
+      });
+      capturedSyncServices = null;
+      const view = render(
+        <SyncProvider api={api} openDatabase={async () => database}>
+          <RecoveryProbe />
+        </SyncProvider>,
       );
-      await vault.close();
-    } finally {
-      waiting.resolve();
-      view.unmount();
-      await deleteSlateDatabase(databaseName);
-    }
-  });
+      try {
+        if (offlineStart) {
+          await screen.findByRole("status", { name: "復旧編集" });
+          await waitFor(() =>
+            expect(capturedSyncServices?.synchronizing).toBe(false),
+          );
+          expect(saveText).not.toHaveBeenCalled();
+          expect(await database.getAll("pendingOperations")).toEqual([pending]);
+          const offlineServices = capturedSyncServices as SyncServices | null;
+          if (!offlineServices) throw new Error("sync services unavailable");
+          expect(
+            await offlineServices.api.readEditingFile?.(pending.path, false),
+          ).toMatchObject({
+            content: pending.content,
+            revision: pending.baseRevision,
+            queuedOperationId: pending.operationId,
+          });
+          expect(await database.getAll("conflicts")).toEqual([otherConflict]);
+          online = true;
+          fireEvent(window, new Event("online"));
+        }
+        await waitFor(() => expect(saveText).toHaveBeenCalledOnce());
+        await waitFor(() =>
+          expect(capturedSyncServices?.synchronizing).toBe(false),
+        );
+        const services = capturedSyncServices as SyncServices | null;
+        if (!services) throw new Error("sync services unavailable");
+        expect(saveText).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operationId: pending.operationId,
+            baseRevision: pending.baseRevision,
+            content: pending.content,
+          }),
+          expect.any(AbortSignal),
+        );
+        expect(
+          await services.api.readEditingFile?.(pending.path, false),
+        ).toMatchObject({ content: canonical, revision: "saved-revision" });
+        expect(services.state.confirmedSave).toMatchObject({
+          operationId: pending.operationId,
+          savedValue: pending.content,
+          content: canonical,
+          revision: "saved-revision",
+        });
+        expect(await database.getAll("pendingOperations")).toEqual([]);
+        expect(await database.getAll("conflicts")).toEqual([otherConflict]);
+      } finally {
+        view.unmount();
+        connectivity.mockRestore();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
+
+  test.each([false, true])(
+    "renders usable cached children while startup downloads wait with pending save: %s",
+    async (pendingSave) => {
+      const databaseName = `startup-background-sync-${pendingSave}`;
+      const database = await openSlateDatabase(databaseName);
+      await database.put("replica", {
+        path: "note.md",
+        kind: "text",
+        entryType: "file",
+        revision: "cached",
+        size: 5,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+      });
+      if (pendingSave)
+        await database.put("pendingOperations", {
+          operationId: "stalled-startup-save",
+          path: "note.md",
+          baseRevision: "cached",
+          content: "first",
+          createdAt: 1,
+          confirmationRequired: true,
+        });
+      const waiting = Promise.withResolvers<void>();
+      let downloading = true;
+      let contents = "first";
+      const api = transportApi(async (request) => {
+        await waiting.promise;
+        return {
+          operationId: request.operationId,
+          kind: "save",
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: contents,
+          content: contents,
+        };
+      });
+      api.getTree = vi.fn(async () => {
+        if (downloading) await waiting.promise;
+        return {
+          entries: [{ path: "note.md", type: "file" as const, hidden: false }],
+        };
+      });
+      api.readFile = async () => ({
+        kind: "text",
+        content: contents,
+        revision: contents,
+        size: contents.length,
+      });
+      const view = render(
+        <SyncProvider api={api} openDatabase={async () => database}>
+          <RecoveryProbe />
+        </SyncProvider>,
+      );
+      try {
+        await screen.findByRole("status", { name: "復旧編集" });
+        expect(screen.queryByText("ローカルデータを準備中")).toBeNull();
+        expect(capturedSyncServices?.synchronizing).toBe(true);
+        expect(await capturedSyncServices?.api.getCachedTree?.()).toMatchObject(
+          {
+            entries: [
+              expect.objectContaining({ path: "note.md", type: "file" }),
+            ],
+          },
+        );
+        downloading = false;
+        waiting.resolve();
+        await waitFor(() =>
+          expect(capturedSyncServices?.synchronizing).toBe(false),
+        );
+        contents = "second";
+        await act(async () => {
+          await capturedSyncServices?.synchronize();
+        });
+        const vault = await localVaultStorage.createLocalVault();
+        expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
+          "second",
+        );
+        await vault.close();
+      } finally {
+        waiting.resolve();
+        view.unmount();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
 
   test("keeps an interrupted erasure paused across restart and allows only another erasure", async () => {
     vi.stubGlobal("navigator", {

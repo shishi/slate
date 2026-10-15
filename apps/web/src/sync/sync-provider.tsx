@@ -5490,15 +5490,34 @@ export function SyncProvider({
             selectedContent,
           );
           if (choice === "local") {
-            await engine.synchronize();
+            const saved = replacement
+              ? await engine.synchronizeOperation(replacement.operationId)
+              : undefined;
             if (
-              replacement &&
-              engine.state.conflicts.some(
-                (candidate) =>
-                  candidate.operationId === replacement.operationId,
-              )
+              saved?.status === "conflict" ||
+              (replacement &&
+                engine.state.conflicts.some(
+                  (candidate) =>
+                    candidate.operationId === replacement.operationId,
+                ))
             ) {
               throw { status: 409 };
+            }
+            if (saved?.status === "saved") {
+              let value = saved.content;
+              if (value === undefined) {
+                const content = await vault.read(saved.path);
+                if (content === undefined)
+                  throw new Error("canonical_content_unavailable");
+                if (
+                  saved.contentDigest === undefined ||
+                  (await sha256Digest(content)) !== saved.contentDigest
+                )
+                  throw new Error("canonical_content_unverified");
+                value = decoder.decode(content);
+              }
+              await engine.retireOperationOutcome(saved.operationId);
+              return { value, revision: saved.revision };
             }
           }
           const replica = await database.get("replica", conflict.path);
@@ -5523,7 +5542,10 @@ export function SyncProvider({
           };
         },
       });
-      await synchronize(false).catch(() => undefined);
+      await synchronize(
+        navigator.onLine !== false &&
+          (await staleMutationRecoveries(database)).length === 0,
+      ).catch(() => undefined);
     })(initializationAttempt);
     void initializing.catch((error) => {
       if (active) {

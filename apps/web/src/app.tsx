@@ -2594,6 +2594,7 @@ export function App({
           : {
               ...document,
               value: resolved.value,
+              baselineValue: resolved.value,
               revision: resolved.revision,
               queuedOperationId: resolved.queuedOperationId,
             };

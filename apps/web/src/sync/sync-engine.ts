@@ -3635,6 +3635,7 @@ export class SyncEngine {
             latestPending?.authoredAt ??
             conflict.authoredAt,
           createdAt: Date.now(),
+          confirmationRequired: true,
         };
         const transaction = this.#database.transaction(
           ["conflicts", "pendingOperations", "drafts"],

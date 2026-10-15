@@ -3745,6 +3745,7 @@ describe("App", () => {
     "resolves a restored sync conflict only through an explicit choice (selection changed: %s)",
     async (selectionChanged) => {
       const latestLocal = "latest local input after the conflicting save";
+      const saveText = vi.fn(createApi().saveText);
       const conflict = {
         operationId: "restored-conflict",
         path: "note.md",
@@ -3765,6 +3766,7 @@ describe("App", () => {
       render(
         <App
           api={createApi({
+            saveText,
             readEditingFile: async () => ({
               kind: "text",
               content: latestLocal,
@@ -3779,6 +3781,7 @@ describe("App", () => {
             readFile: async () => ({
               kind: "text",
               content: latestLocal,
+              baselineValue: latestLocal,
               queuedOperationId: "later-save",
               revision: "local-create:restored-conflict:note.md",
               size: latestLocal.length,
@@ -3842,6 +3845,13 @@ describe("App", () => {
         "server",
         latestLocal,
       );
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveTextContent(conflict.serverValue);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      });
+      expect(saveText).not.toHaveBeenCalled();
     },
   );
 
