@@ -66,7 +66,7 @@ export type SyncOperation = PendingOperationRecord;
 type LocalEnqueueOperation = Omit<
   LocalPendingOperationRecord,
   "operationId" | "createdAt"
-> & { operationId?: string; createdAt?: number };
+> & { operationId?: string; createdAt?: number; precedingOperationId?: string };
 type ServerEnqueueOperation = Omit<
   ServerPendingOperationRecord,
   "operationId" | "createdAt"
@@ -937,7 +937,13 @@ export class SyncEngine {
   }
 
   async initializeLocal(): Promise<void> {
-    await this.#offlineMoveReconciler?.(true);
+    let storageFull = false;
+    try {
+      await this.#offlineMoveReconciler?.(true);
+    } catch (error) {
+      if (!isQuotaExceeded(error)) throw error;
+      storageFull = true;
+    }
     let persistentStorage = false;
     try {
       persistentStorage = await this.#readPersistence();
@@ -957,6 +963,10 @@ export class SyncEngine {
     const offlineMoves = (await this.#database.getAll("moveIntents")).filter(
       (intent) => intent.offline,
     );
+    if (storageFull)
+      this.observeOfflineMove(
+        offlineMoves.find((intent) => !intent.offline?.applied),
+      );
     const moveDependencyIds = new Set(
       offlineMoves.flatMap(
         (intent) =>
@@ -992,8 +1002,14 @@ export class SyncEngine {
             moveDependencyIds.has(operation.operationId) &&
             moveOwnedPaths.has(file.path)
           )
-        )
-          await this.#vault.write(file.path, file.content);
+        ) {
+          try {
+            await this.#vault.write(file.path, file.content);
+          } catch (error) {
+            if (!isQuotaExceeded(error)) throw error;
+            storageFull = true;
+          }
+        }
     }
     const conflicts = await this.#database.getAll("conflicts");
     const lastTrash = pending.filter((operation) => operation.trash).at(-1);
@@ -1029,8 +1045,14 @@ export class SyncEngine {
         : undefined,
       status: conflicts.length > 0 ? "conflict" : "idle",
     });
-    await this.#mutationGate.runExclusive(() => this.#recoverDrafts([]));
+    try {
+      await this.#mutationGate.runExclusive(() => this.#recoverDrafts([]));
+    } catch (error) {
+      if (!isQuotaExceeded(error)) throw error;
+      storageFull = true;
+    }
     await this.#publishUploadRequests();
+    if (storageFull) this.#update({ status: "quota_error" });
   }
 
   refresh(): Promise<void> {
@@ -1146,7 +1168,17 @@ export class SyncEngine {
   async enqueue(input: EnqueueOperation): Promise<SyncOperation>;
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
     if (this.#stopped) throw new Error("sync_stopped");
-    const editing = this.#editingOperation;
+    const precedingOperationId =
+      "precedingOperationId" in input ? input.precedingOperationId : undefined;
+    const preceding = precedingOperationId
+      ? await this.#database.get("pendingOperations", precedingOperationId)
+      : undefined;
+    const editing =
+      preceding && !preceding.serverRequest && !preceding.upload?.request
+        ? preceding
+        : this.#editingOperation?.operationId === precedingOperationId
+          ? this.#editingOperation
+          : undefined;
     const operationId = input.operationId ?? newOperationId();
     const pending = await this.#database.getAll("pendingOperations");
     const createdAt =
@@ -1293,8 +1325,11 @@ export class SyncEngine {
       };
       if (
         operation.autoMerge === false &&
-        !operation.baseRevision.startsWith("local-create:") &&
         editing?.path === operation.path &&
+        !editing.createFile &&
+        !editing.createDirectory &&
+        !editing.upload &&
+        !editing.trash &&
         editing.baseRevision === operation.baseRevision
       ) {
         const preceding = await this.#database.get(
@@ -1801,7 +1836,11 @@ export class SyncEngine {
         (intent) => intent.offline,
       );
       this.#update({
-        status: error instanceof NetworkError ? "offline" : "save_error",
+        status: isQuotaExceeded(error)
+          ? "quota_error"
+          : error instanceof NetworkError
+            ? "offline"
+            : "save_error",
         pendingCount:
           (await this.#database.count("pendingOperations")) +
           pendingMoves.length,
@@ -3436,6 +3475,28 @@ export class SyncEngine {
         throw new Error("creation_conflict_requires_copy");
       if (conflict.serverBytes && choice === "local")
         throw new Error("binary_conflict_requires_copy");
+      const resolvedConflicts = (
+        await this.#database.getAll("conflicts")
+      ).filter(
+        (candidate) =>
+          candidate.operationId === operationId ||
+          (candidate.path === conflict.path &&
+            candidate.baseRevision === conflict.baseRevision &&
+            candidate.serverRevision === conflict.serverRevision &&
+            candidate.createdAt <= conflict.createdAt &&
+            [conflict, candidate].every(
+              (entry) =>
+                !entry.serverRequest &&
+                !entry.upload &&
+                !entry.trash &&
+                !entry.createFile &&
+                !entry.createDirectory &&
+                !entry.serverDeleted &&
+                !entry.serverBytes &&
+                !entry.localBytes &&
+                entry.serverLinkTarget === undefined,
+            )),
+      );
 
       const currentSelectionDraft = await this.#database.get(
         "drafts",
@@ -3446,19 +3507,53 @@ export class SyncEngine {
         currentSelectionDraft?.content === selectedContent
           ? currentSelectionDraft
           : undefined;
-      const pending = (await this.#database.getAll("pendingOperations"))
+      const candidates = (await this.#database.getAll("pendingOperations"))
         .filter(
-          (item) =>
+          (item): item is LocalPendingOperationRecord =>
             item.path === conflict.path &&
+            !item.serverRequest &&
             !item.upload &&
             !item.trash &&
             !item.createDirectory &&
-            !item.createFile &&
-            (selectedContent === undefined ||
-              (item.resolvedContent ?? item.content) === selectedContent ||
-              item.createdAt <= (draft?.updatedAt ?? conflict.createdAt)),
+            !item.createFile,
         )
         .sort(byCreatedAt);
+      const pending = candidates.filter(
+        (item) =>
+          selectedContent === undefined ||
+          (item.resolvedContent ?? item.content) === selectedContent ||
+          item.createdAt <= (draft?.updatedAt ?? conflict.createdAt),
+      );
+      const dependencies = new Map(
+        candidates.map((item) => [
+          `local-create:${item.operationId}:${encodeURIComponent(item.path)}`,
+          item,
+        ]),
+      );
+      const included = new Set(pending.map((item) => item.operationId));
+      for (const item of pending) {
+        const predecessor = dependencies.get(item.baseRevision);
+        if (predecessor && !included.has(predecessor.operationId)) {
+          included.add(predecessor.operationId);
+          pending.push(predecessor);
+        }
+      }
+      pending.sort(byCreatedAt);
+      const retiredDependencies = new Set(
+        [...pending, ...resolvedConflicts].map(
+          (item) =>
+            `local-create:${item.operationId}:${encodeURIComponent(item.path)}`,
+        ),
+      );
+      if (
+        candidates.some(
+          (item) =>
+            !included.has(item.operationId) &&
+            !item.resolvedBaseRevision &&
+            retiredDependencies.has(item.baseRevision),
+        )
+      )
+        throw new Error("conflict_selection_changed");
       const latestPending = pending.at(-1);
       const latestDraft =
         draft && (!latestPending || draft.updatedAt >= latestPending.createdAt)
@@ -3506,7 +3601,10 @@ export class SyncEngine {
             ? { mediaType: conflict.serverMediaType ?? current?.mediaType }
             : {}),
         });
-        await transaction.objectStore("conflicts").delete(operationId);
+        for (const resolved of resolvedConflicts)
+          await transaction
+            .objectStore("conflicts")
+            .delete(resolved.operationId);
         const currentDraft = await transaction
           .objectStore("drafts")
           .get(conflict.path);
@@ -3543,7 +3641,10 @@ export class SyncEngine {
           "readwrite",
         );
         await transaction.objectStore("pendingOperations").put(replacement);
-        await transaction.objectStore("conflicts").delete(operationId);
+        for (const resolved of resolvedConflicts)
+          await transaction
+            .objectStore("conflicts")
+            .delete(resolved.operationId);
         const currentDraft = await transaction
           .objectStore("drafts")
           .get(conflict.path);
@@ -3926,6 +4027,7 @@ export class SyncEngine {
         ? await moveIntents.get(claim.moveIntentId)
         : undefined;
       if (
+        (intent?.offline && !intent.offline.applied) ||
         (intent?.status === "moving" && !intent.offline?.applied) ||
         (intent?.status === "conflict" && !intent.offline?.applied) ||
         claim.errorCode === "stale_mutation_path"

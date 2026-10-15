@@ -1033,6 +1033,11 @@ export function FileTree({
           }
         }}
         onPointerUp={cancelLongPress}
+        onTouchEnd={(event) => {
+          if (suppressClickPathRef.current !== entry.path) return;
+          event.preventDefault();
+          suppressClickPathRef.current = null;
+        }}
         onContextMenu={(event) => {
           event.preventDefault();
           event.stopPropagation();

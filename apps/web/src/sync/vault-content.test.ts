@@ -11,19 +11,30 @@ afterEach(async () => {
   await deleteSlateDatabase("slate");
 });
 
-test.each([
-  { path: "cached.html", encoding: "utf-8", bom: false },
-  { path: "cached.md", encoding: "utf-8", bom: true },
-  { path: "cached.html", encoding: "utf-16le", bom: true },
-  { path: "cached.txt", encoding: "utf-16be", bom: true },
-] as const)(
-  "downloads cached $path in $encoding (BOM $bom) while the server is stopped",
-  async ({ path, encoding, bom }) => {
+test.each(
+  (
+    [
+      { path: "cached.html", encoding: "utf-8", bom: false },
+      { path: "cached.md", encoding: "utf-8", bom: true },
+      { path: "cached.html", encoding: "utf-16le", bom: true },
+      { path: "cached.txt", encoding: "utf-16be", bom: true },
+    ] as const
+  ).flatMap((format) =>
+    (
+      ["cached", "pending", "draft", "resolved", "moving", "conflict"] as const
+    ).map((state) => ({
+      ...format,
+      state,
+    })),
+  ),
+)(
+  "downloads $state $path in $encoding (BOM $bom) while the server is stopped",
+  async ({ path, encoding, bom, state }) => {
     const content = "<p>保存済み本文</p>\r\n";
     const format = { encoding, bom, newline: "crlf" as const };
     const original = encodeEditableText(content, format);
     const database = await openSlateDatabase("slate");
-    await database.put("replica", {
+    const replica = {
       path,
       kind: path.endsWith("html") ? "html" : "text",
       entryType: "file",
@@ -33,7 +44,66 @@ test.each([
       onlineOnly: false,
       lastAccessed: 1,
       textFormat: format,
-    });
+    } as const;
+    await database.put("replica", replica);
+    if (state === "moving")
+      await database.put("moveIntents", {
+        operationId: "partial-move",
+        actor: "user",
+        client: "web",
+        sourcePath: "source.bin",
+        destinationPath: "destination.bin",
+        status: "queued",
+        createdAt: 1,
+        mappings: [],
+        offline: {
+          autoUpdateLinks: true,
+          referenceRevisions: { [path]: "saved" },
+          previewFiles: [],
+          entries: [
+            {
+              replica,
+              destinationPath: path,
+              content: new TextEncoder().encode(content),
+              rewrittenContent: "partial rewrite",
+            },
+          ],
+        },
+      });
+    if (state === "conflict") {
+      for (const [operationId, localValue, createdAt] of [
+        ["older-conflict", "old conflict", 1],
+        ["latest-conflict", content, 2],
+      ] as const)
+        await database.put("conflicts", {
+          operationId,
+          path,
+          baseRevision: "base",
+          serverRevision: "saved",
+          serverValue: "old cached text",
+          localValue,
+          createdAt,
+        });
+    }
+    if (state !== "cached" && state !== "moving" && state !== "conflict")
+      await database.put("pendingOperations", {
+        operationId: "pending-save",
+        path,
+        baseRevision: "saved",
+        content: state === "pending" ? content : "older pending text",
+        createdAt: 1,
+        ...(state === "resolved"
+          ? { resolvedContent: content, resolvedBaseRevision: "merged" }
+          : {}),
+      });
+    if (state === "draft")
+      await database.put("drafts", {
+        path,
+        baseRevision: "saved",
+        content,
+        revision: 1,
+        updatedAt: 2,
+      });
     database.close();
     let handleFetch!: (event: {
       request: Request;
@@ -57,7 +127,11 @@ test.each([
             getDirectory: async () => ({
               getFileHandle: async () => ({
                 getFile: async () =>
-                  new Blob([new TextEncoder().encode(content)]),
+                  new Blob([
+                    new TextEncoder().encode(
+                      state === "cached" ? content : "old cached text",
+                    ),
+                  ]),
               }),
             }),
           },

@@ -320,7 +320,7 @@ export const browserApi: BrowserApi = {
     foregroundRequest(async (options) =>
       unwrap(await getApiV1ReferenceIndex(options, networkFetch), 200),
     ),
-  saveText: async (request, signal) =>
+  saveText: async ({ precedingOperationId: _, ...request }, signal) =>
     unwrap(
       await postApiV1OperationsSave(
         request,

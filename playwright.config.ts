@@ -61,6 +61,7 @@ export default defineConfig({
         "explorer-preferences.spec.ts",
         "viewers.spec.ts",
         "workspace-toc.spec.ts",
+        "workspace-state.spec.ts",
       ],
       grep: /first usable Vault journey|touch Explorer|mobile|800px boundary/,
       use: {
@@ -83,6 +84,7 @@ export default defineConfig({
         "explorer-preferences.spec.ts",
         "viewers.spec.ts",
         "workspace-toc.spec.ts",
+        "workspace-state.spec.ts",
       ],
       grep: /first usable Vault journey|@webkit-only|touch Explorer|mobile|800px boundary/,
       use: { ...devices[device], launchOptions: webkitLaunchOptions },

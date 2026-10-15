@@ -14,6 +14,7 @@ export type AutosaveRequest = {
   value: string;
   revision: string;
   autoMerge?: boolean;
+  precedingOperationId?: string;
 };
 
 export type AutosaveResult = {
@@ -198,7 +199,12 @@ export function useLogicalAutosave({
               ? { authoredAt: authoredAtRef.current }
               : {}),
             revision: revisionRef.current,
-            ...(queuedOperationRef.current ? { autoMerge: false } : {}),
+            ...(queuedOperationRef.current
+              ? {
+                  autoMerge: false,
+                  precedingOperationId: queuedOperationRef.current,
+                }
+              : {}),
           });
           if (generation !== generationRef.current) return statusRef.current;
           if (!adoptSave(savingValue, result)) return "conflict";

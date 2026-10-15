@@ -728,6 +728,86 @@ describe("UpdateBanner", () => {
 });
 
 describe("SyncProvider", () => {
+  test("defers background result reads and shows the latest queue when visible again", async () => {
+    const databaseName = "background-result-refresh";
+    const database = await openSlateDatabase(databaseName);
+    let control: ControlChannel | undefined;
+    class ControlChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage = vi.fn();
+      close = vi.fn();
+      constructor(name: string) {
+        if (name === "slate-sync-control") control = this;
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", ControlChannel);
+    const visibility = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("visible");
+    function QueueProbe() {
+      const sync = useSyncServices();
+      capturedSyncServices = sync;
+      return (
+        <output aria-label="送信待ち">
+          {sync?.state.uploadRequests
+            ?.flatMap((request) => request.paths)
+            .join("|") || "none"}
+        </output>
+      );
+    }
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={async () => database}
+      >
+        <QueueProbe />
+      </SyncProvider>,
+    );
+    try {
+      await screen.findByRole("status", { name: "送信待ち" });
+      await waitFor(() =>
+        expect(capturedSyncServices?.synchronizing).toBe(false),
+      );
+      await database.put("pendingOperations", {
+        operationId: "other-tab-upload",
+        path: "_assets/shared.bin",
+        baseRevision: "local-upload:other-tab-upload",
+        content: "",
+        createdAt: 1,
+        upload: {
+          actor: "test",
+          client: "test",
+          content: new Uint8Array([7]),
+          mediaType: "application/octet-stream",
+          request: { kind: "upload", path: "_assets/shared.bin" },
+        },
+      });
+      const getAll = database.getAll.bind(database);
+      const reads = vi.spyOn(database, "getAll").mockImplementation(getAll);
+      const version = capturedSyncServices?.replicaVersion ?? 0;
+      visibility.mockReturnValue("hidden");
+      await act(async () => {
+        control?.onmessage?.(
+          new MessageEvent("message", { data: { type: "results" } }),
+        );
+      });
+      expect(reads).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      fireEvent(document, new Event("visibilitychange"));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("status", { name: "送信待ち" }),
+        ).toHaveTextContent("_assets/shared.bin"),
+      );
+      expect(capturedSyncServices?.replicaVersion).toBeGreaterThan(version);
+    } finally {
+      view.unmount();
+      visibility.mockRestore();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
   test("renders usable children while startup downloads wait and allows a manual sync", async () => {
     const databaseName = "startup-background-sync";
     const waiting = Promise.withResolvers<void>();

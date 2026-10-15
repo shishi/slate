@@ -1981,6 +1981,275 @@ describe("createOfflineApi", () => {
     ]);
   });
 
+  test.each(["local", "server"] as const)(
+    "keeps the latest conflicting text visible until explicit %s resolution",
+    async (choice) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      await vault.write("note.md", new TextEncoder().encode("server text"));
+      await database.put("replica", {
+        path: "note.md",
+        kind: "text",
+        entryType: "file",
+        revision: "server-2",
+        size: 11,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+      });
+      const original = {
+        path: "note.md",
+        baseRevision: "server-1",
+        serverRevision: "server-2",
+        serverValue: "server text",
+      };
+      await database.put("conflicts", {
+        ...original,
+        operationId: "a-older",
+        localValue: "older local",
+        createdAt: 1,
+      });
+      await database.put("conflicts", {
+        ...original,
+        operationId: "z-latest",
+        localValue: "latest local",
+        createdAt: 2,
+      });
+      await database.put("conflicts", {
+        ...original,
+        operationId: "other-file",
+        path: "other.md",
+        localValue: "other local",
+        createdAt: 1,
+      });
+      const remote = {
+        readFile: async () => {
+          throw new NetworkError(new TypeError("offline"));
+        },
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
+          operationId: request.operationId,
+          kind: "save" as const,
+          path: request.path,
+          replayed: false,
+          warnings: [],
+          revision: "server-3",
+          content: request.content,
+        }),
+      } as unknown as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect(await api.readEditingFile?.("note.md", false)).toMatchObject({
+        content: "latest local",
+      });
+      expect(await api.readFile("note.md")).toMatchObject({
+        content: "latest local",
+      });
+      expect(await database.getAll("conflicts")).toHaveLength(3);
+
+      await engine.resolveConflict("z-latest", choice, "latest local");
+      if (choice === "local") await engine.synchronize();
+
+      expect(await api.readEditingFile?.("note.md", false)).toMatchObject({
+        content: choice === "local" ? "latest local" : "server text",
+      });
+      expect(
+        (await database.getAll("conflicts")).map((entry) => entry.operationId),
+      ).toEqual(["other-file"]);
+    },
+  );
+
+  test("preserves newer and different-base conflicts during explicit text resolution", async () => {
+    database = await openSlateDatabase(databaseName);
+    const selected = {
+      operationId: "selected",
+      path: "note.md",
+      baseRevision: "base",
+      serverRevision: "server",
+      localValue: "selected local",
+      serverValue: "server text",
+      createdAt: 2,
+    };
+    const newer = {
+      ...selected,
+      operationId: "newer",
+      localValue: "newer local",
+      createdAt: 3,
+    };
+    const differentBase = {
+      ...selected,
+      operationId: "different-base",
+      baseRevision: "other-base",
+      createdAt: 1,
+    };
+    for (const conflict of [selected, newer, differentBase])
+      await database.put("conflicts", conflict);
+    const engine = new SyncEngine({
+      database,
+      vault: new MemoryVault(),
+      transport: new BrowserSyncTransport({} as BrowserApi),
+    });
+
+    const replacement = await engine.resolveConflict(
+      "selected",
+      "local",
+      "selected local",
+    );
+
+    expect(replacement?.content).toBe("selected local");
+    expect(await database.get("conflicts", "newer")).toEqual(newer);
+    expect(await database.get("conflicts", "different-base")).toEqual(
+      differentBase,
+    );
+    expect(await database.get("conflicts", "selected")).toBeUndefined();
+  });
+
+  test.each([
+    [false, false, "local"],
+    [true, false, "local"],
+    [true, true, "local"],
+    [true, true, "server"],
+  ] as const)(
+    "keeps consecutive offline edits after restart and reconnect: conflict %s, later input %s, choice %s",
+    async (remoteConflict, laterInput, choice) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      let online = false;
+      let revision = "server-1";
+      let content = "initial";
+      let saves = 0;
+      const remote = {
+        readFile: async () => ({
+          kind: "text",
+          content,
+          revision,
+          size: content.length,
+        }),
+        saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          if (request.baseRevision !== revision)
+            throw new ApiError(409, "revision_conflict");
+          content = request.content;
+          revision = `server-${++saves + 1}`;
+          return {
+            operationId: request.operationId,
+            kind: "save" as const,
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision,
+            content,
+          };
+        },
+      } as unknown as BrowserApi;
+      const makeEngine = () =>
+        new SyncEngine({
+          database: database as SlateDatabase,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+          readPersistence: async () => true,
+        });
+      let engine = makeEngine();
+      let api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      let baseRevision = revision;
+      for (const [index, value] of [
+        "first edit",
+        "second edit",
+        "latest edit",
+        ...(laterInput ? ["input after selection"] : []),
+      ].entries()) {
+        const saved = await api.saveText({
+          operationId: `offline-edit-${index}`,
+          actor: "user",
+          client: "slate-web",
+          path: "note.md",
+          baseRevision,
+          content: value,
+          autoMerge: index === 0,
+          ...(index > 0
+            ? { precedingOperationId: `offline-edit-${index - 1}` }
+            : {}),
+        });
+        expect(saved.queued).toBe(true);
+        baseRevision = saved.revision as string;
+      }
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      engine = makeEngine();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect(await api.readEditingFile?.("note.md", false)).toMatchObject({
+        content: laterInput ? "input after selection" : "latest edit",
+      });
+
+      if (remoteConflict) {
+        content = "remote edit";
+        revision = "remote-revision";
+      }
+      online = true;
+      await engine.synchronize();
+      if (remoteConflict) {
+        expect(await database.get("conflicts", "offline-edit-0")).toMatchObject(
+          { localValue: "first edit" },
+        );
+        if (laterInput) {
+          const before = await database.getAll("pendingOperations");
+          const conflicts = await database.getAll("conflicts");
+          const bytes = await vault.read("note.md");
+          await expect(
+            engine.resolveConflict("offline-edit-0", choice, "latest edit"),
+          ).rejects.toThrow("conflict_selection_changed");
+          expect(await database.getAll("pendingOperations")).toEqual(before);
+          expect(await database.getAll("conflicts")).toEqual(conflicts);
+          expect(await vault.read("note.md")).toEqual(bytes);
+        }
+        await engine.resolveConflict(
+          "offline-edit-0",
+          choice,
+          laterInput ? "input after selection" : "latest edit",
+        );
+        await engine.synchronize();
+      }
+
+      const selected =
+        choice === "local"
+          ? laterInput
+            ? "input after selection"
+            : "latest edit"
+          : "remote edit";
+      expect(content).toBe(selected);
+      expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
+        selected,
+      );
+      expect(await api.readEditingFile?.("note.md", false)).toMatchObject({
+        content: selected,
+      });
+      expect(await database.getAll("pendingOperations")).toEqual([]);
+      expect(await database.getAll("conflicts")).toEqual([]);
+    },
+  );
+
   test.each([false, true])(
     "keeps verified binary bytes after metadata reads only for the same revision (changed: %s)",
     async (changed) => {
@@ -2346,6 +2615,79 @@ describe("createOfflineApi", () => {
     },
   );
 
+  test.each(["draft", "pending", "resolved", "resolved-draft"] as const)(
+    "reads the retained %s through the normal cache entry without editing locks",
+    async (kind) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      await vault.write("note.md", new TextEncoder().encode("old text"));
+      await database.put("replica", {
+        path: "note.md",
+        kind: "text",
+        revision: "v1",
+        size: 8,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+      });
+      if (kind === "draft" || kind === "resolved-draft")
+        await database.put("drafts", {
+          path: "note.md",
+          content: "retained draft",
+          revision: 1,
+          baseRevision: "v1",
+          updatedAt: 2,
+        });
+      if (kind !== "draft")
+        await database.put("pendingOperations", {
+          operationId: "pending-save",
+          path: "note.md",
+          content: "retained pending",
+          baseRevision: "v1",
+          createdAt: 2,
+          ...(kind.startsWith("resolved")
+            ? {
+                resolvedContent: "retained resolved",
+                resolvedBaseRevision: "v2",
+              }
+            : {}),
+        });
+      vi.stubGlobal("navigator", { onLine: false });
+      const remote = {} as BrowserApi;
+      const engine = new SyncEngine({
+        database,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+
+      await expect(api.readCachedFile?.("note.md")).resolves.toMatchObject({
+        content: `retained ${kind === "resolved-draft" ? "draft" : kind}`,
+        revision: "v1",
+        ...(kind.startsWith("resolved")
+          ? {
+              baselineValue: "retained pending",
+              queuedOperationId: "pending-save",
+            }
+          : {}),
+      });
+      expect(
+        (await database.get("pendingOperations", "pending-save"))
+          ?.confirmationRequired,
+      ).toBeUndefined();
+      expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
+        "old text",
+      );
+    },
+  );
+
   test("reads only local edits for online search and includes cached files offline", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
@@ -2653,6 +2995,7 @@ describe("createOfflineApi", () => {
         baseRevision: "original",
         content: next,
         autoMerge: false,
+        precedingOperationId: "replayed",
       });
       if (delayFlush) await flushStarted.promise;
       else
@@ -5167,6 +5510,135 @@ describe("createOfflineApi", () => {
     },
   );
 
+  test("keeps the original view of an offline move interrupted by quota until recovery completes", async () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: true });
+    const vault = new MemoryVault();
+    const originalReference = "[file](source.bin)";
+    const source = new Uint8Array([0, 7, 255]);
+    for (const [path, content] of [
+      ["000-ref.md", new TextEncoder().encode(originalReference)],
+      ["source.bin", source],
+      ["note.md", new TextEncoder().encode("unrelated")],
+    ] as const) {
+      await vault.write(path, content);
+      await database.put("replica", {
+        path,
+        kind: path.endsWith("md") ? "text" : "binary",
+        entryType: "file",
+        revision: createHash("sha256").update(content).digest("hex"),
+        size: content.length,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+        ...(path.endsWith("md")
+          ? {
+              textFormat: {
+                encoding: "utf-8" as const,
+                bom: false,
+                newline: "lf" as const,
+              },
+            }
+          : {}),
+      });
+    }
+    const remote = {
+      previewMove: async () => {
+        throw new NetworkError(new TypeError("offline"));
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      readPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const request = {
+      actor: "user",
+      client: "web",
+      sourcePath: "source.bin",
+      destinationPath: "destination.bin",
+    };
+    const preview = await api.previewMove(request);
+    const write = vault.write.bind(vault);
+    const failing = vi
+      .spyOn(vault, "write")
+      .mockImplementation(async (path, content) => {
+        if (path === "destination.bin")
+          throw new DOMException("full", "QuotaExceededError");
+        await write(path, content);
+      });
+    await expect(
+      api.moveEntry({
+        ...request,
+        operationId: "quota-move",
+        confirmationId: preview.confirmationId,
+      }),
+    ).rejects.toMatchObject({ name: "QuotaExceededError" });
+    expect(new TextDecoder().decode(await vault.read("000-ref.md"))).toContain(
+      "destination.bin",
+    );
+
+    await engine.initializeLocal();
+
+    expect(engine.state.status).toBe("quota_error");
+    for (const read of [api.readCachedFile, api.readFile, api.readEditingFile])
+      await expect(read?.("000-ref.md")).resolves.toMatchObject({
+        content: originalReference,
+      });
+    expect(
+      (await api.search?.("source.bin", { path: "000-ref.md" }))?.results,
+    ).toHaveLength(1);
+    await expect(
+      api.duplicateEntry({
+        operationId: "copy-partial",
+        actor: "user",
+        client: "web",
+        sourcePath: "000-ref.md",
+        destinationPath: "copy.md",
+      }),
+    ).rejects.toThrow("move_reconciliation_pending");
+    await expect(
+      api.trashEntry({
+        operationId: "trash-partial",
+        actor: "user",
+        client: "web",
+        path: "000-ref.md",
+      }),
+    ).rejects.toThrow("move_reconciliation_pending");
+    expect(await database.get("replica", "destination.bin")).toBeUndefined();
+    expect(await database.count("pendingOperations")).toBe(0);
+    expect(await vault.read("source.bin")).toEqual(source);
+    await expect(
+      api.saveText({
+        operationId: "unrelated-save",
+        actor: "user",
+        client: "web",
+        path: "note.md",
+        baseRevision: createHash("sha256").update("unrelated").digest("hex"),
+        content: "new independent edit",
+      }),
+    ).resolves.toMatchObject({ queued: true });
+    expect(await api.readCachedFile?.("note.md")).toMatchObject({
+      content: "new independent edit",
+    });
+    failing.mockRestore();
+    await engine.initializeLocal();
+    expect(await api.readCachedFile?.("000-ref.md")).toMatchObject({
+      content: "[file](destination.bin)",
+    });
+    expect(await vault.read("destination.bin")).toEqual(source);
+    expect(await database.get("replica", "source.bin")).toBeUndefined();
+  });
+
   test("copies, trashes and moves a cached file larger than 50 MiB through restart and reconnect", async () => {
     vi.stubGlobal("navigator", { onLine: false });
     database = await openSlateDatabase(databaseName);
@@ -6238,125 +6710,134 @@ describe("createOfflineApi", () => {
     expect(vault.files.has("offline-folder/nested")).toBe(false);
   });
 
-  test("keeps a new offline file and its edits through reload, then creates before saving on reconnect", async () => {
-    vi.spyOn(Date, "now").mockReturnValue(1);
-    database = await openSlateDatabase(databaseName);
-    const vault = new MemoryVault();
-    let online = false;
-    const requests: string[] = [];
-    let serverContent = "";
-    let revision = "";
-    const remote = {
-      getTree: async () => {
-        if (!online) throw new NetworkError(new TypeError("offline"));
-        return { entries: [] };
-      },
-      createFile: vi.fn<BrowserApi["createFile"]>(async (request) => {
-        if (!online) throw new NetworkError(new TypeError("offline"));
-        requests.push("create");
-        serverContent = request.content ?? "";
-        revision = "created-1";
-        return {
-          operationId: request.operationId,
-          kind: "create_file",
-          path: request.path,
-          replayed: false,
-          warnings: [],
-          revision,
-          content: serverContent,
-        };
-      }),
-      saveText: vi.fn<BrowserApi["saveText"]>(async (request) => {
-        if (!online) throw new NetworkError(new TypeError("offline"));
-        requests.push("save");
-        expect(request.baseRevision).toBe(revision);
-        serverContent = request.content;
-        revision = `saved-${requests.length}`;
-        return {
-          operationId: request.operationId,
-          kind: "save",
-          path: request.path,
-          replayed: false,
-          warnings: [],
-          revision,
-          content: serverContent,
-        };
-      }),
-    } as unknown as BrowserApi;
-    const makeEngine = () =>
-      new SyncEngine({
-        database: database as SlateDatabase,
+  test.each([false, true])(
+    "keeps a new offline file and its edits through reload, then creates before saving on reconnect with explicit predecessor %s",
+    async (explicitPredecessor) => {
+      vi.spyOn(Date, "now").mockReturnValue(1);
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      let online = false;
+      const requests: string[] = [];
+      let serverContent = "";
+      let revision = "";
+      const remote = {
+        getTree: async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return { entries: [] };
+        },
+        createFile: vi.fn<BrowserApi["createFile"]>(async (request) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          requests.push("create");
+          serverContent = request.content ?? "";
+          revision = "created-1";
+          return {
+            operationId: request.operationId,
+            kind: "create_file",
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision,
+            content: serverContent,
+          };
+        }),
+        saveText: vi.fn<BrowserApi["saveText"]>(async (request) => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          requests.push("save");
+          expect(request.baseRevision).toBe(revision);
+          serverContent = request.content;
+          revision = `saved-${requests.length}`;
+          return {
+            operationId: request.operationId,
+            kind: "save",
+            path: request.path,
+            replayed: false,
+            warnings: [],
+            revision,
+            content: serverContent,
+          };
+        }),
+      } as unknown as BrowserApi;
+      const makeEngine = () =>
+        new SyncEngine({
+          database: database as SlateDatabase,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+          readPersistence: async () => true,
+        });
+      let engine = makeEngine();
+      let api = createOfflineApi(
+        remote,
+        database,
         vault,
-        transport: new BrowserSyncTransport(remote),
-        readPersistence: async () => true,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const created = await api.createFile({
+        operationId: "offline-create",
+        actor: "user",
+        client: "slate-web",
+        path: "new.md",
+        content: "initial",
       });
-    let engine = makeEngine();
-    let api = createOfflineApi(
-      remote,
-      database,
-      vault,
-      engine,
-      new DraftQueue({ database }),
-    );
-    const created = await api.createFile({
-      operationId: "offline-create",
-      actor: "user",
-      client: "slate-web",
-      path: "new.md",
-      content: "initial",
-    });
-    expect(created).toMatchObject({ kind: "create_file", queued: true });
-    expect(await api.readEditingFile?.("new.md")).toMatchObject({
-      queuedOperationId: "offline-create",
-      revision: created.revision,
-    });
-    await api.saveText({
-      operationId: "offline-edit-1",
-      actor: "user",
-      client: "slate-web",
-      path: "new.md",
-      baseRevision: created.revision as string,
-      content: "edited once",
-      autoMerge: false,
-    });
-    await api.saveText({
-      operationId: "offline-edit-2",
-      actor: "user",
-      client: "slate-web",
-      path: "new.md",
-      baseRevision: created.revision as string,
-      content: "edited twice",
-      autoMerge: false,
-    });
-    await engine.stop();
-    database.close();
-    database = await openSlateDatabase(databaseName);
-    engine = makeEngine();
-    api = createOfflineApi(
-      remote,
-      database,
-      vault,
-      engine,
-      new DraftQueue({ database }),
-    );
-    expect((await api.getTree()).entries).toContainEqual(
-      expect.objectContaining({ path: "new.md", type: "file" }),
-    );
-    expect(await api.readEditingFile?.("new.md")).toMatchObject({
-      content: "edited twice",
-    });
-    online = true;
-    expect((await api.getTree()).entries).toContainEqual(
-      expect.objectContaining({ path: "new.md" }),
-    );
-    await engine.synchronize();
-    expect(requests).toEqual(["create", "save", "save"]);
-    expect(serverContent).toBe("edited twice");
-    expect(await database.getAll("pendingOperations")).toEqual([]);
-    expect(new TextDecoder().decode(await vault.read("new.md"))).toBe(
-      "edited twice",
-    );
-  });
+      expect(created).toMatchObject({ kind: "create_file", queued: true });
+      expect(await api.readEditingFile?.("new.md")).toMatchObject({
+        queuedOperationId: "offline-create",
+        revision: created.revision,
+      });
+      await api.saveText({
+        operationId: "offline-edit-1",
+        actor: "user",
+        client: "slate-web",
+        path: "new.md",
+        baseRevision: created.revision as string,
+        content: "edited once",
+        autoMerge: false,
+        ...(explicitPredecessor
+          ? { precedingOperationId: "offline-create" }
+          : {}),
+      });
+      await api.saveText({
+        operationId: "offline-edit-2",
+        actor: "user",
+        client: "slate-web",
+        path: "new.md",
+        baseRevision: created.revision as string,
+        content: "edited twice",
+        autoMerge: false,
+        ...(explicitPredecessor
+          ? { precedingOperationId: "offline-edit-1" }
+          : {}),
+      });
+      await engine.stop();
+      database.close();
+      database = await openSlateDatabase(databaseName);
+      engine = makeEngine();
+      api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect((await api.getTree()).entries).toContainEqual(
+        expect.objectContaining({ path: "new.md", type: "file" }),
+      );
+      expect(await api.readEditingFile?.("new.md")).toMatchObject({
+        content: "edited twice",
+      });
+      online = true;
+      expect((await api.getTree()).entries).toContainEqual(
+        expect.objectContaining({ path: "new.md" }),
+      );
+      await engine.synchronize();
+      expect(requests).toEqual(["create", "save", "save"]);
+      expect(serverContent).toBe("edited twice");
+      expect(await database.getAll("pendingOperations")).toEqual([]);
+      expect(new TextDecoder().decode(await vault.read("new.md"))).toBe(
+        "edited twice",
+      );
+    },
+  );
 
   test("preserves the latest offline creation edits when an existing server name conflicts", async () => {
     database = await openSlateDatabase(databaseName);
@@ -10806,6 +11287,7 @@ describe("createOfflineApi", () => {
           baseRevision: "server-1",
           content: "head\nmiddle newer\ntail",
           autoMerge: false,
+          precedingOperationId: "slow-save",
         });
         if (preceding === "pending") {
           await expect(newer).resolves.toMatchObject({ queued: true });

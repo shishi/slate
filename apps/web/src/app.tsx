@@ -242,7 +242,7 @@ export type BrowserApi = {
   getReferences: (path: string) => Promise<DocumentReferencesResponse>;
   getReferenceIndex: () => Promise<DocumentReferenceIndexResponse>;
   saveText: (
-    request: SaveTextRequest,
+    request: SaveTextRequest & { precedingOperationId?: string },
     signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   replaceText?: (request: SaveTextRequest) => Promise<OperationResult>;
@@ -1242,7 +1242,7 @@ export function App({
           : {
               ...next,
               value: merged,
-              baselineValue: refreshed.value,
+              baselineValue: refreshed.baselineValue ?? refreshed.value,
               authoredAt: current.authoredAt,
             };
     }
@@ -1530,11 +1530,13 @@ export function App({
       revision,
       autoMerge,
       authoredAt,
+      precedingOperationId,
     }: {
       value: string;
       revision: string;
       autoMerge?: boolean;
       authoredAt?: string;
+      precedingOperationId?: string;
     }) => {
       if (historyBusyRef.current)
         throw new Error("history_mutation_in_progress");
@@ -1553,6 +1555,7 @@ export function App({
         content: value,
         authoredAt,
         autoMerge: autoMerge !== false,
+        ...(precedingOperationId ? { precedingOperationId } : {}),
       });
       const savedRevision = result.revision;
       if (typeof savedRevision !== "string" || savedRevision.length === 0) {
@@ -2441,9 +2444,9 @@ export function App({
   }, [document, openFile, pendingWorkspaceOpenPath, deletedRecoveryBusy]);
 
   const conflictPath = document?.path;
-  const syncConflict = sync?.state?.conflicts.find(
-    (conflict) => conflict.path === conflictPath,
-  );
+  const syncConflict = sync?.state?.conflicts
+    .filter((conflict) => conflict.path === conflictPath)
+    .sort((left, right) => right.createdAt - left.createdAt)[0];
   const syncConflictId = syncConflict?.operationId;
 
   useEffect(() => {
@@ -2604,8 +2607,12 @@ export function App({
         content: resolved.value,
       });
       setConflictPanelClosed(true);
-    } catch {
-      setConflictError(ja.app.resolveFailed);
+    } catch (error) {
+      setConflictError(
+        error instanceof Error && error.message === "conflict_selection_changed"
+          ? ja.app.conflictSelectionChanged
+          : ja.app.resolveFailed,
+      );
     } finally {
       setConflictResolving(false);
     }
@@ -4541,6 +4548,7 @@ export function App({
         return;
       }
       attachmentBusyRef.current += 1;
+      setNotice(ja.app.uploading);
       try {
         const portableFiles = files.map((file) => {
           const name = safeAttachmentName(file.name);
@@ -4602,11 +4610,16 @@ export function App({
         setNotice(ja.app.uploadedFiles(parentPath, portableFiles.length));
       } finally {
         attachmentBusyRef.current -= 1;
+        setNotice((current) => (current === ja.app.uploading ? null : current));
       }
     },
     [api.uploadFiles, refreshTree],
   );
   const documentContentUrl = document ? contentUrl(document.path) : "";
+  const workspacePaths = workspace.tabs.map((tab) => tab.path);
+  const recentClosedPaths = workspace.recentPaths.filter(
+    (path) => !workspacePaths.includes(path),
+  );
   const activeWorkspaceTab = workspace.tabs.find(
     ({ path }) => path === document?.path,
   );
@@ -6695,12 +6708,12 @@ export function App({
           ) : null}
         </aside>
         <main className="editor-panel">
-          {workspace.tabs.length > 0 ? (
+          {workspace.tabs.length > 0 ||
+          (compactViewport && recentClosedPaths.length > 0) ? (
             <section className="workspace-tabs">
               <div aria-label={ja.app.openFiles} role="tablist">
                 {workspace.tabs.map((tab) => {
-                  const paths = workspace.tabs.map(({ path }) => path);
-                  const label = workspacePathLabel(tab.path, paths);
+                  const label = workspacePathLabel(tab.path, workspacePaths);
                   return (
                     <div
                       className={`workspace-tab ${tab.pinned ? "workspace-tab-pinned" : ""}`}
@@ -6804,29 +6817,39 @@ export function App({
                   );
                 })}
               </div>
-              {workspace.recentPaths.length > 0 ? (
-                <label className="mobile-recent-files">
-                  {ja.app.recentFiles}
-                  <select
-                    aria-label={ja.app.recentFiles}
-                    onChange={(event) =>
-                      void openFile(event.currentTarget.value)
-                    }
-                    value={workspace.activePath ?? ""}
-                  >
-                    {workspace.recentPaths.map((path) => (
-                      <option key={path} value={path}>
-                        {workspacePathLabel(path, workspace.recentPaths)}
-                        {workspace.tabs.some(
-                          (tab) => tab.path === path && tab.pinned,
-                        )
-                          ? " — 📌"
-                          : ""}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : null}
+              <label className="mobile-open-files">
+                {ja.app.openFiles}
+                <select
+                  aria-label={ja.app.openFiles}
+                  onChange={(event) => void openFile(event.currentTarget.value)}
+                  value={workspace.activePath ?? ""}
+                >
+                  {!workspace.activePath ? (
+                    <option value="" disabled>
+                      {ja.app.selectFile}
+                    </option>
+                  ) : null}
+                  {workspace.tabs.length > 0 ? (
+                    <optgroup label={ja.app.openFiles}>
+                      {workspace.tabs.map(({ path, pinned }) => (
+                        <option key={path} value={path}>
+                          {workspacePathLabel(path, workspacePaths)}
+                          {pinned ? " — 📌" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                  {recentClosedPaths.length > 0 ? (
+                    <optgroup label={ja.app.recentClosedFiles}>
+                      {recentClosedPaths.map((path) => (
+                        <option key={path} value={path}>
+                          {workspacePathLabel(path, workspace.recentPaths)}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                </select>
+              </label>
               <button
                 ref={tabMenuButtonRef}
                 aria-label={ja.app.tabMenu}
@@ -6944,6 +6967,8 @@ export function App({
               >
                 {ja.app.draftError}
               </output>
+            ) : syncConflict ? (
+              <SaveState status="conflict" />
             ) : sync?.draftStatus === "draft_saving" ? (
               <output
                 aria-live="polite"

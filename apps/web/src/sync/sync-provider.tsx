@@ -2462,7 +2462,10 @@ export function createOfflineApi(
     await reconcileUndoIntents(remote, database, vault, mutationGate, signal);
     await engine.resumeAfterMoveRecovery();
   };
-  const readDurableEditingFile = async (path: string) => {
+  const readDurableEditingFile = async (
+    path: string,
+    observeEditing = true,
+  ) => {
     const draft = await database.get("drafts", path);
     const pending = (await database.getAll("pendingOperations"))
       .filter(
@@ -2535,17 +2538,10 @@ export function createOfflineApi(
           binaryConflict.trash?.items[0]?.replica.mediaType ??
           "application/octet-stream",
       };
-    const deletedConflict = conflicts
-      .filter(
-        (conflict) =>
-          conflict.path === path &&
-          (conflict.serverDeleted ||
-            conflict.createFile ||
-            conflict.trash ||
-            conflict.serverBytes),
-      )
+    const textConflict = conflicts
+      .filter((conflict) => conflict.path === path)
       .sort((left, right) => right.createdAt - left.createdAt)[0];
-    if (pending && !pending.upload) {
+    if (observeEditing && pending && !pending.upload) {
       await database.put("pendingOperations", {
         ...pending,
         confirmationRequired: true,
@@ -2555,7 +2551,7 @@ export function createOfflineApi(
         await database.count("pendingOperations"),
       );
     }
-    if (draft || pending || deletedConflict) {
+    if (draft || pending || textConflict) {
       const content =
         draft && (!pending || draft.updatedAt >= pending.createdAt)
           ? draft.content
@@ -2563,7 +2559,10 @@ export function createOfflineApi(
             ? new TextDecoder(uploadFormat.encoding).decode(
                 uploadFile?.content ?? pending.upload.content,
               )
-            : (pending?.content ?? deletedConflict?.localValue ?? "");
+            : (pending?.resolvedContent ??
+              pending?.content ??
+              textConflict?.localValue ??
+              "");
       const replica = await database.get("replica", path);
       const cached = await vault.read(path);
       return {
@@ -2572,7 +2571,7 @@ export function createOfflineApi(
         authoredAt:
           draft && (!pending || draft.updatedAt >= pending.createdAt)
             ? draft.authoredAt
-            : (pending?.authoredAt ?? deletedConflict?.authoredAt),
+            : (pending?.authoredAt ?? textConflict?.authoredAt),
         revision:
           (draft && (!pending || draft.updatedAt >= pending.createdAt)
             ? draft.baseRevision
@@ -2580,7 +2579,7 @@ export function createOfflineApi(
               ? replica?.revision
               : pending?.baseRevision) ??
           pending?.baseRevision ??
-          deletedConflict?.baseRevision ??
+          textConflict?.baseRevision ??
           replica?.revision ??
           "legacy-draft-base-unknown",
         baselineValue:
@@ -2589,7 +2588,7 @@ export function createOfflineApi(
                 uploadFile?.content ?? pending.upload.content,
               )
             : pending?.content) ??
-          deletedConflict?.localValue ??
+          textConflict?.localValue ??
           (cached ? decoder.decode(cached) : ""),
         ...(pending && !pending.upload
           ? { queuedOperationId: pending.operationId }
@@ -2627,6 +2626,10 @@ export function createOfflineApi(
   const readCachedFile = async (
     path: string,
   ): ReturnType<BrowserApi["readFile"]> => {
+    const durable = await readDurableEditingFile(path, false);
+    if (durable) return durable;
+    const moved = await offlineMoves.readFile(path);
+    if (moved) return moved;
     const replica = await database.get("replica", path);
     if (replica?.entryType === "symlink" && replica.linkTarget !== undefined)
       return {
@@ -2787,6 +2790,9 @@ export function createOfflineApi(
     await queue.flush();
     const snapshot = await mutationGate.runExclusive(async () => {
       const replicas = await database.getAll("replica");
+      const unfinishedMoves = (await database.getAll("moveIntents")).filter(
+        (intent) => intent.offline && !intent.offline.applied,
+      );
       const occupied = new Set(
         replicas.map((entry) =>
           entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
@@ -2829,6 +2835,14 @@ export function createOfflineApi(
         ];
         structural ||= root.entryType !== "file";
         for (const replica of entries) {
+          if (
+            unfinishedMoves.some((intent) =>
+              intent.offline?.entries.some(
+                (entry) => entry.replica.path === replica.path,
+              ),
+            )
+          )
+            throw new Error("move_reconciliation_pending");
           const destinationPath = `${item.destinationPath}${replica.path.slice(item.sourcePath.length)}`;
           const metadata = replica.entryType === "directory";
           const symlink =
@@ -2959,7 +2973,8 @@ export function createOfflineApi(
       (operation): operation is LocalPendingOperationRecord =>
         !operation.upload?.request && !operation.serverRequest,
     );
-    const moved = (await database.getAll("moveIntents"))
+    const moves = await database.getAll("moveIntents");
+    const moved = moves
       .filter((intent) => intent.offline?.applied)
       .sort((left, right) => left.createdAt - right.createdAt);
     const roots: Array<{ path: string; baseRevision: string }> = [];
@@ -2987,6 +3002,17 @@ export function createOfflineApi(
         throw new Error("trash_blocked_by_unsynced_work");
       roots.push({ path: root.path, baseRevision: revision });
       for (const entry of [replica, ...descendants]) {
+        if (
+          moves.some(
+            (intent) =>
+              intent.offline &&
+              !intent.offline.applied &&
+              intent.offline.entries.some(
+                (item) => item.replica.path === entry.path,
+              ),
+          )
+        )
+          throw new Error("move_reconciliation_pending");
         const dependency =
           entry.entryType === "file" ||
           entry.entryType === "directory" ||
@@ -3307,8 +3333,12 @@ export function createOfflineApi(
           !entry.onlineOnly &&
           (entry.kind === "text" || entry.kind === "html")
         ) {
-          const cached = await vault.read(path);
-          if (cached) content = decoder.decode(cached);
+          const moved = await offlineMoves.readFile(path);
+          if (moved?.kind === "text") content = moved.content;
+          else {
+            const cached = await vault.read(path);
+            if (cached) content = decoder.decode(cached);
+          }
         }
         documents.push({
           path,
@@ -4243,7 +4273,12 @@ export function createOfflineApi(
     },
     readFile: async (path) => {
       const moved = await offlineMoves.readFile(path);
-      if (moved) return moved;
+      if (moved)
+        return (
+          (await mutationGate.runExclusive(() =>
+            readDurableEditingFile(path, false),
+          )) ?? moved
+        );
       const conflicts = (await database.getAll("conflicts")).filter(
         (conflict) => !conflict.upload?.request && !conflict.serverRequest,
       );
@@ -4380,6 +4415,7 @@ export function createOfflineApi(
             ? { autoMerge: request.autoMerge }
             : {}),
           confirmationRequired: true,
+          precedingOperationId: request.precedingOperationId,
         });
         effectivePath = operation.path;
         effectiveBaseRevision = operation.baseRevision;
@@ -4474,6 +4510,7 @@ export function createOfflineApi(
           settled.kind === "network" ||
           (settled.kind === "deferred" &&
             (engine.state.status === "offline" ||
+              engine.state.status === "quota_error" ||
               (await offlineMoves.contains(effectivePath))))
         ) {
           await mutationGate.runExclusive(async () => {
@@ -4491,12 +4528,14 @@ export function createOfflineApi(
               await transaction.done;
               throw new Error("sync_save_failed");
             }
-            if (pending?.confirmationRequired) {
-              const { confirmationRequired: _, ...withoutConfirmation } =
-                pending;
-              await transaction.store.put(withoutConfirmation);
-            }
+            const { confirmationRequired: _, ...accepted } = pending;
+            if (pending.confirmationRequired)
+              await transaction.store.put(accepted);
             await transaction.done;
+            engine.observeEditingOperation(
+              accepted,
+              await database.count("pendingOperations"),
+            );
           });
           return {
             ...operationResult(
@@ -5066,6 +5105,7 @@ export function SyncProvider({
     let releaseSession: (() => Promise<void>) | undefined;
     let unsubscribe: (() => void) | undefined;
     let detachAutomaticSync: (() => void) | undefined;
+    let detachResultRefresh: (() => void) | undefined;
     const syncControl =
       typeof BroadcastChannel !== "undefined"
         ? new BroadcastChannel("slate-sync-control")
@@ -5076,6 +5116,7 @@ export function SyncProvider({
       active = false;
       recoveryController.abort();
       detachAutomaticSync?.();
+      detachResultRefresh?.();
       syncControl?.close();
       unsubscribe?.();
       ownedTransport?.resumeBackgroundReads();
@@ -5239,6 +5280,19 @@ export function SyncProvider({
         await resetting;
         return synchronize();
       };
+      const refreshResults = () => {
+        if (!active || document.visibilityState === "hidden") return;
+        void engine
+          .refreshOperationResults()
+          .then(() => {
+            if (active && document.visibilityState !== "hidden")
+              setCacheVersion((version) => version + 1);
+          })
+          .catch(() => undefined);
+      };
+      document.addEventListener("visibilitychange", refreshResults);
+      detachResultRefresh = () =>
+        document.removeEventListener("visibilitychange", refreshResults);
       if (syncControl)
         syncControl.onmessage = (event: MessageEvent<unknown>) => {
           if (
@@ -5250,8 +5304,7 @@ export function SyncProvider({
             return;
           if (event.data.type === "retry")
             void retrySynchronization(false).catch(() => undefined);
-          if (event.data.type === "results")
-            void engine.refreshOperationResults().catch(() => undefined);
+          if (event.data.type === "results") refreshResults();
         };
       detachAutomaticSync = startAutomaticSync(
         engine,

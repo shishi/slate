@@ -133,7 +133,9 @@ describe("useLogicalAutosave", () => {
         {
           value: "initial",
           revision: confirmed ? "revision-2" : "revision-1",
-          ...(confirmed ? {} : { autoMerge: false }),
+          ...(confirmed
+            ? {}
+            : { autoMerge: false, precedingOperationId: "offline-first" }),
         },
       ]);
     },

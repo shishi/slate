@@ -1000,8 +1000,24 @@ export class OfflineMoves {
   }
 
   async readFile(path: string): Promise<VaultFileResponse | undefined> {
-    if (!(await this.contains(path))) return undefined;
-    const replica = await this.database.get("replica", path);
+    const intents = await this.database.getAll("moveIntents");
+    const original = intents
+      .filter((intent) => intent.offline && !intent.offline.applied)
+      .flatMap((intent) => intent.offline?.entries ?? [])
+      .find((entry) => entry.replica.path === path);
+    if (
+      !original &&
+      !intents.some(
+        (intent) =>
+          intent.offline?.applied &&
+          intent.offline.entries.some(
+            (entry) => entry.destinationPath === path,
+          ),
+      )
+    )
+      return undefined;
+    const replica =
+      original?.replica ?? (await this.database.get("replica", path));
     if (!replica) return undefined;
     if (replica.entryType === "symlink")
       return {
@@ -1017,7 +1033,7 @@ export class OfflineMoves {
         size: replica.size,
         mediaType: replica.mediaType ?? "application/octet-stream",
       };
-    const content = await this.vault.read(path);
+    const content = original?.content ?? (await this.vault.read(path));
     if (!content || !replica.textFormat) return undefined;
     return {
       kind: "text",

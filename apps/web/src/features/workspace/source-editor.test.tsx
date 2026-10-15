@@ -1248,6 +1248,94 @@ test("inserts uploaded attachment markup from the attachment picker", async () =
   );
 });
 
+test.each(["link", "title", "card"] as const)(
+  "keeps frontmatter before an unfocused %s insertion",
+  async (kind) => {
+    const metadata = "---\ncustom: retained\n---\n";
+    let commands: WorkspaceCommand[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText: async () => "https://example.com/" },
+    });
+    render(
+      <SourceEditor
+        language="markdown"
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        onReadLinkMetadata={async () => ({ title: "Example" })}
+        onCommandsChange={(next) => {
+          commands = next;
+        }}
+        readOnly={false}
+        value={`${metadata}existing body`}
+      />,
+    );
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    expect(view.state.selection.main.from).toBe(0);
+    if (kind === "link") {
+      fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
+      fireEvent.change(screen.getByRole("combobox", { name: "リンク形式" }), {
+        target: { value: "markdown" },
+      });
+      fireEvent.change(screen.getByRole("combobox", { name: "リンク先" }), {
+        target: { value: "https://example.com/" },
+      });
+      fireEvent.submit(screen.getByRole("dialog", { name: "リンクを挿入" }));
+    } else {
+      await act(async () =>
+        commands
+          .find(
+            ({ id }) =>
+              id ===
+              `editor:paste-${kind === "title" ? "title-link" : "link-card"}`,
+          )
+          ?.run(),
+      );
+    }
+    await waitFor(() => {
+      const result = view.state.doc.toString();
+      expect(result).toContain(
+        kind === "card" ? 'class="slate-link-card"' : "](https://example.com/)",
+      );
+      expect(result.startsWith(metadata)).toBe(true);
+      expect(result.endsWith("existing body")).toBe(true);
+    });
+  },
+);
+
+test("keeps frontmatter before an attachment picked without focusing the body", async () => {
+  const metadata =
+    "---\ncreated_at: 2026-10-16T04:09:17+09:00\ntitle: note\n---\n";
+  render(
+    <SourceEditor
+      documentKey="note-session"
+      language="markdown"
+      onAttachFiles={vi.fn().mockResolvedValue("[manual](manual.bin)")}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value={`${metadata}existing body`}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  expect(view?.state.selection.main.from).toBe(0);
+
+  fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+    target: { files: [new File(["manual"], "manual.bin")] },
+  });
+
+  await waitFor(() =>
+    expect(view?.state.doc.toString()).toBe(
+      `${metadata}[manual](manual.bin)\nexisting body`,
+    ),
+  );
+});
+
 test("keeps a pending cursor attachment valid when text is inserted at the same position", async () => {
   const upload = Promise.withResolvers<string>();
   const onAttachFiles = vi.fn(() => upload.promise);

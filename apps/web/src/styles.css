@@ -878,7 +878,7 @@ select {
   height: 14px;
 }
 
-.mobile-recent-files {
+.mobile-open-files {
   display: none;
   flex: 1;
   min-inline-size: 0;
@@ -2393,7 +2393,7 @@ kbd {
     display: none;
   }
 
-  .mobile-recent-files {
+  .mobile-open-files {
     display: flex;
     align-items: center;
     gap: 0.5rem;
@@ -2402,7 +2402,7 @@ kbd {
     font-size: 0.85rem;
   }
 
-  .mobile-recent-files select {
+  .mobile-open-files select {
     min-inline-size: 0;
     flex: 1;
   }

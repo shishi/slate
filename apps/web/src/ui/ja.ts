@@ -319,6 +319,8 @@ export const ja = {
     readFileFailed: "ファイルを読み込めませんでした。",
     readServerFailed: "サーバーの最新版を取得できませんでした。",
     conflictAgain: "再び競合しました。サーバーの最新版を再取得しています。",
+    conflictSelectionChanged:
+      "解決する内容が変わりました。最新の内容を確認して、もう一度選択してください。",
     saveLocalFailed: "ローカル版を保存できませんでした。",
     resolveFailed: "競合を解消できませんでした。もう一度選択してください。",
     orphanPending:
@@ -343,6 +345,7 @@ export const ja = {
     move: "移動",
     moving: "移動しています…",
     copying: "コピーしています…",
+    uploading: "アップロードしています…",
     undoneFile: "ファイル操作を元に戻しました。",
     undoFileRefreshFailed:
       "ファイル操作は元に戻りましたが、ファイル一覧を更新できませんでした。",
@@ -470,7 +473,7 @@ export const ja = {
     pin: "固定",
     pinned: "固定中",
     unpinBeforeClose: "タブを閉じるには固定を解除してください。",
-    recentFiles: "最近開いたファイル",
+    recentClosedFiles: "最近閉じたファイル",
     selectFile: "ファイルを選択してください",
     displayMode: "表示モード",
     scrollSync: "スクロール連動",

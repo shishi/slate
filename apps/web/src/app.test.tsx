@@ -414,6 +414,12 @@ describe("App", () => {
         fireEvent.click(button);
         await waitFor(() => expect(injected).toBe(true));
         if (editDuringFailure) {
+          await waitFor(() =>
+            expect(
+              EditorView.findFromDOM(editor)?.state.doc.toString().split(markup)
+                .length,
+            ).toBe(3),
+          );
           const view = EditorView.findFromDOM(editor);
           act(() =>
             view?.dispatch({
@@ -679,6 +685,91 @@ describe("App", () => {
       screen.getByRole("dialog", { name: "端末内データの消去" }),
     ).toBeVisible();
     expect(eraseLocalData).not.toHaveBeenCalled();
+  });
+
+  test("saves edits made during a replica refresh against the retained confirmed baseline", async () => {
+    const refreshed = Promise.withResolvers<{
+      kind: "text";
+      content: string;
+      baselineValue: string;
+      revision: string;
+      size: number;
+    }>();
+    const reading = Promise.withResolvers<void>();
+    const save = vi.fn<BrowserApi["saveText"]>(async (request) =>
+      operationResult(
+        request.operationId,
+        "save",
+        "note.md",
+        "saved-1",
+        request.content,
+      ),
+    );
+    const api = createApi({
+      readFile: async () => ({
+        kind: "text",
+        content: "original",
+        revision: "initial",
+        size: 8,
+      }),
+      getCachedTree: async () => tree,
+      readEditingFile: async () => {
+        reading.resolve();
+        return refreshed.promise;
+      },
+      saveText: save,
+    });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      replicaVersion: 0,
+    };
+    const mounted = render(<App api={api} sync={sync} />);
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      const view = EditorView.findFromDOM(editor);
+      act(() =>
+        view?.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: "saved once" },
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      await waitFor(() =>
+        expect(screen.getByText("同期済み", { exact: true })).toBeVisible(),
+      );
+      mounted.rerender(<App api={api} sync={{ ...sync, replicaVersion: 1 }} />);
+      await reading.promise;
+      const latest = "saved once\n[attachment](asset.bin)";
+      await act(async () => {
+        view?.dispatch({
+          changes: {
+            from: view.state.doc.length,
+            insert: "\n[attachment](asset.bin)",
+          },
+        });
+        refreshed.resolve({
+          kind: "text",
+          content: latest,
+          baselineValue: "saved once",
+          revision: "saved-1",
+          size: latest.length,
+        });
+      });
+      await waitFor(() => expect(editor).toHaveTextContent("attachment"));
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() =>
+        expect(save).toHaveBeenLastCalledWith(
+          expect.objectContaining({ content: latest, baseRevision: "saved-1" }),
+        ),
+      );
+    } finally {
+      mounted.unmount();
+    }
   });
 
   test.each([false, true])(
@@ -1579,7 +1670,7 @@ describe("App", () => {
       screen.getByRole("button", { name: "note.md を閉じる" }),
     ).toBeDisabled();
     expect(
-      within(screen.getByLabelText("最近開いたファイル"))
+      within(screen.getByRole("combobox", { name: "開いているファイル" }))
         .getAllByRole("option")
         .map((option) => option.textContent),
     ).toEqual(["day.md", "note.md — 📌"]);
@@ -3648,66 +3739,93 @@ describe("App", () => {
     },
   );
 
-  test("resolves a restored sync conflict only through an explicit choice", async () => {
-    const conflict = {
-      operationId: "restored-conflict",
-      path: "note.md",
-      baseRevision: "revision-1",
-      localValue: "literal restored local",
-      serverValue: "literal restored server",
-      serverRevision: "revision-2",
-      createdAt: 1,
-    };
-    const resolveConflict = vi.fn(async () => ({
-      value: conflict.serverValue,
-      revision: conflict.serverRevision,
-    }));
-    render(
-      <App
-        api={createApi({
-          readFile: async () => ({
-            kind: "text",
-            content: conflict.serverValue,
-            revision: conflict.serverRevision,
-            size: conflict.serverValue.length,
-            encoding: "utf-8",
-            bom: false,
-            newline: "lf",
-          }),
-        })}
-        sync={{
-          draftStatus: null,
-          enqueueDraft: async () => undefined,
-          flushDrafts: async () => undefined,
-          resolveConflict,
-          state: {
-            status: "conflict",
-            persistentStorage: true,
-            pendingCount: 0,
-            conflicts: [conflict],
-          },
-        }}
-      />,
-    );
-    await settleEffects();
-    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
-    await settleEffects();
+  test.each([false, true])(
+    "resolves a restored sync conflict only through an explicit choice (selection changed: %s)",
+    async (selectionChanged) => {
+      const conflict = {
+        operationId: "restored-conflict",
+        path: "note.md",
+        baseRevision: "revision-1",
+        localValue: "literal restored local",
+        serverValue: "literal restored server",
+        serverRevision: "revision-2",
+        createdAt: 1,
+      };
+      const resolveConflict = vi.fn(async () => ({
+        value: conflict.serverValue,
+        revision: conflict.serverRevision,
+      }));
+      if (selectionChanged)
+        resolveConflict.mockRejectedValueOnce(
+          new Error("conflict_selection_changed"),
+        );
+      render(
+        <App
+          api={createApi({
+            readFile: async () => ({
+              kind: "text",
+              content: conflict.serverValue,
+              revision: conflict.serverRevision,
+              size: conflict.serverValue.length,
+              encoding: "utf-8",
+              bom: false,
+              newline: "lf",
+            }),
+          })}
+          sync={{
+            draftStatus: null,
+            enqueueDraft: async () => undefined,
+            flushDrafts: async () => undefined,
+            resolveConflict,
+            state: {
+              status: "conflict",
+              persistentStorage: true,
+              pendingCount: 0,
+              conflicts: [
+                {
+                  ...conflict,
+                  operationId: "older-conflict",
+                  localValue: "older local",
+                  createdAt: 0,
+                },
+                conflict,
+              ],
+            },
+          }}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
 
-    expect(
-      screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
-        ?.textContent,
-    ).toBe(conflict.localValue);
-    expect(resolveConflict).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
+          ?.textContent,
+      ).toBe(conflict.localValue);
+      expect(document.querySelector(".save-state")?.textContent).toBe("競合");
+      expect(resolveConflict).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
-    await settleEffects();
+      fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
+      await settleEffects();
 
-    expect(resolveConflict).toHaveBeenCalledWith(
-      conflict.operationId,
-      "server",
-      conflict.serverValue,
-    );
-  });
+      if (selectionChanged) {
+        expect(
+          screen.getByText(
+            "解決する内容が変わりました。最新の内容を確認して、もう一度選択してください。",
+          ),
+        ).toBeVisible();
+        fireEvent.click(
+          screen.getByRole("button", { name: "サーバー版を使用" }),
+        );
+        await settleEffects();
+      }
+      expect(resolveConflict).toHaveBeenCalledWith(
+        conflict.operationId,
+        "server",
+        conflict.serverValue,
+      );
+    },
+  );
 
   test("keeps a conflicting edit made during server selection on its original revision", async () => {
     const databaseName = "app-conflict-selection";
@@ -5112,6 +5230,7 @@ describe("App", () => {
   });
 
   test("uploads Explorer files into the chosen directory with portable names", async () => {
+    const uploadGate = Promise.withResolvers<void>();
     const uploads: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0][] = [];
     const undoOperation = vi.fn(async (request) => ({
       ...operationResult(request.operationId, "undo", "notes/memo.txt"),
@@ -5125,6 +5244,7 @@ describe("App", () => {
       },
       uploadFiles: async (request) => {
         uploads.push(request);
+        await uploadGate.promise;
         return {
           ...operationResult(
             request.operationId,
@@ -5161,6 +5281,11 @@ describe("App", () => {
       },
     );
 
+    try {
+      expect(screen.getByText("アップロードしています…")).toBeVisible();
+    } finally {
+      await act(async () => uploadGate.resolve());
+    }
     await waitFor(() => expect(uploads).toHaveLength(1));
     expect(uploads[0]?.parentPath).toBe("notes");
     expect(uploads[0]?.files.map(({ name }) => name)).toEqual([
@@ -5171,6 +5296,7 @@ describe("App", () => {
     expect(
       await screen.findByText("notes に2件のファイルをアップロードしました。"),
     ).toBeVisible();
+    expect(screen.queryByText("アップロードしています…")).toBeNull();
     expect(
       screen.getByText("取り消し対象: アップロード — notes の2件"),
     ).toBeVisible();
@@ -5219,6 +5345,7 @@ describe("App", () => {
     expect(
       await screen.findByText("ファイルをアップロードできませんでした。"),
     ).toBeVisible();
+    expect(screen.queryByText("アップロードしています…")).toBeNull();
     expect(
       screen.queryByText("notes に1件のファイルをアップロードしました。"),
     ).toBeNull();

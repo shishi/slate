@@ -48,6 +48,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { splitFrontmatter } from "../../../../../shared/frontmatter";
 import {
   extractMarkdownTags,
   MAX_SEARCH_RESULTS,
@@ -132,6 +133,18 @@ type MarkdownLinkDraft = {
   target: string;
   label: string;
 };
+
+function markdownBodyRange(
+  source: string,
+  range: { from: number; to: number },
+) {
+  const frontmatter = splitFrontmatter(source);
+  const bodyStart = frontmatter ? source.length - frontmatter.body.length : 0;
+  return {
+    from: Math.max(range.from, bodyStart),
+    to: Math.max(range.to, bodyStart),
+  };
+}
 
 function languageExtension(language: SourceLanguage): Extension {
   return [nativeLanguageExtension(language), codeHighlighting(language)];
@@ -515,6 +528,7 @@ export function SourceEditor({
       text = text.replace(/\r\n?/gu, "\n");
       const url = pastedWebUrl(text);
       if (url) text = url;
+      range = markdownBodyRange(view.state.doc.toString(), range);
       const from = range.from;
       view.dispatch({
         changes: { from, to: range.to, insert: text },
@@ -608,6 +622,11 @@ export function SourceEditor({
     ) => {
       const upload = onAttachFilesRef.current;
       if (!upload || files.length === 0 || view.state.readOnly) return;
+      if (languageRef.current === "markdown")
+        ({ from, to } = markdownBodyRange(view.state.doc.toString(), {
+          from,
+          to,
+        }));
       attachmentSequence += 1;
       const attachmentId = attachmentSequence;
       pendingAttachments.set(attachmentId, { from, to });
@@ -1503,7 +1522,7 @@ export function SourceEditor({
             if (!view || !selection) return;
             const edit = applyMarkdownLinkEdit(
               view.state.doc.toString(),
-              { from: selection.from, to: selection.to },
+              markdownBodyRange(view.state.doc.toString(), selection),
               {
                 ...linkDraft,
                 documentPath,

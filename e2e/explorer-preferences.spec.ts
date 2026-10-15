@@ -196,27 +196,84 @@ test("copies Explorer references and downloads a file", async ({
 test.describe("touch Explorer", () => {
   test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
 
-  test("opens entry actions with a long press", async ({ page }) => {
-    await page.goto("/");
-    const file = page.getByRole("treeitem", {
-      name: "image.png",
-      exact: true,
+  for (const atBottom of [false, true]) {
+    test(`keeps entry actions open after a native long press is released, bottom=${atBottom}`, async ({
+      page,
+      browserName,
+    }) => {
+      test.skip(
+        browserName !== "chromium",
+        "Native touch start/end requires the Chromium input protocol",
+      );
+      const itemName = atBottom ? `zz-${Date.now()}.md` : "image.png";
+      if (atBottom) {
+        const response = await page.request.post(
+          "/api/v1/operations/create-file",
+          {
+            data: {
+              path: itemName,
+              content: "Long press fixture",
+              actor: "e2e",
+              client: "playwright",
+              operationId: crypto.randomUUID(),
+            },
+          },
+        );
+        expect(response.ok()).toBe(true);
+      }
+      await page.goto("/");
+      const explorer = page.getByRole("button", {
+        name: "ファイル一覧を開く",
+        exact: true,
+      });
+      await expect(explorer).toBeVisible();
+      if (
+        !(
+          await page.locator(".explorer-panel").getAttribute("class")
+        )?.includes("drawer-open")
+      )
+        await explorer.tap();
+      const file = page.getByRole("treeitem", {
+        name: itemName,
+        exact: true,
+      });
+      const label = file.locator(":scope > .tree-entry-label");
+      await label.scrollIntoViewIfNeeded();
+      const bounds = await label.boundingBox();
+      if (!bounds) throw new Error("Explorer entry is not visible");
+      if (atBottom) expect(bounds.y + bounds.height).toBeGreaterThan(724);
+      const input = await page.context().newCDPSession(page);
+      let touching = false;
+      try {
+        await input.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [
+            { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+          ],
+        });
+        touching = true;
+        const menu = page.getByRole("menu", { name: `${itemName} の操作` });
+        await expect(menu).toBeVisible();
+        await input.send("Input.dispatchTouchEvent", {
+          type: "touchEnd",
+          touchPoints: [],
+        });
+        touching = false;
+        await expect(menu).toBeVisible();
+        await menu
+          .getByRole("menuitem", { name: "名前変更・移動", exact: true })
+          .tap({ timeout: 2000 });
+        await expect(
+          page.getByRole("dialog", { name: "名前変更・移動", exact: true }),
+        ).toBeVisible();
+      } finally {
+        if (touching)
+          await input.send("Input.dispatchTouchEvent", {
+            type: "touchCancel",
+            touchPoints: [],
+          });
+        await input.detach();
+      }
     });
-    const bounds = await file.boundingBox();
-    if (!bounds) throw new Error("Explorer entry is not visible");
-    const point = {
-      clientX: bounds.x + bounds.width / 2,
-      clientY: bounds.y + bounds.height / 2,
-      pointerId: 1,
-      pointerType: "touch",
-    };
-
-    await file.dispatchEvent("pointerdown", point);
-    await page.waitForTimeout(600);
-    await file.dispatchEvent("pointerup", point);
-
-    await expect(
-      page.getByRole("menu", { name: "image.png の操作" }),
-    ).toBeVisible();
-  });
+  }
 });

@@ -98,7 +98,7 @@ async function createEngine(options: {
     transport: options.remote ?? transport(),
     readPersistence: async () => true,
   });
-  return { engine, vault };
+  return { engine, vault, database };
 }
 
 afterEach(async () => {
@@ -3454,6 +3454,88 @@ describe("SyncEngine", () => {
     vi.stubGlobal("navigator", { storage: { persisted: async () => true } });
     expect((await engine.getStorageOverview()).persistentStorage).toBe(true);
     expect(await database?.getAll("replica")).toHaveLength(6);
+  });
+
+  test("opens retained files after an upload exhausts storage and recovers its bytes when space returns", async () => {
+    const {
+      engine,
+      vault,
+      database: retainedDatabase,
+    } = await createEngine({});
+    const original = encoder.encode("saved note");
+    const attachment = new Uint8Array(32).fill(7);
+    await vault.write("note.md", original);
+    const write = vi
+      .spyOn(vault, "write")
+      .mockRejectedValue(
+        new DOMException("quota exceeded", "QuotaExceededError"),
+      );
+    await expect(
+      engine.enqueue({
+        operationId: "quota-upload",
+        path: "_assets/upload.bin",
+        baseRevision: "local-create:quota-upload",
+        content: "",
+        upload: {
+          content: attachment,
+          actor: "test",
+          client: "test",
+          mediaType: "application/octet-stream",
+        },
+      }),
+    ).rejects.toMatchObject({ name: "QuotaExceededError" });
+    await database?.put("replica", {
+      path: "note.md",
+      kind: "text",
+      revision: "v1",
+      size: original.byteLength,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+      entryType: "file",
+    });
+    await database?.put("drafts", {
+      path: "note.md",
+      content: "retained draft",
+      revision: 1,
+      baseRevision: "v1",
+      updatedAt: 2,
+    });
+    const restarted = new SyncEngine({
+      database: retainedDatabase,
+      vault,
+      transport: transport(),
+      readPersistence: async () => true,
+    });
+
+    await restarted.initializeLocal();
+
+    expect(await vault.read("note.md")).toEqual(original);
+    expect((await database?.get("drafts", "note.md"))?.content).toBe(
+      "retained draft",
+    );
+    expect(restarted.state).toMatchObject({
+      status: "quota_error",
+      pendingCount: 1,
+    });
+    expect(
+      (await database?.get("pendingOperations", "quota-upload"))?.upload
+        ?.content,
+    ).toEqual(attachment);
+    expect(
+      (await database?.get("replica", "_assets/upload.bin"))?.uploadOperationId,
+    ).toBe("quota-upload");
+
+    write.mockRestore();
+    await restarted.initializeLocal();
+    expect(await vault.read("_assets/upload.bin")).toEqual(attachment);
+    expect(await vault.read("note.md")).toEqual(
+      encoder.encode("retained draft"),
+    );
+    expect(restarted.state).toMatchObject({
+      status: "offline",
+      pendingCount: 2,
+    });
   });
 
   test("surfaces quota failure without marking supported text synchronized", async () => {
