@@ -39,7 +39,9 @@ Slate は Host と、送られた Origin の一致を確認しますが、独自
 
 移動は `preview_move` に `moves` と `client` を渡し、返った `confirmationId` と
 同じ移動内容を `confirm_move` に渡して確定します。
-外部で移動したファイルのリンク修復は `preview_link_repair` と `confirm_link_repair`、
+外部で移動したファイルのリンク修復候補は、引数なしの `find_link_repairs` で探します。
+保存済みの履歴を根拠に候補を返し、この段階ではファイルを書き換えません。
+候補から修復する移動内容を選び、`preview_link_repair` と `confirm_link_repair` で確認・確定します。
 ごみ箱 は `preview_trash` と `confirm_trash` を使います。
 ごみ箱 の確定にはプレビューが返した基準の版付き `items` を渡します。
 確定操作には `operationId` と同じ `client` が必要です。
