@@ -3742,6 +3742,7 @@ describe("App", () => {
   test.each([false, true])(
     "resolves a restored sync conflict only through an explicit choice (selection changed: %s)",
     async (selectionChanged) => {
+      const latestLocal = "latest local input after the conflicting save";
       const conflict = {
         operationId: "restored-conflict",
         path: "note.md",
@@ -3762,11 +3763,23 @@ describe("App", () => {
       render(
         <App
           api={createApi({
+            readEditingFile: async () => ({
+              kind: "text",
+              content: latestLocal,
+              baselineValue: latestLocal,
+              queuedOperationId: "later-save",
+              revision: "local-create:restored-conflict:note.md",
+              size: latestLocal.length,
+              encoding: "utf-8",
+              bom: false,
+              newline: "lf",
+            }),
             readFile: async () => ({
               kind: "text",
-              content: conflict.serverValue,
-              revision: conflict.serverRevision,
-              size: conflict.serverValue.length,
+              content: latestLocal,
+              queuedOperationId: "later-save",
+              revision: "local-create:restored-conflict:note.md",
+              size: latestLocal.length,
               encoding: "utf-8",
               bom: false,
               newline: "lf",
@@ -3799,9 +3812,12 @@ describe("App", () => {
       await settleEffects();
 
       expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveTextContent(latestLocal);
+      expect(
         screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
           ?.textContent,
-      ).toBe(conflict.localValue);
+      ).toBe(latestLocal);
       expect(document.querySelector(".save-state")?.textContent).toBe("競合");
       expect(resolveConflict).not.toHaveBeenCalled();
 
@@ -3822,10 +3838,57 @@ describe("App", () => {
       expect(resolveConflict).toHaveBeenCalledWith(
         conflict.operationId,
         "server",
-        conflict.serverValue,
+        latestLocal,
       );
     },
   );
+
+  test("shows current conflict text before large-file editing confirmation", async () => {
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: "latest retained text",
+            revision: "local-create:conflict:note.md",
+            size: 11 * 1024 * 1024,
+            warning: "large_file",
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+        sync={{
+          draftStatus: null,
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "conflict",
+            persistentStorage: true,
+            pendingCount: 1,
+            conflicts: [
+              {
+                operationId: "conflict",
+                path: "note.md",
+                baseRevision: "base",
+                localValue: "earlier text",
+                serverValue: "server text",
+                serverRevision: "server",
+                createdAt: 1,
+              },
+            ],
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    expect(
+      screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
+        ?.textContent,
+    ).toBe("latest retained text");
+  });
 
   test("keeps a conflicting edit made during server selection on its original revision", async () => {
     const databaseName = "app-conflict-selection";

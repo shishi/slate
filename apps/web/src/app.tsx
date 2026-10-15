@@ -7098,7 +7098,13 @@ export function App({
                 >
                   <ConflictPanel
                     conflict={
-                      (syncConflict?.serverDeleted || syncConflict?.createFile
+                      (syncConflict &&
+                      (syncConflict.serverDeleted ||
+                        syncConflict.createFile ||
+                        (!syncConflict.upload &&
+                          !syncConflict.trash &&
+                          !syncConflict.localBytes &&
+                          !document.readOnly))
                         ? { ...syncConflict, localValue: document.value }
                         : syncConflict) ?? {
                         operationId: `${document.path}:${document.revision}:${conflictServer?.revision}`,
