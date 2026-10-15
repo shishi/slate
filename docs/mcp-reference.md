@@ -1,69 +1,129 @@
-# Remote MCP リファレンス
+# MCP リファレンス
 
-MCP（Model Context Protocol）クライアントから、サーバーの Vault を読み書きするための接続条件と操作仕様です。
-ChatGPT への登録手順は[ChatGPT 接続ガイド](chatgpt-private-mcp.md)を参照してください。
+MCP（Model Context Protocol）クライアントが、Slate Main の `/mcp` で Vault を読み書きするための仕様です。
+接続後は `tools/list` と Resources の定義を取得し、現在の入力スキーマに従います。
+ChatGPT の登録条件と手順は[接続ガイド](chatgpt-private-mcp.md)に記載しています。
 
-## 接続条件
+## 接続と参照範囲
 
-Main の Origin を `https://slate.<実際のDNSサフィックス>.ts.net` に設定すると、
-同じホストの `/mcp` で Streamable HTTP の MCP を利用できます。
-[サーバーの公開設定](server-operations.md#公開範囲とホスト管理)に従い、Tailscale Serve と localhost 限定の公開を使ってください。
-tailnet 参加者を信頼し、参加の制限はホスト側の Tailscale が担います。
-Funnel やインターネットへ公開するプロキシでは公開しないでください。
-Slate は Host と、送られた Origin の一致を確認しますが、独自認証は追加しません。
-通常の localhost HTTP 設定では `/mcp` を公開しません。
+Main の公開 Origin を HTTPS の `.ts.net` ホストへ設定すると、同じ Origin の `/mcp` を有効にします。
+Streamable HTTP を使用します。通常の localhost HTTP 設定では MCP を公開しません。
+[公開範囲の設定](server-operations.md#公開範囲とホスト管理)に従い、Main のポートは localhost に限定し、Tailscale Serve から転送します。
+Slate は Host と、要求に付いた Origin を検査します。
+独自トークンや OAuth 認証は提供しないため、tailnet への参加と到達性をホスト側で制御します。
+Funnel や認証なしのインターネット公開へ変更しません。
 
-## ファイルと履歴の読み取り・通常編集
+対象はサーバーの Vault です。`.obsidian`、`.git` などの隠しファイルも対象に含みます。
+除外する一時ファイルの名前は[ファイルの扱い](feature-reference.md#ファイル操作と添付)に従います。
+Vault 外の内部状態と、他端末の未同期下書きは公開しません。
+ごみ箱、履歴、操作競合は、それぞれの専用ツールから取得します。
 
-`slate://vault` は公開ファイル一覧、`slate://vault/{path}` はファイル参照です。
-パス全体を URI エンコードします。`.obsidian`や`.git`を含むVault内の隠しファイルも通常の対象です。Vault外のSlate内部状態は公開しません。
-`list_files`、`read_file`、`search`、`get_frontmatter`、`get_links`、
-`list_revisions`、`read_revision`、`list_trash`、`list_conflicts`、
-`list_orphan_assets` で一覧・検索・内容と専用の履歴情報を取得できます。
-バイナリーは通常メタデータだけを返し、`read_file` の `includeBinary: true` で
-最大 50 MiB の内容を Base64 で取得できます。テキストも元ファイル最大50 MiBまでで、超過するファイルはメタデータだけです。
-`read_revision` も `includeBinary: true` を指定した場合だけ、同じ上限で履歴のバイナリーを返します。
-`save_text` は `path`、`content`、`baseRevision`、`operationId`、`client` を指定し、
-基準の版が一致する場合だけ即時保存します。同じ操作 ID の再送は二重保存しません。
-`read_display_text` と `slate://display-text/{path}` はMarkdown・HTMLの表示テキスト、
-`get_html_dependencies` と `slate://dependencies/{path}` はVault内のHTML・CSS・JavaScript依存一覧を返します。
-依存一覧は未取得・解析不能の参照も報告し、添付の原データを含めません。
-`create_file` と `create_directory` は既存パスを上書きせず即時作成します。
-端末内の未同期ドラフトはサーバーの MCP から参照できません。
+## Resources
 
-## プレビューと確認を伴う操作
+| URI | 内容 |
+| --- | --- |
+| `slate://vault` | 公開する Vault のツリー |
+| `slate://vault/{path}` | テキスト本文、またはファイルのメタデータ |
+| `slate://display-text/{path}` | Markdown・HTML の表示用テキスト |
+| `slate://dependencies/{path}` | HTML から参照する Vault 内の依存一覧 |
 
-一括保存は `preview_save_batch`／`confirm_save_batch`、複製は `preview_duplicate`／`confirm_duplicate`、
-ごみ箱復元は `preview_restore_trash`／`confirm_restore_trash`、履歴復元は `preview_restore_revision`／`confirm_restore_revision` を使います。
-一括保存のプレビューは50 MiBを超える対象の前後の本文を省略し、サイズと版を返します。
+`{path}` には Vault 相対パス全体を URI エンコードして渡します。
+ファイルの Resources はバイナリーを自動で埋め込みません。
+表示用テキストでは frontmatter、HTML の script・style を本文から除きます。
+依存一覧は HTML・CSS・JavaScript と添付の参照を調べ、取得できない・解析できない依存も報告します。
+一覧に添付の原バイト列は含めません。
 
-移動は `preview_move` に `moves` と `client` を渡し、返った `confirmationId` と
-同じ移動内容を `confirm_move` に渡して確定します。
-外部で移動したファイルのリンク修復候補は、引数なしの `find_link_repairs` で探します。
-保存済みの履歴を根拠に候補を返し、この段階ではファイルを書き換えません。
-候補から修復する移動内容を選び、`preview_link_repair` と `confirm_link_repair` で確認・確定します。
-ごみ箱 は `preview_trash` と `confirm_trash` を使います。
-ごみ箱 の確定にはプレビューが返した基準の版付き `items` を渡します。
-確定操作には `operationId` と同じ `client` が必要です。
-確認 ID は一回限りで最大 5 分、対象や参照元が変わった場合は全体を拒否します。
-サーバーを再起動すると未確定の確認 ID は失効するため、プレビューからやり直します。
+## 読み取りツール
 
-## 添付のアップロード
+| ツール | 用途・主な入力 |
+| --- | --- |
+| `list_files` | Vault の一覧。引数なし |
+| `read_file` | `path` の本文・版・メタデータ。バイナリー取得は `includeBinary: true` |
+| `read_display_text` | `path` の Markdown・HTML の表示用テキスト |
+| `get_html_dependencies` | `path` の HTML 依存一覧 |
+| `search` | `query`。`mode` は `text`／`regex`、`path` で一文書に限定 |
+| `get_frontmatter` | `path` の Markdown 属性。読み取りで元ファイルを変更しません。 |
+| `get_links` | `path` の外向きリンク、バックリンク、壊れたリンクと解析状態 |
+| `find_link_repairs` | 外部移動後の修復候補。引数なし。この時点では変更しません。 |
+| `list_revisions` | `path` に保持した履歴 |
+| `read_revision` | `path` と `revision` の内容。バイナリーは `includeBinary: true` |
+| `list_trash` | 回収可能なごみ箱一覧 |
+| `list_conflicts` | サーバー上の操作競合一覧 |
+| `list_orphan_assets` | 未参照添付の候補と解析が完了したかどうか |
 
-添付は `create_upload_url` に `path`、`byteLength`、内容の SHA-256 の `revision`、
-`operationId`、`client` を指定し、返った HTTPS URL に生のバイトを PUT します。
-URL は一回限りで最大 5 分です。添付に固定の容量上限は設けず、既存のパスは上書きしません。
-宣言した長さとハッシュが一致しない内容は保存しません。
-URL を使った後に応答を失った場合は、同じ操作 ID と内容で新しい URL を取得して再送できます。
-サーバー再起動でも未使用 URL は失効します。URL は tailnet のアクセス制限を置き換えません。
+現在本文、履歴本文、表示用テキストの内容取得は、元ファイル最大 50 MiB です。
+上限を超える場合はメタデータを返します。
+バイナリーは明示取得時だけ Base64 で返します。
+検索構文と取得できない内容の扱いは[検索と置換](feature-reference.md#検索と置換)に従います。
 
-## 操作記録と競合の破棄
+## 作成と通常保存
 
-アクティビティは操作バーから画面内に開き、閉じると編集中の文書へ戻れます。`/activity` はサーバーに保存された操作記録をHTMLで直接表示します。文書の差分比較・復元は右ペインの「変更履歴」を使います。
-サーバーの操作記録は本文や引数を含まず、日時・クライアント・操作 ID・tool・対象・成否・生成した版を、
-最大 90 日かつ最新 10,000 件まで保持します。
-操作競合は `preview_discard_conflicts` に `operationIds` と `client` を渡し、
-`confirm_discard_conflicts` で確認 ID と操作 ID を指定して一覧から破棄できます。
-確認 ID は一回限りで最大 5 分、操作の記録や対象が変わった場合は全体を拒否します。
-Vault、ごみ箱、履歴、復旧用の内容は消さず、端末内のドラフトにも影響しません。
-破棄した判断と同じ操作の再送結果は再起動後も保持します。
+変更ごとに一意な `operationId` を用意し、同じ会話・クライアントでは安定した `client` 名を使います。
+応答を失った要求は、同じ ID と同じ引数で再送します。
+内容を変えた要求に、以前の ID を使いません。
+
+| ツール | 主な入力と結果 |
+| --- | --- |
+| `create_file` | `path`、任意の `content`、`client`、`operationId`。既存パスを上書きしません。 |
+| `create_directory` | `path`、`client`、`operationId`。既存の別項目を置き換えません。 |
+| `save_text` | `path`、`content`、読み取った `baseRevision`、`client`、`operationId`。版が一致する場合だけ保存します。 |
+
+編集前に `read_file` で最新の本文と版を取得します。
+関係のない本文・属性を保持し、競合したら現在版を読み直して変更を調整します。
+`save_text` は強制上書きや自動マージの指定を提供しません。
+保存後は再読し、求めた内容を確認します。
+
+## プレビューして確定する変更
+
+| 変更 | プレビュー | 確定 |
+| --- | --- | --- |
+| 複数文書の保存 | `preview_save_batch` | `confirm_save_batch` |
+| 単一・複数の複製 | `preview_duplicate` | `confirm_duplicate` |
+| 名前変更・単一・一括移動 | `preview_move` | `confirm_move` |
+| 外部移動後のリンク修復 | `preview_link_repair` | `confirm_link_repair` |
+| ごみ箱へ移動 | `preview_trash` | `confirm_trash` |
+| ごみ箱から復元 | `preview_restore_trash` | `confirm_restore_trash` |
+| 履歴の版を復元 | `preview_restore_revision` | `confirm_restore_revision` |
+| 操作競合を一覧から破棄 | `preview_discard_conflicts` | `confirm_discard_conflicts` |
+
+プレビューが示す対象・差分を確認してから、同じ `client` と返された `confirmationId` で確定します。
+確定には変更用の `operationId` も必要です。
+確認 ID は一回限りで最大 5 分です。
+確認した対象や参照元が変わった場合は適用を拒否します。
+再起動後は未確定の確認 ID が失効するため、プレビューからやり直します。
+
+保存の `items` は `path`・`baseRevision`・`content`、複製の `items` は `sourcePath`・`destinationPath` です。
+移動は `moves` を渡し、プレビューと同じ内容で確定します。
+ごみ箱の確定は、プレビューが返した `baseRevision` 付きの `items` を使います。
+ごみ箱復元と履歴復元も、プレビューが返す復元先・対象版・現在版を変更しません。
+リンク修復と競合破棄は、確認 ID が対象を保持します。
+競合破棄のプレビューには、破棄対象の `operationIds` と `client` を渡します。
+確定時の詳細な必須項目は各ツールのスキーマに従います。
+
+一括保存・リンク修復プレビューでは、前後の本文が 50 MiB を超えると本文を省略し、サイズと版を返します。
+競合破棄は一覧の判断記録だけを変更します。
+Vault、ごみ箱、履歴、復旧内容、端末の下書きは消しません。
+破棄した判断と同じ操作の再送結果は、サーバー再起動後も保持します。
+
+## 添付の転送
+
+`create_upload_url` に `path`、`byteLength`、内容の SHA-256 を表す `revision`、`operationId`、`client` を渡します。
+返る `url` に原バイト列を HTTP PUT します。URL の発行だけではアップロードは完了しません。
+
+URL は一回限りで最大 5 分です。
+既存パスを上書きせず、宣言した長さ・ハッシュと違う内容を保存しません。
+添付には Slate 固定の容量上限を設けず、保存先の利用可能容量に従います。
+応答を失ったときは、同じ ID と内容で新しい URL を取得して再送できます。
+再起動は未使用 URL を失効させます。
+
+PUT は MCP とは別の通信です。
+その実行元から、返された tailnet 内の HTTPS URL に到達できることが必要です。
+MCP トンネルの登録だけでこの経路を作ったことにはなりません。
+
+## 操作記録
+
+`/activity` は、サーバーの操作記録を HTML で表示します。
+ブラウザーの操作バーからも、編集中の文書を保持したまま開けます。
+記録は日時、クライアント、操作 ID、ツール、対象、成否、生成版を含み、本文や引数は含めません。
+最大 90 日かつ最新 10,000 件を保持します。
+本文を戻すときは、この記録ではなく履歴の内容を使います。
