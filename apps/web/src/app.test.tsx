@@ -452,10 +452,12 @@ describe("App", () => {
           await waitFor(() => expect(button).toBeEnabled());
           fireEvent.click(button);
           await waitFor(() => expect(inbox).not.toBeInTheDocument());
-          expect(
-            EditorView.findFromDOM(editor)?.state.doc.toString().split(markup)
-              .length,
-          ).toBe(3);
+          await waitFor(() =>
+            expect(
+              EditorView.findFromDOM(editor)?.state.doc.toString().split(markup)
+                .length,
+            ).toBe(3),
+          );
           expect(upload.mock.calls[1]?.[0].operationId).toBe(
             upload.mock.calls[0]?.[0].operationId,
           );
