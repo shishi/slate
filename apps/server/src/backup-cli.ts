@@ -10,7 +10,7 @@ const messages: Record<string, string> = {
   backup_source_changed:
     "コピー中に外部更新を検出したため、バックアップを確定しませんでした。",
   backup_checksum_mismatch:
-    "バックアップのチェックサムが一致しません。復元を中止しました。",
+    "バックアップのチェックサムが一致しません。処理を中止しました。",
   backup_destination_exists:
     "バックアップ先は未作成のディレクトリーを指定してください。",
   restore_destination_exists:
