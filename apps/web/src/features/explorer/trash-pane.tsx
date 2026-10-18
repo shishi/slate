@@ -33,6 +33,24 @@ function basename(path: string): string {
   return path.split("/").at(-1) ?? path;
 }
 
+function sortTrashItems(
+  items: TrashListResponseItemsItem[],
+): TrashListResponseItemsItem[] {
+  return [...items].sort((left, right) => {
+    const leftTime = left.trashedAt ? Date.parse(left.trashedAt) : NaN;
+    const rightTime = right.trashedAt ? Date.parse(right.trashedAt) : NaN;
+    const leftHasTime = Number.isFinite(leftTime);
+    const rightHasTime = Number.isFinite(rightTime);
+    if (leftHasTime !== rightHasTime) return leftHasTime ? -1 : 1;
+    if (!leftHasTime || leftTime === rightTime) return 0;
+    return rightTime - leftTime;
+  });
+}
+
+function formatTrashedAt(value: string): string {
+  return new Date(value).toLocaleString("ja-JP");
+}
+
 function errorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error) {
     return String(error.code);
@@ -82,15 +100,16 @@ export function TrashPane({
     setLoading(true);
     try {
       const next = await listTrash();
-      setItems(next.items);
+      const sortedItems = sortTrashItems(next.items);
+      setItems(sortedItems);
       setPreview(
         (current) =>
-          next.items.find((item) => item.trashId === current?.trashId) ?? null,
+          sortedItems.find((item) => item.trashId === current?.trashId) ?? null,
       );
       setSelectedId((current) =>
-        next.items.some(({ trashId }) => trashId === current)
+        sortedItems.some(({ trashId }) => trashId === current)
           ? current
-          : (next.items[0]?.trashId ?? null),
+          : (sortedItems[0]?.trashId ?? null),
       );
       setError(null);
     } catch {
@@ -213,6 +232,14 @@ export function TrashPane({
               <span>
                 <strong>{basename(item.originalPath ?? item.trashId)}</strong>
                 <small>{item.originalPath ?? ja.trash.unknownPath}</small>
+                {item.trashedAt &&
+                Number.isFinite(Date.parse(item.trashedAt)) ? (
+                  <small>
+                    <time dateTime={item.trashedAt}>
+                      {formatTrashedAt(item.trashedAt)}
+                    </time>
+                  </small>
+                ) : null}
               </span>
             </button>
           ))}
