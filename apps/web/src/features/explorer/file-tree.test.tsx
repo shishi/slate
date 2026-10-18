@@ -1473,6 +1473,11 @@ describe("FileTree", () => {
     const user = userEvent.setup();
     const sortableEntries = [
       {
+        path: "aa-undated.md",
+        type: "file" as const,
+        hidden: false,
+      },
+      {
         path: "z.md",
         type: "file" as const,
         hidden: false,
@@ -1490,6 +1495,18 @@ describe("FileTree", () => {
         hidden: false,
         updatedAt: "2026-08-30T02:00:00.000Z",
       },
+      {
+        path: "zebra",
+        type: "file" as const,
+        hidden: false,
+        updatedAt: "2026-08-30T00:00:00.000Z",
+      },
+      {
+        path: "alpha",
+        type: "file" as const,
+        hidden: false,
+        updatedAt: "2026-08-30T04:00:00.000Z",
+      },
     ];
     const first = render(
       <FileTree
@@ -1503,17 +1520,38 @@ describe("FileTree", () => {
     const labels = () =>
       screen.getAllByRole("treeitem").map((entry) => entry.textContent);
 
-    expect(labels()).toEqual(["a.txt", "m.html", "z.md"]);
+    expect(labels()).toEqual([
+      "a.txt",
+      "aa-undated.md",
+      "alpha",
+      "m.html",
+      "z.md",
+      "zebra",
+    ]);
     await user.selectOptions(
       screen.getByRole("combobox", { name: "並べ替え" }),
       "updated",
     );
-    expect(labels()).toEqual(["z.md", "m.html", "a.txt"]);
+    expect(labels()).toEqual([
+      "alpha",
+      "z.md",
+      "m.html",
+      "a.txt",
+      "zebra",
+      "aa-undated.md",
+    ]);
     await user.selectOptions(
       screen.getByRole("combobox", { name: "並べ替え" }),
       "type",
     );
-    expect(labels()).toEqual(["m.html", "z.md", "a.txt"]);
+    expect(labels()).toEqual([
+      "alpha",
+      "zebra",
+      "m.html",
+      "aa-undated.md",
+      "z.md",
+      "a.txt",
+    ]);
     first.unmount();
 
     render(
@@ -1529,7 +1567,14 @@ describe("FileTree", () => {
     expect(screen.getByRole("combobox", { name: "並べ替え" })).toHaveValue(
       "type",
     );
-    expect(labels()).toEqual(["m.html", "z.md", "a.txt"]);
+    expect(labels()).toEqual([
+      "alpha",
+      "zebra",
+      "m.html",
+      "aa-undated.md",
+      "z.md",
+      "a.txt",
+    ]);
   });
 
   test("sorts children independently inside each directory", async () => {

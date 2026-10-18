@@ -229,13 +229,20 @@ function compareTreeEntries(sortOrder: SortOrder) {
       return compareNames(left.entry, right.entry);
     }
     if (sortOrder === "updated") {
-      const difference =
-        Date.parse(right.entry.updatedAt ?? "") -
-        Date.parse(left.entry.updatedAt ?? "");
-      if (Number.isFinite(difference) && difference !== 0) return difference;
+      const leftDate = Date.parse(left.entry.updatedAt ?? "");
+      const rightDate = Date.parse(right.entry.updatedAt ?? "");
+      const leftTime = Number.isFinite(leftDate) ? leftDate : -Infinity;
+      const rightTime = Number.isFinite(rightDate) ? rightDate : -Infinity;
+      if (leftTime !== rightTime) return rightTime - leftTime;
     } else if (sortOrder === "type") {
-      const leftExtension = entryName(left.entry).split(".").at(-1) ?? "";
-      const rightExtension = entryName(right.entry).split(".").at(-1) ?? "";
+      const leftName = entryName(left.entry);
+      const rightName = entryName(right.entry);
+      const leftExtension = leftName.includes(".")
+        ? (leftName.split(".").at(-1) ?? "")
+        : "";
+      const rightExtension = rightName.includes(".")
+        ? (rightName.split(".").at(-1) ?? "")
+        : "";
       const difference = leftExtension.localeCompare(rightExtension, "en", {
         sensitivity: "base",
       });

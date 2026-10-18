@@ -33,6 +33,34 @@ function restored(path: string): OperationResult {
 }
 
 describe("TrashPane", () => {
+  test("groups files without extensions together in type order", async () => {
+    localStorage.removeItem("slate.trash.preferences.v1");
+    const user = userEvent.setup();
+    render(
+      <TrashPane
+        listTrash={async () => ({
+          items: ["LICENSE", "a.md", "README", "z.txt"].map((name) => ({
+            trashId: name,
+            originalPath: name,
+            type: "file",
+            revision: name,
+          })),
+        })}
+        onRestored={vi.fn()}
+        purgeTrash={vi.fn()}
+        restoreTrash={vi.fn()}
+      />,
+    );
+    await screen.findByRole("option", { name: "LICENSELICENSE" });
+    await user.selectOptions(screen.getByRole("combobox"), "type");
+    expect(
+      within(screen.getByRole("listbox"))
+        .getAllByRole("option")
+        .map((row) => row.querySelector("strong")?.textContent),
+    ).toEqual(["LICENSE", "README", "a.md", "z.txt"]);
+    localStorage.removeItem("slate.trash.preferences.v1");
+  });
+
   test("sorts by name, deletion time, or type and remembers the choice", async () => {
     const user = userEvent.setup();
     const sortPreferenceKey = "slate.trash.preferences.v1";
@@ -47,6 +75,7 @@ describe("TrashPane", () => {
       {
         trashId: "trash-c-folder",
         originalPath: "notes/c-folder",
+        trashedAt: "2026-08-31T01:02:03.500Z",
         type: "directory",
         revision: "revision-c",
       },
@@ -77,6 +106,12 @@ describe("TrashPane", () => {
         type: "file",
         revision: "revision-b",
       },
+      {
+        trashId: "trash-z-folder-unknown-time",
+        originalPath: "notes/z-folder",
+        type: "directory",
+        revision: "revision-folder-z",
+      },
     ];
     const listTrash = vi.fn(async () => ({ items }));
     const restoreTrash = vi.fn(async () => restored("notes/a-middle.txt"));
@@ -104,16 +139,24 @@ describe("TrashPane", () => {
     const sort = screen.getByRole("combobox", { name: "並べ替え" });
     expect(sort).toHaveValue("deleted");
     expect(names()).toEqual([
-      "c-folder",
       "m-newest.md",
       "a-middle.txt",
+      "c-folder",
       "z-oldest.md",
       "b-unknown.md",
+      "z-folder",
     ]);
+    const datedRow = screen.getByRole("option", { name: /m-newest\.md/ });
+    const time = datedRow.querySelector("time");
+    expect(time).toHaveAttribute("datetime", "2026-08-31T01:02:05.000Z");
+    expect(time).toHaveTextContent(
+      new Date("2026-08-31T01:02:05.000Z").toLocaleString("ja-JP"),
+    );
 
     await user.selectOptions(sort, "name");
     expect(names()).toEqual([
       "c-folder",
+      "z-folder",
       "a-middle.txt",
       "b-unknown.md",
       "m-newest.md",
@@ -137,6 +180,7 @@ describe("TrashPane", () => {
     );
     expect(names()).toEqual([
       "c-folder",
+      "z-folder",
       "b-unknown.md",
       "m-newest.md",
       "z-oldest.md",
@@ -164,6 +208,7 @@ describe("TrashPane", () => {
     );
     expect(names()).toEqual([
       "c-folder",
+      "z-folder",
       "b-unknown.md",
       "m-newest.md",
       "z-oldest.md",

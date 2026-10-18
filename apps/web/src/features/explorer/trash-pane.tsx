@@ -75,13 +75,6 @@ function sortTrashItems(
   sortOrder: TrashSortOrder,
 ): TrashListResponseItemsItem[] {
   return [...items].sort((left, right) => {
-    const leftIsDirectory = left.type === "directory";
-    const rightIsDirectory = right.type === "directory";
-    if (leftIsDirectory !== rightIsDirectory) {
-      return leftIsDirectory ? -1 : 1;
-    }
-    if (leftIsDirectory) return compareNames(left, right);
-
     if (sortOrder === "deleted") {
       const leftTime = left.trashedAt ? Date.parse(left.trashedAt) : NaN;
       const rightTime = right.trashedAt ? Date.parse(right.trashedAt) : NaN;
@@ -89,15 +82,25 @@ function sortTrashItems(
       const rightHasTime = Number.isFinite(rightTime);
       if (leftHasTime !== rightHasTime) return leftHasTime ? -1 : 1;
       if (leftHasTime && rightTime !== leftTime) return rightTime - leftTime;
-    } else if (sortOrder === "type") {
-      const leftExtension =
-        basename(left.originalPath ?? left.trashId)
-          .split(".")
-          .at(-1) ?? "";
-      const rightExtension =
-        basename(right.originalPath ?? right.trashId)
-          .split(".")
-          .at(-1) ?? "";
+      return compareNames(left, right);
+    }
+
+    const leftIsDirectory = left.type === "directory";
+    const rightIsDirectory = right.type === "directory";
+    if (leftIsDirectory !== rightIsDirectory) {
+      return leftIsDirectory ? -1 : 1;
+    }
+    if (leftIsDirectory) return compareNames(left, right);
+
+    if (sortOrder === "type") {
+      const leftName = basename(left.originalPath ?? left.trashId);
+      const rightName = basename(right.originalPath ?? right.trashId);
+      const leftExtension = leftName.includes(".")
+        ? (leftName.split(".").at(-1) ?? "")
+        : "";
+      const rightExtension = rightName.includes(".")
+        ? (rightName.split(".").at(-1) ?? "")
+        : "";
       const difference = leftExtension.localeCompare(rightExtension, "en", {
         sensitivity: "base",
       });
