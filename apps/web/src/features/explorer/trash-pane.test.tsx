@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
 import { NetworkError, PendingMutationError } from "../../api/client";
@@ -33,6 +33,146 @@ function restored(path: string): OperationResult {
 }
 
 describe("TrashPane", () => {
+  test("sorts by name, deletion time, or type and remembers the choice", async () => {
+    const user = userEvent.setup();
+    const sortPreferenceKey = "slate.trash.preferences.v1";
+    const explorerPreferenceKey = "slate.explorer.preferences.v1";
+    const explorerPreferences = JSON.stringify({
+      showHidden: false,
+      sortOrder: "updated",
+    });
+    localStorage.removeItem(sortPreferenceKey);
+    localStorage.setItem(explorerPreferenceKey, explorerPreferences);
+    const items: TrashListResponse["items"] = [
+      {
+        trashId: "trash-c-folder",
+        originalPath: "notes/c-folder",
+        type: "directory",
+        revision: "revision-c",
+      },
+      {
+        trashId: "trash-z-oldest",
+        originalPath: "notes/z-oldest.md",
+        trashedAt: "2026-08-31T01:02:03.000Z",
+        type: "file",
+        revision: "revision-z",
+      },
+      {
+        trashId: "trash-a-middle",
+        originalPath: "notes/a-middle.txt",
+        trashedAt: "2026-08-31T01:02:04.000Z",
+        type: "file",
+        revision: "revision-a",
+      },
+      {
+        trashId: "trash-m-newest",
+        originalPath: "notes/m-newest.md",
+        trashedAt: "2026-08-31T01:02:05.000Z",
+        type: "file",
+        revision: "revision-m",
+      },
+      {
+        trashId: "trash-b-unknown-time",
+        originalPath: "notes/b-unknown.md",
+        type: "file",
+        revision: "revision-b",
+      },
+    ];
+    const listTrash = vi.fn(async () => ({ items }));
+    const restoreTrash = vi.fn(async () => restored("notes/a-middle.txt"));
+    const readFile = vi.fn(async () => ({
+      kind: "text" as const,
+      content: "selected preview remains open",
+      revision: "revision-a",
+      size: 33,
+    }));
+    const props = {
+      listTrash,
+      listTree: async () => ({ entries: [] }),
+      onRestored: vi.fn(),
+      purgeTrash: vi.fn(async () => restored("notes/a-middle.txt")),
+      readFile,
+      restoreTrash,
+    };
+    const names = () =>
+      within(screen.getByRole("listbox", { name: "ごみ箱の項目" }))
+        .getAllByRole("option")
+        .map((row) => row.querySelector("strong")?.textContent);
+
+    const first = render(<TrashPane {...props} />);
+    await screen.findByText("m-newest.md");
+    const sort = screen.getByRole("combobox", { name: "並べ替え" });
+    expect(sort).toHaveValue("deleted");
+    expect(names()).toEqual([
+      "c-folder",
+      "m-newest.md",
+      "a-middle.txt",
+      "z-oldest.md",
+      "b-unknown.md",
+    ]);
+
+    await user.selectOptions(sort, "name");
+    expect(names()).toEqual([
+      "c-folder",
+      "a-middle.txt",
+      "b-unknown.md",
+      "m-newest.md",
+      "z-oldest.md",
+    ]);
+
+    await user.click(screen.getByRole("option", { name: /a-middle\.txt/ }));
+    const preview = await screen.findByRole("dialog", { name: "ごみ箱の内容" });
+    expect(preview).toHaveTextContent("selected preview remains open");
+    await user.selectOptions(sort, "type");
+    expect(
+      screen.getByRole("dialog", { name: "ごみ箱の内容" }),
+    ).toHaveTextContent("selected preview remains open");
+    await user.click(screen.getByRole("button", { name: "表示を更新" }));
+    await waitFor(() => expect(listTrash).toHaveBeenCalledTimes(2));
+    expect(
+      screen.getByRole("dialog", { name: "ごみ箱の内容" }),
+    ).toHaveTextContent("selected preview remains open");
+    expect(localStorage.getItem(explorerPreferenceKey)).toBe(
+      explorerPreferences,
+    );
+    expect(names()).toEqual([
+      "c-folder",
+      "b-unknown.md",
+      "m-newest.md",
+      "z-oldest.md",
+      "a-middle.txt",
+    ]);
+    expect(
+      screen.getByRole("option", { name: /a-middle\.txt/ }),
+    ).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("button", { name: "閉じる" }));
+    await user.click(screen.getByRole("button", { name: "元の場所へ復元" }));
+    await waitFor(() =>
+      expect(restoreTrash).toHaveBeenCalledWith(
+        "trash-a-middle",
+        "revision-a",
+        undefined,
+        "notes/a-middle.txt",
+      ),
+    );
+
+    first.unmount();
+    render(<TrashPane {...props} />);
+    await screen.findByText("a-middle.txt");
+    expect(screen.getByRole("combobox", { name: "並べ替え" })).toHaveValue(
+      "type",
+    );
+    expect(names()).toEqual([
+      "c-folder",
+      "b-unknown.md",
+      "m-newest.md",
+      "z-oldest.md",
+      "a-middle.txt",
+    ]);
+    localStorage.removeItem(sortPreferenceKey);
+    localStorage.removeItem(explorerPreferenceKey);
+  });
+
   test("reports a retained purge request as unconfirmed after explicit confirmation", async () => {
     const user = userEvent.setup();
     const purge = vi
