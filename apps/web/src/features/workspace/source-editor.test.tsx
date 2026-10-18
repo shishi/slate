@@ -13,10 +13,57 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { expect, test, vi } from "vitest";
 import "../../test/setup";
 import type { WorkspaceCommand } from "./command-switcher";
 import { SourceEditor } from "./source-editor";
+
+test("preserves typing and caret when input arrives before a previous value effect", () => {
+  function Editor() {
+    const [value, setValue] = useState("offli");
+    const inserted = useRef(false);
+    useLayoutEffect(() => {
+      if (value !== "offlin" || inserted.current) return;
+      inserted.current = true;
+      const view = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      );
+      if (!view) throw new Error("CodeMirror EditorView was not created");
+      view.dispatch({
+        changes: { from: view.state.doc.length, insert: "e" },
+        selection: { anchor: view.state.doc.length + 1 },
+        userEvent: "input.type",
+      });
+    }, [value]);
+    return (
+      <SourceEditor
+        value={value}
+        language="markdown"
+        readOnly={false}
+        onChange={setValue}
+        onBlur={() => {}}
+      />
+    );
+  }
+  render(<Editor />);
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  act(() =>
+    view.dispatch({
+      changes: { from: view.state.doc.length, insert: "n" },
+      selection: { anchor: view.state.doc.length + 1 },
+      userEvent: "input.type",
+    }),
+  );
+  expect(view.state.doc.toString()).toBe("offline");
+  expect(view.state.selection.main.head).toBe("offline".length);
+  act(() => view.dispatch(view.state.replaceSelection("-a")));
+  expect(view.state.doc.toString()).toBe("offline-a");
+  expect(view.state.selection.main.head).toBe("offline-a".length);
+});
 
 test("registers editor commands for the editable context and clears them on unmount", () => {
   const onCommandsChange = vi.fn<(commands: WorkspaceCommand[]) => void>();

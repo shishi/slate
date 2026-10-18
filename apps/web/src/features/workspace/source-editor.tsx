@@ -44,6 +44,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -1170,7 +1171,7 @@ export function SourceEditor({
     });
   }, [showLineNumbers, lineWrapping]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const view = viewRef.current;
     const documentChanged = documentKeyRef.current !== documentKey;
     documentKeyRef.current = documentKey;
