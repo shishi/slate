@@ -1,3 +1,4 @@
+import { equalBytes } from "./bytes";
 import type {
   DraftMutationClaim,
   LocalPendingOperationRecord,
@@ -555,8 +556,7 @@ export function isSameUpload(
     left.textFormat?.encoding === right.textFormat?.encoding &&
     left.textFormat?.bom === right.textFormat?.bom &&
     left.textFormat?.newline === right.textFormat?.newline &&
-    left.content.length === right.content.length &&
-    left.content.every((byte, index) => byte === right.content[index]) &&
+    equalBytes(left.content, right.content) &&
     (left.files?.length ?? 0) === (right.files?.length ?? 0) &&
     (left.files ?? []).every((file, index) => {
       const other = right.files?.[index];
@@ -569,8 +569,8 @@ export function isSameUpload(
         file.textFormat?.encoding === other.textFormat?.encoding &&
         file.textFormat?.bom === other.textFormat?.bom &&
         file.textFormat?.newline === other.textFormat?.newline &&
-        file.content.length === other.content.length &&
-        file.content.every((byte, offset) => byte === other.content[offset])
+        ((file.content === left.content && other.content === right.content) ||
+          equalBytes(file.content, other.content))
       );
     })
   );
@@ -595,8 +595,7 @@ export function isSameTrash(
         item.baseRevision === other.baseRevision &&
         item.pendingOperationId === other.pendingOperationId &&
         JSON.stringify(item.replica) === JSON.stringify(other.replica) &&
-        item.content.length === other.content.length &&
-        item.content.every((byte, offset) => byte === other.content[offset])
+        equalBytes(item.content, other.content)
       );
     })
   );

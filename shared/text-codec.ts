@@ -56,6 +56,27 @@ export function decodeEditableText(bytes: Uint8Array): DecodedText {
   }
 }
 
+export function decodeTextToUtf8(
+  bytes: Uint8Array,
+  encoding: TextEncoding,
+): { text: string; bytes: Uint8Array } {
+  if (encoding === "utf-8") {
+    try {
+      const text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+      return {
+        text,
+        bytes: beginsWith(bytes, utf8Bom)
+          ? bytes.subarray(utf8Bom.length)
+          : bytes,
+      };
+    } catch {
+      // Stored format metadata does not guarantee valid UTF-8 bytes.
+    }
+  }
+  const text = new TextDecoder(encoding).decode(bytes);
+  return { text, bytes: new TextEncoder().encode(text) };
+}
+
 export function encodeEditableText(
   text: string,
   format: TextFormat,

@@ -961,6 +961,16 @@ describe("SyncProvider", () => {
       const otherConflict = { ...conflict, path: "other.md" };
       const canonical = "---\nupdated_at: saved\n---\nretained body";
       await database.put("pendingOperations", pending);
+      await database.put("replica", {
+        path: pending.path,
+        kind: "text",
+        entryType: "file",
+        revision: pending.baseRevision,
+        size: pending.content.length,
+        synced: false,
+        onlineOnly: false,
+        lastAccessed: 1,
+      });
       await database.put("conflicts", otherConflict);
       const saveText = vi.fn(
         async (request: Parameters<BrowserApi["saveText"]>[0]) => ({
@@ -974,15 +984,15 @@ describe("SyncProvider", () => {
         }),
       );
       const api = transportApi(saveText);
-      api.getTree = async () => ({
-        entries: [{ path: pending.path, type: "file", hidden: false }],
-      });
-      api.readFile = async () => ({
-        kind: "text",
+      api.getTree = vi.fn(async () => ({
+        entries: [{ path: pending.path, type: "file" as const, hidden: false }],
+      }));
+      api.readFile = vi.fn(async () => ({
+        kind: "text" as const,
         content: canonical,
         revision: "saved-revision",
         size: canonical.length,
-      });
+      }));
       capturedSyncServices = null;
       const view = render(
         <SyncProvider api={api} openDatabase={async () => database}>
@@ -999,6 +1009,17 @@ describe("SyncProvider", () => {
           expect(await database.getAll("pendingOperations")).toEqual([pending]);
           const offlineServices = capturedSyncServices as SyncServices | null;
           if (!offlineServices) throw new Error("sync services unavailable");
+          expect(await offlineServices.api.getCachedTree?.()).toMatchObject({
+            entries: [
+              expect.objectContaining({ path: pending.path, type: "file" }),
+            ],
+          });
+          expect(
+            await offlineServices.api.readCachedFile?.(pending.path),
+          ).toMatchObject({
+            content: pending.content,
+            revision: pending.baseRevision,
+          });
           expect(
             await offlineServices.api.readEditingFile?.(pending.path, false),
           ).toMatchObject({
@@ -1007,6 +1028,8 @@ describe("SyncProvider", () => {
             queuedOperationId: pending.operationId,
           });
           expect(await database.getAll("conflicts")).toEqual([otherConflict]);
+          expect(api.getTree).not.toHaveBeenCalled();
+          expect(api.readFile).not.toHaveBeenCalled();
           online = true;
           fireEvent(window, new Event("online"));
         }
@@ -1069,8 +1092,10 @@ describe("SyncProvider", () => {
         });
       const waiting = Promise.withResolvers<void>();
       let downloading = true;
+      let requestStarted = false;
       let contents = "first";
       const api = transportApi(async (request) => {
+        requestStarted = true;
         await waiting.promise;
         return {
           operationId: request.operationId,
@@ -1083,7 +1108,10 @@ describe("SyncProvider", () => {
         };
       });
       api.getTree = vi.fn(async () => {
-        if (downloading) await waiting.promise;
+        if (downloading) {
+          requestStarted = true;
+          await waiting.promise;
+        }
         return {
           entries: [{ path: "note.md", type: "file" as const, hidden: false }],
         };
@@ -1102,7 +1130,10 @@ describe("SyncProvider", () => {
       try {
         await screen.findByRole("status", { name: "復旧編集" });
         expect(screen.queryByText("ローカルデータを準備中")).toBeNull();
-        expect(capturedSyncServices?.synchronizing).toBe(true);
+        await waitFor(() => {
+          expect(requestStarted).toBe(true);
+          expect(capturedSyncServices?.synchronizing).toBe(true);
+        });
         expect(await capturedSyncServices?.api.getCachedTree?.()).toMatchObject(
           {
             entries: [

@@ -2458,6 +2458,112 @@ describe("createOfflineApi", () => {
     await engine.stop();
   });
 
+  test("restores uploaded text bytes and editing sizes without trusting stored BOM metadata", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {} as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const cases = [
+      {
+        encoding: "utf-8",
+        bom: false,
+        bytes: [0xc3, 0xa9, 13, 10],
+        text: "é\r\n",
+      },
+      {
+        encoding: "utf-8",
+        bom: false,
+        bytes: [0xef, 0xbb, 0xbf, 97],
+        text: "a",
+      },
+      { encoding: "utf-8", bom: true, bytes: [97], text: "a" },
+      {
+        encoding: "utf-8",
+        bom: true,
+        bytes: [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 97],
+        text: "\uFEFFa",
+      },
+      { encoding: "utf-8", bom: false, bytes: [0xc3, 0x28], text: "\uFFFD(" },
+      {
+        encoding: "utf-16le",
+        bom: true,
+        bytes: [0xff, 0xfe, 0xe9, 0, 13, 0, 10, 0],
+        text: "é\r\n",
+      },
+      {
+        encoding: "utf-16be",
+        bom: false,
+        bytes: [0xfe, 0xff, 0, 0xe9, 0, 13, 0, 10],
+        text: "é\r\n",
+      },
+    ] as const;
+    const files = cases.map((item, index) => ({
+      path: `${index}.txt`,
+      content: Uint8Array.from(item.bytes),
+      mediaType: "text/plain",
+      textFormat: {
+        encoding: item.encoding,
+        bom: item.bom,
+        newline: "crlf" as const,
+      },
+    }));
+    const operation = {
+      operationId: "restored-text-formats",
+      path: files[0].path,
+      content: "",
+      baseRevision: "local-upload:restored-text-formats",
+      createdAt: 10,
+      upload: {
+        actor: "user",
+        client: "slate-web",
+        content: files[0].content,
+        mediaType: "text/plain",
+        files,
+      },
+    };
+    await database.put("pendingOperations", operation);
+    await engine.initializeLocal();
+    for (const [index, item] of cases.entries()) {
+      const path = files[index].path;
+      const bytes = new TextEncoder().encode(item.text);
+      expect(await vault.read(path)).toEqual(bytes);
+      expect(await api.readEditingFile?.(path, false)).toMatchObject({
+        kind: "text",
+        content: item.text,
+        baselineValue: item.text,
+        size: bytes.byteLength,
+      });
+      await database.put("drafts", {
+        path,
+        revision: 1,
+        baseRevision: "newer-draft-base",
+        content: "newer 日本語\r\n",
+        updatedAt: 11,
+      });
+      expect(await api.readEditingFile?.(path, false)).toMatchObject({
+        content: "newer 日本語\r\n",
+        baselineValue: item.text,
+        revision: "newer-draft-base",
+        size: new TextEncoder().encode("newer 日本語\r\n").byteLength,
+      });
+    }
+    expect(
+      await database.get("pendingOperations", operation.operationId),
+    ).toEqual(operation);
+    await engine.stop();
+  });
+
   test("searches all offline-uploaded Markdown bodies and tags with local and remote search", async () => {
     vi.stubGlobal("navigator", { onLine: false });
     database = await openSlateDatabase(databaseName);

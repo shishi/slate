@@ -142,7 +142,7 @@ NAS の外部読み取りの制限は[運用条件](server-operations.md#nas-を
 | MCP | [全ツールと Resources](mcp-reference.md)、即時通常編集、プレビュー付き構造変更、私設 URL への別 PUT |
 | バックアップ | 停止した Vault・SQLite・履歴・ごみ箱・設定、manifest・SHA-256・整合性検査 |
 | 復元 | dry-run、未作成の別保存先、既存非上書き、中断再開、両先確定までの起動拒否 |
-| DB 移行 | 既存形式変更前の自動バックアップ、トランザクション移行、失敗時停止・復元案内、新しすぎる DB の拒否 |
+| サーバー DB の移行 | 既存形式変更前の自動バックアップ、トランザクション移行、失敗時停止・復元案内、新しすぎる DB の拒否 |
 | 日時移行 | 旧キー・UTC の管理日時／JST 統一、dry-run、履歴と Undo |
 
 MCP は HTTPS の `.ts.net` Origin と localhost 限定転送を前提にします。

@@ -11,6 +11,7 @@ import { hasMarkdownExtension } from "../../../../shared/markdown-path";
 import { mediaKind } from "../../../../shared/media-kind";
 import {
   decodeEditableText,
+  decodeTextToUtf8,
   encodeEditableText,
   type TextFormat,
 } from "../../../../shared/text-codec";
@@ -29,6 +30,7 @@ import {
   readMutationClaim,
   registerPendingMutationClaim,
 } from "../storage/browser-mutation";
+import { equalBytes } from "../storage/bytes";
 import type {
   ConflictRecord,
   LocalPendingOperationRecord,
@@ -433,19 +435,16 @@ function operationContentFiles(
         .map((file) => ({
           ...file,
           content: file.textFormat
-            ? encoder.encode(
-                new TextDecoder(file.textFormat.encoding).decode(file.content),
-              )
+            ? decodeTextToUtf8(file.content, file.textFormat.encoding).bytes
             : file.content,
         })) ?? [
         {
           path: operation.path,
           content: operation.upload?.textFormat
-            ? encoder.encode(
-                new TextDecoder(operation.upload.textFormat.encoding).decode(
-                  operation.upload.content,
-                ),
-              )
+            ? decodeTextToUtf8(
+                operation.upload.content,
+                operation.upload.textFormat.encoding,
+              ).bytes
             : (operation.upload?.content ?? encoder.encode(content)),
         },
       ]);
@@ -981,6 +980,7 @@ export class SyncEngine {
           intent.offline?.entries.map((entry) => entry.replica.path) ?? [],
       ),
     );
+    const restoredFiles = new Map<string, Uint8Array>();
     for (const operation of pending) {
       if (operation.trash)
         for (const item of operation.trash.items)
@@ -1003,13 +1003,24 @@ export class SyncEngine {
             moveOwnedPaths.has(file.path)
           )
         ) {
-          try {
-            await this.#vault.write(file.path, file.content);
-          } catch (error) {
-            if (!isQuotaExceeded(error)) throw error;
-            storageFull = true;
-          }
+          restoredFiles.delete(file.path);
+          restoredFiles.set(file.path, file.content);
         }
+    }
+    for (const [path, content] of restoredFiles) {
+      let current: Uint8Array | undefined;
+      try {
+        current = await this.#vault.read(path);
+      } catch {
+        // An unreadable cache still needs the durable pending copy restored.
+      }
+      if (current && equalBytes(current, content)) continue;
+      try {
+        await this.#vault.write(path, content);
+      } catch (error) {
+        if (!isQuotaExceeded(error)) throw error;
+        storageFull = true;
+      }
     }
     const conflicts = await this.#database.getAll("conflicts");
     const lastTrash = pending.filter((operation) => operation.trash).at(-1);
@@ -3868,7 +3879,10 @@ export class SyncEngine {
     remoteEntries: RemoteEntry[],
     paths?: Set<string>,
   ): Promise<void> {
-    const preceding = (await this.#database.getAll("pendingOperations")).filter(
+    const drafts = await this.#database.getAll("drafts");
+    const preceding = (
+      drafts.length ? await this.#database.getAll("pendingOperations") : []
+    ).filter(
       (operation): operation is LocalPendingOperationRecord =>
         !operation.upload?.request && !operation.serverRequest,
     );
@@ -3885,7 +3899,7 @@ export class SyncEngine {
         )
         .map((conflict) => conflict.path),
     ]);
-    for (const draft of await this.#database.getAll("drafts")) {
+    for (const draft of drafts) {
       if (paths && !paths.has(draft.path)) continue;
       const recover = async () => {
         const prior = paths

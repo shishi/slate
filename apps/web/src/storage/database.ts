@@ -405,14 +405,41 @@ export class DatabaseUpgradeBlockedError extends Error {
   }
 }
 
-export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
-  let blockedError: DatabaseUpgradeBlockedError | undefined;
-  let rejectBlocked!: (error: DatabaseUpgradeBlockedError) => void;
-  const blocked = new Promise<never>((_resolve, reject) => {
-    rejectBlocked = reject;
+const DATABASE_OPEN_START_TIMEOUT_MS = 2_000;
+// Rejected open promises can still leave uncancellable requests in IndexedDB's queue.
+const pendingRawOpenings = new Map<string, Set<Promise<SlateDatabase>>>();
+
+function openSlateDatabaseVersion(
+  name: string,
+  version: 5 | 6,
+): Promise<SlateDatabase> {
+  if (pendingRawOpenings.get(name)?.size)
+    return Promise.reject(new DatabaseUpgradeBlockedError());
+  let cancelled = false;
+  let cancellation: Error | undefined;
+  let startTimer: ReturnType<typeof setTimeout> | undefined;
+  let rejectInterrupted!: (error: Error) => void;
+  const interrupted = new Promise<never>((_resolve, reject) => {
+    rejectInterrupted = reject;
   });
-  const opening = openDB<SlateDatabaseSchema>(name, 5, {
-    upgrade(database, oldVersion) {
+  const interrupt = (reason: Error) => {
+    clearTimeout(startTimer);
+    cancelled = true;
+    cancellation = reason;
+    const pending = pendingRawOpenings.get(name) ?? new Set();
+    pending.add(opening);
+    pendingRawOpenings.set(name, pending);
+    rejectInterrupted(reason);
+  };
+  const opening = openDB<SlateDatabaseSchema>(name, version, {
+    upgrade(database, oldVersion, _newVersion, transaction) {
+      clearTimeout(startTimer);
+      if (cancelled || version === 6) {
+        // A compatible open must not upgrade storage recreated after the v5 attempt.
+        void transaction.done.catch(() => undefined);
+        transaction.abort();
+        return;
+      }
       if (oldVersion < 1) {
         database.createObjectStore("drafts", { keyPath: "path" });
       }
@@ -432,20 +459,55 @@ export function openSlateDatabase(name = "slate"): Promise<SlateDatabase> {
       }
     },
     blocked() {
-      blockedError = new DatabaseUpgradeBlockedError();
-      rejectBlocked(blockedError);
+      interrupt(new DatabaseUpgradeBlockedError());
     },
     blocking(_currentVersion, _blockedVersion, event) {
       (event.target as IDBDatabase | null)?.close();
     },
   });
-  void opening.then(
-    (database) => {
-      if (blockedError) database.close();
-    },
-    () => undefined,
+  startTimer = setTimeout(
+    () => interrupt(new Error("database_open_start_timeout")),
+    DATABASE_OPEN_START_TIMEOUT_MS,
   );
-  return Promise.race([opening, blocked]);
+  const settled = opening.then(
+    (database) => {
+      clearTimeout(startTimer);
+      if (cancelled) {
+        database.close();
+        throw cancellation;
+      }
+      return database;
+    },
+    (error) => {
+      clearTimeout(startTimer);
+      throw cancellation ?? error;
+    },
+  );
+  const forgetOpening = () => {
+    const pending = pendingRawOpenings.get(name);
+    if (
+      pending?.delete(opening) &&
+      pending.size === 0 &&
+      pendingRawOpenings.get(name) === pending
+    )
+      pendingRawOpenings.delete(name);
+  };
+  void opening.then(forgetOpening, forgetOpening);
+  return Promise.race([settled, interrupted]).finally(() =>
+    clearTimeout(startTimer),
+  );
+}
+
+export async function openSlateDatabase(
+  name = "slate",
+): Promise<SlateDatabase> {
+  try {
+    return await openSlateDatabaseVersion(name, 5);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== "VersionError")
+      throw error;
+    return openSlateDatabaseVersion(name, 6);
+  }
 }
 
 export async function deleteSlateDatabase(name = "slate"): Promise<void> {

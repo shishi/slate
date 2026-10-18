@@ -23,6 +23,7 @@ import { mediaTypeForPath } from "../../../../shared/media-kind";
 import type { PropertyTypes } from "../../../../shared/property-types";
 import {
   decodeEditableText,
+  decodeTextToUtf8,
   encodeEditableText,
 } from "../../../../shared/text-codec";
 import {
@@ -2552,19 +2553,31 @@ export function createOfflineApi(
       );
     }
     if (draft || pending || textConflict) {
-      const content =
+      const decodedUpload =
+        uploadFormat && pending?.upload
+          ? decodeTextToUtf8(
+              uploadFile?.content ?? pending.upload.content,
+              uploadFormat.encoding,
+            )
+          : undefined;
+      const latestDraft =
         draft && (!pending || draft.updatedAt >= pending.createdAt)
-          ? draft.content
-          : uploadFormat && pending?.upload
-            ? new TextDecoder(uploadFormat.encoding).decode(
-                uploadFile?.content ?? pending.upload.content,
-              )
-            : (pending?.resolvedContent ??
-              pending?.content ??
-              textConflict?.localValue ??
-              "");
+          ? draft
+          : undefined;
+      const content = latestDraft
+        ? latestDraft.content
+        : (decodedUpload?.text ??
+          pending?.resolvedContent ??
+          pending?.content ??
+          textConflict?.localValue ??
+          "");
       const replica = await database.get("replica", path);
-      const cached = await vault.read(path);
+      let baselineValue =
+        decodedUpload?.text ?? pending?.content ?? textConflict?.localValue;
+      if (baselineValue === undefined) {
+        const cached = await vault.read(path);
+        baselineValue = cached ? decoder.decode(cached) : "";
+      }
       return {
         kind: "text" as const,
         content,
@@ -2582,18 +2595,14 @@ export function createOfflineApi(
           textConflict?.baseRevision ??
           replica?.revision ??
           "legacy-draft-base-unknown",
-        baselineValue:
-          (uploadFormat && pending?.upload
-            ? new TextDecoder(uploadFormat.encoding).decode(
-                uploadFile?.content ?? pending.upload.content,
-              )
-            : pending?.content) ??
-          textConflict?.localValue ??
-          (cached ? decoder.decode(cached) : ""),
+        baselineValue,
         ...(pending && !pending.upload
           ? { queuedOperationId: pending.operationId }
           : {}),
-        size: new TextEncoder().encode(content).length,
+        size:
+          !latestDraft && decodedUpload
+            ? decodedUpload.bytes.byteLength
+            : new TextEncoder().encode(content).length,
         ...(replica?.textFormat ?? {
           encoding: "utf-8" as const,
           bom: false,
@@ -5210,7 +5219,10 @@ export function SyncProvider({
       await refreshStaleRecoveries();
       if (!active) return;
       let backgroundSync: Promise<void> | null = null;
-      const synchronize = (sendPending = true): Promise<void> => {
+      const synchronize = (
+        sendPending = true,
+        refreshRemote = true,
+      ): Promise<void> => {
         if (!active) return Promise.reject(new Error("sync_stopped"));
         if (backgroundSync) return backgroundSync;
         setSynchronizing(true);
@@ -5240,6 +5252,10 @@ export function SyncProvider({
           if (!active) return;
           if (sendPending) await engine.synchronize();
           if (!active) return;
+          if (!refreshRemote) {
+            await refreshStaleRecoveries();
+            return;
+          }
           if (engine.state.status === "save_error")
             throw new Error("sync_save_failed");
           await engine.refresh();
@@ -5542,9 +5558,10 @@ export function SyncProvider({
           };
         },
       });
+      const online = navigator.onLine !== false;
       await synchronize(
-        navigator.onLine !== false &&
-          (await staleMutationRecoveries(database)).length === 0,
+        online && (await staleMutationRecoveries(database)).length === 0,
+        online,
       ).catch(() => undefined);
     })(initializationAttempt);
     void initializing.catch((error) => {

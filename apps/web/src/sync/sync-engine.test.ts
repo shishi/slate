@@ -110,6 +110,41 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("keeps already restored pending content usable when storage cannot accept another write", async () => {
+    const { engine, vault, database } = await createEngine({});
+    const pending: SyncOperation[] = [
+      {
+        operationId: "earlier-edit",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "earlier text",
+        createdAt: 1,
+      },
+      {
+        operationId: "latest-edit",
+        path: "note.md",
+        baseRevision: "local-create:earlier-edit:note.md",
+        content: "latest retained text",
+        createdAt: 2,
+      },
+    ];
+    for (const operation of pending)
+      await database.put("pendingOperations", operation);
+    await vault.write("note.md", encoder.encode("latest retained text"));
+    vi.spyOn(vault, "write").mockRejectedValue(
+      new DOMException("quota exceeded", "QuotaExceededError"),
+    );
+
+    await engine.initializeLocal();
+
+    expect(await vault.read("note.md")).toEqual(
+      encoder.encode("latest retained text"),
+    );
+    expect(await database.getAll("pendingOperations")).toEqual(pending);
+    expect(engine.state).toMatchObject({ status: "offline", pendingCount: 2 });
+    await engine.stop();
+  });
+
   test("keeps unrelated local saves available while restoring deleted edits waits for the server", async () => {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<SaveResult>();
