@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, PendingMutationError } from "../../api/client";
 import type {
   OperationResult,
@@ -28,9 +28,90 @@ type TrashPaneProps = {
 };
 
 type PendingAction = "restore_as" | "purge" | null;
+type TrashSortOrder = "name" | "deleted" | "type";
+
+const TRASH_PREFERENCES_KEY = "slate.trash.preferences.v1";
 
 function basename(path: string): string {
   return path.split("/").at(-1) ?? path;
+}
+
+function loadSortOrder(): TrashSortOrder {
+  try {
+    const stored = JSON.parse(
+      localStorage.getItem(TRASH_PREFERENCES_KEY) ?? "null",
+    ) as { sortOrder?: unknown } | null;
+    return stored?.sortOrder === "name" ||
+      stored?.sortOrder === "type" ||
+      stored?.sortOrder === "deleted"
+      ? stored.sortOrder
+      : "deleted";
+  } catch {
+    return "deleted";
+  }
+}
+
+function saveSortOrder(sortOrder: TrashSortOrder): void {
+  try {
+    localStorage.setItem(TRASH_PREFERENCES_KEY, JSON.stringify({ sortOrder }));
+  } catch {
+    // Browser storage may be unavailable; the in-memory preference remains usable.
+  }
+}
+
+function compareNames(
+  left: TrashListResponseItemsItem,
+  right: TrashListResponseItemsItem,
+): number {
+  return basename(left.originalPath ?? left.trashId).localeCompare(
+    basename(right.originalPath ?? right.trashId),
+    "ja",
+    { numeric: true, sensitivity: "base" },
+  );
+}
+
+function sortTrashItems(
+  items: TrashListResponseItemsItem[],
+  sortOrder: TrashSortOrder,
+): TrashListResponseItemsItem[] {
+  return [...items].sort((left, right) => {
+    if (sortOrder === "deleted") {
+      const leftTime = left.trashedAt ? Date.parse(left.trashedAt) : NaN;
+      const rightTime = right.trashedAt ? Date.parse(right.trashedAt) : NaN;
+      const leftHasTime = Number.isFinite(leftTime);
+      const rightHasTime = Number.isFinite(rightTime);
+      if (leftHasTime !== rightHasTime) return leftHasTime ? -1 : 1;
+      if (leftHasTime && rightTime !== leftTime) return rightTime - leftTime;
+      return compareNames(left, right);
+    }
+
+    const leftIsDirectory = left.type === "directory";
+    const rightIsDirectory = right.type === "directory";
+    if (leftIsDirectory !== rightIsDirectory) {
+      return leftIsDirectory ? -1 : 1;
+    }
+    if (leftIsDirectory) return compareNames(left, right);
+
+    if (sortOrder === "type") {
+      const leftName = basename(left.originalPath ?? left.trashId);
+      const rightName = basename(right.originalPath ?? right.trashId);
+      const leftExtension = leftName.includes(".")
+        ? (leftName.split(".").at(-1) ?? "")
+        : "";
+      const rightExtension = rightName.includes(".")
+        ? (rightName.split(".").at(-1) ?? "")
+        : "";
+      const difference = leftExtension.localeCompare(rightExtension, "en", {
+        sensitivity: "base",
+      });
+      if (difference !== 0) return difference;
+    }
+    return compareNames(left, right);
+  });
+}
+
+function formatTrashedAt(value: string): string {
+  return new Date(value).toLocaleString("ja-JP");
 }
 
 function errorCode(error: unknown): string {
@@ -61,6 +142,8 @@ export function TrashPane({
   purgeTrash,
   restoreTrash,
 }: TrashPaneProps) {
+  const [sortOrder, setSortOrder] = useState(loadSortOrder);
+  const sortOrderRef = useRef(sortOrder);
   const [preview, setPreview] = useState<TrashListResponseItemsItem | null>(
     null,
   );
@@ -82,15 +165,16 @@ export function TrashPane({
     setLoading(true);
     try {
       const next = await listTrash();
-      setItems(next.items);
+      const sortedItems = sortTrashItems(next.items, sortOrderRef.current);
+      setItems(sortedItems);
       setPreview(
         (current) =>
-          next.items.find((item) => item.trashId === current?.trashId) ?? null,
+          sortedItems.find((item) => item.trashId === current?.trashId) ?? null,
       );
       setSelectedId((current) =>
-        next.items.some(({ trashId }) => trashId === current)
+        sortedItems.some(({ trashId }) => trashId === current)
           ? current
-          : (next.items[0]?.trashId ?? null),
+          : (sortedItems[0]?.trashId ?? null),
       );
       setError(null);
     } catch {
@@ -172,6 +256,23 @@ export function TrashPane({
     <section aria-label={ja.trash.title} className="trash-pane">
       <div className="trash-toolbar">
         <span>{ja.trash.count(items.length)}</span>
+        <label className="sort-control">
+          <select
+            aria-label={ja.explorer.sort}
+            onChange={(event) => {
+              const next = event.currentTarget.value as TrashSortOrder;
+              sortOrderRef.current = next;
+              setSortOrder(next);
+              saveSortOrder(next);
+              setItems((current) => sortTrashItems(current, next));
+            }}
+            value={sortOrder}
+          >
+            <option value="name">{ja.explorer.name}</option>
+            <option value="deleted">{ja.trash.deletedAt}</option>
+            <option value="type">{ja.media.type}</option>
+          </select>
+        </label>
         <button
           disabled={loading || busy}
           onClick={() => void refresh()}
@@ -213,6 +314,14 @@ export function TrashPane({
               <span>
                 <strong>{basename(item.originalPath ?? item.trashId)}</strong>
                 <small>{item.originalPath ?? ja.trash.unknownPath}</small>
+                {item.trashedAt &&
+                Number.isFinite(Date.parse(item.trashedAt)) ? (
+                  <small>
+                    <time dateTime={item.trashedAt}>
+                      {formatTrashedAt(item.trashedAt)}
+                    </time>
+                  </small>
+                ) : null}
               </span>
             </button>
           ))}

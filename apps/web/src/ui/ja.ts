@@ -817,6 +817,7 @@ export const ja = {
     changed: "ごみ箱の内容が一覧表示後に変わりました。一覧を更新してください。",
     failed: (code: string) => `操作に失敗しました: ${code}`,
     count: (count: number) => `${count}件`,
+    deletedAt: "削除日時",
     refresh: "表示を更新",
     loading: "ごみ箱を読み込み中",
     empty: "ごみ箱は空です",
