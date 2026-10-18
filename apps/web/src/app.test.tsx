@@ -5691,18 +5691,25 @@ describe("App", () => {
     );
     expect(moveEntries).toHaveBeenCalledWith(
       expect.objectContaining({
-        moves: previewMoveEntries.mock.results[0]?.value
-          ? expect.any(Array)
-          : [],
+        moves: [
+          { sourcePath: "note.md", destinationPath: "archive/note.md" },
+          { sourcePath: "notes/day.md", destinationPath: "archive/day.md" },
+        ],
+        confirmationId: "00000000-0000-4000-8000-000000000099",
       }),
     );
+    expect(
+      await screen.findByText(
+        "note.md、notes/day.md を archive へ移動しました。",
+      ),
+    ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "移動を元に戻す" }));
     await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
     expect(undoOperation).toHaveBeenCalledWith(
       expect.objectContaining({
         targetOperationId: moveEntries.mock.calls[0]?.[0].operationId,
       }),
-      expect.any(Array),
+      ["note.md", "archive/note.md", "notes/day.md", "archive/day.md"],
     );
   });
 
@@ -7091,40 +7098,7 @@ describe("App", () => {
     );
   });
 
-  test("moves a multi-selection to Trash after one confirmation", async () => {
-    const trashEntries = vi.fn(createApi().trashEntries);
-    const api = createApi({
-      trashEntries,
-    });
-    render(<App api={api} />);
-    await settleEffects();
-
-    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }), {
-      ctrlKey: true,
-    });
-    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
-      ctrlKey: true,
-    });
-    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
-    fireEvent.click(
-      within(screen.getByRole("menu", { name: "2項目 の操作" })).getByRole(
-        "menuitem",
-        { name: "選択項目をごみ箱へ移動" },
-      ),
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
-    );
-
-    await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
-    expect(trashEntries).toHaveBeenCalledWith(
-      expect.objectContaining({
-        items: [{ path: "note.md" }, { path: "notes/day.md" }],
-      }),
-    );
-  });
-
-  test("offers one Undo for every entry in a completed batch Trash", async () => {
+  test("confirms selected Trash entries before executing and offers one Undo for the batch", async () => {
     const trashEntries = vi.fn(async () => ({
       ...operationResult("completed-batch-trash", "batch_trash", "note.md"),
       trashedEntries: [
@@ -7157,11 +7131,17 @@ describe("App", () => {
         { name: "選択項目をごみ箱へ移動" },
       ),
     );
+    expect(trashEntries).not.toHaveBeenCalled();
     fireEvent.click(
       screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
     );
 
     await waitFor(() => expect(trashEntries).toHaveBeenCalledOnce());
+    expect(trashEntries).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [{ path: "note.md" }, { path: "notes/day.md" }],
+      }),
+    );
     expect(
       await screen.findByText(
         "取り消し対象: 一括ごみ箱 — note.md、notes/day.md",
@@ -7176,7 +7156,7 @@ describe("App", () => {
       expect.objectContaining({
         targetOperationId: "completed-batch-trash",
       }),
-      expect.any(Array),
+      ["note.md", "notes/day.md"],
     );
   });
 
@@ -10314,7 +10294,7 @@ describe("App", () => {
     );
   });
 
-  test("loads link relationships for the active document and opens linked files", async () => {
+  test("opens linked document content and relationships even when scan status is unavailable", async () => {
     const getReferences = vi.fn(async (path: string) => ({
       path,
       status: "complete" as const,
@@ -10330,16 +10310,49 @@ describe("App", () => {
                 occurrences: 1,
               },
             ]
-          : [],
+          : path === "notes/day.md"
+            ? [
+                {
+                  kind: "markdown" as const,
+                  sourcePath: "notes/day.md",
+                  rawTarget: "../note.md",
+                  targetPath: "note.md",
+                  occurrences: 3,
+                },
+              ]
+            : [],
       backlinks: [],
       broken: [],
     }));
-    const readFile = vi.fn(createApi().readFile);
-    render(<App api={createApi({ getReferences, readFile })} />);
+    const readFile = vi.fn(async (path: string) => ({
+      kind: "text" as const,
+      content: path === "note.md" ? "Note source [[day]]" : "Linked day source",
+      revision: `revision:${path}`,
+      size: 30,
+      encoding: "utf-8" as const,
+      bom: false,
+      newline: "lf" as const,
+    }));
+    render(
+      <App
+        api={createApi({
+          getReferences,
+          readFile,
+          getScanStatus: async () => {
+            throw new Error("scanner unavailable");
+          },
+        })}
+      />,
+    );
     await settleEffects();
     fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
     await settleEffects();
 
+    expect(
+      EditorView.findFromDOM(
+        await screen.findByRole("textbox", { name: "本文エディター" }),
+      )?.state.doc.toString(),
+    ).toBe("Note source [[day]]");
     fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
     await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
     fireEvent.click(
@@ -10348,8 +10361,36 @@ describe("App", () => {
 
     await waitFor(() => expect(readFile).toHaveBeenCalledWith("notes/day.md"));
     await waitFor(() =>
+      expect(
+        EditorView.findFromDOM(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        )?.state.doc.toString(),
+      ).toBe("Linked day source"),
+    );
+    expect(
+      screen.getByText("notes/day.md", { selector: "strong.document-path" }),
+    ).toBeVisible();
+    expect(screen.getByRole("tab", { name: "day.md" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await waitFor(() =>
       expect(getReferences).toHaveBeenCalledWith("notes/day.md"),
     );
+    const referencePane = within(
+      screen.getByRole("region", { name: "リンク関係" }),
+    );
+    const linkedReference = await referencePane.findByRole("button", {
+      name: "note.md",
+    });
+    expect(linkedReference).toBeVisible();
+    expect(linkedReference.closest("li")).toHaveTextContent(
+      "Markdown · 3 箇所",
+    );
+    expect(
+      referencePane.getByRole("button", { name: "外向きリンク 1" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "notes/day.md" })).toBeNull();
   });
 
   test("does not replace current link relationships with a late response for the previous document", async () => {
@@ -10491,27 +10532,6 @@ describe("App", () => {
     expect(
       screen.getByText("リンク関係を確認するファイルを開いてください。"),
     ).toBeVisible();
-  });
-
-  test("loads document references even when scan status is unavailable", async () => {
-    const getReferences = vi.fn(createApi().getReferences);
-    render(
-      <App
-        api={createApi({
-          getReferences,
-          getScanStatus: async () => {
-            throw new Error("scanner unavailable");
-          },
-        })}
-      />,
-    );
-    await settleEffects();
-    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
-    await settleEffects();
-
-    fireEvent.click(screen.getByRole("tab", { name: "リンク関係" }));
-
-    await waitFor(() => expect(getReferences).toHaveBeenCalledWith("note.md"));
   });
 
   test("reloads document references once after a manual rescan", async () => {

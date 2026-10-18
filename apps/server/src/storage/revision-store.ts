@@ -26,8 +26,12 @@ export class RevisionStore {
     }
   }
 
-  async captureBytes(bytes: Uint8Array): Promise<string> {
-    const revision = createHash("sha256").update(bytes).digest("hex");
+  async captureBytes(
+    bytes: Uint8Array,
+    expectedRevision?: string,
+  ): Promise<string> {
+    const revision =
+      expectedRevision ?? createHash("sha256").update(bytes).digest("hex");
     await this.captureStream(
       revision,
       new ReadableStream<Uint8Array>({

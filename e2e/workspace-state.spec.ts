@@ -1,210 +1,37 @@
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { exerciseTouchTabClose, touchTabCloseCases } from "./touch-tab-close";
 
-for (const pinned of [false, true]) {
-  for (const action of [
-    { name: "閉じる", remaining: ["a", "b", "d", "e"] },
-    { name: "他のタブを閉じる", remaining: ["c"] },
-    { name: "右側のタブを閉じる", remaining: ["a", "b", "c"] },
-    { name: "左側のタブを閉じる", remaining: ["c", "d", "e"] },
-    { name: "すべてのタブを閉じる", remaining: [] },
-  ]) {
-    test(`mobile touch tab results: ${action.name}, pinned=${pinned}`, async ({
+for (const scenario of touchTabCloseCases) {
+  test(`mobile touch tab results: ${scenario.name}, pinned=${scenario.pinned}`, async ({
+    page,
+    hasTouch,
+    browserName,
+  }) => {
+    test.skip(!hasTouch, "Requires touch input");
+    await exerciseTouchTabClose(
       page,
-      hasTouch,
-    }) => {
-      test.skip(!hasTouch, "Requires touch input");
-      const compact = (page.viewportSize()?.width ?? 0) <= 800;
-      const names = ["a", "b", "c", "d", "e"];
-      const prefix = `tabs-${crypto.randomUUID().slice(0, 8)}`;
-      const path = (name: string) => `${prefix}-${name}.md`;
-      for (const name of names) {
-        const response = await page.request.post(
-          "/api/v1/operations/create-file",
-          {
-            data: {
-              operationId: crypto.randomUUID(),
-              actor: "e2e",
-              client: "playwright",
-              path: path(name),
-              content: `Initial ${name}`,
-            },
-          },
-        );
-        expect(response.ok()).toBe(true);
-      }
-      await page.goto("/");
-      if (compact)
-        await expect(
-          page.getByRole("button", {
-            name: "ファイル一覧を開く",
-            exact: true,
-          }),
-        ).toBeVisible();
-      const open = async (name: string) => {
-        const explorer = page.getByRole("button", {
-          name: "ファイル一覧を開く",
-          exact: true,
-        });
-        if (
-          (await explorer.isVisible()) &&
-          !(
-            await page.locator(".explorer-panel").getAttribute("class")
-          )?.includes("drawer-open")
-        )
-          await explorer.tap();
-        await page
-          .getByRole("treeitem", { name: path(name), exact: true })
-          .tap();
-        await expect(page.locator(".editor-toolbar strong")).toHaveText(
-          path(name),
-        );
-        await expect(
-          page.getByRole("textbox", { name: "本文エディター" }),
-        ).toContainText(`Initial ${name}`);
-      };
-      for (const name of names) await open(name);
-      const menu = page.getByRole("button", {
-        name: "タブの操作",
-        exact: true,
-      });
-      if (pinned) {
-        await open("b");
-        await menu.tap();
-        await page.getByRole("menuitem", { name: "固定", exact: true }).tap();
-      }
-      await open("c");
-      const editor = page.getByRole("textbox", { name: "本文エディター" });
-      await editor.tap();
-      await editor.fill("Touch edit survives closing");
-      await menu.tap();
-      await expect(page.getByRole("menu")).toContainText(path("c"));
-      const start = performance.now();
-      await page
-        .getByRole("menuitem", { name: action.name, exact: true })
-        .tap();
-      const remaining = names.filter(
-        (name) => action.remaining.includes(name) || (pinned && name === "b"),
-      );
-      const selector = page.getByRole("combobox", {
-        name: "開いているファイル",
-        exact: true,
-      });
-      const expected = remaining.map(
-        (name) => `${path(name)}${pinned && name === "b" ? " — 📌" : ""}`,
-      );
-      const tabs = page.getByRole("tablist", { name: "開いているファイル" });
-      if (remaining.length && compact) {
-        await expect(selector).toBeVisible({ timeout: 2000 });
-        await expect(
-          selector.locator('optgroup[label="開いているファイル"] option'),
-        ).toHaveText(expected, { timeout: 2000 });
-        const closed = names.filter((name) => !remaining.includes(name));
-        await expect(
-          selector.locator('optgroup[label="最近閉じたファイル"] option'),
-        ).toHaveText(
-          ["c", "e", "d", "b", "a"]
-            .filter((name) => closed.includes(name))
-            .map(path),
-        );
-      } else if (remaining.length) {
-        await expect(tabs).toBeVisible();
-        await expect(tabs.getByRole("tab")).toHaveText(remaining.map(path), {
-          timeout: 2000,
-        });
-      } else if (compact) {
-        await expect(selector).toBeVisible({ timeout: 2000 });
-        await expect(selector).toHaveValue("");
-        await expect(
-          selector.locator('optgroup[label="開いているファイル"]'),
-        ).toHaveCount(0);
-        await expect(menu).toBeDisabled();
-        await expect(editor).toHaveCount(0);
-      } else {
-        await expect(page.locator(".workspace-tabs")).toHaveCount(0, {
-          timeout: 2000,
-        });
-        await expect(editor).toHaveCount(0);
-      }
-      expect(performance.now() - start).toBeLessThan(2000);
-      await page.reload();
-      await expect(
-        page.getByRole("treeitem", { name: path("a"), exact: true }),
-      ).toBeAttached();
-      if (remaining.length && compact) {
-        await expect(
-          selector.locator('optgroup[label="開いているファイル"] option'),
-        ).toHaveText(expected);
-      } else if (remaining.length) {
-        await expect(tabs.getByRole("tab")).toHaveText(remaining.map(path));
-      } else if (compact) {
-        await expect(selector).toBeVisible();
-        await expect(selector).toHaveValue("");
-        await expect(menu).toBeDisabled();
-      } else {
-        await expect(page.locator(".workspace-tabs")).toHaveCount(0);
-      }
-      await expect
-        .poll(
-          async () =>
-            (
-              await (
-                await page.request.get(
-                  `/api/v1/files?path=${encodeURIComponent(path("c"))}`,
-                )
-              ).json()
-            ).content,
-        )
-        .toContain("Touch edit survives closing");
-      if (compact) {
-        const closed = names.find((name) => !remaining.includes(name));
-        if (!closed) throw new Error("Fixture must include a closed tab");
-        await selector.selectOption(path(closed));
-        await expect(selector).toHaveValue(path(closed));
-        await expect(page.locator(".editor-toolbar strong")).toHaveText(
-          path(closed),
-        );
-        const reopened = [...remaining, closed].map(
-          (name) => `${path(name)}${pinned && name === "b" ? " — 📌" : ""}`,
-        );
-        await expect(
-          selector.locator('optgroup[label="開いているファイル"] option'),
-        ).toHaveText(reopened);
-        await expect(
-          selector.locator(
-            `optgroup[label="最近閉じたファイル"] option[value="${path(closed)}"]`,
-          ),
-        ).toHaveCount(0);
-        await page.reload();
-        await expect(
-          selector.locator('optgroup[label="開いているファイル"] option'),
-        ).toHaveText(reopened);
-      }
-      const explorer = page.getByRole("button", {
-        name: "ファイル一覧を開く",
-        exact: true,
-      });
-      if (
-        (await explorer.isVisible()) &&
-        !(
-          await page.locator(".explorer-panel").getAttribute("class")
-        )?.includes("drawer-open")
-      )
-        await explorer.tap();
-      await page.getByRole("treeitem", { name: path("c"), exact: true }).tap();
-      await expect(editor).toContainText("Touch edit survives closing");
-    });
-  }
+      scenario,
+      async (text) => {
+        await page.keyboard.press("ControlOrMeta+End");
+        await page.keyboard.insertText(text);
+      },
+      undefined,
+      browserName === "webkit",
+    );
+  });
 }
 
 test("closes tab groups and toggles locks through the desktop tab menu", async ({
   page,
 }) => {
   const paths = [
-    "tabs-a.md",
-    "tabs-b.md",
-    "tabs-c.md",
-    "tabs-d.md",
-    "tabs-e.md",
+    "tabs-a.html",
+    "tabs-b.html",
+    "tabs-c.html",
+    "tabs-d.html",
+    "tabs-e.html",
   ];
   for (const path of paths) {
     const created = await page.request.post("/api/v1/operations/create-file", {
@@ -228,7 +55,7 @@ test("closes tab groups and toggles locks through the desktop tab menu", async (
   const tabs = page
     .getByRole("tablist", { name: "開いているファイル" })
     .getByRole("tab");
-  const pinned = page.getByRole("tab", { name: "tabs-b.md", exact: true });
+  const pinned = page.getByRole("tab", { name: "tabs-b.html", exact: true });
   await pinned.focus();
   await pinned.press("Shift+F10");
   await page.getByRole("menuitem", { name: "固定", exact: true }).click();
@@ -237,10 +64,10 @@ test("closes tab groups and toggles locks through the desktop tab menu", async (
   ).toHaveText("");
   await page.getByRole("img", { name: "固定中", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "tabs-b.md を閉じる" }),
+    page.getByRole("button", { name: "tabs-b.html を閉じる" }),
   ).toBeDisabled();
   await page
-    .getByRole("tab", { name: "tabs-c.md", exact: true })
+    .getByRole("tab", { name: "tabs-c.html", exact: true })
     .click({ button: "right" });
   await page.getByRole("menuitem", { name: "右側のタブを閉じる" }).click();
   await expect(tabs).toHaveText(paths.slice(0, 3));
@@ -251,18 +78,34 @@ test("closes tab groups and toggles locks through the desktop tab menu", async (
     ).toHaveAttribute("aria-selected", "true");
   }
   await page
-    .getByRole("tab", { name: "tabs-c.md", exact: true })
+    .getByRole("tab", { name: "tabs-c.html", exact: true })
     .click({ button: "right" });
   await page.getByRole("menuitem", { name: "左側のタブを閉じる" }).click();
   await expect(tabs).toHaveText(paths.slice(1));
   await page
-    .getByRole("tab", { name: "tabs-d.md", exact: true })
+    .getByRole("tab", { name: "tabs-d.html", exact: true })
     .click({ button: "right" });
   await page.getByRole("menuitem", { name: "他のタブを閉じる" }).click();
-  await expect(tabs).toHaveText(["tabs-b.md", "tabs-d.md"]);
+  await expect(tabs).toHaveText(["tabs-b.html", "tabs-d.html"]);
+  await expect
+    .poll(() =>
+      page.evaluate(() => Boolean(navigator.serviceWorker?.controller)),
+    )
+    .toBe(true);
+  await page.getByRole("button", { name: "編集", exact: true }).click();
+  await page.context().setOffline(true);
+  expect(await page.evaluate(() => navigator.onLine)).toBe(false);
   await page
     .getByRole("textbox", { name: "本文エディター" })
     .fill("draft survives closing");
+  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  const readSavedDraft = async () =>
+    (await (await page.request.get("/api/v1/files?path=tabs-d.html")).json())
+      .content;
+  expect(await readSavedDraft()).toBe("initial");
+  expect(await readFile(resolve("data/e2e-vault/tabs-d.html"), "utf8")).toBe(
+    "initial",
+  );
   await page
     .getByRole("button", { name: "コマンドパレット", exact: true })
     .click();
@@ -272,18 +115,11 @@ test("closes tab groups and toggles locks through the desktop tab menu", async (
   });
   await palette.getByRole("combobox").fill("すべてのタブを閉じる");
   await palette.getByRole("option", { name: /すべてのタブを閉じる/ }).click();
-  await expect(tabs).toHaveText(["tabs-b.md"]);
-  await expect
-    .poll(
-      async () =>
-        (await (await page.request.get("/api/v1/files?path=tabs-d.md")).json())
-          .content,
-    )
-    .toContain("draft survives closing");
+  await expect(tabs).toHaveText(["tabs-b.html"]);
   await page.reload();
-  await expect(tabs).toHaveText(["tabs-b.md"]);
+  await expect(tabs).toHaveText(["tabs-b.html"]);
   await expect(
-    page.getByRole("button", { name: "tabs-b.md を閉じる" }),
+    page.getByRole("button", { name: "tabs-b.html を閉じる" }),
   ).toBeDisabled();
   await page.setViewportSize({ width: 390, height: 844 });
   const trigger = page.getByRole("button", { name: "タブの操作", exact: true });
@@ -306,6 +142,39 @@ test("closes tab groups and toggles locks through the desktop tab menu", async (
   await expect(
     page.getByRole("textbox", { name: "本文エディター" }),
   ).toHaveCount(0);
+  const recent = page.getByRole("combobox", {
+    name: "開いているファイル",
+    exact: true,
+  });
+  await recent.selectOption("tabs-d.html");
+  await expect(
+    recent.locator('optgroup[label="開いているファイル"] option'),
+  ).toHaveText(["tabs-d.html"]);
+  await expect(
+    recent.locator(
+      'optgroup[label="最近閉じたファイル"] option[value="tabs-d.html"]',
+    ),
+  ).toHaveCount(0);
+  if (
+    !(await page.getByRole("textbox", { name: "本文エディター" }).isVisible())
+  )
+    await page.getByRole("button", { name: "編集", exact: true }).click();
+  await expect(
+    page.getByRole("textbox", { name: "本文エディター" }),
+  ).toHaveText("draft survives closing");
+  await page.reload();
+  await expect(
+    recent.locator('optgroup[label="開いているファイル"] option'),
+  ).toHaveText(["tabs-d.html"]);
+  await expect(
+    page.getByRole("textbox", { name: "本文エディター" }),
+  ).toHaveText("draft survives closing");
+  expect(await readSavedDraft()).toBe("initial");
+  await page.context().setOffline(false);
+  await expect.poll(readSavedDraft).toBe("draft survives closing");
+  await expect
+    .poll(() => readFile(resolve("data/e2e-vault/tabs-d.html"), "utf8"))
+    .toBe("draft survives closing");
 });
 
 test("coordinates editing ownership and handoff between same-origin tabs", async ({

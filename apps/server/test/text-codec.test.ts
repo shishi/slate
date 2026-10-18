@@ -15,16 +15,16 @@ const utf16Be = new Uint8Array([
 
 describe("editable text codec", () => {
   test.each([
-    ["utf-8", utf8, "utf-8", false, "lf"],
-    ["utf-8 BOM", utf8Bom, "utf-8", true, "crlf"],
-    ["utf-16LE BOM", utf16Le, "utf-16le", true, "lf"],
-    ["utf-16BE BOM", utf16Be, "utf-16be", true, "crlf"],
+    ["utf-8", utf8, "utf-8", false, "lf", "hi\n"],
+    ["utf-8 BOM", utf8Bom, "utf-8", true, "crlf", "hi\r\n"],
+    ["utf-16LE BOM", utf16Le, "utf-16le", true, "lf", "hi\n"],
+    ["utf-16BE BOM", utf16Be, "utf-16be", true, "crlf", "hi\r\n"],
   ] as const)(
     "decodes and round-trips %s bytes",
-    (_name, bytes, encoding, bom, newline) => {
+    (_name, bytes, encoding, bom, newline, text) => {
       const decoded = decodeEditableText(bytes);
 
-      expect(decoded).toMatchObject({ editable: true, encoding, bom, newline });
+      expect(decoded).toEqual({ editable: true, text, encoding, bom, newline });
       if (!decoded.editable) throw new Error("fixture should be editable");
       expect(encodeEditableText(decoded.text, decoded)).toEqual(bytes);
     },

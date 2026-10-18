@@ -24,8 +24,22 @@ const proxy = Bun.serve({
   port: 8787,
   maxRequestBodySize: Infinity,
   async fetch(request) {
-    if (await Bun.file(outageMarker).exists()) {
-      return new Response("E2E backend unavailable", { status: 503 });
+    let outageMode: string | undefined;
+    try {
+      outageMode = (await Bun.file(outageMarker).text()).trim();
+    } catch (error) {
+      if (
+        !error ||
+        typeof error !== "object" ||
+        !("code" in error) ||
+        error.code !== "ENOENT"
+      )
+        throw error;
+    }
+    if (outageMode !== undefined) {
+      return outageMode === "network"
+        ? Response.error()
+        : new Response("E2E backend unavailable", { status: 503 });
     }
     const url = new URL(request.url);
     url.port = "8788";

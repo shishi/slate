@@ -19,6 +19,7 @@ import {
   deleteSlateDatabase,
   openSlateDatabase,
   type SlateDatabase,
+  upgradeSlateDatabase,
 } from "../storage/database";
 import { DraftQueue, type DraftSnapshot } from "../storage/draft-queue";
 import type { LocalVault } from "../storage/local-vault";
@@ -126,6 +127,66 @@ afterEach(async () => {
 });
 
 describe("createOfflineApi", () => {
+  test.each(["ArrayBuffer", "SharedArrayBuffer", "ResizableArrayBuffer"])(
+    "snapshots only the uploaded subarray from %s before the caller changes it",
+    async (kind) => {
+      const backing = new Uint8Array(
+        kind === "SharedArrayBuffer"
+          ? new SharedArrayBuffer(7)
+          : kind === "ResizableArrayBuffer"
+            ? Reflect.construct(ArrayBuffer, [7, { maxByteLength: 14 }])
+            : new ArrayBuffer(7),
+      );
+      if (kind === "ResizableArrayBuffer")
+        expect("resizable" in backing.buffer && backing.buffer.resizable).toBe(
+          true,
+        );
+      backing.set([99, 0, 128, 255, 13, 10, 88]);
+      const content = backing.subarray(1, 6);
+      let received: Uint8Array | undefined;
+      const remote = {
+        uploadFiles: async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => {
+          backing.fill(42);
+          received = new Uint8Array(await request.files[0].arrayBuffer());
+          return {
+            operationId: request.operationId,
+            kind: "batch_upload",
+            path: "raw.bin",
+            replayed: false,
+            warnings: [],
+            uploadedEntries: [{ path: "raw.bin", revision: "uploaded" }],
+          };
+        },
+      } as unknown as BrowserApi;
+      const transport = new BrowserSyncTransport(remote);
+      await expect(
+        transport.save({
+          operationId: "upload-snapshot",
+          path: "raw.bin",
+          baseRevision: "local-upload:upload-snapshot",
+          content: "",
+          createdAt: 1,
+          upload: {
+            actor: "user",
+            client: "slate-web",
+            content,
+            mediaType: "application/octet-stream",
+            files: [
+              {
+                path: "raw.bin",
+                content,
+                mediaType: "application/octet-stream",
+              },
+            ],
+          },
+        }),
+      ).resolves.toMatchObject({ status: "saved" });
+      expect(received).toEqual(new Uint8Array([0, 128, 255, 13, 10]));
+    },
+  );
+
   test.each(["single", "batch"])(
     "keeps cached work available after a confirmed %s Move while reference reads wait",
     async (mode) => {
@@ -5747,6 +5808,7 @@ describe("createOfflineApi", () => {
 
   test("copies, trashes and moves a cached file larger than 50 MiB through restart and reconnect", async () => {
     vi.stubGlobal("navigator", { onLine: false });
+    await upgradeSlateDatabase(databaseName);
     database = await openSlateDatabase(databaseName);
     await database.put("settings", { key: "autoUpdateLinks", value: false });
     const vault = new MemoryVault();
@@ -10778,6 +10840,88 @@ describe("createOfflineApi", () => {
     expect(await database.getAll("replica")).toHaveLength(1);
     expect(new TextDecoder().decode(await vault.read("cached.md"))).toBe(
       "cached value",
+    );
+  });
+
+  test("waits for a local mutation before falling back from a failed remote file read", async () => {
+    database = await openSlateDatabase(databaseName);
+    const localDatabase = database;
+    const vault = new MemoryVault();
+    const gates = new TestMutationGateCoordinator();
+    const remoteStarted = deferred<void>();
+    const remoteFailed = deferred<void>();
+    const mutationStarted = deferred<void>();
+    const releaseMutation = deferred<void>();
+    const cachedRead = deferred<void>();
+    const remote = {
+      readFile: async () => {
+        remoteStarted.resolve();
+        await remoteFailed.promise;
+        throw new NetworkError(new TypeError("offline"));
+      },
+    } as unknown as BrowserApi;
+    await database.put("replica", {
+      path: "cached.md",
+      kind: "text",
+      revision: "cached-revision",
+      size: 12,
+      synced: true,
+      lastAccessed: 1,
+      onlineOnly: false,
+      entryType: "file",
+    });
+    await vault.write("cached.md", new TextEncoder().encode("cached value"));
+    const gate = gates.client();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      mutationGate: gate,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database, mutationGate: gate }),
+      gate,
+    );
+    const reading = api.readFile("cached.md");
+    await remoteStarted.promise;
+    const latest = {
+      operationId: "latest-local",
+      path: "cached.md",
+      baseRevision: "cached-revision",
+      content: "latest retained text",
+      createdAt: 2,
+    };
+    const writing = gates.client().runExclusive(async () => {
+      mutationStarted.resolve();
+      await releaseMutation.promise;
+      await localDatabase.put("pendingOperations", latest);
+      await vault.write(latest.path, new TextEncoder().encode(latest.content));
+    });
+    await mutationStarted.promise;
+    const read = vault.read.bind(vault);
+    vi.spyOn(vault, "read").mockImplementation(async (path) => {
+      const value = await read(path);
+      cachedRead.resolve();
+      return value;
+    });
+    try {
+      remoteFailed.resolve();
+      await Promise.race([gates.waitForQueued(1), cachedRead.promise]);
+    } finally {
+      releaseMutation.resolve();
+    }
+    await writing;
+    await expect(reading).resolves.toMatchObject({
+      content: latest.content,
+      revision: latest.baseRevision,
+      queuedOperationId: latest.operationId,
+    });
+    expect(await database.get("pendingOperations", latest.operationId)).toEqual(
+      latest,
     );
   });
 

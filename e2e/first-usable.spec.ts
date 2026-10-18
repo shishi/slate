@@ -273,9 +273,7 @@ test("completes the first usable Vault journey", async ({
   await expect(
     page.getByText("copy.md", { exact: true }).first(),
   ).toBeVisible();
-  await page
-    .getByRole("option", { name: "copy.md copy.md", exact: true })
-    .click();
+  await page.getByRole("option", { name: /^copy\.md copy\.md(?: |$)/ }).click();
   await page
     .getByRole("dialog", { name: "ごみ箱の内容" })
     .getByRole("button", { name: "閉じる", exact: true })
@@ -296,9 +294,7 @@ test("completes the first usable Vault journey", async ({
     .click();
   await page.getByRole("button", { name: "ごみ箱へ移動する" }).click();
   await page.getByRole("button", { name: "ごみ箱を開く" }).click();
-  await page
-    .getByRole("option", { name: "copy.md copy.md", exact: true })
-    .click();
+  await page.getByRole("option", { name: /^copy\.md copy\.md(?: |$)/ }).click();
   await page
     .getByRole("dialog", { name: "ごみ箱の内容" })
     .getByRole("button", { name: "閉じる", exact: true })
@@ -306,7 +302,7 @@ test("completes the first usable Vault journey", async ({
   await page.getByRole("button", { name: "完全に削除" }).click();
   await page.getByRole("button", { name: "完全削除を実行" }).click();
   await expect(
-    page.getByRole("option", { name: "copy.md copy.md", exact: true }),
+    page.getByRole("option", { name: /^copy\.md copy\.md(?: |$)/ }),
   ).toHaveCount(0);
   await expect
     .poll(async () => (await readdir(resolve(stateRoot, "trash"))).sort())

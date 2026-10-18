@@ -14,7 +14,11 @@ export function operationId(): string {
 }
 
 export async function sha256Digest(content: Uint8Array): Promise<string> {
-  const digestSource = Uint8Array.from(content);
+  const digestSource =
+    content.buffer instanceof ArrayBuffer &&
+    !("resizable" in content.buffer && content.buffer.resizable)
+      ? new Uint8Array(content.buffer, content.byteOffset, content.byteLength)
+      : Uint8Array.from(content);
   const digest = globalThis.crypto.subtle
     ? new Uint8Array(
         await globalThis.crypto.subtle.digest("SHA-256", digestSource),

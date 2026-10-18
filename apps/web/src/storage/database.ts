@@ -4,6 +4,7 @@ import {
   type IDBPDatabase,
   type IDBPTransaction,
   openDB,
+  type StoreNames,
 } from "idb";
 import type { TextFormat } from "../../../../shared/text-codec";
 import type {
@@ -378,6 +379,7 @@ export interface SlateDatabaseSchema extends DBSchema {
   pendingOperations: {
     key: string;
     value: PendingOperationRecord;
+    indexes: { trashActor: string };
   };
   conflicts: {
     key: string;
@@ -412,50 +414,93 @@ const pendingRawOpenings = new Map<string, Set<Promise<SlateDatabase>>>();
 function openSlateDatabaseVersion(
   name: string,
   version: 5 | 6,
+  options: { signal?: AbortSignal; migrate?: boolean } = {},
 ): Promise<SlateDatabase> {
+  const { signal } = options;
+  if (signal?.aborted) return Promise.reject(signal.reason);
   if (pendingRawOpenings.get(name)?.size)
     return Promise.reject(new DatabaseUpgradeBlockedError());
   let cancelled = false;
-  let cancellation: Error | undefined;
-  let startTimer: ReturnType<typeof setTimeout> | undefined;
-  let rejectInterrupted!: (error: Error) => void;
+  let rawSettled = false;
+  let cancellation: unknown;
+  let upgradeFailure: unknown;
+  let upgradeTransaction:
+    | IDBPTransaction<
+        SlateDatabaseSchema,
+        StoreNames<SlateDatabaseSchema>[],
+        "versionchange"
+      >
+    | undefined;
+  let rejectInterrupted!: (error: unknown) => void;
   const interrupted = new Promise<never>((_resolve, reject) => {
     rejectInterrupted = reject;
   });
-  const interrupt = (reason: Error) => {
-    clearTimeout(startTimer);
-    cancelled = true;
-    cancellation = reason;
+  let startTimer: ReturnType<typeof setTimeout> | undefined;
+  const rememberOpening = () => {
     const pending = pendingRawOpenings.get(name) ?? new Set();
     pending.add(opening);
     pendingRawOpenings.set(name, pending);
-    rejectInterrupted(reason);
   };
+  const interrupt = (reason: unknown) => {
+    if (rawSettled) return;
+    clearTimeout(startTimer);
+    cancelled = true;
+    cancellation = reason;
+    rememberOpening();
+    if (!upgradeTransaction) rejectInterrupted(cancellation);
+    else {
+      try {
+        upgradeTransaction.abort();
+      } catch (error) {
+        if (
+          !(error instanceof DOMException) ||
+          error.name !== "InvalidStateError"
+        )
+          upgradeFailure = error;
+      }
+    }
+  };
+  const cancel = () => interrupt(signal?.reason);
   const opening = openDB<SlateDatabaseSchema>(name, version, {
     upgrade(database, oldVersion, _newVersion, transaction) {
       clearTimeout(startTimer);
-      if (cancelled || version === 6) {
-        // A compatible open must not upgrade storage recreated after the v5 attempt.
-        void transaction.done.catch(() => undefined);
+      upgradeTransaction = transaction;
+      void transaction.done.catch(() => undefined);
+      if (cancelled || signal?.aborted) {
         transaction.abort();
         return;
       }
-      if (oldVersion < 1) {
-        database.createObjectStore("drafts", { keyPath: "path" });
+      if (version === 6 && !options.migrate) {
+        // A compatible open must not upgrade storage recreated after the v5 attempt.
+        transaction.abort();
+        return;
       }
-      if (oldVersion < 2) {
-        database.createObjectStore("replica", { keyPath: "path" });
-        database.createObjectStore("pendingOperations", {
-          keyPath: "operationId",
-        });
-        database.createObjectStore("conflicts", { keyPath: "operationId" });
-        database.createObjectStore("settings", { keyPath: "key" });
-      }
-      if (oldVersion < 3) {
-        database.createObjectStore("moveIntents", { keyPath: "operationId" });
-      }
-      if (oldVersion < 4) {
-        database.createObjectStore("undoIntents", { keyPath: "operationId" });
+      try {
+        if (oldVersion < 1) {
+          database.createObjectStore("drafts", { keyPath: "path" });
+        }
+        if (oldVersion < 2) {
+          database.createObjectStore("replica", { keyPath: "path" });
+          database.createObjectStore("pendingOperations", {
+            keyPath: "operationId",
+          });
+          database.createObjectStore("conflicts", { keyPath: "operationId" });
+          database.createObjectStore("settings", { keyPath: "key" });
+        }
+        if (oldVersion < 3) {
+          database.createObjectStore("moveIntents", { keyPath: "operationId" });
+        }
+        if (oldVersion < 4) {
+          database.createObjectStore("undoIntents", { keyPath: "operationId" });
+        }
+        if (version === 6 && oldVersion < 6) {
+          transaction
+            .objectStore("pendingOperations")
+            .createIndex("trashActor", "trash.actor", { unique: false });
+        }
+      } catch (error) {
+        upgradeFailure = error;
+        transaction.abort();
       }
     },
     blocked() {
@@ -469,6 +514,8 @@ function openSlateDatabaseVersion(
     () => interrupt(new Error("database_open_start_timeout")),
     DATABASE_OPEN_START_TIMEOUT_MS,
   );
+  signal?.addEventListener("abort", cancel, { once: true });
+  if (signal?.aborted) cancel();
   const settled = opening.then(
     (database) => {
       clearTimeout(startTimer);
@@ -478,12 +525,16 @@ function openSlateDatabaseVersion(
       }
       return database;
     },
-    (error) => {
+    async (error) => {
       clearTimeout(startTimer);
-      throw cancellation ?? error;
+      await upgradeTransaction?.done.catch(() => undefined);
+      throw (
+        cancellation ?? upgradeFailure ?? upgradeTransaction?.error ?? error
+      );
     },
   );
   const forgetOpening = () => {
+    rawSettled = true;
     const pending = pendingRawOpenings.get(name);
     if (
       pending?.delete(opening) &&
@@ -493,9 +544,10 @@ function openSlateDatabaseVersion(
       pendingRawOpenings.delete(name);
   };
   void opening.then(forgetOpening, forgetOpening);
-  return Promise.race([settled, interrupted]).finally(() =>
-    clearTimeout(startTimer),
-  );
+  return Promise.race([settled, interrupted]).finally(() => {
+    clearTimeout(startTimer);
+    signal?.removeEventListener("abort", cancel);
+  });
 }
 
 export async function openSlateDatabase(
@@ -508,6 +560,33 @@ export async function openSlateDatabase(
       throw error;
     return openSlateDatabaseVersion(name, 6);
   }
+}
+
+// The caller holds the exclusive local-data session lock until this settles.
+export async function upgradeSlateDatabase(
+  name = "slate",
+  signal?: AbortSignal,
+): Promise<void> {
+  const database = await openSlateDatabaseVersion(name, 6, {
+    migrate: true,
+    signal,
+  });
+  database.close();
+}
+
+export async function readPendingTrashOperations(
+  database: SlateDatabase,
+): Promise<LocalPendingOperationRecord[]> {
+  const transaction = database.transaction("pendingOperations", "readonly");
+  const store = transaction.store;
+  const operations = await (store.indexNames.contains("trashActor")
+    ? store.index("trashActor").getAll()
+    : store.getAll());
+  await transaction.done;
+  return operations.filter(
+    (operation): operation is LocalPendingOperationRecord =>
+      Boolean(operation.trash),
+  );
 }
 
 export async function deleteSlateDatabase(name = "slate"): Promise<void> {

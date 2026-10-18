@@ -67,10 +67,13 @@ import {
   moveIntentMoves,
   openSlateDatabase,
   type PendingMutationClaim,
+  type PendingOperationRecord,
   type ReplicaRecord,
+  readPendingTrashOperations,
   type SettingRecord,
   type SlateDatabase,
   type UndoIntentRecord,
+  upgradeSlateDatabase,
 } from "../storage/database";
 import {
   DraftQueue,
@@ -162,6 +165,8 @@ const encoder = new TextEncoder();
 const MAX_AUTOMATIC_SYNCHRONIZATION_PASSES = 2;
 const LOCAL_SESSION_LOCK = "slate-local-data-session";
 const LOCAL_ERASURE_KEY = "slate.local-data-erasure";
+const prepareDefaultDatabase = (signal: AbortSignal) =>
+  upgradeSlateDatabase("slate", signal);
 
 async function acquireLocalSession(): Promise<() => Promise<void>> {
   if (!navigator.locks) return async () => {};
@@ -974,7 +979,19 @@ export class BrowserSyncTransport implements SyncTransport {
                   files: operation.upload.files.map(
                     (file) =>
                       new File(
-                        [Uint8Array.from(file.content).buffer],
+                        [
+                          file.content.buffer instanceof ArrayBuffer &&
+                          !(
+                            "resizable" in file.content.buffer &&
+                            file.content.buffer.resizable
+                          )
+                            ? new Uint8Array(
+                                file.content.buffer,
+                                file.content.byteOffset,
+                                file.content.byteLength,
+                              )
+                            : Uint8Array.from(file.content),
+                        ],
                         file.path.split("/").at(-1) ?? "",
                         { type: file.mediaType },
                       ),
@@ -2466,9 +2483,13 @@ export function createOfflineApi(
   const readDurableEditingFile = async (
     path: string,
     observeEditing = true,
+    pendingSnapshot?: readonly PendingOperationRecord[],
   ) => {
     const draft = await database.get("drafts", path);
-    const pending = (await database.getAll("pendingOperations"))
+    // A supplied snapshot stays within the caller's current mutation-gate scope.
+    const pending = (
+      pendingSnapshot ?? (await database.getAll("pendingOperations"))
+    )
       .filter(
         (operation): operation is LocalPendingOperationRecord =>
           !operation.upload?.request && !operation.serverRequest,
@@ -2635,7 +2656,8 @@ export function createOfflineApi(
   const readCachedFile = async (
     path: string,
   ): ReturnType<BrowserApi["readFile"]> => {
-    const durable = await readDurableEditingFile(path, false);
+    const pendingSnapshot = await database.getAll("pendingOperations");
+    const durable = await readDurableEditingFile(path, false, pendingSnapshot);
     if (durable) return durable;
     const moved = await offlineMoves.readFile(path);
     if (moved) return moved;
@@ -2660,7 +2682,7 @@ export function createOfflineApi(
         mediaType: replica.mediaType ?? "application/octet-stream",
       };
     const value = decoder.decode(content);
-    const pending = (await database.getAll("pendingOperations"))
+    const pending = pendingSnapshot
       .filter(
         (operation): operation is LocalPendingOperationRecord =>
           !operation.upload?.request && !operation.serverRequest,
@@ -3264,7 +3286,7 @@ export function createOfflineApi(
     tree: VaultTreeResponse,
   ): Promise<VaultTreeResponse> => {
     const paths = new Set(
-      (await database.getAll("pendingOperations")).flatMap(
+      (await readPendingTrashOperations(database)).flatMap(
         (operation) => operation.trash?.items.map((item) => item.path) ?? [],
       ),
     );
@@ -4363,7 +4385,7 @@ export function createOfflineApi(
           (file) => cacheFile(database, vault, path, file),
         );
       } catch {
-        return readCachedFile(path);
+        return mutationGate.runExclusive(() => readCachedFile(path));
       }
     },
     getReferences: async (path) => {
@@ -5009,10 +5031,14 @@ export function SyncProvider({
   api,
   children,
   openDatabase = openSlateDatabase,
+  prepareDatabase = openDatabase === openSlateDatabase
+    ? prepareDefaultDatabase
+    : undefined,
 }: {
   api: BrowserApi;
   children: ReactNode;
   openDatabase?: typeof openSlateDatabase;
+  prepareDatabase?: (signal: AbortSignal) => Promise<void>;
 }) {
   const [services, setServices] = useState<SyncServices | null>(null);
   const [syncState, setSyncState] = useState<SyncState | null>(null);
@@ -5146,6 +5172,26 @@ export function SyncProvider({
     closeSession.current = close;
     setInitializationError(null);
     const initializing = (async (_attempt: number) => {
+      if (navigator.locks && prepareDatabase) {
+        await navigator.locks.request(
+          LOCAL_SESSION_LOCK,
+          { mode: "exclusive", ifAvailable: true },
+          async (lock) => {
+            if (!lock || !active || localStorage.getItem(LOCAL_ERASURE_KEY))
+              return;
+            try {
+              await prepareDatabase(recoveryController.signal);
+            } catch (error) {
+              if (
+                !(error instanceof DOMException) ||
+                error.name !== "QuotaExceededError"
+              )
+                throw error;
+            }
+          },
+        );
+      }
+      if (!active) return;
       releaseSession = await acquireLocalSession();
       if (!active) return;
       const erasure = localStorage.getItem(LOCAL_ERASURE_KEY);
@@ -5575,7 +5621,13 @@ export function SyncProvider({
     return () => {
       void close();
     };
-  }, [api, openDatabase, initializationAttempt, eraseLocalData]);
+  }, [
+    api,
+    openDatabase,
+    prepareDatabase,
+    initializationAttempt,
+    eraseLocalData,
+  ]);
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;

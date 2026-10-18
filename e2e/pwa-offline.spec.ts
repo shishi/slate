@@ -2,6 +2,221 @@ import { readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+test("recovers a genuinely blocked database upgrade after bounded retries without losing drafts or pending edits", async ({
+  page,
+  context,
+}) => {
+  const path = "blocked-startup.txt";
+  const content =
+    "unsynchronized first line\n日本語の本文\nlast line survives\n";
+  const draftPath = "blocked-draft.txt";
+  const draftContent =
+    "draft before enqueue\n別の下書き全文\nlast draft line\n";
+  const file = resolve("data/e2e-vault", path);
+  const draftFile = resolve("data/e2e-vault", draftPath);
+  await writeFile(draftFile, "original draft baseline\n");
+  await writeFile(file, "original before offline edit\n");
+  let holder: Awaited<ReturnType<typeof context.newPage>> | undefined;
+  try {
+    await page.goto("/");
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
+    await page
+      .getByRole("treeitem", { name: draftPath, exact: true })
+      .press("Enter");
+    await expect(
+      page.getByRole("textbox", { name: "本文エディター" }),
+    ).toHaveText("original draft baseline");
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
+    await expect(editor).toHaveText("original before offline edit");
+    await context.setOffline(true);
+    await editor.fill(content);
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    holder = await context.newPage();
+    await holder.route("**/activity?database-holder", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><title>Database connection holder</title>",
+      }),
+    );
+    await holder.goto("/activity?database-holder");
+    await page.goto("about:blank");
+    const before = await holder.evaluate(
+      async ({ path, draftPath, draftContent }) => {
+        const opening = indexedDB.open("slate");
+        const database = await new Promise<IDBDatabase>((resolve, reject) => {
+          opening.onsuccess = () => resolve(opening.result);
+          opening.onerror = () => reject(opening.error);
+        });
+        const stores = await Promise.all(
+          Array.from(database.objectStoreNames).map(async (name) => {
+            const tx = database.transaction(name);
+            const store = tx.objectStore(name);
+            const records = await new Promise<unknown[]>((resolve, reject) => {
+              const reading = store.getAll();
+              reading.onsuccess = () => resolve(reading.result);
+              reading.onerror = () => reject(reading.error);
+            });
+            return { name, keyPath: store.keyPath, records };
+          }),
+        );
+        const replica = stores.find((store) => store.name === "replica")
+          ?.records as { path: string; revision: string }[];
+        const draftStore = stores.find((store) => store.name === "drafts");
+        if (!draftStore) throw new Error("missing legacy draft store");
+        const baseRevision = replica.find(
+          (record) => record.path === draftPath,
+        )?.revision;
+        if (!baseRevision) throw new Error("missing draft baseline replica");
+        // A legacy fixture carries an unsent draft separately from the edit already queued through the UI.
+        draftStore.records.push({
+          path: draftPath,
+          content: draftContent,
+          baseRevision,
+          revision: 1,
+          updatedAt: Date.now(),
+        });
+        database.close();
+        await new Promise<void>((resolve, reject) => {
+          const deleting = indexedDB.deleteDatabase("slate");
+          deleting.onsuccess = () => resolve();
+          deleting.onerror = () => reject(deleting.error);
+        });
+        const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+          const creating = indexedDB.open("slate", 4);
+          creating.onupgradeneeded = () => {
+            for (const store of stores) {
+              const target = creating.result.createObjectStore(store.name, {
+                keyPath: store.keyPath ?? undefined,
+              });
+              for (const record of store.records) target.put(record);
+            }
+          };
+          creating.onsuccess = () => resolve(creating.result);
+          creating.onerror = () => reject(creating.error);
+        });
+        // A legacy tab keeps its real connection open when the new application requests an upgrade.
+        legacy.onversionchange = () => {};
+        Object.assign(window, { heldDatabase: legacy });
+        const values = (name: string) =>
+          stores.find((store) => store.name === name)?.records as {
+            path?: string;
+            content?: string;
+          }[];
+        return {
+          draft: values("drafts").find((record) => record.path === draftPath)
+            ?.content,
+          pending: values("pendingOperations")
+            .filter((record) => record.path === path)
+            .map((record) => record.content),
+        };
+      },
+      { path, draftPath, draftContent },
+    );
+    expect(before.draft).toBe(draftContent);
+    expect(before.pending).toContain(content);
+    const started = performance.now();
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const error = page.getByText(
+      "別の Slate タブを閉じてから再試行してください。",
+      { exact: true },
+    );
+    await expect(error).toBeVisible();
+    expect(performance.now() - started).toBeLessThanOrEqual(2000);
+    const retry = page.getByRole("button", { name: "再試行", exact: true });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const retryStarted = performance.now();
+      await retry.click();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      await expect(error).toBeVisible();
+      await expect(retry).toBeEnabled();
+      expect(performance.now() - retryStarted).toBeLessThanOrEqual(2000);
+      await expect(
+        page.getByText("ファイル一覧を読み込み中", { exact: true }),
+      ).toHaveCount(0);
+    }
+    await holder.close();
+    holder = undefined;
+    const retryStarted = performance.now();
+    await retry.click();
+    await expect(
+      page.getByRole("treeitem", { name: path, exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await expect
+      .poll(async () =>
+        (await editor.locator(".cm-line").allTextContents()).join("\n"),
+      )
+      .toBe(content);
+    expect(performance.now() - retryStarted).toBeLessThanOrEqual(2000);
+    await expect(error).toHaveCount(0);
+    await page
+      .getByRole("treeitem", { name: draftPath, exact: true })
+      .press("Enter");
+    await expect
+      .poll(async () =>
+        (await editor.locator(".cm-line").allTextContents()).join("\n"),
+      )
+      .toBe(draftContent);
+    const after = await page.evaluate(
+      async (paths) => {
+        const database = await new Promise<IDBDatabase>((resolve, reject) => {
+          const opening = indexedDB.open("slate");
+          opening.onsuccess = () => resolve(opening.result);
+          opening.onerror = () => reject(opening.error);
+        });
+        try {
+          const read = (store: string) =>
+            new Promise<{ path?: string; content?: string }[]>(
+              (resolve, reject) => {
+                const reading = database
+                  .transaction(store)
+                  .objectStore(store)
+                  .getAll();
+                reading.onsuccess = () => resolve(reading.result);
+                reading.onerror = () => reject(reading.error);
+              },
+            );
+          return [
+            ...(await read("drafts")),
+            ...(await read("pendingOperations")),
+          ]
+            .filter((record) => record.path && paths.includes(record.path))
+            .map((record) => ({ path: record.path, content: record.content }));
+        } finally {
+          database.close();
+        }
+      },
+      [path, draftPath],
+    );
+    expect(after).toEqual(
+      expect.arrayContaining([
+        { path, content },
+        { path: draftPath, content: draftContent },
+      ]),
+    );
+    await context.setOffline(false);
+    await expect.poll(() => readFile(file, "utf8")).toBe(content);
+    await expect.poll(() => readFile(draftFile, "utf8")).toBe(draftContent);
+  } finally {
+    await holder?.close();
+    await context.setOffline(false);
+    await rm(file, { force: true });
+    await rm(draftFile, { force: true });
+  }
+});
+
 for (const delayed of [false, true]) {
   test(`uses cached files while online API responses ${delayed ? "take three seconds" : "never arrive"}, retaining edits through reload and reconnect`, async ({
     page,
@@ -1237,11 +1452,28 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
     .press("Enter");
   await page
     .getByRole("textbox", { name: "本文エディター" })
-    .fill("offline literal edit");
+    .fill("offline literal edit\n全文と末尾も保持\n");
   await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
 
   await context.setOffline(false);
   await expect(page.getByText("同期済み", { exact: true })).toBeVisible({
     timeout: 15_000,
   });
+  await expect
+    .poll(() => readFile(resolve("data/e2e-vault/offline.md"), "utf8"))
+    .toMatch(
+      /^---\ncreated_at: [^\n]+\nupdated_at: [^\n]+\n---\noffline literal edit\n全文と末尾も保持\n$/,
+    );
+  const saved = await readFile(resolve("data/e2e-vault/offline.md"), "utf8");
+  await page.reload();
+  await expect
+    .poll(async () =>
+      (
+        await page
+          .getByRole("textbox", { name: "本文エディター" })
+          .locator(".cm-line")
+          .allTextContents()
+      ).join("\n"),
+    )
+    .toBe(saved);
 });

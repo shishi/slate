@@ -48,6 +48,7 @@ button {
   background: var(--surface-raised);
   color: var(--text);
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 button:focus-visible,
@@ -1791,6 +1792,7 @@ select {
   margin-block: 1px;
   border-radius: 5px;
   padding: 0;
+  touch-action: manipulation;
 }
 
 .tree-entry-label {

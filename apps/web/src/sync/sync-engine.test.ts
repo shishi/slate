@@ -325,6 +325,8 @@ describe("SyncEngine", () => {
       remote: transport({
         listEntries: async () => entries,
         readEntry: async (entry) => {
+          if (entry.path === "0.bin")
+            throw new NetworkError(new TypeError("content unavailable"));
           await new Promise((resolve) => setTimeout(resolve, 16));
           return entry.kind === "text"
             ? new TextDecoder("utf-16le").decode(content[entry.path])
@@ -337,6 +339,7 @@ describe("SyncEngine", () => {
       await vault.write(entry.path, content[entry.path]);
       await localDatabase.put("replica", {
         ...entry,
+        ...(entry.path === "0.bin" ? { kind: "text" as const } : {}),
         synced: true,
         onlineOnly: false,
         lastAccessed: 1,
@@ -357,6 +360,10 @@ describe("SyncEngine", () => {
     content[reclassified.path] = utf16Original;
     entries.push(reclassified);
     await engine.refresh();
+    expect(await localDatabase.get("replica", "0.bin")).toMatchObject({
+      kind: "binary",
+      synced: true,
+    });
     expect(await vault.read(reclassified.path)).toEqual(utf16Original);
     expect(await localDatabase.get("replica", reclassified.path)).toMatchObject(
       {
@@ -372,7 +379,7 @@ describe("SyncEngine", () => {
       bom: true,
       newline: "lf",
     };
-    await vault.remove("0.bin");
+    await vault.remove("2.bin");
     await vault.write("1.bin", new Uint8Array([255]));
     const started = performance.now();
     await engine.refresh();
@@ -404,6 +411,15 @@ describe("SyncEngine", () => {
       },
     );
     expect(engine.state.status).toBe("synced");
+    reclassified.kind = "binary";
+    await engine.refresh();
+    expect(await vault.read(reclassified.path)).toEqual(utf16Original);
+    expect(await localDatabase.get("replica", reclassified.path)).toMatchObject(
+      {
+        kind: "binary",
+        revision: reclassified.revision,
+      },
+    );
     await engine.stop();
     expect(elapsedMs).toBeLessThan(2_000);
   });
@@ -804,12 +820,20 @@ describe("SyncEngine", () => {
     const canonical = "canonical server text 🐈";
     const { engine, vault } = await createEngine({
       remote: transport({
-        save: async () => ({
-          status: "saved",
-          revision: "server-2",
-          content: canonical,
-          updatedAt: "2026-08-30T08:15:00.000Z",
-        }),
+        save: async (pending) => {
+          if (pending.serverRequest)
+            throw new Error("expected_local_operation");
+          await database?.put("pendingOperations", {
+            ...pending,
+            confirmationRequired: true,
+          });
+          return {
+            status: "saved",
+            revision: "server-2",
+            content: canonical,
+            updatedAt: "2026-08-30T08:15:00.000Z",
+          };
+        },
       }),
     });
     const operation = await engine.enqueue({
@@ -817,7 +841,7 @@ describe("SyncEngine", () => {
       path: "note.md",
       baseRevision: "server-1",
       content: "local request text",
-      confirmationRequired: true,
+      confirmationRequired: false,
     });
 
     await expect(
@@ -848,6 +872,70 @@ describe("SyncEngine", () => {
       await database?.get("pendingOperations", operation.operationId),
     ).toBeUndefined();
   });
+
+  test.each(["identical", "changed", "missing", "unreadable"])(
+    "commits uploaded bytes with an %s local copy",
+    async (cached) => {
+      const content = new Uint8Array([0, 128, 255, 13, 10]);
+      const { engine, vault, database } = await createEngine({
+        remote: transport({
+          save: async () => ({
+            status: "saved",
+            revision: "uploaded",
+            uploadedEntries: [{ path: "raw.bin", revision: "uploaded" }],
+          }),
+        }),
+      });
+      const operation = await engine.enqueue({
+        operationId: "upload-cache",
+        path: "raw.bin",
+        baseRevision: "local-upload:upload-cache",
+        content: "",
+        upload: {
+          actor: "user",
+          client: "slate-web",
+          content,
+          mediaType: "application/octet-stream",
+          files: [
+            { path: "raw.bin", content, mediaType: "application/octet-stream" },
+          ],
+        },
+      });
+      if (cached === "changed" || cached === "unreadable")
+        await vault.write(operation.path, new Uint8Array([0]));
+      if (cached === "missing") await vault.remove(operation.path);
+      const readFailure =
+        cached === "unreadable"
+          ? vi
+              .spyOn(vault, "read")
+              .mockRejectedValueOnce(new Error("read failed"))
+          : undefined;
+      if (cached === "identical")
+        vi.spyOn(vault, "write").mockRejectedValue(
+          new DOMException("quota exceeded", "QuotaExceededError"),
+        );
+
+      await expect(
+        engine.synchronizeOperation(operation.operationId),
+      ).resolves.toMatchObject({ status: "saved", revision: "uploaded" });
+      readFailure?.mockRestore();
+      expect(await vault.read(operation.path)).toEqual(content);
+      expect(
+        await database.get("pendingOperations", operation.operationId),
+      ).toBeUndefined();
+      expect(await database.get("replica", operation.path)).toMatchObject({
+        synced: true,
+        revision: "uploaded",
+      });
+      expect(
+        await database.get(
+          "settings",
+          `syncOperationOutcome:${operation.operationId}`,
+        ),
+      ).toBeUndefined();
+      await engine.stop();
+    },
+  );
 
   test("keeps remote success retryable until canonical content is durably persisted", async () => {
     const attempts: string[] = [];

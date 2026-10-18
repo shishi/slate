@@ -574,7 +574,10 @@ const EMPTY_DIRECTORY_TREE_REVISION = createHash("sha256")
   .update("[]")
   .digest("hex");
 
-function requestFingerprint(request: MutationRequest): string {
+function requestFingerprint(
+  request: MutationRequest,
+  uploadContentRevision: (bytes: Uint8Array) => string = hashBytes,
+): string {
   const { kind, input } = request;
   const fields: Array<readonly [string, string, string | boolean | null]> = [
     ["kind", "string", kind],
@@ -641,7 +644,7 @@ function requestFingerprint(request: MutationRequest): string {
     case "upload":
       fields.push(
         ["path", "string", input.path],
-        ["contentSha256", "string", hashBytes(input.content)],
+        ["contentSha256", "string", uploadContentRevision(input.content)],
         ["deduplicate", "boolean", input.deduplicate !== false],
       );
       if (input.exactPath === true) fields.push(["exactPath", "boolean", true]);
@@ -651,7 +654,10 @@ function requestFingerprint(request: MutationRequest): string {
         "items",
         "string",
         JSON.stringify(
-          input.items.map((item) => [item.path, hashBytes(item.content)]),
+          input.items.map((item) => [
+            item.path,
+            uploadContentRevision(item.content),
+          ]),
         ),
       ]);
       if (input.exactPath === true) fields.push(["exactPath", "boolean", true]);
@@ -2775,8 +2781,14 @@ export class ChangeCoordinator {
   private async uploadFileLocked(
     input: UploadFileInput,
     batchParentOperationId?: string,
+    expectedContentRevision?: string,
   ): Promise<ChangeResult> {
-    const fingerprint = requestFingerprint({ kind: "upload", input });
+    const fingerprint = requestFingerprint(
+      { kind: "upload", input },
+      expectedContentRevision === undefined
+        ? undefined
+        : () => expectedContentRevision,
+    );
     const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
@@ -2794,7 +2806,8 @@ export class ChangeCoordinator {
       throw new ChangeError("vault_path_not_found");
     }
 
-    const intendedRevision = hashBytes(input.content);
+    const intendedRevision =
+      input.deduplicate === false ? undefined : hashBytes(input.content);
     const requestedExtension =
       extname(requestedPath).toLocaleLowerCase("en-US");
     let uploadCommitBarrierPassed = false;
@@ -2913,13 +2926,26 @@ export class ChangeCoordinator {
       replaceExisting: false,
       requestFingerprint: fingerprint,
       payload: { batchParentOperationId },
+      expectedContentRevision,
     });
   }
 
   private async uploadFilesLocked(
-    input: BatchUploadInput,
+    request: BatchUploadInput,
   ): Promise<ChangeResult> {
-    const fingerprint = requestFingerprint({ kind: "batch_upload", input });
+    const input = {
+      ...request,
+      items: request.items.map((item) => ({ ...item })),
+    };
+    const contentRevisions: string[] = [];
+    const fingerprint = requestFingerprint(
+      { kind: "batch_upload", input },
+      (bytes) => {
+        const revision = hashBytes(bytes);
+        contentRevisions.push(revision);
+        return revision;
+      },
+    );
     const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
     this.assertNewOperation(input.operationId);
@@ -2964,9 +2990,9 @@ export class ChangeCoordinator {
     const batchUpload = {
       version: 1,
       phase: "uploads_pending",
-      items: input.items.map((item) => ({
+      items: input.items.map((item, index) => ({
         path: item.path,
-        revision: hashBytes(item.content),
+        revision: contentRevisions[index],
       })),
       childOperationIds,
       rollbackOperationIds: childOperationIds.map(
@@ -2994,6 +3020,7 @@ export class ChangeCoordinator {
             exactPath: input.exactPath,
           },
           input.operationId,
+          contentRevisions[index],
         );
         completedChildOperationIds.push(child.operationId);
         result.uploadedEntries?.push({
@@ -6935,6 +6962,7 @@ export class ChangeCoordinator {
     destination?: string;
     replaceExisting?: boolean;
     requestFingerprint: string;
+    expectedContentRevision?: string;
     payload?: Record<string, unknown>;
   }): Promise<ChangeResult> {
     const destination =
@@ -6965,8 +6993,10 @@ export class ChangeCoordinator {
         await before.close();
       }
     }
-    await this.revisionStore.captureBytes(options.bytes);
-    const intendedRevision = hashBytes(options.bytes);
+    const intendedRevision = await this.revisionStore.captureBytes(
+      options.bytes,
+      options.expectedContentRevision,
+    );
     const observedAt = options.observedAt.toISOString();
     const result: ChangeResult = {
       operationId: options.input.operationId,

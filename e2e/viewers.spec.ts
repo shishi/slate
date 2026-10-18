@@ -1,74 +1,457 @@
-import { readFile, readlink, symlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { pdfFixture } from "./pdf-fixture";
 
-test("uploads and serves a cached attachment offline above the runtime default body limit", async ({
-  page,
-  context,
-  request,
-}) => {
-  test.setTimeout(60_000);
+test("uploads a large Explorer file offline and preserves every byte through browser restart, download and reconnect", async ({
+  playwright,
+  browserName,
+  baseURL,
+}, testInfo) => {
+  test.setTimeout(90_000);
   const path = "large-offline.bin";
-  const bytes = Buffer.alloc(129 * 1024 * 1024, 37);
-  const uploaded = await request.post("/api/v1/operations/upload", {
-    params: {
-      path,
-      operationId: crypto.randomUUID(),
-      actor: "e2e",
-      client: "large-offline-attachment",
-    },
-    headers: { "Content-Type": "application/octet-stream" },
-    data: bytes,
-  });
-  expect(uploaded.status()).toBe(200);
-  await page.goto("/");
-  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
-  await expect
-    .poll(
+  const directory = await mkdtemp(join(tmpdir(), "slate-large-upload-"));
+  const bytes = Buffer.alloc(
+    129 * 1024 * 1024,
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz~!",
+  );
+  const digest = (value: Uint8Array) =>
+    createHash("sha256").update(value).digest("hex");
+  const expected = { size: bytes.length, sha256: digest(bytes) };
+  await writeFile(join(directory, path), bytes);
+  const options = {
+    ...testInfo.project.use.launchOptions,
+    channel: testInfo.project.use.channel,
+    headless: testInfo.project.use.headless,
+    baseURL,
+    acceptDownloads: true,
+  };
+  let context = await playwright[browserName].launchPersistentContext(
+    join(directory, "profile"),
+    options,
+  );
+  const measurements: Record<string, unknown> = {
+    browser: context.browser()?.version(),
+    project: testInfo.project.name,
+    headless: testInfo.project.use.headless ?? true,
+    thresholds: { reactionMs: 100, localOperationUsableMs: 2000 },
+  };
+  try {
+    let page = context.pages()[0] ?? (await context.newPage());
+    const scripts: { path: string; sha256: string }[] = [];
+    const scriptReads: Promise<void>[] = [];
+    page.on("response", (response) => {
+      const url = new URL(response.url());
+      if (url.pathname.startsWith("/assets/") && url.pathname.endsWith(".js")) {
+        scriptReads.push(
+          (async () => {
+            const actual = await response.body();
+            const built = await readFile(
+              join(process.cwd(), "apps/web/dist", url.pathname),
+            );
+            expect(digest(actual)).toBe(digest(built));
+            scripts.push({ path: url.pathname, sha256: digest(actual) });
+          })(),
+        );
+      }
+    });
+    await page.goto("/");
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
+    await expect(
+      page.getByRole("treeitem", { name: "note.md", exact: true }),
+    ).toBeVisible();
+    const initialScripts = await page.evaluate(() =>
+      Array.from(document.scripts)
+        .map((script) => script.src)
+        .filter(Boolean)
+        .map((url) => new URL(url).pathname),
+    );
+    expect(initialScripts.length).toBeGreaterThan(0);
+    await context.setOffline(true);
+    await page.evaluate(() => {
+      const observation = {
+        start: 0,
+        reaction: 0,
+        usable: 0,
+        visibility: document.visibilityState,
+      };
+      Object.assign(window, { uploadObservation: observation });
+      document.addEventListener(
+        "input",
+        (event) => {
+          if (
+            !(event.target instanceof HTMLInputElement) ||
+            event.target.type !== "file"
+          )
+            return;
+          observation.start = event.timeStamp;
+          observation.visibility = document.visibilityState;
+          const frame = () => {
+            const text = document.body.innerText;
+            if (
+              !observation.reaction &&
+              text.includes("アップロードしています…")
+            )
+              observation.reaction = performance.now();
+            if (
+              text.includes(
+                "1件のファイルを端末に保持しました。再接続後にアップロードします。",
+              ) &&
+              document.querySelector(
+                '[role="treeitem"][aria-label="large-offline.bin"]',
+              )
+            )
+              observation.usable = performance.now();
+            else requestAnimationFrame(frame);
+          };
+          requestAnimationFrame(frame);
+        },
+        { capture: true, once: true },
+      );
+    });
+    const explorer = page.getByRole("region", { name: "ファイル一覧" });
+    await explorer.focus();
+    await explorer.press("Shift+F10");
+    const choosing = page.waitForEvent("filechooser");
+    await page
+      .getByRole("menu", { name: "ファイル一覧 の操作" })
+      .getByRole("menuitem", { name: "ファイルをアップロード" })
+      .click();
+    await (await choosing).setFiles(join(directory, path));
+    await expect(
+      page.getByText(
+        "1件のファイルを端末に保持しました。再接続後にアップロードします。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("treeitem", { name: path, exact: true }),
+    ).toBeVisible();
+    await page.waitForFunction(
       () =>
-        page.evaluate(async (path) => {
+        (window as unknown as { uploadObservation: { usable: number } })
+          .uploadObservation.usable > 0,
+    );
+    const timing = await page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            uploadObservation: {
+              start: number;
+              reaction: number;
+              usable: number;
+              visibility: string;
+            };
+          }
+        ).uploadObservation,
+    );
+    measurements.upload = {
+      reactionMs: timing.reaction - timing.start,
+      usableMs: timing.usable - timing.start,
+      visibility: timing.visibility,
+    };
+    expect(timing.start).toBeGreaterThan(0);
+    expect(timing.reaction).toBeGreaterThan(timing.start);
+    expect(timing.usable).toBeGreaterThan(timing.start);
+    const fileOpenStarted = performance.now();
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await page.waitForFunction((size) => {
+      const editor = document.querySelector(".cm-content") as HTMLElement & {
+        cmTile?: { root: { view: { state: { doc: { length: number } } } } };
+      };
+      return (
+        editor?.getAttribute("contenteditable") === "false" &&
+        editor.cmTile?.root.view.state.doc.length === size
+      );
+    }, bytes.length);
+    await expect(
+      page.getByRole("textbox", { name: "本文エディター" }),
+    ).toBeVisible();
+    const fileOpenMs = performance.now() - fileOpenStarted;
+    measurements.fileOpenMs = fileOpenMs;
+    const pending = await page.evaluate(async (path) => {
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const opening = indexedDB.open("slate");
+        opening.onsuccess = () => resolve(opening.result);
+        opening.onerror = () => reject(opening.error);
+      });
+      try {
+        const records = await new Promise<
+          {
+            upload?: {
+              files?: { path: string; content: Uint8Array<ArrayBuffer> }[];
+            };
+          }[]
+        >((resolve, reject) => {
+          const reading = database
+            .transaction("pendingOperations")
+            .objectStore("pendingOperations")
+            .getAll();
+          reading.onsuccess = () => resolve(reading.result);
+          reading.onerror = () => reject(reading.error);
+        });
+        const stored = records
+          .flatMap((record) => record.upload?.files ?? [])
+          .find((file) => file.path === path)?.content;
+        if (!stored) return null;
+        return {
+          size: stored.byteLength,
+          sha256: Array.from(
+            new Uint8Array(await crypto.subtle.digest("SHA-256", stored)),
+          )
+            .map((byte) => byte.toString(16).padStart(2, "0"))
+            .join(""),
+        };
+      } finally {
+        database.close();
+      }
+    }, path);
+    measurements.pending = pending;
+    expect(pending).toEqual(expected);
+    await Promise.all(scriptReads);
+    expect(scripts.length).toBeGreaterThan(0);
+    measurements.scripts = scripts;
+    await context.close();
+    context = await playwright[browserName].launchPersistentContext(
+      join(directory, "profile"),
+      { ...options, offline: true },
+    );
+    page = context.pages()[0] ?? (await context.newPage());
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const coldReady = await page.waitForFunction((size) => {
+      const editor = document.querySelector(".cm-content") as HTMLElement & {
+        cmTile?: { root: { view: { state: { doc: { length: number } } } } };
+      };
+      if (
+        document.visibilityState !== "visible" ||
+        document.querySelector(".document-path")?.textContent !==
+          "large-offline.bin" ||
+        editor?.getAttribute("contenteditable") !== "false" ||
+        editor.cmTile?.root.view.state.doc.length !== size
+      )
+        return 0;
+      const bounds = editor.getBoundingClientRect();
+      const visible =
+        getComputedStyle(editor).visibility === "visible" &&
+        bounds.width > 0 &&
+        bounds.height > 0 &&
+        bounds.bottom > 0 &&
+        bounds.right > 0 &&
+        bounds.top < innerHeight &&
+        bounds.left < innerWidth;
+      // Browser time excludes assertion replies and their tracing snapshots.
+      return visible ? performance.now() : 0;
+    }, bytes.length);
+    const restartMs = await coldReady.jsonValue();
+    measurements.restartMs = restartMs;
+    const model = await page.evaluate(async () => {
+      const editor = document.querySelector(".cm-content") as HTMLElement & {
+        cmTile: { root: { view: { state: { doc: { toString(): string } } } } };
+      };
+      const content = new TextEncoder().encode(
+        editor.cmTile.root.view.state.doc.toString(),
+      );
+      return {
+        size: content.length,
+        sha256: Array.from(
+          new Uint8Array(await crypto.subtle.digest("SHA-256", content)),
+        )
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join(""),
+      };
+    });
+    measurements.model = model;
+    expect(model).toEqual(expected);
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .click({ button: "right" });
+    const downloadLink = page
+      .getByRole("menu", { name: `${path} の操作` })
+      .getByRole("menuitem", { name: "ダウンロード", exact: true });
+    const downloading = page.waitForEvent("download");
+    const downloadStarted = performance.now();
+    await downloadLink.click();
+    const download = await downloading;
+    const downloadPath = await download.path();
+    const downloadMs = performance.now() - downloadStarted;
+    if (!downloadPath) throw new Error("download did not produce a file");
+    const downloaded = await readFile(downloadPath);
+    measurements.download = {
+      size: downloaded.length,
+      sha256: digest(downloaded),
+    };
+    expect(measurements.download).toEqual(expected);
+    measurements.downloadMs = downloadMs;
+    const range = await page.evaluate(async (path) => {
+      const response = await fetch(`/api/v1/content?path=${path}`, {
+        headers: { Range: "bytes=0-15" },
+      });
+      return {
+        status: response.status,
+        range: response.headers.get("Content-Range"),
+        bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
+      };
+    }, path);
+    measurements.range = range;
+    expect(range).toEqual({
+      status: 206,
+      range: `bytes 0-15/${bytes.length}`,
+      bytes: [...bytes.subarray(0, 16)],
+    });
+    const reconnectRuntime = await page.evaluate(() => {
+      const observation = {
+        start: 0,
+        reaction: 0,
+        usable: 0,
+        visibility: document.visibilityState,
+      };
+      Object.assign(window, { reconnectObservation: observation });
+      window.addEventListener(
+        "online",
+        (event) => {
+          observation.start = event.timeStamp;
+          observation.visibility = document.visibilityState;
+          const frame = () => {
+            const busy =
+              document
+                .querySelector("button.sync-button")
+                ?.getAttribute("aria-busy") === "true";
+            if (busy && !observation.reaction)
+              observation.reaction = performance.now();
+            if (observation.reaction && !busy)
+              observation.usable = performance.now();
+            else requestAnimationFrame(frame);
+          };
+          requestAnimationFrame(frame);
+        },
+        { once: true },
+      );
+      return {
+        scripts: Array.from(document.scripts)
+          .map((script) => script.src)
+          .filter(Boolean),
+        visibility: document.visibilityState,
+      };
+    });
+    measurements.reconnectRuntime = reconnectRuntime;
+    expect(
+      reconnectRuntime.scripts.map((url) => new URL(url).pathname),
+    ).toEqual(initialScripts);
+    const reconnectStarted = performance.now();
+    await context.setOffline(false);
+    await expect
+      .poll(
+        () =>
+          stat(join(process.cwd(), "data/e2e-vault", path)).then(
+            (file) => file.size,
+            () => 0,
+          ),
+        { timeout: 15_000, intervals: [25, 50, 100] },
+      )
+      .toBe(expected.size);
+    await page.waitForFunction(
+      () =>
+        (window as unknown as { reconnectObservation: { usable: number } })
+          .reconnectObservation.usable > 0,
+    );
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
           const database = await new Promise<IDBDatabase>((resolve, reject) => {
-            const open = indexedDB.open("slate");
-            open.onsuccess = () => resolve(open.result);
-            open.onerror = () => reject(open.error);
+            const opening = indexedDB.open("slate");
+            opening.onsuccess = () => resolve(opening.result);
+            opening.onerror = () => reject(opening.error);
           });
           try {
-            return await new Promise<boolean>((resolve, reject) => {
-              const read = database
-                .transaction("replica")
-                .objectStore("replica")
-                .get(path);
-              read.onsuccess = () => resolve(read.result?.onlineOnly === false);
-              read.onerror = () => reject(read.error);
+            return await new Promise<number>((resolve, reject) => {
+              const reading = database
+                .transaction("pendingOperations")
+                .objectStore("pendingOperations")
+                .count();
+              reading.onsuccess = () => resolve(reading.result);
+              reading.onerror = () => reject(reading.error);
             });
           } finally {
             database.close();
           }
-        }, path),
-      { timeout: 30_000 },
-    )
-    .toBe(true);
-  await context.setOffline(true);
-  try {
-    expect(
-      await page.evaluate(async (path) => {
-        const response = await fetch(`/api/v1/content?path=${path}`, {
-          headers: { Range: "bytes=0-15" },
-        });
-        return {
-          status: response.status,
-          range: response.headers.get("Content-Range"),
-          bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
-        };
-      }, path),
-    ).toEqual({
-      status: 206,
-      range: `bytes 0-15/${bytes.byteLength}`,
-      bytes: Array<number>(16).fill(37),
-    });
+        }),
+      )
+      .toBe(0);
+    measurements.reconnectMs = performance.now() - reconnectStarted;
+    const saved = await readFile(join(process.cwd(), "data/e2e-vault", path));
+    measurements.saved = { size: saved.length, sha256: digest(saved) };
+    expect(measurements.saved).toEqual(expected);
+    const reconnect = await page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            reconnectObservation: {
+              start: number;
+              reaction: number;
+              usable: number;
+              visibility: string;
+            };
+          }
+        ).reconnectObservation,
+    );
+    measurements.reconnect = {
+      reactionMs: reconnect.reaction - reconnect.start,
+      usableMs: reconnect.usable - reconnect.start,
+      visibility: reconnect.visibility,
+    };
+    const runtime = await page.evaluate(() => ({
+      scripts: Array.from(document.scripts)
+        .map((script) => script.src)
+        .filter(Boolean),
+      visibility: document.visibilityState,
+    }));
+    measurements.runtime = runtime;
+    expect(runtime.scripts.map((url) => new URL(url).pathname)).toEqual(
+      initialScripts,
+    );
+    expect.soft(reconnect.visibility).toBe("visible");
+    expect
+      .soft(
+        reconnect.reaction - reconnect.start,
+        "reconnect first visible reaction",
+      )
+      .toBeLessThanOrEqual(100);
+    expect.soft(timing.visibility).toBe("visible");
+    expect
+      .soft(timing.reaction - timing.start, "upload first visible reaction")
+      .toBeLessThanOrEqual(100);
+    expect
+      .soft(timing.usable - timing.start, "upload durable usable result")
+      .toBeLessThanOrEqual(2000);
+    expect
+      .soft(restartMs, "offline browser restart usable result")
+      .toBeLessThanOrEqual(2000);
+    expect
+      .soft(fileOpenMs, "complete readonly editor on file open")
+      .toBeLessThanOrEqual(2000);
+    expect.soft(downloadMs, "complete UI download").toBeLessThanOrEqual(2000);
   } finally {
-    await context.setOffline(false);
+    await testInfo.attach("large-file-observations", {
+      body: JSON.stringify({ expected, ...measurements }, null, 2),
+      contentType: "application/json",
+    });
+    await context.close();
+    await rm(directory, { recursive: true, force: true });
+    await rm(join(process.cwd(), "data/e2e-vault", path), { force: true });
   }
 });
 

@@ -471,6 +471,19 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
 });
 
 test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
+  const copyContent = "copy source\n日本語と末尾を保持\n";
+  const cutContent = "cut source\n異なる本文と末尾\n";
+  const file = (path: string) => resolve(process.cwd(), "data/e2e-vault", path);
+  const assertBody = async (path: string, content: string) => {
+    await expect
+      .poll(() =>
+        readFile(file(path), "utf8").catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        }),
+      )
+      .toBe(content);
+  };
   await page.goto("/");
 
   const explorer = page.getByRole("region", { name: "ファイル一覧" });
@@ -486,12 +499,12 @@ test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
     {
       name: "copy-me.txt",
       mimeType: "text/plain",
-      buffer: Buffer.from("copy source"),
+      buffer: Buffer.from(copyContent),
     },
     {
       name: "cut-me.txt",
       mimeType: "text/plain",
-      buffer: Buffer.from("cut source"),
+      buffer: Buffer.from(cutContent),
     },
   ]);
 
@@ -508,6 +521,8 @@ test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
   });
   await expect(copySource).toBeVisible();
   await expect(cutSource).toBeVisible();
+  await assertBody("copy-me.txt", copyContent);
+  await assertBody("cut-me.txt", cutContent);
 
   await copySource.click({ button: "right" });
   await page
@@ -524,6 +539,8 @@ test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
     web.getByRole("treeitem", { name: /copy-me\.txt/ }),
   ).toBeVisible();
 
+  await assertBody("copy-me.txt", copyContent);
+  await assertBody("web/copy-me.txt", copyContent);
   await cutSource.click({ button: "right" });
   await page
     .getByRole("menu", { name: "cut-me.txt の操作" })
@@ -541,6 +558,64 @@ test("uploads, copies, cuts, and pastes Explorer files", async ({ page }) => {
   await expect(
     page.locator('[role="tree"] > [role="treeitem"][aria-label="cut-me.txt"]'),
   ).toHaveCount(0);
+  await assertBody("web/cut-me.txt", cutContent);
+  await expect
+    .poll(() =>
+      readFile(file("cut-me.txt")).then(
+        () => "exists",
+        (error) => error.code,
+      ),
+    )
+    .toBe("ENOENT");
+  const editor = page.getByRole("textbox", { name: "本文エディター" });
+  for (const [name, content] of [
+    ["copy-me.txt", copyContent],
+    ["cut-me.txt", cutContent],
+  ]) {
+    await web
+      .getByRole("treeitem", {
+        name: new RegExp(`^${name.replaceAll(".", "\\.")}(?:（|$)`),
+      })
+      .press("Enter");
+    await expect
+      .poll(async () =>
+        (await editor.locator(".cm-line").allTextContents()).join("\n"),
+      )
+      .toBe(content);
+  }
+  await page.locator(".operation-notice summary").press("Escape");
+  await page.locator(".operation-notice summary").click();
+  await page
+    .getByRole("button", { name: "移動を元に戻す", exact: true })
+    .click();
+  await assertBody("cut-me.txt", cutContent);
+  await assertBody("copy-me.txt", copyContent);
+  await assertBody("web/copy-me.txt", copyContent);
+  await expect
+    .poll(() =>
+      readFile(file("web/cut-me.txt")).then(
+        () => "exists",
+        (error) => error.code,
+      ),
+    )
+    .toBe("ENOENT");
+  await page.reload();
+  for (const [entry, content] of [
+    [web.getByRole("treeitem", { name: /^copy-me\.txt(?:（|$)/ }), copyContent],
+    [
+      page.locator(
+        '[role="tree"] > [role="treeitem"][aria-label="cut-me.txt"]',
+      ),
+      cutContent,
+    ],
+  ] as const) {
+    await entry.press("Enter");
+    await expect
+      .poll(async () =>
+        (await editor.locator(".cm-line").allTextContents()).join("\n"),
+      )
+      .toBe(content);
+  }
 });
 
 for (const collision of [false, true]) {

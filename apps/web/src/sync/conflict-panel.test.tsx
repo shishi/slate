@@ -20,6 +20,7 @@ import {
   openSlateDatabase,
   type PendingMutationClaim,
   type SettingRecord,
+  upgradeSlateDatabase,
 } from "../storage/database";
 import * as localVaultStorage from "../storage/local-vault";
 import { ConflictPanel } from "./conflict-panel";
@@ -728,6 +729,253 @@ describe("UpdateBanner", () => {
 });
 
 describe("SyncProvider", () => {
+  test.each(["exclusive", "active-tab", "no-locks"])(
+    "prepares storage without interrupting existing work with %s",
+    async (mode) => {
+      const name = `provider-index-${mode}`;
+      const initial = await openSlateDatabase(name);
+      initial.close();
+      const legacy =
+        mode === "active-tab" ? await openSlateDatabase(name) : undefined;
+      const prepareDatabase = vi.fn((signal: AbortSignal) =>
+        upgradeSlateDatabase(name, signal),
+      );
+      const openDatabase = vi.fn(() => openSlateDatabase(name));
+      vi.stubGlobal("navigator", {
+        onLine: false,
+        storage: { persist: async () => true },
+        ...(mode === "no-locks"
+          ? {}
+          : {
+              locks: {
+                request: (
+                  lockName: string,
+                  options: LockOptions,
+                  operation: (lock: object | null) => unknown,
+                ) =>
+                  Promise.resolve(
+                    operation(
+                      lockName === "slate-local-data-session" &&
+                        options.mode === "exclusive" &&
+                        mode === "active-tab"
+                        ? null
+                        : {},
+                    ),
+                  ),
+              },
+            }),
+      });
+      const view = render(
+        <SyncProvider
+          api={transportApi(vi.fn())}
+          openDatabase={openDatabase}
+          prepareDatabase={prepareDatabase}
+        >
+          <p>index storage ready</p>
+        </SyncProvider>,
+      );
+      try {
+        await screen.findByText("index storage ready");
+        expect(prepareDatabase).toHaveBeenCalledTimes(
+          mode === "exclusive" ? 1 : 0,
+        );
+        const draft = {
+          path: "kept.md",
+          revision: 1,
+          content: "older tab still saves",
+          updatedAt: 2,
+        };
+        if (legacy) await legacy.put("drafts", draft);
+        const current = await openSlateDatabase(name);
+        try {
+          expect(current.version).toBe(mode === "exclusive" ? 6 : 5);
+          if (legacy)
+            expect(await current.get("drafts", draft.path)).toEqual(draft);
+        } finally {
+          current.close();
+        }
+      } finally {
+        view.unmount();
+        legacy?.close();
+        vi.unstubAllGlobals();
+        await deleteSlateDatabase(name);
+      }
+    },
+  );
+
+  test.each(["before-exclusive", "before-shared"])(
+    "keeps erasure paused when its marker appears %s",
+    async (when) => {
+      if (when === "before-exclusive")
+        localStorage.setItem("slate.local-data-erasure", "pending");
+      const prepareDatabase = vi.fn(async () => {});
+      const openDatabase = vi.fn(() =>
+        openSlateDatabase("provider-index-erasure"),
+      );
+      vi.stubGlobal("navigator", {
+        onLine: false,
+        locks: {
+          request: (
+            name: string,
+            options: LockOptions,
+            operation: (lock: object) => unknown,
+          ) =>
+            Promise.resolve(operation({})).then((result) => {
+              if (
+                name === "slate-local-data-session" &&
+                options.mode === "exclusive" &&
+                when === "before-shared"
+              )
+                localStorage.setItem("slate.local-data-erasure", "pending");
+              return result;
+            }),
+        },
+      });
+      const view = render(
+        <SyncProvider
+          api={transportApi(vi.fn())}
+          openDatabase={openDatabase}
+          prepareDatabase={prepareDatabase}
+        >
+          <p>must stay paused</p>
+        </SyncProvider>,
+      );
+      try {
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "消去は完了していません",
+        );
+        expect(prepareDatabase).toHaveBeenCalledTimes(
+          when === "before-exclusive" ? 0 : 1,
+        );
+        expect(openDatabase).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+        localStorage.removeItem("slate.local-data-erasure");
+        vi.unstubAllGlobals();
+        await deleteSlateDatabase("provider-index-erasure");
+      }
+    },
+  );
+
+  test.each([
+    "QuotaExceededError",
+    "UnknownError",
+    "NotAllowedError",
+    "blocked",
+  ])("falls back only for an aborted quota migration, not %s", async (kind) => {
+    const name = `provider-index-failure-${kind}`;
+    (await openSlateDatabase(name)).close();
+    const failure =
+      kind === "blocked"
+        ? new DatabaseUpgradeBlockedError()
+        : new DOMException("migration failed", kind);
+    const prepareDatabase = vi.fn(async () => {
+      throw failure;
+    });
+    const openDatabase = vi.fn(() => openSlateDatabase(name));
+    vi.stubGlobal("navigator", {
+      onLine: false,
+      storage: { persist: async () => true },
+      locks: {
+        request: (
+          _name: string,
+          _options: unknown,
+          operation: (lock: object) => unknown,
+        ) => Promise.resolve(operation({})),
+      },
+    });
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={openDatabase}
+        prepareDatabase={prepareDatabase}
+      >
+        <p>quota fallback ready</p>
+      </SyncProvider>,
+    );
+    try {
+      if (kind === "QuotaExceededError") {
+        await screen.findByText("quota fallback ready");
+        expect(openDatabase).toHaveBeenCalledOnce();
+      } else {
+        await screen.findByRole("alert");
+        expect(openDatabase).not.toHaveBeenCalled();
+      }
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase(name);
+    }
+  });
+
+  test("holds the migration lease until an unmount cancellation has settled", async () => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const aborted = Promise.withResolvers<void>();
+    let exclusiveHeld = false;
+    let sharedRequests = 0;
+    const prepareDatabase = async (signal: AbortSignal) => {
+      started.resolve(signal);
+      await new Promise<void>((_resolve, reject) =>
+        signal.addEventListener(
+          "abort",
+          () => {
+            void aborted.promise.then(() => reject(signal.reason));
+          },
+          { once: true },
+        ),
+      );
+    };
+    const openDatabase = vi.fn(() =>
+      openSlateDatabase("provider-index-unmount"),
+    );
+    vi.stubGlobal("navigator", {
+      onLine: false,
+      locks: {
+        request: async (
+          name: string,
+          options: LockOptions,
+          operation: (lock: object) => unknown,
+        ) => {
+          const migration =
+            name === "slate-local-data-session" && options.mode === "exclusive";
+          if (name === "slate-local-data-session" && options.mode === "shared")
+            sharedRequests += 1;
+          if (migration) exclusiveHeld = true;
+          try {
+            return await operation({});
+          } finally {
+            if (migration) exclusiveHeld = false;
+          }
+        },
+      },
+    });
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={openDatabase}
+        prepareDatabase={prepareDatabase}
+      >
+        <p>must not initialize</p>
+      </SyncProvider>,
+    );
+    try {
+      await waitFor(() => expect(exclusiveHeld).toBe(true));
+      const signal = await started.promise;
+      view.unmount();
+      expect(signal.aborted).toBe(true);
+      expect(exclusiveHeld).toBe(true);
+      expect(openDatabase).not.toHaveBeenCalled();
+      aborted.resolve();
+      await waitFor(() => expect(exclusiveHeld).toBe(false));
+      expect(sharedRequests).toBe(0);
+    } finally {
+      aborted.resolve();
+      view.unmount();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase("provider-index-unmount");
+    }
+  });
+
   test.each(["online", "offline", "peer-first"])(
     "returns matching content and revision after keeping a local conflict (%s)",
     async (mode) => {

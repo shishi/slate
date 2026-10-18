@@ -2685,6 +2685,15 @@ describe("ChangeCoordinator", () => {
       await expect(
         coordinator.uploadFiles({
           ...request,
+          items: [
+            request.items[0],
+            { path: "second.bin", content: new Uint8Array([9, 8, 7]) },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: "operation_id_conflict" });
+      await expect(
+        coordinator.uploadFiles({
+          ...request,
           operationId: "batch-upload-collision",
           items: [
             { path: "unwritten.bin", content: firstBytes },
@@ -2726,6 +2735,84 @@ describe("ChangeCoordinator", () => {
       ]);
     });
   });
+
+  test.each(["before first publication", "between children"] as const)(
+    "rejects batch upload bytes changed while awaiting %s",
+    async (stage) => {
+      const firstBytes = new Uint8Array([1, 2, 3]);
+      const secondBytes = new Uint8Array([4, 5, 6]);
+      const intendedRevisions = [revision(firstBytes), revision(secondBytes)];
+      const ready = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      await withCoordinator(
+        async ({ coordinator, ledger, vaultRoot }) => {
+          const request = {
+            operationId: "batch-upload-changed-bytes",
+            exactPath: true,
+            items: [
+              { path: "first.bin", content: firstBytes },
+              { path: "second.bin", content: secondBytes },
+            ],
+            ...audit,
+          };
+          const outcome = coordinator.uploadFiles(request).then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+          try {
+            await ready.promise;
+            const changed =
+              stage === "before first publication" ? firstBytes : secondBytes;
+            changed[0] = 255;
+          } finally {
+            release.resolve();
+          }
+          expect(await outcome).toMatchObject({
+            message: "revision_capture_changed",
+          });
+          expect(await readdir(vaultRoot)).toEqual([]);
+          const parent = ledger.getOperation(request.operationId);
+          expect(parent?.state).toBe("rolled_back");
+          expect(parent?.payload.batchUpload).toMatchObject({
+            items: [
+              { path: "first.bin", revision: intendedRevisions[0] },
+              { path: "second.bin", revision: intendedRevisions[1] },
+            ],
+          });
+          const failedIndex = stage === "before first publication" ? 0 : 1;
+          expect(
+            ledger.getOperation(`${request.operationId}:upload:${failedIndex}`),
+          ).toBeUndefined();
+          if (stage === "between children") {
+            expect(
+              ledger.getOperation(`${request.operationId}:rollback:0`)?.state,
+            ).toBe("completed");
+            expect((await coordinator.listTrash()).items).toEqual([
+              expect.objectContaining({ originalPath: "first.bin" }),
+            ]);
+            expect(
+              await coordinator.revisionStore.readBytes(intendedRevisions[0]),
+            ).toEqual(firstBytes);
+          }
+          await expect(coordinator.uploadFiles(request)).rejects.toMatchObject({
+            code: "operation_id_conflict",
+          });
+        },
+        {
+          uploadCommitBarrier: async () => {
+            if (stage !== "before first publication") return;
+            ready.resolve();
+            await release.promise;
+          },
+          batchUploadChildCompletedBarrier: async (index) => {
+            if (stage !== "between children" || index !== 0) return;
+            ready.resolve();
+            await release.promise;
+          },
+        },
+      );
+    },
+  );
 
   test("moves completed batch uploads to recoverable Trash when a later upload fails", async () => {
     await withCoordinator(

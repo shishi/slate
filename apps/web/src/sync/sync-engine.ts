@@ -2703,24 +2703,6 @@ export class SyncEngine {
         result.content ?? currentOperation.resolvedContent ?? operation.content;
       const canonicalBytes =
         operation.upload?.content ?? encoder.encode(canonicalContent);
-      let operationFingerprint: string;
-      let contentDigest: string;
-      try {
-        operationFingerprint = await operationIdentityFingerprint(operation);
-        contentDigest = await sha256Digest(canonicalBytes);
-      } catch {
-        this.#operationOutcomes.set(operation.operationId, {
-          operation,
-          outcome: {
-            status: "retryable",
-            operationId: operation.operationId,
-            kind: "deferred",
-          },
-        });
-        this.#update({ status: "save_error" });
-        return;
-      }
-
       let committed: boolean;
       let moveDependency = false;
       try {
@@ -2734,6 +2716,15 @@ export class SyncEngine {
             currentPending,
           );
           if (!sameOperation) return false;
+          const receipt =
+            currentPending?.confirmationRequired === true ||
+            operation.upload?.offlineRequest
+              ? {
+                  operationFingerprint:
+                    await operationIdentityFingerprint(operation),
+                  contentDigest: await sha256Digest(canonicalBytes),
+                }
+              : undefined;
           const dependentMoves = (
             await this.#database.getAll("moveIntents")
           ).filter((intent) =>
@@ -2770,9 +2761,17 @@ export class SyncEngine {
               uploadOperationId: undefined,
             };
           });
-          for (const file of operationContentFiles(operation, canonicalContent))
-            if (!moveOwnedPaths.has(file.path))
+          for (const file of operationContentFiles(
+            operation,
+            canonicalContent,
+          )) {
+            if (moveOwnedPaths.has(file.path)) continue;
+            const cached = await this.#vault
+              .read(file.path)
+              .catch(() => undefined);
+            if (!cached || !equalBytes(cached, file.content))
               await this.#vault.write(file.path, file.content);
+          }
           const transaction = this.#database.transaction(
             [
               "replica",
@@ -2944,10 +2943,7 @@ export class SyncEngine {
                 value: result.revision,
               }),
             );
-          if (
-            currentPending?.confirmationRequired === true ||
-            operation.upload?.offlineRequest
-          ) {
+          if (receipt) {
             requests.push(
               transaction.objectStore("settings").put({
                 key: operationOutcomeKey(operation.operationId),
@@ -2955,8 +2951,7 @@ export class SyncEngine {
                   operationId: operation.operationId,
                   path: operation.path,
                   revision: result.revision,
-                  operationFingerprint,
-                  contentDigest,
+                  ...receipt,
                   ...(operation.upload?.offlineRequest
                     ? {
                         offlineUpload: {
@@ -3783,7 +3778,7 @@ export class SyncEngine {
         const cached =
           entry.kind !== "metadata" &&
           snapshot.replica?.synced &&
-          snapshot.replica.kind === entry.kind &&
+          (snapshot.replica.kind === entry.kind || entry.kind === "binary") &&
           !snapshot.replica.onlineOnly &&
           snapshot.replica.revision === entry.revision
             ? await this.#vault.read(entry.path).catch(() => undefined)
