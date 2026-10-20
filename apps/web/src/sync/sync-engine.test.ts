@@ -411,17 +411,45 @@ describe("SyncEngine", () => {
       },
     );
     expect(engine.state.status).toBe("synced");
-    reclassified.kind = "binary";
-    await engine.refresh();
-    expect(await vault.read(reclassified.path)).toEqual(utf16Original);
-    expect(await localDatabase.get("replica", reclassified.path)).toMatchObject(
-      {
-        kind: "binary",
-        revision: reclassified.revision,
-      },
-    );
     await engine.stop();
     expect(elapsedMs).toBeLessThan(2_000);
+  });
+
+  test("restores original bytes when cached normalized text is reclassified as binary", async () => {
+    const utf16Original = Uint8Array.from([0xff, 0xfe, 0x68, 0, 0x69, 0]);
+    const entry: RemoteEntry = {
+      path: "text-limit.md",
+      kind: "binary",
+      entryType: "file",
+      size: utf16Original.length,
+      updatedAt: "2026-10-12T00:00:00.000Z",
+      revision: createHash("sha256").update(utf16Original).digest("hex"),
+      mediaType: "text/markdown",
+      textFormat: { encoding: "utf-16le", bom: true, newline: "lf" },
+    };
+    const { engine, vault, database } = await createEngine({
+      remote: transport({
+        listEntries: async () => [entry],
+        readEntry: async () => utf16Original.slice(),
+      }),
+    });
+    await vault.write(entry.path, encoder.encode("hi"));
+    await database.put("replica", {
+      ...entry,
+      kind: "text",
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+
+    await engine.refresh();
+
+    expect(await vault.read(entry.path)).toEqual(utf16Original);
+    expect(await database.get("replica", entry.path)).toMatchObject({
+      kind: "binary",
+      revision: entry.revision,
+    });
+    await engine.stop();
   });
 
   test.each(["listing", "content"])(

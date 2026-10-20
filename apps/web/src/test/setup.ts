@@ -26,4 +26,5 @@ if (typeof Range !== "undefined") {
 afterEach(() => {
   cleanup();
   globalThis.localStorage?.clear();
+  globalThis.sessionStorage?.clear();
 });

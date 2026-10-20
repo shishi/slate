@@ -8,10 +8,18 @@ import {
   waitFor,
 } from "@testing-library/react";
 import "fake-indexeddb/auto";
+import { useEffect, useState } from "react";
 import { describe, expect, test, vi } from "vitest";
 import "../test/setup";
 import { ApiError, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
+import {
+  closeWorkspacePath,
+  emptyWorkspaceState,
+  loadWorkspaceState,
+  openWorkspacePath,
+  saveWorkspaceState,
+} from "../features/workspace/workspace-state";
 import {
   DatabaseUpgradeBlockedError,
   type DraftMutationClaim,
@@ -1711,82 +1719,151 @@ describe("SyncProvider", () => {
     },
   );
 
-  test("keeps an interrupted erasure paused across restart and allows only another erasure", async () => {
-    vi.stubGlobal("navigator", {
-      storage: { persist: async () => true },
-      locks: {
-        request: (
-          _name: string,
-          _options: unknown,
-          operation: (lock: object) => unknown,
-        ) => Promise.resolve(operation({})),
-      },
-    });
-    const erasing = vi
-      .spyOn(localVaultStorage, "eraseLocalVault")
-      .mockRejectedValueOnce(new Error("storage unavailable"))
-      .mockResolvedValueOnce();
-    const openDatabase = vi.fn(() => openSlateDatabase("slate"));
-    const api = transportApi(async () => {
-      throw new Error("must not save during erasure");
-    });
-    function EraseProbe() {
-      const sync = useSyncServices();
-      return (
-        <button type="button" onClick={() => void sync?.eraseLocalData?.()}>
-          erase probe
-        </button>
+  test.each([false, true])(
+    "keeps an interrupted erasure paused across restart and clears the resumed workspace (session storage unavailable: %s)",
+    async (sessionUnavailable) => {
+      let workspace = openWorkspacePath(
+        emptyWorkspaceState(),
+        "closed-private.md",
       );
-    }
-    const first = render(
-      <SyncProvider api={api} openDatabase={openDatabase}>
-        <EraseProbe />
-      </SyncProvider>,
-    );
-    fireEvent.click(await screen.findByRole("button", { name: "erase probe" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "消去は完了していません",
-    );
-    expect(localStorage.getItem("slate.local-data-erasure")).toBe("pending");
-    expect(
-      screen.queryByRole("button", { name: "同期を再開" }),
-    ).not.toBeInTheDocument();
-    first.unmount();
-    const reopened = render(
-      <SyncProvider api={api} openDatabase={openDatabase}>
-        <EraseProbe />
-      </SyncProvider>,
-    );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "消去は完了していません",
-    );
-    expect(openDatabase).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "消去を再試行" }));
-    expect(
-      await screen.findByRole("heading", {
-        name: "この端末の Vault データを消去しました",
-      }),
-    ).toBeVisible();
-    expect(localStorage.getItem("slate.local-data-erasure")).toBe("erased");
-    expect(erasing).toHaveBeenCalledTimes(2);
-    // Another tab resumed and then began an erasure that has not completed.
-    // This tab still displays its old completion screen.
-    localStorage.setItem("slate.local-data-erasure", "pending");
-    fireEvent.click(screen.getByRole("button", { name: "同期を再開" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "消去は完了していません",
-    );
-    expect(localStorage.getItem("slate.local-data-erasure")).toBe("pending");
-    expect(openDatabase).toHaveBeenCalledTimes(1);
-    expect(erasing).toHaveBeenCalledTimes(2);
-    expect(
-      screen.queryByRole("button", { name: "同期を再開" }),
-    ).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "消去を再試行" })).toBeVisible();
-    reopened.unmount();
-    erasing.mockRestore();
-    vi.unstubAllGlobals();
-  });
+      workspace = closeWorkspacePath(workspace, "closed-private.md");
+      workspace = openWorkspacePath(workspace, "private.md");
+      saveWorkspaceState(workspace);
+      let sessionAccess: ReturnType<typeof vi.spyOn> | undefined;
+      vi.stubGlobal("navigator", {
+        storage: { persist: async () => true },
+        locks: {
+          request: (
+            _name: string,
+            _options: unknown,
+            operation: (lock: object) => unknown,
+          ) => Promise.resolve(operation({})),
+        },
+      });
+      const erasing = vi
+        .spyOn(localVaultStorage, "eraseLocalVault")
+        .mockRejectedValueOnce(new Error("storage unavailable"))
+        .mockResolvedValue();
+      const openDatabase = vi.fn(() => openSlateDatabase("slate"));
+      const api = transportApi(async () => {
+        throw new Error("must not save during erasure");
+      });
+      function EraseProbe() {
+        const sync = useSyncServices();
+        const [workspace] = useState(loadWorkspaceState);
+        useEffect(() => saveWorkspaceState(workspace), [workspace]);
+        return (
+          <>
+            <button type="button" onClick={() => void sync?.eraseLocalData?.()}>
+              erase probe
+            </button>
+            <output aria-label="restored workspace">
+              {JSON.stringify(workspace)}
+            </output>
+          </>
+        );
+      }
+      const first = render(
+        <SyncProvider api={api} openDatabase={openDatabase}>
+          <EraseProbe />
+        </SyncProvider>,
+      );
+      let reopened: ReturnType<typeof render> | undefined;
+      try {
+        fireEvent.click(
+          await screen.findByRole("button", { name: "erase probe" }),
+        );
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "消去は完了していません",
+        );
+        expect(localStorage.getItem("slate.local-data-erasure")).toBe(
+          "pending",
+        );
+        expect(
+          screen.queryByRole("button", { name: "同期を再開" }),
+        ).not.toBeInTheDocument();
+        first.unmount();
+        reopened = render(
+          <SyncProvider api={api} openDatabase={openDatabase}>
+            <EraseProbe />
+          </SyncProvider>,
+        );
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "消去は完了していません",
+        );
+        expect(openDatabase).toHaveBeenCalledTimes(1);
+        if (sessionUnavailable) {
+          sessionAccess = vi
+            .spyOn(window, "sessionStorage", "get")
+            .mockImplementation(() => {
+              throw new DOMException("storage unavailable", "SecurityError");
+            });
+        }
+        fireEvent.click(screen.getByRole("button", { name: "消去を再試行" }));
+        if (sessionUnavailable) {
+          expect(await screen.findByRole("alert")).toHaveTextContent(
+            "消去は完了していません",
+          );
+          expect(localStorage.getItem("slate.local-data-erasure")).toBe(
+            "pending",
+          );
+          expect(
+            screen.queryByRole("button", { name: "同期を再開" }),
+          ).not.toBeInTheDocument();
+          sessionAccess?.mockRestore();
+          fireEvent.click(screen.getByRole("button", { name: "消去を再試行" }));
+        }
+        expect(
+          await screen.findByRole("heading", {
+            name: "この端末の Vault データを消去しました",
+          }),
+        ).toBeVisible();
+        expect(localStorage.getItem("slate.local-data-erasure")).toBe("erased");
+        expect(erasing).toHaveBeenCalledTimes(sessionUnavailable ? 3 : 2);
+        // Another tab resumed and then began an erasure that has not completed.
+        // This tab still displays its old completion screen.
+        localStorage.setItem("slate.local-data-erasure", "pending");
+        fireEvent.click(screen.getByRole("button", { name: "同期を再開" }));
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "消去は完了していません",
+        );
+        expect(localStorage.getItem("slate.local-data-erasure")).toBe(
+          "pending",
+        );
+        expect(openDatabase).toHaveBeenCalledTimes(1);
+        expect(erasing).toHaveBeenCalledTimes(sessionUnavailable ? 3 : 2);
+        expect(
+          screen.queryByRole("button", { name: "同期を再開" }),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.getByRole("button", { name: "消去を再試行" }),
+        ).toBeVisible();
+        erasing.mockResolvedValue();
+        fireEvent.click(screen.getByRole("button", { name: "消去を再試行" }));
+        await screen.findByRole("heading", {
+          name: "この端末の Vault データを消去しました",
+        });
+        fireEvent.click(screen.getByRole("button", { name: "同期を再開" }));
+        expect(
+          await screen.findByRole("button", { name: "erase probe" }),
+        ).toBeVisible();
+        expect(screen.getByLabelText("restored workspace")).toHaveTextContent(
+          JSON.stringify(emptyWorkspaceState()),
+        );
+        await waitFor(() =>
+          expect(
+            JSON.parse(localStorage.getItem("slate.workspace.v1") ?? "null"),
+          ).toEqual(emptyWorkspaceState()),
+        );
+      } finally {
+        reopened?.unmount();
+        first.unmount();
+        sessionAccess?.mockRestore();
+        erasing.mockRestore();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
   test("blocks automatic saves when persisted Undo reconciliation fails at startup", async () => {
     const databaseName = `slate-provider-undo-startup-${crypto.randomUUID()}`;
     const database = await openSlateDatabase(databaseName);

@@ -204,6 +204,9 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
   const independent = await context.newPage();
   try {
     await follower.goto("/");
+    await expect(
+      follower.getByRole("tab", { name: path, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
     await follower
       .getByRole("treeitem", { name: path, exact: true })
       .press("Enter");
@@ -224,6 +227,37 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
     await expect(
       independent.getByRole("textbox", { name: "本文エディター" }),
     ).toHaveAttribute("contenteditable", "true");
+    await page.getByRole("tab", { name: path, exact: true }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            JSON.parse(localStorage.getItem("slate.workspace.v1") ?? "{}")
+              .activePath,
+        ),
+      )
+      .toBe(path);
+    await expect
+      .poll(() =>
+        independent.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+      )
+      .toBe(true);
+    await context.setOffline(true);
+    await independent.reload();
+    await expect(
+      independent.getByRole("tab", { name: otherPath, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+    await expect(
+      independent.getByRole("textbox", { name: "本文エディター" }),
+    ).toHaveText("<p>initial</p>");
+    await expect(
+      independent.getByRole("textbox", { name: "本文エディター" }),
+    ).toHaveAttribute("contenteditable", "true");
+    await expect(
+      page.getByRole("tab", { name: path, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+    await expect(editor).toHaveAttribute("contenteditable", "true");
+    await context.setOffline(false);
     await independent.close();
 
     await editor.fill("<p>dirty handoff</p>");

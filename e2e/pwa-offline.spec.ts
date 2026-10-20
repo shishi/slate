@@ -1127,6 +1127,9 @@ test("erases device Vault data offline and only replicates after explicit resume
     await expect(
       other.getByRole("treeitem", { name: path, exact: true }),
     ).toBeVisible();
+    await expect(
+      other.getByRole("tab", { name: path, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
     await context.setOffline(true);
     await editor.fill("<p>unsynced private content</p>");
     await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
@@ -1218,7 +1221,7 @@ test("erases device Vault data offline and only replicates after explicit resume
         (await indexedDB.databases()).some((db) => db.name === "slate"),
       ),
     ).toBe(true);
-    await other.close();
+    await other.goto("about:blank");
     await page
       .getByRole("button", { name: "消去を再試行", exact: true })
       .click();
@@ -1248,6 +1251,7 @@ test("erases device Vault data offline and only replicates after explicit resume
             (db) => db.name === "slate" || db.name === "slate-local-vault",
           ),
           workspace: localStorage.getItem("slate.workspace.v1"),
+          sessionWorkspace: sessionStorage.getItem("slate.workspace.v1"),
           unrelated: localStorage.getItem("unrelated-preference"),
           serviceWorker: navigator.serviceWorker.controller !== null,
         };
@@ -1257,6 +1261,7 @@ test("erases device Vault data offline and only replicates after explicit resume
       opfs: [],
       vaultDatabases: [],
       workspace: null,
+      sessionWorkspace: null,
       unrelated: "keep",
       serviceWorker: true,
     });
@@ -1278,6 +1283,78 @@ test("erases device Vault data offline and only replicates after explicit resume
     await expect(
       page.getByRole("treeitem", { name: path, exact: true }),
     ).toBeVisible();
+    await expect(
+      page.getByRole("tab", { name: path, exact: true }),
+    ).toHaveCount(0);
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          JSON.parse(sessionStorage.getItem("slate.workspace.v1") ?? "null"),
+        ),
+      )
+      .toEqual({
+        tabs: [],
+        activePath: null,
+        recentPaths: [],
+      });
+    const newPath = "after-erasure.md";
+    const explorer = page.getByRole("region", { name: "ファイル一覧" });
+    await explorer.focus();
+    await explorer.press("Shift+F10");
+    await page
+      .getByRole("menu", { name: "ファイル一覧 の操作" })
+      .getByRole("menuitem", { name: "ファイルを作成" })
+      .click();
+    await page
+      .getByRole("textbox", { name: "新しいファイルのパス" })
+      .fill(newPath);
+    await page.getByRole("button", { name: "作成", exact: true }).click();
+    await expect(
+      page.getByRole("dialog", { name: "ファイルを作成" }),
+    ).toBeHidden();
+    await page
+      .getByRole("textbox", { name: "本文エディター" })
+      .fill("fresh workspace after erasure");
+    await expect
+      .poll(
+        async () =>
+          (
+            await (
+              await page.request.get(`/api/v1/files?path=${newPath}`)
+            ).json()
+          ).content,
+      )
+      .toContain("fresh workspace after erasure");
+    await other.goto("/");
+    await expect(
+      other.getByRole("treeitem", { name: path, exact: true }),
+    ).toBeVisible();
+    await test.info().attach("returned-window-workspace", {
+      contentType: "application/json",
+      body: JSON.stringify(
+        await other.evaluate(() => ({
+          sessionWorkspace: JSON.parse(
+            sessionStorage.getItem("slate.workspace.v1") ?? "null",
+          ),
+          sharedWorkspace: JSON.parse(
+            localStorage.getItem("slate.workspace.v1") ?? "null",
+          ),
+          erasure: localStorage.getItem("slate.local-data-erasure"),
+          selectedTabs: Array.from(
+            document.querySelectorAll('[role="tab"][aria-selected="true"]'),
+          ).map((tab) => tab.textContent),
+        })),
+      ),
+    });
+    await expect(
+      other.getByRole("tab", { name: path, exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      other.getByRole("tab", { name: newPath, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+    await expect(
+      other.getByRole("textbox", { name: "本文エディター" }),
+    ).toContainText("fresh workspace after erasure");
     await page
       .getByRole("treeitem", { name: path, exact: true })
       .press("Enter");

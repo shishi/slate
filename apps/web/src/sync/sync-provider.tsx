@@ -48,6 +48,7 @@ import type {
 } from "../api/generated";
 import type { BrowserApi } from "../app";
 import { availableFilePath } from "../features/attachments/attachment-markup";
+import { WORKSPACE_GENERATION_KEY } from "../features/workspace/workspace-state";
 import {
   type BrowserMutationGate,
   consumeMutationClaim,
@@ -5091,6 +5092,8 @@ export function SyncProvider({
           localStorage.setItem(LOCAL_ERASURE_KEY, "pending");
           await eraseLocalVault();
           await deleteSlateDatabase();
+          sessionStorage.removeItem("slate.workspace.v1");
+          sessionStorage.removeItem(WORKSPACE_GENERATION_KEY);
           for (const key of [
             "slate.workspace.v1",
             "slate.workspace-layout.v1",
@@ -5098,6 +5101,7 @@ export function SyncProvider({
           ]) {
             localStorage.removeItem(key);
           }
+          localStorage.setItem(WORKSPACE_GENERATION_KEY, crypto.randomUUID());
           localStorage.setItem(LOCAL_ERASURE_KEY, "erased");
           setErasureState("erased");
         },

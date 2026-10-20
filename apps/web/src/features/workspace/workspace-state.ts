@@ -1,4 +1,5 @@
 export const WORKSPACE_STATE_KEY = "slate.workspace.v1";
+export const WORKSPACE_GENERATION_KEY = "slate.workspace-generation.v1";
 
 const MAX_RECENT_PATHS = 20;
 const MAX_SCROLL_TOP = 100_000_000;
@@ -108,26 +109,51 @@ function parseWorkspaceState(value: unknown): WorkspaceState | null {
   };
 }
 
-export function loadWorkspaceState(
-  storage: WorkspaceStorage = globalThis.localStorage,
-): WorkspaceState {
-  try {
-    const serialized = storage.getItem(WORKSPACE_STATE_KEY);
-    if (!serialized) return emptyWorkspaceState();
-    return parseWorkspaceState(JSON.parse(serialized)) ?? emptyWorkspaceState();
-  } catch {
-    return emptyWorkspaceState();
+function workspaceStorages(
+  storage?: WorkspaceStorage,
+): Array<() => WorkspaceStorage> {
+  return storage
+    ? [() => storage]
+    : [() => globalThis.sessionStorage, () => globalThis.localStorage];
+}
+
+export function loadWorkspaceState(storage?: WorkspaceStorage): WorkspaceState {
+  for (const [index, getStorage] of workspaceStorages(storage).entries()) {
+    try {
+      const target = getStorage();
+      if (
+        !storage &&
+        index === 0 &&
+        (target.getItem(WORKSPACE_GENERATION_KEY) ?? "") !==
+          (globalThis.localStorage.getItem(WORKSPACE_GENERATION_KEY) ?? "")
+      )
+        continue;
+      const serialized = target.getItem(WORKSPACE_STATE_KEY);
+      if (!serialized) continue;
+      const state = parseWorkspaceState(JSON.parse(serialized));
+      if (state) return state;
+    } catch {}
   }
+  return emptyWorkspaceState();
 }
 
 export function saveWorkspaceState(
   state: WorkspaceState,
-  storage: WorkspaceStorage = globalThis.localStorage,
+  storage?: WorkspaceStorage,
 ): void {
-  try {
-    storage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(state));
-  } catch {
-    // Workspace preferences are best-effort and never block editing.
+  for (const [index, getStorage] of workspaceStorages(storage).entries()) {
+    try {
+      const target = getStorage();
+      const generation =
+        !storage && index === 0
+          ? (globalThis.localStorage.getItem(WORKSPACE_GENERATION_KEY) ?? "")
+          : undefined;
+      target.setItem(WORKSPACE_STATE_KEY, JSON.stringify(state));
+      if (generation !== undefined)
+        target.setItem(WORKSPACE_GENERATION_KEY, generation);
+    } catch {
+      // Workspace preferences are best-effort and never block editing.
+    }
   }
 }
 

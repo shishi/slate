@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
   closeWorkspacePath,
   emptyWorkspaceState,
@@ -114,6 +114,8 @@ describe("workspace state", () => {
   });
 
   test("persists only bounded valid entries and reconciles missing Vault files", () => {
+    const otherWindow = openWorkspacePath(emptyWorkspaceState(), "other.md");
+    sessionStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(otherWindow));
     const storage = new Map<string, string>();
     const adapter = {
       getItem: (key: string) => storage.get(key) ?? null,
@@ -126,6 +128,9 @@ describe("workspace state", () => {
     saveWorkspaceState(state, adapter);
 
     expect(storage.has(WORKSPACE_STATE_KEY)).toBe(true);
+    expect(
+      JSON.parse(sessionStorage.getItem(WORKSPACE_STATE_KEY) ?? "null"),
+    ).toEqual(otherWindow);
     expect(
       reconcileWorkspaceState(loadWorkspaceState(adapter), [
         "one.md",
@@ -156,4 +161,84 @@ describe("workspace state", () => {
     );
     expect(loadWorkspaceState(adapter)).toEqual(emptyWorkspaceState());
   });
+
+  test("restores this window after another window saves and seeds new windows from the shared workspace", () => {
+    const initial = openWorkspacePath(emptyWorkspaceState(), "initial.md");
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(initial));
+    expect(loadWorkspaceState()).toEqual(initial);
+
+    let own = openWorkspacePath(initial, "own.md");
+    own = toggleWorkspacePin(own, "initial.md");
+    own = reorderWorkspaceTab(own, "own.md", "initial.md");
+    own = setWorkspaceScroll(own, "own.md", "source", 81);
+    own = setWorkspaceScroll(own, "own.md", "preview", 144);
+    saveWorkspaceState(own);
+    expect(
+      JSON.parse(localStorage.getItem(WORKSPACE_STATE_KEY) ?? "null"),
+    ).toEqual(own);
+
+    const other = openWorkspacePath(emptyWorkspaceState(), "other.md");
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(other));
+    expect(loadWorkspaceState()).toEqual(own);
+
+    localStorage.setItem("slate.workspace-generation.v1", "after-erasure");
+    expect(loadWorkspaceState()).toEqual(other);
+    saveWorkspaceState(other);
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(initial));
+    expect(loadWorkspaceState()).toEqual(other);
+    const read = Storage.prototype.getItem;
+    const deniedGeneration = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(function (this: Storage, key) {
+        if (this === sessionStorage && key === "slate.workspace-generation.v1")
+          throw new DOMException("storage rejected", "SecurityError");
+        return read.call(this, key);
+      });
+    try {
+      expect(loadWorkspaceState()).toEqual(initial);
+    } finally {
+      deniedGeneration.mockRestore();
+    }
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(other));
+
+    sessionStorage.clear();
+    expect(loadWorkspaceState()).toEqual(other);
+    saveWorkspaceState(emptyWorkspaceState());
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(other));
+    expect(loadWorkspaceState()).toEqual(emptyWorkspaceState());
+  });
+
+  test.each(["sessionStorage", "localStorage", "session generation"] as const)(
+    "retains the workspace when %s rejects saving",
+    (rejectedStorage) => {
+      const own = openWorkspacePath(emptyWorkspaceState(), "own.md");
+      localStorage.setItem("slate.workspace-generation.v1", "before-erasure");
+      saveWorkspaceState(
+        openWorkspacePath(emptyWorkspaceState(), "old-private.md"),
+      );
+      localStorage.setItem("slate.workspace-generation.v1", "after-erasure");
+      const write = Storage.prototype.setItem;
+      const rejected =
+        rejectedStorage === "localStorage" ? localStorage : sessionStorage;
+      const spy = vi
+        .spyOn(Storage.prototype, "setItem")
+        .mockImplementation(function (this: Storage, key, value) {
+          if (
+            this === rejected &&
+            key ===
+              (rejectedStorage === "session generation"
+                ? "slate.workspace-generation.v1"
+                : WORKSPACE_STATE_KEY)
+          )
+            throw new DOMException("storage rejected", "QuotaExceededError");
+          return write.call(this, key, value);
+        });
+      try {
+        expect(() => saveWorkspaceState(own)).not.toThrow();
+        expect(loadWorkspaceState()).toEqual(own);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
 });
