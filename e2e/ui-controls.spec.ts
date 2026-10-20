@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
@@ -1165,7 +1166,67 @@ test("applies a real service worker update only after pending edits synchronize"
 }) => {
   const workerPath = resolve("apps/web/dist/sw.js");
   const originalWorker = await readFile(workerPath, "utf8");
-  const path = "controls-update.md";
+  const helperScripts = await Promise.all(
+    ["share-target.js", "vault-content.js"].map(async (name) => {
+      const path = resolve("apps/web/dist", name);
+      const content = await readFile(path, "utf8");
+      return {
+        name,
+        path,
+        content,
+        digest: createHash("sha256").update(content).digest("hex"),
+      };
+    }),
+  );
+  const shareTarget = helperScripts[0];
+  const legacyWorker = helperScripts.reduce(
+    (worker, helper) =>
+      worker.replace(`/${helper.name}?v=${helper.digest}`, `/${helper.name}`),
+    originalWorker,
+  );
+  const updatedShareTarget = shareTarget.content.replace(
+    "encodeURIComponent(file.name)",
+    'encodeURIComponent("updated-" + file.name)',
+  );
+  expect(updatedShareTarget).not.toBe(shareTarget.content);
+  const updatedDigest = createHash("sha256")
+    .update(updatedShareTarget)
+    .digest("hex");
+  const originalPrecacheEntry = `url:"share-target.js",revision:"${createHash(
+    "md5",
+  )
+    .update(shareTarget.content)
+    .digest("hex")}"`;
+  const updatedPrecacheEntry = `url:"share-target.js",revision:"${createHash(
+    "md5",
+  )
+    .update(updatedShareTarget)
+    .digest("hex")}"`;
+  expect(originalWorker).toContain(originalPrecacheEntry);
+  const updatedWorker = originalWorker
+    .replace(
+      `/share-target.js?v=${shareTarget.digest}`,
+      `/share-target.js?v=${updatedDigest}`,
+    )
+    .replace(originalPrecacheEntry, updatedPrecacheEntry);
+  const shareFile = async (name: string) => {
+    await page.evaluate((name) => {
+      const form = document.createElement("form");
+      form.action = "/share-target";
+      form.method = "POST";
+      form.enctype = "multipart/form-data";
+      const input = document.createElement("input");
+      input.type = "file";
+      input.name = "files";
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(["shared update"], name));
+      input.files = transfer.files;
+      form.append(input);
+      document.body.append(form);
+      form.submit();
+    }, name);
+  };
+  const path = `controls-update-${crypto.randomUUID()}.md`;
   await page.request.post("/api/v1/operations/create-file", {
     data: {
       path,
@@ -1176,16 +1237,25 @@ test("applies a real service worker update only after pending edits synchronize"
     },
   });
   try {
+    await writeFile(workerPath, legacyWorker);
     await page.goto("/");
-    await page
-      .getByRole("treeitem", { name: path, exact: true })
-      .press("Enter");
     await page.waitForFunction(() =>
       Boolean(navigator.serviceWorker.controller),
     );
+    const sharedName = `worker-update-${crypto.randomUUID()}.txt`;
+    await shareFile(sharedName);
+    const inbox = page.getByRole("region", {
+      name: "共有されたファイル",
+      exact: true,
+    });
+    await expect(inbox.getByText(sharedName, { exact: true })).toBeVisible();
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("Enter");
+    await writeFile(shareTarget.path, updatedShareTarget);
     await writeFile(
       workerPath,
-      `${originalWorker}\n// E2E update ${crypto.randomUUID()}\n`,
+      `${updatedWorker}\n// E2E update ${crypto.randomUUID()}\n`,
     );
     await page.evaluate(async () => {
       await (await navigator.serviceWorker.ready).update();
@@ -1218,11 +1288,20 @@ test("applies a real service worker update only after pending edits synchronize"
     const reloaded = page.waitForEvent("load");
     await apply.click();
     await reloaded;
-    await expect(banner).toBeHidden();
     await expect(editor).toContainText("Keep this pending edit");
+    const updatedName = `worker-update-${crypto.randomUUID()}.txt`;
+    await shareFile(updatedName);
+    await expect(
+      inbox.getByText(`updated-${updatedName}`, { exact: true }),
+    ).toBeVisible();
+    await expect(banner).toBeHidden();
+    for (const helper of helperScripts) {
+      expect(originalWorker).toContain(`/${helper.name}?v=${helper.digest}`);
+    }
   } finally {
     await context.setOffline(false);
     await writeFile(workerPath, originalWorker);
+    await writeFile(shareTarget.path, shareTarget.content);
   }
 });
 

@@ -38,6 +38,7 @@ import {
   highlightActiveLine,
   keymap,
   lineNumbers,
+  runScopeHandlers,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import {
@@ -1078,6 +1079,35 @@ export function SourceEditor({
       cancelInitialScroll();
       onUserScrollIntentRef.current?.();
     };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      markUserScroll();
+      if (
+        !event.isTrusted ||
+        event.defaultPrevented ||
+        event.key !== "Enter" ||
+        event.keyCode !== 13 ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        view.compositionStarted ||
+        view.state.readOnly ||
+        !view.state.facet(EditorView.editable) ||
+        !/Android\b/.test(editorWindow?.navigator.userAgent ?? "") ||
+        !(view.contentDOM as HTMLElement & { editContext?: unknown })
+          .editContext ||
+        event.target !== view.contentDOM
+      )
+        return;
+      // Expire Escape's temporary Tab escape without changing persistent mode.
+      view.setTabFocusMode(-1);
+      // CodeMirror's Android delay merges Enter presses within a frame.
+      if (runScopeHandlers(view, event, "editor")) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
     cancelInitialScrollRef.current = cancelInitialScroll;
     const handleScroll = () => {
       const viewportTop = Math.max(
@@ -1098,8 +1128,8 @@ export function SourceEditor({
     };
     view.scrollDOM.addEventListener("scroll", handleScroll, { passive: true });
     view.scrollDOM.addEventListener("wheel", markUserScroll, { passive: true });
-    view.scrollDOM.addEventListener("keydown", markUserScroll, {
-      passive: true,
+    view.scrollDOM.addEventListener("keydown", handleKeyDown, {
+      capture: true,
     });
     view.scrollDOM.addEventListener("pointerdown", markUserScroll, {
       passive: true,
@@ -1124,7 +1154,7 @@ export function SourceEditor({
       }
       view.scrollDOM.removeEventListener("scroll", handleScroll);
       view.scrollDOM.removeEventListener("wheel", markUserScroll);
-      view.scrollDOM.removeEventListener("keydown", markUserScroll);
+      view.scrollDOM.removeEventListener("keydown", handleKeyDown, true);
       view.scrollDOM.removeEventListener("pointerdown", markUserScroll);
       view.scrollDOM.removeEventListener("touchstart", markUserScroll);
       view.destroy();

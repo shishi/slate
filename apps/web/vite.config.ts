@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
@@ -123,7 +124,12 @@ export default defineConfig({
         ],
       },
       workbox: {
-        importScripts: ["/share-target.js", "/vault-content.js"],
+        importScripts: ["share-target.js", "vault-content.js"].map((name) => {
+          const digest = createHash("sha256")
+            .update(readFileSync(new URL(`./public/${name}`, import.meta.url)))
+            .digest("hex");
+          return `/${name}?v=${digest}`;
+        }),
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         navigateFallback: "index.html",
