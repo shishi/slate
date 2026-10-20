@@ -4957,6 +4957,7 @@ export function startAutomaticSync(
   isOnline = () => navigator.onLine,
   browserWindow: Window = window,
   reconnect?: () => Promise<void>,
+  resume?: () => void,
 ): () => void {
   let synchronizing: Promise<void> | null = null;
   let rerunRequested = false;
@@ -4969,6 +4970,7 @@ export function startAutomaticSync(
     );
   };
   const synchronize = (restart?: () => Promise<void>) => {
+    if (browserWindow.document.visibilityState === "hidden") return;
     if (!restart && !canSynchronize()) return;
     if (synchronizing && !restart) {
       rerunRequested = true;
@@ -4977,6 +4979,7 @@ export function startAutomaticSync(
     const running = Promise.resolve().then(async () => {
       let passes = 0;
       do {
+        if (browserWindow.document.visibilityState === "hidden") return;
         rerunRequested = false;
         passes += 1;
         if (passes === 1 && restart) await restart();
@@ -4999,6 +5002,7 @@ export function startAutomaticSync(
     wasOnline = false;
   };
   const handleOnline = () => {
+    if (browserWindow.document.visibilityState === "hidden") return;
     const reconnected = !wasOnline;
     wasOnline = isOnline();
     if (!wasOnline) return;
@@ -5012,17 +5016,27 @@ export function startAutomaticSync(
         : undefined,
     );
   };
+  const handleVisibility = () => {
+    if (browserWindow.document.visibilityState === "hidden") return;
+    if ((!wasOnline && isOnline()) || !resume) handleOnline();
+    resume?.();
+  };
   const retryTimer = browserWindow.setInterval(() => {
     if (isOnline()) synchronize();
     else wasOnline = false;
   }, 1_000);
   browserWindow.addEventListener("online", handleOnline);
   browserWindow.addEventListener("offline", handleOffline);
+  browserWindow.document.addEventListener("visibilitychange", handleVisibility);
 
   return () => {
     browserWindow.clearInterval(retryTimer);
     browserWindow.removeEventListener("online", handleOnline);
     browserWindow.removeEventListener("offline", handleOffline);
+    browserWindow.document.removeEventListener(
+      "visibilitychange",
+      handleVisibility,
+    );
     synchronizing = null;
   };
 }
@@ -5140,7 +5154,6 @@ export function SyncProvider({
     let releaseSession: (() => Promise<void>) | undefined;
     let unsubscribe: (() => void) | undefined;
     let detachAutomaticSync: (() => void) | undefined;
-    let detachResultRefresh: (() => void) | undefined;
     const syncControl =
       typeof BroadcastChannel !== "undefined"
         ? new BroadcastChannel("slate-sync-control")
@@ -5151,7 +5164,6 @@ export function SyncProvider({
       active = false;
       recoveryController.abort();
       detachAutomaticSync?.();
-      detachResultRefresh?.();
       syncControl?.close();
       unsubscribe?.();
       ownedTransport?.resumeBackgroundReads();
@@ -5274,7 +5286,34 @@ export function SyncProvider({
         setSynchronizing(true);
         const running = (async () => {
           const signal = recoveryController.signal;
+          const waitUntilVisible = async () => {
+            signal.throwIfAborted();
+            if (document.visibilityState === "hidden")
+              await new Promise<void>((resolve, reject) => {
+                const cleanup = () => {
+                  document.removeEventListener(
+                    "visibilitychange",
+                    onVisibility,
+                  );
+                  signal.removeEventListener("abort", onAbort);
+                };
+                const onVisibility = () => {
+                  if (document.visibilityState === "hidden") return;
+                  cleanup();
+                  resolve();
+                };
+                const onAbort = () => {
+                  cleanup();
+                  reject(signal.reason);
+                };
+                document.addEventListener("visibilitychange", onVisibility);
+                signal.addEventListener("abort", onAbort, { once: true });
+              });
+            signal.throwIfAborted();
+          };
+          await waitUntilVisible();
           await queue.flush();
+          await waitUntilVisible();
           try {
             await reconcileMoveIntents(
               api,
@@ -5283,7 +5322,7 @@ export function SyncProvider({
               mutationGate,
               signal,
             );
-            if (!active) return;
+            await waitUntilVisible();
             await reconcileUndoIntents(
               api,
               database,
@@ -5292,21 +5331,23 @@ export function SyncProvider({
               signal,
             );
           } catch (error) {
-            engine.markMoveRecoveryBlocked();
+            if (!signal.aborted) engine.markMoveRecoveryBlocked();
             throw error;
           }
-          if (!active) return;
+          await waitUntilVisible();
           if (sendPending) await engine.synchronize();
-          if (!active) return;
+          await waitUntilVisible();
           if (!refreshRemote) {
             await refreshStaleRecoveries();
+            await waitUntilVisible();
             return;
           }
           if (engine.state.status === "save_error")
             throw new Error("sync_save_failed");
           await engine.refresh();
-          if (!active) return;
+          await waitUntilVisible();
           await refreshStaleRecoveries();
+          await waitUntilVisible();
           if (
             ["error", "offline", "quota_error", "save_error"].includes(
               engine.state.status,
@@ -5315,6 +5356,7 @@ export function SyncProvider({
             throw new Error("sync_refresh_failed");
           if (offlineApi.getSettings)
             await offlineApi.getSettings().catch(() => undefined);
+          await waitUntilVisible();
         })();
         backgroundSync = running;
         const clear = () => {
@@ -5352,9 +5394,6 @@ export function SyncProvider({
           })
           .catch(() => undefined);
       };
-      document.addEventListener("visibilitychange", refreshResults);
-      detachResultRefresh = () =>
-        document.removeEventListener("visibilitychange", refreshResults);
       if (syncControl)
         syncControl.onmessage = (event: MessageEvent<unknown>) => {
           if (
@@ -5373,6 +5412,7 @@ export function SyncProvider({
         () => navigator.onLine,
         window,
         retrySynchronization,
+        refreshResults,
       );
       const staleClaim = async (
         claimId: string,

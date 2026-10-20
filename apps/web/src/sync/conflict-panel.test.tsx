@@ -1109,85 +1109,385 @@ describe("SyncProvider", () => {
     },
   );
 
-  test("defers background result reads and shows the latest queue when visible again", async () => {
-    const databaseName = "background-result-refresh";
-    const database = await openSlateDatabase(databaseName);
-    let control: ControlChannel | undefined;
-    class ControlChannel {
-      onmessage: ((event: MessageEvent) => void) | null = null;
-      postMessage = vi.fn();
-      close = vi.fn();
-      constructor(name: string) {
-        if (name === "slate-sync-control") control = this;
-      }
-    }
-    vi.stubGlobal("BroadcastChannel", ControlChannel);
-    const visibility = vi
-      .spyOn(document, "visibilityState", "get")
-      .mockReturnValue("visible");
-    function QueueProbe() {
-      const sync = useSyncServices();
-      capturedSyncServices = sync;
-      return (
-        <output aria-label="送信待ち">
-          {sync?.state.uploadRequests
-            ?.flatMap((request) => request.paths)
-            .join("|") || "none"}
-        </output>
-      );
-    }
-    const view = render(
-      <SyncProvider
-        api={transportApi(vi.fn())}
-        openDatabase={async () => database}
-      >
-        <QueueProbe />
-      </SyncProvider>,
-    );
-    try {
-      await screen.findByRole("status", { name: "送信待ち" });
-      await waitFor(() =>
-        expect(capturedSyncServices?.synchronizing).toBe(false),
-      );
-      await database.put("pendingOperations", {
-        operationId: "other-tab-upload",
-        path: "_assets/shared.bin",
-        baseRevision: "local-upload:other-tab-upload",
-        content: "",
+  test.each(["startup", "offline-startup", "stale-startup", "peer-retry"])(
+    "resumes hidden recovery after %s while preserving edits and startup restrictions",
+    async (trigger) => {
+      const databaseName = `hidden-recovery-${trigger}`;
+      const database = await openSlateDatabase(databaseName);
+      const pending = {
+        operationId: "hidden-recovery-save",
+        path: "note.md",
+        baseRevision: "base",
+        content: "retained body\n日本語\n",
         createdAt: 1,
-        upload: {
-          actor: "test",
-          client: "test",
-          content: new Uint8Array([7]),
-          mediaType: "application/octet-stream",
-          request: { kind: "upload", path: "_assets/shared.bin" },
+        authoredAt: "2026-10-20T11:15:00+09:00",
+      };
+      await database.put("pendingOperations", pending);
+      if (trigger === "stale-startup")
+        await database.put("settings", {
+          key: "mutationClaim:draft:stale.md",
+          value: {
+            claimId: "draft:stale.md",
+            kind: "draft",
+            requestedPath: "stale.md",
+            effectivePath: "stale.md",
+            baseRevision: "stale-base",
+            errorCode: "stale_mutation_path",
+            payload: {
+              path: "stale.md",
+              revision: 1,
+              baseRevision: "stale-base",
+              content: "retained stale edit",
+              updatedAt: 1,
+            },
+          },
+        });
+      const connectivity = vi
+        .spyOn(navigator, "onLine", "get")
+        .mockReturnValue(trigger !== "offline-startup");
+      let control: ControlChannel | undefined;
+      class ControlChannel {
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        postMessage = vi.fn();
+        close = vi.fn();
+        constructor(name: string) {
+          if (name === "slate-sync-control") control = this;
+        }
+      }
+      vi.stubGlobal("BroadcastChannel", ControlChannel);
+      const visibility = vi
+        .spyOn(document, "visibilityState", "get")
+        .mockReturnValue(trigger === "peer-retry" ? "visible" : "hidden");
+      const began = Promise.withResolvers<void>();
+      let stalledSignal: AbortSignal | undefined;
+      const saveText = vi.fn(
+        async (
+          request: Parameters<BrowserApi["saveText"]>[0],
+          signal?: AbortSignal,
+        ) => {
+          if (trigger === "peer-retry" && !stalledSignal) {
+            stalledSignal = signal;
+            began.resolve();
+            await new Promise<void>((_, reject) => {
+              signal?.addEventListener("abort", () =>
+                reject(new NetworkError(new TypeError("interrupted"))),
+              );
+            });
+          }
+          return {
+            operationId: request.operationId,
+            kind: "save" as const,
+            path: request.path,
+            content: request.content,
+            revision: "confirmed",
+            replayed: false,
+            warnings: [],
+          };
         },
-      });
+      );
+      const api = transportApi(saveText);
+      api.getTree = vi.fn(async () => ({ entries: [] }));
+      const resumedRecovery = Promise.withResolvers<void>();
+      const releaseRecovery = Promise.withResolvers<void>();
       const getAll = database.getAll.bind(database);
-      const reads = vi.spyOn(database, "getAll").mockImplementation(getAll);
-      const version = capturedSyncServices?.replicaVersion ?? 0;
-      visibility.mockReturnValue("hidden");
-      await act(async () => {
-        control?.onmessage?.(
-          new MessageEvent("message", { data: { type: "results" } }),
+      const reads = vi
+        .spyOn(database, "getAll")
+        .mockImplementation(async (...args) => {
+          const result = await getAll(...args);
+          if (
+            (trigger === "offline-startup" || trigger === "stale-startup") &&
+            document.visibilityState === "visible" &&
+            args[0] === "undoIntents"
+          ) {
+            resumedRecovery.resolve();
+            await releaseRecovery.promise;
+          }
+          return result;
+        });
+      capturedSyncServices = null;
+      const view = render(
+        <SyncProvider api={api} openDatabase={async () => database}>
+          <RecoveryProbe />
+        </SyncProvider>,
+      );
+      try {
+        await waitFor(() => expect(capturedSyncServices).not.toBeNull());
+        if (trigger === "peer-retry") {
+          await began.promise;
+          visibility.mockReturnValue("hidden");
+          const recoveryReads = reads.mockClear();
+          await act(async () => {
+            control?.onmessage?.(
+              new MessageEvent("message", { data: { type: "retry" } }),
+            );
+          });
+          await waitFor(() => expect(stalledSignal?.aborted).toBe(true));
+          await waitFor(() =>
+            expect(capturedSyncServices?.synchronizing).toBe(true),
+          );
+          expect(
+            recoveryReads.mock.calls.filter(
+              ([store]) => store === "moveIntents" || store === "undoIntents",
+            ),
+          ).toEqual([]);
+          recoveryReads.mockRestore();
+        } else {
+          await waitFor(() =>
+            expect(capturedSyncServices?.synchronizing).toBe(true),
+          );
+          expect(saveText).not.toHaveBeenCalled();
+          expect(api.getTree).not.toHaveBeenCalled();
+        }
+        expect(
+          await database.get("pendingOperations", pending.operationId),
+        ).toEqual(expect.objectContaining(pending));
+        visibility.mockReturnValue("visible");
+        fireEvent(document, new Event("visibilitychange"));
+        if (trigger === "offline-startup" || trigger === "stale-startup") {
+          await resumedRecovery.promise;
+          releaseRecovery.resolve();
+          await waitFor(() =>
+            expect(capturedSyncServices?.synchronizing).toBe(false),
+          );
+          expect(saveText).not.toHaveBeenCalled();
+          expect(
+            await database.get("pendingOperations", pending.operationId),
+          ).toEqual(expect.objectContaining(pending));
+          if (trigger === "offline-startup")
+            expect(api.getTree).not.toHaveBeenCalled();
+          return;
+        }
+        await waitFor(() =>
+          expect(capturedSyncServices?.state.pendingCount).toBe(0),
         );
-      });
-      expect(reads).not.toHaveBeenCalled();
-      visibility.mockReturnValue("visible");
-      fireEvent(document, new Event("visibilitychange"));
-      await waitFor(() =>
+        expect(saveText).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            operationId: pending.operationId,
+            content: pending.content,
+            authoredAt: pending.authoredAt,
+          }),
+          expect.any(AbortSignal),
+        );
+        expect(saveText).toHaveBeenCalledTimes(trigger === "startup" ? 1 : 2);
+        expect(await database.getAll("pendingOperations")).toEqual([]);
+      } finally {
+        releaseRecovery.resolve();
+        view.unmount();
+        reads.mockRestore();
+        visibility.mockRestore();
+        connectivity.mockRestore();
+        vi.unstubAllGlobals();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
+
+  test.each([false, true, "reconnect"])(
+    "defers background result reads and shows the latest queue when visible again (hidden startup: %s)",
+    async (hiddenStartup) => {
+      const databaseName = `background-result-refresh-${hiddenStartup}`;
+      const database = await openSlateDatabase(databaseName);
+      let control: ControlChannel | undefined;
+      class ControlChannel {
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        postMessage = vi.fn();
+        close = vi.fn();
+        constructor(name: string) {
+          if (name === "slate-sync-control") control = this;
+        }
+      }
+      vi.stubGlobal("BroadcastChannel", ControlChannel);
+      const visibility = vi
+        .spyOn(document, "visibilityState", "get")
+        .mockReturnValue(hiddenStartup ? "hidden" : "visible");
+      const connectivity = vi
+        .spyOn(navigator, "onLine", "get")
+        .mockReturnValue(!hiddenStartup);
+      function QueueProbe() {
+        const sync = useSyncServices();
+        capturedSyncServices = sync;
+        return (
+          <output aria-label="送信待ち">
+            {sync?.state.uploadRequests
+              ?.flatMap((request) => request.paths)
+              .join("|") || "none"}
+            {sync?.state.serverRequests
+              ?.map((request) => `${request.paths.join(",")}:${request.status}`)
+              .join("|")}
+          </output>
+        );
+      }
+      const view = render(
+        <SyncProvider
+          api={transportApi(vi.fn())}
+          openDatabase={async () => database}
+        >
+          <QueueProbe />
+        </SyncProvider>,
+      );
+      try {
+        await screen.findByRole("status", { name: "送信待ち" });
+        if (!hiddenStartup)
+          await waitFor(() =>
+            expect(capturedSyncServices?.synchronizing).toBe(false),
+          );
+        if (hiddenStartup !== "reconnect")
+          await database.put("pendingOperations", {
+            operationId: "other-tab-upload",
+            path: "_assets/shared.bin",
+            baseRevision: "local-upload:other-tab-upload",
+            content: "",
+            createdAt: 1,
+            upload: {
+              actor: "test",
+              client: "test",
+              content: new Uint8Array([7]),
+              mediaType: "application/octet-stream",
+              request: { kind: "upload", path: "_assets/shared.bin" },
+            },
+          });
+        await database.put("settings", {
+          key: "syncOperationOutcome:other-tab-history",
+          value: JSON.stringify({
+            operationId: "other-tab-history",
+            createdAt: 2,
+            serverRequest: {
+              kind: "restoreRevision",
+              paths: ["restored.md"],
+              request: {},
+            },
+            result: {
+              operationId: "other-tab-history",
+              kind: "restore",
+              path: "restored.md",
+              revision: "restored",
+              replayed: false,
+              warnings: [],
+            },
+          }),
+        });
+        const getAll = database.getAll.bind(database);
+        const reads = vi.spyOn(database, "getAll").mockImplementation(getAll);
+        const version = capturedSyncServices?.replicaVersion ?? 0;
+        visibility.mockReturnValue("hidden");
+        await act(async () => {
+          control?.onmessage?.(
+            new MessageEvent("message", { data: { type: "results" } }),
+          );
+        });
+        expect(reads).not.toHaveBeenCalled();
+        if (hiddenStartup === "reconnect") {
+          connectivity.mockReturnValue(true);
+          fireEvent(window, new Event("online"));
+          expect(reads).not.toHaveBeenCalled();
+        }
+        visibility.mockReturnValue("visible");
+        fireEvent(document, new Event("visibilitychange"));
+        await waitFor(() =>
+          expect(
+            screen.getByRole("status", { name: "送信待ち" }),
+          ).toHaveTextContent(
+            hiddenStartup === "reconnect"
+              ? "restored.md:saved"
+              : "_assets/shared.bin",
+          ),
+        );
+        expect(capturedSyncServices?.replicaVersion).toBeGreaterThan(version);
         expect(
           screen.getByRole("status", { name: "送信待ち" }),
-        ).toHaveTextContent("_assets/shared.bin"),
+        ).toHaveTextContent("restored.md:saved");
+      } finally {
+        view.unmount();
+        visibility.mockRestore();
+        connectivity.mockRestore();
+        vi.unstubAllGlobals();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
+
+  test.each(["resume", "close"])(
+    "keeps a manual sync caller waiting while hidden until %s",
+    async (completion) => {
+      const databaseName = `hidden-manual-sync-completion-${completion}`;
+      const database = await openSlateDatabase(databaseName);
+      const visibility = vi
+        .spyOn(document, "visibilityState", "get")
+        .mockReturnValue("visible");
+      const began = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const refreshed = Promise.withResolvers<void>();
+      let manual = false;
+      const api = transportApi(vi.fn());
+      api.getTree = vi.fn(async () => {
+        if (manual) {
+          began.resolve();
+          await release.promise;
+        }
+        return { entries: [] };
+      });
+      const refresh = SyncEngine.prototype.refresh;
+      const refreshSpy = vi
+        .spyOn(SyncEngine.prototype, "refresh")
+        .mockImplementation(async function (this: SyncEngine) {
+          await refresh.call(this);
+          if (manual) refreshed.resolve();
+        });
+      capturedSyncServices = null;
+      const view = render(
+        <SyncProvider api={api} openDatabase={async () => database}>
+          <RecoveryProbe />
+        </SyncProvider>,
       );
-      expect(capturedSyncServices?.replicaVersion).toBeGreaterThan(version);
-    } finally {
-      view.unmount();
-      visibility.mockRestore();
-      vi.unstubAllGlobals();
-      await deleteSlateDatabase(databaseName);
-    }
-  });
+      let completing: Promise<unknown> | undefined;
+      try {
+        await waitFor(() =>
+          expect(capturedSyncServices?.synchronizing).toBe(false),
+        );
+        const services = capturedSyncServices as SyncServices | null;
+        if (!services) throw new Error("sync services unavailable");
+        const callerRead = vi.fn(() => services.api.getCachedTree?.());
+        manual = true;
+        completing = services.synchronize().then(callerRead);
+        void completing.catch(() => undefined);
+        await began.promise;
+        visibility.mockReturnValue("hidden");
+        await act(async () => {
+          release.resolve();
+          await refreshed.promise;
+        });
+        expect(callerRead).not.toHaveBeenCalled();
+        expect(
+          (capturedSyncServices as SyncServices | null)?.synchronizing,
+        ).toBe(true);
+        if (completion === "close") {
+          view.unmount();
+          await expect(completing).rejects.toMatchObject({
+            name: "AbortError",
+          });
+          expect(callerRead).not.toHaveBeenCalled();
+          return;
+        }
+        visibility.mockReturnValue("visible");
+        await act(async () => {
+          fireEvent(document, new Event("visibilitychange"));
+          await completing;
+        });
+        expect(callerRead).toHaveBeenCalledTimes(1);
+        expect(
+          (capturedSyncServices as SyncServices | null)?.synchronizing,
+        ).toBe(false);
+        expect(api.getTree).toHaveBeenCalledTimes(2);
+      } finally {
+        release.resolve();
+        view.unmount();
+        await completing?.catch(() => undefined);
+        visibility.mockRestore();
+        refreshSpy.mockRestore();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
 
   test.each([false, true])(
     "confirms a pending save on restart while preserving conflicts on another path (offline start: %s)",

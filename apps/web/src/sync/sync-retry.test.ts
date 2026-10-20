@@ -55,12 +55,72 @@ afterEach(async () => {
   stopAutomaticSync?.();
   stopAutomaticSync = undefined;
   vi.useRealTimers();
+  vi.restoreAllMocks();
   database?.close();
   database = undefined;
   await deleteSlateDatabase(databaseName);
 });
 
 describe("startAutomaticSync", () => {
+  test.each(["interval", "reconnect"])(
+    "retains hidden pending edits until visible after %s",
+    async (trigger) => {
+      const save = vi.fn(async () => ({
+        status: "saved" as const,
+        revision: "confirmed",
+      }));
+      const engine = await engineWith({
+        listEntries: async () => [],
+        readEntry: async () => new Uint8Array(),
+        save,
+      });
+      await engine.initialize();
+      const pending = {
+        operationId: "hidden-edit",
+        path: "note.md",
+        baseRevision: "base",
+        content: "retained\n日本語\n",
+        authoredAt: "2026-10-20T11:15:00+09:00",
+      };
+      await engine.enqueue(pending);
+      const visibility = vi
+        .spyOn(document, "visibilityState", "get")
+        .mockReturnValue("hidden");
+      let online = trigger === "interval";
+      const reconnect = vi.fn(async () => {
+        await engine.interruptSynchronization();
+        await engine.synchronize();
+      });
+      vi.useFakeTimers();
+      stopAutomaticSync = startAutomaticSync(
+        engine,
+        () => online,
+        window,
+        reconnect,
+      );
+      if (trigger === "reconnect") {
+        window.dispatchEvent(new Event("offline"));
+        online = true;
+        window.dispatchEvent(new Event("online"));
+      }
+      await vi.advanceTimersByTimeAsync(3_000);
+      vi.useRealTimers();
+      expect(save).not.toHaveBeenCalled();
+      expect(reconnect).not.toHaveBeenCalled();
+      expect(await database?.getAll("pendingOperations")).toEqual([
+        expect.objectContaining(pending),
+      ]);
+
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => expect(engine.state.pendingCount).toBe(0));
+      expect(save).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining(pending),
+      );
+      expect(reconnect).toHaveBeenCalledTimes(trigger === "reconnect" ? 1 : 0);
+    },
+  );
+
   test("requests a follow-up pass when an online event arrives during synchronization", async () => {
     const firstSaveStarted = Promise.withResolvers<void>();
     const releaseFirstSave = Promise.withResolvers<void>();
