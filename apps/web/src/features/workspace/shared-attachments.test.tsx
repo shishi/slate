@@ -139,3 +139,51 @@ test("refreshes consumed shares and releases pending feedback without starting a
   }
   await waitFor(() => expect(inbox).not.toBeInTheDocument());
 });
+
+test("displays independent reads together in cache order and skips unnamed responses", async () => {
+  vi.useFakeTimers();
+  try {
+    const entries = [
+      { url: "https://slate.test/shared/first", name: "資料.txt", delay: 50 },
+      {
+        url: "https://slate.test/shared/second",
+        name: "second.bin",
+        delay: 10,
+      },
+      { url: "https://slate.test/shared/unnamed", name: null, delay: 20 },
+    ];
+    const cache = {
+      keys: async () => entries.map(({ url }) => ({ url })),
+      match: ({ url }: { url: string }) => {
+        const entry = entries.find((entry) => entry.url === url);
+        if (!entry) return Promise.resolve(undefined);
+        return new Promise<Response>((resolve) => {
+          setTimeout(
+            () =>
+              resolve(
+                new Response("", {
+                  headers: entry.name
+                    ? { "X-Slate-File-Name": encodeURIComponent(entry.name) }
+                    : {},
+                }),
+              ),
+            entry.delay,
+          );
+        });
+      },
+    };
+    vi.stubGlobal("caches", { has: async () => true, open: async () => cache });
+    render(<SharedAttachments canAttach={false} onAttach={vi.fn()} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(
+      screen.queryAllByRole("listitem").map((item) => item.textContent),
+    ).toEqual(["資料.txt", "second.bin"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -65,14 +65,16 @@ export function SharedAttachments({
   const refresh = useCallback(async () => {
     if (typeof caches === "undefined" || !(await caches.has(cacheName))) return;
     const cache = await caches.open(cacheName);
-    const entries: SharedFile[] = [];
-    for (const request of await cache.keys()) {
-      const response = await cache.match(request);
-      const name = response?.headers.get("X-Slate-File-Name");
-      if (name)
-        entries.push({ url: request.url, name: decodeURIComponent(name) });
-    }
-    setFiles(entries);
+    const entries = await Promise.all(
+      (await cache.keys()).map(async (request) => {
+        const response = await cache.match(request);
+        const name = response?.headers.get("X-Slate-File-Name");
+        return name
+          ? { url: request.url, name: decodeURIComponent(name) }
+          : null;
+      }),
+    );
+    setFiles(entries.filter((entry): entry is SharedFile => entry !== null));
   }, []);
   useEffect(() => {
     const channel =
