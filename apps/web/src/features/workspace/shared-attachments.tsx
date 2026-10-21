@@ -57,11 +57,22 @@ export function SharedAttachments({
   const consumingRef = useRef<Promise<void> | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
   const [online, setOnline] = useState(navigator.onLine);
-  const [error, setError] = useState<string | null>(() =>
-    new URL(location.href).searchParams.get("share") === "receive-failed"
+  const [error, setError] = useState<string | null>(() => {
+    const share = new URL(location.href).searchParams.get("share");
+    if (share === "empty") return ja.workspace.sharesMissing;
+    return share === "receive-failed"
       ? ja.workspace.sharesRetentionFailed
-      : null,
-  );
+      : null;
+  });
+  useEffect(() => {
+    const url = new URL(location.href);
+    if (
+      !["empty", "receive-failed"].includes(url.searchParams.get("share") ?? "")
+    )
+      return;
+    url.searchParams.delete("share");
+    history.replaceState(history.state, "", url);
+  }, []);
   const refresh = useCallback(async () => {
     if (typeof caches === "undefined" || !(await caches.has(cacheName))) return;
     const cache = await caches.open(cacheName);

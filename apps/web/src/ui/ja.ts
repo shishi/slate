@@ -1021,6 +1021,8 @@ export const ja = {
     handoffFailed: "保存できないため、編集権を引き渡せませんでした。",
     sharesRetentionFailed:
       "共有ファイルをすべて保持できませんでした。元のアプリから再共有してください。",
+    sharesMissing:
+      "共有元からファイルを受け取れませんでした。元のファイルを端末へ保存し、添付ボタンから選択してください。",
     sharesLoadFailed: "共有ファイルを読み込めませんでした。",
     sharesPartialFailure:
       "添付できなかったファイルは保持しています。再試行してください。",

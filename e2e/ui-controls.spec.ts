@@ -1160,7 +1160,7 @@ test("accepts a tag completion and persists the inserted tag", async ({
     .toMatch(/#controls\/complete\s+#controls\/complete/);
 });
 
-test("applies a real service worker update only after pending edits synchronize", async ({
+test("applies a real service worker update after pending edits synchronize and preserves the workspace on empty shares", async ({
   page,
   context,
 }) => {
@@ -1209,19 +1209,21 @@ test("applies a real service worker update only after pending edits synchronize"
       `/share-target.js?v=${updatedDigest}`,
     )
     .replace(originalPrecacheEntry, updatedPrecacheEntry);
-  const shareFile = async (name: string) => {
+  const shareFile = async (name?: string) => {
     await page.evaluate((name) => {
       const form = document.createElement("form");
       form.action = "/share-target";
       form.method = "POST";
       form.enctype = "multipart/form-data";
-      const input = document.createElement("input");
-      input.type = "file";
-      input.name = "files";
-      const transfer = new DataTransfer();
-      transfer.items.add(new File(["shared update"], name));
-      input.files = transfer.files;
-      form.append(input);
+      if (name !== undefined) {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.name = "files";
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(["shared update"], name));
+        input.files = transfer.files;
+        form.append(input);
+      }
       document.body.append(form);
       form.submit();
     }, name);
@@ -1295,6 +1297,23 @@ test("applies a real service worker update only after pending edits synchronize"
       inbox.getByText(`updated-${updatedName}`, { exact: true }),
     ).toBeVisible();
     await expect(banner).toBeHidden();
+    await shareFile();
+    await expect(page.getByRole("alert")).toHaveText(
+      "共有元からファイルを受け取れませんでした。元のファイルを端末へ保存し、添付ボタンから選択してください。",
+    );
+    await expect(editor).toContainText("Keep this pending edit");
+    await expect(editor).toBeEditable();
+    await expect(inbox.locator("li")).toHaveText([
+      sharedName,
+      `updated-${updatedName}`,
+    ]);
+    await page.reload();
+    await expect(editor).toContainText("Keep this pending edit");
+    await expect(inbox.locator("li")).toHaveText([
+      sharedName,
+      `updated-${updatedName}`,
+    ]);
+    await expect(page.getByRole("alert")).toBeHidden();
     for (const helper of helperScripts) {
       expect(originalWorker).toContain(`/${helper.name}?v=${helper.digest}`);
     }

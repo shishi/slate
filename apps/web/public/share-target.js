@@ -13,9 +13,10 @@ self.addEventListener("fetch", (event) => {
         .getAll("files")
         .filter((value) => value instanceof File);
       if (!files.length)
-        return new Response("共有されたファイルがありません。", {
-          status: 400,
-        });
+        return Response.redirect(
+          new URL("/?share=empty", self.location.origin),
+          303,
+        );
       const receive = async () => {
         const cache = await caches.open("slate-shared-attachments");
         const id = crypto.randomUUID();
