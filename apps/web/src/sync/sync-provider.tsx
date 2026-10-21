@@ -3789,12 +3789,13 @@ export function createOfflineApi(
     },
     uploadFile: uploadFile
       ? async (request) => {
-          const pending = await database.get(
-            "pendingOperations",
-            request.operationId,
-          );
-          const outcome = await engine.operationOutcome(request.operationId);
-          const conflict = await database.get("conflicts", request.operationId);
+          const [pending, outcome, conflict, buffer] = await Promise.all([
+            database.get("pendingOperations", request.operationId),
+            engine.operationOutcome(request.operationId),
+            database.get("conflicts", request.operationId),
+            request.content.arrayBuffer(),
+          ]);
+          const content = new Uint8Array(buffer);
           const offlineRequest =
             pending?.upload?.offlineRequest ??
             conflict?.upload?.offlineRequest ??
@@ -3809,7 +3810,6 @@ export function createOfflineApi(
                   .filter(([, entry]) => entry !== undefined)
                   .sort(([left], [right]) => left.localeCompare(right)),
               );
-            const content = new Uint8Array(await blob.arrayBuffer());
             const upload = pending?.upload ?? conflict?.upload;
             const path =
               pending?.path ??
@@ -3863,7 +3863,6 @@ export function createOfflineApi(
             typeof navigator !== "undefined" &&
             navigator.onLine === false
           ) {
-            const content = new Uint8Array(await request.content.arrayBuffer());
             const occupied = new Set(
               (await database.getAll("replica")).map((entry) =>
                 entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
@@ -3896,7 +3895,6 @@ export function createOfflineApi(
             attachment,
             ...params
           } = request;
-          const content = new Uint8Array(await blob.arrayBuffer());
           return sendCanonicalOperation({
             operationId,
             path: request.path,
