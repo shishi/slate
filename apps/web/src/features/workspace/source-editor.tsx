@@ -110,7 +110,7 @@ export type SourceEditorProps = {
   documentPath?: string;
   documentKey?: string | null;
   addExternalChangesToHistory?: boolean;
-  onChange: (value: string) => void;
+  onChange: (value: string, saveImmediately?: boolean) => void;
   onBlur: () => void;
   initialScrollTop?: number;
   onScroll?: (
@@ -649,6 +649,7 @@ export function SourceEditor({
           view.dispatch({
             changes: { ...pending, insert: insertion },
             selection: { anchor: pending.from + insertion.length },
+            userEvent: "attach",
           });
           view.focus();
         })
@@ -912,7 +913,14 @@ export function SourceEditor({
             }
           }
           if (update.docChanged && !applyingExternalRef.current) {
-            onChangeRef.current(update.state.doc.toString());
+            const value = update.state.doc.toString();
+            if (
+              update.transactions.some((transaction) =>
+                transaction.isUserEvent("attach"),
+              )
+            )
+              onChangeRef.current(value, true);
+            else onChangeRef.current(value);
             const cursor = update.state.selection.main;
             if (
               languageRef.current === "markdown" &&

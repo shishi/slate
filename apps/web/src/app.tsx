@@ -1918,6 +1918,15 @@ export function App({
     return autosave.flush();
   }, [autosave, sync]);
 
+  const immediateDocumentSaveRef = useRef<string | null>(null);
+  useEffect(() => {
+    const target = immediateDocumentSaveRef.current;
+    if (target === null) return;
+    immediateDocumentSaveRef.current = null;
+    if (target === document?.sessionId)
+      void flushDocument().catch(() => undefined);
+  }, [document, flushDocument]);
+
   const ownershipCallbacksRef = useRef({
     acquire: async () => {},
     snapshot: (): SharedDocument | null => null,
@@ -5753,7 +5762,12 @@ export function App({
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
       onAttachmentError={() => setError(ja.app.attachmentFailed)}
-      onChange={(value) => updateDocumentValue(value)}
+      onChange={(value, saveImmediately) => {
+        if (saveImmediately)
+          immediateDocumentSaveRef.current =
+            currentDocumentRef.current?.sessionId ?? null;
+        updateDocumentValue(value);
+      }}
       onScroll={(scrollTop, sourceOffset, origin) => {
         setWorkspace((current) =>
           setWorkspaceScroll(current, document.path, "source", scrollTop),

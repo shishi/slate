@@ -1268,7 +1268,9 @@ test.each([
 );
 
 test("inserts uploaded attachment markup from the attachment picker", async () => {
-  const onAttachFiles = vi.fn().mockResolvedValue("[manual](manual.bin)");
+  const table = "| a | b |\n| --- | --- |\n| x | y |\n";
+  const markup = "[manual|copy](manual-copy.bin)";
+  const onAttachFiles = vi.fn().mockResolvedValue(markup);
   render(
     <SourceEditor
       documentKey="note-session"
@@ -1277,21 +1279,22 @@ test("inserts uploaded attachment markup from the attachment picker", async () =
       onBlur={vi.fn()}
       onChange={vi.fn()}
       readOnly={false}
-      value=""
+      value={table}
     />,
   );
   const input = screen.getByLabelText("添付ファイルを選択");
-  const file = new File(["manual"], "manual.bin");
+  const file = new File(["manual"], "manual|copy.bin");
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("CodeMirror EditorView was not created");
+  view.dispatch({ selection: EditorSelection.cursor(view.state.doc.length) });
 
   fireEvent.change(input, { target: { files: [file] } });
 
   await waitFor(() => expect(onAttachFiles).toHaveBeenCalledWith([file]));
   await waitFor(() =>
-    expect(
-      EditorView.findFromDOM(
-        screen.getByRole("textbox", { name: "本文エディター" }),
-      )?.state.doc.toString(),
-    ).toBe("[manual](manual.bin)"),
+    expect(view.state.doc.toString()).toBe(`${table}${markup}`),
   );
 });
 

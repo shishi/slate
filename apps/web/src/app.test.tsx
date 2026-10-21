@@ -2535,6 +2535,7 @@ describe("App", () => {
   });
 
   test("fetches fresh attachment settings for each batch, creates ancestors, and stops on a settings failure", async () => {
+    const savedContents: string[] = [];
     const getSettings = vi
       .fn()
       .mockResolvedValueOnce({
@@ -2562,6 +2563,16 @@ describe("App", () => {
             );
           },
           uploadFile,
+          saveText: async (request) => {
+            savedContents.push(request.content);
+            return operationResult(
+              request.operationId,
+              "save",
+              request.path,
+              "saved",
+              request.content,
+            );
+          },
         })}
       />,
     );
@@ -2573,14 +2584,19 @@ describe("App", () => {
     );
     if (!view) throw new Error("CodeMirror EditorView was not created");
     view.dispatch({ selection: { anchor: view.state.doc.length } });
-    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
-      target: { files: [new File(["first"], "first.txt")] },
-    });
-    await waitFor(() =>
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+        target: { files: [new File(["first"], "first.txt")] },
+      });
+      await settleEffects();
       expect(view.state.doc.toString()).toContain(
         "[first.txt](../media/images/first.txt)",
-      ),
-    );
+      );
+      expect(savedContents.at(-1)).toBe(view.state.doc.toString());
+    } finally {
+      vi.useRealTimers();
+    }
     fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
       target: { files: [new File(["second"], "second.txt")] },
     });
