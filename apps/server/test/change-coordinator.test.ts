@@ -174,11 +174,15 @@ test("keeps device creation and edit offsets separate from server observation", 
       operationId: "device-save",
       path: "device.md",
       baseRevision: created.revision ?? "",
-      content: (created.content ?? "").replace("first", "edited"),
+      content: (created.content ?? "").replace(
+        "---\nfirst",
+        "title: Hello \n---\nedited",
+      ),
       authoredAt,
     });
     expect(saved.content).toContain(`created_at: ${createdAt}`);
     expect(saved.content).toContain(`updated_at: ${authoredAt}`);
+    expect(saved.content).toContain("title: Hello \n");
     expect(ledger.latestRevision("device.md")?.observedAt).toBe(
       now.toISOString(),
     );

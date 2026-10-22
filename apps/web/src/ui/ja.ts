@@ -733,7 +733,7 @@ export const ja = {
       `管理日時を修復できませんでした。プレビューからやり直してください: ${error}`,
     finiteNumber: "有限の数値を入力してください。",
     missingManaged: (keys: string[]) =>
-      `${keys.join(" と ")} は次の保存成功時に作成されます。`,
+      `${keys.join(" と ")} が未設定です。更新日時は編集時に記録し、不足している作成日時はオンライン保存時に推定します。`,
     previewRepair: "管理日時の修復プレビュー",
     repairTitle: "管理日時の修復",
     estimates: "管理日時の推定値",

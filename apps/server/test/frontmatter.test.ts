@@ -61,6 +61,139 @@ describe("managed Markdown timestamps", () => {
     expect(result.content).toContain("updated_at: 2026-08-28T01:02:03.000Z");
   });
 
+  test.each([
+    [
+      "block",
+      "# keep\ntitle: Hello \nquoted: 'Keep \"quotes\"' # note\nupdated_at: old # timestamp\n",
+      `# keep\ntitle: Hello \nquoted: 'Keep "quotes"' # note\nupdated_at: ${now.toISOString()} # timestamp\n`,
+    ],
+    [
+      "flow",
+      "{title: Hello , quoted: 'Keep \"quotes\"', updated_at: old} # note\n",
+      `{title: Hello , quoted: 'Keep "quotes"', updated_at: ${now.toISOString()}} # note\n`,
+    ],
+  ])(
+    "changes only managed values in a %s mapping",
+    (_kind, yaml, expectedYaml) => {
+      const source = `\ufeff--- \n${yaml}--- \nBody\n`;
+      expect(applyManagedTimestamps(source, now, "lf", false)).toEqual({
+        content: `\ufeff--- \n${expectedYaml}--- \nBody\n`,
+      });
+    },
+  );
+
+  test("preserves creation time when replacing the entire source without formatting other fields", () => {
+    const previous = "---\ncreated_at: '2020-01-01T00:00:00Z'\n---\nold";
+    const source = "---\ntitle: Hello \n---\nBody";
+    expect(
+      applyManagedTimestamps(source, now, "lf", false, {
+        createdAtSource: previous,
+      }).content,
+    ).toBe(
+      `---\ntitle: Hello \ncreated_at: '2020-01-01T00:00:00Z'\nupdated_at: ${now.toISOString()}\n---\nBody`,
+    );
+  });
+
+  test("uses the server creation estimate even when the request contains another creation time", () => {
+    const fallbackCreatedAt = "2020-01-01T00:00:00Z";
+    const source = "---\ncreated_at: 2099-01-01\ntitle: Hello \n---\nBody";
+    expect(
+      applyManagedTimestamps(
+        source,
+        "2026-08-28T10:02:03.000+09:00",
+        "lf",
+        true,
+        { createdAtSource: "old", fallbackCreatedAt },
+      ).content,
+    ).toBe(
+      `---\ncreated_at: ${fallbackCreatedAt}\ntitle: Hello \nupdated_at: 2026-08-28T10:02:03.000+09:00\n---\nBody`,
+    );
+  });
+
+  test.each([
+    "created_at: null\n",
+    "created_at: # keep\n",
+    'created_at: &date "2020-01-01"\nalias: *date\n',
+  ])("preserves an existing creation representation %s", (creation) => {
+    const source = `---\n${creation}title: Hello \n---\nBody`;
+    expect(
+      applyManagedTimestamps(source, now, "lf", true, {
+        createdAtSource: source,
+      }).content,
+    ).toBe(
+      `---\n${creation}title: Hello \nupdated_at: ${now.toISOString()}\n---\nBody`,
+    );
+  });
+
+  test("keeps a non-scalar creation value valid when the source is replaced", () => {
+    const previous = "---\ncreated_at:\n  old: value\n---\nold";
+    expect(
+      applyManagedTimestamps(
+        "---\ntitle: Hello \n---\nBody",
+        now,
+        "lf",
+        false,
+        { createdAtSource: previous },
+      ).content,
+    ).toBe(
+      `---\ntitle: Hello \ncreated_at: { old: value }\nupdated_at: ${now.toISOString()}\n---\nBody`,
+    );
+  });
+
+  test("stamps an implicit empty value in a flow mapping while adding creation time", () => {
+    expect(
+      applyManagedTimestamps("---\n{updated_at:} # keep\n---\nBody", now, "lf")
+        .content,
+    ).toBe(
+      `---\n{updated_at: ${now.toISOString()}, created_at: ${now.toISOString()}} # keep\n---\nBody`,
+    );
+  });
+
+  test.each([
+    ["{updated_at}", `{updated_at: ${now.toISOString()}}`],
+    [
+      "{updated_at, title: hi}",
+      `{updated_at: ${now.toISOString()}, title: hi}`,
+    ],
+  ])("stamps an implicit flow key %s", (yaml, expected) => {
+    const source = `---\n${yaml}\n---\nBody`;
+    expect(
+      applyManagedTimestamps(source, now, "lf", false, {
+        createdAtSource: source,
+      }).content,
+    ).toBe(`---\n${expected}\n---\nBody`);
+  });
+
+  test.each([false, true])(
+    "keeps an implicit null creation value while stamping an implicit update (replace source: %s)",
+    (replaceSource) => {
+      const previous = "---\n{created_at, updated_at}\n---\nOld";
+      const source = replaceSource ? "Body" : previous;
+      expect(
+        applyManagedTimestamps(source, now, "lf", false, {
+          createdAtSource: previous,
+        }).content,
+      ).toBe(
+        replaceSource
+          ? `---\ncreated_at: null\nupdated_at: ${now.toISOString()}\n---\nBody`
+          : `---\n{created_at, updated_at: ${now.toISOString()}}\n---\nOld`,
+      );
+    },
+  );
+
+  test("leaves a body edit untouched when the previous creation alias cannot be resolved", () => {
+    const previous = "---\ncreated_at: *missing\n---\nOld";
+    const source = "---\ncreated_at: *missing\n---\nNew";
+    expect(
+      applyManagedTimestamps(source, now, "lf", false, {
+        createdAtSource: previous,
+      }),
+    ).toEqual({
+      content: source,
+      warning: "invalid_frontmatter",
+    });
+  });
+
   test("leaves invalid YAML untouched with a stable warning", () => {
     const invalidSource = "---\ntitle: [unterminated\n---\nBody\n";
     const result = applyManagedTimestamps(invalidSource, now, "lf");

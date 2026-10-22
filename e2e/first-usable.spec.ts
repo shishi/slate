@@ -31,11 +31,41 @@ async function createMarkdown(page, path) {
     .getByRole("menuitem", { name: "ファイルを作成" })
     .click();
   await page.getByRole("textbox", { name: "新しいファイルのパス" }).fill(path);
-  await page.getByRole("button", { name: "作成", exact: true }).click();
+  const create = page.getByRole("button", { name: "作成", exact: true });
+  await create.evaluate((button: HTMLButtonElement) => {
+    Reflect.set(globalThis, "__slateCreationReaction", null);
+    button.addEventListener(
+      "click",
+      () => {
+        const startedAt = performance.now();
+        const observer = new MutationObserver(() => {
+          if (button.disabled) {
+            Reflect.set(
+              globalThis,
+              "__slateCreationReaction",
+              performance.now() - startedAt,
+            );
+            observer.disconnect();
+          }
+        });
+        observer.observe(button, {
+          attributes: true,
+          attributeFilter: ["disabled"],
+        });
+      },
+      { capture: true, once: true },
+    );
+  });
+  const submittedAt = performance.now();
+  await create.click();
   await expect(
     page.getByRole("dialog", { name: "ファイルを作成" }),
   ).toBeHidden();
   await expect(page.getByRole("treeitem", { name: path })).toBeVisible();
+  const firstDomMs = await page.evaluate(
+    () => Reflect.get(globalThis, "__slateCreationReaction") as number | null,
+  );
+  return { submittedAt, firstDomMs };
 }
 
 async function openFile(page, path) {
@@ -121,13 +151,23 @@ test("retains device timestamps through offline editing and reload", async ({
   browserName,
 }) => {
   test.skip(browserName !== "chromium", "Uses Chromium timezone emulation");
+
   const session = await context.newCDPSession(page);
   await session.send("Emulation.setTimezoneOverride", {
     timezoneId: "Asia/Tokyo",
   });
   await page.clock.setFixedTime(new Date("2026-09-01T03:04:05.000Z"));
   await page.goto("/");
-  await createMarkdown(page, "device-time.md");
+  const timestamps = page.getByLabel("管理日時", { exact: true });
+  const onlineCreation = await createMarkdown(page, "device-time.md");
+  await expect(timestamps.locator("time").nth(1)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T12:04:05.000+09:00",
+  );
+  const onlineCreationMs = performance.now() - onlineCreation.submittedAt;
+  expect(onlineCreationMs).toBeLessThanOrEqual(2_000);
+  expect(onlineCreation.firstDomMs).not.toBeNull();
+  expect(onlineCreation.firstDomMs).toBeLessThanOrEqual(100);
   await openFile(page, "device-time.md");
   const created = await readRemote(page, "device-time.md");
   expect(created.content).toContain(
@@ -146,17 +186,70 @@ test("retains device timestamps through offline editing and reload", async ({
   });
   await page.clock.setFixedTime(new Date("2026-09-02T03:04:05.000Z"));
   await context.setOffline(true);
+  const offlineFlag = await page.evaluate(() => navigator.onLine);
+  expect(offlineFlag).toBe(false);
   const editor = page.getByRole("textbox", { name: "本文エディター" });
   await editor.fill(`${created.content}\nWritten offline in Los Angeles\n`);
+  await expect(timestamps.locator("time").nth(0)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T12:04:05.000+09:00",
+    { timeout: 1_000 },
+  );
+  await expect(timestamps.locator("time").nth(1)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T20:04:05.000-07:00",
+    { timeout: 1_000 },
+  );
+  await expect(editor).toContainText(
+    "updated_at: 2026-09-01T20:04:05.000-07:00",
+  );
   await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
-  await createMarkdown(page, "device-time-offline.md");
+  const offlineCreation = await createMarkdown(page, "device-time-offline.md");
+  await expect(editor).toContainText(
+    "created_at: 2026-09-01T20:04:05.000-07:00",
+    { timeout: 2_000 },
+  );
+  await expect(timestamps.locator("time")).toHaveCount(2);
+  await expect(timestamps.locator("time").nth(0)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T20:04:05.000-07:00",
+  );
+  await expect(timestamps.locator("time").nth(1)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T20:04:05.000-07:00",
+  );
+  const offlineCreationMs = performance.now() - offlineCreation.submittedAt;
+  expect(offlineCreationMs).toBeLessThanOrEqual(2_000);
+  expect(offlineCreation.firstDomMs).not.toBeNull();
+  expect(offlineCreation.firstDomMs).toBeLessThanOrEqual(100);
+  await test.info().attach("offline-created-timestamps", {
+    body: await page.screenshot(),
+    contentType: "image/png",
+  });
+  const reloadStart = performance.now();
   await page.reload();
+  await expect(timestamps.locator("time").nth(0)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T20:04:05.000-07:00",
+  );
+  const offlineReloadMs = performance.now() - reloadStart;
+  expect(offlineReloadMs).toBeLessThanOrEqual(2_000);
+  const switchStart = performance.now();
   await openFile(page, "device-time.md");
   await expect(editor).toContainText("Written offline in Los Angeles");
+  await expect(timestamps.locator("time").nth(1)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T20:04:05.000-07:00",
+  );
+  const switchMs = performance.now() - switchStart;
+  expect(switchMs).toBeLessThanOrEqual(2_000);
 
   await session.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" });
   await page.clock.setFixedTime(new Date("2026-09-03T03:04:05.000Z"));
+  const reconnectStart = performance.now();
   await context.setOffline(false);
+  const reconnectedFlag = await page.evaluate(() => navigator.onLine);
+  expect(reconnectedFlag).toBe(true);
   await waitForRemoteContent(
     page,
     "device-time.md",
@@ -173,6 +266,50 @@ test("retains device timestamps through offline editing and reload", async ({
   expect(offlineCreated.content).toContain(
     "updated_at: 2026-09-01T20:04:05.000-07:00",
   );
+  await expect(timestamps.locator("time").nth(1)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T20:04:05.000-07:00",
+  );
+  const reconnectMs = performance.now() - reconnectStart;
+  expect(reconnectMs).toBeLessThanOrEqual(15_000);
+  const onlineReloadStart = performance.now();
+  await page.reload();
+  await expect
+    .poll(async () =>
+      (await editor.locator(".cm-line").allTextContents()).join("\n"),
+    )
+    .toBe(saved.content);
+  await expect(timestamps.locator("time").nth(0)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T12:04:05.000+09:00",
+  );
+  await expect(timestamps.locator("time").nth(1)).toHaveAttribute(
+    "datetime",
+    "2026-09-01T20:04:05.000-07:00",
+  );
+  const onlineReloadMs = performance.now() - onlineReloadStart;
+  expect(onlineReloadMs).toBeLessThanOrEqual(2_000);
+  await openFile(page, "device-time-offline.md");
+  await expect
+    .poll(async () =>
+      (await editor.locator(".cm-line").allTextContents()).join("\n"),
+    )
+    .toBe(offlineCreated.content);
+  await test.info().attach("timestamp-input-response", {
+    body: JSON.stringify({
+      offlineFlag,
+      reconnectedFlag,
+      onlineCreationMs,
+      offlineCreationMs,
+      onlineFirstDomMs: onlineCreation.firstDomMs,
+      offlineFirstDomMs: offlineCreation.firstDomMs,
+      offlineReloadMs,
+      onlineReloadMs,
+      switchMs,
+      reconnectMs,
+    }),
+    contentType: "application/json",
+  });
 });
 
 test("completes the first usable Vault journey", async ({

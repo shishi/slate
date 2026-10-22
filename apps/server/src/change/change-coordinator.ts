@@ -886,44 +886,16 @@ function saveMarkdown(
   estimatedCreatedAt?: string,
   authoredAt?: string,
 ): { content: string; warning?: "invalid_frontmatter" } {
-  const managed = applyManagedTimestamps(
+  return applyManagedTimestamps(
     requested,
     authoredAt ?? observedAt,
     newline,
+    true,
+    {
+      createdAtSource: current,
+      fallbackCreatedAt: estimatedCreatedAt ?? observedAt.toISOString(),
+    },
   );
-  if (managed.warning) return managed;
-  const managedParts = splitFrontmatter(managed.content);
-  if (!managedParts) return managed;
-
-  let existingCreatedAt: { present: true; value: unknown } | undefined;
-  const currentParts = splitFrontmatter(current);
-  if (currentParts) {
-    const currentDocument = parseDocument(currentParts.yaml);
-    if (
-      currentDocument.errors.length === 0 &&
-      isMap(currentDocument.contents) &&
-      currentDocument.has("created_at")
-    ) {
-      existingCreatedAt = {
-        present: true,
-        value: currentDocument.get("created_at"),
-      };
-    }
-  }
-
-  const document = parseDocument(managedParts.yaml);
-  if (document.errors.length > 0 || !isMap(document.contents)) return managed;
-  document.set(
-    "created_at",
-    existingCreatedAt?.present
-      ? existingCreatedAt.value
-      : (estimatedCreatedAt ?? observedAt.toISOString()),
-  );
-  const line = newline === "crlf" ? "\r\n" : "\n";
-  const yaml = normalizeNewlines(document.toString(), newline);
-  return {
-    content: `${managedParts.bom}---${line}${yaml}---${line}${managedParts.body}`,
-  };
 }
 
 export class ChangeCoordinator {

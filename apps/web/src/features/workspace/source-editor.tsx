@@ -27,6 +27,7 @@ import {
 } from "@codemirror/language";
 import { diff } from "@codemirror/merge";
 import {
+  Annotation,
   Compartment,
   EditorState,
   type Extension,
@@ -50,7 +51,11 @@ import {
   useRef,
   useState,
 } from "react";
-import { splitFrontmatter } from "../../../../../shared/frontmatter";
+import {
+  applyManagedTimestamps,
+  localTimestamp,
+  splitFrontmatter,
+} from "../../../../../shared/frontmatter";
 import {
   extractMarkdownTags,
   MAX_SEARCH_RESULTS,
@@ -101,6 +106,8 @@ const slateDarkHighlightStyle = HighlightStyle.define([
   { tag: tags.invalid, color: "#ff9c9c", textDecoration: "underline wavy" },
 ]);
 
+const managedAuthoredAt = Annotation.define<string>();
+
 export type SourceEditorProps = {
   value: string;
   language: SourceLanguage;
@@ -110,7 +117,12 @@ export type SourceEditorProps = {
   documentPath?: string;
   documentKey?: string | null;
   addExternalChangesToHistory?: boolean;
-  onChange: (value: string, saveImmediately?: boolean) => void;
+  manageTimestamps?: boolean;
+  onChange: (
+    value: string,
+    saveImmediately?: boolean,
+    authoredAt?: string,
+  ) => void;
   onBlur: () => void;
   initialScrollTop?: number;
   onScroll?: (
@@ -329,6 +341,7 @@ export function SourceEditor({
   documentPath,
   documentKey = null,
   addExternalChangesToHistory = true,
+  manageTimestamps = false,
   onChange,
   onBlur,
   initialScrollTop = 0,
@@ -383,6 +396,7 @@ export function SourceEditor({
   const initialReadOnlyRef = useRef(readOnly);
   const initialScrollTopRef = useRef(initialScrollTop);
   const onChangeRef = useRef(onChange);
+  const manageTimestampsRef = useRef(manageTimestamps);
   const onBlurRef = useRef(onBlur);
   const onScrollRef = useRef(onScroll);
   const onSourceNavigationHandledRef = useRef(onSourceNavigationHandled);
@@ -401,6 +415,7 @@ export function SourceEditor({
   const displayCompartmentRef = useRef(new Compartment());
 
   onChangeRef.current = onChange;
+  manageTimestampsRef.current = manageTimestamps;
   languageRef.current = language;
   onBlurRef.current = onBlur;
   onScrollRef.current = onScroll;
@@ -914,12 +929,15 @@ export function SourceEditor({
           }
           if (update.docChanged && !applyingExternalRef.current) {
             const value = update.state.doc.toString();
-            if (
-              update.transactions.some((transaction) =>
-                transaction.isUserEvent("attach"),
-              )
-            )
-              onChangeRef.current(value, true);
+            const saveImmediately = update.transactions.some((transaction) =>
+              transaction.isUserEvent("attach"),
+            );
+            const authoredAt = update.transactions
+              .at(-1)
+              ?.annotation(managedAuthoredAt);
+            if (authoredAt !== undefined)
+              onChangeRef.current(value, saveImmediately, authoredAt);
+            else if (saveImmediately) onChangeRef.current(value, true);
             else onChangeRef.current(value);
             const cursor = update.state.selection.main;
             if (
@@ -1049,7 +1067,52 @@ export function SourceEditor({
         ),
       ],
     });
-    const view = new EditorView({ state, parent });
+    const view = new EditorView({
+      state,
+      parent,
+      dispatchTransactions: (transactions, view) => {
+        if (
+          !manageTimestampsRef.current ||
+          languageRef.current !== "markdown" ||
+          applyingExternalRef.current ||
+          !transactions.some((transaction) => transaction.docChanged)
+        ) {
+          view.update(transactions);
+          return;
+        }
+        const transaction = view.state.update(
+          ...transactions.map((transaction) => ({
+            ...transaction,
+            sequential: true,
+            filter: false,
+          })),
+        );
+        const source = transaction.newDoc.toString();
+        const authoredAt = localTimestamp();
+        const normalized = applyManagedTimestamps(
+          source,
+          authoredAt,
+          "lf",
+          false,
+          { createdAtSource: view.state.doc.toString() },
+        ).content;
+        const changes = diff(source, normalized, { scanLimit: 500 }).map(
+          (change) => ({
+            from: change.fromA,
+            to: change.toA,
+            insert: normalized.slice(change.fromB, change.toB),
+          }),
+        );
+        view.update([
+          view.state.update(transaction, {
+            changes,
+            annotations: managedAuthoredAt.of(authoredAt),
+            sequential: true,
+            filter: false,
+          }),
+        ]);
+      },
+    });
     const restoredScrollTop = initialScrollTopRef.current;
     let initialScrollPending = true;
     let restoreFrame: number | null = null;

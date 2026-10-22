@@ -191,7 +191,7 @@ Body
 
     expect(
       screen.getByText(
-        "created_at と updated_at は次の保存成功時に作成されます。",
+        "created_at と updated_at が未設定です。更新日時は編集時に記録し、不足している作成日時はオンライン保存時に推定します。",
       ),
     ).toBeVisible();
     fireEvent.change(screen.getByRole("textbox", { name: "新しい属性名" }), {

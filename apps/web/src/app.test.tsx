@@ -22,8 +22,18 @@ import {
   useSyncServices,
 } from "./sync/sync-provider";
 import "./test/setup";
+import { splitFrontmatter } from "../../../shared/frontmatter";
 import { App, type BrowserApi } from "./app";
 import { DEFAULT_LAYOUT_STATE } from "./features/workspace/layout-state";
+
+function updatedMarkdown(body: string) {
+  const escapedBody = body.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return expect.stringMatching(
+    new RegExp(
+      `^---\\nupdated_at: \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}[+-]\\d{2}:\\d{2}\\n---\\n${escapedBody}(?![\\s\\S])`,
+    ),
+  );
+}
 
 const tree = {
   entries: [
@@ -314,7 +324,9 @@ describe("App", () => {
       expect(enqueueDraft).toHaveBeenCalledWith(
         expect.objectContaining({
           baseRevision: "confirmed",
-          content: `${canonical}\n[new.bin](_assets/new.bin)\n`,
+          content: updatedMarkdown(
+            `${canonical}\n[new.bin](_assets/new.bin)\n`,
+          ),
         }),
       );
     } finally {
@@ -445,9 +457,9 @@ describe("App", () => {
           ).toBe(3);
         } else {
           await waitFor(() =>
-            expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
-              initial,
-            ),
+            expect(
+              EditorView.findFromDOM(editor)?.state.doc.toString(),
+            ).toEqual(updatedMarkdown(initial)),
           );
           await waitFor(() => expect(button).toBeEnabled());
           fireEvent.click(button);
@@ -766,7 +778,10 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: "保存" }));
       await waitFor(() =>
         expect(save).toHaveBeenLastCalledWith(
-          expect.objectContaining({ content: latest, baseRevision: "saved-1" }),
+          expect.objectContaining({
+            content: updatedMarkdown(latest),
+            baseRevision: "saved-1",
+          }),
         ),
       );
     } finally {
@@ -1969,7 +1984,9 @@ describe("App", () => {
       "aria-selected",
       "true",
     );
-    expect(editor.state.doc.toString()).toBe("keep this draft");
+    expect(editor.state.doc.toString()).toEqual(
+      updatedMarkdown("keep this draft"),
+    );
   });
 
   test("closes the active tab only after selecting or saving its neighbor", async () => {
@@ -2671,8 +2688,10 @@ describe("App", () => {
       content: file,
     });
     await waitFor(() =>
-      expect(view.state.doc.toString()).toBe(
-        "text\n![pixel image.png](../_assets/pixel%20image.png)",
+      expect(view.state.doc.toString()).toEqual(
+        updatedMarkdown(
+          "text\n![pixel image.png](../_assets/pixel%20image.png)",
+        ),
       ),
     );
     expect(screen.getByText("1件のファイルを添付しました。")).toBeVisible();
@@ -2714,8 +2733,8 @@ describe("App", () => {
       const view = EditorView.findFromDOM(
         screen.getByRole("textbox", { name: "本文エディター" }),
       );
-      expect(view?.state.doc.toString()).toBe(
-        "text\n[canonical.bin](../_assets/canonical.bin)",
+      expect(view?.state.doc.toString()).toEqual(
+        updatedMarkdown("text\n[canonical.bin](../_assets/canonical.bin)"),
       );
     });
   });
@@ -2797,8 +2816,10 @@ describe("App", () => {
       });
       if (mode === "live") {
         await waitFor(() =>
-          expect(view.state.doc.toString()).toBe(
-            "text\n![a.png](../_assets/reused.png)\n![b.png](../_assets/b-2.png)",
+          expect(view.state.doc.toString()).toEqual(
+            updatedMarkdown(
+              "text\n![a.png](../_assets/reused.png)\n![b.png](../_assets/b-2.png)",
+            ),
           ),
         );
       } else {
@@ -2912,8 +2933,8 @@ describe("App", () => {
     });
 
     await waitFor(() =>
-      expect(view.state.doc.toString()).toBe(
-        "text\n[first.txt](../_assets/first.txt)",
+      expect(view.state.doc.toString()).toEqual(
+        updatedMarkdown("text\n[first.txt](../_assets/first.txt)"),
       ),
     );
     await waitFor(() =>
@@ -2959,8 +2980,8 @@ describe("App", () => {
     });
 
     await waitFor(() =>
-      expect(view.state.doc.toString()).toBe(
-        "text\n[uploaded.txt](../_assets/uploaded.txt)",
+      expect(view.state.doc.toString()).toEqual(
+        updatedMarkdown("text\n[uploaded.txt](../_assets/uploaded.txt)"),
       ),
     );
     await waitFor(() =>
@@ -3481,7 +3502,7 @@ describe("App", () => {
     expect(saveRequests[0]).toMatchObject({
       path: "note.md",
       baseRevision: "revision-1",
-      content: "# Updated",
+      content: updatedMarkdown("# Updated"),
     });
     expect(screen.getByText("同期済み")).toBeVisible();
 
@@ -3497,12 +3518,14 @@ describe("App", () => {
     await act(async () => vi.advanceTimersByTime(500));
 
     expect(screen.getByText("競合")).toBeVisible();
-    expect(view.state.doc.toString()).toBe("local conflict text");
+    expect(view.state.doc.toString()).toEqual(
+      updatedMarkdown("local conflict text"),
+    );
     await settleEffects();
     expect(
       screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
         ?.textContent,
-    ).toBe("local conflict text");
+    ).toEqual(updatedMarkdown("local conflict text"));
     expect(
       screen.getByRole("region", { name: "サーバー版" }).querySelector("pre")
         ?.textContent,
@@ -3548,7 +3571,7 @@ describe("App", () => {
       expect.objectContaining({
         path: "note.md",
         baseRevision: "revision-1",
-        content: "draft value",
+        content: updatedMarkdown("draft value"),
       }),
     );
     expect(screen.getByText("下書き保存済み")).toBeVisible();
@@ -4049,7 +4072,7 @@ describe("App", () => {
       });
       expect(saveText.mock.calls[0]?.[0]).toMatchObject({
         baseRevision: "revision-1",
-        content: "local further",
+        content: updatedMarkdown("local further"),
       });
       expect(serverContent).toBe(initialConflict.serverValue);
       expect(
@@ -4061,10 +4084,12 @@ describe("App", () => {
         ).toHaveTextContent("local further"),
       );
       fireEvent.click(screen.getByRole("button", { name: "ローカル版を保持" }));
-      await waitFor(() => expect(serverContent).toBe("local further"));
+      await waitFor(() =>
+        expect(serverContent).toEqual(updatedMarkdown("local further")),
+      );
       expect(saveText.mock.calls.at(-1)?.[0]).toMatchObject({
         baseRevision: "revision-2",
-        content: "local further",
+        content: updatedMarkdown("local further"),
       });
       await waitFor(() =>
         expect(screen.queryByRole("region", { name: "ローカル版" })).toBeNull(),
@@ -4156,10 +4181,10 @@ describe("App", () => {
     expect(
       requests.map(({ content, baseRevision }) => ({ content, baseRevision })),
     ).toEqual([
-      { content: "first edit", baseRevision: "revision-1" },
-      { content: "second edit", baseRevision: "revision-2" },
+      { content: updatedMarkdown("first edit"), baseRevision: "revision-1" },
+      { content: updatedMarkdown("second edit"), baseRevision: "revision-2" },
     ]);
-    expect(view.state.doc.toString()).toBe("second edit");
+    expect(view.state.doc.toString()).toEqual(updatedMarkdown("second edit"));
     expect(screen.getByText("保存エラー")).toBeVisible();
   });
 
@@ -4203,7 +4228,9 @@ describe("App", () => {
       await act(async () => vi.advanceTimersByTime(500));
 
       expect(screen.getByText("保存エラー")).toBeVisible();
-      expect(view.state.doc.toString()).toBe("runtime malformed revision");
+      expect(view.state.doc.toString()).toEqual(
+        updatedMarkdown("runtime malformed revision"),
+      );
     },
   );
 
@@ -4285,8 +4312,14 @@ describe("App", () => {
     expect(
       saves.map(({ baseRevision, content }) => ({ baseRevision, content })),
     ).toEqual([
-      { baseRevision: "revision-1", content: "local retained" },
-      { baseRevision: "revision-2", content: "local retained" },
+      {
+        baseRevision: "revision-1",
+        content: updatedMarkdown("local retained"),
+      },
+      {
+        baseRevision: "revision-2",
+        content: updatedMarkdown("local retained"),
+      },
     ]);
     expect(view.state.doc.toString()).toBe(canonical);
     expect(screen.getByText("同期済み")).toBeVisible();
@@ -4355,7 +4388,9 @@ describe("App", () => {
         "ローカル版を保存できませんでした。",
       );
       expect(screen.getByText("競合")).toBeVisible();
-      expect(view.state.doc.toString()).toBe("local conflict retained");
+      expect(view.state.doc.toString()).toEqual(
+        updatedMarkdown("local conflict retained"),
+      );
     },
   );
 
@@ -4428,11 +4463,11 @@ describe("App", () => {
     expect(
       saves.map(({ baseRevision, content }) => ({ baseRevision, content })),
     ).toEqual([
-      { baseRevision: "revision-1", content: "first local" },
-      { baseRevision: "revision-2", content: "first local" },
-      { baseRevision: "revision-3", content: "latest local" },
+      { baseRevision: "revision-1", content: updatedMarkdown("first local") },
+      { baseRevision: "revision-2", content: updatedMarkdown("first local") },
+      { baseRevision: "revision-3", content: updatedMarkdown("latest local") },
     ]);
-    expect(view.state.doc.toString()).toBe("latest local");
+    expect(view.state.doc.toString()).toEqual(updatedMarkdown("latest local"));
     expect(screen.getByText("保存エラー")).toBeVisible();
   });
 
@@ -4896,8 +4931,14 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: "作成" }));
 
       await waitFor(() => expect(createFile).toHaveBeenCalledOnce());
+      const authoredAt = createFile.mock.calls[0]?.[0].authoredAt;
       expect(createFile).toHaveBeenCalledWith(
-        expect.objectContaining({ path: expected, content: "" }),
+        expect.objectContaining({
+          path: expected,
+          content: expected.endsWith(".md")
+            ? `---\ncreated_at: ${authoredAt}\nupdated_at: ${authoredAt}\n---\n`
+            : "",
+        }),
       );
       await waitFor(() => expect(readFile).toHaveBeenCalledWith(expected));
       expect(screen.queryByRole("dialog")).toBeNull();
@@ -4927,7 +4968,7 @@ describe("App", () => {
     },
   );
 
-  test("creates an offline note after loading an empty Vault", async () => {
+  test("creates an offline note with immediately visible device timestamps after loading an empty Vault", async () => {
     localStorage.setItem(
       "slate.workspace-layout.v1",
       JSON.stringify({ ...DEFAULT_LAYOUT_STATE, markdownViewMode: "safe" }),
@@ -4939,13 +4980,33 @@ describe("App", () => {
       .mockResolvedValue({
         entries: [{ path: "test.md", type: "file", hidden: false, size: 0 }],
       });
+    let createdContent = "";
     const createFile = vi.fn(
-      async (request: Parameters<BrowserApi["createFile"]>[0]) => ({
-        ...operationResult(request.operationId, "create_file", request.path),
-        queued: true,
-      }),
+      async (request: Parameters<BrowserApi["createFile"]>[0]) => {
+        createdContent = request.content ?? "";
+        return {
+          ...operationResult(request.operationId, "create_file", request.path),
+          queued: true,
+        };
+      },
     );
-    render(<App api={createApi({ getTree, createFile })} />);
+    render(
+      <App
+        api={createApi({
+          getTree,
+          createFile,
+          readFile: async () => ({
+            kind: "text",
+            content: createdContent,
+            revision: "local-create:new",
+            size: createdContent.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+      />,
+    );
     await settleEffects();
     fireEvent.click(
       screen.getAllByRole("button", { name: "新しいノートを作成" })[0],
@@ -4969,6 +5030,144 @@ describe("App", () => {
       "true",
     );
     expect(screen.queryByRole("dialog")).toBeNull();
+    const authoredAt = createFile.mock.calls[0]?.[0].authoredAt;
+    expect(authoredAt).toMatch(/[+-]\d{2}:\d{2}$/);
+    expect(createdContent).toBe(
+      `---\ncreated_at: ${authoredAt}\nupdated_at: ${authoredAt}\n---\n`,
+    );
+    expect(
+      screen.getByLabelText("管理日時").querySelectorAll("time"),
+    ).toHaveLength(2);
+    for (const time of screen
+      .getByLabelText("管理日時")
+      .querySelectorAll("time")) {
+      expect(time).toHaveAttribute("datetime", authoredAt);
+    }
+  });
+
+  test.each([false, true])(
+    "inserts editing timestamps before saving while keeping creation time, selection, undo and durable drafts (replace entire source: %s)",
+    async (replaceAll) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-10-22T03:04:05.678Z"));
+      vi.spyOn(Date.prototype, "getTimezoneOffset").mockReturnValue(420);
+      const createdAt = "2025-01-02T10:20:30.000+09:00";
+      const initial = `---\ncreated_at: ${createdAt}\nupdated_at: 2025-01-03T10:20:30.000+09:00\n---\nBody`;
+      const enqueueDraft = vi.fn(async () => undefined);
+      const saveText = vi.fn<BrowserApi["saveText"]>(
+        () => new Promise(() => {}),
+      );
+      render(
+        <App
+          api={createApi({
+            saveText,
+            readFile: async () => ({
+              kind: "text",
+              content: initial,
+              revision: "revision-1",
+              size: initial.length,
+              encoding: "utf-8",
+              bom: false,
+              newline: "lf",
+            }),
+          })}
+          sync={{ enqueueDraft, flushDrafts: async () => undefined }}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
+      const view = EditorView.findFromDOM(editor);
+      if (!view) throw new Error("missing editor");
+      act(() =>
+        view.dispatch({
+          changes: {
+            from: replaceAll ? 0 : initial.length,
+            to: initial.length,
+            insert: replaceAll ? "Body edited" : " edited",
+          },
+          selection: { anchor: replaceAll ? 11 : initial.length + 7 },
+          userEvent: "input.type",
+        }),
+      );
+      const expected = `---\ncreated_at: ${createdAt}\nupdated_at: 2026-10-21T20:04:05.678-07:00\n---\nBody edited`;
+      expect(view.state.doc.toString()).toBe(expected);
+      expect(view.state.selection.main.head).toBe(expected.length);
+      expect(
+        screen.getByLabelText("管理日時").querySelectorAll("time")[1],
+      ).toHaveAttribute("datetime", "2026-10-21T20:04:05.678-07:00");
+      expect(enqueueDraft).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          content: expected,
+          authoredAt: "2026-10-21T20:04:05.678-07:00",
+        }),
+      );
+      expect(saveText).not.toHaveBeenCalled();
+      act(() => expect(undo(view)).toBe(true));
+      expect(view.state.doc.toString()).toContain("---\nBody");
+      expect(view.state.doc.toString()).not.toContain("Body edited");
+      expect(view.state.doc.toString()).toContain(`created_at: ${createdAt}`);
+      act(() => expect(redo(view)).toBe(true));
+      expect(view.state.doc.toString()).toBe(expected);
+    },
+  );
+
+  test("keeps source property spaces and the cursor while immediately inserting dates", async () => {
+    vi.useFakeTimers();
+    const initial =
+      "---\ncreated_at: 2025-01-02T10:20:30.000+09:00\nupdated_at: 2025-01-02T10:20:30.000+09:00\ntitle: Hello\n---\nBody\n";
+    render(
+      <App
+        api={createApi({
+          readFile: async () => ({
+            kind: "text",
+            content: initial,
+            revision: "revision-1",
+            size: initial.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          }),
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("missing editor");
+    const position = initial.indexOf("Hello") + "Hello".length;
+    act(() =>
+      view.dispatch({
+        changes: { from: position, insert: " " },
+        selection: { anchor: position + 1 },
+        userEvent: "input.type",
+      }),
+    );
+    expect(view.state.doc.line(4).text).toBe("title: Hello ");
+    expect(view.state.selection.main.head).toBe(position + 1);
+    await act(async () => vi.advanceTimersByTime(500));
+    expect(view.state.doc.line(4).text).toBe("title: Hello ");
+    act(() =>
+      view.dispatch({
+        changes: { from: view.state.selection.main.head, insert: "World" },
+        selection: { anchor: view.state.selection.main.head + 5 },
+        userEvent: "input.type",
+      }),
+    );
+    expect(view.state.doc.line(4).text).toBe("title: Hello World");
+    expect(view.state.doc.toString()).toContain(
+      "created_at: 2025-01-02T10:20:30.000+09:00",
+    );
+    expect(
+      screen
+        .getByLabelText("管理日時")
+        .querySelectorAll("time")[1]
+        ?.getAttribute("datetime"),
+    ).not.toBe("2025-01-02T10:20:30.000+09:00");
   });
 
   test.each([false, true])(
@@ -6546,15 +6745,21 @@ describe("App", () => {
       "data-view-mode",
       "safe",
     );
-    expect(afterMoveView.state.doc.toString()).toBe("dirty move");
+    expect(afterMoveView.state.doc.toString()).toEqual(
+      updatedMarkdown("dirty move"),
+    );
     expect(screen.getByRole("tab", { name: "day.md" })).toHaveAttribute(
       "title",
       "archive/day.md",
     );
     expect(undo(afterMoveView)).toBe(true);
-    expect(afterMoveView.state.doc.toString()).toBe("before move");
+    expect(afterMoveView.state.doc.toString()).toEqual(
+      updatedMarkdown("before move"),
+    );
     expect(redo(afterMoveView)).toBe(true);
-    expect(afterMoveView.state.doc.toString()).toBe("dirty move");
+    expect(afterMoveView.state.doc.toString()).toEqual(
+      updatedMarkdown("dirty move"),
+    );
   });
 
   test("executes an Explorer drop immediately without opening the move dialog", async () => {
@@ -8790,21 +8995,27 @@ describe("App", () => {
       "data-view-mode",
       "safe",
     );
-    expect(retargetedView?.state.doc.toString()).toBe("value 2");
+    expect(retargetedView?.state.doc.toString()).toEqual(
+      updatedMarkdown("value 2"),
+    );
     expect(undo(retargetedView as EditorView)).toBe(true);
-    expect(retargetedView?.state.doc.toString()).toBe("value 1");
+    expect(retargetedView?.state.doc.toString()).toEqual(
+      updatedMarkdown("value 1"),
+    );
     expect(redo(retargetedView as EditorView)).toBe(true);
-    expect(retargetedView?.state.doc.toString()).toBe("value 2");
+    expect(retargetedView?.state.doc.toString()).toEqual(
+      updatedMarkdown("value 2"),
+    );
     expect(saveRequests).toEqual([
       expect.objectContaining({
         path: "note.md",
         baseRevision: "revision-1",
-        content: "value 1",
+        content: updatedMarkdown("value 1"),
       }),
       expect.objectContaining({
         path: "renamed.md",
         baseRevision: "revision-2",
-        content: "value 2",
+        content: updatedMarkdown("value 2"),
       }),
     ]);
 
@@ -8820,7 +9031,7 @@ describe("App", () => {
       await secondSave.promise;
     });
 
-    expect(view.state.doc.toString()).toBe("value 2");
+    expect(view.state.doc.toString()).toEqual(updatedMarkdown("value 2"));
     expect(screen.getByText("同期済み")).toBeVisible();
   });
 
@@ -10065,7 +10276,7 @@ describe("App", () => {
     await waitFor(() => expect(saveText).toHaveBeenCalledOnce());
     expect(saveText.mock.calls[0]?.[0]).toMatchObject({
       path: "note.md",
-      content: "![](_assets/kept.png)",
+      content: updatedMarkdown("![](_assets/kept.png)"),
     });
     await waitFor(() =>
       expect(
@@ -10814,7 +11025,9 @@ describe("App", () => {
     expect(view.state.doc.toString()).toContain("title: World");
 
     act(() => expect(undo(view)).toBe(true));
-    expect(view.state.doc.toString()).toBe(initial);
+    expect(view.state.doc.toString().replace(/^updated_at: .*\n/m, "")).toBe(
+      initial,
+    );
     expect(
       within(screen.getByRole("region", { name: "属性 title" })).getByRole(
         "textbox",
@@ -11296,9 +11509,13 @@ describe("App", () => {
     let query = screen.getByRole("combobox", { name: "コマンドパレット" });
     fireEvent.change(query, { target: { value: "右に列を追加" } });
     fireEvent.keyDown(query, { key: "Enter" });
-    expect(view.state.doc.line(1).text.match(/\|/g)).toHaveLength(4);
+    expect(
+      splitFrontmatter(view.state.doc.toString())
+        ?.body.split("\n")[0]
+        ?.match(/\|/g),
+    ).toHaveLength(4);
     expect(undo(view)).toBe(true);
-    expect(view.state.doc.toString()).toBe(source);
+    expect(view.state.doc.toString()).toEqual(updatedMarkdown(source));
     fireEvent.keyDown(window, {
       altKey: true,
       shiftKey: true,

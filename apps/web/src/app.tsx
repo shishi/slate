@@ -12,7 +12,10 @@ import {
   useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
-import { localTimestamp } from "../../../shared/frontmatter";
+import {
+  applyManagedTimestamps,
+  localTimestamp,
+} from "../../../shared/frontmatter";
 import { mediaKind, mediaTypeForPath } from "../../../shared/media-kind";
 import type {
   PropertyType,
@@ -2257,7 +2260,11 @@ export function App({
   }, [autosave.status, flushDocument, refreshScan]);
 
   const updateDocumentValue = useCallback(
-    (value: string, addExternalChangesToHistory = true) => {
+    (
+      value: string,
+      addExternalChangesToHistory = true,
+      preparedAuthoredAt?: string,
+    ) => {
       const current = currentDocumentRef.current;
       if (
         !current ||
@@ -2266,7 +2273,18 @@ export function App({
         current.value === value
       )
         return;
-      const authoredAt = localTimestamp();
+      const authoredAt = preparedAuthoredAt ?? localTimestamp();
+      if (
+        preparedAuthoredAt === undefined &&
+        /\.(md|markdown)$/i.test(current.path)
+      )
+        value = applyManagedTimestamps(
+          value,
+          authoredAt,
+          value.includes("\r\n") ? "crlf" : "lf",
+          false,
+          { createdAtSource: current.value },
+        ).content;
       if (sync) {
         draftRevisionRef.current += 1;
         void sync
@@ -3670,7 +3688,9 @@ export function App({
             const result = await api.createFile({
               ...requestAudit,
               path: destinationPath,
-              content: "",
+              content: /\.(md|markdown)$/i.test(destinationPath)
+                ? applyManagedTimestamps("", authoredAt, "lf").content
+                : "",
               authoredAt,
             });
             destinationPath = result.path;
@@ -5748,6 +5768,7 @@ export function App({
       initialScrollTop={activeWorkspaceTab?.sourceScrollTop ?? 0}
       key={document.sessionId}
       language={documentLanguage}
+      manageTimestamps={documentLanguage === "markdown"}
       showLineNumbers={layoutState.editorLineNumbers}
       lineWrapping={layoutState.editorLineWrapping}
       linkTargets={tree.entries
@@ -5762,11 +5783,11 @@ export function App({
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
       onAttachmentError={() => setError(ja.app.attachmentFailed)}
-      onChange={(value, saveImmediately) => {
+      onChange={(value, saveImmediately, authoredAt) => {
         if (saveImmediately)
           immediateDocumentSaveRef.current =
             currentDocumentRef.current?.sessionId ?? null;
-        updateDocumentValue(value);
+        updateDocumentValue(value, false, authoredAt);
       }}
       onScroll={(scrollTop, sourceOffset, origin) => {
         setWorkspace((current) =>
@@ -6026,6 +6047,7 @@ export function App({
             throw new Error("attachment_document_changed");
           const inserted = `${current.value}${current.value.endsWith("\n") ? "" : "\n"}${markup}\n`;
           updateDocumentValue(inserted);
+          const insertedDocument = currentDocumentRef.current;
           try {
             await sync?.flushDrafts();
           } catch (error) {
@@ -6034,7 +6056,7 @@ export function App({
               latest?.sessionId === current.sessionId &&
               latest.path === current.path &&
               latest.revision === current.revision &&
-              latest.value === inserted &&
+              latest.value === insertedDocument?.value &&
               canEditDocumentRef.current()
             )
               updateDocumentValue(current.value, false);
