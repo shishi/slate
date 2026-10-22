@@ -1501,6 +1501,12 @@ describe("SyncProvider", () => {
     "confirms a pending save on restart while preserving conflicts on another path (offline start: %s)",
     async (offlineStart) => {
       let online = !offlineStart;
+      const statusRequest = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () => {
+          if (!online) throw new NetworkError(new TypeError("offline"));
+          return new Response(null, { status: 200 });
+        });
       const connectivity = vi
         .spyOn(navigator, "onLine", "get")
         .mockImplementation(() => online);
@@ -1562,6 +1568,7 @@ describe("SyncProvider", () => {
             expect(capturedSyncServices?.synchronizing).toBe(false),
           );
           expect(saveText).not.toHaveBeenCalled();
+          expect(statusRequest).not.toHaveBeenCalled();
           expect(await database.getAll("pendingOperations")).toEqual([pending]);
           const offlineServices = capturedSyncServices as SyncServices | null;
           if (!offlineServices) throw new Error("sync services unavailable");
@@ -1590,6 +1597,11 @@ describe("SyncProvider", () => {
           fireEvent(window, new Event("online"));
         }
         await waitFor(() => expect(saveText).toHaveBeenCalledOnce());
+        if (offlineStart)
+          expect(statusRequest).toHaveBeenCalledWith(
+            "/api/v1/status",
+            expect.objectContaining({ signal: expect.any(AbortSignal) }),
+          );
         await waitFor(() =>
           expect(capturedSyncServices?.synchronizing).toBe(false),
         );
@@ -1617,6 +1629,7 @@ describe("SyncProvider", () => {
       } finally {
         view.unmount();
         connectivity.mockRestore();
+        statusRequest.mockRestore();
         await deleteSlateDatabase(databaseName);
       }
     },
@@ -2867,6 +2880,9 @@ describe("SyncProvider", () => {
           Object.assign(new EventTarget(), { waiting: null }),
       },
     });
+    const statusRequest = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
     const oldSaveStarted = Promise.withResolvers<void>();
     const releaseOldSave = Promise.withResolvers<void>();
     const recoverySynchronizationStarted = Promise.withResolvers<void>();
@@ -2931,6 +2947,10 @@ describe("SyncProvider", () => {
       if (!services) throw new Error("sync services unavailable");
       window.dispatchEvent(new Event("online"));
       await oldSaveStarted.promise;
+      expect(statusRequest).toHaveBeenCalledWith(
+        "/api/v1/status",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
       await Promise.all([
         competingDatabase.put("pendingOperations", blocker),
         competingDatabase.put("pendingOperations", replacement),
@@ -2959,6 +2979,7 @@ describe("SyncProvider", () => {
       releaseOldSave.resolve();
       await Promise.allSettled([recovery ?? Promise.resolve()]);
       synchronizeOperationSpy.mockRestore();
+      statusRequest.mockRestore();
       competingDatabase.close();
       view.unmount();
       await deleteSlateDatabase(databaseName);
