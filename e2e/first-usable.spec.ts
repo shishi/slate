@@ -7,7 +7,7 @@ const stateRoot = resolve(process.cwd(), "data/e2e-state");
 const outageMarker = process.env.SLATE_E2E_OUTAGE_MARKER;
 if (!outageMarker) throw new Error("SLATE_E2E_OUTAGE_MARKER is required");
 
-async function openExplorer(page) {
+async function openExplorer(page, activate = (locator) => locator.click()) {
   const button = page.getByRole("button", {
     name: "ファイル一覧を開く",
     exact: true,
@@ -18,7 +18,7 @@ async function openExplorer(page) {
       "drawer-open",
     )
   )
-    await button.click();
+    await activate(button);
 }
 
 async function createMarkdown(page, path) {
@@ -111,9 +111,17 @@ async function readRemote(page, path) {
 
 async function waitForRemoteContent(page, path, marker) {
   await expect
-    .poll(async () => (await readRemote(page, path)).content, {
-      timeout: 15_000,
-    })
+    .poll(
+      async () => {
+        const response = await page.request.get(
+          `/api/v1/files?path=${encodeURIComponent(path)}`,
+        );
+        return response.ok() ? (await response.json()).content : undefined;
+      },
+      {
+        timeout: 15_000,
+      },
+    )
     .toContain(marker);
 }
 
@@ -311,6 +319,111 @@ test("retains device timestamps through offline editing and reload", async ({
     contentType: "application/json",
   });
 });
+
+for (const pendingEdit of [false, true]) {
+  test(`resumes server synchronization in the first usable Vault journey with pendingEdit=${pendingEdit}`, async ({
+    page,
+    context,
+  }, testInfo) => {
+    const activate = async (locator) =>
+      testInfo.project.use.hasTouch ? locator.tap() : locator.click();
+    await context.addInitScript(() => {
+      window.serverRecoveryOnlineEvents = 0;
+      window.addEventListener("online", () => {
+        window.serverRecoveryOnlineEvents += 1;
+      });
+    });
+    const suffix = crypto.randomUUID();
+    const path = `server-recovery-${suffix}.md`;
+    const remotePath = `server-arrival-${suffix}.md`;
+    await page.goto("/");
+    await activate(
+      page
+        .locator(".app-header")
+        .getByRole("button", { name: "新しいノートを作成", exact: true }),
+    );
+    await page
+      .getByRole("textbox", { name: "新しいファイルのパス" })
+      .fill(path);
+    await activate(page.getByRole("button", { name: "作成", exact: true }));
+    await waitForRemoteContent(page, path, "created_at:");
+    await expectOfflineShellReady(page);
+    await page.close();
+    await writeFile(outageMarker, "offline\n", "utf8");
+    try {
+      const offlinePage = await context.newPage();
+      const unavailable = offlinePage.waitForResponse(
+        (response) =>
+          response.url().includes("/api/v1/tree") && response.status() === 503,
+      );
+      await offlinePage.goto("/");
+      await unavailable;
+      expect(await offlinePage.evaluate(() => navigator.onLine)).toBe(true);
+      await openExplorer(offlinePage, activate);
+      await activate(
+        offlinePage.getByRole("treeitem", { name: path, exact: true }),
+      );
+      const editor = offlinePage.getByRole("textbox", {
+        name: "本文エディター",
+      });
+      if (!(await editor.isVisible()))
+        await activate(
+          offlinePage.getByRole("button", { name: "編集", exact: true }),
+        );
+      if (pendingEdit) {
+        await editor.fill("Retained during server outage\n日本語\n");
+        await expect(
+          offlinePage.getByText("下書き保存済み", { exact: true }),
+        ).toBeVisible();
+      }
+      await openExplorer(offlinePage, activate);
+      await expect(
+        offlinePage.getByRole("treeitem", { name: remotePath, exact: true }),
+      ).toHaveCount(0);
+      await writeFile(
+        resolve(process.cwd(), "data/e2e-vault", remotePath),
+        "# Arrived while disconnected\n",
+        "utf8",
+      );
+      const started = performance.now();
+      await removeOutageMarker(outageMarker);
+      await expect(
+        offlinePage.getByRole("treeitem", { name: remotePath, exact: true }),
+      ).toBeVisible({ timeout: 2_000 });
+      if (pendingEdit) {
+        await expect
+          .poll(async () => (await readRemote(offlinePage, path)).content, {
+            timeout: Math.max(1, 2_000 - (performance.now() - started)),
+          })
+          .toContain("Retained during server outage\n日本語\n");
+      }
+      const elapsed = performance.now() - started;
+      expect(elapsed).toBeLessThanOrEqual(2_000);
+      expect(
+        await offlinePage.evaluate(() => window.serverRecoveryOnlineEvents),
+      ).toBe(0);
+      await activate(
+        offlinePage.getByRole("treeitem", { name: remotePath, exact: true }),
+      );
+      await expect(editor).toContainText("Arrived while disconnected");
+      await offlinePage.reload();
+      await openExplorer(offlinePage, activate);
+      await expect(
+        offlinePage.getByRole("treeitem", { name: remotePath, exact: true }),
+      ).toBeVisible();
+      await testInfo.attach("server-recovery", {
+        body: JSON.stringify({
+          pendingEdit,
+          elapsedMs: elapsed,
+          onlineEvents: 0,
+        }),
+        contentType: "application/json",
+      });
+    } finally {
+      await removeOutageMarker(outageMarker);
+    }
+  });
+}
 
 test("completes the first usable Vault journey", async ({
   browserName,

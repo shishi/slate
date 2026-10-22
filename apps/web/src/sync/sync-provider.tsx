@@ -4957,10 +4957,15 @@ export function startAutomaticSync(
   browserWindow: Window = window,
   reconnect?: () => Promise<void>,
   resume?: () => void,
+  checkConnection?: (signal: AbortSignal) => Promise<boolean>,
 ): () => void {
   let synchronizing: Promise<void> | null = null;
   let rerunRequested = false;
   let wasOnline = isOnline();
+  let serverOnline: boolean | undefined = wasOnline ? undefined : false;
+  let checkingConnection: AbortController | undefined;
+  let stopped = false;
+  const isHidden = () => browserWindow.document.visibilityState === "hidden";
   const canSynchronize = () => {
     const state = engine.state;
     return !(
@@ -4969,7 +4974,7 @@ export function startAutomaticSync(
     );
   };
   const synchronize = (restart?: () => Promise<void>) => {
-    if (browserWindow.document.visibilityState === "hidden") return;
+    if (isHidden()) return;
     if (!restart && !canSynchronize()) return;
     if (synchronizing && !restart) {
       rerunRequested = true;
@@ -4978,7 +4983,7 @@ export function startAutomaticSync(
     const running = Promise.resolve().then(async () => {
       let passes = 0;
       do {
-        if (browserWindow.document.visibilityState === "hidden") return;
+        if (isHidden()) return;
         rerunRequested = false;
         passes += 1;
         if (passes === 1 && restart) await restart();
@@ -4999,12 +5004,53 @@ export function startAutomaticSync(
   };
   const handleOffline = () => {
     wasOnline = false;
+    serverOnline = false;
+    checkingConnection?.abort();
+  };
+  const checkServer = async () => {
+    if (!checkConnection || checkingConnection || stopped || isHidden()) return;
+    const controller = new AbortController();
+    checkingConnection = controller;
+    const timeout = browserWindow.setTimeout(() => controller.abort(), 1_500);
+    try {
+      const reachable = await checkConnection(controller.signal).catch(
+        () => false,
+      );
+      if (stopped || !isOnline() || isHidden()) return;
+      const reconnected =
+        reachable &&
+        (serverOnline === false ||
+          (!synchronizing &&
+            (engine.state.status === "error" ||
+              (serverOnline === undefined &&
+                (engine.state.status === "offline" ||
+                  engine.state.status === "save_error")))));
+      serverOnline = reachable;
+      if (reachable)
+        synchronize(
+          reconnected
+            ? (reconnect ??
+                (async () => {
+                  await engine.interruptSynchronization();
+                  await engine.synchronize();
+                  await engine.refresh();
+                }))
+            : undefined,
+        );
+    } finally {
+      browserWindow.clearTimeout(timeout);
+      checkingConnection = undefined;
+    }
   };
   const handleOnline = () => {
-    if (browserWindow.document.visibilityState === "hidden") return;
+    if (isHidden()) return;
     const reconnected = !wasOnline;
     wasOnline = isOnline();
     if (!wasOnline) return;
+    if (checkConnection) {
+      void checkServer();
+      return;
+    }
     synchronize(
       reconnected
         ? (reconnect ??
@@ -5016,19 +5062,27 @@ export function startAutomaticSync(
     );
   };
   const handleVisibility = () => {
-    if (browserWindow.document.visibilityState === "hidden") return;
-    if ((!wasOnline && isOnline()) || !resume) handleOnline();
+    if (isHidden()) {
+      serverOnline = false;
+      checkingConnection?.abort();
+      return;
+    }
+    if (checkConnection || (!wasOnline && isOnline()) || !resume)
+      handleOnline();
     resume?.();
   };
   const retryTimer = browserWindow.setInterval(() => {
-    if (isOnline()) synchronize();
-    else wasOnline = false;
+    if (!isOnline()) handleOffline();
+    else if (checkConnection) void checkServer();
+    else synchronize();
   }, 1_000);
   browserWindow.addEventListener("online", handleOnline);
   browserWindow.addEventListener("offline", handleOffline);
   browserWindow.document.addEventListener("visibilitychange", handleVisibility);
 
   return () => {
+    stopped = true;
+    checkingConnection?.abort();
     browserWindow.clearInterval(retryTimer);
     browserWindow.removeEventListener("online", handleOnline);
     browserWindow.removeEventListener("offline", handleOffline);
@@ -5413,8 +5467,16 @@ export function SyncProvider({
         engine,
         () => navigator.onLine,
         window,
-        retrySynchronization,
+        () => retrySynchronization(false),
         refreshResults,
+        async (signal) =>
+          (
+            await fetch("/api/v1/status", {
+              cache: "no-store",
+              priority: "low",
+              signal,
+            })
+          ).ok,
       );
       const staleClaim = async (
         claimId: string,

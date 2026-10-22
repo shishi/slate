@@ -19,6 +19,7 @@ import {
 
 const databaseName = "slate-sync-retry-test";
 let database: SlateDatabase | undefined;
+let ownedEngine: SyncEngine | undefined;
 let stopAutomaticSync: (() => void) | undefined;
 
 class MemoryVault implements LocalVault {
@@ -43,12 +44,13 @@ class MemoryVault implements LocalVault {
 
 async function engineWith(transport: SyncTransport): Promise<SyncEngine> {
   database = await openSlateDatabase(databaseName);
-  return new SyncEngine({
+  ownedEngine = new SyncEngine({
     database,
     vault: new MemoryVault(),
     transport,
     readPersistence: async () => true,
   });
+  return ownedEngine;
 }
 
 afterEach(async () => {
@@ -56,13 +58,115 @@ afterEach(async () => {
   stopAutomaticSync = undefined;
   vi.useRealTimers();
   vi.restoreAllMocks();
+  await ownedEngine?.stop();
+  ownedEngine = undefined;
   database?.close();
   database = undefined;
   await deleteSlateDatabase(databaseName);
 });
 
 describe("startAutomaticSync", () => {
-  test.each(["interval", "reconnect"])(
+  test.each(["startup", "later outage"])(
+    "refreshes remote files after a server-only %s failure without pending edits or an online event",
+    async (failure) => {
+      let reachable = failure !== "startup";
+      const engine = await engineWith({
+        listEntries: async () => {
+          if (!reachable) throw new TypeError("server unreachable");
+          return [
+            { path: "remote.md", kind: "text", revision: "remote-1", size: 7 },
+          ];
+        },
+        readEntry: async () => new TextEncoder().encode("remote\n"),
+        save: async () => ({ status: "saved", revision: "unused" }),
+      });
+      await engine.initialize();
+      if (failure === "later outage") {
+        await database?.delete("replica", "remote.md");
+        reachable = false;
+      }
+      const reconnect = vi.fn(async () => {
+        await engine.interruptSynchronization();
+        await engine.synchronize();
+        await engine.refresh();
+      });
+      const checkConnection = vi.fn(async () => reachable);
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      stopAutomaticSync = startAutomaticSync(
+        engine,
+        () => true,
+        window,
+        reconnect,
+        undefined,
+        checkConnection,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reconnect).not.toHaveBeenCalled();
+      reachable = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      vi.useRealTimers();
+
+      await vi.waitFor(async () => {
+        expect(await database?.get("replica", "remote.md")).toMatchObject({
+          revision: "remote-1",
+        });
+      });
+      expect(engine.state).toMatchObject({ status: "synced", pendingCount: 0 });
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      expect(checkConnection).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  test("replays a retained server failure once the server itself becomes reachable", async () => {
+    let reachable = false;
+    const saved: string[] = [];
+    const engine = await engineWith({
+      listEntries: async () => [],
+      readEntry: async () => new Uint8Array(),
+      save: async (operation) => {
+        if (!reachable) return { status: "failed", kind: "server" };
+        saved.push(operation.content ?? "");
+        return { status: "saved", revision: "confirmed" };
+      },
+    });
+    await engine.initialize();
+    await engine.enqueue({
+      operationId: "server-return",
+      path: "note.md",
+      baseRevision: "base",
+      content: "retained\n日本語\n",
+    });
+    await engine.synchronize();
+    expect(engine.state.status).toBe("save_error");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    stopAutomaticSync = startAutomaticSync(
+      engine,
+      () => true,
+      window,
+      async () => {
+        await engine.synchronize();
+        await engine.refresh();
+      },
+      undefined,
+      async () => reachable,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(saved).toEqual([]);
+    reachable = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    vi.useRealTimers();
+
+    await vi.waitFor(() =>
+      expect({ saved, state: engine.state }).toMatchObject({
+        saved: ["retained\n日本語\n"],
+        state: { pendingCount: 0 },
+      }),
+    );
+    expect(saved).toEqual(["retained\n日本語\n"]);
+    expect(await database?.getAll("pendingOperations")).toEqual([]);
+  });
+
+  test.each(["interval", "reconnect", "server recovery"])(
     "retains hidden pending edits until visible after %s",
     async (trigger) => {
       const save = vi.fn(async () => ({
@@ -86,7 +190,8 @@ describe("startAutomaticSync", () => {
       const visibility = vi
         .spyOn(document, "visibilityState", "get")
         .mockReturnValue("hidden");
-      let online = trigger === "interval";
+      let online = trigger !== "reconnect";
+      const checkConnection = vi.fn(async () => true);
       const reconnect = vi.fn(async () => {
         await engine.interruptSynchronization();
         await engine.synchronize();
@@ -97,6 +202,8 @@ describe("startAutomaticSync", () => {
         () => online,
         window,
         reconnect,
+        undefined,
+        trigger === "server recovery" ? checkConnection : undefined,
       );
       if (trigger === "reconnect") {
         window.dispatchEvent(new Event("offline"));
@@ -107,6 +214,7 @@ describe("startAutomaticSync", () => {
       vi.useRealTimers();
       expect(save).not.toHaveBeenCalled();
       expect(reconnect).not.toHaveBeenCalled();
+      expect(checkConnection).not.toHaveBeenCalled();
       expect(await database?.getAll("pendingOperations")).toEqual([
         expect.objectContaining(pending),
       ]);
@@ -117,9 +225,48 @@ describe("startAutomaticSync", () => {
       expect(save).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining(pending),
       );
-      expect(reconnect).toHaveBeenCalledTimes(trigger === "reconnect" ? 1 : 0);
+      expect(reconnect).toHaveBeenCalledTimes(trigger === "interval" ? 0 : 1);
     },
   );
+
+  test("bounds server probes, prevents overlap, and cancels them when stopped", async () => {
+    const engine = await engineWith({
+      listEntries: async () => [],
+      readEntry: async () => new Uint8Array(),
+      save: async () => ({ status: "saved", revision: "unused" }),
+    });
+    await engine.initialize();
+    const signals: AbortSignal[] = [];
+    vi.useFakeTimers({
+      toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+    });
+    stopAutomaticSync = startAutomaticSync(
+      engine,
+      () => true,
+      window,
+      undefined,
+      undefined,
+      async (signal) => {
+        signals.push(signal);
+        return new Promise<boolean>((resolve) =>
+          signal.addEventListener("abort", () => resolve(false), {
+            once: true,
+          }),
+        );
+      },
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(signals[0].aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(signals).toHaveLength(2);
+    stopAutomaticSync();
+    expect(signals[1].aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(signals).toHaveLength(2);
+  });
 
   test("requests a follow-up pass when an online event arrives during synchronization", async () => {
     const firstSaveStarted = Promise.withResolvers<void>();
