@@ -3,6 +3,7 @@ import {
   isMap,
   isNode,
   isScalar,
+  isSeq,
   parseDocument,
   stringify,
 } from "yaml";
@@ -36,6 +37,14 @@ export function splitFrontmatter(source: string): FrontmatterParts | undefined {
   };
 }
 
+export function timestampFrontmatterSource(source: string): string | undefined {
+  const parts = splitFrontmatter(source);
+  if (!parts) return undefined;
+  const document = parseDocument(parts.yaml);
+  if (document.errors.length > 0 || !isMap(document.contents)) return undefined;
+  return source.slice(0, source.length - parts.body.length);
+}
+
 export function normalizeNewlines(
   text: string,
   newline: "lf" | "crlf",
@@ -49,10 +58,15 @@ export function applyManagedTimestamps(
   now: Date | string,
   newline: "lf" | "crlf",
   createMissingCreatedAt = true,
-  options: { createdAtSource?: string; fallbackCreatedAt?: string } = {},
+  options: {
+    createdAtSource?: string;
+    fallbackCreatedAt?: string;
+    preserveIncompleteFrontmatter?: boolean;
+  } = {},
 ): TimestampResult {
   const timestamp = typeof now === "string" ? now : now.toISOString();
   const line = newline === "crlf" ? "\r\n" : "\n";
+  const existing = splitFrontmatter(source);
   const previous =
     options.createdAtSource === undefined
       ? undefined
@@ -91,11 +105,13 @@ export function applyManagedTimestamps(
     preservedCreatedAt ?? options.fallbackCreatedAt ?? timestamp;
   const preserveCreation =
     preservedCreatedAt !== undefined || options.fallbackCreatedAt !== undefined;
-  const existing = splitFrontmatter(source);
   if (!existing) {
     const bom = source.startsWith("\ufeff") ? "\ufeff" : "";
     const body = source.slice(bom.length);
-    if (/^---[ \t]*(?:\r?\n|$)/.test(body))
+    if (
+      /^---[ \t]*(?:\r?\n|$)/.test(body) ||
+      options.preserveIncompleteFrontmatter
+    )
       return { content: source, warning: "invalid_frontmatter" };
     return {
       content: `${bom}---${line}${createMissingCreatedAt || preserveCreation ? `created_at: ${createdAt}${line}` : ""}updated_at: ${timestamp}${line}---${line}${body}`,
@@ -121,6 +137,31 @@ export function applyManagedTimestamps(
       (item) => isScalar(item.key) && item.key.value === key,
     );
     const node = pair?.value;
+    const currentRaw =
+      isNode(node) && node.range
+        ? existing.yaml.slice(node.range[0], node.range[1])
+        : undefined;
+    if (mapping.flow && key === "created_at" && currentRaw !== value) {
+      const flow = parseDocument(`[${value}]`);
+      const item = isSeq(flow.contents) ? flow.contents.items[0] : undefined;
+      if (
+        flow.errors.length > 0 ||
+        !isSeq(flow.contents) ||
+        flow.contents.items.length !== 1 ||
+        !isNode(item) ||
+        item.range?.[0] !== 1 ||
+        item.range?.[1] !== value.length + 1
+      ) {
+        value = stringify([parseDocument(value).toJS()], {
+          collectionStyle: "flow",
+          flowCollectionPadding: false,
+          blockQuote: false,
+          lineWidth: 0,
+        })
+          .trimEnd()
+          .slice(1, -1);
+      }
+    }
     if (!pair) {
       additions.push(`${key}: ${value}`);
     } else if (replaceExisting && node === null) {

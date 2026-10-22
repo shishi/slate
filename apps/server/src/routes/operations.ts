@@ -23,6 +23,12 @@ const saveRequest = z
     baseRevision: z.string().min(1),
     content: z.string(),
     autoMerge: z.boolean().optional(),
+    frontmatterSource: z
+      .string()
+      .optional()
+      .describe(
+        "Last valid YAML frontmatter without body content, including delimiters and line endings. BOM is preserved separately in the text format. Send while editing an incomplete header to preserve its creation time and avoid inserting another header. Omit for complete source replacement.",
+      ),
   })
   .openapi("SaveTextRequest");
 const batchSaveRequest = z
@@ -78,6 +84,12 @@ const createFileRequest = z
     authoredAt,
     path: z.string().min(1),
     content: z.string().optional(),
+    frontmatterSource: z
+      .string()
+      .optional()
+      .describe(
+        "Last valid YAML frontmatter without body content, including delimiters and line endings. BOM is preserved separately in the text format. Send while editing an incomplete header to preserve its creation time and avoid inserting another header. Omit when creating a complete document.",
+      ),
   })
   .openapi("CreateFileRequest");
 const uploadFileRequest = z
@@ -248,6 +260,12 @@ const copySnapshot = z
         path: z.string(),
         kind: z.literal("file"),
         contentBase64: z.string(),
+        frontmatterSource: z
+          .string()
+          .optional()
+          .describe(
+            "Last valid YAML frontmatter for this incomplete copy, without body content and including delimiters and line endings. BOM is preserved separately in the text format. Its managed timestamps must already represent the copy creation time.",
+          ),
       }),
       z.object({
         path: z.string(),
@@ -358,6 +376,12 @@ const operationResponse = z
     revision: z.string().optional(),
     updatedAt: z.string().datetime().optional(),
     content: z.string().optional(),
+    frontmatterSource: z
+      .string()
+      .optional()
+      .describe(
+        "Last valid YAML frontmatter for an incomplete header, without body content and including delimiters and line endings. BOM is preserved separately in the text format. After the header becomes valid, this field is omitted; clear any previously retained value.",
+      ),
     merged: z.boolean().optional(),
     destinationPath: z.string().optional(),
     originalPath: z.string().optional(),

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "fake-indexeddb/auto";
-import { redo, undo } from "@codemirror/commands";
+import { deleteCharBackward, redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import {
   act,
@@ -335,12 +335,24 @@ describe("App", () => {
     }
   });
 
-  test.each([false, true])(
-    "rolls back only its own uncommitted shared insertion and retains later input (%s)",
-    async (editDuringFailure) => {
+  test.each([
+    { editDuringFailure: false, authoredAt: undefined, incomplete: false },
+    {
+      editDuringFailure: false,
+      authoredAt: "2025-01-01T00:00:00.000+09:00",
+      incomplete: false,
+    },
+    { editDuringFailure: true, authoredAt: undefined, incomplete: false },
+    { editDuringFailure: false, authoredAt: undefined, incomplete: true },
+  ])(
+    "rolls back only its own uncommitted shared insertion and retains later input ($editDuringFailure, $authoredAt)",
+    async ({ editDuringFailure, authoredAt, incomplete }) => {
       const assetPath = "_assets/資料-2.bin";
       const markup = `[資料.bin](${encodeURI(assetPath)})`;
-      const initial = `body\n${markup}\n`;
+      const header =
+        "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\nupdated_at: 2025-01-01T00:00:00.000+09:00\n---\n";
+      const frontmatterSource = incomplete ? header : undefined;
+      const initial = `${incomplete ? header.slice(4) : header}body\n${markup}\n`;
       const entries = new Map([
         [
           "https://slate.test/shared/file",
@@ -370,6 +382,8 @@ describe("App", () => {
       const failure = Promise.withResolvers<void>();
       let injected = false;
       let latestDraft = "";
+      let latestAuthoredAt: string | undefined;
+      let latestFrame: string | undefined;
       const upload = vi.fn<NonNullable<BrowserApi["uploadFile"]>>(
         async (request) => ({
           operationId: request.operationId,
@@ -392,6 +406,8 @@ describe("App", () => {
             readFile: async () => ({
               kind: "text",
               content: initial,
+              frontmatterSource,
+              authoredAt,
               revision: "base",
               size: initial.length,
             }),
@@ -400,6 +416,8 @@ describe("App", () => {
           sync={{
             enqueueDraft: async (draft) => {
               latestDraft = draft.content;
+              latestAuthoredAt = draft.authoredAt;
+              latestFrame = draft.frontmatterSource;
             },
             flushDrafts: async () => {
               if (!injected && latestDraft.split(markup).length - 1 === 2) {
@@ -456,10 +474,12 @@ describe("App", () => {
               .length,
           ).toBe(3);
         } else {
+          expect(latestAuthoredAt).toBe(authoredAt);
+          expect(latestFrame).toBe(frontmatterSource);
           await waitFor(() =>
-            expect(
-              EditorView.findFromDOM(editor)?.state.doc.toString(),
-            ).toEqual(updatedMarkdown(initial)),
+            expect(EditorView.findFromDOM(editor)?.state.doc.toString()).toBe(
+              initial,
+            ),
           );
           await waitFor(() => expect(button).toBeEnabled());
           fireEvent.click(button);
@@ -702,9 +722,12 @@ describe("App", () => {
   });
 
   test("saves edits made during a replica refresh against the retained confirmed baseline", async () => {
+    const initial =
+      "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\nupdated_at: original\n---\noriginal";
     const refreshed = Promise.withResolvers<{
       kind: "text";
       content: string;
+      frontmatterSource?: string;
       baselineValue: string;
       revision: string;
       size: number;
@@ -722,9 +745,9 @@ describe("App", () => {
     const api = createApi({
       readFile: async () => ({
         kind: "text",
-        content: "original",
+        content: initial,
         revision: "initial",
-        size: 8,
+        size: initial.length,
       }),
       getCachedTree: async () => tree,
       readEditingFile: async () => {
@@ -758,7 +781,15 @@ describe("App", () => {
       );
       mounted.rerender(<App api={api} sync={{ ...sync, replicaVersion: 1 }} />);
       await reading.promise;
-      const latest = "saved once\n[attachment](asset.bin)";
+      const baseline = save.mock.calls[0]?.[0].content;
+      if (baseline === undefined || !view)
+        throw new Error("missing confirmed source");
+      const frontmatterSource = baseline.slice(
+        0,
+        baseline.length - "saved once".length,
+      );
+      const remoteContent = baseline.slice(4);
+      let latest = "";
       await act(async () => {
         view?.dispatch({
           changes: {
@@ -766,20 +797,30 @@ describe("App", () => {
             insert: "\n[attachment](asset.bin)",
           },
         });
+        latest = view.state.doc.toString().slice(4);
         refreshed.resolve({
           kind: "text",
-          content: latest,
-          baselineValue: "saved once",
+          content: remoteContent,
+          frontmatterSource,
+          baselineValue: remoteContent,
           revision: "saved-1",
-          size: latest.length,
+          size: remoteContent.length,
         });
       });
-      await waitFor(() => expect(editor).toHaveTextContent("attachment"));
+      await waitFor(() => expect(view.state.doc.toString()).toBe(latest));
+      act(() =>
+        view.dispatch({
+          changes: { from: view.state.doc.length, insert: "X" },
+          userEvent: "input.type",
+        }),
+      );
+      expect(view.state.doc.toString()).toBe(`${latest}X`);
       fireEvent.click(screen.getByRole("button", { name: "保存" }));
       await waitFor(() =>
         expect(save).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            content: updatedMarkdown(latest),
+            content: `${latest}X`,
+            frontmatterSource,
             baseRevision: "saved-1",
           }),
         ),
@@ -5110,6 +5151,109 @@ describe("App", () => {
       expect(view.state.doc.toString()).toContain(`created_at: ${createdAt}`);
       act(() => expect(redo(view)).toBe(true));
       expect(view.state.doc.toString()).toBe(expected);
+    },
+  );
+
+  test.each([1, 3, 4])(
+    "saves and reloads an incomplete opening delimiter (%s removed characters)",
+    async (removed) => {
+      const header =
+        "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\nupdated_at: 2025-01-01T00:00:00.000+09:00\ntitle: Hello\n---\n";
+      const initial = `${header}Body`;
+      let savedContent = initial;
+      let savedFrame: string | undefined;
+      let draft: { content: string; frontmatterSource?: string } | undefined;
+      const api = createApi({
+        readFile: async () => ({
+          kind: "text",
+          content: savedContent,
+          frontmatterSource: savedFrame,
+          revision: "base",
+          size: savedContent.length,
+        }),
+        saveText: async (request) => {
+          savedContent = request.content;
+          savedFrame = request.frontmatterSource;
+          return {
+            ...operationResult(
+              request.operationId,
+              "save",
+              request.path,
+              "saved",
+            ),
+            content: savedContent,
+            frontmatterSource: savedFrame,
+          };
+        },
+      });
+      const sync = {
+        enqueueDraft: async (snapshot: {
+          content: string;
+          frontmatterSource?: string;
+        }) => {
+          draft = snapshot;
+        },
+        flushDrafts: async () => {},
+      };
+      let mounted = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      let view = EditorView.findFromDOM(
+        await screen.findByRole("textbox", { name: "本文エディター" }),
+      );
+      if (!view) throw new Error("missing editor");
+      const firstView = view;
+      act(() => {
+        if (removed === 1) {
+          firstView.dispatch({ selection: { anchor: 3 } });
+          expect(deleteCharBackward(firstView)).toBe(true);
+        } else
+          firstView.dispatch({
+            changes: { from: 0, to: removed },
+            userEvent: "delete.backward",
+          });
+      });
+      const incomplete = initial.slice(removed);
+      expect(view.state.doc.toString()).toBe(incomplete);
+      expect(draft).toMatchObject({
+        content: incomplete,
+        frontmatterSource: header,
+      });
+      await waitFor(() => expect(savedContent).toBe(incomplete));
+      expect(savedFrame).toBe(header);
+      mounted.unmount();
+      mounted = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      view = EditorView.findFromDOM(
+        await screen.findByRole("textbox", { name: "本文エディター" }),
+      );
+      if (!view) throw new Error("missing reloaded editor");
+      const reloaded = view;
+      act(() =>
+        reloaded.dispatch({
+          changes: { from: reloaded.state.doc.length, insert: "X" },
+          userEvent: "input.type",
+        }),
+      );
+      expect(view.state.doc.toString()).toBe(`${incomplete}X`);
+      for (let index = 0; index < removed; index++)
+        act(() =>
+          reloaded.dispatch({
+            changes: { from: index, insert: header[index] },
+            userEvent: "input.type",
+          }),
+        );
+      expect(view.state.doc.toString()).toContain("title: Hello\n---\nBodyX");
+      expect(splitFrontmatter(view.state.doc.toString())?.yaml).toContain(
+        "title: Hello",
+      );
+      expect(view.state.doc.toString().match(/^created_at:/gm)).toHaveLength(1);
+      expect(view.state.doc.toString()).toContain(
+        "created_at: 2025-01-01T00:00:00.000+09:00",
+      );
+      expect(draft?.frontmatterSource).toBeUndefined();
+      mounted.unmount();
     },
   );
 

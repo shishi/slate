@@ -564,6 +564,7 @@ export function isSameUpload(
         other &&
         file.path === other.path &&
         file.mediaType === other.mediaType &&
+        file.frontmatterSource === other.frontmatterSource &&
         file.entryType === other.entryType &&
         file.linkTarget === other.linkTarget &&
         file.textFormat?.encoding === other.textFormat?.encoding &&
@@ -611,6 +612,7 @@ export function isSamePendingOperation(
       right.path === left.path &&
       right.baseRevision === left.baseRevision &&
       right.content === left.content &&
+      right.frontmatterSource === left.frontmatterSource &&
       right.createFile?.actor === left.createFile?.actor &&
       right.createFile?.contentOmitted === left.createFile?.contentOmitted &&
       right.createFile?.client === left.createFile?.client &&

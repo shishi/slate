@@ -77,6 +77,13 @@ describe("DraftQueue", () => {
       }),
     ],
     [
+      "frontmatterSource",
+      (operation: LocalPendingOperationRecord) => ({
+        ...operation,
+        frontmatterSource: "---\ncreated_at: original\n---\n",
+      }),
+    ],
+    [
       "createdAt",
       (operation: LocalPendingOperationRecord) => ({
         ...operation,

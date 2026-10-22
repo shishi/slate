@@ -8,6 +8,7 @@ type StoredDirectoryTreeEntry = readonly [
 ];
 
 export type StagedLinkUpdate = {
+  frontmatterSource?: string;
   path: string;
   movedPath: string;
   beforeRevision: string;
@@ -138,6 +139,8 @@ function parseStagedLinkUpdates(
       typeof file.afterRevision !== "string" ||
       typeof file.beforeStatePath !== "string" ||
       typeof file.afterStatePath !== "string" ||
+      (file.frontmatterSource !== undefined &&
+        typeof file.frontmatterSource !== "string") ||
       (file.warning !== undefined && file.warning !== "invalid_frontmatter")
     ) {
       return undefined;
@@ -149,6 +152,9 @@ function parseStagedLinkUpdates(
       afterRevision: file.afterRevision,
       beforeStatePath: file.beforeStatePath,
       afterStatePath: file.afterStatePath,
+      ...(typeof file.frontmatterSource === "string"
+        ? { frontmatterSource: file.frontmatterSource }
+        : {}),
       ...(file.warning === "invalid_frontmatter"
         ? { warning: "invalid_frontmatter" as const }
         : {}),

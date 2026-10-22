@@ -50,6 +50,7 @@ import {
 } from "../ui/browser-crypto";
 
 export type RemoteEntry = {
+  frontmatterSource?: string;
   path: string;
   unavailable?: true;
   kind: ReplicaRecord["kind"];
@@ -81,6 +82,7 @@ export type SaveResult =
       status: "saved";
       revision: string;
       content?: string;
+      frontmatterSource?: string;
       updatedAt?: string;
       merged?: boolean;
       result?: OperationResult;
@@ -107,6 +109,7 @@ export type SaveResult =
         serverLinkTarget?: string;
         serverUpdatedAt?: string;
         serverTextFormat?: TextFormat;
+        serverFrontmatterSource?: string;
       }>;
     }
   | {
@@ -125,6 +128,7 @@ export type SaveResult =
       serverRevision: string;
       serverUpdatedAt?: string;
       serverTextFormat?: TextFormat;
+      serverFrontmatterSource?: string;
       serverBytes?: Uint8Array;
       serverMediaType?: string;
     };
@@ -137,6 +141,7 @@ export type OperationSynchronizationOutcome =
       path: string;
       revision: string;
       content?: string;
+      frontmatterSource?: string;
       contentDigest?: string;
       merged?: boolean;
       result?: OperationResult;
@@ -362,6 +367,7 @@ function creationReplica(
       : undefined);
   return {
     path: operation.path,
+    frontmatterSource: file?.frontmatterSource ?? operation.frontmatterSource,
     kind:
       file?.entryType === "directory" || file?.entryType === "symlink"
         ? "metadata"
@@ -517,6 +523,10 @@ function parseOperationReceipt(
       revision: receipt.revision,
       ...(operationFingerprint ? { operationFingerprint } : {}),
       ...(contentDigest ? { contentDigest } : {}),
+      ...("frontmatterSource" in receipt &&
+      typeof receipt.frontmatterSource === "string"
+        ? { frontmatterSource: receipt.frontmatterSource }
+        : {}),
       ...("offlineUpload" in receipt &&
       receipt.offlineUpload &&
       typeof receipt.offlineUpload === "object" &&
@@ -577,6 +587,7 @@ function isSameOperationIdentity(
       left.baseRevision === right.baseRevision &&
       left.content === right.content &&
       left.authoredAt === right.authoredAt &&
+      left.frontmatterSource === right.frontmatterSource &&
       left.createFile?.actor === right.createFile?.actor &&
       left.createFile?.contentOmitted === right.createFile?.contentOmitted &&
       left.createFile?.client === right.createFile?.client &&
@@ -626,6 +637,9 @@ async function operationIdentityFingerprint(
     ["content", "string", operation.content],
     ...(operation.authoredAt !== undefined
       ? [["authoredAt", "string", operation.authoredAt]]
+      : []),
+    ...(operation.frontmatterSource !== undefined
+      ? [["frontmatterSource", "string", operation.frontmatterSource]]
       : []),
     ...(operation.trash
       ? [
@@ -696,6 +710,9 @@ async function operationIdentityFingerprint(
                       file.path,
                       file.mediaType,
                       await sha256Digest(file.content),
+                      ...(file.frontmatterSource !== undefined
+                        ? [["frontmatterSource", file.frontmatterSource]]
+                        : []),
                     ]),
                   ),
                 ]
@@ -1300,6 +1317,9 @@ export class SyncEngine {
       ...(input.authoredAt !== undefined
         ? { authoredAt: input.authoredAt }
         : {}),
+      ...(input.frontmatterSource !== undefined
+        ? { frontmatterSource: input.frontmatterSource }
+        : {}),
       createdAt,
       ...(input.autoMerge !== undefined ? { autoMerge: input.autoMerge } : {}),
       confirmationRequired: input.confirmationRequired,
@@ -1700,6 +1720,7 @@ export class SyncEngine {
             operationId: saved.operationId,
             path: saved.path,
             revision: saved.revision,
+            frontmatterSource: saved.frontmatterSource,
             ...(saved.result ? { result: saved.result } : {}),
             ...(saved.offlineUpload
               ? { offlineUpload: saved.offlineUpload }
@@ -2275,6 +2296,12 @@ export class SyncEngine {
                       serverMediaType: server.serverMediaType,
                       serverLinkTarget: server.serverLinkTarget,
                       serverUpdatedAt: server.serverUpdatedAt,
+                      ...(server.serverFrontmatterSource !== undefined
+                        ? {
+                            serverFrontmatterSource:
+                              server.serverFrontmatterSource,
+                          }
+                        : {}),
                       ...(server.serverTextFormat
                         ? { serverTextFormat: server.serverTextFormat }
                         : {}),
@@ -2469,6 +2496,10 @@ export class SyncEngine {
           ...(result.status === "conflict" && result.serverUpdatedAt
             ? { serverUpdatedAt: result.serverUpdatedAt }
             : {}),
+          ...(result.status === "conflict" &&
+          result.serverFrontmatterSource !== undefined
+            ? { serverFrontmatterSource: result.serverFrontmatterSource }
+            : {}),
           ...(result.status === "conflict" && result.serverTextFormat
             ? { serverTextFormat: result.serverTextFormat }
             : {}),
@@ -2509,7 +2540,7 @@ export class SyncEngine {
             if (operation.createFile) {
               const related = (await pendingOperations.getAll())
                 .filter(
-                  (candidate) =>
+                  (candidate): candidate is LocalPendingOperationRecord =>
                     candidate.path === operation.path &&
                     candidate.baseRevision === operation.baseRevision,
                 )
@@ -2518,10 +2549,15 @@ export class SyncEngine {
               const draft = await transaction
                 .objectStore("drafts")
                 .get(operation.path);
-              conflict.localValue =
+              const selected =
                 draft && (!latest || draft.updatedAt >= latest.createdAt)
-                  ? draft.content
-                  : (latest?.content ?? conflict.localValue);
+                  ? draft
+                  : latest;
+              if (selected) {
+                conflict.localValue = selected.content;
+                conflict.frontmatterSource = selected.frontmatterSource;
+                conflict.authoredAt = selected.authoredAt;
+              }
               for (const candidate of related)
                 await pendingOperations.delete(candidate.operationId);
             }
@@ -2723,6 +2759,7 @@ export class SyncEngine {
                   operationFingerprint:
                     await operationIdentityFingerprint(operation),
                   contentDigest: await sha256Digest(canonicalBytes),
+                  frontmatterSource: result.frontmatterSource,
                 }
               : undefined;
           const dependentMoves = (
@@ -2804,6 +2841,7 @@ export class SyncEngine {
                             ? "html"
                             : "text",
                     revision: result.revision,
+                    frontmatterSource: result.frontmatterSource,
                     size: canonicalBytes.byteLength,
                     synced: true,
                     lastAccessed: Date.now(),
@@ -2873,8 +2911,10 @@ export class SyncEngine {
                     baseRevision: result.revision,
                     localValue: queued.content,
                     authoredAt: queued.authoredAt,
+                    frontmatterSource: queued.frontmatterSource,
                     serverValue: canonicalContent,
                     serverRevision: result.revision,
+                    serverFrontmatterSource: result.frontmatterSource,
                     ...(current?.textFormat
                       ? { serverTextFormat: current.textFormat }
                       : {}),
@@ -3000,6 +3040,7 @@ export class SyncEngine {
           path: operation.path,
           revision: result.revision,
           content: canonicalContent,
+          frontmatterSource: result.frontmatterSource,
           ...(contentMerged ? { merged: true } : {}),
         },
       });
@@ -3259,7 +3300,12 @@ export class SyncEngine {
     operationId: string,
     destinationPath: string,
     content: string,
-  ): Promise<{ path: string; content: string; revision: string }> {
+  ): Promise<{
+    path: string;
+    content: string;
+    revision: string;
+    frontmatterSource?: string;
+  }> {
     const controller = new AbortController();
     const running = this.#synchronizationGate.runExclusive(async () => {
       const snapshot = await this.#mutationGate.runExclusive(async () => {
@@ -3298,6 +3344,13 @@ export class SyncEngine {
           : latestPending
             ? latestPending.authoredAt
             : latest.authoredAt;
+        const frontmatterSource = !hasMarkdownExtension(destinationPath)
+          ? undefined
+          : selectedDraft
+            ? selectedDraft.frontmatterSource
+            : latestPending
+              ? latestPending.frontmatterSource
+              : latest.frontmatterSource;
         if (
           content !== latestContent ||
           sourceConflicts.some(
@@ -3332,16 +3385,26 @@ export class SyncEngine {
             authoredAt,
             content.includes("\r\n") ? "crlf" : "lf",
             false, // Recovery has no evidence for a missing original creation time.
+            {
+              createdAtSource: frontmatterSource,
+              preserveIncompleteFrontmatter: frontmatterSource !== undefined,
+            },
           ).content;
         const bytes = encoder.encode(content);
         // The server ledger can replay a successful upload after a lost response or reload.
         const recoveryId = `restore-deleted:${await sha256Digest(
           encoder.encode(
-            JSON.stringify([operationId, destinationPath, content]),
+            JSON.stringify([
+              operationId,
+              destinationPath,
+              content,
+              ...(frontmatterSource !== undefined ? [frontmatterSource] : []),
+            ]),
           ),
         )}`;
         return {
           recoveryId,
+          frontmatterSource,
           conflict,
           draft,
           sourceConflicts,
@@ -3363,12 +3426,19 @@ export class SyncEngine {
         content,
         baseRevision: conflict.baseRevision,
         createdAt: Date.now(),
-        upload: {
-          actor: "user",
-          client: "slate-web",
-          content: bytes,
-          mediaType: "text/plain",
-        },
+        ...(snapshot.frontmatterSource !== undefined
+          ? {
+              frontmatterSource: snapshot.frontmatterSource,
+              createFile: { actor: "user", client: "slate-web" },
+            }
+          : {
+              upload: {
+                actor: "user",
+                client: "slate-web",
+                content: bytes,
+                mediaType: "text/plain",
+              },
+            }),
       });
       if (result.status === "conflict") throw new Error("destination_exists");
       if (result.status === "failed")
@@ -3424,6 +3494,7 @@ export class SyncEngine {
           await transaction.objectStore("replica").delete(conflict.path);
         await transaction.objectStore("replica").put({
           path: destinationPath,
+          frontmatterSource: snapshot.frontmatterSource,
           revision: result.revision,
           kind: /\.html?$/i.test(destinationPath) ? "html" : "text",
           entryType: "file",
@@ -3453,7 +3524,12 @@ export class SyncEngine {
               ? "offline"
               : "synced",
         });
-        return { path: destinationPath, content, revision: result.revision };
+        return {
+          path: destinationPath,
+          content,
+          revision: result.revision,
+          frontmatterSource: snapshot.frontmatterSource,
+        };
       });
     }, controller.signal);
     this.#recoveries.set(controller, running);
@@ -3589,6 +3665,7 @@ export class SyncEngine {
                     ? "html"
                     : "text",
           revision: conflict.serverRevision,
+          frontmatterSource: conflict.serverFrontmatterSource,
           size: content.byteLength,
           synced: true,
           lastAccessed: Date.now(),
@@ -3636,6 +3713,11 @@ export class SyncEngine {
             latestPending?.resolvedContent ??
             latestPending?.content ??
             conflict.localValue,
+          frontmatterSource: latestDraft
+            ? latestDraft.frontmatterSource
+            : latestPending
+              ? latestPending.frontmatterSource
+              : conflict.frontmatterSource,
           authoredAt:
             latestDraft?.authoredAt ??
             latestPending?.authoredAt ??
@@ -3944,8 +4026,10 @@ export class SyncEngine {
             baseRevision: "legacy-draft-base-unknown",
             localValue: draft.content,
             authoredAt: draft.authoredAt,
+            frontmatterSource: draft.frontmatterSource,
             serverValue: serverContent,
             serverRevision: remote.revision,
+            serverFrontmatterSource: remote.frontmatterSource,
             ...(remote.textFormat
               ? { serverTextFormat: remote.textFormat }
               : {}),
@@ -3972,6 +4056,7 @@ export class SyncEngine {
             : draft.baseRevision,
           content: draft.content,
           authoredAt: draft.authoredAt,
+          frontmatterSource: draft.frontmatterSource,
           createdAt: Math.max(
             draft.updatedAt,
             prior ? prior.createdAt + 1 : draft.updatedAt,

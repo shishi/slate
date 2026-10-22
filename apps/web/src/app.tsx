@@ -15,6 +15,7 @@ import { flushSync } from "react-dom";
 import {
   applyManagedTimestamps,
   localTimestamp,
+  timestampFrontmatterSource,
 } from "../../../shared/frontmatter";
 import { mediaKind, mediaTypeForPath } from "../../../shared/media-kind";
 import type {
@@ -228,6 +229,7 @@ export type BrowserApi = {
       queuedOperationId?: string;
       baselineValue?: string;
       authoredAt?: string;
+      frontmatterSource?: string;
     }
   >;
   releaseEditingFile?: (path: string) => void;
@@ -343,6 +345,7 @@ export type BrowserApi = {
 
 type OpenDocument = {
   authoredAt?: string;
+  frontmatterSource?: string;
   path: string;
   sessionId: string;
   value: string;
@@ -721,6 +724,7 @@ function toOpenDocument(
       queuedOperationId: file.queuedOperationId,
       baselineValue: file.baselineValue,
       authoredAt: file.authoredAt,
+      frontmatterSource: file.frontmatterSource,
     };
   }
   return {
@@ -1247,6 +1251,10 @@ export function App({
               value: merged,
               baselineValue: refreshed.baselineValue ?? refreshed.value,
               authoredAt: current.authoredAt,
+              frontmatterSource:
+                timestampFrontmatterSource(merged) !== undefined
+                  ? undefined
+                  : (current.frontmatterSource ?? refreshed.frontmatterSource),
             };
     }
     currentDocumentRef.current = next;
@@ -1533,12 +1541,14 @@ export function App({
       revision,
       autoMerge,
       authoredAt,
+      frontmatterSource,
       precedingOperationId,
     }: {
       value: string;
       revision: string;
       autoMerge?: boolean;
       authoredAt?: string;
+      frontmatterSource?: string;
       precedingOperationId?: string;
     }) => {
       if (historyBusyRef.current)
@@ -1557,6 +1567,7 @@ export function App({
         baseRevision: revision,
         content: value,
         authoredAt,
+        frontmatterSource,
         autoMerge: autoMerge !== false,
         ...(precedingOperationId ? { precedingOperationId } : {}),
       });
@@ -1630,6 +1641,7 @@ export function App({
     queuedOperationId: document?.queuedOperationId,
     baselineValue: document?.baselineValue,
     authoredAt: document?.authoredAt,
+    frontmatterSource: document?.frontmatterSource,
     save: saveDocument,
     onCanonicalContent: (content, savedValue) => {
       const current = currentDocumentRef.current;
@@ -1637,6 +1649,10 @@ export function App({
       const nextDocument = {
         ...current,
         value: content,
+        frontmatterSource:
+          timestampFrontmatterSource(content) === undefined
+            ? current.frontmatterSource
+            : undefined,
         addExternalChangesToHistory: false,
       };
       currentDocumentRef.current = nextDocument;
@@ -2263,7 +2279,11 @@ export function App({
     (
       value: string,
       addExternalChangesToHistory = true,
-      preparedAuthoredAt?: string,
+      options: {
+        authoredAt?: string;
+        preserveTimestamps?: boolean;
+        frontmatterSource?: string;
+      } = {},
     ) => {
       const current = currentDocumentRef.current;
       if (
@@ -2273,18 +2293,33 @@ export function App({
         current.value === value
       )
         return;
-      const authoredAt = preparedAuthoredAt ?? localTimestamp();
+      const { authoredAt: preparedAuthoredAt, preserveTimestamps = false } =
+        options;
+      let frontmatterSource = options.frontmatterSource;
+      const authoredAt = preserveTimestamps
+        ? preparedAuthoredAt
+        : (preparedAuthoredAt ?? localTimestamp());
       if (
+        !preserveTimestamps &&
+        authoredAt !== undefined &&
         preparedAuthoredAt === undefined &&
         /\.(md|markdown)$/i.test(current.path)
-      )
+      ) {
+        frontmatterSource = current.frontmatterSource;
         value = applyManagedTimestamps(
           value,
           authoredAt,
           value.includes("\r\n") ? "crlf" : "lf",
           false,
-          { createdAtSource: current.value },
+          {
+            createdAtSource: current.frontmatterSource ?? current.value,
+            preserveIncompleteFrontmatter:
+              current.frontmatterSource !== undefined,
+          },
         ).content;
+      }
+      if (timestampFrontmatterSource(value) !== undefined)
+        frontmatterSource = undefined;
       if (sync) {
         draftRevisionRef.current += 1;
         void sync
@@ -2294,6 +2329,7 @@ export function App({
             baseRevision: autosave.snapshot().revision,
             content: value,
             authoredAt,
+            frontmatterSource,
             updatedAt: Date.now(),
           })
           .catch(() => undefined);
@@ -2302,6 +2338,7 @@ export function App({
         ...current,
         value,
         authoredAt,
+        frontmatterSource,
         addExternalChangesToHistory,
       };
       currentDocumentRef.current = nextDocument;
@@ -2553,6 +2590,7 @@ export function App({
         baseRevision: conflictServer.revision,
         content: localValue,
         authoredAt: document.authoredAt,
+        frontmatterSource: document.frontmatterSource,
       });
       const savedRevision = result.revision;
       if (typeof savedRevision !== "string" || savedRevision.length === 0) {
@@ -2621,6 +2659,7 @@ export function App({
           : {
               ...document,
               value: resolved.value,
+              frontmatterSource: resolved.frontmatterSource,
               baselineValue: resolved.value,
               revision: resolved.revision,
               queuedOperationId: resolved.queuedOperationId,
@@ -4172,6 +4211,7 @@ export function App({
       path: recovered.path,
       sessionId: operationId(),
       value: recovered.content,
+      frontmatterSource: recovered.frontmatterSource,
       revision: recovered.revision,
       readOnly: false,
     };
@@ -5769,6 +5809,7 @@ export function App({
       key={document.sessionId}
       language={documentLanguage}
       manageTimestamps={documentLanguage === "markdown"}
+      frontmatterSource={document.frontmatterSource}
       showLineNumbers={layoutState.editorLineNumbers}
       lineWrapping={layoutState.editorLineWrapping}
       linkTargets={tree.entries
@@ -5783,11 +5824,11 @@ export function App({
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
       onAttachmentError={() => setError(ja.app.attachmentFailed)}
-      onChange={(value, saveImmediately, authoredAt) => {
+      onChange={(value, saveImmediately, authoredAt, frontmatterSource) => {
         if (saveImmediately)
           immediateDocumentSaveRef.current =
             currentDocumentRef.current?.sessionId ?? null;
-        updateDocumentValue(value, false, authoredAt);
+        updateDocumentValue(value, false, { authoredAt, frontmatterSource });
       }}
       onScroll={(scrollTop, sourceOffset, origin) => {
         setWorkspace((current) =>
@@ -6059,7 +6100,11 @@ export function App({
               latest.value === insertedDocument?.value &&
               canEditDocumentRef.current()
             )
-              updateDocumentValue(current.value, false);
+              updateDocumentValue(current.value, false, {
+                authoredAt: current.authoredAt,
+                frontmatterSource: current.frontmatterSource,
+                preserveTimestamps: true,
+              });
             throw error;
           }
         }}

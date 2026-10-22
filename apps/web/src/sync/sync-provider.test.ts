@@ -7011,6 +7011,10 @@ describe("createOfflineApi", () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
     let online = false;
+    const frontmatterSource =
+      "---\ncreated_at: original\nupdated_at: original\n---\n";
+    const latestContent = `${frontmatterSource.slice(4)}local latest`;
+    const authoredAt = "2026-10-23T12:00:00+09:00";
     const saveText = vi.fn<BrowserApi["saveText"]>(async () => {
       throw new Error("must not overwrite");
     });
@@ -7032,25 +7036,29 @@ describe("createOfflineApi", () => {
       transport: new BrowserSyncTransport(remote),
       readPersistence: async () => true,
     });
-    const api = createOfflineApi(
-      remote,
-      database,
-      vault,
-      engine,
-      new DraftQueue({ database }),
-    );
+    const queue = new DraftQueue({ database });
+    const api = createOfflineApi(remote, database, vault, engine, queue);
     const created = await api.createFile({
       operationId: "create-collision",
       actor: "user",
       client: "slate-web",
       path: "collision.md",
-      content: "initial",
+      content: `${frontmatterSource}initial`,
     });
     await engine.enqueue({
       operationId: "edit-collision",
       path: "collision.md",
       baseRevision: created.revision as string,
-      content: "local latest",
+      content: `${frontmatterSource}queued edit`,
+    });
+    await queue.enqueue({
+      path: "collision.md",
+      revision: 1,
+      baseRevision: created.revision,
+      content: latestContent,
+      frontmatterSource,
+      authoredAt,
+      updatedAt: Date.now() + 1,
     });
     online = true;
     await engine.synchronize();
@@ -7059,11 +7067,14 @@ describe("createOfflineApi", () => {
     expect(engine.state.conflicts).toHaveLength(1);
     expect(engine.state.conflicts[0]).toMatchObject({
       createFile: { actor: "user", client: "slate-web" },
-      localValue: "local latest",
+      localValue: latestContent,
+      frontmatterSource,
+      authoredAt,
       serverValue: "server original",
     });
     expect(await api.readEditingFile?.("collision.md")).toMatchObject({
-      content: "local latest",
+      content: latestContent,
+      frontmatterSource,
     });
     await expect(
       engine.resolveConflict("create-collision", "local"),
@@ -11985,4 +11996,303 @@ describe("createOfflineApi", () => {
       content: "local literal",
     });
   });
+});
+
+test.each([false, true])(
+  "retains incomplete frontmatter through durable draft, offline save, restart and synchronized replica (new file: %s)",
+  async (newFile) => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const header =
+      "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\ntitle: Hello\n---\n";
+    const content = `${header.slice(4)}BodyX`;
+    let offline = true;
+    let serverContent = `${header}Body`;
+    let serverFrame: string | undefined;
+    const remote = {
+      readFile: async () => {
+        if (offline) throw new NetworkError(new Error("offline"));
+        return {
+          kind: "text",
+          content: serverContent,
+          revision: "saved",
+          size: serverContent.length,
+          frontmatterSource: serverFrame,
+        };
+      },
+      createFile: async (request: Parameters<BrowserApi["createFile"]>[0]) => {
+        if (offline) throw new NetworkError(new Error("offline"));
+        serverContent = request.content ?? "";
+        serverFrame = request.frontmatterSource;
+        return {
+          operationId: request.operationId,
+          kind: "create_file",
+          path: request.path,
+          content: serverContent,
+          frontmatterSource: serverFrame,
+          revision: "created",
+          warnings: [],
+          replayed: false,
+        };
+      },
+      saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+        if (offline) throw new NetworkError(new Error("offline"));
+        serverContent = request.content;
+        serverFrame = request.frontmatterSource;
+        return {
+          operationId: request.operationId,
+          kind: "save",
+          path: request.path,
+          content: serverContent,
+          frontmatterSource: serverFrame,
+          revision: "saved",
+          warnings: [],
+          replayed: false,
+        };
+      },
+    } as unknown as BrowserApi;
+    if (!newFile)
+      await database.put("replica", {
+        path: "note.md",
+        kind: "text",
+        revision: "base",
+        size: header.length + 4,
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+      });
+    if (!newFile)
+      await vault.write("note.md", new TextEncoder().encode(`${header}Body`));
+    let engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    let queue = new DraftQueue({ database });
+    let api = createOfflineApi(remote, database, vault, engine, queue);
+    const baseRevision = newFile
+      ? (
+          await api.createFile({
+            operationId: "new-note",
+            actor: "user",
+            client: "slate-web",
+            path: "note.md",
+            content: `${header}Body`,
+          })
+        ).revision
+      : "base";
+    if (baseRevision === undefined) throw new Error("missing created revision");
+    await queue.enqueue({
+      path: "note.md",
+      revision: 1,
+      baseRevision,
+      content,
+      frontmatterSource: header,
+      updatedAt: Date.now() + 1,
+    });
+    expect(await api.readFile("note.md")).toMatchObject({
+      content,
+      frontmatterSource: header,
+    });
+    const request = {
+      operationId: "incomplete",
+      actor: "user",
+      client: "slate-web",
+      path: "note.md",
+      baseRevision,
+      content,
+      frontmatterSource: header,
+    };
+    expect(await api.saveText(request)).toMatchObject({
+      content,
+      frontmatterSource: header,
+      queued: true,
+    });
+    await engine.stop();
+    engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    queue = new DraftQueue({ database });
+    api = createOfflineApi(remote, database, vault, engine, queue);
+    expect(await api.readFile("note.md")).toMatchObject({
+      content,
+      frontmatterSource: header,
+    });
+    offline = false;
+    await engine.synchronize();
+    expect(serverContent).toBe(content);
+    expect(serverFrame).toBe(header);
+    offline = true;
+    expect(await api.readFile("note.md")).toMatchObject({
+      content,
+      frontmatterSource: header,
+    });
+    offline = false;
+    const repaired = `${header}BodyX`;
+    expect(
+      await api.saveText({
+        ...request,
+        operationId: "repaired",
+        baseRevision: "saved",
+        content: repaired,
+        frontmatterSource: undefined,
+      }),
+    ).toMatchObject({ content: repaired, frontmatterSource: undefined });
+    offline = true;
+    const reloaded = await api.readFile("note.md");
+    expect(reloaded.content).toBe(repaired);
+    expect(reloaded.frontmatterSource).toBeUndefined();
+    await engine.stop();
+  },
+);
+
+test("copies incomplete frontmatter offline without rewriting its bytes and sends the duplicated source", async () => {
+  database = await openSlateDatabase(databaseName);
+  const vault = new MemoryVault();
+  const source =
+    "---\r\ncreated_at: original\r\nupdated_at: original\r\ntitle: Hello\r\n---\r\n";
+  const content = `${source.slice(5)}Body\r\n`;
+  const authoredAt = "2026-10-23T12:00:00+09:00";
+  let offline = true;
+  let snapshot: unknown;
+  const remote = {
+    duplicateEntry: async (
+      request: Parameters<BrowserApi["duplicateEntry"]>[0],
+    ) => {
+      if (offline) throw new NetworkError(new Error("offline"));
+      snapshot = request.snapshot;
+      return {
+        operationId: request.operationId,
+        kind: "duplicate",
+        path: request.destinationPath,
+        revision: "copied",
+        duplicatedEntries: [
+          {
+            sourcePath: request.sourcePath,
+            destinationPath: request.destinationPath,
+            revision: "copied",
+          },
+        ],
+        warnings: [],
+        replayed: false,
+      };
+    },
+  } as unknown as BrowserApi;
+  const engine = new SyncEngine({
+    database,
+    vault,
+    transport: new BrowserSyncTransport(remote),
+  });
+  const api = createOfflineApi(
+    remote,
+    database,
+    vault,
+    engine,
+    new DraftQueue({ database }),
+  );
+  await database.put("replica", {
+    path: "note.md",
+    kind: "text",
+    entryType: "file",
+    revision: "base",
+    size: content.length,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+    frontmatterSource: source,
+    textFormat: { encoding: "utf-8", bom: true, newline: "crlf" },
+  });
+  await vault.write("note.md", new TextEncoder().encode(content));
+  vi.stubGlobal("navigator", { onLine: false });
+  await api.duplicateEntry({
+    operationId: "copy-incomplete",
+    actor: "user",
+    client: "slate-web",
+    sourcePath: "note.md",
+    destinationPath: "copy.md",
+    authoredAt,
+  });
+  const expectedFrame = source.replaceAll("original", authoredAt);
+  const copied = await api.readFile("copy.md");
+  expect(copied.content).toBe(content);
+  expect(copied.frontmatterSource).toBe(expectedFrame);
+  offline = false;
+  await engine.synchronize();
+  expect(snapshot).toEqual([
+    {
+      path: "",
+      kind: "file",
+      contentBase64: btoa(
+        String.fromCharCode(
+          ...encodeEditableText(content, {
+            encoding: "utf-8",
+            bom: true,
+            newline: "crlf",
+          }),
+        ),
+      ),
+      frontmatterSource: expectedFrame,
+    },
+  ]);
+  await engine.stop();
+});
+
+test("keeps the server's incomplete frontmatter source when accepting a text conflict", async () => {
+  database = await openSlateDatabase(databaseName);
+  const vault = new MemoryVault();
+  const frontmatterSource = "---\ncreated_at: server-original\n---\n";
+  const content = `${frontmatterSource.slice(4)}Server body`;
+  const remote = {
+    saveText: async () => {
+      throw new ApiError(409, "conflict");
+    },
+    readFile: async () => ({
+      kind: "text",
+      content,
+      frontmatterSource,
+      revision: "server",
+      size: content.length,
+      encoding: "utf-8",
+      bom: false,
+      newline: "lf",
+    }),
+  } as unknown as BrowserApi;
+  const engine = new SyncEngine({
+    database,
+    vault,
+    transport: new BrowserSyncTransport(remote),
+  });
+  const api = createOfflineApi(
+    remote,
+    database,
+    vault,
+    engine,
+    new DraftQueue({ database }),
+  );
+  await database.put("replica", {
+    path: "note.md",
+    kind: "text",
+    entryType: "file",
+    revision: "base",
+    size: 5,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+  });
+  await vault.write("note.md", new TextEncoder().encode("local"));
+  await engine.enqueue({
+    operationId: "text-conflict",
+    path: "note.md",
+    baseRevision: "base",
+    content: "local",
+  });
+  await engine.synchronize();
+  await engine.resolveConflict("text-conflict", "server");
+  expect(await api.readCachedFile?.("note.md")).toMatchObject({
+    content,
+    frontmatterSource,
+  });
+  await engine.stop();
 });

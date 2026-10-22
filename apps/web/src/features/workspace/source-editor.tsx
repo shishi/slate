@@ -7,6 +7,7 @@ import {
   history,
   historyKeymap,
   indentWithTab,
+  invertedEffects,
   redo,
   undo,
 } from "@codemirror/commands";
@@ -32,6 +33,7 @@ import {
   EditorState,
   type Extension,
   Prec,
+  StateEffect,
   Transaction,
 } from "@codemirror/state";
 import {
@@ -55,6 +57,7 @@ import {
   applyManagedTimestamps,
   localTimestamp,
   splitFrontmatter,
+  timestampFrontmatterSource,
 } from "../../../../../shared/frontmatter";
 import {
   extractMarkdownTags,
@@ -107,6 +110,10 @@ const slateDarkHighlightStyle = HighlightStyle.define([
 ]);
 
 const managedAuthoredAt = Annotation.define<string>();
+const frontmatterHistory = StateEffect.define<{
+  before?: string;
+  after?: string;
+}>();
 
 export type SourceEditorProps = {
   value: string;
@@ -118,10 +125,12 @@ export type SourceEditorProps = {
   documentKey?: string | null;
   addExternalChangesToHistory?: boolean;
   manageTimestamps?: boolean;
+  frontmatterSource?: string;
   onChange: (
     value: string,
     saveImmediately?: boolean,
     authoredAt?: string,
+    frontmatterSource?: string,
   ) => void;
   onBlur: () => void;
   initialScrollTop?: number;
@@ -342,6 +351,7 @@ export function SourceEditor({
   documentKey = null,
   addExternalChangesToHistory = true,
   manageTimestamps = false,
+  frontmatterSource,
   onChange,
   onBlur,
   initialScrollTop = 0,
@@ -391,6 +401,10 @@ export function SourceEditor({
   );
   const viewRef = useRef<EditorView | null>(null);
   const initialValueRef = useRef(value);
+  const lastFrontmatterRef = useRef(
+    frontmatterSource ?? timestampFrontmatterSource(value),
+  );
+  const incompleteFrontmatterRef = useRef(frontmatterSource);
   const initialLanguageRef = useRef(language);
   const languageRef = useRef(language);
   const initialReadOnlyRef = useRef(readOnly);
@@ -688,6 +702,19 @@ export function SourceEditor({
         highlightActiveLine(),
         syntaxHighlighting(slateDarkHighlightStyle, { fallback: true }),
         history(),
+        invertedEffects.of((transaction) => {
+          const change = transaction.effects.findLast((effect) =>
+            effect.is(frontmatterHistory),
+          );
+          return change
+            ? [
+                frontmatterHistory.of({
+                  before: change.value.after,
+                  after: change.value.before,
+                }),
+              ]
+            : [];
+        }),
         EditorState.transactionFilter.of((transaction) => {
           if (
             languageRef.current !== "markdown" ||
@@ -936,7 +963,12 @@ export function SourceEditor({
               .at(-1)
               ?.annotation(managedAuthoredAt);
             if (authoredAt !== undefined)
-              onChangeRef.current(value, saveImmediately, authoredAt);
+              onChangeRef.current(
+                value,
+                saveImmediately,
+                authoredAt,
+                incompleteFrontmatterRef.current,
+              );
             else if (saveImmediately) onChangeRef.current(value, true);
             else onChangeRef.current(value);
             const cursor = update.state.selection.main;
@@ -1088,14 +1120,44 @@ export function SourceEditor({
           })),
         );
         const source = transaction.newDoc.toString();
+        const previousSource = view.state.doc.toString();
+        const previousFrame = timestampFrontmatterSource(previousSource);
+        let replacesFrontmatter = false;
+        transaction.changes.iterChangedRanges((from, to) => {
+          if (
+            (from === 0 && to === previousSource.length) ||
+            (previousFrame !== undefined &&
+              from <= (previousFrame.startsWith("\ufeff") ? 1 : 0) &&
+              to >= previousFrame.trimEnd().length)
+          )
+            replacesFrontmatter = true;
+        });
+        const restoredContext = transaction.effects.findLast((effect) =>
+          effect.is(frontmatterHistory),
+        );
+        const previousContext = incompleteFrontmatterRef.current;
+        const createdAtSource =
+          restoredContext?.value.after ??
+          lastFrontmatterRef.current ??
+          previousSource;
+        const preserveIncompleteFrontmatter = restoredContext
+          ? restoredContext.value.after !== undefined
+          : !replacesFrontmatter && lastFrontmatterRef.current !== undefined;
         const authoredAt = localTimestamp();
         const normalized = applyManagedTimestamps(
           source,
           authoredAt,
           "lf",
           false,
-          { createdAtSource: view.state.doc.toString() },
+          { createdAtSource, preserveIncompleteFrontmatter },
         ).content;
+        const nextFrame = timestampFrontmatterSource(normalized);
+        incompleteFrontmatterRef.current =
+          nextFrame === undefined
+            ? (restoredContext?.value.after ?? lastFrontmatterRef.current)
+            : undefined;
+        lastFrontmatterRef.current =
+          nextFrame ?? incompleteFrontmatterRef.current;
         const changes = diff(source, normalized, { scanLimit: 500 }).map(
           (change) => ({
             from: change.fromA,
@@ -1107,6 +1169,10 @@ export function SourceEditor({
           view.state.update(transaction, {
             changes,
             annotations: managedAuthoredAt.of(authoredAt),
+            effects: frontmatterHistory.of({
+              before: previousContext,
+              after: incompleteFrontmatterRef.current,
+            }),
             sequential: true,
             filter: false,
           }),
@@ -1277,7 +1343,12 @@ export function SourceEditor({
     const documentChanged = documentKeyRef.current !== documentKey;
     documentKeyRef.current = documentKey;
     if (!view) return;
-    if (view.state.doc.toString() === value) {
+    const editorValue = view.state.toText(value).toString();
+    lastFrontmatterRef.current =
+      frontmatterSource ?? timestampFrontmatterSource(value);
+    const previousContext = incompleteFrontmatterRef.current;
+    incompleteFrontmatterRef.current = frontmatterSource;
+    if (view.state.doc.toString() === editorValue) {
       if (documentChanged) view.dispatch({ selection: { anchor: 0 } });
       return;
     }
@@ -1285,20 +1356,28 @@ export function SourceEditor({
     try {
       if (documentChanged) {
         view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: value },
+          changes: { from: 0, to: view.state.doc.length, insert: editorValue },
           selection: { anchor: 0 },
+          effects: frontmatterHistory.of({
+            before: previousContext,
+            after: frontmatterSource,
+          }),
         });
         return;
       }
       const currentValue = view.state.doc.toString();
       view.dispatch({
-        changes: diff(currentValue, value, { scanLimit: 500 }).map(
+        changes: diff(currentValue, editorValue, { scanLimit: 500 }).map(
           (change) => ({
             from: change.fromA,
             to: change.toA,
-            insert: value.slice(change.fromB, change.toB),
+            insert: editorValue.slice(change.fromB, change.toB),
           }),
         ),
+        effects: frontmatterHistory.of({
+          before: previousContext,
+          after: frontmatterSource,
+        }),
         annotations: addExternalChangesToHistory
           ? undefined
           : Transaction.addToHistory.of(false),
@@ -1306,7 +1385,7 @@ export function SourceEditor({
     } finally {
       applyingExternalRef.current = false;
     }
-  }, [value, documentKey, addExternalChangesToHistory]);
+  }, [value, documentKey, addExternalChangesToHistory, frontmatterSource]);
 
   useEffect(() => {
     const view = viewRef.current;

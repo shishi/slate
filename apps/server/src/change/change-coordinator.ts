@@ -24,6 +24,7 @@ import {
   migrateManagedTimestampsToJst,
   normalizeNewlines,
   splitFrontmatter,
+  timestampFrontmatterSource,
 } from "../../../../shared/frontmatter";
 import {
   decodeEditableText,
@@ -154,6 +155,7 @@ export type SaveTextInput = AuditInput & {
   baseRevision: string;
   content: string;
   autoMerge?: boolean;
+  frontmatterSource?: string;
 };
 
 export type BatchSaveTextInput = AuditInput & {
@@ -236,6 +238,7 @@ export type CreateFileInput = AuditInput & {
   authoredAt?: string;
   path: string;
   content?: string;
+  frontmatterSource?: string;
 };
 
 export type UploadFileInput = AuditInput & {
@@ -404,6 +407,7 @@ export type ChangeResult = Record<string, unknown> & {
   revision?: string;
   updatedAt?: string;
   content?: string;
+  frontmatterSource?: string;
   destinationPath?: string;
   merged?: boolean;
   originalPath?: string;
@@ -425,6 +429,7 @@ export type ChangeResult = Record<string, unknown> & {
 };
 
 type PreparedLinkRewrite = DocumentLinkMovePlan["files"][number] & {
+  frontmatterSource?: string;
   revision: string;
   format: TextFormat;
   timestampEstimate?: TimestampRepairPreview["estimates"][number];
@@ -615,6 +620,8 @@ function requestFingerprint(
         ["content", "string", input.content],
       );
       if (input.autoMerge === true) fields.push(["autoMerge", "boolean", true]);
+      if (input.frontmatterSource !== undefined)
+        fields.push(["frontmatterSource", "string", input.frontmatterSource]);
       break;
     case "batch_save":
       fields.push([
@@ -640,6 +647,8 @@ function requestFingerprint(
         ["path", "string", input.path],
         ["content", "string|null", input.content ?? null],
       );
+      if (input.frontmatterSource !== undefined)
+        fields.push(["frontmatterSource", "string", input.frontmatterSource]);
       break;
     case "upload":
       fields.push(
@@ -794,6 +803,12 @@ function validateCopySnapshot(snapshot: readonly CopySnapshotEntry[]): void {
       throw new ChangeError("invalid_vault_path");
     paths.add(key);
     if (entry.kind === "file") {
+      if (
+        entry.frontmatterSource !== undefined &&
+        timestampFrontmatterSource(entry.frontmatterSource) !==
+          entry.frontmatterSource
+      )
+        throw new ChangeError("invalid_frontmatter");
       const content = Buffer.from(entry.contentBase64, "base64");
       if (content.toString("base64") !== entry.contentBase64)
         throw new ChangeError("invalid_vault_path");
@@ -885,6 +900,7 @@ function saveMarkdown(
   newline: "lf" | "crlf",
   estimatedCreatedAt?: string,
   authoredAt?: string,
+  preserveIncompleteFrontmatter = false,
 ): { content: string; warning?: "invalid_frontmatter" } {
   return applyManagedTimestamps(
     requested,
@@ -893,6 +909,7 @@ function saveMarkdown(
     true,
     {
       createdAtSource: current,
+      preserveIncompleteFrontmatter,
       fallbackCreatedAt: estimatedCreatedAt ?? observedAt.toISOString(),
     },
   );
@@ -1274,13 +1291,19 @@ export class ChangeCoordinator {
           const current = isMarkdownPath(file.path)
             ? await this.readEditable(file.path)
             : undefined;
+          const frontmatterSource =
+            current && !timestampFrontmatterSource(current.content)
+              ? this.ledger.frontmatterSource(file.path, current.revision)
+              : undefined;
           const managed = isMarkdownPath(file.path)
             ? saveMarkdown(
                 file.rewrittenSource,
-                file.source,
+                frontmatterSource ?? file.source,
                 observedAt,
                 metadata.format.newline,
                 current?.createdAtEstimate?.value,
+                undefined,
+                frontmatterSource !== undefined,
               )
             : {
                 content: normalizeNewlines(
@@ -1293,6 +1316,7 @@ export class ChangeCoordinator {
             ...file,
             ...metadata,
             rewrittenSource: managed.content,
+            ...(frontmatterSource !== undefined ? { frontmatterSource } : {}),
             ...(!managed.warning && current?.createdAtEstimate
               ? { timestampEstimate: current.createdAtEstimate }
               : {}),
@@ -1369,6 +1393,9 @@ export class ChangeCoordinator {
           path: file.path,
           beforeRevision: file.revision,
           afterRevision: hashBytes(after),
+          ...(file.frontmatterSource !== undefined
+            ? { frontmatterSource: file.frontmatterSource }
+            : {}),
         });
       }
       return this.startBatchSave(
@@ -1754,6 +1781,7 @@ export class ChangeCoordinator {
         batch.files.map((file) => ({
           path: file.path,
           revision: file.afterRevision,
+          frontmatterSource: file.frontmatterSource,
           actor: operation.actor,
           client: operation.client,
           observedAt: operation.observedAt,
@@ -2139,6 +2167,9 @@ export class ChangeCoordinator {
         ...decoded,
         kind: "text" as const,
         content: decoded.text,
+        ...(!timestampFrontmatterSource(decoded.text)
+          ? { frontmatterSource: this.ledger.frontmatterSource(path, revision) }
+          : {}),
         warning:
           content.size > this.reader.largeFileBytes
             ? ("large_file" as const)
@@ -2174,6 +2205,10 @@ export class ChangeCoordinator {
         input,
         kind: "restore_revision",
         path: input.path,
+        frontmatterSource: this.ledger.frontmatterSource(
+          input.path,
+          input.revision,
+        ),
         bytes,
         baseRevision: input.baseRevision,
         warnings: [],
@@ -2596,17 +2631,34 @@ export class ChangeCoordinator {
     if (stale && input.autoMerge !== true) {
       throw new ChangeError("revision_conflict");
     }
+    if (
+      input.frontmatterSource !== undefined &&
+      timestampFrontmatterSource(input.frontmatterSource) !==
+        input.frontmatterSource
+    )
+      throw new ChangeError("invalid_frontmatter");
+    const preserveIncompleteFrontmatter =
+      isMarkdownPath(path) && input.frontmatterSource !== undefined;
+    const frontmatterSource = isMarkdownPath(path)
+      ? (timestampFrontmatterSource(current.content) ??
+        this.ledger.frontmatterSource(path, current.revision) ??
+        input.frontmatterSource)
+      : undefined;
     const observedAt = this.now();
-    const normalize = (content: string) => {
+    const normalize = (
+      content: string,
+      preserveIncomplete = preserveIncompleteFrontmatter,
+    ) => {
       const normalized = normalizeNewlines(content, current.format.newline);
       return isMarkdownPath(path)
         ? saveMarkdown(
             normalized,
-            current.content,
+            frontmatterSource ?? current.content,
             observedAt,
             current.format.newline,
             current.createdAtEstimate?.value,
             input.authoredAt,
+            preserveIncomplete,
           )
         : { content: normalized };
     };
@@ -2622,6 +2674,8 @@ export class ChangeCoordinator {
                 current.content,
                 observedAt,
                 current.format.newline,
+                true,
+                { preserveIncompleteFrontmatter },
               ).warning
             : undefined,
         }
@@ -2640,8 +2694,14 @@ export class ChangeCoordinator {
         },
       );
       if (base.kind !== "text") throw new ChangeError("revision_conflict");
-      const normalizedBase = normalize(base.content);
-      const normalizedCurrent = normalize(current.content);
+      const normalizedBase = normalize(
+        base.content,
+        base.frontmatterSource !== undefined,
+      );
+      const normalizedCurrent = normalize(
+        current.content,
+        this.ledger.frontmatterSource(path, current.revision) !== undefined,
+      );
       if (
         managed.warning ||
         normalizedBase.warning ||
@@ -2666,6 +2726,10 @@ export class ChangeCoordinator {
       bytes,
       baseRevision: current.revision,
       content: managed.content,
+      ...(frontmatterSource !== undefined &&
+      !timestampFrontmatterSource(managed.content)
+        ? { frontmatterSource }
+        : {}),
       merged: stale,
       warnings: managed.warning ? [managed.warning] : [],
       observedAt,
@@ -2689,12 +2753,24 @@ export class ChangeCoordinator {
       throw new ChangeError("unsupported_file_type");
     }
     const destination = await this.resolveNewDestination(path);
+    if (
+      input.frontmatterSource !== undefined &&
+      timestampFrontmatterSource(input.frontmatterSource) !==
+        input.frontmatterSource
+    )
+      throw new ChangeError("invalid_frontmatter");
     const observedAt = this.now();
     const managed = isMarkdownPath(path)
       ? applyManagedTimestamps(
           input.content ?? "",
           input.authoredAt ?? observedAt,
           "lf",
+          true,
+          {
+            createdAtSource: input.frontmatterSource,
+            preserveIncompleteFrontmatter:
+              input.frontmatterSource !== undefined,
+          },
         )
       : { content: input.content ?? "" };
     const bytes = new TextEncoder().encode(managed.content);
@@ -2704,6 +2780,11 @@ export class ChangeCoordinator {
       path,
       bytes,
       content: managed.content,
+      ...(isMarkdownPath(path) &&
+      input.frontmatterSource !== undefined &&
+      !timestampFrontmatterSource(managed.content)
+        ? { frontmatterSource: input.frontmatterSource }
+        : {}),
       warnings: managed.warning ? [managed.warning] : [],
       observedAt,
       destination,
@@ -3562,6 +3643,10 @@ export class ChangeCoordinator {
           path: file.path,
           beforeRevision: file.afterRevision,
           afterRevision: file.beforeRevision,
+          frontmatterSource: this.ledger.frontmatterSource(
+            file.path,
+            file.beforeRevision,
+          ),
         })),
         this.now().toISOString(),
         fingerprint,
@@ -3584,6 +3669,10 @@ export class ChangeCoordinator {
         input,
         kind: "undo",
         path: validateMutationPath(target.destinationPath),
+        frontmatterSource: this.ledger.frontmatterSource(
+          target.destinationPath,
+          target.baseRevision,
+        ),
         bytes: await this.revisionStore.readBytes(target.baseRevision),
         baseRevision: target.intendedRevision,
         warnings: [],
@@ -4573,6 +4662,9 @@ export class ChangeCoordinator {
       afterRevision: file.beforeRevision,
       beforeStatePath: file.afterStatePath,
       afterStatePath: file.beforeStatePath,
+      ...(file.frontmatterSource !== undefined
+        ? { frontmatterSource: file.frontmatterSource }
+        : {}),
       ...(file.warning ? { warning: file.warning } : {}),
     }));
     const staged = await Promise.all(
@@ -5186,12 +5278,19 @@ export class ChangeCoordinator {
             if (current.revision !== file.revision) {
               throw new ChangeError("confirmation_stale");
             }
+            const frontmatterSource = !timestampFrontmatterSource(
+              current.content,
+            )
+              ? this.ledger.frontmatterSource(file.path, current.revision)
+              : undefined;
             const managed = saveMarkdown(
               file.rewrittenSource,
-              current.content,
+              frontmatterSource ?? current.content,
               new Date(observedAt),
               current.format.newline,
               current.createdAtEstimate?.value,
+              undefined,
+              frontmatterSource !== undefined,
             );
             const beforeBytes = encodeEditableText(
               current.content,
@@ -5240,6 +5339,7 @@ export class ChangeCoordinator {
               beforeStatePath,
               afterStatePath,
               warning: managed.warning,
+              ...(frontmatterSource !== undefined ? { frontmatterSource } : {}),
               ...(!managed.warning && current.createdAtEstimate
                 ? { timestampEstimate: current.createdAtEstimate }
                 : {}),
@@ -5621,17 +5721,26 @@ export class ChangeCoordinator {
       throw new ChangeError("confirmation_stale");
     let bytes: Uint8Array<ArrayBufferLike> = raw;
     let content: string | undefined;
+    let frontmatterSource: string | undefined;
     let warnings: string[] = [];
     if (isMarkdownPath(sourcePath)) {
       const decoded = decodeEditableText(raw);
       if (!decoded.editable) throw new ChangeError("unsupported_encoding");
+      const sourceFrame = !timestampFrontmatterSource(decoded.text)
+        ? this.ledger.frontmatterSource(sourcePath, hashBytes(raw))
+        : undefined;
       const duplicated = duplicateMarkdown(
-        normalizeNewlines(decoded.text, decoded.newline),
+        sourceFrame ?? normalizeNewlines(decoded.text, decoded.newline),
         input.authoredAt ?? observedAt,
         decoded.newline,
       );
-      content = duplicated.content;
-      warnings = duplicated.warning ? [duplicated.warning] : [];
+      frontmatterSource = sourceFrame ? duplicated.content : undefined;
+      content = sourceFrame ? decoded.text : duplicated.content;
+      warnings = sourceFrame
+        ? ["invalid_frontmatter"]
+        : duplicated.warning
+          ? [duplicated.warning]
+          : [];
       bytes = encodeEditableText(content, decoded);
     }
     return this.writeFileChange({
@@ -5641,6 +5750,7 @@ export class ChangeCoordinator {
       sourcePath,
       bytes,
       content,
+      frontmatterSource,
       warnings,
       observedAt,
       destination,
@@ -5664,6 +5774,27 @@ export class ChangeCoordinator {
     );
     const observedAt = this.now();
     const warnings = new Set<string>();
+    const revisionFrontmatterSources: Array<{
+      path: string;
+      revision: string;
+      frontmatterSource: string;
+    }> = (options.input.snapshot ?? []).flatMap((entry) => {
+      if (entry.kind !== "file" || entry.frontmatterSource === undefined)
+        return [];
+      const bytes = Buffer.from(entry.contentBase64, "base64");
+      const decoded = decodeEditableText(bytes);
+      if (!decoded.editable || timestampFrontmatterSource(decoded.text))
+        return [];
+      return [
+        {
+          path: entry.path
+            ? `${options.destinationPath}/${entry.path}`
+            : options.destinationPath,
+          revision: hashBytes(bytes),
+          frontmatterSource: entry.frontmatterSource,
+        },
+      ];
+    });
     const result: ChangeResult = {
       operationId: options.input.operationId,
       kind: "duplicate",
@@ -5725,11 +5856,26 @@ export class ChangeCoordinator {
             if (!decoded.editable) {
               throw new ChangeError("unsupported_encoding");
             }
+            const sourceFrame = !timestampFrontmatterSource(decoded.text)
+              ? this.ledger.frontmatterSource(
+                  `${options.sourcePath}/${copiedPath}`,
+                  hashBytes(raw),
+                )
+              : undefined;
             const duplicated = duplicateMarkdown(
-              normalizeNewlines(decoded.text, decoded.newline),
+              sourceFrame ?? normalizeNewlines(decoded.text, decoded.newline),
               options.input.authoredAt ?? observedAt,
               decoded.newline,
             );
+            if (sourceFrame) {
+              revisionFrontmatterSources.push({
+                path: `${options.destinationPath}/${copiedPath}`,
+                revision: hashBytes(raw),
+                frontmatterSource: duplicated.content,
+              });
+              warnings.add("invalid_frontmatter");
+              return raw;
+            }
             if (duplicated.warning) warnings.add(duplicated.warning);
             return encodeEditableText(duplicated.content, decoded);
           },
@@ -5749,9 +5895,16 @@ export class ChangeCoordinator {
         options.expectedSourceRevision !== undefined &&
         copied.sourceRevision !== options.expectedSourceRevision;
       result.revision = treeRevision;
+      const rootSource = revisionFrontmatterSources.find(
+        (entry) =>
+          entry.path === options.destinationPath &&
+          entry.revision === treeRevision,
+      );
+      if (rootSource) result.frontmatterSource = rootSource.frontmatterSource;
       this.ledger.updatePendingPayload(options.input.operationId, {
         duplicateByCopy: true,
         duplicatePhase: "final_ready",
+        revisionFrontmatterSources,
         duplicateTreeRevision: treeRevision,
         destinationOwned: true,
         result,
@@ -5808,11 +5961,17 @@ export class ChangeCoordinator {
     let fileRevision: string | undefined;
     let treeRevision: string | undefined;
     let requestRevision: string | undefined;
+    const sourceFiles: Array<{ path: string; revision: string }> = [];
     if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
       fileRevision = await hashFileOrSymlink(source);
+      if (sourceStatus.isFile())
+        sourceFiles.push({ path, revision: fileRevision });
     } else if (sourceStatus.isDirectory()) {
       const snapshot = await directoryTreeSnapshot(source, true);
       treeRevision = snapshot.revision;
+      for (const [relativePath, kind, revision] of snapshot.entries)
+        if (kind === "file" && revision)
+          sourceFiles.push({ path: `${path}/${relativePath}`, revision });
       if (input.baseRevision?.startsWith(DIRECTORY_CONTENT_REVISION_PREFIX))
         requestRevision = `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`;
     } else if (!sourceStatus.isDirectory()) {
@@ -5837,6 +5996,15 @@ export class ChangeCoordinator {
     if (verifiedTrashRoot !== trashRoot) {
       throw new ChangeError("symlink_unsupported");
     }
+    const revisionFrontmatterSources = sourceFiles.flatMap((file) => {
+      const frontmatterSource = this.ledger.frontmatterSource(
+        file.path,
+        file.revision,
+      );
+      return frontmatterSource === undefined
+        ? []
+        : [{ ...file, frontmatterSource }];
+    });
     const observedAt = this.now().toISOString();
     const result: ChangeResult = {
       operationId: input.operationId,
@@ -5860,6 +6028,9 @@ export class ChangeCoordinator {
       payload: {
         result,
         trashPhase: "move_pending",
+        ...(revisionFrontmatterSources.length
+          ? { revisionFrontmatterSources }
+          : {}),
         sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
         ...(batchParentOperationId ? { batchParentOperationId } : {}),
       },
@@ -6131,9 +6302,15 @@ export class ChangeCoordinator {
       `.slate-tmp-trash-${operationToken(options.input.operationId)}`,
     );
     let copiedRevision: string | undefined;
-    const ownership = options.parentOperationId
-      ? { batchParentOperationId: options.parentOperationId }
-      : {};
+    const revisionFrontmatterSources = this.ledger.getOperation(
+      options.input.operationId,
+    )?.payload.revisionFrontmatterSources;
+    const ownership = {
+      ...(options.parentOperationId
+        ? { batchParentOperationId: options.parentOperationId }
+        : {}),
+      ...(revisionFrontmatterSources ? { revisionFrontmatterSources } : {}),
+    };
     this.ledger.updatePendingPayload(options.input.operationId, {
       ...ownership,
       result: options.result,
@@ -6291,6 +6468,7 @@ export class ChangeCoordinator {
       sourceStatus,
       destination,
       sourceRevision,
+      revisionFrontmatterSources,
     } = await this.prepareTrashRestore(input);
     const observedAt = this.now().toISOString();
     const result: ChangeResult = {
@@ -6319,6 +6497,9 @@ export class ChangeCoordinator {
       payload: {
         result,
         restorePhase: "move_pending",
+        ...(revisionFrontmatterSources.length
+          ? { revisionFrontmatterSources }
+          : {}),
         sourceIdentity,
         sourceIsDirectory: sourceStatus.isDirectory(),
         ...(parentOperationId
@@ -6418,6 +6599,40 @@ export class ChangeCoordinator {
         await content.close();
       }
     }
+    const operation = this.ledger.getOperation(input.operationId);
+    const inheritedSourcePath =
+      operation && ["move", "undo"].includes(operation.kind)
+        ? operation.sourcePath
+        : undefined;
+    const sourceFor = (path: string, revision: string) => {
+      const stored = operation?.payload.revisionFrontmatterSources;
+      if (Array.isArray(stored)) {
+        const entry = stored.find(
+          (entry) => entry.path === path && entry.revision === revision,
+        );
+        if (typeof entry?.frontmatterSource === "string")
+          return entry.frontmatterSource;
+      }
+      const linkFiles =
+        parseStagedLinkMove(operation?.payload.linkMove)?.files ??
+        parseStagedUndoMove(operation?.payload.undoMove)?.files;
+      const link = linkFiles?.find(
+        (file) =>
+          (file.movedPath === path && file.afterRevision === revision) ||
+          (file.path === path && file.beforeRevision === revision),
+      );
+      if (link?.frontmatterSource !== undefined) return link.frontmatterSource;
+      if (!inheritedSourcePath) return undefined;
+      const sourcePath =
+        path === result.path || isStrictDescendant(path, result.path)
+          ? inheritedSourcePath + path.slice(result.path.length)
+          : path;
+      return this.ledger.frontmatterSource(sourcePath, revision);
+    };
+    const rootSource = result.revision
+      ? sourceFor(result.path, result.revision)
+      : undefined;
+    if (rootSource !== undefined) result.frontmatterSource = rootSource;
     this.ledger.complete(input.operationId, result, [
       ...new Map([
         ...entries.map(
@@ -6427,13 +6642,25 @@ export class ChangeCoordinator {
               {
                 path,
                 revision,
+                frontmatterSource: sourceFor(path, revision),
                 actor: input.actor,
                 client: input.client,
                 observedAt,
               },
             ] as const,
         ),
-        ...additionalRevisions.map((record) => [record.path, record] as const),
+        ...additionalRevisions.map(
+          (record) =>
+            [
+              record.path,
+              {
+                ...record,
+                frontmatterSource:
+                  record.frontmatterSource ??
+                  sourceFor(record.path, record.revision),
+              },
+            ] as const,
+        ),
       ]).values(),
     ]);
   }
@@ -6446,6 +6673,11 @@ export class ChangeCoordinator {
     sourceStatus: Stats;
     destination: string;
     sourceRevision: string;
+    revisionFrontmatterSources: Array<{
+      path: string;
+      revision: string;
+      frontmatterSource: string;
+    }>;
   }> {
     const trashId = validateTrashId(input.trashId);
     const trashOperation = activeTrashOperation(
@@ -6485,7 +6717,26 @@ export class ChangeCoordinator {
     if (sourceRevision !== input.baseRevision) {
       throw new ChangeError("revision_conflict");
     }
+    const storedSources = trashOperation?.payload.revisionFrontmatterSources;
+    const revisionFrontmatterSources =
+      Array.isArray(storedSources) && originalPath
+        ? storedSources
+            .filter(
+              (entry) =>
+                entry &&
+                typeof entry.path === "string" &&
+                typeof entry.revision === "string" &&
+                typeof entry.frontmatterSource === "string" &&
+                (entry.path === originalPath ||
+                  isStrictDescendant(entry.path, originalPath)),
+            )
+            .map((entry) => ({
+              ...entry,
+              path: destinationPath + entry.path.slice(originalPath.length),
+            }))
+        : [];
     return {
+      revisionFrontmatterSources,
       trashId,
       originalPath,
       destinationPath,
@@ -6513,9 +6764,15 @@ export class ChangeCoordinator {
     };
     const tombstone = join(options.trashRoot, options.tombstoneName);
     let destinationIdentity: { dev: number; ino: number } | undefined;
-    const ownership = options.parentOperationId
-      ? { batchParentOperationId: options.parentOperationId }
-      : {};
+    const revisionFrontmatterSources = this.ledger.getOperation(
+      options.input.operationId,
+    )?.payload.revisionFrontmatterSources;
+    const ownership = {
+      ...(options.parentOperationId
+        ? { batchParentOperationId: options.parentOperationId }
+        : {}),
+      ...(revisionFrontmatterSources ? { revisionFrontmatterSources } : {}),
+    };
     this.ledger.updatePendingPayload(options.input.operationId, {
       ...ownership,
       result: options.result,
@@ -6928,6 +7185,7 @@ export class ChangeCoordinator {
     bytes: Uint8Array;
     baseRevision?: string;
     content?: string;
+    frontmatterSource?: string;
     warnings: string[];
     merged?: boolean;
     observedAt: Date;
@@ -6977,6 +7235,9 @@ export class ChangeCoordinator {
       path: options.path,
       revision: intendedRevision,
       content: options.content,
+      ...(options.frontmatterSource !== undefined
+        ? { frontmatterSource: options.frontmatterSource }
+        : {}),
       ...(options.merged ? { merged: true } : {}),
       replayed: false,
       warnings: options.warnings,

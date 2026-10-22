@@ -12,11 +12,22 @@ import {
 
 type Save = (request: AutosaveRequest) => Promise<AutosaveResult>;
 
-function Harness({ save, enabled = true }: { save: Save; enabled?: boolean }) {
+function Harness({
+  save,
+  enabled = true,
+  revision = "revision-1",
+  baselineValue,
+}: {
+  save: Save;
+  enabled?: boolean;
+  revision?: string;
+  baselineValue?: string;
+}) {
   const [value, setValue] = useState("initial");
   const autosave = useLogicalAutosave({
     value,
-    revision: "revision-1",
+    revision,
+    baselineValue,
     enabled,
     path: "note.md",
     save,
@@ -141,54 +152,68 @@ describe("useLogicalAutosave", () => {
     },
   );
 
-  test("waits for 500 ms of idle time before saving in StrictMode", async () => {
+  test.each(["none", "baseline", "revision"])(
+    "waits for 500 ms of input idle in StrictMode despite a %s refresh",
+    async (refresh) => {
+      const requests: AutosaveRequest[] = [];
+      const save: Save = async (request) => {
+        requests.push(request);
+        return { revision: "revision-2" };
+      };
+      const rendered = render(
+        <StrictMode>
+          <Harness save={save} />
+        </StrictMode>,
+      );
+      fireEvent.change(screen.getByRole("textbox", { name: "content" }), {
+        target: { value: "changed" },
+      });
+      expect(
+        screen.getByRole("status", { name: "save status" }),
+      ).toHaveTextContent("pending");
+      await act(async () => vi.advanceTimersByTime(400));
+      if (refresh !== "none")
+        rendered.rerender(
+          <StrictMode>
+            <Harness
+              save={save}
+              baselineValue="initial"
+              revision={refresh === "revision" ? "revision-2" : "revision-1"}
+            />
+          </StrictMode>,
+        );
+      await act(async () => vi.advanceTimersByTime(99));
+      expect(requests).toHaveLength(0);
+      await act(async () => vi.advanceTimersByTime(1));
+      expect(requests).toEqual([
+        {
+          value: "changed",
+          revision: refresh === "revision" ? "revision-2" : "revision-1",
+        },
+      ]);
+      expect(
+        screen.getByRole("status", { name: "save status" }),
+      ).toHaveTextContent("synced");
+    },
+  );
+
+  test("saves by two seconds despite repeated changes and a refreshed revision", async () => {
     const requests: AutosaveRequest[] = [];
-    render(
-      <StrictMode>
-        <Harness
-          save={async (request) => {
-            requests.push(request);
-            return { revision: "revision-2" };
-          }}
-        />
-      </StrictMode>,
-    );
-
-    fireEvent.change(screen.getByRole("textbox", { name: "content" }), {
-      target: { value: "changed" },
-    });
-    expect(
-      screen.getByRole("status", { name: "save status" }),
-    ).toHaveTextContent("pending");
-    await act(async () => vi.advanceTimersByTime(499));
-    expect(requests).toHaveLength(0);
-
-    await act(async () => vi.advanceTimersByTime(1));
-
-    expect(requests).toEqual([{ value: "changed", revision: "revision-1" }]);
-    expect(
-      screen.getByRole("status", { name: "save status" }),
-    ).toHaveTextContent("synced");
-  });
-
-  test("saves by two seconds despite repeated changes", async () => {
-    const requests: AutosaveRequest[] = [];
-    render(
-      <Harness
-        save={async (request) => {
-          requests.push(request);
-          return { revision: "revision-2" };
-        }}
-      />,
-    );
+    const save: Save = async (request) => {
+      requests.push(request);
+      return { revision: "revision-3" };
+    };
+    const rendered = render(<Harness save={save} />);
     const input = screen.getByRole("textbox", { name: "content" });
-
     for (const value of ["one", "two", "three", "four", "latest"]) {
       fireEvent.change(input, { target: { value } });
+      if (value === "three")
+        rendered.rerender(
+          <Harness save={save} baselineValue="initial" revision="revision-2" />,
+        );
       await act(async () => vi.advanceTimersByTime(400));
     }
-
-    expect(requests).toEqual([{ value: "latest", revision: "revision-1" }]);
+    expect(requests).toEqual([{ value: "latest", revision: "revision-2" }]);
   });
 
   test("flushes immediately on blur", async () => {

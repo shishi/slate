@@ -1038,6 +1038,7 @@ export class OfflineMoves {
     return {
       kind: "text",
       content: decoder.decode(content),
+      frontmatterSource: replica.frontmatterSource,
       revision: replica.revision,
       size: replica.size,
       ...replica.textFormat,

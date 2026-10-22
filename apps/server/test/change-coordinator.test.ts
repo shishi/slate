@@ -110,6 +110,449 @@ test("rejects a duplicate replay with different snapshot content", async () => {
   });
 });
 
+test.each(["lf", "crlf"] as const)(
+  "retains incomplete frontmatter across API restart and repairs one character at a time (%s)",
+  async (newline) => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        const eol = newline === "lf" ? "\n" : "\r\n";
+        const frame = [
+          "---",
+          "created_at: a,b # original",
+          "updated_at: old",
+          "title: Keep # comment",
+          "---",
+          "",
+        ].join(eol);
+        const original = `${frame}Body${eol}`;
+        const bytes = Buffer.from(`\uFEFF${original}`);
+        await writeFile(join(vaultRoot, "note.md"), bytes);
+        const config = {
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:3000",
+          version: "0.1.0",
+          port: 3000,
+          host: "127.0.0.1",
+        };
+        let app = createApp(config, { coordinator, ledger });
+        const save = async (
+          operationId: string,
+          content: string,
+          baseRevision: string,
+          frontmatterSource?: string,
+        ) => {
+          const response = await app.request("/api/v1/operations/save", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ...audit,
+              operationId,
+              path: "note.md",
+              content,
+              baseRevision,
+              frontmatterSource,
+              authoredAt: now.toISOString(),
+            }),
+          });
+          expect(response.status).toBe(200);
+          return (await response.json()) as ChangeResult;
+        };
+        const incomplete = original.slice(3);
+        const saved = await save(
+          "incomplete-opening",
+          incomplete,
+          revision(bytes),
+          frame.replace("a,b", "forged"),
+        );
+        expect(saved.content).toBe(incomplete);
+        expect(saved.frontmatterSource).toBe(frame);
+        expect(saved.warnings).toEqual(["invalid_frontmatter"]);
+        ledger.close();
+        const reopened = Ledger.open(join(stateRoot, "ledger.sqlite"));
+        try {
+          const restarted = new ChangeCoordinator({
+            vaultRoot,
+            stateRoot,
+            ledger: reopened,
+            now: () => now,
+          });
+          app = createApp(config, { coordinator: restarted, ledger: reopened });
+          const response = await app.request("/api/v1/files?path=note.md");
+          const loaded = await response.json();
+          expect(loaded.content).toBe(incomplete);
+          expect(loaded.frontmatterSource).toBe(frame);
+          let current = await save(
+            "body-after-reload",
+            `${loaded.content}X`,
+            loaded.revision,
+            loaded.frontmatterSource,
+          );
+          expect(current.content).toBe(`${incomplete}X`);
+          for (let count = 1; count <= 3; count += 1) {
+            current = await save(
+              `restore-opening-${count}`,
+              `${"-".repeat(count)}${incomplete}X`,
+              current.revision as string,
+              count < 3 ? frame.replace("a,b", "forged") : undefined,
+            );
+            if (count < 3) {
+              expect(current.content).toBe(
+                `${"-".repeat(count)}${incomplete}X`,
+              );
+              expect(current.frontmatterSource).toBe(frame);
+            }
+          }
+          expect(current.content).toBe(
+            `${original.replace(
+              "updated_at: old",
+              "updated_at: 2026-08-28T01:02:03.000Z",
+            )}X`,
+          );
+          expect(current.frontmatterSource).toBeUndefined();
+          const repaired = await (
+            await app.request("/api/v1/files?path=note.md")
+          ).json();
+          expect(repaired.frontmatterSource).toBeUndefined();
+          expect(repaired.content).toBe(current.content);
+          expect(await readFile(join(vaultRoot, "note.md"))).toEqual(
+            Buffer.from(`\uFEFF${current.content}`),
+          );
+          const brokenAgain = await save(
+            "incomplete-before-legacy-replacement",
+            (current.content as string).slice(3),
+            current.revision as string,
+            frame,
+          );
+          const legacy = await save(
+            "legacy-replacement",
+            "Replacement body",
+            brokenAgain.revision as string,
+          );
+          expect(legacy.content).toContain("created_at: a,b");
+          expect(legacy.content).toEndWith("Replacement body");
+          expect(legacy.frontmatterSource).toBeUndefined();
+        } finally {
+          reopened.close();
+        }
+      },
+    );
+  },
+);
+
+test("creates an offline note with an incomplete header and preserves its authored creation time", async () => {
+  await withCoordinator(
+    async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+      const frame =
+        "---\ncreated_at: 2020-01-02T03:04:05+09:00\ntitle: Offline # keep\n---\n";
+      const content = `${frame.slice(4)}Offline body`;
+      const app = createApp(
+        {
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:3000",
+          version: "0.1.0",
+          port: 3000,
+          host: "127.0.0.1",
+        },
+        { coordinator, ledger },
+      );
+      const response = await app.request("/api/v1/operations/create-file", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...audit,
+          operationId: "offline-create",
+          path: "offline.md",
+          content,
+          frontmatterSource: frame,
+        }),
+      });
+      expect(response.status).toBe(200);
+      const created = await response.json();
+      expect(created.content).toBe(content);
+      expect(created.frontmatterSource).toBe(frame);
+      const loaded = await (
+        await app.request("/api/v1/files?path=offline.md")
+      ).json();
+      expect(loaded.frontmatterSource).toBe(frame);
+      const saved = await coordinator.saveText({
+        ...audit,
+        operationId: "offline-repair",
+        path: "offline.md",
+        baseRevision: created.revision,
+        content: `${frame}Offline body`,
+        frontmatterSource: frame,
+      });
+      expect(saved.content).toContain("created_at: 2020-01-02T03:04:05+09:00");
+      expect(saved.content).toContain("title: Offline # keep");
+      expect(saved.content).toEndWith("Offline body");
+      expect(saved.frontmatterSource).toBeUndefined();
+    },
+  );
+});
+
+test.each(["move", "duplicate", "restore", "history"] as const)(
+  "preserves incomplete frontmatter through %s",
+  async (kind) => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        const frame =
+          "---\ncreated_at: 2020-01-02T03:04:05+09:00\nupdated_at: old\ntitle: Keep # comment\n---\n";
+        const content = `${frame.slice(4)}Body`;
+        await mkdir(join(vaultRoot, "folder"));
+        const created = await coordinator.createFile({
+          ...audit,
+          operationId: "incomplete",
+          path: "folder/note.md",
+          content,
+          frontmatterSource: frame,
+        });
+        let destination = "folder/note.md";
+        if (kind === "move") {
+          await coordinator.moveEntry({
+            ...audit,
+            operationId: "move-incomplete",
+            sourcePath: "folder",
+            destinationPath: "moved",
+          });
+          destination = "moved/note.md";
+        } else if (kind === "duplicate") {
+          await coordinator.duplicateEntry({
+            ...audit,
+            operationId: "copy-incomplete",
+            sourcePath: "folder",
+            destinationPath: "copied",
+          });
+          destination = "copied/note.md";
+        } else if (kind === "restore") {
+          const trashed = await coordinator.trashEntry({
+            ...audit,
+            operationId: "trash-incomplete",
+            path: "folder",
+          });
+          await mkdir(join(vaultRoot, "folder"));
+          await coordinator.createFile({
+            ...audit,
+            operationId: "reused-path",
+            path: "folder/note.md",
+            content,
+            frontmatterSource: frame.replace(
+              "2020-01-02T03:04:05+09:00",
+              "2030-01-02T03:04:05+09:00",
+            ),
+          });
+          await coordinator.restoreTrash({
+            ...audit,
+            operationId: "restore-incomplete",
+            trashId: trashed.trashId as string,
+            baseRevision: trashed.revision as string,
+            destinationPath: "restored",
+          });
+          destination = "restored/note.md";
+        } else {
+          const repaired = await coordinator.saveText({
+            ...audit,
+            operationId: "repair-incomplete",
+            path: destination,
+            baseRevision: created.revision as string,
+            content: `${frame}Body`,
+            frontmatterSource: frame,
+          });
+          await coordinator.restoreRevision({
+            ...audit,
+            operationId: "restore-incomplete-revision",
+            path: destination,
+            baseRevision: repaired.revision as string,
+            revision: created.revision as string,
+          });
+        }
+        const app = createApp(
+          {
+            vaultRoot,
+            stateRoot,
+            allowedOrigin: "http://localhost:3000",
+            version: "0.1.0",
+            port: 3000,
+            host: "127.0.0.1",
+          },
+          { coordinator, ledger },
+        );
+        const loaded = await (
+          await app.request(`/api/v1/files?path=${destination}`)
+        ).json();
+        expect(loaded.content).toBe(content);
+        const expectedFrame =
+          kind === "duplicate"
+            ? frame
+                .replace("2020-01-02T03:04:05+09:00", now.toISOString())
+                .replace("updated_at: old", `updated_at: ${now.toISOString()}`)
+            : frame;
+        expect(loaded.frontmatterSource).toBe(expectedFrame);
+        const restored = await coordinator.saveText({
+          ...audit,
+          operationId: "finish-incomplete",
+          path: destination,
+          baseRevision: loaded.revision,
+          content: `${frame}Body`,
+          frontmatterSource: loaded.frontmatterSource,
+        });
+        expect(restored.content).toContain(
+          kind === "duplicate"
+            ? `created_at: ${now.toISOString()}`
+            : "created_at: 2020-01-02T03:04:05+09:00",
+        );
+        expect(restored.content).toEndWith("Body");
+        expect(restored.frontmatterSource).toBeUndefined();
+      },
+    );
+  },
+);
+
+test("retains an offline copy snapshot frontmatter source through the duplicate API", async () => {
+  await withCoordinator(
+    async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+      const frame =
+        "---\r\ncreated_at: 2026-08-28T10:02:03+09:00\r\nupdated_at: 2026-08-28T10:02:03+09:00\r\n---\r\n";
+      const bytes = Buffer.from(`\uFEFF${frame.slice(5)}Offline copy`);
+      const app = createApp(
+        {
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:3000",
+          version: "0.1.0",
+          port: 3000,
+          host: "127.0.0.1",
+        },
+        { coordinator, ledger },
+      );
+      const response = await app.request("/api/v1/operations/duplicate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...audit,
+          operationId: "offline-copy-frame",
+          sourcePath: "offline.md",
+          destinationPath: "copied.md",
+          snapshot: [
+            {
+              path: "",
+              kind: "file",
+              contentBase64: bytes.toString("base64"),
+              frontmatterSource: frame,
+            },
+          ],
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(await readFile(join(vaultRoot, "copied.md"))).toEqual(bytes);
+      const loaded = await (
+        await app.request("/api/v1/files?path=copied.md")
+      ).json();
+      expect(loaded.frontmatterSource).toBe(frame);
+      const saved = await coordinator.saveText({
+        ...audit,
+        operationId: "offline-copy-repaired",
+        path: "copied.md",
+        baseRevision: loaded.revision,
+        content: `${frame}Offline copy`,
+        frontmatterSource: loaded.frontmatterSource,
+      });
+      expect(saved.content).toContain("created_at: 2026-08-28T10:02:03+09:00");
+      expect(saved.frontmatterSource).toBeUndefined();
+    },
+  );
+});
+
+test("rewrites links and undoes a move without wrapping incomplete frontmatter", async () => {
+  await withCoordinator(
+    async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+      const frame = "---\ncreated_at: 2020-01-02T03:04:05+09:00\n---\n";
+      const content = `${frame.slice(4)}[Target](target.md)`;
+      await coordinator.createFile({
+        ...audit,
+        operationId: "broken-link-source",
+        path: "note.md",
+        content,
+        frontmatterSource: frame,
+      });
+      await coordinator.createFile({
+        ...audit,
+        operationId: "target-file",
+        path: "target.md",
+        content: "Target",
+      });
+      const preview = await coordinator.previewMove({
+        actor: audit.actor,
+        client: audit.client,
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+      });
+      const moved = await coordinator.moveEntry({
+        ...audit,
+        operationId: "move-link-target",
+        sourcePath: "target.md",
+        destinationPath: "renamed.md",
+        confirmationId: preview.confirmationId,
+      });
+      expect(moved.warnings).toEqual(["invalid_frontmatter"]);
+      const app = createApp(
+        {
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:3000",
+          version: "0.1.0",
+          port: 3000,
+          host: "127.0.0.1",
+        },
+        { coordinator, ledger },
+      );
+      const loaded = await (
+        await app.request("/api/v1/files?path=note.md")
+      ).json();
+      expect(loaded.content).toBe(content.replace("target.md", "renamed.md"));
+      expect(loaded.frontmatterSource).toBe(frame);
+      await coordinator.undoOperation({
+        ...audit,
+        operationId: "undo-move-link-target",
+        targetOperationId: moved.operationId,
+      });
+      const restored = await (
+        await app.request("/api/v1/files?path=note.md")
+      ).json();
+      expect(restored.content).toBe(content);
+      expect(restored.frontmatterSource).toBe(frame);
+      await rename(join(vaultRoot, "target.md"), join(vaultRoot, "renamed.md"));
+      const repairPreview = await coordinator.previewLinkRepair({
+        ...audit,
+        moves: [{ sourcePath: "target.md", destinationPath: "renamed.md" }],
+      });
+      const repaired = await coordinator.repairLinks({
+        ...audit,
+        operationId: "repair-broken-header-links",
+        confirmationId: repairPreview.confirmationId,
+      });
+      const repairedFile = await (
+        await app.request("/api/v1/files?path=note.md")
+      ).json();
+      expect(repairedFile.content).toBe(
+        content.replace("target.md", "renamed.md"),
+      );
+      expect(repairedFile.frontmatterSource).toBe(frame);
+      await coordinator.undoOperation({
+        ...audit,
+        operationId: "undo-repair-broken-header-links",
+        targetOperationId: repaired.operationId,
+      });
+      const undoneRepair = await (
+        await app.request("/api/v1/files?path=note.md")
+      ).json();
+      expect(undoneRepair.content).toBe(content);
+      expect(undoneRepair.frontmatterSource).toBe(frame);
+    },
+  );
+});
+
 test("migrates legacy dates through retained history without stamping the current time", async () => {
   await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
     const source =

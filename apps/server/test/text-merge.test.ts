@@ -167,6 +167,50 @@ test("normalizes managed Markdown timestamps while merging properties and body s
     expect(result.content).toBe(
       await readFile(join(f.vaultRoot, path), "utf8"),
     );
+    const lastValid = result.content as string;
+    const frame = lastValid.slice(0, lastValid.indexOf("\n---\n") + 5);
+    const broken = lastValid.slice(4);
+    const brokenRemote = await coordinator.saveText({
+      ...save("broken-remote", result.revision as string, broken, path),
+      frontmatterSource: frame,
+    });
+    expect(brokenRemote).toMatchObject({
+      content: broken,
+      frontmatterSource: frame,
+      warnings: ["invalid_frontmatter"],
+    });
+    await expect(
+      coordinator.saveText({
+        ...save(
+          "stale-valid-editor",
+          result.revision as string,
+          `${lastValid}Local append\n`,
+          path,
+        ),
+        authoredAt: now.toISOString(),
+        autoMerge: true,
+      }),
+    ).rejects.toMatchObject({ code: "revision_conflict" });
+    expect(await readFile(join(f.vaultRoot, path), "utf8")).toBe(broken);
+    expect(f.ledger.getOperation("stale-valid-editor")).toBeUndefined();
+    const repaired = await coordinator.saveText(
+      save("repair-remote", brokenRemote.revision as string, lastValid, path),
+    );
+    expect(repaired.content).toBe(lastValid);
+    expect(repaired.frontmatterSource).toBeUndefined();
+    await expect(
+      coordinator.saveText({
+        ...save(
+          "stale-broken-base",
+          brokenRemote.revision as string,
+          `${lastValid}Local append\n`,
+          path,
+        ),
+        autoMerge: true,
+      }),
+    ).rejects.toMatchObject({ code: "revision_conflict" });
+    expect(await readFile(join(f.vaultRoot, path), "utf8")).toBe(lastValid);
+    expect(f.ledger.getOperation("stale-broken-base")).toBeUndefined();
   } finally {
     await f.close();
   }

@@ -6,7 +6,12 @@ export type LinkRepairReferences = {
 export type StoredBatchSave = {
   version: 1;
   phase: "applying" | "rollback_pending";
-  files: Array<{ path: string; beforeRevision: string; afterRevision: string }>;
+  files: Array<{
+    path: string;
+    beforeRevision: string;
+    afterRevision: string;
+    frontmatterSource?: string;
+  }>;
   references?: LinkRepairReferences;
 };
 
@@ -32,7 +37,9 @@ export function parseStoredBatchSave(value: unknown): StoredBatchSave | null {
       typeof file.beforeRevision !== "string" ||
       !/^[a-f0-9]{64}$/.test(file.beforeRevision) ||
       typeof file.afterRevision !== "string" ||
-      !/^[a-f0-9]{64}$/.test(file.afterRevision)
+      !/^[a-f0-9]{64}$/.test(file.afterRevision) ||
+      (file.frontmatterSource !== undefined &&
+        typeof file.frontmatterSource !== "string")
     )
       return null;
     paths.add(file.path);
@@ -40,6 +47,9 @@ export function parseStoredBatchSave(value: unknown): StoredBatchSave | null {
       path: file.path,
       beforeRevision: file.beforeRevision,
       afterRevision: file.afterRevision,
+      ...(typeof file.frontmatterSource === "string"
+        ? { frontmatterSource: file.frontmatterSource }
+        : {}),
     });
   }
   let references: LinkRepairReferences | undefined;

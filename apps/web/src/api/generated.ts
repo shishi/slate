@@ -142,6 +142,8 @@ export interface VaultFileResponse {
   linkTarget?: string;
   linkTargetBase64?: string;
   content?: string;
+  /** Last valid YAML frontmatter for an incomplete header, without body content and including delimiters and line endings. BOM is preserved separately in the text format. After the header becomes valid, this field is omitted; clear any previously retained value. */
+  frontmatterSource?: string;
   revision: string;
   updatedAt?: string;
   size: number;
@@ -341,6 +343,8 @@ export interface OperationResult {
   revision?: string;
   updatedAt?: string;
   content?: string;
+  /** Last valid YAML frontmatter for an incomplete header, without body content and including delimiters and line endings. BOM is preserved separately in the text format. After the header becomes valid, this field is omitted; clear any previously retained value. */
+  frontmatterSource?: string;
   merged?: boolean;
   destinationPath?: string;
   originalPath?: string;
@@ -376,6 +380,8 @@ export interface SaveTextRequest {
   baseRevision: string;
   content: string;
   autoMerge?: boolean;
+  /** Last valid YAML frontmatter without body content, including delimiters and line endings. BOM is preserved separately in the text format. Send while editing an incomplete header to preserve its creation time and avoid inserting another header. Omit for complete source replacement. */
+  frontmatterSource?: string;
 }
 
 export type BatchSaveTextRequestItemsItem = {
@@ -573,6 +579,8 @@ export interface CreateFileRequest {
   /** @minLength 1 */
   path: string;
   content?: string;
+  /** Last valid YAML frontmatter without body content, including delimiters and line endings. BOM is preserved separately in the text format. Send while editing an incomplete header to preserve its creation time and avoid inserting another header. Omit when creating a complete document. */
+  frontmatterSource?: string;
 }
 
 export interface CreateDirectoryRequest {
@@ -749,6 +757,8 @@ export type DuplicateEntryRequestSnapshotItem =
       path: string;
       kind: "file";
       contentBase64: string;
+      /** Last valid YAML frontmatter for this incomplete copy, without body content and including delimiters and line endings. BOM is preserved separately in the text format. Its managed timestamps must already represent the copy creation time. */
+      frontmatterSource?: string;
     }
   | {
       path: string;
@@ -786,6 +796,8 @@ export type BatchDuplicateRequestItemsItemSnapshotItem =
       path: string;
       kind: "file";
       contentBase64: string;
+      /** Last valid YAML frontmatter for this incomplete copy, without body content and including delimiters and line endings. BOM is preserved separately in the text format. Its managed timestamps must already represent the copy creation time. */
+      frontmatterSource?: string;
     }
   | {
       path: string;
@@ -971,6 +983,8 @@ export const RevisionReadResponseWarning = {
 export interface RevisionReadResponse {
   kind: RevisionReadResponseKind;
   content?: string;
+  /** Last valid YAML frontmatter for an incomplete header, without body content and including delimiters and line endings. BOM is preserved separately in the text format. After the header becomes valid, this field is omitted; clear any previously retained value. */
+  frontmatterSource?: string;
   revision: string;
   updatedAt?: string;
   size: number;

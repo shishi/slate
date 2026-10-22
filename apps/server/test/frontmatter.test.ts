@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { parseDocument } from "yaml";
 import {
   applyManagedTimestamps,
+  duplicateMarkdown,
   migrateManagedTimestampsToJst,
 } from "../../../shared/frontmatter";
 
@@ -92,6 +94,102 @@ describe("managed Markdown timestamps", () => {
     ).toBe(
       `---\ntitle: Hello \ncreated_at: '2020-01-01T00:00:00Z'\nupdated_at: ${now.toISOString()}\n---\nBody`,
     );
+  });
+
+  test.each(["a,b", "a,"])(
+    "preserves creation scalar %s when replacing block YAML with flow YAML",
+    (createdAt) => {
+      const previous = `---\ncreated_at: ${createdAt}\n---\nOld`;
+      const result = applyManagedTimestamps(
+        "---\n{title: t}\n---\nChanged",
+        now,
+        "lf",
+        false,
+        { createdAtSource: previous },
+      );
+      const parsed = parseDocument(result.content.split("---\n")[1] ?? "");
+      expect(parsed.errors).toEqual([]);
+      expect(parsed.toJS()).toEqual({
+        title: "t",
+        created_at: createdAt,
+        updated_at: now.toISOString(),
+      });
+    },
+  );
+
+  test("keeps explicitly incomplete frontmatter untouched while complete replacement still gets timestamps", () => {
+    const context = "---\ncreated_at: 2025-01-01\ntitle: Hello\n---\n";
+    const incomplete = "title: Changed\ncreated_at: 2025-01-01\n---\nBody";
+    const result = applyManagedTimestamps(incomplete, now, "lf", true, {
+      createdAtSource: context,
+      preserveIncompleteFrontmatter: true,
+    });
+    expect(result).toEqual({
+      content: incomplete,
+      warning: "invalid_frontmatter",
+    });
+    expect(
+      applyManagedTimestamps(`${incomplete}\nX`, now, "lf", true, {
+        createdAtSource: context,
+        preserveIncompleteFrontmatter: true,
+      }),
+    ).toEqual({ content: `${incomplete}\nX`, warning: "invalid_frontmatter" });
+    expect(
+      applyManagedTimestamps("Body", now, "lf", true, {
+        createdAtSource: context,
+      }).content,
+    ).toBe(
+      `---\ncreated_at: 2025-01-01\nupdated_at: ${now.toISOString()}\n---\nBody`,
+    );
+  });
+
+  test("keeps creation from the last valid frame when client-stamped content is repaired", () => {
+    const context =
+      "---\ncreated_at: 2025-01-01\nupdated_at: 2025-01-02\ntitle: Hello\n---\n";
+    const repaired = `---\ncreated_at: 2025-01-01\nupdated_at: ${now.toISOString()}\ntitle: Changed\n---\nBody\nX`;
+    expect(
+      applyManagedTimestamps(repaired, now, "lf", true, {
+        createdAtSource: context,
+        preserveIncompleteFrontmatter: true,
+        fallbackCreatedAt: "2026-01-01",
+      }).content,
+    ).toBe(repaired);
+  });
+
+  test.each(["", "\n"])(
+    "stamps ordinary Markdown containing a creation-looking body line before a horizontal rule (prefix %j)",
+    (prefix) => {
+      const source = `${prefix}created_at: 2020\n\n---\nBody`;
+      const managed = applyManagedTimestamps(source, now, "lf");
+      expect(managed.warning).toBeUndefined();
+      expect(managed.content).toBe(
+        `---\ncreated_at: ${now.toISOString()}\nupdated_at: ${now.toISOString()}\n---\n${source}`,
+      );
+      expect(duplicateMarkdown(source, now, "lf")).toEqual(managed);
+      expect(
+        applyManagedTimestamps(source, now, "lf", true, {
+          createdAtSource:
+            "---\ncreated_at: 2025-01-01\ntitle: Hello\n---\nOld",
+        }).content,
+      ).toBe(
+        `---\ncreated_at: 2025-01-01\nupdated_at: ${now.toISOString()}\n---\n${source}`,
+      );
+      expect(
+        applyManagedTimestamps("New", now, "lf", true, {
+          createdAtSource: source,
+          fallbackCreatedAt: "2025-01-01",
+        }).content,
+      ).toContain("created_at: 2025-01-01\n");
+    },
+  );
+
+  test("keeps a flow-safe creation representation when replacing block YAML with flow YAML", () => {
+    const previous = "---\ncreated_at: '2025-01-01'\n---\nOld";
+    expect(
+      applyManagedTimestamps("---\n{title: t}\n---\nNew", now, "lf", false, {
+        createdAtSource: previous,
+      }).content,
+    ).toContain("created_at: '2025-01-01'");
   });
 
   test("uses the server creation estimate even when the request contains another creation time", () => {

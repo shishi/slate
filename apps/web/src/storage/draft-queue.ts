@@ -11,6 +11,7 @@ import { writeDraft } from "./database";
 
 export type DraftSnapshot = {
   authoredAt?: string;
+  frontmatterSource?: string;
   path: string;
   revision: number;
   baseRevision?: string;

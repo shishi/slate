@@ -11,6 +11,7 @@ export type AutosaveStatus =
 
 export type AutosaveRequest = {
   authoredAt?: string;
+  frontmatterSource?: string;
   value: string;
   revision: string;
   autoMerge?: boolean;
@@ -26,6 +27,7 @@ export type AutosaveResult = {
 
 export type LogicalAutosaveOptions = {
   authoredAt?: string;
+  frontmatterSource?: string;
   value: string;
   revision: string;
   enabled: boolean;
@@ -80,6 +82,7 @@ export function useLogicalAutosave({
   value,
   revision,
   authoredAt,
+  frontmatterSource,
   enabled,
   path = null,
   queuedOperationId,
@@ -96,6 +99,7 @@ export function useLogicalAutosave({
   const enabledRef = useRef(enabled);
   const valueRef = useRef(value);
   const authoredAtRef = useRef(authoredAt);
+  const frontmatterSourceRef = useRef(frontmatterSource);
   const saveRef = useRef(save);
   const onCanonicalContentRef = useRef(onCanonicalContent);
   const revisionRef = useRef(revision);
@@ -114,6 +118,7 @@ export function useLogicalAutosave({
   enabledRef.current = enabled;
   valueRef.current = value;
   authoredAtRef.current = authoredAt;
+  frontmatterSourceRef.current = frontmatterSource;
   saveRef.current = save;
   onCanonicalContentRef.current = onCanonicalContent;
 
@@ -198,6 +203,9 @@ export function useLogicalAutosave({
             ...(authoredAtRef.current !== undefined
               ? { authoredAt: authoredAtRef.current }
               : {}),
+            ...(frontmatterSourceRef.current !== undefined
+              ? { frontmatterSource: frontmatterSourceRef.current }
+              : {}),
             revision: revisionRef.current,
             ...(queuedOperationRef.current
               ? {
@@ -253,19 +261,24 @@ export function useLogicalAutosave({
   const schedule = useCallback(
     (nextValue: string) => {
       errorRef.current = false;
-      pendingValueRef.current = nextValue;
-      if (firstDirtyAtRef.current === null) {
-        firstDirtyAtRef.current = Date.now();
-        maximumTimerRef.current = setTimeout(() => {
-          maximumTimerRef.current = null;
+      if (
+        pendingValueRef.current !== nextValue ||
+        idleTimerRef.current === null
+      ) {
+        pendingValueRef.current = nextValue;
+        if (firstDirtyAtRef.current === null) {
+          firstDirtyAtRef.current = Date.now();
+          maximumTimerRef.current = setTimeout(() => {
+            maximumTimerRef.current = null;
+            void drain();
+          }, MAX_DELAY_MS);
+        }
+        if (idleTimerRef.current !== null) clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = setTimeout(() => {
+          idleTimerRef.current = null;
           void drain();
-        }, MAX_DELAY_MS);
+        }, IDLE_DELAY_MS);
       }
-      if (idleTimerRef.current !== null) clearTimeout(idleTimerRef.current);
-      idleTimerRef.current = setTimeout(() => {
-        idleTimerRef.current = null;
-        void drain();
-      }, IDLE_DELAY_MS);
       if (!inFlightRef.current) updateStatus("pending");
     },
     [drain, updateStatus],
@@ -339,11 +352,17 @@ export function useLogicalAutosave({
     ) {
       return;
     }
+    const retainPendingSchedule =
+      externalDocument.path === path &&
+      pendingValueRef.current === valueRef.current &&
+      idleTimerRef.current !== null;
     externalDocumentRef.current = { path, revision };
     generationRef.current += 1;
-    clearTimers();
-    pendingValueRef.current = null;
-    firstDirtyAtRef.current = null;
+    if (!retainPendingSchedule) {
+      clearTimers();
+      pendingValueRef.current = null;
+      firstDirtyAtRef.current = null;
+    }
     revisionRef.current = revision;
     setCurrentRevision(revision);
     baselineValueRef.current = baselineValue ?? valueRef.current;

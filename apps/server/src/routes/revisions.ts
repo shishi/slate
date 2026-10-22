@@ -83,6 +83,12 @@ const readRoute = createRoute({
             .object({
               kind: z.enum(["text", "binary"]),
               content: z.string().optional(),
+              frontmatterSource: z
+                .string()
+                .optional()
+                .describe(
+                  "Last valid YAML frontmatter for an incomplete header, without body content and including delimiters and line endings. BOM is preserved separately in the text format. After the header becomes valid, this field is omitted; clear any previously retained value.",
+                ),
               revision: z.string(),
               updatedAt: z.string().datetime().optional(),
               size: z.number(),

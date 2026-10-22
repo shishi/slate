@@ -128,7 +128,12 @@ export type SyncServices = {
     operationId: string,
     choice: "local" | "server",
     selectedContent?: string,
-  ) => Promise<{ value: string; revision: string; queuedOperationId?: string }>;
+  ) => Promise<{
+    value: string;
+    revision: string;
+    queuedOperationId?: string;
+    frontmatterSource?: string;
+  }>;
   restoreDeletedConflict: (
     operationId: string,
     destinationPath: string,
@@ -155,6 +160,7 @@ export type RecoverStaleMutationRequest = {
 };
 
 export type RecoveredStaleDocument = {
+  frontmatterSource?: string;
   path: string;
   content: string;
   revision: string;
@@ -737,6 +743,7 @@ export class BrowserSyncTransport implements SyncTransport {
                 },
               }
             : {}),
+          frontmatterSource: file.frontmatterSource,
           revision: file.revision,
           size: file.size,
           entryType: "file",
@@ -924,7 +931,14 @@ export class BrowserSyncTransport implements SyncTransport {
                     target: file.linkTarget ?? "",
                     targetBase64: btoa(binary),
                   }
-                : { path, kind: "file", contentBase64: btoa(binary) };
+                : {
+                    path,
+                    kind: "file",
+                    contentBase64: btoa(binary),
+                    ...(file.frontmatterSource !== undefined
+                      ? { frontmatterSource: file.frontmatterSource }
+                      : {}),
+                  };
             }),
         }));
         const audit = {
@@ -1034,6 +1048,7 @@ export class BrowserSyncTransport implements SyncTransport {
                           ? undefined
                           : operation.content,
                         authoredAt: operation.authoredAt,
+                        frontmatterSource: operation.frontmatterSource,
                       },
                       signal,
                     )
@@ -1046,6 +1061,7 @@ export class BrowserSyncTransport implements SyncTransport {
                         baseRevision: operation.baseRevision,
                         content: operation.content,
                         authoredAt: operation.authoredAt,
+                        frontmatterSource: operation.frontmatterSource,
                         ...(operation.autoMerge !== undefined
                           ? { autoMerge: operation.autoMerge }
                           : {}),
@@ -1110,6 +1126,7 @@ export class BrowserSyncTransport implements SyncTransport {
                 files.push({
                   path: item.path,
                   serverValue: server.content,
+                  serverFrontmatterSource: server.frontmatterSource,
                   serverRevision: server.revision,
                   serverUpdatedAt: server.updatedAt,
                   ...(server.encoding &&
@@ -1269,6 +1286,7 @@ export class BrowserSyncTransport implements SyncTransport {
         return {
           status: "conflict",
           serverValue: server.content,
+          serverFrontmatterSource: server.frontmatterSource,
           serverRevision: server.revision,
           serverUpdatedAt: server.updatedAt,
           ...(server.encoding && server.bom !== undefined && server.newline
@@ -1436,6 +1454,7 @@ export class BrowserSyncTransport implements SyncTransport {
       status: "saved",
       revision: result.revision,
       content: result.content,
+      frontmatterSource: result.frontmatterSource,
       updatedAt: result.updatedAt,
       ...(result.merged === true ? { merged: true } : {}),
     };
@@ -2296,6 +2315,7 @@ async function cacheFile(
   await database.put("replica", {
     path,
     kind: kindFor(path, file),
+    frontmatterSource: file.frontmatterSource,
     revision: file.revision,
     size: file.size,
     synced: true,
@@ -2404,6 +2424,7 @@ function operationResult(
     warnings: [],
     revision,
     content,
+    frontmatterSource: request.frontmatterSource,
     ...(merged === true ? { merged: true } : {}),
   };
 }
@@ -2603,6 +2624,11 @@ export function createOfflineApi(
       return {
         kind: "text" as const,
         content,
+        frontmatterSource: latestDraft
+          ? latestDraft.frontmatterSource
+          : pending
+            ? (uploadFile?.frontmatterSource ?? pending.frontmatterSource)
+            : textConflict?.frontmatterSource,
         authoredAt:
           draft && (!pending || draft.updatedAt >= pending.createdAt)
             ? draft.authoredAt
@@ -2695,6 +2721,9 @@ export function createOfflineApi(
     return {
       kind: "text",
       content: value,
+      frontmatterSource: pending
+        ? pending.frontmatterSource
+        : replica.frontmatterSource,
       revision: pending?.baseRevision ?? replica.revision,
       ...(pending
         ? {
@@ -2774,6 +2803,9 @@ export function createOfflineApi(
       path: request.path,
       baseRevision: `${directory ? "local-directory" : upload ? "local-upload" : "local-create"}:${request.operationId}`,
       content: directory ? "" : (request.content ?? ""),
+      ...(request.frontmatterSource !== undefined
+        ? { frontmatterSource: request.frontmatterSource }
+        : {}),
       ...(request.authoredAt !== undefined
         ? { authoredAt: request.authoredAt }
         : {}),
@@ -2801,7 +2833,12 @@ export function createOfflineApi(
             : "create_file",
       path: operation.path,
       revision: operation.baseRevision,
-      ...(directory ? {} : { content: operation.content }),
+      ...(directory
+        ? {}
+        : {
+            content: operation.content,
+            frontmatterSource: operation.frontmatterSource,
+          }),
       replayed: false,
       warnings: [],
       queued: true,
@@ -2906,6 +2943,7 @@ export function createOfflineApi(
             )) !== replica.revision
           )
             throw new Error("offline_copy_unavailable");
+          let frontmatterSource = replica.frontmatterSource;
           if (replica.kind === "text" || replica.kind === "html") {
             if (!replica.textFormat)
               throw new Error("offline_copy_unavailable");
@@ -2931,19 +2969,32 @@ export function createOfflineApi(
                         conflict.upload.content,
                       )
                     : (conflict?.localValue ?? decoder.decode(content))));
+            frontmatterSource =
+              draft && (!save || draft.updatedAt >= save.createdAt)
+                ? draft.frontmatterSource
+                : save
+                  ? save.frontmatterSource
+                  : conflict
+                    ? conflict.frontmatterSource
+                    : replica.frontmatterSource;
             if (/\.(md|markdown)$/i.test(replica.path)) {
               const duplicated = duplicateMarkdown(
-                normalizeNewlines(value, replica.textFormat.newline),
+                frontmatterSource ??
+                  normalizeNewlines(value, replica.textFormat.newline),
                 request.authoredAt ?? localTimestamp(),
                 replica.textFormat.newline,
               );
-              value = duplicated.content;
+              if (frontmatterSource !== undefined) {
+                frontmatterSource = duplicated.content;
+                warnings.add("invalid_frontmatter");
+              } else value = duplicated.content;
               if (duplicated.warning) warnings.add(duplicated.warning);
             }
             content = encodeEditableText(value, replica.textFormat);
           }
           files.push({
             path: destinationPath,
+            frontmatterSource,
             content,
             mediaType: replica.mediaType ?? "application/octet-stream",
             ...(replica.textFormat ? { textFormat: replica.textFormat } : {}),
@@ -2968,7 +3019,9 @@ export function createOfflineApi(
         actor: request.actor,
         client: request.client,
         copy,
-        ...(snapshot.structural || serverCopy
+        ...(snapshot.structural ||
+        serverCopy ||
+        files.some((file) => file.frontmatterSource !== undefined)
           ? {
               copyItems: items.map(({ sourcePath, destinationPath }) => ({
                 sourcePath,
@@ -3143,6 +3196,7 @@ export function createOfflineApi(
       ...result,
       queued: false,
       revision: settled.revision,
+      frontmatterSource: settled.frontmatterSource,
       ...(settled.content !== undefined ? { content: settled.content } : {}),
     };
   };
@@ -3739,6 +3793,7 @@ export function createOfflineApi(
               if (file.kind === "text" && file.content !== undefined)
                 yield {
                   path: entry.path,
+                  frontmatterSource: file.frontmatterSource,
                   revision: file.revision,
                   content: file.content,
                 };
@@ -4424,6 +4479,7 @@ export function createOfflineApi(
             ...conflict,
             localValue: request.content,
             authoredAt: request.authoredAt,
+            frontmatterSource: request.frontmatterSource,
           });
           await vault.write(request.path, encoder.encode(request.content));
           return true;
@@ -4440,6 +4496,9 @@ export function createOfflineApi(
           content: request.content,
           ...(request.authoredAt !== undefined
             ? { authoredAt: request.authoredAt }
+            : {}),
+          ...(request.frontmatterSource !== undefined
+            ? { frontmatterSource: request.frontmatterSource }
             : {}),
           ...(request.autoMerge !== undefined
             ? { autoMerge: request.autoMerge }
@@ -4599,7 +4658,11 @@ export function createOfflineApi(
         await database.delete("drafts", saved.path);
       }
       return operationResult(
-        { ...request, path: saved.path },
+        {
+          ...request,
+          path: saved.path,
+          frontmatterSource: saved.frontmatterSource,
+        },
         saved.revision,
         savedContent,
         saved.merged,
@@ -5554,6 +5617,7 @@ export function SyncProvider({
                   path: destinationPath,
                   content,
                   authoredAt: claim.payload.authoredAt,
+                  frontmatterSource: claim.payload.frontmatterSource,
                 },
                 signal,
               );
@@ -5574,6 +5638,7 @@ export function SyncProvider({
               return {
                 path: created.path,
                 content,
+                frontmatterSource: file.frontmatterSource,
                 revision: file.revision,
               };
             })();
@@ -5603,6 +5668,7 @@ export function SyncProvider({
               baseRevision: target.revision,
               content,
               authoredAt: claim.payload.authoredAt,
+              frontmatterSource: claim.payload.frontmatterSource,
               confirmationRequired: true,
             });
             outcome = { status: "pending", operationId };
@@ -5625,6 +5691,7 @@ export function SyncProvider({
           return {
             path: saved.path,
             content,
+            frontmatterSource: saved.frontmatterSource,
             revision: saved.revision,
           };
         },
@@ -5683,7 +5750,11 @@ export function SyncProvider({
                 value = decoder.decode(content);
               }
               await engine.retireOperationOutcome(saved.operationId);
-              return { value, revision: saved.revision };
+              return {
+                value,
+                revision: saved.revision,
+                frontmatterSource: saved.frontmatterSource,
+              };
             }
           }
           const replica = await database.get("replica", conflict.path);
@@ -5695,6 +5766,9 @@ export function SyncProvider({
               choice === "local"
                 ? (replacement?.content ?? conflict.localValue)
                 : conflict.serverValue,
+            frontmatterSource: pending
+              ? pending.frontmatterSource
+              : replica?.frontmatterSource,
             revision:
               pending?.baseRevision ??
               replica?.revision ??

@@ -75,6 +75,9 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
     config.vaultRoot,
     ledger ? () => ledger.getTextReadSettings() : undefined,
     readAccess,
+    ledger
+      ? (path, revision) => ledger.frontmatterSource(path, revision)
+      : undefined,
   );
   const scanner =
     services.scanner ?? new VaultScanner(reader, { ledger, readAccess });

@@ -69,6 +69,7 @@ export type StoredOperation = Omit<PendingIntent, "payload"> & {
 };
 
 export type RevisionRecord = {
+  frontmatterSource?: string;
   path: string;
   revision: string;
   operationId: string;
@@ -513,6 +514,20 @@ export class Ledger {
           ? revision
           : [revision]
         : [];
+      const sources = revisions
+        .filter((item) => item.frontmatterSource !== undefined)
+        .map(({ path, revision, frontmatterSource }) => ({
+          path,
+          revision,
+          frontmatterSource,
+        }));
+      if (sources.length > 0) {
+        this.database
+          .query(
+            "UPDATE operations SET payload_json = json_set(payload_json, '$.revisionFrontmatterSources', json(?)) WHERE operation_id = ?",
+          )
+          .run(JSON.stringify(sources), operationId);
+      }
       for (const item of revisions) {
         this.insertRevision({ ...item, operationId });
       }
@@ -638,6 +653,31 @@ export class Ledger {
       )
       .get(path);
     return row ? revisionFromRow(row) : undefined;
+  }
+
+  frontmatterSource(path: string, revision: string): string | undefined {
+    const record = this.database
+      .query<{ operation_id: string }, [string, string]>(
+        "SELECT operation_id FROM revisions WHERE path = ? AND revision = ? ORDER BY id DESC LIMIT 1",
+      )
+      .get(path, revision);
+    if (!record) return undefined;
+    const operation = this.getOperation(record.operation_id);
+    if (operation?.state !== "completed") return undefined;
+    if (
+      operation.result?.path === path &&
+      operation.result?.revision === revision &&
+      typeof operation.result.frontmatterSource === "string"
+    )
+      return operation.result.frontmatterSource;
+    const sources = operation.payload.revisionFrontmatterSources;
+    if (!Array.isArray(sources)) return undefined;
+    const source = sources.find(
+      (entry) => entry.path === path && entry.revision === revision,
+    );
+    return typeof source?.frontmatterSource === "string"
+      ? source.frontmatterSource
+      : undefined;
   }
 
   knowsRevision(path: string, revision: string): boolean {

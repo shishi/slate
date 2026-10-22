@@ -6,7 +6,7 @@ export type DirectoryContentEntry = readonly [
 
 export type CopySnapshotEntry = { path: string } & (
   | { kind: "directory" }
-  | { kind: "file"; contentBase64: string }
+  | { kind: "file"; contentBase64: string; frontmatterSource?: string }
   | { kind: "symlink"; target: string; targetBase64?: string }
 );
 

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { currentCompletions, startCompletion } from "@codemirror/autocomplete";
-import { undo } from "@codemirror/commands";
+import { redo, undo } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -415,33 +415,81 @@ test("keeps highlighted tokens readable on the dark editor background", () => {
   }
 });
 
-test("maps the selection through a minimal canonical replacement without adding undo history", () => {
-  const initial = "---\nupdated_at: old\n---\nbody text";
-  const canonical =
-    "---\ncreated_at: 2026-08-29T00:00:00.000Z\nupdated_at: 2026-08-29T01:00:00.000Z\n---\nbody text";
-  const props = {
-    language: "markdown" as const,
-    readOnly: false,
-    documentKey: "note-session",
-    addExternalChangesToHistory: false,
-    onChange: vi.fn(),
-    onBlur: vi.fn(),
-  };
-  const viewResult = render(<SourceEditor {...props} value={initial} />);
-  const view = EditorView.findFromDOM(
-    screen.getByRole("textbox", { name: "本文エディター" }),
-  );
-  if (!view) throw new Error("CodeMirror EditorView was not created");
-  const bodyOffset = initial.indexOf("body") + 2;
-  view.dispatch({ selection: EditorSelection.cursor(bodyOffset) });
+test.each([false, true])(
+  "maps a canonical replacement without undo history and preserves lines through later edits (headerless: %s)",
+  (headerless) => {
+    const initial = "---\nupdated_at: old\n---\nbody text";
+    const canonical = headerless
+      ? "body text"
+      : "---\r\ncreated_at: 2026-08-29T00:00:00.000Z\r\nupdated_at: 2026-08-29T01:00:00.000Z\r\n---\r\nbody text";
+    const normalized = canonical.replace(/\r\n/g, "\n");
+    const props = {
+      language: "markdown" as const,
+      readOnly: false,
+      manageTimestamps: true,
+      documentKey: "note-session",
+      addExternalChangesToHistory: false,
+      onChange: vi.fn(),
+      onBlur: vi.fn(),
+    };
+    const viewResult = render(<SourceEditor {...props} value={initial} />);
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    const bodyOffset = initial.indexOf("body") + 2;
+    view.dispatch({ selection: EditorSelection.cursor(bodyOffset) });
 
-  viewResult.rerender(<SourceEditor {...props} value={canonical} />);
+    viewResult.rerender(<SourceEditor {...props} value={canonical} />);
 
-  expect(view.state.doc.toString()).toBe(canonical);
-  expect(view.state.selection.main.anchor).toBe(canonical.indexOf("body") + 2);
-  expect(undo(view)).toBe(false);
-  expect(view.state.doc.toString()).toBe(canonical);
-});
+    expect(view.state.doc.toString()).toBe(normalized);
+    expect(view.state.selection.main.anchor).toBe(
+      normalized.indexOf("body") + 2,
+    );
+    expect(undo(view)).toBe(false);
+    expect(view.state.doc.toString()).toBe(normalized);
+    act(() =>
+      view.dispatch({
+        changes: { from: view.state.doc.length, insert: " edited" },
+        userEvent: "input.type",
+      }),
+    );
+    expect(view.state.doc.toString()).toMatch(
+      /^---\n(?:created_at: [^\n]+\n)?updated_at: [^\n]+\n---\nbody text edited$/,
+    );
+    if (headerless)
+      expect(view.state.doc.toString()).not.toContain("created_at:");
+    else
+      expect(view.state.doc.toString()).toContain(
+        "created_at: 2026-08-29T00:00:00.000Z",
+      );
+    expect(props.onChange.mock.lastCall?.[3]).toBeUndefined();
+    const edited = view.state.doc.toString();
+    const expectedLines = view.state.doc.lines;
+    act(() => {
+      expect(undo(view)).toBe(true);
+    });
+    expect(view.state.doc.lines).toBe(expectedLines);
+    expect(
+      view.state.doc
+        .toString()
+        .replace(/^updated_at: .*$/m, "updated_at: canonical"),
+    ).toBe(
+      edited
+        .replace(/ edited$/, "")
+        .replace(/^updated_at: .*$/m, "updated_at: canonical"),
+    );
+    act(() => {
+      expect(redo(view)).toBe(true);
+    });
+    expect(view.state.doc.lines).toBe(expectedLines);
+    expect(
+      view.state.doc
+        .toString()
+        .replace(/^updated_at: .*$/m, "updated_at: canonical"),
+    ).toBe(edited.replace(/^updated_at: .*$/m, "updated_at: canonical"));
+  },
+);
 
 test("applies Markdown toolbar commands as one undoable editor transaction", () => {
   const onChange = vi.fn();
@@ -1832,4 +1880,242 @@ test("keeps a title link in its table cell when paste reformats the table", asyn
     ),
   );
   expect(view.state.doc.toString()).toMatch(/^\| A\s*\| B\s*\|/u);
+});
+
+test.each([3, 4])(
+  "preserves a removed opening delimiter (%s characters), body edits and incremental repair",
+  (removed) => {
+    const header =
+      "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\nupdated_at: old\ntitle: Hello\n---\n";
+    const onChange = vi.fn();
+    render(
+      <SourceEditor
+        language="markdown"
+        manageTimestamps
+        readOnly={false}
+        value={`${header}Body`}
+        onChange={onChange}
+        onBlur={vi.fn()}
+      />,
+    );
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("missing editor");
+    act(() =>
+      view.dispatch({
+        changes: { from: 0, to: removed },
+        userEvent: "delete.backward",
+      }),
+    );
+    expect(view.state.doc.toString()).toBe(`${header.slice(removed)}Body`);
+    expect(onChange.mock.lastCall?.[3]).toBe(header);
+    act(() =>
+      view.dispatch({
+        changes: { from: view.state.doc.length, insert: "X" },
+        userEvent: "input.type",
+      }),
+    );
+    expect(view.state.doc.toString()).toBe(`${header.slice(removed)}BodyX`);
+    for (let index = 0; index < removed; index++) {
+      act(() =>
+        view.dispatch({
+          changes: { from: index, insert: header[index] },
+          userEvent: "input.type",
+        }),
+      );
+      if (index < removed - 1)
+        expect(view.state.doc.toString()).toBe(
+          `${header.slice(0, index + 1)}${header.slice(removed)}BodyX`,
+        );
+    }
+    expect(view.state.doc.toString()).toContain(
+      "created_at: 2025-01-01T00:00:00.000+09:00",
+    );
+    expect(view.state.doc.toString()).toContain("title: Hello\n---\nBodyX");
+    expect(view.state.doc.toString().match(/^created_at:/gm)).toHaveLength(1);
+    expect(onChange.mock.lastCall?.[3]).toBeUndefined();
+  },
+);
+
+test.each(["header", "header-without-newline", "all", "malformed", "unclosed"])(
+  "canonicalizes complete %s replacement but retains the original creation date",
+  (replacement) => {
+    const header =
+      "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\nupdated_at: old\ntitle: Hello\n---\n";
+    const onChange = vi.fn();
+    const mounted = render(
+      <SourceEditor
+        language="markdown"
+        manageTimestamps
+        readOnly={false}
+        value={`${header}Body`}
+        onChange={onChange}
+        onBlur={vi.fn()}
+      />,
+    );
+    let view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("missing editor");
+    const firstView = view;
+    const malformed =
+      replacement === "malformed"
+        ? "---\ntitle: [Replacement\n---\nReplacement"
+        : "---\ntitle: Replacement\n";
+    const replacesAll = ["all", "malformed", "unclosed"].includes(replacement);
+    act(() =>
+      firstView.dispatch({
+        changes: {
+          from: 0,
+          to: replacesAll
+            ? firstView.state.doc.length
+            : replacement === "header-without-newline"
+              ? header.length - 1
+              : header.length,
+          insert:
+            replacement === "all"
+              ? "Replacement"
+              : replacesAll
+                ? malformed
+                : "",
+        },
+        userEvent: "input",
+      }),
+    );
+    if (replacement === "malformed" || replacement === "unclosed") {
+      expect(view.state.doc.toString()).toBe(malformed);
+      const savedSource = onChange.mock.lastCall?.[3];
+      mounted.unmount();
+      render(
+        <SourceEditor
+          language="markdown"
+          manageTimestamps
+          readOnly={false}
+          value={malformed}
+          frontmatterSource={savedSource}
+          onChange={onChange}
+          onBlur={vi.fn()}
+        />,
+      );
+      view = EditorView.findFromDOM(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      );
+      if (!view) throw new Error("missing reloaded editor");
+      const reloaded = view;
+      act(() =>
+        reloaded.dispatch({
+          changes:
+            replacement === "malformed"
+              ? {
+                  from: malformed.indexOf("Replacement") + "Replacement".length,
+                  insert: "]",
+                }
+              : { from: malformed.length, insert: "---\nReplacement" },
+          userEvent: "input.type",
+        }),
+      );
+    }
+    expect(view.state.doc.toString()).toContain(
+      "created_at: 2025-01-01T00:00:00.000+09:00",
+    );
+    expect(view.state.doc.toString()).not.toContain("title: Hello");
+    expect(onChange.mock.lastCall?.[3]).toBeUndefined();
+    expect(view.state.doc.toString()).toMatch(
+      replacesAll
+        ? /---\nReplacement$/
+        : replacement === "header-without-newline"
+          ? /---\n\nBody$/
+          : /---\nBody$/,
+    );
+  },
+);
+
+test("resumes incomplete frontmatter after remount and preserves it through undo and redo", () => {
+  const header =
+    "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\nupdated_at: old\ntitle: Hello\n---\n";
+  const initial = `${header.slice(4)}Body`;
+  const onChange = vi.fn();
+  render(
+    <SourceEditor
+      language="markdown"
+      manageTimestamps
+      readOnly={false}
+      value={initial}
+      frontmatterSource={header}
+      onChange={onChange}
+      onBlur={vi.fn()}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("missing editor");
+  act(() =>
+    view.dispatch({
+      changes: { from: view.state.doc.length, insert: "X" },
+      userEvent: "input.type",
+    }),
+  );
+  expect(view.state.doc.toString()).toBe(`${initial}X`);
+  act(() => {
+    expect(undo(view)).toBe(true);
+  });
+  expect(view.state.doc.toString()).toBe(initial);
+  expect(onChange.mock.lastCall?.[3]).toBe(header);
+  act(() => {
+    expect(redo(view)).toBe(true);
+  });
+  expect(view.state.doc.toString()).toBe(`${initial}X`);
+  act(() =>
+    view.dispatch({
+      changes: { from: 0, insert: "---\n" },
+      userEvent: "input.type",
+    }),
+  );
+  expect(view.state.doc.toString()).toContain(
+    "created_at: 2025-01-01T00:00:00.000+09:00",
+  );
+  expect(view.state.doc.toString()).toContain("title: Hello\n---\nBodyX");
+  expect(onChange.mock.lastCall?.[3]).toBeUndefined();
+});
+
+test("undoes and redoes a full replacement of an incomplete header without inserting a second header", () => {
+  const header =
+    "---\ncreated_at: original\nupdated_at: original\ntitle: Hello\n---\n";
+  const initial = `${header.slice(4)}Body`;
+  const onChange = vi.fn();
+  render(
+    <SourceEditor
+      language="markdown"
+      manageTimestamps
+      readOnly={false}
+      value={initial}
+      frontmatterSource={header}
+      onChange={onChange}
+      onBlur={vi.fn()}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("missing editor");
+  act(() =>
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "Replacement" },
+      userEvent: "input",
+    }),
+  );
+  expect(view.state.doc.toString()).toContain("created_at: original");
+  act(() => {
+    expect(undo(view)).toBe(true);
+  });
+  expect(view.state.doc.toString()).toBe(initial);
+  expect(onChange.mock.lastCall?.[3]).toBe(header);
+  act(() => {
+    expect(redo(view)).toBe(true);
+  });
+  expect(view.state.doc.toString()).toMatch(/---\nReplacement$/);
+  expect(view.state.doc.toString().match(/^created_at:/gm)).toHaveLength(1);
+  expect(onChange.mock.lastCall?.[3]).toBeUndefined();
 });

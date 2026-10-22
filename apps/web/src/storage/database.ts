@@ -28,6 +28,7 @@ import type {
 import type { DraftSnapshot } from "./draft-queue";
 
 export type ReplicaRecord = {
+  frontmatterSource?: string;
   path: string;
   kind: "metadata" | "text" | "html" | "binary" | "other";
   revision: string;
@@ -80,6 +81,7 @@ export type OfflineUploadConfirmation = {
 
 export type LocalPendingOperationRecord = {
   authoredAt?: string;
+  frontmatterSource?: string;
   operationId: string;
   path: string;
   baseRevision: string;
@@ -113,6 +115,7 @@ export type LocalPendingOperationRecord = {
     mediaType: string;
     textFormat?: TextFormat;
     files?: Array<{
+      frontmatterSource?: string;
       path: string;
       content: Uint8Array;
       mediaType: string;
@@ -177,6 +180,7 @@ export type SyncOperationReceipt = {
       path: string;
       revision: string;
       contentDigest?: string;
+      frontmatterSource?: string;
       merged?: boolean;
       createdAt?: number;
       offlineUpload?: OfflineUploadConfirmation;
@@ -214,6 +218,7 @@ export type ConflictRecord = Omit<LocalPendingOperationRecord, "content"> & {
   serverRevision: string;
   serverUpdatedAt?: string;
   serverTextFormat?: TextFormat;
+  serverFrontmatterSource?: string;
   serverDeleted?: true;
   serverBytes?: Uint8Array;
   localBytes?: Uint8Array;

@@ -3,6 +3,7 @@ import { constants, type Stats } from "node:fs";
 import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
 import { basename, extname, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
+import { timestampFrontmatterSource } from "../../../../shared/frontmatter";
 import { mediaKind, mediaTypeForPath } from "../../../../shared/media-kind";
 import {
   type DecodedText,
@@ -44,6 +45,7 @@ export type SymlinkRead = {
 export type TextRead = {
   kind: "text";
   content: string;
+  frontmatterSource?: string;
   revision: string;
   updatedAt: string;
   size: number;
@@ -194,6 +196,10 @@ export class VaultReader {
       textMaxMiB: number;
     },
     private readonly readAccess: VaultReadAccess = (operation) => operation(),
+    private readonly frontmatterSource?: (
+      path: string,
+      revision: string,
+    ) => string | undefined,
   ) {}
 
   get largeFileBytes(): number {
@@ -392,6 +398,11 @@ export class VaultReader {
       return {
         kind: "text",
         content: decoded.text,
+        ...(includeRevision &&
+        isMarkdownPath(path) &&
+        !timestampFrontmatterSource(decoded.text)
+          ? { frontmatterSource: this.frontmatterSource?.(path, file.revision) }
+          : {}),
         revision: file.revision,
         updatedAt: file.updatedAt,
         size: file.size,

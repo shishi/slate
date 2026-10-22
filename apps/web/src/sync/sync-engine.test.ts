@@ -3715,3 +3715,72 @@ describe("SyncEngine", () => {
     expect(await database?.get("replica", "note.md")).toBeUndefined();
   });
 });
+
+test.each(["md", "txt", "html"])(
+  "restores deleted incomplete frontmatter to %s with exact UTF-8 bytes and destination-appropriate source",
+  async (extension) => {
+    const frontmatterSource =
+      "\ufeff---\r\ncreated_at: original\r\nupdated_at: original\r\n---\r\n";
+    const content = `\ufeff${frontmatterSource.slice(6)}Body 🐈\r\n`;
+    const save = vi.fn(
+      async (operation: SyncOperation): Promise<SaveResult> => ({
+        status: "saved",
+        revision: "restored",
+        content: operation.content,
+        frontmatterSource: operation.frontmatterSource,
+      }),
+    );
+    const { engine, vault, database } = await createEngine({
+      remote: transport({ save }),
+    });
+    await database.put("conflicts", {
+      operationId: "deleted",
+      path: "note.md",
+      baseRevision: "base",
+      localValue: content,
+      frontmatterSource,
+      authoredAt: "2026-10-23T12:00:00+09:00",
+      serverDeleted: true,
+      serverValue: "",
+      serverRevision: "",
+      createdAt: 1,
+    });
+    const destinationPath = `restored.${extension}`;
+    const restored = await engine.restoreDeletedConflict(
+      "deleted",
+      destinationPath,
+      content,
+    );
+    const operation = save.mock.calls[0][0];
+    expect(operation.content).toBe(content);
+    if (extension === "md")
+      expect(operation).toMatchObject({
+        frontmatterSource,
+        createFile: { actor: "user", client: "slate-web" },
+      });
+    else {
+      expect(operation.operationId).toBe(
+        `restore-deleted:${createHash("sha256")
+          .update(JSON.stringify(["deleted", destinationPath, content]))
+          .digest("hex")}`,
+      );
+      expect(operation).not.toHaveProperty("frontmatterSource");
+      expect(operation).not.toHaveProperty("createFile");
+      expect(operation.upload).toEqual({
+        actor: "user",
+        client: "slate-web",
+        content: encoder.encode(content),
+        mediaType: "text/plain",
+      });
+    }
+    expect(await vault.read(destinationPath)).toEqual(encoder.encode(content));
+    const replica = await database.get("replica", destinationPath);
+    expect(replica?.frontmatterSource).toBe(
+      extension === "md" ? frontmatterSource : undefined,
+    );
+    expect(restored.frontmatterSource).toBe(
+      extension === "md" ? frontmatterSource : undefined,
+    );
+    await engine.stop();
+  },
+);
