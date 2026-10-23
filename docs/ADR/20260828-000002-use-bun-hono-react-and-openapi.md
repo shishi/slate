@@ -5,7 +5,7 @@
 | 状態 | accepted |
 | 決定日 | 2026-08-28 |
 | 決定者 | Slate メンテナー |
-| 参照した要件 | Slate First Usable Slice Specification |
+| 関連する現行文書 | [開発と検証](../development.md) |
 | 対象者 | Slate の利用者と開発者 |
 
 ## 背景
