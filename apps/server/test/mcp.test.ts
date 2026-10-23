@@ -114,6 +114,48 @@ async function result(method: string, params: Record<string, unknown> = {}) {
 const call = (name: string, args: Record<string, unknown> = {}) =>
   result("tools/call", { name, arguments: args });
 
+test("searches directory descendants through MCP and HTTP with a separate path argument", async () => {
+  await mkdir(join(vaultRoot, "context/nested"), { recursive: true });
+  await mkdir(join(vaultRoot, "context-other"));
+  for (const path of [
+    "context/ruby.md",
+    "context/nested/ruby.md",
+    "context-other/ruby.md",
+  ]) {
+    await writeFile(join(vaultRoot, path), "Ruby guide");
+  }
+  await writeFile(join(vaultRoot, "literal.md"), "Ruby path:context/");
+  for (const mode of ["text", "regex"]) {
+    for (const path of ["context", "context/", "context/ruby.md"]) {
+      const args = { query: "Ruby", mode, path };
+      const expected = path.endsWith(".md")
+        ? [path]
+        : ["context/nested/ruby.md", "context/ruby.md"];
+      const mcp = await call("search", args);
+      expect(mcp.isError).not.toBe(true);
+      expect(
+        mcp.structuredContent.results
+          .map((hit: { path: string }) => hit.path)
+          .sort(),
+      ).toEqual(expected);
+      const response = await app.request(
+        `/api/v1/search?${new URLSearchParams(args)}`,
+      );
+      expect(response.status).toBe(200);
+      expect(
+        (await response.json()).results
+          .map((hit: { path: string }) => hit.path)
+          .sort(),
+      ).toEqual(expected);
+    }
+  }
+  expect(
+    (
+      await call("search", { query: "Ruby path:context/" })
+    ).structuredContent.results.map((hit: { path: string }) => hit.path),
+  ).toEqual(["literal.md"]);
+});
+
 test("creates files and directories, confirms batched edits and copies, and restores Trash and history through MCP", async () => {
   const client = "test-agent";
   const directory = {

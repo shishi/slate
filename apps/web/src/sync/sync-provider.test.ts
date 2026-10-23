@@ -2855,6 +2855,90 @@ describe("createOfflineApi", () => {
     },
   );
 
+  test("keeps directory scope for online drafts, offline files and unavailable paths", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    for (const path of [
+      "context/ruby.md",
+      "context/nested/ruby.md",
+      "context-other/ruby.md",
+    ]) {
+      await vault.write(path, new TextEncoder().encode("Ruby cached"));
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: "v1",
+        size: 11,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: false,
+        entryType: "file",
+      });
+    }
+    for (const path of ["context/missing.md", "context-other/missing.md"]) {
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: "v1",
+        size: 11,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: true,
+        entryType: "file",
+      });
+    }
+    await database.put("drafts", {
+      path: "context/ruby.md",
+      content: "Ruby edited",
+      revision: 1,
+      baseRevision: "v1",
+      updatedAt: 2,
+    });
+    const remote = {
+      search: vi.fn(async () => ({
+        results: [],
+        scope: "vault",
+        unavailablePaths: [],
+      })),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+      readPersistence: async () => true,
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const online = await api.search?.("edited", { path: "context/" });
+    expect(online?.results.map((hit) => hit.path)).toEqual(["context/ruby.md"]);
+    expect(online?.results[0]).toMatchObject({
+      snippet: "Ruby edited",
+      local: "draft",
+    });
+    vi.mocked(
+      remote.search as NonNullable<BrowserApi["search"]>,
+    ).mockRejectedValue(new NetworkError(new TypeError("offline")));
+    for (const mode of ["text", "regex"] as const) {
+      const offline = await api.search?.("Ruby", { path: "context/", mode });
+      expect(offline?.scope).toBe("local");
+      expect(offline?.results.map((hit) => hit.path).sort()).toEqual([
+        "context/nested/ruby.md",
+        "context/ruby.md",
+      ]);
+      expect(offline?.unavailablePaths).toEqual(["context/missing.md"]);
+    }
+    expect(
+      (await api.search?.("Ruby", { path: "context/ruby.md" }))?.results.map(
+        (hit) => hit.path,
+      ),
+    ).toEqual(["context/ruby.md"]);
+  });
+
   test("reads only local edits for online search and includes cached files offline", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();

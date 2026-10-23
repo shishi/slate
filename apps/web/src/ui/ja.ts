@@ -1142,6 +1142,8 @@ export const ja = {
     help: "検索のヒント",
     title: "全文検索",
     query: "検索語",
+    path: "検索対象パス",
+    pathPlaceholder: "空欄で Vault 全体。例: context または context/ruby.md",
     regex: "正規表現（RE2）",
     currentFileOnly: "現在のファイルだけ",
     regexHelp:
@@ -1149,9 +1151,9 @@ export const ja = {
     textHelp:
       "ファイル名・title・パス・タグ・属性・見出し・本文を検索します。空白区切りは AND、引用符で囲むとフレーズを検索します。最大100件を表示します。",
     filtersHelp:
-      "絞り込み: path:notes、ext:md、tags:work、property:status=done。空白を含む値は引用符で囲めます。",
+      "絞り込み: ext:md、tags:work、property:status=done。空白を含む値は引用符で囲めます。場所は検索対象パスに指定します。フォルダーは配下全体を対象とし、末尾の / は無視します。",
     currentReplacement: "現在ファイルの置換",
-    vaultReplacement: "Vault全体の置換",
+    vaultReplacement: "検索範囲の置換",
     replacement: "置換後",
     replacementHelp:
       "$1などのキャプチャ、$&、$<name>、$$を使えます。候補は最大100,000件。適用はオンラインで、未同期編集と競合を解消してから行います。",

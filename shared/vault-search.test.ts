@@ -5,6 +5,44 @@ import {
   VaultSearchIndex,
 } from "./vault-search";
 
+test("scopes text and regex search to a file or directory without crossing path boundaries", () => {
+  const documents = [
+    { path: "context/ruby.md", content: "Ruby guide" },
+    { path: "context/nested/ruby.html", content: "Ruby examples" },
+    { path: "context-other/ruby.md", content: "Ruby elsewhere" },
+    { path: "other/context/ruby.md", content: "Ruby elsewhere" },
+    { path: "context/ruby.md.bak", content: "Ruby backup" },
+  ];
+  for (const mode of ["text", "regex"] as const) {
+    for (const path of ["context", "context/", "context///"]) {
+      expect(
+        searchVault(documents, "Ruby", { mode, path })
+          .map((hit) => hit.path)
+          .sort(),
+      ).toEqual([
+        "context/nested/ruby.html",
+        "context/ruby.md",
+        "context/ruby.md.bak",
+      ]);
+    }
+    for (const path of ["context/ruby.md", "context/ruby.md/"]) {
+      expect(
+        searchVault(documents, "Ruby", { mode, path }).map((hit) => hit.path),
+      ).toEqual(["context/ruby.md"]);
+    }
+  }
+});
+
+test("treats inline path syntax as literal search text", () => {
+  const documents = [
+    { path: "context/ruby.md", content: "Ruby guide" },
+    { path: "elsewhere.md", content: "Ruby path:context/" },
+  ];
+  expect(
+    searchVault(documents, "Ruby path:context/").map((hit) => hit.path),
+  ).toEqual(["elsewhere.md"]);
+});
+
 test("refreshes cached search fields after edits, metadata changes and removal", () => {
   const index = new VaultSearchIndex();
   const documents = [
@@ -99,10 +137,9 @@ test("filters parsed properties and tags and searches HTML display text across m
     },
   ];
   expect(
-    searchVault(
-      documents,
-      "path:notes ext:md tags:work property:status=done",
-    ).map((result) => result.path),
+    searchVault(documents, "ext:md tags:work property:status=done", {
+      path: "notes",
+    }).map((result) => result.path),
   ).toEqual(["notes/alpha.md"]);
   expect(
     searchVault(
@@ -115,9 +152,9 @@ test("filters parsed properties and tags and searches HTML display text across m
       (result) => result.path,
     ),
   ).toEqual(["notes/beta.html"]);
-  expect(searchVault(documents, "path:notes property:status=title")).toEqual(
-    [],
-  );
+  expect(
+    searchVault(documents, "property:status=title", { path: "notes" }),
+  ).toEqual([]);
   expect(
     searchVault(documents, '"visible alias phrase"').map(
       (result) => result.path,

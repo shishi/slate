@@ -31,7 +31,9 @@ export function VaultSearch({
   readDocuments,
   onReplaceFiles,
 }: {
-  readDocuments?: () => AsyncIterable<HistoryDocument & { content: string }>;
+  readDocuments?: (
+    path?: string,
+  ) => AsyncIterable<HistoryDocument & { content: string }>;
   onReplaceFiles?: (
     items: Array<{ path: string; baseRevision: string; content: string }>,
   ) => Promise<string | undefined>;
@@ -54,7 +56,9 @@ export function VaultSearch({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
+  const [path, setPath] = useState("");
   const currentOnly = Boolean(currentPath) && currentFileOnly;
+  const searchPath = currentOnly ? currentPath : path || undefined;
   const [replacement, setReplacement] = useState("");
   const [preview, setPreview] = useState<{
     currentOnly: boolean;
@@ -123,7 +127,8 @@ export function VaultSearch({
       } else {
         if (!readDocuments || replacementBlockedReason)
           throw new Error("replacement_unavailable");
-        for await (const document of readDocuments()) addDocument(document);
+        for await (const document of readDocuments(searchPath))
+          addDocument(document);
       }
       setPreview({ currentOnly, files });
       setSelected(
@@ -222,7 +227,7 @@ export function VaultSearch({
           await flushDrafts?.();
           const response = await search(query, {
             mode: regex ? "regex" : "text",
-            ...(currentOnly && currentPath ? { path: currentPath } : {}),
+            ...(searchPath !== undefined ? { path: searchPath } : {}),
           });
           if (active) setResult(response);
         } catch (error) {
@@ -243,7 +248,7 @@ export function VaultSearch({
       active = false;
       window.clearTimeout(timeout);
     };
-  }, [query, search, flushDrafts, regex, currentOnly, currentPath]);
+  }, [query, search, flushDrafts, regex, searchPath]);
   return (
     <dialog
       aria-labelledby="vault-search-title"
@@ -275,6 +280,18 @@ export function VaultSearch({
           disabled={replacing}
           onChange={(event) => {
             setQuery(event.currentTarget.value);
+            setPreview(null);
+          }}
+        />
+      </label>
+      <label>
+        {ja.search.path}
+        <input
+          value={path}
+          placeholder={ja.search.pathPlaceholder}
+          disabled={currentOnly || replacing}
+          onChange={(event) => {
+            setPath(event.currentTarget.value);
             setPreview(null);
           }}
         />

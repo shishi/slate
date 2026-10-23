@@ -2,6 +2,7 @@ import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 import {
   MAX_SEARCH_QUERY_BYTES,
+  matchesSearchPath,
   type SearchDocument,
   searchVault,
   VaultSearchIndex,
@@ -43,7 +44,13 @@ const searchRoute = createRoute({
     query: z.object({
       query: z.string().min(1).max(MAX_SEARCH_QUERY_BYTES),
       mode: z.enum(["text", "regex"]).optional(),
-      path: z.string().min(1).optional(),
+      path: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Vault-relative file or directory. Directories include all descendants, with or without a trailing slash. Omit for the entire Vault.",
+        ),
     }),
   },
   responses: {
@@ -351,7 +358,7 @@ export function registerVaultReadRoutes(
         const entries = (await reader.listTree()).filter(
           (entry) =>
             entry.type === "file" &&
-            (options.path === undefined || entry.path === options.path),
+            matchesSearchPath(entry.path, options.path),
         );
         // Limit concurrent NAS reads to eight open files per search.
         for (let offset = 0; offset < entries.length; offset += 8) {

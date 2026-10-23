@@ -11,6 +11,15 @@ export const MAX_SEARCH_QUERY_BYTES = 4_096;
 
 export type SearchOptions = { mode?: "text" | "regex"; path?: string };
 
+export function matchesSearchPath(path: string, scope?: string): boolean {
+  const selectedPath = scope?.replace(/\/+$/, "");
+  return (
+    !selectedPath ||
+    path === selectedPath ||
+    path.startsWith(`${selectedPath}/`)
+  );
+}
+
 export const MAX_REPLACEMENT_MATCHES = 100_000;
 export type RegexReplacementCandidate = {
   start: number;
@@ -114,7 +123,7 @@ type FieldKind =
   | "ext";
 type SearchField = ReturnType<typeof field>;
 type SearchTerm =
-  | { kind: "text" | "path" | "ext" | "tags"; value: string }
+  | { kind: "text" | "ext" | "tags"; value: string }
   | { kind: "property"; value: string; key: string; propertyValue?: true };
 type MarkdownNode = {
   type: string;
@@ -270,7 +279,7 @@ function documentFields(
 function searchTerms(query: string): SearchTerm[] {
   return [...query.matchAll(/(?:[^\s"]+|"[^"]*")+/gu)].map((match) => {
     const value = normalized(match[0].replace(/"([^"]*)"/g, "$1"));
-    const selected = value.match(/^(path|ext|tags|property):(.*)$/s);
+    const selected = value.match(/^(ext|tags|property):(.*)$/s);
     if (!selected) return { kind: "text", value };
     const kind = selected[1] as Exclude<SearchTerm["kind"], "text">;
     let needle = selected[2];
@@ -429,8 +438,9 @@ function searchDocuments(
 ): SearchResult[] {
   if (new TextEncoder().encode(query).length > MAX_SEARCH_QUERY_BYTES)
     throw new Error("search_query_too_long");
-  if (options.path !== undefined)
-    documents = documents.filter((document) => document.path === options.path);
+  documents = documents.filter((document) =>
+    matchesSearchPath(document.path, options.path),
+  );
   if (options.mode === "regex") {
     const pattern = compileRegex(query);
     const results: SearchResult[] = [];

@@ -440,11 +440,15 @@ export function registerMcpRoutes(
     );
     tool(
       "search",
-      "Search published file names and text using the Slate search semantics.",
+      "Search published file names and text. Use path for a Vault-relative file or directory (including descendants, with or without a trailing slash). Omit path for the entire Vault. Do not put path filters inside query.",
       {
         query: z.string().min(1),
         mode: z.enum(["text", "regex"]).optional(),
-        path: pathSchema.optional(),
+        path: pathSchema
+          .optional()
+          .describe(
+            "Vault-relative file or directory to search; directories include descendants.",
+          ),
       },
       (args) =>
         api("/api/v1/search", {

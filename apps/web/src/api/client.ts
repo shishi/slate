@@ -1,3 +1,4 @@
+import { matchesSearchPath } from "../../../../shared/vault-search";
 import type { BrowserApi } from "../app";
 import {
   getApiV1Files,
@@ -173,10 +174,11 @@ export const browserApi: BrowserApi = {
       ),
       200,
     ),
-  readReplacementDocuments: async function* () {
+  readReplacementDocuments: async function* (path) {
     const tree = await browserApi.getTree();
     for (const entry of tree.entries) {
-      if (entry.type !== "file") continue;
+      if (entry.type !== "file" || !matchesSearchPath(entry.path, path))
+        continue;
       const file = await browserApi.readFile(entry.path);
       if (file.kind === "text" && file.content !== undefined)
         yield {

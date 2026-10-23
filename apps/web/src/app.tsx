@@ -255,9 +255,9 @@ export type BrowserApi = {
     request: BatchSaveTextRequest,
     signal?: AbortSignal,
   ) => Promise<OperationResult>;
-  readReplacementDocuments?: () => AsyncIterable<
-    HistoryDocument & { content: string }
-  >;
+  readReplacementDocuments?: (
+    path?: string,
+  ) => AsyncIterable<HistoryDocument & { content: string }>;
   createFile: (
     request: CreateFileRequest,
     signal?: AbortSignal,

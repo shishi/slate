@@ -1,5 +1,138 @@
 import { expect, test } from "@playwright/test";
 
+test("searches and replaces within a directory online and searches cached contents offline", async ({
+  page,
+  request,
+}) => {
+  const paths = [
+    "scope-context/scope-one.html",
+    "scope-context/nested/scope-two.html",
+    "scope-context-other/scope-three.html",
+  ];
+  for (const path of [
+    "scope-context",
+    "scope-context/nested",
+    "scope-context-other",
+  ]) {
+    expect(
+      (
+        await request.post("/api/v1/operations/create-directory", {
+          data: {
+            path,
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "search-scope",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+  }
+  for (const path of paths) {
+    expect(
+      (
+        await request.post("/api/v1/operations/create-file", {
+          data: {
+            path,
+            content: "Ruby scope",
+            operationId: crypto.randomUUID(),
+            actor: "e2e",
+            client: "search-scope",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+  }
+  await page.goto("/");
+  for (const path of ["scope-context", "nested", "scope-context-other"]) {
+    await page
+      .getByRole("treeitem", { name: path, exact: true })
+      .press("ArrowRight");
+  }
+  for (const path of paths) {
+    await page
+      .getByRole("treeitem", { name: path.split("/").at(-1), exact: true })
+      .press("Enter");
+    await page.getByRole("button", { name: "編集", exact: true }).click();
+    await expect(
+      page.getByRole("textbox", { name: "本文エディター", exact: true }),
+    ).toContainText("Ruby scope");
+  }
+  await page.getByRole("button", { name: "全文検索", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "全文検索", exact: true });
+  const query = dialog.getByRole("textbox", { name: "検索語", exact: true });
+  const scope = dialog.getByRole("textbox", {
+    name: "検索対象パス",
+    exact: true,
+  });
+  await scope.fill("scope-context/");
+  await query.fill("Ruby");
+  await expect(dialog.locator("ol > li")).toHaveCount(2);
+  await expect(
+    dialog.getByRole("button", { name: /scope-context-other/ }),
+  ).toHaveCount(0);
+  await dialog
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .check();
+  await expect(dialog.locator("ol > li")).toHaveCount(2);
+  await dialog
+    .getByRole("textbox", { name: "置換後", exact: true })
+    .fill("Garnet");
+  let outsideReads = 0;
+  await page.route(
+    (url) =>
+      url.pathname === "/api/v1/files" &&
+      url.searchParams.get("path") === paths[2],
+    async (route) => {
+      outsideReads += 1;
+      await route.abort();
+    },
+  );
+  await dialog
+    .getByRole("button", { name: "置換をプレビュー", exact: true })
+    .click();
+  await expect(
+    dialog.getByText("2件の候補、2件を選択", { exact: true }),
+  ).toBeVisible();
+  expect(outsideReads).toBe(0);
+  await dialog
+    .getByRole("button", { name: "選択した候補を置換", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  for (const path of paths) {
+    const file = await (
+      await request.get("/api/v1/files", { params: { path } })
+    ).json();
+    expect(file.content).toBe(
+      path.startsWith("scope-context/") ? "Garnet scope" : "Ruby scope",
+    );
+  }
+  await expect
+    .poll(() =>
+      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+    )
+    .toBe(true);
+  await page.context().setOffline(true);
+  await page.getByRole("button", { name: "全文検索", exact: true }).click();
+  await dialog
+    .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
+    .uncheck();
+  await scope.fill("scope-context/");
+  await query.fill("scope");
+  await expect(dialog.locator("ol > li")).toHaveCount(2);
+  await expect(
+    dialog.getByText("この端末に保持したファイルを検索しています。", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await scope.fill(paths[0]);
+  await expect(dialog.locator("ol > li")).toHaveCount(1);
+  await dialog.getByRole("button", { name: new RegExp(paths[0]) }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page.getByRole("textbox", { name: "本文エディター", exact: true }),
+  ).toContainText("Garnet scope");
+});
+
 test("selects Vault-wide replacement candidates, undoes all files and refuses a stale batch", async ({
   page,
   request,
@@ -391,7 +524,7 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   await search
     .getByRole("checkbox", { name: "正規表現（RE2）", exact: true })
     .uncheck();
-  const filtered = "path:search ext:md tags:work property:status=done";
+  const filtered = "ext:md tags:work property:status=done";
   expect(
     (
       await (

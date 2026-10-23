@@ -2512,9 +2512,11 @@
           {
             "schema": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "description": "Vault-relative file or directory. Directories include all descendants, with or without a trailing slash. Omit for the entire Vault."
             },
             "required": false,
+            "description": "Vault-relative file or directory. Directories include all descendants, with or without a trailing slash. Omit for the entire Vault.",
             "name": "path",
             "in": "query"
           }

@@ -41,7 +41,7 @@ Vault 外の内部状態と、他端末の未同期下書きは公開しませ�
 | `read_file` | `path` の本文・版・メタデータ。バイナリー取得は `includeBinary: true` |
 | `read_display_text` | `path` の Markdown・HTML の表示用テキスト |
 | `get_html_dependencies` | `path` の HTML 依存一覧 |
-| `search` | `query`。`mode` は `text`／`regex`、`path` で一文書に限定 |
+| `search` | 検索語は `query`、場所は `path`。ファイルは一文書、フォルダーは配下全体。末尾の `/` は無視します。`mode` は `text`／`regex` |
 | `get_frontmatter` | `path` の Markdown 属性。読み取りで元ファイルを変更しません。 |
 | `get_links` | `path` の外向きリンク、バックリンク、壊れたリンクと解析状態 |
 | `find_link_repairs` | 外部移動後の修復候補。引数なし。この時点では変更しません。 |
@@ -55,6 +55,11 @@ Vault 外の内部状態と、他端末の未同期下書きは公開しませ�
 上限を超える場合はメタデータを返します。
 バイナリーは明示取得時だけ Base64 で返します。
 検索構文と取得できない内容の扱いは[検索と置換](feature-reference.md#検索と置換)に従います。
+
+たとえば `{"query":"Ruby","path":"context"}` は `context` 配下を検索します。
+`path` は Vault 相対パスで、`context/` も同じ範囲です。
+`{"query":"Ruby","path":"context/ruby.md"}` はそのファイルだけを検索します。
+`path` の省略時は Vault 全体を対象にします。検索語内の `path:` は場所の指定になりません。
 
 ## 作成と通常保存
 

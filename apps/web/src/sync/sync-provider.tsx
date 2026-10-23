@@ -30,6 +30,7 @@ import {
   compareSearchResults,
   extractMarkdownTags,
   MAX_SEARCH_RESULTS,
+  matchesSearchPath,
   type SearchDocument,
   type SearchResponse,
   searchVault,
@@ -3392,7 +3393,7 @@ export function createOfflineApi(
         ...pending.keys(),
         ...conflicts.keys(),
       ])) {
-        if (selectedPath !== undefined && path !== selectedPath) continue;
+        if (!matchesSearchPath(path, selectedPath)) continue;
         const entry = replica.get(path);
         const draft = drafts.get(path);
         const operation = pending.get(path);
@@ -3708,7 +3709,7 @@ export function createOfflineApi(
             .filter(
               (document) =>
                 document.content === undefined &&
-                (options?.path === undefined || options.path === document.path),
+                matchesSearchPath(document.path, options?.path),
             )
             .map((document) => document.path),
         };
@@ -3773,13 +3774,16 @@ export function createOfflineApi(
       });
     },
     readReplacementDocuments: remote.readReplacementDocuments
-      ? async function* () {
+      ? async function* (path) {
           await reconcileMutationIntents();
           await queue.flush();
           if ((await protectedReplicaPaths(database)).size > 0)
             throw new Error("history_pending_edits");
           const tree = await remote.getTree();
-          const entries = tree.entries.filter((entry) => entry.type === "file");
+          const entries = tree.entries.filter(
+            (entry) =>
+              entry.type === "file" && matchesSearchPath(entry.path, path),
+          );
           for (let offset = 0; offset < entries.length; offset += 32) {
             const batch = entries.slice(offset, offset + 32);
             const reads = await Promise.allSettled(

@@ -1143,6 +1143,7 @@ export type GetApiV1SearchParams = {
   query: string;
   mode?: GetApiV1SearchMode;
   /**
+   * Vault-relative file or directory. Directories include all descendants, with or without a trailing slash. Omit for the entire Vault.
    * @minLength 1
    */
   path?: string;
