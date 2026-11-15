@@ -1160,15 +1160,16 @@ test("accepts a tag completion and persists the inserted tag", async ({
     .toMatch(/#controls\/complete\s+#controls\/complete/);
 });
 
-test("applies a real service worker update after pending edits synchronize and preserves the workspace on empty shares", async ({
+test("applies a real service worker update while edits cannot synchronize and preserves the workspace on empty shares", async ({
   page,
   context,
 }) => {
-  const workerPath = resolve("apps/web/dist/sw.js");
+  const webRoot = resolve(process.env.SLATE_UPDATE_WEB_ROOT ?? "apps/web/dist");
+  const workerPath = resolve(webRoot, "sw.js");
   const originalWorker = await readFile(workerPath, "utf8");
   const helperScripts = await Promise.all(
     ["share-target.js", "vault-content.js"].map(async (name) => {
-      const path = resolve("apps/web/dist", name);
+      const path = resolve(webRoot, name);
       const content = await readFile(path, "utf8");
       return {
         name,
@@ -1239,6 +1240,44 @@ test("applies a real service worker update after pending edits synchronize and p
     },
   });
   try {
+    await page.addInitScript(() => {
+      document.addEventListener(
+        "click",
+        (event) => {
+          const target = event.target;
+          if (
+            target instanceof HTMLElement &&
+            target.closest("button")?.textContent === "更新を適用"
+          ) {
+            sessionStorage.setItem("update-click-time", String(Date.now()));
+            requestAnimationFrame(() => {
+              if (!target.closest("button")?.disabled) return;
+              sessionStorage.setItem(
+                "update-response-time",
+                String(Date.now()),
+              );
+            });
+          }
+        },
+        true,
+      );
+      const observer = new MutationObserver(() => {
+        if (
+          sessionStorage.getItem("update-click-time") &&
+          !sessionStorage.getItem("update-usable-time") &&
+          document
+            .querySelector('[aria-label="本文エディター"]')
+            ?.textContent?.includes("Keep this pending edit") &&
+          !document.querySelector('[aria-label="アプリ更新"]')
+        ) {
+          requestAnimationFrame(() => {
+            sessionStorage.setItem("update-usable-time", String(Date.now()));
+            observer.disconnect();
+          });
+        }
+      });
+      observer.observe(document, { childList: true, subtree: true });
+    });
     await writeFile(workerPath, legacyWorker);
     await page.goto("/");
     await page.waitForFunction(() =>
@@ -1271,10 +1310,30 @@ test("applies a real service worker update after pending edits synchronize and p
     await editor.press("Control+End");
     await page.keyboard.insertText("\nKeep this pending edit\n");
     await editor.press("Control+s");
-    await expect(apply).toBeDisabled();
-    await expect(banner).toContainText(
-      "保留中の編集を同期してから適用できます。",
-    );
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(apply).toBeEnabled();
+    const reloaded = page.waitForEvent("load");
+    await apply.click();
+    await reloaded;
+    await expect(editor).toContainText("Keep this pending edit");
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => sessionStorage.getItem("update-usable-time")),
+      )
+      .not.toBeNull();
+    const timing = await page.evaluate(() => ({
+      reaction:
+        Number(sessionStorage.getItem("update-response-time")) -
+        Number(sessionStorage.getItem("update-click-time")),
+      usable:
+        Number(sessionStorage.getItem("update-usable-time")) -
+        Number(sessionStorage.getItem("update-click-time")),
+    }));
+    console.log("real-update-timing", JSON.stringify(timing));
+    expect(timing.reaction).toBeGreaterThanOrEqual(0);
+    expect(timing.reaction).toBeLessThanOrEqual(100);
+    expect(timing.usable).toBeLessThanOrEqual(2000);
     await context.setOffline(false);
     await expect
       .poll(
@@ -1286,11 +1345,6 @@ test("applies a real service worker update after pending edits synchronize and p
           ).content,
       )
       .toContain("Keep this pending edit");
-    await expect(apply).toBeEnabled();
-    const reloaded = page.waitForEvent("load");
-    await apply.click();
-    await reloaded;
-    await expect(editor).toContainText("Keep this pending edit");
     const updatedName = `worker-update-${crypto.randomUUID()}.txt`;
     await shareFile(updatedName);
     await expect(

@@ -31,6 +31,11 @@ type Deferred = {
   reject: (error: unknown) => void;
 };
 
+type UnregisteredDraft = {
+  snapshot: DraftSnapshot;
+  error?: unknown;
+};
+
 type PendingWrite = {
   snapshot: DraftSnapshot;
   waiters: Deferred[];
@@ -49,6 +54,7 @@ export class DraftQueue {
   readonly #write: NonNullable<DraftQueueOptions["write"]>;
   readonly #mutationGate: BrowserMutationGate;
   readonly #pending: PendingWrite[] = [];
+  readonly #unregistered = new Map<string, UnregisteredDraft>();
   #running: Promise<void> | null = null;
   #registrationTail: Promise<void> = Promise.resolve();
   #lastError: unknown = null;
@@ -67,13 +73,12 @@ export class DraftQueue {
 
   enqueue(snapshot: DraftSnapshot): Promise<void> {
     this.#lastError = null;
+    const unregistered = { snapshot };
+    this.#unregistered.set(snapshot.path, unregistered);
     const promise = new Promise<void>((resolve, reject) => {
       const waiter = { resolve, reject };
       const registration = this.#registrationTail.then(async () => {
-        const claim = await registerDraftMutationClaim(
-          this.#database,
-          snapshot,
-        );
+        const claim = await this.#register(unregistered);
         const pending = this.#pending.find(
           (write) => write.snapshot.path === snapshot.path,
         );
@@ -92,6 +97,53 @@ export class DraftQueue {
       });
     });
     return promise;
+  }
+
+  async prepareForReload(): Promise<void> {
+    await this.#waitForRegistrations();
+    if (this.#unregistered.size === 0) return;
+
+    this.#registrationTail = this.#registrationTail.then(async () => {
+      for (const unregistered of [...this.#unregistered.values()]) {
+        if (
+          this.#unregistered.get(unregistered.snapshot.path) !== unregistered
+        ) {
+          continue;
+        }
+        try {
+          await this.#register(unregistered);
+        } catch {
+          // A failed path must not prevent retrying the other paths.
+        }
+      }
+    });
+    await this.#waitForRegistrations();
+    const remaining = this.#unregistered.values().next().value;
+    if (remaining) throw remaining.error;
+  }
+
+  async #waitForRegistrations(): Promise<void> {
+    let registrationTail: Promise<void>;
+    do {
+      registrationTail = this.#registrationTail;
+      await registrationTail;
+    } while (registrationTail !== this.#registrationTail);
+  }
+
+  async #register(unregistered: UnregisteredDraft) {
+    try {
+      const claim = await registerDraftMutationClaim(
+        this.#database,
+        unregistered.snapshot,
+      );
+      if (this.#unregistered.get(unregistered.snapshot.path) === unregistered) {
+        this.#unregistered.delete(unregistered.snapshot.path);
+      }
+      return claim;
+    } catch (error) {
+      unregistered.error = error;
+      throw error;
+    }
   }
 
   async flush(): Promise<void> {

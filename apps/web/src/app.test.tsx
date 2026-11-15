@@ -25,6 +25,7 @@ import "./test/setup";
 import { splitFrontmatter } from "../../../shared/frontmatter";
 import { App, type BrowserApi } from "./app";
 import { DEFAULT_LAYOUT_STATE } from "./features/workspace/layout-state";
+import { ja } from "./ui/ja";
 
 function updatedMarkdown(body: string) {
   const escapedBody = body.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -2680,6 +2681,190 @@ describe("App", () => {
     expect(getSettings).toHaveBeenCalledTimes(4);
     expect(uploadFile).toHaveBeenCalledTimes(2);
     expect(view.state.doc.toString()).not.toContain("third.txt");
+  });
+
+  test("keeps global workspace shortcuts frozen during update preparation", async () => {
+    const api = createApi();
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      updating: true,
+    };
+    const rendered = render(<App api={api} sync={sync} />);
+    await settleEffects();
+    fireEvent.keyDown(window, {
+      key: "n",
+      code: "KeyN",
+      altKey: true,
+      shiftKey: true,
+    });
+    await settleEffects();
+    expect(screen.queryByRole("dialog", { name: "ファイルを作成" })).toBeNull();
+    fireEvent.keyDown(window, {
+      key: "p",
+      code: "KeyP",
+      altKey: true,
+      shiftKey: true,
+    });
+    await settleEffects();
+    expect(
+      screen.queryByRole("dialog", { name: "コマンドパレット" }),
+    ).toBeNull();
+    rendered.rerender(<App api={api} sync={{ ...sync, updating: false }} />);
+    fireEvent.keyDown(window, {
+      key: "n",
+      code: "KeyN",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "ファイルを作成" }),
+    ).toBeVisible();
+  });
+
+  test("keeps a late attachment completion from editing during update preparation", async () => {
+    const completion =
+      Promise.withResolvers<ReturnType<typeof operationResult>>();
+    const uploadFile = vi.fn<NonNullable<BrowserApi["uploadFile"]>>(
+      async (request) => ({
+        ...operationResult(request.operationId, "upload", request.path),
+        queued: true,
+        canonicalPending: true,
+        completion: completion.promise,
+      }),
+    );
+    const api = createApi({ uploadFile });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      updating: false,
+    };
+    const { rerender } = render(<App api={api} sync={sync} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("editor missing");
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["bytes"], "late.txt")] },
+    });
+    await waitFor(() => expect(uploadFile).toHaveBeenCalledOnce());
+    await settleEffects();
+
+    rerender(<App api={api} sync={{ ...sync, updating: true }} />);
+    await settleEffects();
+    const readOnlyDuringPreparation = view.state.readOnly;
+    await act(async () => {
+      completion.resolve(
+        operationResult("late-upload", "upload", "_assets/late.txt"),
+      );
+    });
+    await settleEffects();
+
+    expect(view.state.doc.toString()).toBe("text");
+    expect(readOnlyDuringPreparation).toBe(true);
+    rerender(<App api={api} sync={sync} />);
+    await waitFor(() => expect(view.state.readOnly).toBe(false));
+  });
+
+  test("keeps late link metadata from editing during update preparation", async () => {
+    const metadata = Promise.withResolvers<{ title: string }>();
+    const readLinkMetadata = vi.fn(() => metadata.promise);
+    const api = createApi({ readLinkMetadata });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      updating: false,
+    };
+    const { rerender } = render(<App api={api} sync={sync} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("editor missing");
+    view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+    fireEvent.keyDown(editor, {
+      key: "v",
+      code: "KeyV",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    fireEvent.paste(editor, {
+      clipboardData: { files: [], getData: () => "https://example.com/late" },
+    });
+    await waitFor(() =>
+      expect(readLinkMetadata).toHaveBeenCalledWith("https://example.com/late"),
+    );
+    const beforeUpdate = view.state.doc.toString();
+
+    rerender(<App api={api} sync={{ ...sync, updating: true }} />);
+    await settleEffects();
+    const readOnlyDuringPreparation = view.state.readOnly;
+    await act(async () => metadata.resolve({ title: "Late title" }));
+    await settleEffects();
+
+    expect(view.state.doc.toString()).toBe(beforeUpdate);
+    expect(view.state.doc.toString()).not.toContain("Late title");
+    expect(readOnlyDuringPreparation).toBe(true);
+  });
+
+  test("blocks reload only while attachment bytes await local preparation", async () => {
+    const upload =
+      Promise.withResolvers<
+        Awaited<ReturnType<NonNullable<BrowserApi["uploadFile"]>>>
+      >();
+    const completion =
+      Promise.withResolvers<ReturnType<typeof operationResult>>();
+    const uploadFile = vi.fn<NonNullable<BrowserApi["uploadFile"]>>(
+      () => upload.promise,
+    );
+    let check: (() => string | null) | undefined;
+    const unregister = vi.fn();
+    const registerReloadCheck = (next: () => string | null) => {
+      check = next;
+      return unregister;
+    };
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      registerReloadCheck,
+    };
+    const { unmount } = render(
+      <App api={createApi({ uploadFile })} sync={sync} />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    expect(check?.() ?? null).toBeNull();
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: { files: [new File(["retained bytes"], "local.txt")] },
+    });
+    await waitFor(() => expect(uploadFile).toHaveBeenCalledOnce());
+    const localPreparationReason = check?.() ?? null;
+    await act(async () => {
+      upload.resolve({
+        ...operationResult("local-upload", "upload", "_assets/local.txt"),
+        queued: true,
+        canonicalPending: true,
+        completion: completion.promise,
+      });
+    });
+    await settleEffects();
+    const canonicalPendingReason = check?.() ?? null;
+    await act(async () => {
+      completion.resolve(
+        operationResult("local-upload", "upload", "_assets/local.txt"),
+      );
+    });
+    await settleEffects();
+    unmount();
+
+    expect(localPreparationReason).toBe(ja.sync.updateAttachmentBusy);
+    expect(canonicalPendingReason).toBeNull();
+    expect(unregister).toHaveBeenCalledOnce();
   });
 
   test("creates the default asset directory, uploads picker files, and inserts relative markup", async () => {

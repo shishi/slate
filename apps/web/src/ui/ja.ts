@@ -652,7 +652,16 @@ export const ja = {
     useServer: "サーバー版を使用",
     updateTitle: "アプリ更新",
     updateAvailable: "更新を利用できます。",
-    updatePending: "保留中の編集を同期してから適用できます。",
+    updatePending: "保留中の編集や操作は、この端末に保存してから更新します。",
+    updateApplying: "編集を端末に保存して、更新を適用しています。",
+    updateAttachmentBusy:
+      "添付ファイルの準備中です。準備が終わってから更新してください。",
+    updateSaveFailed:
+      "端末への保存を確認できないため、更新していません。編集を保持したまま、もう一度試してください。",
+    updateUnavailable:
+      "適用する更新を確認できませんでした。編集は保持しています。もう一度試してください。",
+    updateFailed:
+      "更新の適用を確認できませんでした。編集は保持しています。もう一度試してください。",
     applyUpdate: "更新を適用",
     resumeBusy:
       "ほかの Slate タブが処理中です。処理が終わってから、同期を再開してください。",

@@ -30,6 +30,7 @@ import {
   type SettingRecord,
   upgradeSlateDatabase,
 } from "../storage/database";
+import { DraftQueue } from "../storage/draft-queue";
 import * as localVaultStorage from "../storage/local-vault";
 import { ConflictPanel } from "./conflict-panel";
 import { SyncEngine } from "./sync-engine";
@@ -295,6 +296,7 @@ async function expectSupersededRecoveryArtifactsRetained(
     serviceWorker: {
       controller: {},
       addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
       register: async () => Object.assign(new EventTarget(), { waiting: null }),
     },
   });
@@ -573,6 +575,245 @@ describe("ConflictPanel", () => {
 });
 
 describe("UpdateBanner", () => {
+  async function mountUpdate() {
+    const databaseName = `slate-safe-update-${crypto.randomUUID()}`;
+    const worker = Object.assign(new EventTarget(), {
+      state: "installed",
+      postMessage: vi.fn(),
+    });
+    const registration = Object.assign(new EventTarget(), {
+      waiting: worker as typeof worker | null,
+      installing: null,
+      update: vi.fn(async () => {}),
+    });
+    const serviceWorker = Object.assign(new EventTarget(), {
+      controller: {},
+      register: async () => registration,
+    });
+    vi.stubGlobal("navigator", {
+      onLine: false,
+      storage: { persist: async () => true },
+      serviceWorker,
+    });
+    function Editor() {
+      const services = useSyncServices();
+      const [text, setText] = useState("");
+      if (!services) return null;
+      return (
+        <textarea
+          aria-label="保全する本文"
+          value={text}
+          onChange={(event) => {
+            const content = event.currentTarget.value;
+            setText(content);
+            void services
+              .enqueueDraft({
+                path: "local.txt",
+                revision: 1,
+                content,
+                updatedAt: 1,
+              })
+              .catch(() => undefined);
+          }}
+        />
+      );
+    }
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <Editor />
+      </SyncProvider>,
+    );
+    const editor = await screen.findByRole("textbox", { name: "保全する本文" });
+    const button = await screen.findByRole("button", { name: "更新を適用" });
+    return {
+      worker,
+      registration,
+      serviceWorker,
+      editor,
+      button,
+      async close() {
+        view.unmount();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+        await deleteSlateDatabase(databaseName);
+      },
+    };
+  }
+
+  test("preserves the editor and offers retry when local update preparation fails", async () => {
+    const prepare = vi.spyOn(DraftQueue.prototype, "prepareForReload");
+    prepare.mockRejectedValueOnce(
+      new DOMException("full", "QuotaExceededError"),
+    );
+    const fixture = await mountUpdate();
+    try {
+      fireEvent.change(fixture.editor, {
+        target: { value: "未同期の全文\nlatest" },
+      });
+      fireEvent.click(fixture.button);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "端末への保存を確認できないため",
+      );
+      expect(fixture.worker.postMessage).not.toHaveBeenCalled();
+      expect(fixture.editor).toHaveValue("未同期の全文\nlatest");
+      expect(fixture.editor.closest("[inert]")).toBeNull();
+      expect(fixture.button).toBeEnabled();
+      fireEvent.click(fixture.button);
+      await waitFor(() =>
+        expect(fixture.worker.postMessage).toHaveBeenCalledWith({
+          type: "SKIP_WAITING",
+        }),
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("reloads preserved edits when another tab has already activated the update", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { reload });
+    const fixture = await mountUpdate();
+    try {
+      fireEvent.change(fixture.editor, {
+        target: { value: "unsynchronized in the old page" },
+      });
+      fixture.registration.waiting = null;
+      fixture.serviceWorker.controller = {};
+      act(() =>
+        fixture.serviceWorker.dispatchEvent(new Event("controllerchange")),
+      );
+      fireEvent.click(fixture.button);
+      await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+      expect(fixture.worker.postMessage).not.toHaveBeenCalled();
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("keeps late programmatic edits if final persistence fails after worker activation and retries without synchronizing", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { reload });
+    vi.spyOn(DraftQueue.prototype, "prepareForReload")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(
+        new DOMException("late write full", "QuotaExceededError"),
+      );
+    const fixture = await mountUpdate();
+    try {
+      fireEvent.change(fixture.editor, {
+        target: { value: "before activation" },
+      });
+      fireEvent.click(fixture.button);
+      await waitFor(() =>
+        expect(fixture.worker.postMessage).toHaveBeenCalledOnce(),
+      );
+      fireEvent.change(fixture.editor, {
+        target: { value: "late asynchronous insertion" },
+      });
+      await act(async () =>
+        fixture.serviceWorker.dispatchEvent(new Event("controllerchange")),
+      );
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "端末への保存を確認できないため",
+      );
+      expect(reload).not.toHaveBeenCalled();
+      expect(fixture.editor).toHaveValue("late asynchronous insertion");
+      expect(fixture.editor.closest("[inert]")).toBeNull();
+      fixture.registration.waiting = null;
+      fireEvent.click(fixture.button);
+      await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+      expect(fixture.worker.postMessage).toHaveBeenCalledOnce();
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("waits for local preparation with editing frozen before activating the worker", async () => {
+    const ready = Promise.withResolvers<void>();
+    vi.spyOn(DraftQueue.prototype, "prepareForReload").mockReturnValueOnce(
+      ready.promise,
+    );
+    const fixture = await mountUpdate();
+    try {
+      fireEvent.change(fixture.editor, {
+        target: { value: "last typed bytes" },
+      });
+      fireEvent.click(fixture.button);
+      expect(fixture.button).toBeDisabled();
+      expect(fixture.editor.closest("[inert]")).not.toBeNull();
+      expect(fixture.worker.postMessage).not.toHaveBeenCalled();
+      await act(async () => ready.resolve());
+      await waitFor(() =>
+        expect(fixture.worker.postMessage).toHaveBeenCalledWith({
+          type: "SKIP_WAITING",
+        }),
+      );
+    } finally {
+      ready.resolve();
+      await fixture.close();
+    }
+  });
+
+  test.each(["missing", "throw", "redundant", "timeout"] as const)(
+    "recovers from a %s worker without discarding local text",
+    async (failure) => {
+      vi.spyOn(DraftQueue.prototype, "prepareForReload").mockResolvedValue(
+        undefined,
+      );
+      const fixture = await mountUpdate();
+      try {
+        fireEvent.change(fixture.editor, {
+          target: { value: "retained through failed activation" },
+        });
+        if (failure === "missing") fixture.registration.waiting = null;
+        if (failure === "throw")
+          fixture.worker.postMessage.mockImplementationOnce(() => {
+            throw new Error("activation unavailable");
+          });
+        if (failure === "timeout")
+          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        await act(async () => fireEvent.click(fixture.button));
+        if (failure === "redundant" || failure === "timeout")
+          expect(fixture.worker.postMessage).toHaveBeenCalledWith({
+            type: "SKIP_WAITING",
+          });
+        if (failure === "redundant")
+          act(() => {
+            fixture.worker.state = "redundant";
+            fixture.worker.dispatchEvent(new Event("statechange"));
+          });
+        if (failure === "timeout") {
+          await act(async () => vi.advanceTimersByTimeAsync(30_000));
+          vi.useRealTimers();
+        }
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          failure === "missing"
+            ? "適用する更新を確認できませんでした"
+            : "更新の適用を確認できませんでした",
+        );
+        expect(fixture.editor).toHaveValue(
+          "retained through failed activation",
+        );
+        expect(fixture.editor.closest("[inert]")).toBeNull();
+        expect(fixture.button).toBeEnabled();
+        fixture.registration.waiting = fixture.worker;
+        fixture.worker.state = "installed";
+        fireEvent.click(fixture.button);
+        await waitFor(() =>
+          expect(fixture.worker.postMessage).toHaveBeenLastCalledWith({
+            type: "SKIP_WAITING",
+          }),
+        );
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
   test("detects updates without reloading and stops checking after unmount", async () => {
     const databaseName = `slate-app-update-${crypto.randomUUID()}`;
     const worker = Object.assign(new EventTarget(), {
@@ -648,10 +889,14 @@ describe("UpdateBanner", () => {
       await act(async () => vi.advanceTimersByTimeAsync(60_000));
       expect(update).toHaveBeenCalledTimes(5);
       expect(worker.postMessage).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole("button", { name: "更新を適用" }));
-      expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
-        type: "SKIP_WAITING",
-      });
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "更新を適用" })),
+      );
+      await waitFor(() =>
+        expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({
+          type: "SKIP_WAITING",
+        }),
+      );
 
       view.unmount();
       fireEvent.focus(window);
@@ -710,7 +955,7 @@ describe("UpdateBanner", () => {
     }
   });
 
-  test("prompts without applying an update while work is pending", () => {
+  test("offers an update while synchronized delivery is pending", () => {
     const apply = vi.fn();
     const view = render(
       <UpdateBanner
@@ -721,8 +966,10 @@ describe("UpdateBanner", () => {
     );
 
     expect(screen.getByRole("status")).toHaveTextContent("更新を利用できます");
-    expect(screen.getByRole("button", { name: "更新を適用" })).toBeDisabled();
-    expect(apply).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "更新を適用" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "更新を適用" }));
+    expect(apply).toHaveBeenCalledOnce();
+    apply.mockClear();
 
     view.rerender(
       <UpdateBanner
@@ -2011,7 +2258,7 @@ describe("SyncProvider", () => {
     view.unmount();
   });
 
-  test("restores persisted stale-path claims and counts them as pending update work", async () => {
+  test("allows updating with durable stale-path claims when synchronization cannot complete", async () => {
     const databaseName = `slate-provider-stale-${crypto.randomUUID()}`;
     const database = await openSlateDatabase(databaseName);
     await database.put("settings", {
@@ -2040,6 +2287,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () => ({
           waiting: worker,
           addEventListener: vi.fn(),
@@ -2061,7 +2309,7 @@ describe("SyncProvider", () => {
     ).toHaveTextContent("note.md:literal restored after restart");
     expect(
       await screen.findByRole("button", { name: "更新を適用" }),
-    ).toBeDisabled();
+    ).toBeEnabled();
 
     view.unmount();
     await deleteSlateDatabase(databaseName);
@@ -2142,6 +2390,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -2287,6 +2536,7 @@ describe("SyncProvider", () => {
         serviceWorker: {
           controller: {},
           addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
           register: async () =>
             Object.assign(new EventTarget(), { waiting: null }),
         },
@@ -2374,6 +2624,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -2494,6 +2745,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -2699,6 +2951,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -2876,6 +3129,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -3063,6 +3317,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -3180,6 +3435,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -3294,6 +3550,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -3404,6 +3661,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -3546,6 +3804,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },
@@ -3658,6 +3917,7 @@ describe("SyncProvider", () => {
       serviceWorker: {
         controller: {},
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         register: async () =>
           Object.assign(new EventTarget(), { waiting: null }),
       },

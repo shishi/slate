@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("blocks an available update while initial replication has a quota error", async ({
+test("prepares an available update while initial replication has a quota error", async ({
   page,
 }) => {
   await page.route("**/api/v1/tree", (route) =>
@@ -25,7 +25,13 @@ test("blocks an available update while initial replication has a quota error", a
   );
   await page.addInitScript(() => {
     const registration = Object.assign(new EventTarget(), {
-      waiting: { postMessage: () => undefined },
+      waiting: Object.assign(new EventTarget(), {
+        state: "installed",
+        postMessage: (message: { type: string }) => {
+          if (message.type === "SKIP_WAITING")
+            sessionStorage.setItem("quota-update-prepared", "true");
+        },
+      }),
     });
     Object.defineProperty(navigator.serviceWorker, "register", {
       value: async () => registration,
@@ -54,7 +60,13 @@ test("blocks an available update while initial replication has a quota error", a
   await expect(banner).toBeVisible();
   await expect(
     banner.getByRole("button", { name: "更新を適用" }),
-  ).toBeDisabled();
+  ).toBeEnabled();
+  await banner.getByRole("button", { name: "更新を適用" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => sessionStorage.getItem("quota-update-prepared")),
+    )
+    .toBe("true");
 });
 
 test("detects a deployment in an open page and applies it with one click", async ({
