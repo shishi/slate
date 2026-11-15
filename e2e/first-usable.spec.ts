@@ -7,6 +7,45 @@ const stateRoot = resolve(process.cwd(), "data/e2e-state");
 const outageMarker = process.env.SLATE_E2E_OUTAGE_MARKER;
 if (!outageMarker) throw new Error("SLATE_E2E_OUTAGE_MARKER is required");
 
+async function hasRetainedText(
+  page,
+  path: string,
+  content: string,
+): Promise<boolean> {
+  return page.evaluate(
+    async ({ path, content }) => {
+      const opening = indexedDB.open("slate");
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        opening.onsuccess = () => resolve(opening.result);
+        opening.onerror = () => reject(opening.error);
+      });
+      const transaction = database.transaction(
+        ["drafts", "pendingOperations"],
+        "readonly",
+      );
+      const read = <T>(request: IDBRequest<T>) =>
+        new Promise<T>((resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+      const [draft, operations] = await Promise.all([
+        read(transaction.objectStore("drafts").get(path)),
+        read(transaction.objectStore("pendingOperations").getAll()),
+      ]);
+      database.close();
+      return [
+        draft,
+        ...operations.filter((operation) => operation.path === path),
+      ].some(
+        (snapshot) =>
+          typeof snapshot?.content === "string" &&
+          snapshot.content.endsWith(content),
+      );
+    },
+    { path, content },
+  );
+}
+
 async function openExplorer(page, activate = (locator) => locator.click()) {
   const button = page.getByRole("button", {
     name: "ファイル一覧を開く",
@@ -211,7 +250,9 @@ test("retains device timestamps through offline editing and reload", async ({
   await expect(editor).toContainText(
     "updated_at: 2026-09-01T20:04:05.000-07:00",
   );
-  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText(
+    "この端末に保存済み・未同期",
+  );
   const offlineCreation = await createMarkdown(page, "device-time-offline.md");
   await expect(editor).toContainText(
     "created_at: 2026-09-01T20:04:05.000-07:00",
@@ -372,9 +413,15 @@ for (const pendingEdit of [false, true]) {
         );
       if (pendingEdit) {
         await editor.fill("Retained during server outage\n日本語\n");
-        await expect(
-          offlinePage.getByText("下書き保存済み", { exact: true }),
-        ).toBeVisible();
+        await expect
+          .poll(() =>
+            hasRetainedText(
+              offlinePage,
+              path,
+              "Retained during server outage\n日本語\n",
+            ),
+          )
+          .toBe(true);
       }
       await openExplorer(offlinePage, activate);
       await expect(
@@ -592,11 +639,9 @@ test("completes the first usable Vault journey", async ({
     await openFile(page, "renamed.md");
     await editor.press(selectAllKey);
     await page.keyboard.insertText("# Journey\n\noffline queued edit");
-    await expect(
-      page.getByText(webkit ? "下書き保存済み" : "ローカル保留", {
-        exact: true,
-      }),
-    ).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await page.reload();
     await openFile(page, "renamed.md");
     await expect(
@@ -608,7 +653,7 @@ test("completes the first usable Vault journey", async ({
   }
   if (webkit) await page.reload();
   await waitForRemoteContent(page, "renamed.md", "offline queued edit");
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
 
   const staleBase = await readRemote(page, "renamed.md");
   const external = await page.request.post("/api/v1/operations/save", {
@@ -672,30 +717,15 @@ test("@webkit-only loads, persists a recovery draft, and keeps the offline shell
     await offlinePage
       .getByRole("textbox", { name: "本文エディター" })
       .fill("webkit recovery draft");
-    await expect(
-      offlinePage.getByText("下書き保存済み", { exact: true }),
-    ).toBeVisible();
     await expect
       .poll(() =>
-        offlinePage.evaluate(async () => {
-          const request = indexedDB.open("slate");
-          const database = await new Promise((resolveOpen, reject) => {
-            request.onerror = () => reject(request.error);
-            request.onsuccess = () => resolveOpen(request.result);
-          });
-          const transaction = database.transaction("drafts", "readonly");
-          const draftRequest = transaction
-            .objectStore("drafts")
-            .get("webkit-draft.md");
-          const draft = await new Promise((resolveDraft, reject) => {
-            draftRequest.onerror = () => reject(draftRequest.error);
-            draftRequest.onsuccess = () => resolveDraft(draftRequest.result);
-          });
-          database.close();
-          return draft?.content;
-        }),
+        hasRetainedText(
+          offlinePage,
+          "webkit-draft.md",
+          "webkit recovery draft",
+        ),
       )
-      .toBe("webkit recovery draft");
+      .toBe(true);
   } finally {
     await removeOutageMarker(outageMarker);
   }

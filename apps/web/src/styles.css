@@ -903,6 +903,7 @@ select {
 }
 
 .editor-toolbar {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1102,14 +1103,54 @@ select {
 .save-state {
   flex: 0 0 10em;
   min-inline-size: 10em;
-  overflow-wrap: anywhere;
   font-size: 11px;
   color: var(--muted);
 }
 
-.save-state-conflict,
+.save-state > summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  block-size: 28px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.save-state > summary::-webkit-details-marker {
+  display: none;
+}
+
+.save-state-notice {
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .save-state-error {
   color: var(--danger);
+}
+
+.save-state-details {
+  position: absolute;
+  z-index: 30;
+  inset-block-start: 100%;
+  inset-inline-end: 16px;
+  inline-size: min(280px, calc(100% - 32px));
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 4px 16px #0003;
+  overflow-wrap: anywhere;
+}
+
+.save-state-details p {
+  margin-block: 8px;
 }
 
 .stale-recovery-list {

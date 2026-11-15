@@ -1007,7 +1007,9 @@ test("closes the Explorer drawer after choosing a file on mobile", async ({
   await page.getByRole("treeitem", { name: "preview.md" }).click();
 
   await expect(explorer).not.toHaveClass(/drawer-open/);
-  await expect(page.locator(".editor-toolbar strong")).toHaveText("preview.md");
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
+    "preview.md",
+  );
   await expect(page.locator(".document-source-pane")).toBeVisible();
 });
 

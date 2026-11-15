@@ -331,7 +331,9 @@ for (const mobile of [false, true]) {
         notice.getByText(`取り消し対象: 作成 — ${path}`),
       ).toBeVisible();
       await notice.getByRole("button", { name: "操作通知を閉じる" }).click();
-      await expect(page.locator(".editor-toolbar strong")).toHaveText(path);
+      await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
+        path,
+      );
       const editor = page.getByRole("textbox", { name: "本文エディター" });
       await expect(editor).toBeEditable();
       await editor.press("Control+End");
@@ -389,7 +391,7 @@ test("shows create errors in the dialog, corrects a name, and cancels creation",
   await dialog.getByRole("textbox").fill("controls-existing");
   await dialog.getByRole("button", { name: "作成", exact: true }).click();
   await expect(dialog).toBeHidden();
-  await expect(page.locator(".editor-toolbar strong")).toHaveText(
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
     "controls-existing-2.md",
   );
   await page
@@ -630,7 +632,7 @@ test("applies every Markdown insertion menu item, formatting buttons, links, and
   });
   await expect(editor).toContainText("controls-attachment.txt");
   await editor.press("Control+s");
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
   await page.reload();
   await expect(editor).toContainText("controls-attachment.txt");
 });
@@ -793,7 +795,7 @@ test("adds, renames, edits, and removes typed properties and list items", async 
     .getByRole("button", { name: "属性を削除", exact: true })
     .click();
   await expect(renamed).toHaveCount(0);
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
   await page.reload();
   await page.getByRole("tab", { name: "属性", exact: true }).click();
   await expect(
@@ -1310,13 +1312,17 @@ test("applies a real service worker update while edits cannot synchronize and pr
     await editor.press("Control+End");
     await page.keyboard.insertText("\nKeep this pending edit\n");
     await editor.press("Control+s");
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await expect(apply).toBeEnabled();
     const reloaded = page.waitForEvent("load");
     await apply.click();
     await reloaded;
     await expect(editor).toContainText("Keep this pending edit");
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await expect
       .poll(() =>
         page.evaluate(() => sessionStorage.getItem("update-usable-time")),

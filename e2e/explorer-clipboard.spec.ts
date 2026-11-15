@@ -402,7 +402,9 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
     await expect(editor).not.toContainText("created_at: old");
     await expect(editor).toHaveAttribute("contenteditable", "true");
     await editor.fill("# 複製した本文\n再接続前の編集\n");
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await page.reload();
     await expect(editor).toContainText("再接続前の編集");
     await page

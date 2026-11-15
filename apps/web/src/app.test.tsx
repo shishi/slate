@@ -204,6 +204,49 @@ function openEntryActions(label: string) {
 }
 
 describe("App", () => {
+  test("does not retain another document's save error when switching pending documents", async () => {
+    const read = async (path: string) => ({
+      kind: "text" as const,
+      content: path,
+      baselineValue: path,
+      queuedOperationId: path === "note.md" ? "failed-note" : "pending-day",
+      revision: `base-${path}`,
+      size: path.length,
+    });
+    render(
+      <App
+        api={createApi({
+          readFile: read,
+          readCachedFile: read,
+          readEditingFile: read,
+        })}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "save_error",
+            pendingCount: 2,
+            persistentStorage: true,
+            conflicts: [],
+            failedOperations: [{ operationId: "failed-note", path: "note.md" }],
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await settleEffects();
+    expect(document.querySelector(".save-state-notice")).toHaveTextContent(
+      "保存エラー",
+    );
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    expect(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    ).toHaveTextContent("notes/day.md");
+    expect(document.querySelector(".save-state-notice")?.textContent).toBe("");
+  });
+
   test("uses the confirmed baseline when a retained share callback resumes after an earlier save", async () => {
     const combined = "combined pending work";
     const canonical = "canonical header\ncombined pending work";
@@ -778,7 +821,9 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: "保存" }));
       await waitFor(() => expect(save).toHaveBeenCalledOnce());
       await waitFor(() =>
-        expect(screen.getByText("同期済み", { exact: true })).toBeVisible(),
+        expect(document.querySelector(".save-state-current")).toHaveTextContent(
+          "同期済み",
+        ),
       );
       mounted.rerender(<App api={api} sync={{ ...sync, replicaVersion: 1 }} />);
       await reading.promise;
@@ -3644,7 +3689,9 @@ describe("App", () => {
     expect(view.state.doc.toString()).toBe(canonical);
     await act(async () => vi.advanceTimersByTime(2_000));
     expect(saveRequests).toHaveLength(1);
-    expect(screen.getByText("同期済み")).toBeVisible();
+    expect(document.querySelector(".save-state-current")).toHaveTextContent(
+      "同期済み",
+    );
   });
 
   test("loads a file into CodeMirror, autosaves transactions, and retains conflicts", async () => {
@@ -3730,7 +3777,9 @@ describe("App", () => {
       baseRevision: "revision-1",
       content: updatedMarkdown("# Updated"),
     });
-    expect(screen.getByText("同期済み")).toBeVisible();
+    expect(document.querySelector(".save-state-current")).toHaveTextContent(
+      "同期済み",
+    );
 
     act(() => {
       view.dispatch({
@@ -3759,7 +3808,9 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
     await settleEffects();
     expect(view.state.doc.toString()).toBe("server latest text");
-    expect(screen.getByText("同期済み")).toBeVisible();
+    expect(document.querySelector(".save-state-current")).toHaveTextContent(
+      "同期済み",
+    );
 
     fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
     await settleEffects();
@@ -3800,7 +3851,9 @@ describe("App", () => {
         content: updatedMarkdown("draft value"),
       }),
     );
-    expect(screen.getByText("下書き保存済み")).toBeVisible();
+    expect(document.querySelector(".save-state-current")).toHaveTextContent(
+      "保存待ち",
+    );
 
     fireEvent.blur(editor);
     fireEvent.keyDown(window, { key: "s", metaKey: true });
@@ -4088,7 +4141,9 @@ describe("App", () => {
         screen.getByRole("region", { name: "ローカル版" }).querySelector("pre")
           ?.textContent,
       ).toBe(latestLocal);
-      expect(document.querySelector(".save-state")?.textContent).toBe("競合");
+      expect(document.querySelector(".save-state-notice")).toHaveTextContent(
+        "競合",
+      );
       expect(resolveConflict).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByRole("button", { name: "サーバー版を使用" }));
@@ -4548,7 +4603,9 @@ describe("App", () => {
       },
     ]);
     expect(view.state.doc.toString()).toBe(canonical);
-    expect(screen.getByText("同期済み")).toBeVisible();
+    expect(document.querySelector(".save-state-current")).toHaveTextContent(
+      "同期済み",
+    );
   });
 
   test.each([
@@ -9361,7 +9418,9 @@ describe("App", () => {
     });
 
     expect(view.state.doc.toString()).toEqual(updatedMarkdown("value 2"));
-    expect(screen.getByText("同期済み")).toBeVisible();
+    expect(document.querySelector(".save-state-current")).toHaveTextContent(
+      "同期済み",
+    );
   });
 
   test("does not reuse redirected editor history when the old path is recreated", async () => {

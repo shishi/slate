@@ -813,6 +813,7 @@ export function App({
 }) {
   const [tree, setTree] = useState<VaultTreeResponse>({ entries: [] });
   const [scan, setScan] = useState<ScanStatusResponse | null>(null);
+  const saveDetailsRef = useRef<HTMLDetailsElement>(null);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [document, setDocument] = useState<OpenDocument | null>(null);
   const [workspace, setWorkspace] = useState(loadWorkspaceState);
@@ -1636,19 +1637,20 @@ export function App({
     [api],
   );
 
+  const autosaveEnabled = Boolean(
+    document &&
+      !document.readOnly &&
+      canEditText(document) &&
+      ownsDocument() &&
+      !fileLoading &&
+      !deletedRecoveryBusy &&
+      !historyBusy &&
+      Object.keys(recoveryBusy).length === 0,
+  );
   const autosave = useLogicalAutosave({
     value: document?.value ?? "",
     revision: document?.revision ?? "unavailable",
-    enabled: Boolean(
-      document &&
-        !document.readOnly &&
-        canEditText(document) &&
-        ownsDocument() &&
-        !fileLoading &&
-        !deletedRecoveryBusy &&
-        !historyBusy &&
-        Object.keys(recoveryBusy).length === 0,
-    ),
+    enabled: autosaveEnabled,
     path: document?.sessionId,
     queuedOperationId: document?.queuedOperationId,
     baselineValue: document?.baselineValue,
@@ -1677,6 +1679,29 @@ export function App({
     },
   });
 
+  const documentSaveState =
+    autosave.documentKey === (document?.sessionId ?? null)
+      ? {
+          status: autosave.status,
+          revision: autosave.revision,
+          queuedOperationId: autosave.snapshot().queuedOperationId,
+          pendingConfirmation: autosave.pendingConfirmation,
+        }
+      : {
+          status: !autosaveEnabled
+            ? ("disabled" as const)
+            : document?.value === (document?.baselineValue ?? document?.value)
+              ? ("synced" as const)
+              : ("pending" as const),
+          revision: document?.revision ?? "unavailable",
+          queuedOperationId: document?.queuedOperationId,
+          pendingConfirmation: Boolean(document?.queuedOperationId),
+        };
+  const queuedSaveFailed = sync?.state?.failedOperations?.some(
+    (operation) =>
+      operation.operationId === documentSaveState.queuedOperationId ||
+      operation.path === document?.path,
+  );
   const confirmedSave = sync?.state?.confirmedSave;
   const pendingTrash = sync?.state?.pendingTrash;
   const pendingCopy = sync?.state?.pendingCopy;
@@ -2287,6 +2312,23 @@ export function App({
     }
   }, [autosave.status, flushDocument, refreshScan]);
 
+  const persistDocumentDraft = useCallback(
+    async (snapshot: OpenDocument) => {
+      if (!sync) return;
+      draftRevisionRef.current += 1;
+      await sync.enqueueDraft({
+        path: snapshot.path,
+        revision: draftRevisionRef.current,
+        baseRevision: autosave.snapshot().revision,
+        content: snapshot.value,
+        authoredAt: snapshot.authoredAt,
+        frontmatterSource: snapshot.frontmatterSource,
+        updatedAt: Date.now(),
+      });
+    },
+    [autosave.snapshot, sync],
+  );
+
   const updateDocumentValue = useCallback(
     (
       value: string,
@@ -2332,20 +2374,6 @@ export function App({
       }
       if (timestampFrontmatterSource(value) !== undefined)
         frontmatterSource = undefined;
-      if (sync) {
-        draftRevisionRef.current += 1;
-        void sync
-          .enqueueDraft({
-            path: current.path,
-            revision: draftRevisionRef.current,
-            baseRevision: autosave.snapshot().revision,
-            content: value,
-            authoredAt,
-            frontmatterSource,
-            updatedAt: Date.now(),
-          })
-          .catch(() => undefined);
-      }
       const nextDocument = {
         ...current,
         value,
@@ -2353,6 +2381,7 @@ export function App({
         frontmatterSource,
         addExternalChangesToHistory,
       };
+      void persistDocumentDraft(nextDocument).catch(() => undefined);
       currentDocumentRef.current = nextDocument;
       setDocument((candidate) =>
         candidate?.sessionId === current.sessionId &&
@@ -2363,7 +2392,7 @@ export function App({
           : candidate,
       );
     },
-    [autosave.snapshot, sync],
+    [persistDocumentDraft],
   );
 
   useEffect(() => {
@@ -5276,6 +5305,12 @@ export function App({
       searchText: "split view source preview",
       disabled: !safePreviewAvailable || compactViewport,
     },
+    {
+      id: "save-status",
+      label: ja.app.saveStatus,
+      searchText: "save status 保存 状態 同期 下書き",
+      disabled: !document,
+    },
     ...tabCommands,
     {
       id: "toggle-explorer",
@@ -5502,6 +5537,13 @@ export function App({
       case "open-activity":
         closeSwitcher(false);
         setActivityOpen(true);
+        return;
+      case "save-status":
+        closeSwitcher(false);
+        if (saveDetailsRef.current) {
+          saveDetailsRef.current.open = true;
+          saveDetailsRef.current.querySelector("summary")?.focus();
+        }
         return;
       case "synchronize":
         closeSwitcher(false);
@@ -7042,54 +7084,43 @@ export function App({
                 ) : null}
               </fieldset>
             ) : null}
-            {sync?.draftStatus === "quota_error" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-error"
-              >
-                {ja.app.capacityError}
-              </output>
-            ) : sync?.draftStatus === "stale_path_error" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-error"
-              >
-                {ja.app.staleRecovery}
-              </output>
-            ) : sync?.draftStatus === "draft_error" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-error"
-              >
-                {ja.app.draftError}
-              </output>
-            ) : syncConflict ? (
-              <SaveState status="conflict" />
-            ) : sync?.draftStatus === "draft_saving" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-pending"
-              >
-                {ja.app.draftSaving}
-              </output>
-            ) : sync?.draftStatus === "draft_saved" &&
-              autosave.status === "pending" ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-pending"
-              >
-                {ja.app.draftSaved}
-              </output>
-            ) : autosave.status === "synced" && autosave.pendingConfirmation ? (
-              <output
-                aria-live="polite"
-                className="save-state save-state-pending"
-              >
-                {ja.app.localPending}
-              </output>
-            ) : (
-              <SaveState status={autosave.status} />
-            )}
+            <SaveState
+              key={document?.sessionId ?? "empty"}
+              status={syncConflict ? "conflict" : documentSaveState.status}
+              draftStatus={sync?.draftStatus}
+              pendingConfirmation={documentSaveState.pendingConfirmation}
+              confirmedRevision={documentSaveState.revision}
+              online={online}
+              queuedSaveFailed={queuedSaveFailed}
+              detailsRef={saveDetailsRef}
+              onRetry={() => {
+                setError(null);
+                void (async () => {
+                  try {
+                    const current = currentDocumentRef.current;
+                    if (
+                      !current ||
+                      current.readOnly ||
+                      !canEditDocumentRef.current()
+                    )
+                      return;
+                    if (
+                      sync?.draftStatus === "draft_error" ||
+                      sync?.draftStatus === "quota_error"
+                    )
+                      await persistDocumentDraft(current);
+                    await flushDocument();
+                    if (navigator.onLine) await sync?.synchronize?.();
+                  } catch {
+                    setError(ja.workspace.saveError);
+                  }
+                })();
+              }}
+              onResolveConflict={() => {
+                setConflictPanelClosed(false);
+                focusRegion(".conflict-resolution");
+              }}
+            />
             {documentEditable ? (
               <button
                 className="mobile-save-button"

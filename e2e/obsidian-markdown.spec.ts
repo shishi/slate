@@ -5,6 +5,7 @@ test("embeds a note section, PDF and media in Markdown and keeps them offline", 
   page,
   request,
   context,
+  baseURL,
 }) => {
   const uploaded = await request.post("/api/v1/operations/upload", {
     params: {
@@ -18,7 +19,7 @@ test("embeds a note section, PDF and media in Markdown and keeps them offline", 
   });
   expect(uploaded.ok()).toBe(true);
   const created = await request.post("/api/v1/operations/create-file", {
-    headers: { Origin: "http://127.0.0.1:8787" },
+    headers: { Origin: new URL(baseURL ?? "/", page.url()).origin },
     data: {
       path: "embedded.md",
       content:
@@ -43,7 +44,7 @@ test("embeds a note section, PDF and media in Markdown and keeps them offline", 
   );
   await expect(preview.locator("audio")).toHaveAttribute("controls", "");
   await expect(preview.locator("video")).toHaveAttribute("controls", "");
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
   await expect
     .poll(() =>
       page.evaluate(async () => {
@@ -100,7 +101,7 @@ test("renders Obsidian Markdown and follows a wiki heading link", async ({
 
   await page.getByRole("link", { name: "Open destination" }).click();
 
-  await expect(page.locator(".editor-toolbar strong")).toHaveText(
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
     "wiki-target.md",
   );
   await expect(
@@ -122,7 +123,7 @@ test("resizes an embedded image by dragging and persists the Markdown width", as
   const image = page.getByRole("img", { name: "Embedded image" });
   const handle = page.getByRole("separator", { name: "画像幅を変更" });
   await expect(image).toBeVisible();
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
   await handle.scrollIntoViewIfNeeded();
   const imageBounds = await image.boundingBox();
   const handleBounds = await handle.boundingBox();
@@ -161,7 +162,7 @@ test("resizes an embedded image by dragging and persists the Markdown width", as
   await expect(editor).toContainText(
     `![Embedded image|${expectedWidth}](image.png)`,
   );
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
 
   await page.reload();
   await expect(editor).toContainText(

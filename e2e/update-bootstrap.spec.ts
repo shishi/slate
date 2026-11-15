@@ -480,9 +480,9 @@ test("applies an update already activated by another tab while local edits canno
     const editor = editing.getByRole("textbox", { name: "本文エディター" });
     await context.setOffline(true);
     await editor.fill(content);
-    await expect(
-      editing.getByText("ローカル保留", { exact: true }),
-    ).toBeVisible();
+    await expect(editing.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await context.route("**/api/v1/**", (route) => route.abort());
     await context.setOffline(false);
     await writeFile(
@@ -577,7 +577,9 @@ test("keeps unsynchronized operations and both conflict versions through a real 
     const editor = page.getByRole("textbox", { name: "本文エディター" });
     await context.setOffline(true);
     await editor.fill(local);
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await writeFile(resolve("data/e2e-vault", path), server);
     await context.setOffline(false);
     const conflict = page.getByRole("region", { name: `同期競合: ${path}` });

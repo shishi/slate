@@ -174,6 +174,7 @@ export interface SyncTransport {
 }
 
 export type SyncState = {
+  failedOperations?: Array<{ operationId: string; path?: string }>;
   serverRequests?: Array<{
     operationId: string;
     kind: NonNullable<PendingOperationRecord["serverRequest"]>["kind"];
@@ -789,8 +790,20 @@ export class SyncEngine {
   }
 
   get state(): SyncState {
+    const failedOperations = [...this.#operationOutcomes.values()]
+      .filter(
+        ({ outcome }) =>
+          outcome.status === "retryable" &&
+          outcome.kind !== "network" &&
+          outcome.kind !== "deferred",
+      )
+      .map(({ operation }) => ({
+        operationId: operation.operationId,
+        path: operation.path,
+      }));
     return {
       ...this.#state,
+      ...(failedOperations.length ? { failedOperations } : {}),
       conflicts: this.#state.conflicts.map((conflict) => ({ ...conflict })),
     };
   }

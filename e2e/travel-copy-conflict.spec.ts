@@ -48,7 +48,7 @@ for (const delayed of [false, true]) {
       await page
         .getByRole("treeitem", { name: "seed.txt", exact: true })
         .press("Enter");
-      await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+      await expect(page.locator(".save-state-current")).toHaveText("同期済み");
 
       const count = delayed ? 175 : 2;
       for (let index = 0; index < count; index++) {

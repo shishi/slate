@@ -536,7 +536,21 @@ export const ja = {
       "移動前の編集を復旧用に保持しました。ファイルを開き直してください。",
     draftError: "下書き保存エラー",
     draftSaving: "下書き保存中",
-    draftSaved: "下書き保存済み",
+    saveStatus: "現在の文書の保存状態",
+    unsynced: "未同期",
+    serverSaveErrorHelp:
+      "端末の下書きは保持していますが、サーバーへの保存に失敗しました。接続やサーバーの状態を確認し、保存・同期を再試行してください。",
+    savedOnDevice: "この端末に保存済み・未同期",
+    unsyncedHelp:
+      "サーバーへの保存は未確認です。接続を確認して保存・同期を再試行してください。",
+    serverSavedHelp: "サーバーへの保存を確認済みです。",
+    saveFailureHelp:
+      "本文をコピーして控え、接続と端末の空き容量を確認して保存を再試行してください。",
+    staleRecoveryHelp:
+      "ファイルを開き直して、保持した編集内容の復旧先を選んでください。",
+    saveConflictHelp:
+      "競合解決を開き、保持した内容を確認して採用する版を選んでください。",
+    retrySave: "保存・同期を再試行",
     localPending: "ローカル保留",
     offline: "オフライン",
     command: "コマンド",

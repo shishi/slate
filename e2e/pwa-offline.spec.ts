@@ -35,7 +35,9 @@ test("recovers a genuinely blocked database upgrade after bounded retries withou
     await expect(editor).toHaveText("original before offline edit");
     await context.setOffline(true);
     await editor.fill(content);
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     holder = await context.newPage();
     await holder.route("**/activity?database-holder", (route) =>
       route.fulfill({
@@ -294,7 +296,7 @@ for (const delayed of [false, true]) {
       await expect
         .poll(() => readFile(first, "utf8"), { timeout: 15_000 })
         .toContain("Edited while the connection is unresponsive");
-      await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+      await expect(page.locator(".save-state-current")).toHaveText("同期済み");
     } finally {
       release.resolve();
       await context.setOffline(false);
@@ -989,13 +991,13 @@ for (const collision of [false, true]) {
       const editor = page.getByRole("textbox", { name: "本文エディター" });
       await expect(editor).toHaveAttribute("contenteditable", "true");
       await editor.fill("<p>first offline edit</p>");
-      await expect(
-        page.getByText("ローカル保留", { exact: true }),
-      ).toBeVisible();
+      await expect(page.locator(".save-state-current")).toHaveText(
+        "この端末に保存済み・未同期",
+      );
       await editor.fill(localContent);
-      await expect(
-        page.getByText("ローカル保留", { exact: true }),
-      ).toBeVisible();
+      await expect(page.locator(".save-state-current")).toHaveText(
+        "この端末に保存済み・未同期",
+      );
       await expect
         .poll(() =>
           page.evaluate(async () => {
@@ -1086,7 +1088,9 @@ for (const collision of [false, true]) {
             return response.ok() ? (await response.json()).content : null;
           })
           .toBe(localContent);
-        await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+        await expect(page.locator(".save-state-current")).toHaveText(
+          "同期済み",
+        );
       }
     } finally {
       await context.setOffline(false);
@@ -1132,7 +1136,9 @@ test("erases device Vault data offline and only replicates after explicit resume
     ).toHaveAttribute("aria-selected", "true");
     await context.setOffline(true);
     await editor.fill("<p>unsynced private content</p>");
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await page.getByLabel("添付ファイルを選択").setInputFiles({
       name: "erase-private.bin",
       mimeType: "application/octet-stream",
@@ -1530,10 +1536,12 @@ test("reloads offline, queues an edit, and synchronizes after reconnect", async 
   await page
     .getByRole("textbox", { name: "本文エディター" })
     .fill("offline literal edit\n全文と末尾も保持\n");
-  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText(
+    "この端末に保存済み・未同期",
+  );
 
   await context.setOffline(false);
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible({
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み", {
     timeout: 15_000,
   });
   await expect

@@ -39,6 +39,7 @@ export type LogicalAutosaveOptions = {
 };
 
 export type LogicalAutosave = {
+  documentKey: string | null;
   snapshot: () => {
     revision: string;
     baselineValue: string;
@@ -425,6 +426,8 @@ export function useLogicalAutosave({
   }, [clearTimers, drain, updateStatus]);
 
   return {
+    // State switches in an effect, so its owner can lag the input path.
+    documentKey: externalDocumentRef.current.path,
     snapshot: () => ({
       revision: revisionRef.current,
       baselineValue: baselineValueRef.current,

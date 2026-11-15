@@ -40,7 +40,9 @@ test("deletes the current file from the command palette with confirmation and Un
   await page
     .getByRole("treeitem", { name: "note.md", exact: true })
     .click({ modifiers: ["Control"] });
-  await expect(page.locator(".editor-toolbar strong")).toHaveText(path);
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
+    path,
+  );
   await expect(await chooseDelete()).toBeEnabled();
 
   const armTiming = async (action: "palette" | "submit") => {
@@ -188,7 +190,7 @@ test("quick-opens files and runs fixed workspace commands", async ({
   await expect(quickOpen).toBeVisible();
   await quickOpen.getByRole("combobox").fill("math mermaid");
   await quickOpen.getByRole("combobox").press("Enter");
-  await expect(page.locator(".editor-toolbar strong")).toHaveText(
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
     "math-mermaid.md",
   );
 

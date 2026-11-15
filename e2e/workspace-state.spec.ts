@@ -98,7 +98,9 @@ test("closes tab groups and toggles locks through the desktop tab menu", async (
   await page
     .getByRole("textbox", { name: "本文エディター" })
     .fill("draft survives closing");
-  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText(
+    "この端末に保存済み・未同期",
+  );
   const readSavedDraft = async () =>
     (await (await page.request.get("/api/v1/files?path=tabs-d.html")).json())
       .content;
@@ -516,9 +518,13 @@ test("persists tabs, pane widths, view mode, and recent file navigation", async 
   const recent = page.getByRole("combobox", { name: "開いているファイル" });
   await expect(recent).toBeVisible();
   await expect(recent.locator("option")).toHaveText(["preview.md", "note.md"]);
-  await expect(page.locator(".editor-toolbar strong")).toHaveText("preview.md");
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
+    "preview.md",
+  );
   await recent.selectOption({ label: "note.md" });
-  await expect(page.locator(".editor-toolbar strong")).toHaveText(/note\.md$/);
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
+    /note\.md$/,
+  );
   await expect(recent.locator("option:checked")).toHaveText("note.md");
   const modeGroup = page.getByRole("group", { name: "表示モード" });
   await modeGroup.getByRole("button", { name: "編集", exact: true }).click();

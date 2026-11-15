@@ -36,7 +36,9 @@ for (const restoreAsCopy of [false, true]) {
       .toBe(true);
     await page.context().setOffline(true);
     await editor.fill(local);
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     const trashed = await request.post("/api/v1/operations/trash", {
       data: {
         operationId: crypto.randomUUID(),
@@ -252,7 +254,9 @@ test("deleted edits can be discarded offline after confirmation without changing
     page.getByRole("tab", { name: otherPath, exact: true }),
   ).toHaveAttribute("aria-selected", "true");
   await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
-  await expect(page.locator(".editor-toolbar strong")).toHaveText(path);
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
+    path,
+  );
   await page.getByRole("button", { name: "編集", exact: true }).click();
   const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toHaveText(original);
@@ -264,7 +268,9 @@ test("deleted edits can be discarded offline after confirmation without changing
     .toBe(true);
   await page.context().setOffline(true);
   await editor.fill(local);
-  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText(
+    "この端末に保存済み・未同期",
+  );
   expect(
     (
       await request.post("/api/v1/operations/trash", {
@@ -487,9 +493,7 @@ test("independent device edits merge through newer typing and local Undo while o
     await expect
       .poll(async () => (await readReplica()).revision)
       .toBe(file.revision);
-    await expect(
-      page.getByRole("status").filter({ hasText: "同期済み" }),
-    ).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText("同期済み");
     await editor.press("ControlOrMeta+z");
     await expect(editor.locator(".cm-line")).toHaveText(
       mergedContent.split("\n"),
@@ -517,7 +521,9 @@ test("independent device edits merge through newer typing and local Undo while o
     await page.context().setOffline(true);
     await editor.press("ControlOrMeta+End");
     await page.keyboard.insertText(" offlineY");
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await page.context().setOffline(false);
     await expect
       .poll(
@@ -543,7 +549,9 @@ test("independent device edits merge through newer typing and local Undo while o
     await page.context().setOffline(true);
     await editor.press("ControlOrMeta+End");
     await page.keyboard.insertText(" reloadY");
-    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText(
+      "この端末に保存済み・未同期",
+    );
     await page.reload();
     await expect(editor.locator(".cm-line")).toHaveText(
       `${remote} reloadY`.split("\n"),

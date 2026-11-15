@@ -51,9 +51,9 @@ for (const collision of [false, true]) {
         .getByLabel("添付ファイルを選択")
         .setInputFiles({ name, mimeType: "image/png", buffer: localBytes });
       await expect(editor).toContainText(path);
-      await expect(
-        page.getByText("ローカル保留", { exact: true }),
-      ).toBeVisible();
+      await expect(page.locator(".save-state-current")).toHaveText(
+        "この端末に保存済み・未同期",
+      );
       await page.reload();
       await expect(editor).toContainText(path);
       expect(

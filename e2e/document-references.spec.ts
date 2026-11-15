@@ -246,7 +246,7 @@ test("switches document links and opens the related file", async ({ page }) => {
 
   await pane.getByRole("button", { name: "外向きリンク 1" }).click();
   await pane.getByRole("button", { name: "reference-target.md" }).click();
-  await expect(page.locator(".editor-toolbar strong")).toHaveText(
+  await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
     "reference-target.md",
   );
 });

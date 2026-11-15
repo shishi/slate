@@ -51,7 +51,7 @@ test("restores HTML プレビュー scrolling after switching tabs", async ({
   const element = await htmlFrame.elementHandle();
   const frame = await element?.contentFrame();
   if (!frame) throw new Error("HTML プレビュー frame was not available");
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
   const savedViewportHeight = await frame.evaluate(() => window.innerHeight);
   await frame.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await expect(page.getByRole("link", { name: "末尾の章" })).toHaveAttribute(
@@ -78,7 +78,7 @@ test("restores HTML プレビュー scrolling after switching tabs", async ({
   const restoredElement = await htmlFrame.elementHandle();
   const restoredFrame = await restoredElement?.contentFrame();
   if (!restoredFrame) throw new Error("restored HTML frame was not available");
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
   expect(await restoredFrame.evaluate(() => window.innerHeight)).toBe(
     savedViewportHeight,
   );

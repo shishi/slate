@@ -3784,3 +3784,29 @@ test.each(["md", "txt", "html"])(
     await engine.stop();
   },
 );
+
+test("publishes failed save identities until their operation succeeds", async () => {
+  let fail = true;
+  const { engine } = await createEngine({
+    remote: transport({
+      save: async () =>
+        fail
+          ? { status: "failed", kind: "server" }
+          : { status: "saved", revision: "server-2" },
+    }),
+  });
+  const operation = await engine.enqueue({
+    operationId: "failed-visible-save",
+    path: "note.md",
+    baseRevision: "server-1",
+    content: "retained edit",
+    confirmationRequired: true,
+  });
+  await engine.synchronizeOperation(operation.operationId);
+  expect(engine.state.failedOperations).toEqual([
+    { operationId: "failed-visible-save", path: "note.md" },
+  ]);
+  fail = false;
+  await engine.synchronizeOperation(operation.operationId);
+  expect(engine.state.failedOperations ?? []).toEqual([]);
+});

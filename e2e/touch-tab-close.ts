@@ -114,7 +114,9 @@ export async function exerciseTouchTabClose(
       await page.evaluate(() => Reflect.get(window, "slateFileTapDelay")),
       "file tap event delivery",
     ).toBeLessThanOrEqual(100);
-    await expect(page.locator(".editor-toolbar strong")).toHaveText(path(name));
+    await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
+      path(name),
+    );
     if (!(await editor.isVisible()))
       await tap(page.getByRole("button", { name: "編集", exact: true }));
     await expect(editor).toHaveAttribute("contenteditable", "true", {
@@ -159,9 +161,9 @@ export async function exerciseTouchTabClose(
       const start = await page.evaluate(() => Date.now());
       await appendText(suffix(name));
       await expect.poll(() => editor.innerText()).toBe(edited(name));
-      await expect(
-        page.getByText("ローカル保留", { exact: true }),
-      ).toBeVisible();
+      await expect(page.locator(".save-state-current")).toHaveText(
+        "この端末に保存済み・未同期",
+      );
       editTimes.set(name, {
         start,
         end: await page.evaluate(() => Date.now()),
@@ -336,10 +338,12 @@ export async function exerciseTouchTabClose(
       Reflect.set(window, "slateTouchRecovery", recovery);
       const observe = () => {
         if (recovery.uiReadyAt !== null) return;
-        const status = document.querySelector(".save-state");
+        const status = document.querySelector(".save-state-current");
         if (status?.textContent?.trim() !== "同期済み") return;
-        const style = getComputedStyle(status);
-        const rect = status.getBoundingClientRect();
+        const indicator = status.closest(".save-state");
+        if (!indicator) return;
+        const style = getComputedStyle(indicator);
+        const rect = indicator.getBoundingClientRect();
         if (
           style.visibility === "hidden" ||
           style.display === "none" ||
@@ -403,7 +407,7 @@ export async function exerciseTouchTabClose(
     });
     expect(recovery.error).toBeNull();
     expect(recovery.pendingCount).toBe(0);
-    await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText("同期済み");
     await Promise.all(
       names.map(async (name) => {
         const content = await readMain(name);

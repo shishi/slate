@@ -199,7 +199,7 @@ test("confirms estimated timestamp repair and keeps it after offline reload", as
       .click();
     const editor = page.getByRole("textbox", { name: "本文エディター" });
     await expect(editor).toContainText(`updated_at: ${modified}`);
-    await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+    await expect(page.locator(".save-state-current")).toHaveText("同期済み");
     const saved = await readFile(fixture, "utf8");
     expect(saved.startsWith("\ufeff---\r\n")).toBe(true);
     expect(saved).toContain("created_at: 2019-01-01T00:00:00.000Z\r\n");
@@ -271,7 +271,7 @@ test("edits Markdown properties through canonical save and reload", async ({
   );
   await expect(sourceEditor).toContainText("created_at:");
   await expect(sourceEditor).toContainText("updated_at:");
-  await expect(page.getByText("同期済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
 
   await page.reload();
   await page

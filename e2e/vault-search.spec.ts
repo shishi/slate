@@ -553,7 +553,9 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   await editor.fill(
     "---\ntitle: local metadata\ntags: [personal]\nstatus: draft\n---\n未同期だけの検索 👩‍💻",
   );
-  await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText(
+    "この端末に保存済み・未同期",
+  );
   await page.getByRole("button", { name: "全文検索", exact: true }).click();
   await search
     .getByRole("textbox", { name: "検索語", exact: true })

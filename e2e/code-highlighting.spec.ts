@@ -48,7 +48,9 @@ test("highlights code consistently after editing and loads unused languages offl
   await expect(
     preview.locator(".slate-code-token").filter({ hasText: /^let$/ }),
   ).toBeVisible();
-  await expect(page.getByText("下書き保存済み", { exact: true })).toBeVisible();
+  await expect(page.locator(".save-state-current")).toHaveText(
+    "この端末に保存済み・未同期",
+  );
   await page.reload();
   await expect(
     preview.locator(".slate-code-token").filter({ hasText: /^let$/ }),
