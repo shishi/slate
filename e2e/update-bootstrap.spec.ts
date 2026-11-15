@@ -921,12 +921,10 @@ test("reaches the deployed fix when an older update is already waiting before de
     await expect
       .poll(() => readFile(resolve("data/e2e-vault", path), "utf8"))
       .toBe(content);
-    await test
-      .info()
-      .attach("intermediate-worker-observations", {
-        body: JSON.stringify({ reopenCount, observed }, null, 2),
-        contentType: "application/json",
-      });
+    await test.info().attach("intermediate-worker-observations", {
+      body: JSON.stringify({ reopenCount, observed }, null, 2),
+      contentType: "application/json",
+    });
   } finally {
     await context.setOffline(false);
     await cp(candidateRoot as string, webRoot, { recursive: true });
