@@ -770,6 +770,169 @@ test("retains edits after update delivery fails and permits a retry", async ({
   }
 });
 
+test("reaches the deployed fix when an older update is already waiting before deployment", async ({
+  page,
+  context,
+}) => {
+  const oldRoot = process.env.SLATE_UPDATE_OLD_WEB_ROOT;
+  const candidateRoot = process.env.SLATE_UPDATE_NEW_WEB_ROOT;
+  test.skip(
+    !oldRoot || !candidateRoot,
+    "requires isolated old and candidate web artifacts",
+  );
+  const path = "update-bootstrap-intermediate.txt";
+  const content =
+    "pending through the intermediate worker\n中間版を挟んでも全文を保持\nlast pending line\n";
+  const oldModule = (
+    await readFile(resolve(oldRoot as string, "index.html"), "utf8")
+  ).match(/<script[^>]+src="([^"]+)"/)?.[1];
+  const candidateModule = (
+    await readFile(resolve(candidateRoot as string, "index.html"), "utf8")
+  ).match(/<script[^>]+src="([^"]+)"/)?.[1];
+  expect(oldModule).toBeTruthy();
+  expect(candidateModule).toBeTruthy();
+  expect(candidateModule).not.toBe(oldModule);
+  await writeFile(resolve("data/e2e-vault", path), "baseline\n");
+  const observed: unknown[] = [];
+  const observe = async (target: Page, stage: string) => {
+    const snapshot = await target.evaluate(async () => {
+      const registration = await navigator.serviceWorker.ready;
+      return {
+        modules: [...document.scripts]
+          .map((script) => new URL(script.src, location.href).pathname)
+          .filter((path) => path.startsWith("/assets/index-")),
+        controller: navigator.serviceWorker.controller
+          ? {
+              state: navigator.serviceWorker.controller.state,
+              scriptURL: navigator.serviceWorker.controller.scriptURL,
+            }
+          : null,
+        active: registration.active
+          ? {
+              state: registration.active.state,
+              scriptURL: registration.active.scriptURL,
+            }
+          : null,
+        waiting: registration.waiting
+          ? {
+              state: registration.waiting.state,
+              scriptURL: registration.waiting.scriptURL,
+            }
+          : null,
+        installing: registration.installing?.state ?? null,
+        updateText:
+          document.querySelector('[aria-label="アプリ更新"]')?.textContent ??
+          null,
+      };
+    });
+    observed.push({ stage, ...snapshot });
+    console.log(
+      "intermediate-worker-bootstrap",
+      JSON.stringify({ stage, ...snapshot }),
+    );
+    return snapshot;
+  };
+  try {
+    await cp(oldRoot as string, webRoot, { recursive: true });
+    await page.goto("/");
+    await page.waitForFunction(() =>
+      Boolean(navigator.serviceWorker.controller),
+    );
+    await openText(page, path);
+    await context.setOffline(true);
+    const editor = page.getByRole("textbox", { name: "本文エディター" });
+    await editor.fill(content);
+    await expect(page.getByText("ローカル保留", { exact: true })).toBeVisible();
+    await context.route("**/api/v1/**", (route) => route.abort());
+    await context.setOffline(false);
+    const oldWorker = await readFile(
+      resolve(oldRoot as string, "sw.js"),
+      "utf8",
+    );
+    await writeFile(
+      resolve(webRoot, "sw.js"),
+      `${oldWorker}\n// intermediate old update ${crypto.randomUUID()}\n`,
+    );
+    await waitForUpdate(page);
+    await expect(
+      page.getByRole("button", { name: "更新を適用", exact: true }),
+    ).toBeDisabled();
+    const initial = await observe(
+      page,
+      "old active A with old update B waiting",
+    );
+    expect(initial.modules).toContain(oldModule);
+    expect(initial.waiting?.state).toBe("installed");
+    await cp(candidateRoot as string, webRoot, { recursive: true });
+    const blank = await context.newPage();
+    await blank.bringToFront();
+    await page.bringToFront();
+    await observe(
+      page,
+      "candidate C deployed while old page still has waiting B",
+    );
+    await blank.close();
+    await page.close();
+    expect(context.pages()).toHaveLength(0);
+    let reopened = await context.newPage();
+    await reopened.goto("/");
+    await openText(reopened, path);
+    await expect(
+      reopened
+        .getByRole("textbox", { name: "本文エディター" })
+        .locator(".cm-line"),
+    ).toHaveText(content.split("\n"));
+    const first = await observe(reopened, "first close and reopen");
+    let reopenCount = 1;
+    if (!first.modules.includes(candidateModule as string)) {
+      expect(first.modules).toContain(oldModule);
+      await expect
+        .poll(
+          () =>
+            reopened.evaluate(async () =>
+              Boolean((await navigator.serviceWorker.ready).waiting),
+            ),
+          { timeout: 120_000 },
+        )
+        .toBe(true);
+      await expect(
+        reopened.getByRole("button", { name: "更新を適用", exact: true }),
+      ).toBeDisabled();
+      await observe(reopened, "intermediate old page with candidate C waiting");
+      await reopened.close();
+      expect(context.pages()).toHaveLength(0);
+      reopened = await context.newPage();
+      await reopened.goto("/");
+      await openText(reopened, path);
+      reopenCount += 1;
+    }
+    await expect(
+      reopened
+        .getByRole("textbox", { name: "本文エディター" })
+        .locator(".cm-line"),
+    ).toHaveText(content.split("\n"));
+    const final = await observe(reopened, "fixed candidate reached");
+    expect(final.modules).toContain(candidateModule);
+    expect(final.controller?.state).toBe("activated");
+    console.log("intermediate-worker-reopen-count", reopenCount);
+    await context.unroute("**/api/v1/**");
+    await context.setOffline(true);
+    await context.setOffline(false);
+    await expect
+      .poll(() => readFile(resolve("data/e2e-vault", path), "utf8"))
+      .toBe(content);
+    await test
+      .info()
+      .attach("intermediate-worker-observations", {
+        body: JSON.stringify({ reopenCount, observed }, null, 2),
+        contentType: "application/json",
+      });
+  } finally {
+    await context.setOffline(false);
+    await cp(candidateRoot as string, webRoot, { recursive: true });
+  }
+});
+
 for (const failedDraft of [false, true]) {
   test(`reaches a deployed fix from an already loaded old app${failedDraft ? " after copying an unsaved draft" : " with pending changes"}`, async ({
     page,
