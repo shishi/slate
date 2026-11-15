@@ -47,6 +47,122 @@ afterEach(async () => {
 });
 
 describe("DraftQueue", () => {
+  test("prepares the latest registered input without waiting for the writer gate", async () => {
+    const database = await openTestDatabase();
+    const gateRequested = Promise.withResolvers<void>();
+    const releaseGate = Promise.withResolvers<void>();
+    const queue = new DraftQueue({
+      database,
+      mutationGate: {
+        runExclusive: async (operation) => {
+          gateRequested.resolve();
+          await releaseGate.promise;
+          return operation();
+        },
+      },
+    });
+    const first = queue.enqueue(snapshot(1));
+    await gateRequested.promise;
+
+    const preparation = queue.prepareForReload().then(() => "prepared");
+    const latest = { ...snapshot(2), content: "latest literal before reload" };
+    const second = queue.enqueue(latest);
+    const result = await Promise.race([
+      preparation,
+      new Promise<"writer_blocked">((resolve) =>
+        setTimeout(() => resolve("writer_blocked"), 1_000),
+      ),
+    ]);
+    const claimBeforeWriter = await database.get(
+      "settings",
+      "mutationClaim:draft:note.md",
+    );
+    const draftBeforeWriter = await database.get("drafts", "note.md");
+    releaseGate.resolve();
+    await Promise.all([first, second, preparation]);
+
+    expect(result).toBe("prepared");
+    expect(claimBeforeWriter).toMatchObject({ value: { payload: latest } });
+    expect(draftBeforeWriter).toBeUndefined();
+  });
+
+  test("rejects an undurable path after another path saves successfully", async () => {
+    const database = await openTestDatabase();
+    await database.put("settings", {
+      key: "mutationClaimGeneration:note.md",
+      value: Number.MAX_SAFE_INTEGER,
+    });
+    const queue = new DraftQueue({ database });
+    await expect(queue.enqueue(snapshot(1))).rejects.toThrow(
+      "mutation_claim_generation_exhausted",
+    );
+    await queue.enqueue({ ...snapshot(2), path: "other.md" });
+
+    await expect(queue.prepareForReload()).rejects.toThrow(
+      "mutation_claim_generation_exhausted",
+    );
+    expect(await database.get("drafts", "other.md")).toMatchObject({
+      content: "revision 2",
+    });
+    expect(
+      await database.get("settings", "mutationClaim:draft:note.md"),
+    ).toBeUndefined();
+  });
+
+  test("retries only the latest failed input and retains it across failed preparation", async () => {
+    const database = await openTestDatabase();
+    await database.put("settings", {
+      key: "mutationClaimGeneration:note.md",
+      value: Number.MAX_SAFE_INTEGER,
+    });
+    const queue = new DraftQueue({ database });
+    await expect(queue.enqueue(snapshot(1))).rejects.toThrow(
+      "mutation_claim_generation_exhausted",
+    );
+    const latest = {
+      ...snapshot(2),
+      authoredAt: "2026-11-15T00:00:00Z",
+      baseRevision: "base-revision",
+      frontmatterSource: "---\ntitle: Latest\n---\n",
+      content: "latest failed literal",
+    };
+    await expect(queue.enqueue(latest)).rejects.toThrow(
+      "mutation_claim_generation_exhausted",
+    );
+    await expect(queue.prepareForReload()).rejects.toThrow(
+      "mutation_claim_generation_exhausted",
+    );
+    await database.put("settings", {
+      key: "mutationClaimGeneration:note.md",
+      value: 0,
+    });
+
+    await expect(queue.prepareForReload()).resolves.toBeUndefined();
+    expect(
+      await database.get("settings", "mutationClaim:draft:note.md"),
+    ).toMatchObject({ value: { generation: 1, payload: latest } });
+  });
+
+  test("accepts a later durable input that supersedes a failed input at the same path", async () => {
+    const database = await openTestDatabase();
+    await database.put("settings", {
+      key: "mutationClaimGeneration:note.md",
+      value: Number.MAX_SAFE_INTEGER,
+    });
+    const queue = new DraftQueue({ database });
+    await expect(queue.enqueue(snapshot(1))).rejects.toThrow(
+      "mutation_claim_generation_exhausted",
+    );
+    await database.put("settings", {
+      key: "mutationClaimGeneration:note.md",
+      value: 0,
+    });
+    await queue.enqueue(snapshot(2));
+
+    await expect(queue.prepareForReload()).resolves.toBeUndefined();
+    expect(await database.get("drafts", "note.md")).toEqual(snapshot(2));
+  });
+
   test.each([
     [
       "operationId",
@@ -583,6 +699,7 @@ describe("DraftQueue", () => {
       }),
     ).rejects.toThrow("stale_mutation_path");
 
+    await expect(queue.prepareForReload()).resolves.toBeUndefined();
     expect(await database.get("drafts", "note.md")).toBeUndefined();
     expect(statuses).toEqual(["draft_saving", "stale_path_error"]);
     expect(
@@ -810,6 +927,7 @@ describe("DraftQueue", () => {
       "transaction_failed",
     );
     await expect(queue.flush()).rejects.toThrow("transaction_failed");
+    await expect(queue.prepareForReload()).resolves.toBeUndefined();
 
     expect(statuses).toEqual(["draft_saving", "draft_error"]);
     expect(await database.get("drafts", "note.md")).toBeUndefined();

@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import {
   type CopySnapshotEntry,
   DIRECTORY_CONTENT_REVISION_PREFIX,
@@ -113,6 +114,9 @@ export type SyncServices = {
   draftStatus: DraftStatus | null;
   enqueueDraft: (snapshot: DraftSnapshot) => Promise<void>;
   flushDrafts: () => Promise<void>;
+  prepareForReload: () => Promise<void>;
+  updating: boolean;
+  registerReloadCheck: (check: () => string | null) => () => void;
   synchronize: () => Promise<void>;
   withForegroundDownload: <T>(operation: () => Promise<T>) => Promise<T>;
   synchronizing: boolean;
@@ -5007,10 +5011,14 @@ export function createOfflineApi(
 export function UpdateBanner({
   updateAvailable,
   hasPendingWork,
+  applying = false,
+  error,
   onApply,
 }: {
   updateAvailable: boolean;
   hasPendingWork: boolean;
+  applying?: boolean;
+  error?: string | null;
   onApply: () => void;
 }) {
   if (!updateAvailable) return null;
@@ -5023,8 +5031,10 @@ export function UpdateBanner({
       <div>
         <p>{ja.sync.updateAvailable}</p>
         {hasPendingWork ? <p>{ja.sync.updatePending}</p> : null}
+        {applying ? <p>{ja.sync.updateApplying}</p> : null}
+        {error ? <p role="alert">{error}</p> : null}
       </div>
-      <button disabled={hasPendingWork} onClick={onApply} type="button">
+      <button disabled={applying} onClick={onApply} type="button">
         {ja.sync.applyUpdate}
       </button>
     </aside>
@@ -5196,6 +5206,13 @@ export function SyncProvider({
     StaleMutationRecovery[]
   >([]);
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateBusy = useRef(false);
+  const activatedUpdate = useRef(false);
+  const reloadChecks = useRef(new Set<() => string | null>());
+  const cancelUpdate = useRef<() => void>(() => {});
+  useEffect(() => () => cancelUpdate.current(), []);
   const [registration, setRegistration] =
     useState<ServiceWorkerRegistration | null>(null);
   const [initializationError, setInitializationError] = useState<
@@ -5597,6 +5614,14 @@ export function SyncProvider({
             ? queue.enqueue(snapshot)
             : Promise.reject(new Error("sync_stopped")),
         flushDrafts: () => queue.flush(),
+        prepareForReload: () => queue.prepareForReload(),
+        updating: false,
+        registerReloadCheck: (check) => {
+          reloadChecks.current.add(check);
+          return () => {
+            reloadChecks.current.delete(check);
+          };
+        },
         readRetainedUploadFiles: (operationId) =>
           engine.readRetainedUploadFiles(operationId),
         readStorageOverview: () => engine.getStorageOverview(),
@@ -5827,8 +5852,23 @@ export function SyncProvider({
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
     let active = true;
+    const serviceWorker = navigator.serviceWorker;
+    let previousController = serviceWorker.controller;
+    const observeController = () => {
+      const controller = serviceWorker.controller;
+      if (
+        previousController &&
+        controller &&
+        controller !== previousController
+      ) {
+        activatedUpdate.current = true;
+        setUpdateAvailable(true);
+      }
+      previousController = controller;
+    };
+    serviceWorker.addEventListener("controllerchange", observeController);
     let cleanup: (() => void) | undefined;
-    void navigator.serviceWorker
+    void serviceWorker
       .register("/sw.js")
       .then((next) => {
         if (!active) return;
@@ -5890,6 +5930,7 @@ export function SyncProvider({
       });
     return () => {
       active = false;
+      serviceWorker.removeEventListener("controllerchange", observeController);
       cleanup?.();
     };
   }, []);
@@ -5903,6 +5944,7 @@ export function SyncProvider({
       draftStatus,
       staleRecoveries,
       synchronizing,
+      updating: applyingUpdate,
     };
   }, [
     services,
@@ -5911,6 +5953,7 @@ export function SyncProvider({
     draftStatus,
     staleRecoveries,
     synchronizing,
+    applyingUpdate,
   ]);
   const hasPendingWork = Boolean(
     value &&
@@ -5922,15 +5965,86 @@ export function SyncProvider({
         value.draftStatus === "quota_error" ||
         value.staleRecoveries.length > 0),
   );
-  const applyUpdate = () => {
+  const applyUpdate = async () => {
+    if (updateBusy.current || !services) return;
+    cancelUpdate.current();
+    let cancelled = false;
+    cancelUpdate.current = () => {
+      cancelled = true;
+    };
+    updateBusy.current = true;
+    flushSync(() => {
+      setApplyingUpdate(true);
+      setUpdateError(null);
+    });
+    const fail = (message: string) => {
+      if (cancelled) return;
+      cancelUpdate.current();
+      updateBusy.current = false;
+      setApplyingUpdate(false);
+      setUpdateError(message);
+    };
+    const prepare = async () => {
+      try {
+        for (const check of reloadChecks.current) {
+          const reason = check();
+          if (reason) {
+            fail(reason);
+            return false;
+          }
+        }
+        await services.prepareForReload();
+      } catch {
+        fail(ja.sync.updateSaveFailed);
+        return false;
+      }
+      return !cancelled;
+    };
+    const reload = () => {
+      if (cancelled) return;
+      try {
+        globalThis.location.reload();
+      } catch {
+        fail(ja.sync.updateFailed);
+      }
+    };
+    if (!(await prepare())) return;
+    if (activatedUpdate.current) {
+      reload();
+      return;
+    }
     const worker = registration?.waiting;
-    if (!worker) return;
-    navigator.serviceWorker.addEventListener(
-      "controllerchange",
-      () => globalThis.location.reload(),
-      { once: true },
-    );
-    worker.postMessage({ type: "SKIP_WAITING" });
+    if (!worker) {
+      fail(ja.sync.updateUnavailable);
+      return;
+    }
+    const changed = async () => {
+      clearActivation();
+      activatedUpdate.current = true;
+      if (await prepare()) reload();
+    };
+    const stateChanged = () => {
+      if (worker.state === "redundant") fail(ja.sync.updateFailed);
+    };
+    const timer = window.setTimeout(() => fail(ja.sync.updateFailed), 30_000);
+    const clearActivation = () => {
+      window.clearTimeout(timer);
+      navigator.serviceWorker.removeEventListener("controllerchange", changed);
+      worker.removeEventListener("statechange", stateChanged);
+    };
+    cancelUpdate.current = () => {
+      cancelled = true;
+      clearActivation();
+    };
+    navigator.serviceWorker.addEventListener("controllerchange", changed, {
+      once: true,
+    });
+    worker.addEventListener("statechange", stateChanged);
+    try {
+      worker.postMessage({ type: "SKIP_WAITING" });
+    } catch {
+      fail(ja.sync.updateFailed);
+    }
   };
 
   if (erasureState) {
@@ -5983,11 +6097,15 @@ export function SyncProvider({
   return (
     <SyncContext.Provider value={value}>
       <UpdateBanner
+        applying={applyingUpdate}
+        error={updateError}
         hasPendingWork={hasPendingWork}
-        onApply={applyUpdate}
+        onApply={() => void applyUpdate()}
         updateAvailable={updateAvailable}
       />
-      {children}
+      <div inert={applyingUpdate || undefined} style={{ display: "contents" }}>
+        {children}
+      </div>
     </SyncContext.Provider>
   );
 }

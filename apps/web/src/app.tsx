@@ -795,6 +795,7 @@ export function App({
             | "recoverStaleMutation"
             | "readStorageOverview"
             | "readRetainedUploadFiles"
+            | "registerReloadCheck"
             | "eraseLocalData"
             | "resolveConflict"
             | "restoreDeletedConflict"
@@ -803,6 +804,7 @@ export function App({
             | "state"
             | "synchronize"
             | "synchronizing"
+            | "updating"
             | "replicaVersion"
             | "withForegroundDownload"
           >
@@ -1051,6 +1053,7 @@ export function App({
         (textSizeLimitsKnown || !current.largeFileWarning)) ||
         current.path === confirmedLargeTextPath));
   const canEditDocument = () =>
+    !sync?.updating &&
     canEditText(currentDocumentRef.current) &&
     (!protectionAvailable ||
       Boolean(
@@ -1062,6 +1065,7 @@ export function App({
   ownsDocumentRef.current = ownsDocument;
   canEditDocumentRef.current = canEditDocument;
   const documentEditable =
+    !sync?.updating &&
     !deletedRecoveryBusy &&
     canEditText(document) &&
     (!protectionAvailable ||
@@ -1077,6 +1081,14 @@ export function App({
   const switcherTriggerRef = useRef<HTMLElement | null>(null);
   const shortcutHelpTriggerRef = useRef<HTMLElement | null>(null);
   const attachmentBusyRef = useRef(0);
+  const registerReloadCheck = sync?.registerReloadCheck;
+  useEffect(
+    () =>
+      registerReloadCheck?.(() =>
+        attachmentBusyRef.current > 0 ? ja.sync.updateAttachmentBusy : null,
+      ),
+    [registerReloadCheck],
+  );
   const fileMutationBusyRef = useRef(0);
   const operationSubmittingRef = useRef(false);
   const copyReservationsRef = useRef(new Set<string>());
@@ -5611,6 +5623,7 @@ export function App({
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
+      if (sync?.updating) return;
       if (
         event.key === "?" &&
         !event.ctrlKey &&
@@ -5679,6 +5692,7 @@ export function App({
     api.search,
     openShortcutHelp,
     toggleSourcePreview,
+    sync?.updating,
   ]);
   const listTrashItems = useCallback(() => api.listTrash(), [api]);
   const restoreTrashItem = useCallback(
