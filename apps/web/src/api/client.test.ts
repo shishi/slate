@@ -9,6 +9,103 @@ afterEach(() => {
 });
 
 describe("browserApi", () => {
+  test("keeps offline handling when connectivity is lost during a move preview", async () => {
+    vi.useFakeTimers();
+    const connection = { onLine: true };
+    vi.stubGlobal("navigator", connection);
+    vi.stubGlobal(
+      "fetch",
+      (_input: unknown, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          );
+        }),
+    );
+    const reading = browserApi
+      .previewMove({
+        actor: "user",
+        client: "slate-web",
+        sourcePath: "travel/_evidence",
+        destinationPath: "travel/_documents",
+      })
+      .catch((error) => error);
+    connection.onLine = false;
+    await vi.runAllTimersAsync();
+    expect(await reading).toMatchObject({ name: "NetworkError" });
+  });
+
+  test.each([false, true])(
+    "reports a stalled move preview as a timeout rather than a disconnection (batch: %s)",
+    async (batch) => {
+      vi.useFakeTimers();
+      vi.stubGlobal(
+        "fetch",
+        (_input: unknown, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(init.signal?.reason),
+            );
+          }),
+      );
+      const move = {
+        sourcePath: "travel/_evidence",
+        destinationPath: "travel/_documents",
+      };
+      const audit = { actor: "user", client: "slate-web" };
+      const reading = (
+        batch
+          ? browserApi.previewMoveEntries({ ...audit, moves: [move] })
+          : browserApi.previewMove({ ...audit, ...move })
+      ).catch((error) => error);
+      await vi.runAllTimersAsync();
+      expect(await reading).toMatchObject({ name: "RequestTimeoutError" });
+    },
+  );
+
+  test.each([false, true])(
+    "keeps a slow online move preview authoritative (batch: %s)",
+    async (batch) => {
+      vi.useFakeTimers();
+      const response = Promise.withResolvers<Response>();
+      vi.stubGlobal("fetch", (_input: unknown, init?: RequestInit) => {
+        init?.signal?.addEventListener("abort", () =>
+          response.reject(init.signal?.reason),
+        );
+        return response.promise;
+      });
+      const move = {
+        sourcePath: "travel/_evidence",
+        destinationPath: "travel/_documents",
+      };
+      const audit = { actor: "user", client: "slate-web" };
+      const reading = (
+        batch
+          ? browserApi.previewMoveEntries({ ...audit, moves: [move] })
+          : browserApi.previewMove({ ...audit, ...move })
+      ).then(
+        (value) => ({ value }),
+        (error) => ({ error }),
+      );
+      await vi.advanceTimersByTimeAsync(2_500);
+      response.resolve(
+        new Response(
+          JSON.stringify({
+            confirmationId: "server-preview",
+            expiresAt: "2026-11-15T07:00:00Z",
+            ...move,
+            files: [],
+            totalOccurrences: 0,
+          }),
+          { status: 200 },
+        ),
+      );
+      await expect(reading).resolves.toMatchObject({
+        value: { confirmationId: "server-preview" },
+      });
+    },
+  );
+
   test("lets background tree transfers complete after the foreground deadline", async () => {
     vi.useFakeTimers();
     const response = Promise.withResolvers<Response>();
@@ -54,19 +151,8 @@ describe("browserApi", () => {
       () => browserApi.updateSettings?.({ assetDirectory: "_assets" }),
     ],
     ["property write", () => browserApi.setPropertyType?.("status", "text")],
-    [
-      "move preview",
-      () =>
-        browserApi.previewMove({
-          actor: "user",
-          client: "slate-web",
-          sourcePath: "note.md",
-          destinationPath: "renamed.md",
-          baseRevision: "cached-1",
-        }),
-    ],
   ] as const)(
-    "ends a stalled %s read with a network error",
+    "ends a stalled %s read with a timeout",
     async (_name, read) => {
       vi.stubGlobal(
         "fetch",
@@ -77,7 +163,9 @@ describe("browserApi", () => {
             );
           }),
       );
-      await expect(read()).rejects.toMatchObject({ name: "NetworkError" });
+      await expect(read()).rejects.toMatchObject({
+        name: "RequestTimeoutError",
+      });
     },
     2_000,
   );

@@ -1042,66 +1042,79 @@ async function directorySnapshotRevision(
         withFileTypes: true,
       });
       children.sort((left, right) => left.name.localeCompare(right.name));
-      for (const child of children) {
-        const path = prefix ? `${prefix}/${child.name}` : child.name;
-        const absolutePath = join(stableDirectory.path, child.name);
-        const status = await lstat(absolutePath);
-        if (status.isSymbolicLink()) {
-          if (allowSymlinks) {
-            const entry = await readSymlinkEntry(absolutePath);
-            if (entry.dev !== status.dev || entry.ino !== status.ino)
-              throw new AtomicPathChangedError();
-            entries.push([path, "symlink", entry.revision]);
-            continue;
-          }
-          if (!allowUnsupported) throw new VaultError("symlink_unsupported");
-          const target = await readlink(absolutePath);
-          const current = await lstat(absolutePath);
-          if (
-            !current.isSymbolicLink() ||
-            current.dev !== status.dev ||
-            current.ino !== status.ino
-          ) {
-            throw new AtomicPathChangedError();
-          }
-          entries.push([
-            path,
-            "symlink",
-            JSON.stringify([target, status.dev, status.ino]),
-          ]);
-          unsupported = true;
-          continue;
-        }
-        if (status.isDirectory()) {
-          entries.push([path, "directory"]);
-          await visit(absolutePath, path);
-          continue;
-        }
-        if (!status.isFile()) {
-          if (!allowUnsupported) throw new CopyEntryError();
-          entries.push([
-            path,
-            "unsupported",
-            JSON.stringify([
-              status.dev,
-              status.ino,
-              status.mode,
-              status.rdev,
-              status.size,
-            ]),
-          ]);
-          unsupported = true;
-          continue;
-        }
-        const handle = await open(
-          absolutePath,
-          constants.O_RDONLY | constants.O_NOFOLLOW,
+      for (let offset = 0; offset < children.length; offset += 16) {
+        const results = await Promise.allSettled(
+          children
+            .slice(offset, offset + 16)
+            .map(async (child): Promise<(typeof entries)[number]> => {
+              const path = prefix ? `${prefix}/${child.name}` : child.name;
+              const absolutePath = join(stableDirectory.path, child.name);
+              const status = await lstat(absolutePath);
+              if (status.isSymbolicLink()) {
+                if (allowSymlinks) {
+                  const entry = await readSymlinkEntry(absolutePath);
+                  if (entry.dev !== status.dev || entry.ino !== status.ino)
+                    throw new AtomicPathChangedError();
+                  return [path, "symlink", entry.revision];
+                }
+                if (!allowUnsupported)
+                  throw new VaultError("symlink_unsupported");
+                const target = await readlink(absolutePath);
+                const current = await lstat(absolutePath);
+                if (
+                  !current.isSymbolicLink() ||
+                  current.dev !== status.dev ||
+                  current.ino !== status.ino
+                ) {
+                  throw new AtomicPathChangedError();
+                }
+                unsupported = true;
+                return [
+                  path,
+                  "symlink",
+                  JSON.stringify([target, status.dev, status.ino]),
+                ];
+              }
+              if (status.isDirectory()) {
+                return [path, "directory"];
+              }
+              if (!status.isFile()) {
+                if (!allowUnsupported) throw new CopyEntryError();
+                unsupported = true;
+                return [
+                  path,
+                  "unsupported",
+                  JSON.stringify([
+                    status.dev,
+                    status.ino,
+                    status.mode,
+                    status.rdev,
+                    status.size,
+                  ]),
+                ];
+              }
+              const handle = await open(
+                absolutePath,
+                constants.O_RDONLY | constants.O_NOFOLLOW,
+              );
+              try {
+                const revision = await hashOpenFile(handle);
+                return [path, "file", revision];
+              } finally {
+                await handle.close();
+              }
+            }),
         );
-        try {
-          const revision = await hashOpenFile(handle);
-          entries.push([path, "file", revision]);
-        } finally {
-          await handle.close();
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+          const entry = result.value;
+          entries.push(entry);
+          if (entry[1] === "directory") {
+            await visit(
+              join(stableDirectory.path, basename(entry[0])),
+              entry[0],
+            );
+          }
         }
       }
       if (!(await directoryStillMatches(directory, stableDirectory.identity))) {

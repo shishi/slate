@@ -60,6 +60,15 @@ export class NetworkError extends Error {
   }
 }
 
+export class RequestTimeoutError extends NetworkError {
+  constructor(original?: unknown) {
+    super(new TypeError("request_timed_out", { cause: original }));
+    this.name = "RequestTimeoutError";
+  }
+}
+
+const movePreviewTimeoutMs = 30_000;
+
 export class PendingMutationError extends NetworkError {
   constructor(readonly operationId: string) {
     super(new TypeError("operation_confirmation_pending"));
@@ -113,6 +122,11 @@ async function foregroundRequest<T>(
   try {
     return await read({ ...sameOrigin, signal: requestSignal });
   } catch (error) {
+    if (
+      controller.signal.aborted &&
+      (typeof navigator === "undefined" || navigator.onLine !== false)
+    )
+      throw new RequestTimeoutError(error);
     if (requestSignal.aborted)
       throw new NetworkError(
         new TypeError("request_timed_out", { cause: error }),
@@ -382,11 +396,13 @@ export const browserApi: BrowserApi = {
       signal,
     ),
   previewMove: async (request) =>
-    foregroundRequest(async (options) =>
-      unwrap(
-        await postApiV1OperationsMovePreview(request, options, networkFetch),
-        200,
-      ),
+    foregroundRequest(
+      async (options) =>
+        unwrap(
+          await postApiV1OperationsMovePreview(request, options, networkFetch),
+          200,
+        ),
+      movePreviewTimeoutMs,
     ),
   moveEntries: async (request, signal) =>
     foregroundRequest(
@@ -399,15 +415,17 @@ export const browserApi: BrowserApi = {
       signal,
     ),
   previewMoveEntries: async (request) =>
-    foregroundRequest(async (options) =>
-      unwrap(
-        await postApiV1OperationsMoveBatchPreview(
-          request,
-          options,
-          networkFetch,
+    foregroundRequest(
+      async (options) =>
+        unwrap(
+          await postApiV1OperationsMoveBatchPreview(
+            request,
+            options,
+            networkFetch,
+          ),
+          200,
         ),
-        200,
-      ),
+      movePreviewTimeoutMs,
     ),
   duplicateEntry: async (request, signal) =>
     unwrap(

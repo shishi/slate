@@ -36,7 +36,12 @@ import {
   searchVault,
   VaultSearchIndex,
 } from "../../../../shared/vault-search";
-import { ApiError, NetworkError, PendingMutationError } from "../api/client";
+import {
+  ApiError,
+  NetworkError,
+  PendingMutationError,
+  RequestTimeoutError,
+} from "../api/client";
 import type {
   BatchDuplicateRequest,
   CreateFileRequest,
@@ -3493,7 +3498,11 @@ export function createOfflineApi(
       try {
         return await remote.previewMove(request);
       } catch (error) {
-        if (!(error instanceof NetworkError)) throw error;
+        if (
+          !(error instanceof NetworkError) ||
+          error instanceof RequestTimeoutError
+        )
+          throw error;
         await engine.recoverMoveDrafts([request]);
         return offlineMoves.preview(
           request.actor,
@@ -3508,7 +3517,11 @@ export function createOfflineApi(
       try {
         return await remote.previewMoveEntries(request);
       } catch (error) {
-        if (!(error instanceof NetworkError)) throw error;
+        if (
+          !(error instanceof NetworkError) ||
+          error instanceof RequestTimeoutError
+        )
+          throw error;
         await engine.recoverMoveDrafts(request.moves);
         return offlineMoves.preview(
           request.actor,

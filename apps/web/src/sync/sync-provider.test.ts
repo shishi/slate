@@ -8,7 +8,12 @@ import {
   encodeEditableText,
 } from "../../../../shared/text-codec";
 import { mergeText } from "../../../../shared/text-merge";
-import { ApiError, browserApi, NetworkError } from "../api/client";
+import {
+  ApiError,
+  browserApi,
+  NetworkError,
+  RequestTimeoutError,
+} from "../api/client";
 import type { BrowserApi } from "../app";
 import {
   readMutationClaim,
@@ -12380,3 +12385,74 @@ test("keeps the server's incomplete frontmatter source when accepting a text con
   });
   await engine.stop();
 });
+
+test.each([false, true])(
+  "does not turn an online preview timeout into an offline move (batch: %s)",
+  async (batch) => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    await database.put("replica", {
+      path: "travel",
+      kind: "metadata",
+      entryType: "directory",
+      revision: "directory",
+      size: 0,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    await database.put("replica", {
+      path: "travel/_evidence",
+      kind: "metadata",
+      entryType: "directory",
+      revision: "directory",
+      size: 0,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    const timeout = new RequestTimeoutError();
+    const remote = {
+      previewMove: async () => {
+        throw timeout;
+      },
+      previewMoveEntries: async () => {
+        throw timeout;
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const audit = { actor: "user", client: "slate-web" };
+    const move = {
+      sourcePath: "travel/_evidence",
+      destinationPath: "travel/_documents",
+    };
+    try {
+      await expect(
+        batch
+          ? api.previewMoveEntries({ ...audit, moves: [move] })
+          : api.previewMove({ ...audit, ...move }),
+      ).rejects.toBe(timeout);
+      expect(await database.getAll("moveIntents")).toEqual([]);
+      expect(await database.get("replica", "travel/_evidence")).toMatchObject({
+        synced: true,
+      });
+      expect(
+        await database.get("replica", "travel/_documents"),
+      ).toBeUndefined();
+    } finally {
+      await engine.stop();
+    }
+  },
+);
