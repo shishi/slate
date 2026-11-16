@@ -52,6 +52,12 @@ TypeScript と Bun のワークスペースです。サーバーは Hono、画�
 - Main と HTML 実行用の Run は異なる Origin で動かします。接続設定は開発ガイドと運用ガイドに記載しています。
 - API はルート定義から OpenAPI と Orval のクライアントを生成します。API の変更には生成成果物の更新も含めます。[技術構成の ADR](docs/ADR/20260828-000002-use-bun-hono-react-and-openapi.md)を参照してください。
 
+## 変更の完了条件
+
+ユーザーがサービス更新を明示的に除外した場合を除き、Slate の変更依頼には稼働サービスの更新を含みます。
+ソースの修正・検証・コミットだけで完了にせず、変更を稼働元へ反映してサービスを更新し、稼働版で今回の変更を確認します。
+更新は[運用ガイド](docs/server-operations.md#作業ツリーから起動するサーバーの更新)と配備先の管理手順に従います。
+
 ## 開発と検証の入口
 
 開発・検証は Nix の devShell と Bun を使います。依存の固定値は `flake.lock` と `bun.lock`、コマンドは `package.json`、CI の実行対象は [.github/workflows/ci.yml](.github/workflows/ci.yml) が正本です。
