@@ -133,6 +133,37 @@ describe("browserApi", () => {
     });
   });
 
+  test("returns the server's full-text results when a Vault search takes several seconds", async () => {
+    vi.useFakeTimers();
+    const response = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", (_input: unknown, init?: RequestInit) => {
+      init?.signal?.addEventListener("abort", () =>
+        response.reject(init.signal?.reason),
+      );
+      return response.promise;
+    });
+    const result = {
+      scope: "vault",
+      results: [
+        {
+          path: "readme.md",
+          score: 2,
+          snippet: "A note in the Vault.",
+          highlightStart: 2,
+          highlightEnd: 6,
+        },
+      ],
+      unavailablePaths: [],
+    };
+    const reading = browserApi.search?.("note").then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await vi.advanceTimersByTimeAsync(8_000);
+    response.resolve(Response.json(result));
+    await expect(reading).resolves.toEqual({ value: result });
+  });
+
   test.each([
     ["tree", () => browserApi.getTree()],
     ["file", () => browserApi.readFile("note.md")],
@@ -151,24 +182,23 @@ describe("browserApi", () => {
       () => browserApi.updateSettings?.({ assetDirectory: "_assets" }),
     ],
     ["property write", () => browserApi.setPropertyType?.("status", "text")],
-  ] as const)(
-    "ends a stalled %s read with a timeout",
-    async (_name, read) => {
-      vi.stubGlobal(
-        "fetch",
-        (_input: unknown, init?: RequestInit) =>
-          new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () =>
-              reject(init.signal?.reason),
-            );
-          }),
-      );
-      await expect(read()).rejects.toMatchObject({
-        name: "RequestTimeoutError",
-      });
-    },
-    2_000,
-  );
+  ] as const)("ends a stalled %s read with a timeout", async (name, read) => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      (_input: unknown, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          );
+        }),
+    );
+    const timedOut = expect(read()).rejects.toMatchObject({
+      name: "RequestTimeoutError",
+    });
+    await vi.advanceTimersByTimeAsync(name === "search" ? 31_000 : 2_000);
+    await timedOut;
+  });
 
   test("uploads attachment bytes as an octet-stream with audit query fields", async () => {
     const request = vi.fn().mockResolvedValue(

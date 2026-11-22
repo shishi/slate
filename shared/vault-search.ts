@@ -110,6 +110,7 @@ const segmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
 const normalized = (value: string) => value.normalize("NFKC").toLowerCase();
 const markdownParser = unified().use(remarkParse).use(remarkGfm);
 const MAX_STRUCTURED_SEARCH_BYTES = 10 * 1024 * 1024;
+const MAX_CACHED_SEARCH_BYTES = 16 * 1024 * 1024;
 
 type FieldKind =
   | "filename"
@@ -390,17 +391,29 @@ export class VaultSearchIndex {
     query: string,
     options: SearchOptions = {},
   ) {
+    const activePaths = new Set(
+      documents
+        .filter((document) => matchesSearchPath(document.path, options.path))
+        .map((document) => document.path),
+    );
+    // Evicting files in this scan would discard fields before they can be reused.
+    const inactivePaths = [...this.cache.keys()]
+      .filter((path) => !activePaths.has(path))
+      .values();
     return searchDocuments(documents, query, options, (document) => {
       const cached = this.cache.get(document.path);
-      this.cache.delete(document.path);
-      if (cached) this.bytes -= cached.bytes;
-      const parsed =
-        cached &&
-        cached.content === document.content &&
-        cached.updatedAt === document.updatedAt
-          ? cached.parsed
-          : documentFields(document);
-      // Bound retained UTF-16 text, including normalized fields, to 16 MiB.
+      if (cached) {
+        this.cache.delete(document.path);
+        if (
+          cached.content === document.content &&
+          cached.updatedAt === document.updatedAt
+        ) {
+          this.cache.set(document.path, cached);
+          return cached.parsed;
+        }
+        this.bytes -= cached.bytes;
+      }
+      const parsed = documentFields(document);
       const bytes =
         2 *
         (document.path.length +
@@ -409,22 +422,20 @@ export class VaultSearchIndex {
             (size, field) => size + field.value.length + field.text.length,
             0,
           ));
-      const limit = 16 * 1024 * 1024;
-      if (bytes <= limit) {
-        while (this.bytes + bytes > limit) {
-          const oldest = this.cache.entries().next().value;
-          if (!oldest) break;
-          this.cache.delete(oldest[0]);
-          this.bytes -= oldest[1].bytes;
-        }
-        this.cache.set(document.path, {
-          content: document.content,
-          updatedAt: document.updatedAt,
-          parsed,
-          bytes,
-        });
-        this.bytes += bytes;
+      if (bytes > MAX_CACHED_SEARCH_BYTES) return parsed;
+      while (this.bytes + bytes > MAX_CACHED_SEARCH_BYTES) {
+        const path = inactivePaths.next().value;
+        if (path === undefined) return parsed;
+        this.bytes -= this.cache.get(path)?.bytes ?? 0;
+        this.cache.delete(path);
       }
+      this.cache.set(document.path, {
+        content: document.content,
+        updatedAt: document.updatedAt,
+        parsed,
+        bytes,
+      });
+      this.bytes += bytes;
       return parsed;
     });
   }

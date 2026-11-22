@@ -68,6 +68,7 @@ export class RequestTimeoutError extends NetworkError {
 }
 
 const movePreviewTimeoutMs = 30_000;
+const vaultSearchTimeoutMs = 30_000;
 
 export class PendingMutationError extends NetworkError {
   constructor(readonly operationId: string) {
@@ -203,15 +204,17 @@ export const browserApi: BrowserApi = {
     }
   },
   search: async (query, options) =>
-    foregroundRequest(async (requestOptions) =>
-      unwrap(
-        await getApiV1Search(
-          { query, ...options },
-          requestOptions,
-          networkFetch,
+    foregroundRequest(
+      async (requestOptions) =>
+        unwrap(
+          await getApiV1Search(
+            { query, ...options },
+            requestOptions,
+            networkFetch,
+          ),
+          200,
         ),
-        200,
-      ),
+      vaultSearchTimeoutMs,
     ),
   previewTimestampRepair: async (request) =>
     foregroundRequest(async (options) =>
