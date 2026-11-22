@@ -105,6 +105,46 @@ describe("Ledger", () => {
     });
   });
 
+  test("indexes pending operations in an existing ledger without requiring a migration", async () => {
+    await withLedger(async (ledger, databasePath) => {
+      ledger.recordPending(pending);
+      ledger.close();
+      const previouslyInstalled = new Database(databasePath);
+      try {
+        previouslyInstalled.exec(
+          "DROP INDEX IF EXISTS operations_pending_by_creation",
+        );
+      } finally {
+        previouslyInstalled.close();
+      }
+
+      expect(Ledger.needsMigration(databasePath)).toBe(false);
+      const reopened = Ledger.open(databasePath);
+      const database = new Database(databasePath, { readonly: true });
+      try {
+        expect(Ledger.needsMigration(databasePath)).toBe(false);
+        expect(reopened.listPending()).toEqual([
+          expect.objectContaining({ operationId: pending.operationId }),
+        ]);
+        expect(
+          database
+            .query<{ detail: string }, []>(
+              "EXPLAIN QUERY PLAN SELECT * FROM operations WHERE state = 'pending' ORDER BY created_at, operation_id",
+            )
+            .all()
+            .map(({ detail }) => detail),
+        ).toContainEqual(
+          expect.stringMatching(
+            /USING (?:COVERING )?INDEX operations_pending_by_creation\b/,
+          ),
+        );
+      } finally {
+        database.close();
+        reopened.close();
+      }
+    });
+  });
+
   test("keeps a request fingerprint when recovery replaces pending payload", async () => {
     await withLedger(async (ledger) => {
       ledger.recordPending(pending);

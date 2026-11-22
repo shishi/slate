@@ -321,6 +321,11 @@ export class Ledger {
             database.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION}`);
           })
           .immediate();
+      // A performance-only index can also be installed in current-version ledgers.
+      database.exec(
+        `CREATE INDEX IF NOT EXISTS operations_pending_by_creation
+         ON operations(created_at, operation_id) WHERE state = 'pending'`,
+      );
       return new Ledger(database, onClose);
     } catch (error) {
       database.close(false);
