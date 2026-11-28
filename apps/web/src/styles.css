@@ -1438,7 +1438,7 @@ select {
 
 .source-editor .cm-gutters {
   border-right-color: transparent;
-  background: transparent;
+  background: var(--background);
   color: var(--muted);
 }
 
