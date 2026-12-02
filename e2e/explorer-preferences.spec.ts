@@ -1,6 +1,7 @@
 import { mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
+import { touchAndHold } from "./touch-long-press";
 
 for (const width of [1280, 390]) {
   test(`scrolls to root files and indicates synchronization at ${width}px`, async ({
@@ -222,17 +223,7 @@ test.describe("touch Explorer", () => {
         expect(response.ok()).toBe(true);
       }
       await page.goto("/");
-      const explorer = page.getByRole("button", {
-        name: "ファイル一覧を開く",
-        exact: true,
-      });
-      await expect(explorer).toBeVisible();
-      if (
-        !(
-          await page.locator(".explorer-panel").getAttribute("class")
-        )?.includes("drawer-open")
-      )
-        await explorer.tap();
+      await openExplorerDrawer(page);
       const file = page.getByRole("treeitem", {
         name: itemName,
         exact: true,
@@ -242,38 +233,100 @@ test.describe("touch Explorer", () => {
       const bounds = await label.boundingBox();
       if (!bounds) throw new Error("Explorer entry is not visible");
       if (atBottom) expect(bounds.y + bounds.height).toBeGreaterThan(724);
-      const input = await page.context().newCDPSession(page);
-      let touching = false;
-      try {
-        await input.send("Input.dispatchTouchEvent", {
-          type: "touchStart",
-          touchPoints: [
-            { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
-          ],
-        });
-        touching = true;
-        const menu = page.getByRole("menu", { name: `${itemName} の操作` });
-        await expect(menu).toBeVisible();
-        await input.send("Input.dispatchTouchEvent", {
-          type: "touchEnd",
-          touchPoints: [],
-        });
-        touching = false;
-        await expect(menu).toBeVisible();
-        await menu
-          .getByRole("menuitem", { name: "名前変更・移動", exact: true })
-          .tap({ timeout: 2000 });
-        await expect(
-          page.getByRole("dialog", { name: "名前変更・移動", exact: true }),
-        ).toBeVisible();
-      } finally {
-        if (touching)
-          await input.send("Input.dispatchTouchEvent", {
-            type: "touchCancel",
-            touchPoints: [],
-          });
-        await input.detach();
-      }
+      const menu = page.getByRole("menu", { name: `${itemName} の操作` });
+      await touchAndHold(
+        page,
+        { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+        () => expect(menu).toBeVisible(),
+      );
+      await expect(menu).toBeVisible();
+      await menu
+        .getByRole("menuitem", { name: "名前変更・移動", exact: true })
+        .tap({ timeout: 2000 });
+      await expect(
+        page.getByRole("dialog", { name: "名前変更・移動", exact: true }),
+      ).toBeVisible();
     });
   }
+
+  test("opens Vault actions from a long press on empty Explorer space", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(
+      browserName !== "chromium",
+      "Native touch start/end requires the Chromium input protocol",
+    );
+    await page.goto("/");
+    await openExplorerDrawer(page);
+    const explorer = page.locator("section.file-tree");
+    await explorer.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    const tree = await explorer.getByRole("tree").boundingBox();
+    if (!tree) throw new Error("Explorer is not visible");
+    const blank = { x: tree.x + tree.width / 2, y: tree.y + tree.height - 20 };
+    expect(
+      await page.evaluate(
+        ({ x, y }) => document.elementFromPoint(x, y)?.getAttribute("role"),
+        blank,
+      ),
+    ).toBe("tree");
+    const menu = page.getByRole("menu", { name: "ファイル一覧 の操作" });
+    await touchAndHold(page, blank, () => expect(menu).toBeVisible());
+    await expect(menu).toBeVisible();
+    const chooser = page.waitForEvent("filechooser");
+    await menu
+      .getByRole("menuitem", { name: "ファイルをアップロード", exact: true })
+      .tap({ timeout: 2000 });
+    expect((await chooser).isMultiple()).toBe(true);
+  });
 });
+
+test.describe("touch workspace tabs on mobile tablets", () => {
+  test.use({ hasTouch: true, viewport: { width: 1024, height: 768 } });
+
+  test("opens tab actions from a long press on an inactive tab", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(
+      browserName !== "chromium",
+      "Native touch start/end requires the Chromium input protocol",
+    );
+    await page.goto("/");
+    for (const name of ["note.md", "attachment.md"]) {
+      await page.getByRole("treeitem", { name, exact: true }).tap();
+      await expect(
+        page.getByRole("tab", { name, exact: true }),
+      ).toHaveAttribute("aria-selected", "true");
+    }
+    const tab = page.getByRole("tab", { name: "note.md", exact: true });
+    const bounds = await tab.boundingBox();
+    if (!bounds) throw new Error("Tab is not visible");
+    const menu = page.getByRole("menu", { name: "note.md のタブ操作" });
+    await touchAndHold(
+      page,
+      { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+      () => expect(menu).toBeVisible(),
+    );
+    await expect(menu).toBeVisible();
+    await expect(tab).toHaveAttribute("aria-selected", "false");
+    await menu.getByRole("menuitem", { name: "閉じる", exact: true }).tap();
+    await expect(tab).toHaveCount(0);
+  });
+});
+
+async function openExplorerDrawer(page: Page): Promise<void> {
+  const explorer = page.getByRole("button", {
+    name: "ファイル一覧を開く",
+    exact: true,
+  });
+  await expect(explorer).toBeVisible();
+  if (
+    !(await page.locator(".explorer-panel").getAttribute("class"))?.includes(
+      "drawer-open",
+    )
+  )
+    await explorer.tap();
+}

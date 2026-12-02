@@ -1869,6 +1869,20 @@ select {
   outline-offset: -1px;
 }
 
+/* A long press opens Slate's menu, not text selection or the iOS callout. */
+.file-tree > [role="tree"],
+.workspace-tab > [role="tab"] {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Blank space below the last entry opens the Vault menu even when the entries
+   fill the Explorer. 44px is Apple's minimum touch target. */
+.file-tree > [role="tree"] {
+  padding-block-end: 44px;
+}
+
 .tree-entry-chevron {
   inline-size: 0.75rem;
   flex: 0 0 0.75rem;

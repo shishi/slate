@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ja } from "../../ui/ja";
+import { useTouchLongPress } from "../../ui/use-touch-long-press";
 import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { EntryActions } from "./entry-actions";
 
@@ -74,8 +75,6 @@ type ExplorerPreferences = {
 };
 
 const EXPLORER_PREFERENCES_KEY = "slate.explorer.preferences.v1";
-const LONG_PRESS_DELAY_MS = 550;
-const LONG_PRESS_MOVE_LIMIT_PX = 10;
 
 function loadPreferences(defaultShowHidden: boolean): ExplorerPreferences {
   try {
@@ -345,6 +344,7 @@ export function FileTree({
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const explorerRef = useRef<HTMLElement>(null);
+  const treeRef = useRef<HTMLDivElement>(null);
   const sortRef = useRef<HTMLSelectElement>(null);
   const knownDirectoryPathsRef = useRef(
     new Set(
@@ -353,12 +353,7 @@ export function FileTree({
         .map((entry) => entry.path),
     ),
   );
-  const longPressRef = useRef<{
-    timer: ReturnType<typeof setTimeout>;
-    x: number;
-    y: number;
-  } | null>(null);
-  const suppressClickPathRef = useRef<string | null>(null);
+  const touchLongPress = useTouchLongPress();
   const pendingOpenSelectionRef = useRef<{
     path: string;
     selectedPaths: Set<string>;
@@ -652,12 +647,6 @@ export function FileTree({
       selectionAnchorRef.current = null;
     }
   }, [visiblePaths]);
-  useEffect(
-    () => () => {
-      if (longPressRef.current) clearTimeout(longPressRef.current.timer);
-    },
-    [],
-  );
   useEffect(() => {
     const selectionChanged = previousSelectedPathRef.current !== selectedPath;
     previousSelectedPathRef.current = selectedPath;
@@ -715,7 +704,6 @@ export function FileTree({
   };
 
   const dismissContextMenu = () => {
-    suppressClickPathRef.current = null;
     setContextMenu(null);
   };
 
@@ -759,11 +747,6 @@ export function FileTree({
       .sort((left, right) =>
         left.path.localeCompare(right.path, "ja", { numeric: true }),
       );
-  };
-
-  const cancelLongPress = () => {
-    if (longPressRef.current) clearTimeout(longPressRef.current.timer);
-    longPressRef.current = null;
   };
 
   const clearDragState = () => {
@@ -934,6 +917,21 @@ export function FileTree({
         setActivePath(pendingOpen.activePath);
       });
     };
+    const openEntryMenu = (origin: HTMLElement, x: number, y: number) => {
+      setActivePath(entry.path);
+      const menuEntries = contextSelection(entry);
+      openContextMenu(
+        entry,
+        menuEntries.length > 1
+          ? ja.explorer.selectedItems(menuEntries.length)
+          : accessibleLabel,
+        origin,
+        x,
+        y,
+        menuEntries,
+      );
+    };
+    const entryLongPress = touchLongPress(openEntryMenu);
 
     return (
       <div
@@ -952,11 +950,6 @@ export function FileTree({
         key={entry.path}
         onClick={(event) => {
           event.stopPropagation();
-          if (suppressClickPathRef.current === entry.path) {
-            event.preventDefault();
-            suppressClickPathRef.current = null;
-            return;
-          }
           selectFromClick(event);
         }}
         onFocus={(event) => {
@@ -1000,66 +993,16 @@ export function FileTree({
         onDrop={(event) => {
           dropInDirectory(event, isDirectory ? entry.path : (parent ?? ""));
         }}
-        onPointerCancel={cancelLongPress}
+        {...entryLongPress}
         onPointerDown={(event) => {
-          if (event.pointerType !== "touch") return;
-          event.stopPropagation();
-          cancelLongPress();
-          const origin = event.currentTarget;
-          const startX = event.clientX;
-          const startY = event.clientY;
-          longPressRef.current = {
-            x: startX,
-            y: startY,
-            timer: setTimeout(() => {
-              longPressRef.current = null;
-              suppressClickPathRef.current = entry.path;
-              setActivePath(entry.path);
-              const menuEntries = contextSelection(entry);
-              openContextMenu(
-                entry,
-                menuEntries.length > 1
-                  ? ja.explorer.selectedItems(menuEntries.length)
-                  : accessibleLabel,
-                origin,
-                startX,
-                startY,
-                menuEntries,
-              );
-            }, LONG_PRESS_DELAY_MS),
-          };
-        }}
-        onPointerMove={(event) => {
-          const pending = longPressRef.current;
-          if (!pending || event.pointerType !== "touch") return;
-          if (
-            Math.hypot(event.clientX - pending.x, event.clientY - pending.y) >
-            LONG_PRESS_MOVE_LIMIT_PX
-          ) {
-            cancelLongPress();
-          }
-        }}
-        onPointerUp={cancelLongPress}
-        onTouchEnd={(event) => {
-          if (suppressClickPathRef.current !== entry.path) return;
-          event.preventDefault();
-          suppressClickPathRef.current = null;
+          // Rows nest inside folder rows; only the pressed row opens a menu.
+          if (event.pointerType === "touch") event.stopPropagation();
+          entryLongPress.onPointerDown?.(event);
         }}
         onContextMenu={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          setActivePath(entry.path);
-          const menuEntries = contextSelection(entry);
-          openContextMenu(
-            entry,
-            menuEntries.length > 1
-              ? ja.explorer.selectedItems(menuEntries.length)
-              : accessibleLabel,
-            event.currentTarget,
-            event.clientX,
-            event.clientY,
-            menuEntries,
-          );
+          openEntryMenu(event.currentTarget, event.clientX, event.clientY);
         }}
         onKeyDown={(event) => {
           event.stopPropagation();
@@ -1199,21 +1142,25 @@ export function FileTree({
     );
   };
 
+  const isBlankSpace = (event: React.SyntheticEvent<HTMLElement>) =>
+    event.target === event.currentTarget || event.target === treeRef.current;
+  const openBlankMenu = (origin: HTMLElement, x: number, y: number) =>
+    openContextMenu(null, ja.explorer.files, origin, x, y);
+  const blankLongPress = touchLongPress(openBlankMenu);
+
   return (
     <section
       aria-label={ja.explorer.files}
       className="file-tree"
       data-drop-target={dropTargetPath === "" ? "true" : undefined}
       onContextMenu={(event) => {
-        if (event.target !== event.currentTarget) return;
+        if (!isBlankSpace(event)) return;
         event.preventDefault();
-        openContextMenu(
-          null,
-          ja.explorer.files,
-          event.currentTarget,
-          event.clientX,
-          event.clientY,
-        );
+        openBlankMenu(event.currentTarget, event.clientX, event.clientY);
+      }}
+      {...blankLongPress}
+      onPointerDown={(event) => {
+        if (isBlankSpace(event)) blankLongPress.onPointerDown?.(event);
       }}
       onDragOver={(event) => {
         if (event.target !== event.currentTarget) return;
@@ -1355,20 +1302,7 @@ export function FileTree({
           if (event.target !== event.currentTarget) return;
           dropInDirectory(event, "");
         }}
-        onContextMenu={(event) => {
-          if (event.target !== event.currentTarget) return;
-          event.preventDefault();
-          event.stopPropagation();
-          const origin = explorerRef.current;
-          if (!origin) return;
-          openContextMenu(
-            null,
-            ja.explorer.files,
-            origin,
-            event.clientX,
-            event.clientY,
-          );
-        }}
+        ref={treeRef}
         role="tree"
       >
         {nodes.map(renderNode)}

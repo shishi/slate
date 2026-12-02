@@ -174,6 +174,7 @@ import type {
 import { operationId } from "./ui/browser-crypto";
 import { Icon } from "./ui/icon";
 import { ja } from "./ui/ja";
+import { useTouchLongPress } from "./ui/use-touch-long-press";
 
 export type BrowserApi = {
   readLinkMetadata?: (
@@ -1099,6 +1100,7 @@ export function App({
     position: { x: number; y: number };
   } | null>(null);
   const tabMenuTriggerRef = useRef<HTMLElement | null>(null);
+  const touchLongPress = useTouchLongPress();
   const tabMenuButtonRef = useRef<HTMLButtonElement>(null);
   const closingTabsRef = useRef(false);
   const [closingTabs, setClosingTabs] = useState(false);
@@ -6860,6 +6862,9 @@ export function App({
                       <button
                         aria-selected={workspace.activePath === tab.path}
                         draggable
+                        {...touchLongPress((origin, x, y) =>
+                          openTabMenu(tab.path, origin, x, y),
+                        )}
                         onClick={() => void openFile(tab.path)}
                         onContextMenu={(event) => {
                           event.preventDefault();
