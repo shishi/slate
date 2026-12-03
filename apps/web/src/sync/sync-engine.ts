@@ -1641,14 +1641,10 @@ export class SyncEngine {
         if (!signal.aborted) throw error;
       });
     this.#synchronizing = running;
-    void running.then(
-      () => {
-        if (this.#synchronizing === running) this.#synchronizing = null;
-      },
-      () => {
-        if (this.#synchronizing === running) this.#synchronizing = null;
-      },
-    );
+    const clearSynchronizing = () => {
+      if (this.#synchronizing === running) this.#synchronizing = null;
+    };
+    void running.then(clearSynchronizing, clearSynchronizing);
     return running;
   }
 

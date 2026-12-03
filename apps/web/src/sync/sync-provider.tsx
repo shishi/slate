@@ -2507,6 +2507,42 @@ export function createOfflineApi(
       if (referenceIndexCache === caching) referenceIndexCache = null;
     }
   };
+  async function finishConfirmedMove(
+    { intent, result }: { intent: MoveIntentRecord; result: OperationResult },
+    signal: AbortSignal | undefined,
+  ): Promise<OperationResult> {
+    const completing = (async () => {
+      await refreshUpdatedLinkCaches(
+        remote,
+        database,
+        vault,
+        result,
+        signal,
+        mutationGate,
+        intent.operationId,
+      );
+      signal?.throwIfAborted();
+      await mutationGate.runExclusive(() =>
+        completeMoveIntent(database, intent, result),
+      );
+      onCacheUpdated?.();
+      return result;
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const completed = await Promise.race([
+      completing.catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 500);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    return (
+      completed ?? {
+        ...result,
+        warnings: [...result.warnings, "replica_refresh_pending"],
+      }
+    );
+  }
+
   const reconcileMutationIntents = async (): Promise<void> => {
     const signal = getRecoverySignal();
     await reconcileMoveIntents(remote, database, vault, mutationGate, signal);
@@ -4737,36 +4773,7 @@ export function createOfflineApi(
         await completeMoveIntent(database, intent, result, true);
         return { intent, result };
       });
-      const completing = (async () => {
-        await refreshUpdatedLinkCaches(
-          remote,
-          database,
-          vault,
-          confirmed.result,
-          signal,
-          mutationGate,
-          confirmed.intent.operationId,
-        );
-        signal?.throwIfAborted();
-        await mutationGate.runExclusive(() =>
-          completeMoveIntent(database, confirmed.intent, confirmed.result),
-        );
-        onCacheUpdated?.();
-        return confirmed.result;
-      })();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const completed = await Promise.race([
-        completing.catch(() => undefined),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), 500);
-        }),
-      ]).finally(() => clearTimeout(timer));
-      return (
-        completed ?? {
-          ...confirmed.result,
-          warnings: [...confirmed.result.warnings, "replica_refresh_pending"],
-        }
-      );
+      return finishConfirmedMove(confirmed, signal);
     },
     moveEntries: async (request) => {
       const signal = getRecoverySignal();
@@ -4826,36 +4833,7 @@ export function createOfflineApi(
         await completeMoveIntent(database, intent, result, true);
         return { intent, result };
       });
-      const completing = (async () => {
-        await refreshUpdatedLinkCaches(
-          remote,
-          database,
-          vault,
-          confirmed.result,
-          signal,
-          mutationGate,
-          confirmed.intent.operationId,
-        );
-        signal?.throwIfAborted();
-        await mutationGate.runExclusive(() =>
-          completeMoveIntent(database, confirmed.intent, confirmed.result),
-        );
-        onCacheUpdated?.();
-        return confirmed.result;
-      })();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const completed = await Promise.race([
-        completing.catch(() => undefined),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), 500);
-        }),
-      ]).finally(() => clearTimeout(timer));
-      return (
-        completed ?? {
-          ...confirmed.result,
-          warnings: [...confirmed.result.warnings, "replica_refresh_pending"],
-        }
-      );
+      return finishConfirmedMove(confirmed, signal);
     },
     undoOperation: async (request, contentPath) => {
       const signal = getRecoverySignal();

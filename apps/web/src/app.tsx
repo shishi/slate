@@ -1367,6 +1367,18 @@ export function App({
     return refresh;
   }, [api]);
 
+  function rescanVault() {
+    setScanError(null);
+    void refreshScan().catch((error) => {
+      recordScanFailure(error, "rescan");
+      setScanError(
+        error instanceof NetworkError
+          ? ja.app.scanUnconfirmed
+          : ja.app.scanFailed,
+      );
+    });
+  }
+
   const loadDocumentReferences = useCallback(
     async (path: string): Promise<void> => {
       const request = referencesRequestRef.current + 1;
@@ -5942,6 +5954,12 @@ export function App({
     />
   ) : null;
 
+  const linkImpact =
+    operation?.kind === "move"
+      ? movePreview
+      : operation?.kind === "batch_move"
+        ? batchMovePreview
+        : null;
   const vaultSyncStatus = vaultSyncBusy
     ? ja.sync.syncing
     : sync?.state?.status === "partial"
@@ -7762,17 +7780,7 @@ export function App({
                 assets={scan?.orphanAssets ?? []}
                 refreshing={scanRefreshing}
                 refreshingPath={orphanRefreshPath}
-                onRefresh={() => {
-                  setScanError(null);
-                  void refreshScan().catch((error) => {
-                    recordScanFailure(error, "rescan");
-                    setScanError(
-                      error instanceof NetworkError
-                        ? ja.app.scanUnconfirmed
-                        : ja.app.scanFailed,
-                    );
-                  });
-                }}
+                onRefresh={rescanVault}
                 onOpen={(path) => {
                   setTocOpen(false);
                   void openFile(path);
@@ -7896,17 +7904,7 @@ export function App({
                   ) : undefined
                 }
                 refreshing={scanRefreshing}
-                onRefresh={() => {
-                  setScanError(null);
-                  void refreshScan().catch((error) => {
-                    recordScanFailure(error, "rescan");
-                    setScanError(
-                      error instanceof NetworkError
-                        ? ja.app.scanUnconfirmed
-                        : ja.app.scanFailed,
-                    );
-                  });
-                }}
+                onRefresh={rescanVault}
                 onOpenIssue={async (issue) => {
                   if (!(await openFile(issue.path))) return;
                   if (issue.code === "missing_timestamp")
@@ -7989,35 +7987,11 @@ export function App({
                 />
               </label>
             )}
-            {operation.kind === "move" && movePreview ? (
+            {linkImpact ? (
               <section aria-label={ja.app.linkImpact} className="move-impact">
-                <p>{ja.app.updateLinks(movePreview.totalOccurrences)}</p>
+                <p>{ja.app.updateLinks(linkImpact.totalOccurrences)}</p>
                 <ul>
-                  {movePreview.files.map((file) => (
-                    <li key={file.path}>
-                      <strong>{file.path}</strong>
-                      <ul>
-                        {file.rewrites.map((rewrite) => (
-                          <li
-                            key={`${rewrite.kind}:${rewrite.oldTarget}:${rewrite.newTarget}`}
-                          >
-                            {rewrite.oldTarget} → {rewrite.newTarget}
-                            {rewrite.occurrences > 1
-                              ? ja.app.linkOccurrences(rewrite.occurrences)
-                              : null}
-                          </li>
-                        ))}
-                      </ul>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            ) : null}
-            {operation.kind === "batch_move" && batchMovePreview ? (
-              <section aria-label={ja.app.linkImpact} className="move-impact">
-                <p>{ja.app.updateLinks(batchMovePreview.totalOccurrences)}</p>
-                <ul>
-                  {batchMovePreview.files.map((file) => (
+                  {linkImpact.files.map((file) => (
                     <li key={file.path}>
                       <strong>{file.path}</strong>
                       <ul>

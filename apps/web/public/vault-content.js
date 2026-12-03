@@ -191,16 +191,15 @@ async function cachedVaultContent(path, request) {
         status: 416,
         headers: { ...headers, "Content-Range": `bytes */${bytes.length}` },
       });
+    const lastByte = Math.min(end, bytes.length - 1);
     return new Response(
-      request.method === "HEAD"
-        ? null
-        : bytes.slice(start, Math.min(end + 1, bytes.length)),
+      request.method === "HEAD" ? null : bytes.slice(start, lastByte + 1),
       {
         status: 206,
         headers: {
           ...headers,
-          "Content-Length": String(Math.min(end, bytes.length - 1) - start + 1),
-          "Content-Range": `bytes ${start}-${Math.min(end, bytes.length - 1)}/${bytes.length}`,
+          "Content-Length": String(lastByte - start + 1),
+          "Content-Range": `bytes ${start}-${lastByte}/${bytes.length}`,
         },
       },
     );

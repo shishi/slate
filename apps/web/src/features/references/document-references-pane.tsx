@@ -160,21 +160,16 @@ export function DocumentReferencesPane({
               : ja.references.incomplete}
         </p>
       ) : null}
-      {references && links.length > 0 && view === "outgoing" ? (
+      {links.length > 0 && view !== "broken" ? (
         <ResolvedReferences
           links={links}
           onOpen={onOpen}
-          pathFor={(link) => link.targetPath}
+          pathFor={(link) =>
+            view === "outgoing" ? link.targetPath : link.sourcePath
+          }
         />
       ) : null}
-      {references && links.length > 0 && view === "backlinks" ? (
-        <ResolvedReferences
-          links={links}
-          onOpen={onOpen}
-          pathFor={(link) => link.sourcePath}
-        />
-      ) : null}
-      {references && links.length > 0 && view === "broken" ? (
+      {links.length > 0 && view === "broken" ? (
         <ul className="document-reference-list document-reference-list-broken">
           {links.map((link) => (
             <li key={`${link.kind}\0${link.rawTarget}`}>

@@ -12,7 +12,7 @@ if (typeof Range !== "undefined") {
   if (typeof Range.prototype.getClientRects !== "function") {
     Object.defineProperty(Range.prototype, "getClientRects", {
       configurable: true,
-      value: () => [] as unknown as DOMRectList,
+      value: () => [],
     });
   }
   if (typeof Range.prototype.getBoundingClientRect !== "function") {

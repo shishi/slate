@@ -9377,21 +9377,15 @@ describe("App", () => {
       screen.getByRole("textbox", { name: "本文エディター" }),
     );
     expect(retargetedView).toBe(view);
-    expect(retargetedView?.dom.closest(".document-workspace")).toHaveAttribute(
+    expect(view.dom.closest(".document-workspace")).toHaveAttribute(
       "data-view-mode",
       "safe",
     );
-    expect(retargetedView?.state.doc.toString()).toEqual(
-      updatedMarkdown("value 2"),
-    );
-    expect(undo(retargetedView as EditorView)).toBe(true);
-    expect(retargetedView?.state.doc.toString()).toEqual(
-      updatedMarkdown("value 1"),
-    );
-    expect(redo(retargetedView as EditorView)).toBe(true);
-    expect(retargetedView?.state.doc.toString()).toEqual(
-      updatedMarkdown("value 2"),
-    );
+    expect(view.state.doc.toString()).toEqual(updatedMarkdown("value 2"));
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toEqual(updatedMarkdown("value 1"));
+    expect(redo(view)).toBe(true);
+    expect(view.state.doc.toString()).toEqual(updatedMarkdown("value 2"));
     expect(saveRequests).toEqual([
       expect.objectContaining({
         path: "note.md",

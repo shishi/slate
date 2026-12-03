@@ -742,6 +742,13 @@ export function FileTree({
     setDropTargetPath(null);
   };
 
+  const pathsToDrop = (directoryPath: string) => {
+    const paths = draggedPathsRef.current.filter(
+      (path) => destinationPath(path, directoryPath) !== path,
+    );
+    return paths.every((path) => canDrop(path, directoryPath)) ? paths : [];
+  };
+
   const dragOverDirectory = (
     event: React.DragEvent<HTMLElement>,
     directoryPath: string,
@@ -753,13 +760,8 @@ export function FileTree({
       setDropTargetPath(directoryPath);
       return;
     }
-    const sourcePaths = draggedPathsRef.current.filter(
-      (sourcePath) => destinationPath(sourcePath, directoryPath) !== sourcePath,
-    );
-    if (
-      sourcePaths.length === 0 ||
-      !sourcePaths.every((sourcePath) => canDrop(sourcePath, directoryPath))
-    ) {
+    const sourcePaths = pathsToDrop(directoryPath);
+    if (sourcePaths.length === 0) {
       setDropTargetPath(null);
       return;
     }
@@ -780,13 +782,8 @@ export function FileTree({
       clearDragState();
       return;
     }
-    const sourcePaths = draggedPathsRef.current.filter(
-      (sourcePath) => destinationPath(sourcePath, directoryPath) !== sourcePath,
-    );
-    if (
-      sourcePaths.length === 0 ||
-      !sourcePaths.every((sourcePath) => canDrop(sourcePath, directoryPath))
-    ) {
+    const sourcePaths = pathsToDrop(directoryPath);
+    if (sourcePaths.length === 0) {
       clearDragState();
       return;
     }
