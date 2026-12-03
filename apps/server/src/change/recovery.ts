@@ -609,8 +609,7 @@ async function continueRecoveredMoveAsRollback(
       report,
     );
   } catch {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
   }
 }
 
@@ -748,8 +747,7 @@ async function continueRecoveredUndoAsRollback(
       report,
     );
   } catch {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
   }
 }
 
@@ -760,8 +758,7 @@ async function recoverStagedLinkMove(
   report: RecoveryReport,
 ): Promise<void> {
   if (!operation.sourcePath || !operation.destinationPath) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -787,8 +784,7 @@ async function recoverStagedLinkMove(
         report,
       );
     } catch {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
     }
     return;
   }
@@ -806,8 +802,7 @@ async function recoverStagedLinkMove(
   let retried = false;
   if (!destinationIsMovedSource) {
     if (destination.kind !== "missing" || !matchesSource(source, operation)) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
@@ -836,8 +831,7 @@ async function recoverStagedLinkMove(
         (await directoryTreeRevision(sourcePath, true)) !==
           metadata.sourceRevision)
     ) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
@@ -892,16 +886,14 @@ async function recoverStagedLinkMove(
       });
     }
   } catch {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
 
   if (!destinationIsMovedSource) {
     const identity = sourceIdentity(operation);
     if (!identity) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
     try {
@@ -917,8 +909,7 @@ async function recoverStagedLinkMove(
         (error as NodeJS.ErrnoException).code === "EEXIST" ||
         error instanceof AtomicPathChangedError
       ) {
-        coordinator.ledger.markConflict(operation.operationId);
-        report.conflicts.push(operation.operationId);
+        markRecoveryConflict(coordinator, operation, report);
         return;
       }
       throw error;
@@ -1037,8 +1028,7 @@ async function recoverStagedLinkMove(
         ? await directoryTreeRevision(destinationPath, true)
         : undefined;
   if (!completedSourceRevision) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   for (const item of validated) {
@@ -1104,8 +1094,7 @@ async function recoverUndo(
 ): Promise<void> {
   const metadata = stagedUndoMove(operation);
   if (!metadata || !operation.sourcePath || !operation.destinationPath) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -1127,8 +1116,7 @@ async function recoverUndo(
         report,
       );
     } catch {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
     }
     return;
   }
@@ -1161,8 +1149,7 @@ async function recoverUndo(
       !matchesIdentity(source, metadata.sourceIdentity) ||
       !sourceRevisionMatches
     ) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
@@ -1214,8 +1201,7 @@ async function recoverUndo(
       });
     }
   } catch {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
 
@@ -1238,8 +1224,7 @@ async function recoverUndo(
         (error as NodeJS.ErrnoException).code === "EEXIST" ||
         error instanceof AtomicPathChangedError
       ) {
-        coordinator.ledger.markConflict(operation.operationId);
-        report.conflicts.push(operation.operationId);
+        markRecoveryConflict(coordinator, operation, report);
         return;
       }
       throw error;
@@ -1262,8 +1247,7 @@ async function recoverUndo(
         destination.revision === restoredSource.beforeRevision
       ))
   ) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
 
@@ -1392,8 +1376,7 @@ async function recoverOperationUndo(
 ): Promise<void> {
   const metadata = parseStoredOperationUndo(operation.payload.operationUndo);
   if (!metadata) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   let inverse = coordinator.ledger.getOperation(metadata.inverseOperationId);
@@ -1440,8 +1423,7 @@ async function recoverOperationUndo(
       }
       inverse = coordinator.ledger.getOperation(metadata.inverseOperationId);
     } catch {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
@@ -1451,8 +1433,7 @@ async function recoverOperationUndo(
     return;
   }
   if (inverse?.state !== "completed" || !inverse.result) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const result = {
@@ -1496,8 +1477,7 @@ async function recoverDirectory(
   report: RecoveryReport,
 ): Promise<void> {
   if (!operation.destinationPath) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destination = await resolveVaultPath(
@@ -1508,8 +1488,7 @@ async function recoverDirectory(
   if (state.kind === "directory") {
     const revision = await directoryTreeRevision(destination);
     if (revision !== EMPTY_DIRECTORY_TREE_REVISION) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const result = {
@@ -1526,8 +1505,7 @@ async function recoverDirectory(
     coordinator.ledger.markRolledBack(operation.operationId);
     report.rolledBack.push(operation.operationId);
   } else {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
   }
 }
 
@@ -1542,8 +1520,7 @@ async function recoverMove(
     return;
   }
   if (!operation.sourcePath) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destinationPath = operation.destinationPath
@@ -1553,8 +1530,7 @@ async function recoverMove(
       )
     : undefined;
   if (!destinationPath) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -1582,8 +1558,7 @@ async function recoverMove(
   if (destination.kind === "missing" && matchesSource(source, operation)) {
     const identity = sourceIdentity(operation);
     if (!identity) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
     try {
@@ -1596,8 +1571,7 @@ async function recoverMove(
         (error as NodeJS.ErrnoException).code === "EEXIST" ||
         error instanceof AtomicPathChangedError
       ) {
-        coordinator.ledger.markConflict(operation.operationId);
-        report.conflicts.push(operation.operationId);
+        markRecoveryConflict(coordinator, operation, report);
         return;
       }
       throw error;
@@ -1615,8 +1589,7 @@ async function recoverMove(
     report.retried.push(operation.operationId);
     return;
   }
-  coordinator.ledger.markConflict(operation.operationId);
-  report.conflicts.push(operation.operationId);
+  markRecoveryConflict(coordinator, operation, report);
 }
 
 type DuplicateDirectoryMetadata = {
@@ -1659,8 +1632,7 @@ async function recoverDirectoryDuplicate(
 ): Promise<void> {
   const metadata = duplicateDirectoryMetadata(operation);
   if (!metadata || !operation.destinationPath) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destinationPath = await resolveVaultEntryPath(
@@ -1673,8 +1645,7 @@ async function recoverDirectoryDuplicate(
       coordinator.ledger.markRolledBack(operation.operationId);
       report.rolledBack.push(operation.operationId);
     } else {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
     }
     return;
   }
@@ -1683,8 +1654,7 @@ async function recoverDirectoryDuplicate(
     !metadata.destinationOwned ||
     !metadata.treeRevision
   ) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destinationMatches = await entryMatchesRevision(
@@ -1703,8 +1673,7 @@ async function recoverDirectoryDuplicate(
     report.finalized.push(operation.operationId);
     return;
   }
-  coordinator.ledger.markConflict(operation.operationId);
-  report.conflicts.push(operation.operationId);
+  markRecoveryConflict(coordinator, operation, report);
 }
 
 async function entryMatchesRevision(
@@ -2366,8 +2335,7 @@ async function recoverBatchMove(
 ): Promise<void> {
   const batch = parseStoredBatchMove(operation.payload.batchMove);
   if (!batch) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2423,8 +2391,7 @@ async function recoverBatchMove(
     }
   }
   if (childConflict || rollbackFailed) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
   } else {
     coordinator.ledger.markRolledBack(operation.operationId);
     report.rolledBack.push(operation.operationId);
@@ -2438,8 +2405,7 @@ async function recoverBatchTrash(
 ): Promise<void> {
   const batch = parseStoredBatchTrash(operation.payload.batchTrash);
   if (!batch) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2466,8 +2432,7 @@ async function recoverBatchTrash(
       };
     });
     if (trashedEntries.some((entry) => !entry)) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const payload = {
@@ -2561,8 +2526,7 @@ async function recoverBatchTrash(
     }
   }
   if (rollbackFailed) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
   } else {
     coordinator.ledger.markRolledBack(operation.operationId);
     report.rolledBack.push(operation.operationId);
@@ -2576,8 +2540,7 @@ async function recoverBatchUpload(
 ): Promise<void> {
   const batch = parseStoredBatchUpload(operation.payload.batchUpload);
   if (!batch) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2594,8 +2557,7 @@ async function recoverBatchUpload(
           child.intendedRevision !== batch.items[index]?.revision),
     )
   ) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   if (
@@ -2612,8 +2574,7 @@ async function recoverBatchUpload(
         : undefined;
     });
     if (uploadedEntries.some((entry) => !entry)) {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const payload = {
@@ -2635,41 +2596,13 @@ async function recoverBatchUpload(
       batchUpload: { ...batch, version: 1, phase: "rollback_pending" },
     });
   }
-  let rollbackFailed = children.some(
-    (child) => child?.state === "pending" || child?.state === "conflict",
+  await rollBackBatchChildren(
+    coordinator,
+    operation,
+    report,
+    children,
+    batch.rollbackOperationIds,
   );
-  for (let index = children.length - 1; index >= 0; index -= 1) {
-    const child = children[index];
-    if (!child || child.state === "rolled_back") continue;
-    if (child.state !== "completed") continue;
-    const rollbackOperationId = batch.rollbackOperationIds[index] ?? "";
-    const rollback = coordinator.ledger.getOperation(rollbackOperationId);
-    if (rollback?.state === "completed") continue;
-    if (rollback) {
-      rollbackFailed = true;
-      continue;
-    }
-    try {
-      await coordinator.undoBatchChild(
-        {
-          operationId: rollbackOperationId,
-          actor: operation.actor,
-          client: operation.client,
-          targetOperationId: child.operationId,
-        },
-        operation.operationId,
-      );
-    } catch {
-      rollbackFailed = true;
-    }
-  }
-  if (rollbackFailed) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
-  } else {
-    coordinator.ledger.markRolledBack(operation.operationId);
-    report.rolledBack.push(operation.operationId);
-  }
 }
 
 async function recoverBatchDuplicate(
@@ -2679,8 +2612,7 @@ async function recoverBatchDuplicate(
 ): Promise<void> {
   const batch = parseStoredBatchDuplicate(operation.payload.batchDuplicate);
   if (!batch) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2697,8 +2629,7 @@ async function recoverBatchDuplicate(
           child.destinationPath !== batch.items[index]?.destinationPath),
     )
   ) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   if (
@@ -2728,14 +2659,29 @@ async function recoverBatchDuplicate(
       batchDuplicate: { ...batch, version: 1, phase: "rollback_pending" },
     });
   }
+  await rollBackBatchChildren(
+    coordinator,
+    operation,
+    report,
+    children,
+    batch.rollbackOperationIds,
+  );
+}
+
+async function rollBackBatchChildren(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+  children: readonly (StoredOperation | undefined)[],
+  rollbackOperationIds: readonly string[],
+): Promise<void> {
   let rollbackFailed = children.some(
     (child) => child?.state === "pending" || child?.state === "conflict",
   );
   for (let index = children.length - 1; index >= 0; index -= 1) {
     const child = children[index];
-    if (!child || child.state === "rolled_back") continue;
-    if (child.state !== "completed") continue;
-    const rollbackOperationId = batch.rollbackOperationIds[index] ?? "";
+    if (child?.state !== "completed") continue;
+    const rollbackOperationId = rollbackOperationIds[index] ?? "";
     const rollback = coordinator.ledger.getOperation(rollbackOperationId);
     if (rollback?.state === "completed") continue;
     if (rollback) {
@@ -2757,8 +2703,7 @@ async function recoverBatchDuplicate(
     }
   }
   if (rollbackFailed) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
   } else {
     coordinator.ledger.markRolledBack(operation.operationId);
     report.rolledBack.push(operation.operationId);
@@ -2772,8 +2717,7 @@ async function recoverBatchUndo(
 ): Promise<void> {
   const batchUndo = parseStoredBatchUndo(operation.payload.batchUndo);
   if (!batchUndo) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const childTargets = batchUndo.childTargetOperationIds.map((id) =>
@@ -2785,8 +2729,7 @@ async function recoverBatchUndo(
         child?.payload.batchParentOperationId !== batchUndo.targetOperationId,
     )
   ) {
-    coordinator.ledger.markConflict(operation.operationId);
-    report.conflicts.push(operation.operationId);
+    markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const rollbackCompletedChildren = async (): Promise<void> => {
@@ -2827,8 +2770,7 @@ async function recoverBatchUndo(
       coordinator.ledger.markRolledBack(operation.operationId);
       report.rolledBack.push(operation.operationId);
     } else {
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
     }
   };
   if (batchUndo.phase === "rollback_pending") {
@@ -3110,8 +3052,7 @@ export async function recoverPendingChanges(
       }
       if (operation.kind === "upload" && operation.payload.uploadReused) {
         if (!operation.destinationPath || !operation.intendedRevision) {
-          coordinator.ledger.markConflict(operation.operationId);
-          report.conflicts.push(operation.operationId);
+          markRecoveryConflict(coordinator, operation, report);
           continue;
         }
         const destination = await entryState(
@@ -3127,8 +3068,7 @@ export async function recoverPendingChanges(
           finalize(coordinator, operation, destination.updatedAt);
           report.finalized.push(operation.operationId);
         } else {
-          coordinator.ledger.markConflict(operation.operationId);
-          report.conflicts.push(operation.operationId);
+          markRecoveryConflict(coordinator, operation, report);
         }
         continue;
       }
@@ -3142,8 +3082,7 @@ export async function recoverPendingChanges(
         !operation.intendedRevision ||
         (replacesContent && !operation.baseRevision)
       ) {
-        coordinator.ledger.markConflict(operation.operationId);
-        report.conflicts.push(operation.operationId);
+        markRecoveryConflict(coordinator, operation, report);
         continue;
       }
       const destination = await entryState(paths.destination);
@@ -3166,8 +3105,7 @@ export async function recoverPendingChanges(
           tempRevision === operation.intendedRevision ||
           (replacesContent && tempRevision === operation.baseRevision);
         if (!expectedCommittedTemp) {
-          coordinator.ledger.markConflict(operation.operationId);
-          report.conflicts.push(operation.operationId);
+          markRecoveryConflict(coordinator, operation, report);
           continue;
         }
         if (tempRevision !== undefined) {
@@ -3211,8 +3149,7 @@ export async function recoverPendingChanges(
             ) ||
               error instanceof AtomicPathChangedError)
           ) {
-            coordinator.ledger.markConflict(operation.operationId);
-            report.conflicts.push(operation.operationId);
+            markRecoveryConflict(coordinator, operation, report);
             continue;
           }
           throw error;
@@ -3230,8 +3167,7 @@ export async function recoverPendingChanges(
         report.rolledBack.push(operation.operationId);
         continue;
       }
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
     } catch (error) {
       if (
         !(error instanceof VaultError) &&
@@ -3240,8 +3176,7 @@ export async function recoverPendingChanges(
       ) {
         throw error;
       }
-      coordinator.ledger.markConflict(operation.operationId);
-      report.conflicts.push(operation.operationId);
+      markRecoveryConflict(coordinator, operation, report);
     }
   }
   return report;

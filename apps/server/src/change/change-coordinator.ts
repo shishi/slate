@@ -4304,66 +4304,13 @@ export class ChangeCoordinator {
       this.assertNewOperation(childUndoOperationIds[index] ?? "");
       this.assertNewOperation(`${childUndoOperationIds[index]}:inverse`);
     }
-    const result: ChangeResult = {
-      operationId: input.operationId,
-      kind: "undo",
-      path: batch.items[0]?.destinationPath ?? "",
-      undoneOperationId: target.operationId,
-      replayed: false,
-      warnings: [],
-    };
-    const batchUndo: StoredBatchUndo = {
-      phase: "undos_pending",
-      targetOperationId: target.operationId,
-      childTargetOperationIds: batch.childOperationIds,
+    return this.undoBatchChildrenLocked(
+      input,
+      fingerprint,
+      batch.items[0]?.destinationPath ?? "",
+      batch.childOperationIds,
       childUndoOperationIds,
-      result,
-    };
-    this.ledger.recordPending({
-      ...input,
-      kind: "undo",
-      observedAt: this.now().toISOString(),
-      requestFingerprint: fingerprint,
-      payload: { batchUndo: { ...batchUndo, version: 1 } },
-    });
-    const warnings = new Set<string>();
-    try {
-      for (let index = childTargets.length - 1; index >= 0; index -= 1) {
-        const child = childTargets[index] as StoredOperation;
-        const childResult = await this.undoOperationLocked(
-          {
-            operationId: childUndoOperationIds[index] ?? "",
-            actor: input.actor,
-            client: input.client,
-            targetOperationId: child.operationId,
-          },
-          target.operationId,
-        );
-        for (const warning of childResult.warnings) warnings.add(warning);
-        await this.batchUndoChildCompletedBarrier?.(index);
-      }
-    } catch {
-      this.ledger.updatePendingPayload(input.operationId, {
-        batchUndo: {
-          ...batchUndo,
-          version: 1,
-          phase: "rollback_pending",
-        },
-      });
-      this.ledger.markConflict(input.operationId);
-      throw new ChangeError("batch_undo_partial");
-    }
-    result.warnings = [...warnings];
-    this.ledger.updatePendingPayload(input.operationId, {
-      batchUndo: {
-        ...batchUndo,
-        version: 1,
-        phase: "undos_complete",
-        result,
-      },
-    });
-    this.ledger.complete(input.operationId, result);
-    return result;
+    );
   }
 
   private async undoBatchUploadLocked(
@@ -4415,66 +4362,13 @@ export class ChangeCoordinator {
       this.assertNewOperation(childUndoOperationIds[index] ?? "");
       this.assertNewOperation(`${childUndoOperationIds[index]}:inverse`);
     }
-    const result: ChangeResult = {
-      operationId: input.operationId,
-      kind: "undo",
-      path: batch.items[0]?.path ?? "",
-      undoneOperationId: target.operationId,
-      replayed: false,
-      warnings: [],
-    };
-    const batchUndo: StoredBatchUndo = {
-      phase: "undos_pending",
-      targetOperationId: target.operationId,
-      childTargetOperationIds: batch.childOperationIds,
+    return this.undoBatchChildrenLocked(
+      input,
+      fingerprint,
+      batch.items[0]?.path ?? "",
+      batch.childOperationIds,
       childUndoOperationIds,
-      result,
-    };
-    this.ledger.recordPending({
-      ...input,
-      kind: "undo",
-      observedAt: this.now().toISOString(),
-      requestFingerprint: fingerprint,
-      payload: { batchUndo: { ...batchUndo, version: 1 } },
-    });
-    const warnings = new Set<string>();
-    try {
-      for (let index = childTargets.length - 1; index >= 0; index -= 1) {
-        const child = childTargets[index] as StoredOperation;
-        const childResult = await this.undoOperationLocked(
-          {
-            operationId: childUndoOperationIds[index] ?? "",
-            actor: input.actor,
-            client: input.client,
-            targetOperationId: child.operationId,
-          },
-          target.operationId,
-        );
-        for (const warning of childResult.warnings) warnings.add(warning);
-        await this.batchUndoChildCompletedBarrier?.(index);
-      }
-    } catch {
-      this.ledger.updatePendingPayload(input.operationId, {
-        batchUndo: {
-          ...batchUndo,
-          version: 1,
-          phase: "rollback_pending",
-        },
-      });
-      this.ledger.markConflict(input.operationId);
-      throw new ChangeError("batch_undo_partial");
-    }
-    result.warnings = [...warnings];
-    this.ledger.updatePendingPayload(input.operationId, {
-      batchUndo: {
-        ...batchUndo,
-        version: 1,
-        phase: "undos_complete",
-        result,
-      },
-    });
-    this.ledger.complete(input.operationId, result);
-    return result;
+    );
   }
 
   private async undoBatchTrashLocked(
@@ -4534,18 +4428,34 @@ export class ChangeCoordinator {
         destinationPath: originalPath,
       });
     }
+    return this.undoBatchChildrenLocked(
+      input,
+      fingerprint,
+      batch.items[0]?.path ?? "",
+      batch.childOperationIds,
+      childUndoOperationIds,
+    );
+  }
+
+  private async undoBatchChildrenLocked(
+    input: UndoOperationInput,
+    fingerprint: string,
+    path: string,
+    childTargetOperationIds: string[],
+    childUndoOperationIds: string[],
+  ): Promise<ChangeResult> {
     const result: ChangeResult = {
       operationId: input.operationId,
       kind: "undo",
-      path: batch.items[0]?.path ?? "",
-      undoneOperationId: target.operationId,
+      path,
+      undoneOperationId: input.targetOperationId,
       replayed: false,
       warnings: [],
     };
     const batchUndo: StoredBatchUndo = {
       phase: "undos_pending",
-      targetOperationId: target.operationId,
-      childTargetOperationIds: batch.childOperationIds,
+      targetOperationId: input.targetOperationId,
+      childTargetOperationIds,
       childUndoOperationIds,
       result,
     };
@@ -4558,16 +4468,19 @@ export class ChangeCoordinator {
     });
     const warnings = new Set<string>();
     try {
-      for (let index = childTargets.length - 1; index >= 0; index -= 1) {
-        const child = childTargets[index] as StoredOperation;
+      for (
+        let index = childTargetOperationIds.length - 1;
+        index >= 0;
+        index -= 1
+      ) {
         const childResult = await this.undoOperationLocked(
           {
-            operationId: childUndoOperationIds[index] ?? "",
+            operationId: childUndoOperationIds[index],
             actor: input.actor,
             client: input.client,
-            targetOperationId: child.operationId,
+            targetOperationId: childTargetOperationIds[index],
           },
-          target.operationId,
+          input.targetOperationId,
         );
         for (const warning of childResult.warnings) warnings.add(warning);
         await this.batchUndoChildCompletedBarrier?.(index);

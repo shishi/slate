@@ -26,7 +26,7 @@ async function lookupFile(
     const status = await lstat(candidate);
     if (status.isSymbolicLink() || !status.isFile()) return { kind: "blocked" };
     const canonical = await realpath(candidate);
-    if (canonical !== candidate || !isBelow(root, canonical)) {
+    if (canonical !== candidate) {
       return { kind: "blocked" };
     }
     return { kind: "file", path: canonical };
@@ -82,10 +82,7 @@ function contentType(path: string): string {
 
 function cacheControl(requestedPath: string, fallback: boolean): string {
   if (fallback || requestedPath === "index.html") return "no-cache";
-  if (
-    requestedPath.startsWith(`assets${sep}`) ||
-    requestedPath.startsWith("assets/")
-  ) {
+  if (requestedPath.startsWith("assets/")) {
     return "public, max-age=31536000, immutable";
   }
   return "public, max-age=3600";
@@ -145,7 +142,6 @@ export async function registerStaticWeb(
       fallback = true;
       file = index;
     }
-    if (file.kind !== "file") return context.notFound();
 
     const body = await readFile(file.path);
     const headers = {

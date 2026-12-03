@@ -9,6 +9,7 @@ import {
   type DecodedText,
   decodeEditableText,
 } from "../../../../shared/text-codec";
+import { hashOpenFile } from "../change/atomic-file";
 import { VaultError } from "../domain/errors";
 import {
   resolveExistingVaultPath,
@@ -133,23 +134,6 @@ export function mediaTypeFor(path: string): string {
 function contentMediaTypeFor(path: string): string {
   const type = mediaTypeForPath(path);
   return mediaKind(type) ? type : "application/octet-stream";
-}
-
-async function revisionForHandle(handle: FileHandle): Promise<string> {
-  const hash = createHash("sha256");
-  const chunk = new Uint8Array(64 * 1024);
-  let position = 0;
-  while (true) {
-    const { bytesRead } = await handle.read(
-      chunk,
-      0,
-      chunk.byteLength,
-      position,
-    );
-    if (bytesRead === 0) return hash.digest("hex");
-    hash.update(chunk.subarray(0, bytesRead));
-    position += bytesRead;
-  }
 }
 
 async function readBytesForHandle(
@@ -353,31 +337,19 @@ export class VaultReader {
     }
     const file = await this.openFile(entry, false);
     try {
-      if (
-        includeRevision &&
-        (file.size > Math.min(this.maxReadBytes, maxReadBytes) ||
-          mediaKind(file.mediaType))
-      ) {
-        file.revision = await revisionForHandle(file.handle);
-        await assertFileUnchanged(file.handle, file.status);
-      }
-      if (file.size > Math.min(this.maxReadBytes, maxReadBytes)) {
+      const tooLarge = file.size > Math.min(this.maxReadBytes, maxReadBytes);
+      if (tooLarge || mediaKind(file.mediaType)) {
+        if (includeRevision) {
+          file.revision = await hashOpenFile(file.handle);
+          await assertFileUnchanged(file.handle, file.status);
+        }
         return {
           kind: "binary",
           revision: file.revision,
           updatedAt: file.updatedAt,
           size: file.size,
           mediaType: file.mediaType,
-          reason: "file_too_large",
-        };
-      }
-      if (mediaKind(file.mediaType)) {
-        return {
-          kind: "binary",
-          revision: file.revision,
-          updatedAt: file.updatedAt,
-          size: file.size,
-          mediaType: file.mediaType,
+          ...(tooLarge ? { reason: "file_too_large" } : {}),
         };
       }
       const bytes = await readBytesForHandle(file.handle, file.status);
@@ -499,7 +471,7 @@ export class VaultReader {
       handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
       const fileStatus = await handle.stat();
       if (!fileStatus.isFile()) throw new VaultError("vault_path_not_found");
-      const revision = includeRevision ? await revisionForHandle(handle) : "";
+      const revision = includeRevision ? await hashOpenFile(handle) : "";
       if (includeRevision) await assertFileUnchanged(handle, fileStatus);
       return {
         absolute,
