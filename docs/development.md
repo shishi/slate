@@ -1,50 +1,42 @@
 # 開発と検証
 
-開発・検証は Nix の devShell で実行します。
-この文書のコマンドはリポジトリールートを前提にします。
-配備とデータ保全は[運用ガイド](server-operations.md)、挙動の契約は[機能仕様](feature-reference.md)を参照してください。
+以下のコマンドはリポジトリールートで実行します。配備・バックアップの手順は[運用ガイド](server-operations.md)にあります。
 
 ## 環境を用意する
+
+Nix の devShell で固定済みの Bun とブラウザーを使います。初回は依存を導入し、環境設定のひな型をコピーします。既に `.env` がある場合はその設定を使います。
 
 ```sh
 nix develop
 bun install --frozen-lockfile
-cp .env.example .env
+cp -n .env.example .env
 ```
 
-`default` と `ci` の devShell は同じツールを提供します。
-Bun、GNU coreutils、Git、actionlint、nixfmt、ADB、Android 用ドライバーと、Chromium・WebKit・FFmpeg を含みます。
-Microsoft Edge は公式配布のあるプラットフォームで使えます。
+`.env` の `SLATE_VAULT_ROOT` は書き込み可能な Vault の絶対パス、`SLATE_STATE_ROOT` は Vault 外のローカルディスク上の絶対パスにします。開発・検証には専用のフォルダーを用意してください。
 
-OS 側の依存は `flake.lock`、JavaScript 側は `package.json` と `bun.lock` で管理します。
-サーバーだけでなく Vitest、Playwright、生成ツールも Bun で起動します。
-`bunfig.toml` の設定は Node 向け shebang のツールにも Bun を使わせます。
-Node.js の別インストールは不要です。
+`default` と `ci` は同じシェルです。OS 側の依存は [flake.lock](../flake.lock)、JavaScript の依存は [bun.lock](../bun.lock) で固定します。Vitest、Playwright、生成ツールも Bun で起動します。
 
 ## 開発サーバーの起動
 
-`.env` の `SLATE_VAULT_ROOT` に Vault の絶対パスを指定します。
-`SLATE_STATE_ROOT` は Vault 外のローカルディスク上の別フォルダーにします。
-Nix シェル内で Main と Vite を起動します。
+devShell から Main と Vite を起動します。各ワークスペースからルートの設定を読み込めるよう、`.env` は絶対パスで指定します。
 
 ```sh
-SLATE_RUN_ORIGIN=http://127.0.0.1:8789 bun run dev
+SLATE_RUN_ORIGIN=http://127.0.0.1:8789 bun --env-file="$PWD/.env" --filter '*' dev
 ```
 
-画面は `http://localhost:5173` です。
-Vite が API を Main の `127.0.0.1:8787` へ転送します。
-HTML のスクリプト実行を使う場合は、別のターミナルで Run を起動します。
+ブラウザーで `http://localhost:5173` を開きます。Vite は API とアクティビティの要求を `127.0.0.1:8787` の Main に転送します。
+
+HTML のスクリプトを実行するときは、別のターミナルで同じリポジトリーから Run を起動します。Run にはブラウザーで開いた Main のオリジンを渡します。
 
 ```sh
 PORT=8789 SLATE_MAIN_ORIGIN=http://localhost:5173 nix develop -c bun run dev:run
 ```
 
-Main と Run は異なる Origin にします。
-ビルド済み成果物の起動方法は[運用ガイド](server-operations.md#ビルド済みサーバーの起動)に記載しています。
+[ビルド済みサーバーの起動](server-operations.md#ビルド済みサーバーの起動)では Main が画面も配信します。
 
 ## 検査とビルド
 
-Nix シェル内で実行します。
+devShell 内で次を実行します。
 
 ```sh
 bun run lint
@@ -53,13 +45,8 @@ bun run test
 bun run build
 ```
 
-`test` は Bun のサーバー・共有コードのテストと、Vitest の Web テストを実行します。
-Vitest は `JSC_useFTLJIT=false` を指定します。
-Bun 1.3.13 の最適化 JIT による jsdom テストの停止とメモリー増大を避ける、テスト専用の設定です。
-上流の関連報告は [Bun #42169](https://github.com/oven-sh/bun/issues/42169) にあります。
-
-`build` は OpenAPI 3.1 文書と Orval のブラウザークライアントを再生成します。
-API を変更したら、`openapi/openapi.json` と `apps/web/src/api/generated.ts` も更新します。
+`test` はサーバー・共有処理、E2E の準備処理、プラグイン生成を Bun で検査し、Web の単体テストを Vitest で実行します。jsdom 使用時の停止とメモリー増大を避けるため、Vitest のみ `JSC_useFTLJIT=false` で実行します。
+`build` は OpenAPI 3.1 文書と Orval クライアントを再生成してから Main、Run、Web をビルドします。API を変更したら `openapi/openapi.json` と `apps/web/src/api/generated.ts` を一緒に更新してください。
 
 ### ブラウザー別の検査
 
@@ -74,7 +61,7 @@ API を変更したら、`openapi/openapi.json` と `apps/web/src/api/generated.
 | `bun run test:e2e:release` | 上記のブラウザー検査を順番に実行 |
 | `bun run test:e2e:android` | ADB 接続した Android Chrome |
 
-各コマンドが同じ Vault fixture とポートを使うため、同時に実行しません。
+E2E は作業ツリーの `data/e2e-vault` と `data/e2e-state` を作り直し、ポート 8787・8789 で検証用サーバーを起動します。専用の作業ツリーを用意し、両ポートにほかのサービスがいない環境で一つずつ実行してください。稼働中の配信ディレクトリーで実行すると、検査用ビルドが配信ファイルを書き換えます。
 Nix が提供した実行ファイルを直接起動し、別途ブラウザーをダウンロードしません。
 Linux の WebKit は Nix が用意する Mesa・EGL を使い、Docker daemon は不要です。
 Edge は Microsoft の利用条件に従います。flake の unfree 許可は Edge に限定します。
@@ -87,34 +74,20 @@ Bun の固定入力とブラウザー用の `nixpkgs-browser` 入力は分離し
 
 端末エミュレーションが模擬するのは画面寸法、タッチ機能、User-Agent です。
 OS のホーム画面への追加、ソフトウェアキーボード、実機固有のコーデック、保存データ削除は別に確認します。
-画面寸法だけをモバイルに変えたマウス操作を、実際のタップ・長押し検査と混同しません。
+タップ・長押しはタッチ入力で検査します。
 リリース検査は端末エミュレーションを含み、実機 Android と NAS は専用環境で実行します。
 
 WebKit のタブ終了検査では、バックエンドへの接続を失敗させて通信断と復旧を再現します。
-Playwright 1.61.1 の WebKit では、オフライン設定が Service Worker の返す応答まで失敗させるためです
-（[上流の報告](https://github.com/microsoft/playwright/issues/42775)）。
+固定版の WebKit では、オフライン設定で Service Worker の応答まで失敗するためです。[Playwright の報告](https://github.com/microsoft/playwright/issues/42775)
 この検査中も `navigator.onLine` は true であり、iOS 実機の機内モードの検証とは区別します。
 
 ### 実操作で確かめること
 
-テスト終了コードと画面内の結果を区別します。
-自動テストでは DOM の更新時間を判定し、2 回目のフレームコールバックまでの時間を別に記録します。
-DOM 更新後の 2 回目のコールバックが 100ms 以内なら、画面反応の保守的な上限として扱います。
-コールバック時刻を、最初に画面が変わった時刻そのものとは同一視しません。
-100ms を超えたケースには注記を付け、操作時刻と対応する取得画像による画面反応の確認を必須とします。
-DOM の判定だけが合格しても、必要な画像が不足する場合は画面反応を未確認とします。
-通常のボタン・メニュー・キーボード・タッチ操作から実行し、次を確認します。
+通常のボタン、メニュー、キー、タッチ操作で、選んだ対象と実際に変わった対象を照合します。保存や同期が終わったら一覧と本文を読み直し、再読み込み後の保持、取り消し、競合・拒否後の復旧を確かめます。タブを閉じる変更なら、開いている順序、固定タブ、閉じた履歴からの再オープンを画面で確認します。
 
-- 画面に見える対象が、実際に変わった対象と一致すること
-- 保存、ファイル操作、同期の結果が本文・一覧・後続操作へ反映すること
-- 再読み込み後も本文と必要な状態を保持すること
-- Undo、競合、拒否、復旧で既存内容を上書きしないこと
-- 押下の反応と結果を利用できるまでの時間が、通常操作を妨げないこと
+最初の画面反応と、結果を利用できるまでの時間は別々に測ります。タブの応答検査では DOM 更新と、その後の 2 回目のフレームコールバックを記録します。操作からそのコールバックまでが 100 ms 以内なら、画面反応時間の上限として扱います。超えた場合は操作時刻に対応する画像で反応を確認します。画像がなければ描画時間を判定できません。
 
-タブを閉じる検査では、内部の配列だけでなく、利用者に見える開いているファイルの一覧を照合します。
-左右の順序、固定タブ、一括終了、閉じた履歴からの再オープンも確認します。
-Mock した API・ツリー・クリップボードの検査は、その範囲の検査として扱います。
-実接続や OS の共有・コピー・全画面の成立は、対応する入口から別に確認します。
+モックを使った検査では実接続や OS の共有・コピー・全画面までは確かめられません。該当する変更はその操作から検証します。
 
 ### 実機 Android
 
@@ -131,40 +104,17 @@ ADB サーバーのポートは `ANDROID_ADB_SERVER_PORT` で指定します。�
 
 ## CI
 
-[CI の定義](../.github/workflows/ci.yml)が実行対象の正本です。
-push、pull request、手動実行で、Nix flake、workflow、依存導入、lint、型検査、単体テスト、ビルドを検査します。
-生成 API に差分がないことを確認し、Chromium、Android エミュレーション、WebKit を順番に実行します。
-Edge、iPhone、iPad はリリース用コマンドで実行します。
-ジョブは 30 分を上限とし、失敗した E2E の trace を 7 日間 artifact に保持します。
+push、pull request、手動実行で [CI](../.github/workflows/ci.yml) が flake、ワークフロー、依存導入、lint、型検査、単体テスト、ビルドを確認します。生成した API に差分がないことを確認した後、Chromium、Android エミュレーション、WebKit の順に E2E を実行します。Edge・iPhone・iPad はリリース検査に含めます。
 
-CI と同じ devShell を使う例です。
-
-```sh
-nix develop .#ci -c bun install --frozen-lockfile
-nix develop .#ci -c actionlint
-nix develop .#ci -c bun run lint
-nix develop .#ci -c bun run typecheck
-nix develop .#ci -c bun run test
-nix develop .#ci -c bun run build
-git diff --exit-code -- openapi/openapi.json apps/web/src/api/generated.ts
-nix develop .#ci -c bun run test:e2e --reporter=line
-nix develop .#ci -c bun run test:e2e:android:emulated --reporter=line
-nix develop .#ci -c bun run test:e2e:webkit --reporter=line
-```
+CI と同じ環境で個別のコマンドを実行するには `nix develop .#ci -c` を先頭に付けます。ジョブの制限時間と失敗時の trace の保存期間は CI の定義で確認できます。
 
 ## 機能とコマンドパレット
 
-操作名から呼び出す価値がある機能は、同じ変更でコマンドパレットへ登録します。
-機能の操作一覧と既存の実行処理を共有し、文書・選択に応じた表示と無効条件を設定します。
-同じ目的の単一・複数選択操作はまとめ、候補の説明で対象を明示します。
+操作名で探す機能を追加したら、同じ変更でコマンドパレットにも登録します。画面と実行処理を共有し、対象の文書や選択に合わせて候補・説明・有効状態を変えます。同じ操作の単一選択版と複数選択版は一つの候補にまとめます。
 
-履歴復元、修復、競合解決、端末データ消去、保存の保護は関連画面への入口にします。
-対象選択と確認を保持します。
-フォーム値、確定・取消、個別候補、細かなカーソル移動、ブラウザー標準操作は個別登録しません。
-通常の文字コピー・貼り付け・全選択は標準キーを使い、Slate 固有の貼り付けは登録します。
+履歴復元、修復、競合解決、端末データ消去、保存の保護は対象選択や確認の画面を開きます。フォームの値、確定・取消ボタン、個々の候補、カーソル移動は登録しません。通常のコピー・貼り付け・全選択は標準キーを使い、Slate 固有の貼り付けは登録します。
 
-パレットから機能へ到達し、対象の文書・選択を保持し、閉じた後のフォーカスが戻ることを確認します。
-ファイル選択、クリップボード、全画面など、利用者の入力を起点とする機能もブラウザーで実行します。
+パレットを開く前の選択に作用すること、閉じた後にフォーカスが戻ることを確認します。ファイル選択・クリップボード・全画面は実際のブラウザーで実行してください。
 
 ## NAS の実機検証
 
