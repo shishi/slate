@@ -8,6 +8,7 @@ import type {
   VaultTreeResponse,
 } from "../../api/generated";
 import { ja } from "../../ui/ja";
+import { compareExtensions, pathBasename } from "./file-name";
 import { TrashPreview } from "./trash-preview";
 
 type TrashPaneProps = {
@@ -32,18 +33,12 @@ type TrashSortOrder = "name" | "deleted" | "type";
 
 const TRASH_PREFERENCES_KEY = "slate.trash.preferences.v1";
 
-function basename(path: string): string {
-  return path.split("/").at(-1) ?? path;
-}
-
 function loadSortOrder(): TrashSortOrder {
   try {
     const stored = JSON.parse(
       localStorage.getItem(TRASH_PREFERENCES_KEY) ?? "null",
     ) as { sortOrder?: unknown } | null;
-    return stored?.sortOrder === "name" ||
-      stored?.sortOrder === "type" ||
-      stored?.sortOrder === "deleted"
+    return stored?.sortOrder === "name" || stored?.sortOrder === "type"
       ? stored.sortOrder
       : "deleted";
   } catch {
@@ -63,8 +58,8 @@ function compareNames(
   left: TrashListResponseItemsItem,
   right: TrashListResponseItemsItem,
 ): number {
-  return basename(left.originalPath ?? left.trashId).localeCompare(
-    basename(right.originalPath ?? right.trashId),
+  return pathBasename(left.originalPath ?? left.trashId).localeCompare(
+    pathBasename(right.originalPath ?? right.trashId),
     "ja",
     { numeric: true, sensitivity: "base" },
   );
@@ -93,17 +88,9 @@ function sortTrashItems(
     if (leftIsDirectory) return compareNames(left, right);
 
     if (sortOrder === "type") {
-      const leftName = basename(left.originalPath ?? left.trashId);
-      const rightName = basename(right.originalPath ?? right.trashId);
-      const leftExtension = leftName.includes(".")
-        ? (leftName.split(".").at(-1) ?? "")
-        : "";
-      const rightExtension = rightName.includes(".")
-        ? (rightName.split(".").at(-1) ?? "")
-        : "";
-      const difference = leftExtension.localeCompare(rightExtension, "en", {
-        sensitivity: "base",
-      });
+      const leftName = pathBasename(left.originalPath ?? left.trashId);
+      const rightName = pathBasename(right.originalPath ?? right.trashId);
+      const difference = compareExtensions(leftName, rightName);
       if (difference !== 0) return difference;
     }
     return compareNames(left, right);
@@ -312,7 +299,9 @@ export function TrashPane({
                       : "?"}
               </span>
               <span>
-                <strong>{basename(item.originalPath ?? item.trashId)}</strong>
+                <strong>
+                  {pathBasename(item.originalPath ?? item.trashId)}
+                </strong>
                 <small>{item.originalPath ?? ja.trash.unknownPath}</small>
                 {item.trashedAt &&
                 Number.isFinite(Date.parse(item.trashedAt)) ? (

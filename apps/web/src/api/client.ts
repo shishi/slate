@@ -150,8 +150,7 @@ export const browserApi: BrowserApi = {
     );
     if (!response.ok)
       throw new ApiError(response.status, "content_unavailable");
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    return bytes;
+    return new Uint8Array(await response.arrayBuffer());
   },
   findLinkRepairs: async () =>
     foregroundRequest(async (options) =>

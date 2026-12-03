@@ -1836,11 +1836,11 @@ describe("ChangeCoordinator", () => {
     await withCoordinator(async ({ vaultRoot }) => {
       const destination = join(vaultRoot, "destination.md");
       const tempPath = join(vaultRoot, ".slate-tmp-owned");
-      const written = (await writeAtomicFile(
+      const written = await writeAtomicFile(
         destination,
         tempPath,
         new TextEncoder().encode("owned bytes\n"),
-      )) as unknown as { updatedAt: string };
+      );
       const ownedUpdatedAt = (await stat(destination)).mtime.toISOString();
 
       await writeFile(destination, "external replacement\n");

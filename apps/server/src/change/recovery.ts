@@ -37,6 +37,7 @@ import {
   type StagedLinkUpdate,
   type StagedUndoMove,
 } from "./move-operation";
+import { operationToken } from "./operation-token";
 import { parseStoredOperationUndo } from "./operation-undo";
 import { parseStoredBatchTrash } from "./trash-operation";
 
@@ -114,10 +115,6 @@ async function resolveVaultPath(root: string, path: string): Promise<string> {
 
 async function statePath(root: string, path: string): Promise<string> {
   return resolveWriteSafePath(root, path);
-}
-
-function operationToken(operationId: string): string {
-  return createHash("sha256").update(operationId).digest("hex").slice(0, 24);
 }
 
 async function removeOrphanedLinkData(
@@ -521,10 +518,7 @@ async function recoverPendingMoveRollback(
     throw new AtomicPathChangedError();
   }
 
-  const token = createHash("sha256")
-    .update(operation.operationId)
-    .digest("hex")
-    .slice(0, 24);
+  const token = operationToken(operation.operationId);
   for (const [index, file] of metadata.files.entries()) {
     const path = moveStillCommitted ? file.movedPath : file.path;
     const absolute = await resolveVaultPath(coordinator.vaultRoot, path);
@@ -660,10 +654,7 @@ async function recoverPendingUndoRollback(
     throw new AtomicPathChangedError();
   }
 
-  const token = createHash("sha256")
-    .update(operation.operationId)
-    .digest("hex")
-    .slice(0, 24);
+  const token = operationToken(operation.operationId);
   for (const [index, file] of metadata.files.entries()) {
     const path = undoStillCommitted ? file.path : file.movedPath;
     const absolute = await resolveVaultPath(coordinator.vaultRoot, path);
@@ -939,10 +930,7 @@ async function recoverStagedLinkMove(
     ]);
   }
 
-  const token = createHash("sha256")
-    .update(operation.operationId)
-    .digest("hex")
-    .slice(0, 24);
+  const token = operationToken(operation.operationId);
   const written: typeof validated = [];
   try {
     for (const [index, item] of validated.entries()) {
@@ -1279,10 +1267,7 @@ async function recoverUndo(
     return;
   }
 
-  const token = createHash("sha256")
-    .update(operation.operationId)
-    .digest("hex")
-    .slice(0, 24);
+  const token = operationToken(operation.operationId);
   const written: typeof validated = [];
   try {
     for (const [index, item] of validated.entries()) {

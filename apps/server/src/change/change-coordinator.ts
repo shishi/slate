@@ -104,6 +104,7 @@ import {
   type StagedLinkUpdate,
   type StoredBatchUndo,
 } from "./move-operation";
+import { operationToken } from "./operation-token";
 import { parseStoredBatchTrash } from "./trash-operation";
 
 export type ChangeErrorCode =
@@ -563,10 +564,6 @@ async function hashFile(path: string): Promise<string> {
   } finally {
     await handle.close();
   }
-}
-
-function operationToken(operationId: string): string {
-  return createHash("sha256").update(operationId).digest("hex").slice(0, 24);
 }
 
 async function hashFileOrSymlink(path: string): Promise<string> {

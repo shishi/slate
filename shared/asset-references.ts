@@ -58,16 +58,16 @@ function decodeMarkdownDestination(value: string): string {
 }
 
 function markdownLabelClosers(source: string): ReadonlySet<number> {
-  const openers: number[] = [];
+  let depth = 0;
   const closers = new Set<number>();
   for (let index = 0; index < source.length; index += 1) {
     const character = source[index];
     if (character === "\\") {
       index += 1;
     } else if (character === "[") {
-      openers.push(index);
-    } else if (character === "]" && openers.length > 0) {
-      openers.pop();
+      depth += 1;
+    } else if (character === "]" && depth > 0) {
+      depth -= 1;
       closers.add(index);
     }
   }

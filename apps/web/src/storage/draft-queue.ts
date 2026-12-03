@@ -210,7 +210,7 @@ export class DraftQueue {
         for (const waiter of current.waiters) waiter.resolve();
       } catch (error) {
         await this.#registrationTail;
-        const pending = this.#takePending();
+        const pending = this.#pending.splice(0);
         current.waiters.push(...pending.flatMap((write) => write.waiters));
         this.#lastError = error;
         this.#reportError(error);
@@ -229,10 +229,5 @@ export class DraftQueue {
           ? "stale_path_error"
           : "draft_error",
     );
-  }
-
-  #takePending(): PendingWrite[] {
-    const pending = this.#pending.splice(0);
-    return pending;
   }
 }

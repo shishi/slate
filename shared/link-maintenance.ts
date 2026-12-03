@@ -76,10 +76,7 @@ function movedPath(path: string, moves: readonly LinkMove[]) {
 }
 
 function targetSuffix(target: string): { path: string; suffix: string } {
-  const query = target.indexOf("?");
-  const fragment = target.indexOf("#");
-  const boundary =
-    query < 0 ? fragment : fragment < 0 ? query : Math.min(query, fragment);
+  const boundary = target.search(/[?#]/);
   return boundary < 0
     ? { path: target, suffix: "" }
     : { path: target.slice(0, boundary), suffix: target.slice(boundary) };
@@ -89,13 +86,10 @@ function encodeMarkdownPath(path: string): string {
   return path
     .split("/")
     .map((segment) =>
-      segment === "." || segment === ".."
-        ? segment
-        : encodeURIComponent(segment).replace(
-            /[!'()*]/g,
-            (character) =>
-              `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
-          ),
+      encodeURIComponent(segment).replace(
+        /[!'()*]/g,
+        (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+      ),
     )
     .join("/");
 }

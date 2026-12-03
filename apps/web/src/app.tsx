@@ -73,6 +73,7 @@ import {
   availableFilePath,
   safeAttachmentName,
 } from "./features/attachments/attachment-markup";
+import { pathBasename } from "./features/explorer/file-name";
 import {
   FileTree,
   type FileTreeOperation,
@@ -549,10 +550,6 @@ function internalLink(path: string): string {
 function pathParent(path: string): string {
   const separator = path.lastIndexOf("/");
   return separator === -1 ? "" : path.slice(0, separator);
-}
-
-function pathBasename(path: string): string {
-  return path.split("/").at(-1) ?? path;
 }
 
 function workspacePathLabel(path: string, paths: readonly string[]): string {
@@ -2076,7 +2073,6 @@ export function App({
       if (ownershipRef.current === owner) ownershipRef.current = null;
     };
   }, [api, document?.path, document?.readOnly, protectionAvailable]);
-  // Publish when the displayed content or its autosave baseline changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these values trigger publishing the current ref snapshot.
   useEffect(() => {
     ownershipRef.current?.publish();
@@ -6729,7 +6725,7 @@ export function App({
                                   ? language
                                   : "plain",
                                 request.paths.map((path) => ({
-                                  name: path.split("/").at(-1) ?? path,
+                                  name: pathBasename(path),
                                   path,
                                   type: mediaTypeForPath(path),
                                 })),

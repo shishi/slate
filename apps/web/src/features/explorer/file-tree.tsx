@@ -3,6 +3,7 @@ import { ja } from "../../ui/ja";
 import { useTouchLongPress } from "../../ui/use-touch-long-press";
 import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { EntryActions } from "./entry-actions";
+import { compareExtensions, pathBasename } from "./file-name";
 
 export type FileTreeEntry = {
   path: string;
@@ -81,17 +82,15 @@ function loadPreferences(defaultShowHidden: boolean): ExplorerPreferences {
     const value = localStorage.getItem(EXPLORER_PREFERENCES_KEY);
     if (!value) return { showHidden: defaultShowHidden, sortOrder: "name" };
     const stored = JSON.parse(value) as Partial<ExplorerPreferences>;
-    const sortOrder = ["name", "updated", "type"].includes(
-      stored.sortOrder ?? "",
-    )
-      ? stored.sortOrder
-      : "name";
     return {
       showHidden:
         typeof stored.showHidden === "boolean"
           ? stored.showHidden
           : defaultShowHidden,
-      sortOrder: sortOrder as SortOrder,
+      sortOrder:
+        stored.sortOrder === "updated" || stored.sortOrder === "type"
+          ? stored.sortOrder
+          : "name",
       collapsedPaths: Array.isArray(stored.collapsedPaths)
         ? stored.collapsedPaths.filter(
             (path): path is string => typeof path === "string",
@@ -116,12 +115,8 @@ function parentPath(path: string): string | undefined {
   return separator === -1 ? undefined : path.slice(0, separator);
 }
 
-function basename(path: string): string {
-  return path.split("/").at(-1) ?? path;
-}
-
 function destinationPath(sourcePath: string, directoryPath: string): string {
-  const name = basename(sourcePath);
+  const name = pathBasename(sourcePath);
   return directoryPath ? `${directoryPath}/${name}` : name;
 }
 
@@ -206,7 +201,7 @@ function FileKindIcon({ entry }: { entry: FileTreeEntry }) {
 }
 
 function entryName(entry: FileTreeEntry): string {
-  return basename(entry.path);
+  return pathBasename(entry.path);
 }
 
 function compareNames(left: FileTreeEntry, right: FileTreeEntry): number {
@@ -236,15 +231,7 @@ function compareTreeEntries(sortOrder: SortOrder) {
     } else if (sortOrder === "type") {
       const leftName = entryName(left.entry);
       const rightName = entryName(right.entry);
-      const leftExtension = leftName.includes(".")
-        ? (leftName.split(".").at(-1) ?? "")
-        : "";
-      const rightExtension = rightName.includes(".")
-        ? (rightName.split(".").at(-1) ?? "")
-        : "";
-      const difference = leftExtension.localeCompare(rightExtension, "en", {
-        sensitivity: "base",
-      });
+      const difference = compareExtensions(leftName, rightName);
       if (difference !== 0) return difference;
     }
     return compareNames(left.entry, right.entry);
@@ -371,7 +358,7 @@ export function FileTree({
   const basenameCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const entry of entries) {
-      const basename = entry.path.split("/").at(-1) ?? entry.path;
+      const basename = entryName(entry);
       counts.set(basename, (counts.get(basename) ?? 0) + 1);
     }
     return counts;
@@ -824,7 +811,7 @@ export function FileTree({
   const renderNode = (node: TreeNode) => {
     const { entry } = node;
     if (entry.hidden && !hiddenVisible) return null;
-    const label = entry.path.split("/").at(-1) ?? entry.path;
+    const label = entryName(entry);
     const duplicateBasename = (basenameCounts.get(label) ?? 0) > 1;
     const accessibleLabel = duplicateBasename
       ? `${label}（${entry.path}）`
