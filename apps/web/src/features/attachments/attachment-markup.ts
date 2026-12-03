@@ -1,4 +1,5 @@
 import { mediaKind, mediaTypeForPath } from "../../../../../shared/media-kind";
+import { hasControlCharacter } from "../../../../../shared/vault-path";
 
 export type AttachmentLanguage = "markdown" | "html" | "plain";
 
@@ -41,14 +42,11 @@ function isExplorerExcludedName(name: string): boolean {
 
 export function safeAttachmentName(name: string): string {
   const normalized = [...name.normalize("NFC")]
-    .map((character) => {
-      const codePoint = character.codePointAt(0) ?? 0;
-      return codePoint <= 0x1f ||
-        codePoint === 0x7f ||
-        unsafePortableCharacter.test(character)
+    .map((character) =>
+      hasControlCharacter(character) || unsafePortableCharacter.test(character)
         ? "-"
-        : character;
-    })
+        : character,
+    )
     .join("")
     .replace(/[. ]+$/u, "");
   if (!normalized || normalized === "." || normalized === "..") {

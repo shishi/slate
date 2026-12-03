@@ -1,4 +1,5 @@
 import { markdownLanguage } from "@codemirror/lang-markdown";
+import { isEscapedAt } from "../../../../../shared/markdown-syntax";
 import { ja } from "../../ui/ja";
 import type { MarkdownEdit, MarkdownSelection } from "./markdown-editing";
 
@@ -70,25 +71,13 @@ function sourceLines(source: string): SourceLine[] {
   return lines;
 }
 
-function isEscaped(value: string, offset: number): boolean {
-  let backslashes = 0;
-  for (
-    let index = offset - 1;
-    index >= 0 && value[index] === "\\";
-    index -= 1
-  ) {
-    backslashes += 1;
-  }
-  return backslashes % 2 === 1;
-}
-
 function parseRow(line: string): ParsedRow | null {
   const ranges: Array<{ from: number; to: number }> = [];
   let cellFrom = 0;
   let separators = 0;
 
   for (let index = 0; index < line.length; index += 1) {
-    if (line[index] === "|" && !isEscaped(line, index)) {
+    if (line[index] === "|" && !isEscapedAt(line, index)) {
       ranges.push({ from: cellFrom, to: index });
       cellFrom = index + 1;
       separators += 1;
@@ -450,7 +439,7 @@ function insertedTable(
   const escapeTablePipes = (value: string) => {
     let escaped = "";
     for (let index = 0; index < value.length; index += 1) {
-      if (value[index] === "|" && !isEscaped(value, index)) escaped += "\\";
+      if (value[index] === "|" && !isEscapedAt(value, index)) escaped += "\\";
       escaped += value[index];
     }
     return escaped;

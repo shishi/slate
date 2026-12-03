@@ -1,6 +1,15 @@
+import {
+  isEscapedAt,
+  parseWikiReference,
+  type WikiReference,
+} from "../../../../../shared/markdown-syntax";
+
+export { parseWikiReference, type WikiReference };
+
 import { decodeNamedCharacterReference } from "decode-named-character-reference";
 import { decodeNumericCharacterReference } from "micromark-util-decode-numeric-character-reference";
 import {
+  normalizedWikiTarget,
   wikiBasenameIndex,
   wikiTarget,
 } from "../../../../../shared/document-references";
@@ -27,12 +36,6 @@ type RemarkNode = {
 
 type VFileLike = { value?: unknown };
 
-export type WikiReference = {
-  target: string;
-  heading: string | null;
-  alias: string | null;
-};
-
 export type ObsidianMarkdownOptions = {
   documentPath: string;
   availablePaths?: readonly string[];
@@ -41,77 +44,17 @@ export type ObsidianMarkdownOptions = {
 const obsidianToken =
   /!?\[\[[^\]\n]+\]\]|==[^=\n]+==|#[\p{Letter}\p{Number}_-]+(?:\/[\p{Letter}\p{Number}_-]+)*/gu;
 
-function hasControlCharacter(value: string): boolean {
-  return [...value].some((character) => {
-    const codePoint = character.codePointAt(0) ?? 0;
-    return codePoint <= 0x1f || codePoint === 0x7f;
-  });
-}
-
-export function parseWikiReference(source: string): WikiReference | null {
-  if (!source || hasControlCharacter(source) || source.includes("\\")) {
-    return null;
-  }
-  const separator = source.indexOf("|");
-  const rawTarget = (
-    separator >= 0 ? source.slice(0, separator) : source
-  ).trim();
-  const alias = separator >= 0 ? source.slice(separator + 1).trim() : null;
-  if (separator >= 0 && !alias) return null;
-
-  const headingSeparator = rawTarget.indexOf("#");
-  const target = (
-    headingSeparator >= 0 ? rawTarget.slice(0, headingSeparator) : rawTarget
-  ).trim();
-  const heading =
-    headingSeparator >= 0 ? rawTarget.slice(headingSeparator + 1).trim() : null;
-  if ((!target && !heading) || (headingSeparator >= 0 && !heading)) return null;
-  return { alias, heading, target };
-}
-
-function normalizedTargetPath(
-  documentPath: string,
-  rawTarget: string,
-): string | null {
-  if (
-    !rawTarget ||
-    rawTarget !== rawTarget.trim() ||
-    rawTarget.includes("\\") ||
-    hasControlCharacter(rawTarget)
-  ) {
-    return null;
-  }
-  const rootRelative =
-    rawTarget.startsWith("/") ||
-    (rawTarget.includes("/") &&
-      !rawTarget.startsWith("./") &&
-      !rawTarget.startsWith("../"));
-  const segments = rootRelative
-    ? []
-    : documentPath.split("/").slice(0, -1).filter(Boolean);
-  for (const segment of rawTarget.replace(/^\//, "").split("/")) {
-    if (!segment || segment === ".") continue;
-    if (segment === "..") {
-      if (segments.length === 0) return null;
-      segments.pop();
-      continue;
-    }
-    if (segment.includes("#") || segment.includes("|")) return null;
-    segments.push(segment);
-  }
-  if (segments.length === 0) return null;
-  const basename = segments.at(-1) ?? "";
-  if (!basename.includes(".")) segments[segments.length - 1] = `${basename}.md`;
-  return segments.join("/");
-}
-
 export function resolveWikiTarget(
   documentPath: string,
   rawTarget: string,
   availablePaths?: readonly string[],
 ): string | null {
   if (!rawTarget) return documentPath;
-  if (!availablePaths) return normalizedTargetPath(documentPath, rawTarget);
+  if (!availablePaths) {
+    const path = normalizedWikiTarget(documentPath, rawTarget);
+    if (!path) return null;
+    return path.split("/").at(-1)?.includes(".") ? path : `${path}.md`;
+  }
   const available = new Set(availablePaths);
   return (
     wikiTarget(
@@ -241,18 +184,6 @@ function rawNodeValue(node: RemarkNode, source: string): string {
   return typeof from === "number" && typeof to === "number"
     ? source.slice(from, to)
     : (node.value ?? "");
-}
-
-function isEscapedAt(source: string, index: number): boolean {
-  let backslashes = 0;
-  for (
-    let cursor = index - 1;
-    cursor >= 0 && source[cursor] === "\\";
-    cursor -= 1
-  ) {
-    backslashes += 1;
-  }
-  return backslashes % 2 === 1;
 }
 
 function characterReferenceAt(

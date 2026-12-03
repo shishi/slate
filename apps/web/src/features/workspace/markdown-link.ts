@@ -1,3 +1,4 @@
+import { hasControlCharacter } from "../../../../../shared/vault-path";
 import type { MarkdownEdit, MarkdownSelection } from "./markdown-editing";
 
 export type MarkdownLinkStyle = "wiki" | "markdown";
@@ -13,13 +14,6 @@ export type MarkdownLinkOptions = {
 
 function hasUriScheme(value: string): boolean {
   return /^[a-z][a-z\d+.-]*:/i.test(value);
-}
-
-function hasControlCharacter(value: string): boolean {
-  return [...value].some((character) => {
-    const codePoint = character.codePointAt(0) ?? 0;
-    return codePoint <= 0x1f || codePoint === 0x7f;
-  });
 }
 
 function withoutMarkdownExtension(target: string): string {

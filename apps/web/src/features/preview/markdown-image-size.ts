@@ -1,3 +1,4 @@
+import { isEscapedAt } from "../../../../../shared/markdown-syntax";
 export const MIN_MARKDOWN_IMAGE_WIDTH = 32;
 export const MAX_MARKDOWN_IMAGE_WIDTH = 4_096;
 
@@ -55,8 +56,6 @@ function relativeVaultPath(
   const from = documentPath.split("/");
   const to = targetPath.split("/");
   if (
-    from.length === 0 ||
-    to.length === 0 ||
     [...from, ...to].some(
       (segment) =>
         !segment ||
@@ -111,11 +110,7 @@ function closingUnescapedBracket(token: string): number {
   let depth = 1;
   for (let index = 2; index < token.length; index += 1) {
     if (token[index] !== "[" && token[index] !== "]") continue;
-    let escapes = 0;
-    for (let cursor = index - 1; token[cursor] === "\\"; cursor -= 1) {
-      escapes += 1;
-    }
-    if (escapes % 2 !== 0) continue;
+    if (isEscapedAt(token, index)) continue;
     if (token[index] === "[") {
       depth += 1;
       continue;
@@ -127,7 +122,6 @@ function closingUnescapedBracket(token: string): number {
 }
 
 function resizeStandardImage(token: string, width: number): string | null {
-  if (!token.startsWith("![")) return null;
   const close = closingUnescapedBracket(token);
   const target = token.slice(close + 1);
   if (close < 2) return null;

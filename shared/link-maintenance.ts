@@ -132,9 +132,7 @@ function withoutOptionalMarkdownExtension(
   oldTarget: string,
   oldTargetPath: string,
 ) {
-  return hasMarkdownExtension(oldTargetPath) &&
-    !hasMarkdownExtension(oldTarget) &&
-    hasMarkdownExtension(path)
+  return hasMarkdownExtension(oldTargetPath) && !hasMarkdownExtension(oldTarget)
     ? stripMarkdownExtension(path)
     : path;
 }

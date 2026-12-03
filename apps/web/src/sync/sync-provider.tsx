@@ -27,6 +27,7 @@ import {
   decodeTextToUtf8,
   encodeEditableText,
 } from "../../../../shared/text-codec";
+import { hasControlCharacter } from "../../../../shared/vault-path";
 import {
   compareSearchResults,
   extractMarkdownTags,
@@ -2790,10 +2791,7 @@ export function createOfflineApi(
             /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(segment),
         ) ||
         /[\\<>:"|?*]/.test(path) ||
-        [...path].some(
-          (character) =>
-            character.charCodeAt(0) <= 0x1f || character.charCodeAt(0) === 0x7f,
-        ) ||
+        hasControlCharacter(path) ||
         (!directory && !upload && !/\.(md|markdown|html|htm)$/i.test(path))
       )
         throw new Error("invalid_vault_path");

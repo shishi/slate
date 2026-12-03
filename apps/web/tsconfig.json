@@ -21,6 +21,8 @@
     "../../shared/document-references.ts",
     "../../shared/link-maintenance.ts",
     "../../shared/markdown-path.ts",
+    "../../shared/vault-path.ts",
+    "../../shared/markdown-syntax.ts",
     "../../shared/directory-content.ts",
     "../../shared/property-types.ts",
     "vite.config.ts",

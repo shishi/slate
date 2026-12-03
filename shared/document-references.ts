@@ -19,6 +19,8 @@ import {
   type VaultReferenceSyntax,
 } from "./asset-references";
 import { hasMarkdownExtension, MARKDOWN_EXTENSIONS } from "./markdown-path";
+import { isEscapedAt } from "./markdown-syntax";
+import { hasControlCharacter, vaultContentPath } from "./vault-path";
 
 export type MarkdownReferenceOccurrence = {
   kind: "markdown" | "wiki";
@@ -76,97 +78,26 @@ function comparePath(left: string, right: string): number {
           : 0;
 }
 
-const scheme = /^[a-z][a-z\d+.-]*:/i;
 const maxMarkdownLinkDelimiters = 8_192;
-
-function hasControlCharacter(value: string): boolean {
-  return [...value].some((character) => {
-    const codePoint = character.codePointAt(0) ?? 0;
-    return codePoint <= 0x1f || codePoint === 0x7f;
-  });
-}
-
-function safeVaultSegments(path: string): string[] | undefined {
-  const segments = path.split("/");
-  return segments.length > 0 &&
-    segments.every(
-      (segment) =>
-        segment &&
-        segment !== "." &&
-        segment !== ".." &&
-        !segment.includes("\\") &&
-        !hasControlCharacter(segment),
-    )
-    ? segments
-    : undefined;
-}
 
 export function standardTarget(
   sourcePath: string,
   rawTarget: string,
   existingPaths: ReadonlySet<string>,
 ): string | undefined {
-  if (
-    !rawTarget ||
-    rawTarget !== rawTarget.trim() ||
-    rawTarget.includes("\\") ||
-    hasControlCharacter(rawTarget)
-  ) {
-    return undefined;
-  }
-  const rootRelative = rawTarget.startsWith("/") && !rawTarget.startsWith("//");
-  const rawPath = (rawTarget.split(/[?#]/, 1)[0] ?? "").slice(
-    rootRelative ? 1 : 0,
-  );
-  const rawSegments = rawPath.split("/");
-  let decodedSegments: string[];
-  try {
-    decodedSegments = rawSegments.map(decodeURIComponent);
-  } catch {
-    return undefined;
-  }
-  if (
-    decodedSegments.length === 0 ||
-    decodedSegments.some(
-      (segment, index) =>
-        !segment ||
-        segment.includes("/") ||
-        segment.includes("\\") ||
-        hasControlCharacter(segment) ||
-        (!rootRelative && index === 0 && scheme.test(segment)) ||
-        ((segment === "." || segment === "..") &&
-          rawSegments[index] !== segment),
-    )
-  ) {
-    return undefined;
-  }
-  const sourceSegments = safeVaultSegments(sourcePath);
-  if (!sourceSegments) return undefined;
-  const canonical = rootRelative ? [] : sourceSegments.slice(0, -1);
-  for (const segment of decodedSegments) {
-    if (segment === ".") continue;
-    if (segment === "..") {
-      if (canonical.length === 0) return undefined;
-      canonical.pop();
-      continue;
-    }
-    canonical.push(segment);
-  }
-  if (canonical.length === 0) return undefined;
-  const target = canonical.join("/");
-  return existingPaths.has(target) ? target : "";
+  const path = vaultContentPath(sourcePath, rawTarget);
+  if (path === null) return undefined;
+  return existingPaths.has(path) ? path : "";
 }
 
-function normalizedWikiTarget(
+export function normalizedWikiTarget(
   sourcePath: string,
   rawTarget: string,
 ): string | undefined {
   if (
     rawTarget !== rawTarget.trim() ||
     rawTarget.includes("\\") ||
-    [...rawTarget].some((character) => {
-      return hasControlCharacter(character);
-    })
+    hasControlCharacter(rawTarget)
   ) {
     return undefined;
   }
@@ -209,7 +140,7 @@ export function wikiTarget(
       ).filter((candidate) => existingPaths.has(candidate));
   if (markdownCandidates.length === 1) return markdownCandidates[0];
   if (markdownCandidates.length > 1) return "";
-  if (rawTarget.includes("/") || rawTarget.startsWith("/")) return "";
+  if (rawTarget.includes("/")) return "";
   const basename = normalized.split("/").at(-1);
   if (!basename) return undefined;
   const indexedCandidates = [
@@ -595,18 +526,6 @@ function parseReferenceMarkdown(source: string): MarkdownNode {
   markdownTreeCharacters += source.length;
   markdownTreeNodes += nodes;
   return root;
-}
-
-function isEscapedAt(source: string, index: number): boolean {
-  let precedingBackslashes = 0;
-  for (
-    let cursor = index - 1;
-    cursor >= 0 && source[cursor] === "\\";
-    cursor -= 1
-  ) {
-    precedingBackslashes += 1;
-  }
-  return precedingBackslashes % 2 === 1;
 }
 
 function obsidianCommentMarkers(node: MarkdownNode, source: string): number[] {

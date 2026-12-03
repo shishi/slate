@@ -32,6 +32,7 @@ import {
   type TextFormat,
 } from "../../../../shared/text-codec";
 import { mergeText } from "../../../../shared/text-merge";
+import { hasControlCharacter } from "../../../../shared/vault-path";
 import { VaultError } from "../domain/errors";
 import {
   assertWriteRootsSeparated,
@@ -546,13 +547,6 @@ export async function assertStateRootOutsideVaultCanonical(
 const reservedCharacters = /[<>:"|?*]/;
 const deviceBasename = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 
-function includesControlCharacter(value: string): boolean {
-  return [...value].some((character) => {
-    const codePoint = character.codePointAt(0) ?? 0;
-    return codePoint <= 0x1f || codePoint === 0x7f;
-  });
-}
-
 function hashBytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -774,7 +768,7 @@ export function validateMutationPath(path: string): string {
   for (const segment of safePath.split("/")) {
     if (
       reservedCharacters.test(segment) ||
-      includesControlCharacter(segment) ||
+      hasControlCharacter(segment) ||
       /[. ]$/.test(segment) ||
       deviceBasename.test(segment)
     ) {
@@ -855,7 +849,7 @@ function validateTrashId(trashId: string): string {
     trashId === "." ||
     trashId === ".." ||
     basename(trashId) !== trashId ||
-    includesControlCharacter(trashId) ||
+    hasControlCharacter(trashId) ||
     trashId.startsWith(".slate-tmp-")
   ) {
     throw new ChangeError("invalid_vault_path");

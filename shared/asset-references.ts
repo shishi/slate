@@ -1,3 +1,5 @@
+import { isEscapedAt, parseWikiReference } from "./markdown-syntax";
+
 type AssetReferenceKind = "markdown" | "html" | "css";
 
 export type ReferenceSource = {
@@ -149,49 +151,13 @@ export function extractWikiReferenceOccurrences(
   source: string,
 ): Array<VaultReferenceOccurrence & { kind: "wiki" }> {
   return [...source.matchAll(/!?\[\[([^\]\n]+)\]\]/g)].flatMap((match) => {
-    const matchIndex = match.index ?? 0;
-    let precedingBackslashes = 0;
-    for (
-      let index = matchIndex - 1;
-      index >= 0 && source[index] === "\\";
-      index -= 1
-    ) {
-      precedingBackslashes += 1;
-    }
-    if (precedingBackslashes % 2 === 1) return [];
-    const body = match[1] ?? "";
-    if (
-      body.includes("\\") ||
-      [...body].some((character) => {
-        const codePoint = character.codePointAt(0) ?? 0;
-        return codePoint <= 0x1f || codePoint === 0x7f;
-      })
-    ) {
-      return [];
-    }
-    const aliasSeparator = body.indexOf("|");
-    const targetAndHeading =
-      aliasSeparator >= 0 ? body.slice(0, aliasSeparator) : body;
-    const rawTarget = targetAndHeading.trim();
-    if (aliasSeparator >= 0 && !body.slice(aliasSeparator + 1).trim())
-      return [];
-    const headingSeparator = rawTarget.indexOf("#");
-    const targetPart =
-      headingSeparator >= 0 ? rawTarget.slice(0, headingSeparator) : rawTarget;
-    const target = targetPart.trim();
-    const heading =
-      headingSeparator >= 0 ? rawTarget.slice(headingSeparator + 1).trim() : "";
-    if ((!target && !heading) || (headingSeparator >= 0 && !heading)) return [];
-    const bodyOffset = match[0]?.startsWith("!") ? 3 : 2;
-    const targetAndHeadingOffset = body.indexOf(targetAndHeading);
-    const targetPartOffset = targetAndHeading.indexOf(targetPart);
-    const leadingWhitespace = targetPart.length - targetPart.trimStart().length;
-    const start =
-      matchIndex +
-      bodyOffset +
-      targetAndHeadingOffset +
-      targetPartOffset +
-      leadingWhitespace;
+    if (isEscapedAt(source, match.index)) return [];
+    const body = match[1];
+    const reference = parseWikiReference(body);
+    if (!reference) return [];
+    const target = reference.target;
+    const bodyOffset = match[0].startsWith("!") ? 3 : 2;
+    const start = match.index + bodyOffset + body.indexOf(target);
     return [
       {
         kind: "wiki" as const,
