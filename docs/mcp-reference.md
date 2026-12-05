@@ -4,7 +4,7 @@ Slate Main の `/mcp` は Model Context Protocol（MCP）の Streamable HTTP に
 
 ## 接続と参照範囲
 
-Main の `SLATE_ALLOWED_ORIGIN` が HTTPS の `.ts.net` ホストなら、同じオリジンの `/mcp` が有効になります。Slate は Host と、送信元が付けた Origin を検査します。[運用ガイド](server-operations.md#公開範囲とホスト管理)に従い、localhost の Main に Tailscale Serve から転送します。内蔵認証はないため、到達できる端末は tailnet 内に限定してください。
+Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_ORIGIN` と一致すること、送信元が Origin を付けた場合はその値も一致することを検査し、外れた要求を `mcp_origin_mismatch` で拒否します。[運用ガイド](server-operations.md#公開範囲とホスト管理)に従い、localhost の Main に Tailscale Serve などから転送します。内蔵認証はないため、到達できる端末は tailnet などホスト側で限定してください。
 
 対象はサーバー上の Vault です。[同期対象外の一時ファイル](feature-reference.md#ファイル操作と添付)を除き、`.obsidian` や `.git` などの隠しファイルも含みます。端末だけの下書きは読めません。ごみ箱・履歴・サーバーの競合には専用ツールを使います。
 

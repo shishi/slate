@@ -16,7 +16,7 @@ ChatGPT Plus の個人用接続を作る前に、Web 版の [Plugins](https://ch
 
 ## 1. Main を私設 HTTPS で公開する
 
-[運用ガイドの公開設定](server-operations.md#公開範囲とホスト管理)に従い、Main を localhost で待ち受け、Tailscale Serve から転送します。Main の `SLATE_ALLOWED_ORIGIN` は HTTPS の `.ts.net` URL に合わせます。この条件で Main が `/mcp` を有効にします。HTML 実行用の Run はこの接続には使いません。
+[運用ガイドの公開設定](server-operations.md#公開範囲とホスト管理)に従い、Main を localhost で待ち受け、Tailscale Serve から転送します。Main の `SLATE_ALLOWED_ORIGIN` は Tailscale Serve の HTTPS URL に合わせます。Main の `/mcp` は、Host がこの値と一致し、Origin を付けた場合はその値も一致する要求だけを受け付けます。HTML 実行用の Run はこの接続には使いません。
 
 ## 2. Tunnel と実行用キーを用意する
 

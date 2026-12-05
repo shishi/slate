@@ -50,13 +50,7 @@ export function registerMcpRoutes(
   coordinator?: ChangeCoordinator,
 ): void {
   const origin = new URL(config.allowedOrigin);
-  if (
-    origin.protocol !== "https:" ||
-    !origin.hostname.endsWith(".ts.net") ||
-    !ledger ||
-    !coordinator
-  )
-    return;
+  if (!ledger || !coordinator) return;
   const pathSchema = z.string().min(1);
   const uploads = new Map<
     string,
@@ -1084,14 +1078,14 @@ export function registerMcpRoutes(
     return server;
   });
   const enforceOrigin: MiddlewareHandler = async (context, next) => {
-    // Tailnet membership is enforced by the host's private Tailscale Serve
-    // listener. A container sees the bridge peer, not the original tailnet IP.
+    // Blocks DNS rebinding and cross-site calls: Host must be the configured
+    // origin, and a browser-sent Origin must match it. This is not auth.
     if (
       new URL(context.req.url).host !== origin.host ||
       (context.req.header("Origin") &&
         context.req.header("Origin") !== origin.origin)
     )
-      return context.json({ code: "mcp_tailnet_required" }, 403);
+      return context.json({ code: "mcp_origin_mismatch" }, 403);
     await next();
   };
   app.use("/mcp", enforceOrigin);

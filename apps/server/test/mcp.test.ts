@@ -1236,14 +1236,38 @@ test("accepts the private reverse proxy and rejects foreign Origins and Hosts be
   } finally {
     server.stop(true);
   }
-  const localApp = createApp(
-    { ...config(), allowedOrigin: "http://localhost:5173" },
-    { ledger },
-  );
-  expect((await localApp.request("/mcp", { method: "POST" })).status).toBe(404);
   expect(ledger.listMcpAudit().map((entry) => entry.tool)).toContain(
     "save_text",
   );
+});
+
+test("serves MCP on a custom-domain origin and rejects a mismatched Host or Origin", async () => {
+  const customOrigin = "https://notes.example.com";
+  app = createApp(
+    { ...config(), allowedOrigin: customOrigin },
+    { ledger, coordinator },
+  );
+  expect(
+    (await rpc("tools/list", {}, { host: customOrigin, origin: customOrigin }))
+      .status,
+  ).toBe(200);
+  for (const options of [
+    { host: customOrigin, origin: "https://evil.example" },
+    { host: "https://evil.example" },
+    { host: origin },
+  ]) {
+    const response = await rpc("tools/list", {}, options);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ code: "mcp_origin_mismatch" });
+  }
+  const readOnlyApp = createApp(
+    { ...config(), allowedOrigin: customOrigin },
+    { ledger },
+  );
+  expect(
+    (await readOnlyApp.request(`${customOrigin}/mcp`, { method: "POST" }))
+      .status,
+  ).toBe(404);
 });
 
 test("bounds audit metadata to 90 days and 10000 records across restart with activity pagination", async () => {
