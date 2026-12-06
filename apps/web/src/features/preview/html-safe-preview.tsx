@@ -28,11 +28,10 @@ function rewriteDependencyUrls(document: Document, path: string): void {
         : vaultContentUrl(path, rawUrl);
     const srcset = element.getAttribute("srcset");
     if (srcset !== null) {
+      // Only embedded images stay: a Vault candidate may be missing, and a high-density screen would
+      // pick it over a src that works.
       const candidates = image
-        ? parseSrcset(srcset).flatMap(({ url, descriptor }) => {
-            const rewritten = rewrite(url);
-            return rewritten ? [{ url: rewritten, descriptor }] : [];
-          })
+        ? parseSrcset(srcset).filter(({ url }) => isEmbeddedImageUrl(url))
         : [];
       if (candidates.length)
         element.setAttribute("srcset", serializeSrcset(candidates));

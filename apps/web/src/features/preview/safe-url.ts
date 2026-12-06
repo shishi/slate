@@ -27,6 +27,9 @@ export type SrcsetCandidate = { url: string; descriptor: string };
 const srcsetDescriptor =
   /^(?:\d+[wh]|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?x)$/i;
 
+// srcset separates its parts with ASCII whitespace only; a no-break space belongs to the URL.
+const asciiWhitespace = /[\t\n\f\r ]/;
+
 // HTML's srcset parsing: a URL runs to the next whitespace, so a data URL keeps its commas, and its
 // descriptors run to the next comma outside parentheses. Parentheses do not nest: the first `)` ends
 // them, as in browsers. Any other split would let a browser load a URL that this parser read as a
@@ -35,13 +38,17 @@ export function parseSrcset(value: string): SrcsetCandidate[] {
   const candidates: SrcsetCandidate[] = [];
   let position = 0;
   while (position < value.length) {
-    while (position < value.length && /[\s,]/.test(value[position])) position++;
+    while (
+      position < value.length &&
+      (asciiWhitespace.test(value[position]) || value[position] === ",")
+    )
+      position++;
     if (position >= value.length) break;
     let end = position;
-    while (end < value.length && !/\s/.test(value[end])) end++;
+    while (end < value.length && !asciiWhitespace.test(value[end])) end++;
     let url = value.slice(position, end);
     position = end;
-    let descriptor = "";
+    let descriptors: string[] = [];
     if (url.endsWith(",")) url = url.replace(/,+$/, "");
     else {
       const start = position;
@@ -53,15 +60,13 @@ export function parseSrcset(value: string): SrcsetCandidate[] {
         else if (character === ",") break;
         position++;
       }
-      descriptor = value.slice(start, position).trim();
+      descriptors = value
+        .slice(start, position)
+        .split(/[\t\n\f\r ]+/)
+        .filter(Boolean);
     }
-    if (
-      url &&
-      descriptor
-        .split(/\s+/)
-        .every((token) => !token || srcsetDescriptor.test(token))
-    )
-      candidates.push({ url, descriptor });
+    if (url && descriptors.every((token) => srcsetDescriptor.test(token)))
+      candidates.push({ url, descriptor: descriptors.join(" ") });
   }
   return candidates;
 }

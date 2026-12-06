@@ -109,6 +109,19 @@ describe("HTML実行 snapshot", () => {
     expect(read).toHaveBeenCalledWith("site/wide.png");
   });
 
+  test("runs without srcset candidates that are missing from the Vault", async () => {
+    const bundle = await buildHtmlRunBundle(
+      "index.html",
+      '<img src="a.png" srcset="a.png 1x, missing@2x.png 2x">',
+      async (path) => {
+        if (path === "missing@2x.png") throw new Error("missing");
+        return new Uint8Array([137, 80, 78, 71]);
+      },
+    );
+    expect(bundle.html).toContain('srcset="data:image/png;base64,iVBORw== 1x"');
+    expect(bundle.html).not.toContain("missing@2x.png");
+  });
+
   test("refuses snapshots larger than 50 MiB before execution", async () => {
     await expect(
       buildHtmlRunBundle(

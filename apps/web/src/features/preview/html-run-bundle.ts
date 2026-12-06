@@ -253,12 +253,23 @@ export async function buildHtmlRunBundle(
       ) {
         const srcset = attribute(node, "srcset");
         if (srcset) {
+          // Alternative resolutions are optional: a missing candidate is dropped instead of stopping
+          // the run, as long as size and dependency limits still apply.
           const candidates = [];
-          for (const { url, descriptor } of parseSrcset(srcset))
-            candidates.push({
-              url: await binaryUrl(path, url, 1),
-              descriptor,
-            });
+          for (const { url, descriptor } of parseSrcset(srcset)) {
+            try {
+              candidates.push({
+                url: await binaryUrl(path, url, 1),
+                descriptor,
+              });
+            } catch (error) {
+              if (
+                !(error instanceof Error) ||
+                !error.message.startsWith("run_dependency_unavailable:")
+              )
+                throw error;
+            }
+          }
           setAttribute(node, "srcset", serializeSrcset(candidates));
         }
         for (const name of ["src", "poster"]) {

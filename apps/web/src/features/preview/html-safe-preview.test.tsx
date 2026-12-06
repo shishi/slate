@@ -126,8 +126,9 @@ describe("HtmlSafePreview", () => {
     expect(attribute("#svg", "src")).toBe(
       'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"></svg>',
     );
+    // A Vault candidate may not exist, and a high-density screen would pick it over a working src.
     expect(attribute("#set", "srcset")).toBe(
-      "data:image/webp;base64,U0VU 1240w, /api/v1/content?path=img%2Fwide.png 2x",
+      "data:image/webp;base64,U0VU 1240w",
     );
     expect(attribute("#source", "srcset")).toBe(
       "data:image/avif;base64,U09VUkNF",
@@ -157,8 +158,9 @@ describe("HtmlSafePreview", () => {
       <HtmlSafePreview
         path="index.html"
         source={[
-          '<img id="nested" srcset="data:image/png;base64,QQ== ((x) , /api/v1/status?probe=1 1x">',
+          '<img id="nested" srcset="data:image/png;base64,QQ== ((x) , /api/v1/status?probe=1 1x, data:image/png;base64,Qg== 2x">',
           '<img id="invalid" srcset="data:image/png;base64,QQ== 1x /api/v1/status, data:image/png;base64,Qg== 2x">',
+          '<img id="nbsp" srcset="data:image/png;base64,QQ==&nbsp;1x, data:image/png;base64,Qg== 2x">',
         ].join("")}
       />,
     );
@@ -166,10 +168,14 @@ describe("HtmlSafePreview", () => {
       screen.getByTitle("HTML プレビュー").getAttribute("srcdoc") ?? "";
     const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
     expect(parsed.querySelector("#nested")?.getAttribute("srcset")).toBe(
-      "/api/v1/content?path=api%2Fv1%2Fstatus 1x",
+      "data:image/png;base64,Qg== 2x",
     );
     expect(parsed.querySelector("#invalid")?.getAttribute("srcset")).toBe(
       "data:image/png;base64,Qg== 2x",
+    );
+    // Only ASCII whitespace separates srcset parts, so a no-break space stays inside the URL.
+    expect(parsed.querySelector("#nbsp")?.getAttribute("srcset")).toBe(
+      "data:image/png;base64,QQ== 1x, data:image/png;base64,Qg== 2x",
     );
     expect(srcDoc).not.toContain("/api/v1/status");
   });
