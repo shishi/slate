@@ -329,4 +329,14 @@ async function openExplorerDrawer(page: Page): Promise<void> {
     )
   )
     await explorer.tap();
+  // The drawer slides in; measure positions only after it has settled.
+  await expect
+    .poll(() =>
+      page
+        .locator(".explorer-panel")
+        .evaluate(
+          (panel) => new DOMMatrix(getComputedStyle(panel).transform).m41,
+        ),
+    )
+    .toBe(0);
 }
