@@ -855,12 +855,11 @@ for (const directory of [false, true]) {
       .getByRole("button", { name: "ごみ箱を開く", exact: true })
       .click();
     await page.getByRole("button", { name: "表示を更新", exact: true }).click();
-    await page
-      .getByRole("option", {
-        name: `${sourcePath} ${sourcePath}`,
-        exact: true,
-      })
-      .click();
+    // Each Trash item also shows its deletion time.
+    const trashItem = page
+      .getByRole("option")
+      .filter({ has: page.getByText(sourcePath, { exact: true }).first() });
+    await trashItem.click();
     await page
       .getByRole("dialog", { name: "ごみ箱の内容" })
       .getByRole("button", { name: "閉じる", exact: true })
@@ -870,12 +869,7 @@ for (const directory of [false, true]) {
       .getByRole("dialog", { name: "完全削除の確認" })
       .getByRole("button", { name: "キャンセル", exact: true })
       .click();
-    await expect(
-      page.getByRole("option", {
-        name: `${sourcePath} ${sourcePath}`,
-        exact: true,
-      }),
-    ).toBeVisible();
+    await expect(trashItem).toBeVisible();
     await page
       .getByRole("button", { name: "別の場所へ復元", exact: true })
       .click();

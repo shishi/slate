@@ -514,8 +514,10 @@ test("shows a symlink as entry information and restores it offline without openi
     .click();
   await expect(entry).toHaveCount(0);
   await page.getByRole("button", { name: "ごみ箱を開く", exact: true }).click();
+  // Each Trash item also shows its deletion time.
   await page
-    .getByRole("option", { name: "alias.md alias.md", exact: true })
+    .getByRole("option")
+    .filter({ has: page.getByText("alias.md", { exact: true }).first() })
     .click();
   await page
     .getByRole("dialog", { name: "ごみ箱の内容" })
