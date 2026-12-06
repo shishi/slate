@@ -305,10 +305,13 @@ test("completes native HTML tags alongside Markdown-specific completions", async
   view.dispatch({ selection: { anchor: 3 } });
   view.focus();
   expect(startCompletion(view)).toBe(true);
-  await waitFor(() =>
-    expect(currentCompletions(view.state).map(({ label }) => label)).toContain(
-      "div",
-    ),
+  // About 0.35 s alone; the default 1 s wait expired once while the parallel suite shared a loaded host.
+  await waitFor(
+    () =>
+      expect(
+        currentCompletions(view.state).map(({ label }) => label),
+      ).toContain("div"),
+    { timeout: 5_000 },
   );
 });
 
