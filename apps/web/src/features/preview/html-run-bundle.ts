@@ -1,7 +1,8 @@
-import { generate, ident, parse as parseCss, walk } from "css-tree";
+import { generate, ident, walk } from "css-tree";
 import { init, parse as parseModules } from "es-module-lexer";
 import { type DefaultTreeAdapterMap, parse, serialize } from "parse5";
 import { mediaTypeForPath } from "../../../../../shared/media-kind";
+import { parseCss } from "./parse-css";
 import { vaultContentPath } from "./safe-url";
 
 export const RUN_MAX_BYTES = 50 * 1024 * 1024;
@@ -93,12 +94,7 @@ export async function buildHtmlRunBundle(
     depth: number,
     ancestors: Set<string>,
   ): Promise<string> => {
-    const tree = parseCss(source, {
-      parseCustomProperty: true,
-      onParseError(error) {
-        throw error;
-      },
-    });
+    const tree = parseCss(source);
     const references: Array<{ node: { value: string }; stylesheet: boolean }> =
       [];
     walk(tree, function (node) {

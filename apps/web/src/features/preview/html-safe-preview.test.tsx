@@ -77,6 +77,28 @@ describe("HtmlSafePreview", () => {
     );
   });
 
+  test("keeps the parsable rules of a style element that browsers partly reject", async () => {
+    render(
+      <HtmlSafePreview
+        path="site/index.html"
+        source={
+          '<style>.ok { color: rgb(1, 2, 3) } .x:has(...) { gap: 1rem } .card { color: red; .inner { background: url(img/p.png) } bad bad url(https://example.com/b.png); }</style><div class="card ok"><span class="inner">x</span></div>'
+        }
+      />,
+    );
+    const frame = screen.getByTitle("HTML プレビュー");
+    await waitFor(() =>
+      expect(frame.getAttribute("srcdoc")).toContain("rgb(1,2,3)"),
+    );
+    const srcDoc = frame.getAttribute("srcdoc") ?? "";
+    expect(srcDoc).toContain(
+      ".inner{background:url(/api/v1/content?path=site%2Fimg%2Fp.png)}",
+    );
+    expect(srcDoc).not.toContain(":has(...)");
+    expect(srcDoc).not.toContain("example.com");
+    expect(screen.queryByText(/CSSを読み込めませんでした/)).toBeNull();
+  });
+
   test("derives outline IDs from the post-sanitizer document", () => {
     const source = [
       "<h1>body</h1>",

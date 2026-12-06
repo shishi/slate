@@ -73,6 +73,18 @@ describe("HTML実行 snapshot", () => {
     ).rejects.toThrow("run_depth_limit");
   });
 
+  test("keeps the parsable rules of a style element that browsers partly reject", async () => {
+    const bundle = await buildHtmlRunBundle(
+      "site/index.html",
+      "<style>.card { color: red; .inner { background: url(pixel.png) } } .x:has(...) { gap: 1rem }</style>",
+      async () => new Uint8Array([137, 80, 78, 71]),
+    );
+    expect(bundle.html).toContain(
+      ".inner{background:url(data:image/png;base64,",
+    );
+    expect(bundle.html).not.toContain(":has(...)");
+  });
+
   test("refuses snapshots larger than 50 MiB before execution", async () => {
     await expect(
       buildHtmlRunBundle(

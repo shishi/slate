@@ -1,4 +1,4 @@
-import { generate, ident, parse, walk } from "css-tree";
+import { generate, ident, walk } from "css-tree";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ja } from "../../ui/ja";
 import {
@@ -7,6 +7,7 @@ import {
   prepareHtmlPreviewDocument,
   sanitizeHtmlPreviewDocument,
 } from "./document-outline";
+import { parseCss } from "./parse-css";
 import { vaultContentPath, vaultContentUrl } from "./safe-url";
 
 function rewriteDependencyUrls(document: Document, path: string): void {
@@ -56,12 +57,7 @@ async function previewCss(
   ancestors: ReadonlySet<string>,
   objectUrl: (source: string) => string,
 ): Promise<string> {
-  const tree = parse(source, {
-    parseCustomProperty: true,
-    onParseError(error) {
-      throw error;
-    },
-  });
+  const tree = parseCss(source);
   const imports: Promise<void>[] = [];
   walk(tree, function (node, item, list) {
     if (
