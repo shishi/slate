@@ -3,7 +3,12 @@ import { init, parse as parseModules } from "es-module-lexer";
 import { type DefaultTreeAdapterMap, parse, serialize } from "parse5";
 import { mediaTypeForPath } from "../../../../../shared/media-kind";
 import { parseCss } from "./parse-css";
-import { parseSrcset, serializeSrcset, vaultContentPath } from "./safe-url";
+import {
+  isEmbeddedImageUrl,
+  parseSrcset,
+  serializeSrcset,
+  vaultContentPath,
+} from "./safe-url";
 
 export const RUN_MAX_BYTES = 50 * 1024 * 1024;
 const MAX_DEPENDENCIES = 256;
@@ -180,11 +185,19 @@ export async function buildHtmlRunBundle(
   const document = parse(source);
   const visit = async (node: Node): Promise<void> => {
     if ("tagName" in node) {
-      node.attrs = node.attrs.filter(
-        (item) =>
-          !["integrity", "crossorigin"].includes(item.name) &&
-          (item.name !== "srcset" || ["img", "source"].includes(node.tagName)),
-      );
+      // srcset keeps only embedded images. Vault candidates would count toward the dependency and size
+      // limits, and the src already supplies a Vault image.
+      node.attrs = node.attrs.flatMap((item) => {
+        if (["integrity", "crossorigin"].includes(item.name)) return [];
+        if (item.name !== "srcset") return [item];
+        if (!["img", "source"].includes(node.tagName)) return [];
+        const embedded = parseSrcset(item.value).filter(({ url }) =>
+          isEmbeddedImageUrl(url),
+        );
+        return embedded.length
+          ? [{ ...item, value: serializeSrcset(embedded) }]
+          : [];
+      });
       if (node.tagName === "script") {
         const type = attribute(node, "type")?.toLowerCase();
         if (type === "importmap") setText(node, "{}");
@@ -251,27 +264,6 @@ export async function buildHtmlRunBundle(
           node.tagName,
         )
       ) {
-        const srcset = attribute(node, "srcset");
-        if (srcset) {
-          // Alternative resolutions are optional: a missing candidate is dropped instead of stopping
-          // the run, as long as size and dependency limits still apply.
-          const candidates = [];
-          for (const { url, descriptor } of parseSrcset(srcset)) {
-            try {
-              candidates.push({
-                url: await binaryUrl(path, url, 1),
-                descriptor,
-              });
-            } catch (error) {
-              if (
-                !(error instanceof Error) ||
-                !error.message.startsWith("run_dependency_unavailable:")
-              )
-                throw error;
-            }
-          }
-          setAttribute(node, "srcset", serializeSrcset(candidates));
-        }
         for (const name of ["src", "poster"]) {
           const url = attribute(node, name);
           if (url) setAttribute(node, name, await binaryUrl(path, url, 1));

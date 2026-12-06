@@ -95,31 +95,21 @@ describe("HTML実行 snapshot", () => {
     expect(bundle.html).not.toContain("@supports");
   });
 
-  test("keeps srcset images and freezes their Vault candidates", async () => {
+  test("keeps embedded srcset images without reading Vault candidates", async () => {
     const read = vi.fn(async () => new Uint8Array([137, 80, 78, 71]));
     const bundle = await buildHtmlRunBundle(
       "site/index.html",
-      '<img srcset="data:image/webp;base64,U0VU 1240w, wide.png 2x" sizes="100vw"><picture><source srcset="data:image/avif;base64,U09VUkNF"></picture>',
+      '<img src="a.png" srcset="data:image/webp;base64,U0VU 1240w, missing@2x.png 2x" sizes="100vw"><img id="local" src="a.png" srcset="a.png 1x, b@2x.png 2x"><picture><source srcset="data:image/avif;base64,U09VUkNF"></picture>',
       read,
     );
-    expect(bundle.html).toContain(
-      'srcset="data:image/webp;base64,U0VU 1240w, data:image/png;base64,iVBORw== 2x"',
-    );
+    expect(bundle.html).toContain('srcset="data:image/webp;base64,U0VU 1240w"');
     expect(bundle.html).toContain('srcset="data:image/avif;base64,U09VUkNF"');
-    expect(read).toHaveBeenCalledWith("site/wide.png");
-  });
-
-  test("runs without srcset candidates that are missing from the Vault", async () => {
-    const bundle = await buildHtmlRunBundle(
-      "index.html",
-      '<img src="a.png" srcset="a.png 1x, missing@2x.png 2x">',
-      async (path) => {
-        if (path === "missing@2x.png") throw new Error("missing");
-        return new Uint8Array([137, 80, 78, 71]);
-      },
+    expect(bundle.html).toContain(
+      '<img id="local" src="data:image/png;base64,iVBORw==">',
     );
-    expect(bundle.html).toContain('srcset="data:image/png;base64,iVBORw== 1x"');
-    expect(bundle.html).not.toContain("missing@2x.png");
+    // Vault candidates would count toward the dependency and size limits that the page ran within.
+    expect(read.mock.calls.flat()).toEqual(["site/a.png"]);
+    expect(bundle.dependencies).toEqual(["site/a.png"]);
   });
 
   test("refuses snapshots larger than 50 MiB before execution", async () => {
