@@ -73,6 +73,28 @@ describe("HTML実行 snapshot", () => {
     ).rejects.toThrow("run_depth_limit");
   });
 
+  test("keeps the parsable rules of a style element that browsers partly reject", async () => {
+    const bundle = await buildHtmlRunBundle(
+      "site/index.html",
+      "<style>.card { color: red; .inner { background: url(pixel.png) } } .x:has(...) { gap: 1rem }</style>",
+      async () => new Uint8Array([137, 80, 78, 71]),
+    );
+    expect(bundle.html).toContain(
+      ".inner{background:url(data:image/png;base64,",
+    );
+    expect(bundle.html).not.toContain(":has(...)");
+  });
+
+  test("drops only an at-rule whose prelude browsers reject", async () => {
+    const bundle = await buildHtmlRunBundle(
+      "index.html",
+      "<style>@supports selector(:has(...)) { .x { color: red } } .ok { color: blue }</style>",
+      async () => new Uint8Array(),
+    );
+    expect(bundle.html).toContain(".ok{color:blue}");
+    expect(bundle.html).not.toContain("@supports");
+  });
+
   test("refuses snapshots larger than 50 MiB before execution", async () => {
     await expect(
       buildHtmlRunBundle(
