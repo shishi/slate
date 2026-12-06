@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { currentCompletions, startCompletion } from "@codemirror/autocomplete";
-import { redo, undo } from "@codemirror/commands";
+import { insertNewlineAndIndent, redo, undo } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -2161,3 +2161,33 @@ test.each([
     ).toBe(`---\n${created}updated_at: now\n---\ntyped`);
   },
 );
+
+test("types a new property below the updated_at line added on Enter", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      manageTimestamps
+      readOnly={false}
+      value={"---\ntitle: x\n---\nBody"}
+      onChange={vi.fn()}
+      onBlur={vi.fn()}
+    />,
+  );
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
+  if (!view) throw new Error("missing editor");
+  act(() => view.dispatch({ selection: { anchor: "---\ntitle: x".length } }));
+  act(() => {
+    insertNewlineAndIndent(view);
+  });
+  act(() =>
+    view.dispatch({
+      ...view.state.replaceSelection("tags: y"),
+      userEvent: "input.type",
+    }),
+  );
+  expect(
+    view.state.doc.toString().replace(/^updated_at: .+$/m, "updated_at: now"),
+  ).toBe("---\ntitle: x\nupdated_at: now\ntags: y\n---\nBody");
+});

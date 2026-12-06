@@ -31,6 +31,7 @@ import {
   Annotation,
   ChangeSet,
   Compartment,
+  EditorSelection,
   EditorState,
   type Extension,
   Prec,
@@ -1167,14 +1168,33 @@ export function SourceEditor({
           })),
           source.length,
         );
-        const prependsHeader =
-          nextFrame !== undefined && splitFrontmatter(source) === undefined;
+        // Managed whole lines inserted at a line start never hold the
+        // user's text, so a cursor at that point continues below them.
+        const lineInsertions = new Set<number>();
+        changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+          if (
+            fromA === toA &&
+            inserted.toString().endsWith("\n") &&
+            (fromA === 0 ||
+              source[fromA - 1] === "\n" ||
+              (fromA === 1 && source[0] === "\ufeff"))
+          )
+            lineInsertions.add(fromA);
+        });
         view.update([
           view.state.update(transaction, {
             changes,
-            selection: prependsHeader
-              ? transaction.newSelection.map(changes, 1)
-              : undefined,
+            selection:
+              lineInsertions.size > 0
+                ? EditorSelection.create(
+                    transaction.newSelection.ranges.map((range) =>
+                      range.empty && lineInsertions.has(range.head)
+                        ? EditorSelection.cursor(changes.mapPos(range.head, 1))
+                        : range.map(changes),
+                    ),
+                    transaction.newSelection.mainIndex,
+                  )
+                : undefined,
             annotations: managedAuthoredAt.of(authoredAt),
             effects: frontmatterHistory.of({
               before: previousContext,
