@@ -876,6 +876,136 @@ describe("App", () => {
     }
   });
 
+  test.each(["saving", "typing"] as const)(
+    "bases the next save on an in-flight save when a replica refresh reads back this session's text while %s",
+    async (editDuringRead) => {
+      const secondSave = Promise.withResolvers<void>();
+      const reading = Promise.withResolvers<void>();
+      const read = Promise.withResolvers<void>();
+      let saves = 0;
+      const save = vi.fn<BrowserApi["saveText"]>(async (request) => {
+        saves += 1;
+        const call = saves;
+        if (call === 2) await secondSave.promise;
+        return operationResult(
+          request.operationId,
+          "save",
+          "note.md",
+          `saved-${call}`,
+          request.content,
+        );
+      });
+      const api = createApi({
+        getCachedTree: async () => tree,
+        readEditingFile: async () => {
+          reading.resolve();
+          await read.promise;
+          // A durable pending save reads back as its text on its base revision.
+          const pending = save.mock.calls[1]?.[0];
+          if (!pending) throw new Error("missing pending save");
+          return {
+            kind: "text",
+            content: pending.content,
+            revision: pending.baseRevision,
+            size: pending.content.length,
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          };
+        },
+        saveText: save,
+      });
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        replicaVersion: 0,
+      };
+      const mounted = render(<App api={api} sync={sync} />);
+      try {
+        await settleEffects();
+        fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+        const editor = await screen.findByRole("textbox", {
+          name: "本文エディター",
+        });
+        const view = EditorView.findFromDOM(editor);
+        if (!view) throw new Error("missing editor");
+        const append = (text: string) =>
+          act(() =>
+            view.dispatch({
+              changes: { from: view.state.doc.length, insert: text },
+            }),
+          );
+        append(" one");
+        fireEvent.click(screen.getByRole("button", { name: "保存" }));
+        await waitFor(() =>
+          expect(
+            document.querySelector(".save-state-current"),
+          ).toHaveTextContent("同期済み"),
+        );
+        const saveTwo = async () => {
+          append(" two");
+          fireEvent.click(screen.getByRole("button", { name: "保存" }));
+          await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+        };
+        if (editDuringRead === "typing") await saveTwo();
+        mounted.rerender(
+          <App api={api} sync={{ ...sync, replicaVersion: 1 }} />,
+        );
+        await reading.promise;
+        if (editDuringRead === "saving") await saveTwo();
+        else append(" typed");
+        await act(async () => read.resolve());
+        await settleEffects();
+        await act(async () => secondSave.resolve());
+        append(" three");
+        fireEvent.click(screen.getByRole("button", { name: "保存" }));
+        await waitFor(() => expect(save.mock.calls.length).toBeGreaterThan(2));
+        expect(save.mock.calls[2]?.[0].baseRevision).toBe("saved-2");
+      } finally {
+        mounted.unmount();
+      }
+    },
+  );
+
+  test("shows a binary file replaced in the replica while it is open", async () => {
+    let size = 2048;
+    const binary = async () => ({
+      kind: "binary" as const,
+      revision: `archive-${size}`,
+      size,
+      mediaType: "application/octet-stream",
+      updatedAt: "2026-08-31T00:00:00.000Z",
+      reason: "unsupported_encoding" as const,
+    });
+    const archiveTree = {
+      entries: [
+        { path: "archive.bin", type: "file" as const, hidden: false, size },
+      ],
+    };
+    const api = createApi({
+      getTree: async () => archiveTree,
+      getCachedTree: async () => archiveTree,
+      readFile: binary,
+      readEditingFile: binary,
+    });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      replicaVersion: 0,
+    };
+    const mounted = render(<App api={api} sync={sync} />);
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "archive.bin" }));
+      expect(await screen.findByText("2,048 バイト (2 KiB)")).toBeVisible();
+      size = 4096;
+      mounted.rerender(<App api={api} sync={{ ...sync, replicaVersion: 1 }} />);
+      expect(await screen.findByText("4,096 バイト (4 KiB)")).toBeVisible();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
   test.each([false, true])(
     "refreshes the list and document after joining an ongoing sync, preserving concurrent edits (%s)",
     async (editDuringSync) => {

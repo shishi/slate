@@ -29,6 +29,7 @@ import {
 import { diff } from "@codemirror/merge";
 import {
   Annotation,
+  ChangeSet,
   Compartment,
   EditorState,
   type Extension,
@@ -1158,16 +1159,22 @@ export function SourceEditor({
             : undefined;
         lastFrontmatterRef.current =
           nextFrame ?? incompleteFrontmatterRef.current;
-        const changes = diff(source, normalized, { scanLimit: 500 }).map(
-          (change) => ({
+        const changes = ChangeSet.of(
+          diff(source, normalized, { scanLimit: 500 }).map((change) => ({
             from: change.fromA,
             to: change.toA,
             insert: normalized.slice(change.fromB, change.toB),
-          }),
+          })),
+          source.length,
         );
+        const prependsHeader =
+          nextFrame !== undefined && splitFrontmatter(source) === undefined;
         view.update([
           view.state.update(transaction, {
             changes,
+            selection: prependsHeader
+              ? transaction.newSelection.map(changes, 1)
+              : undefined,
             annotations: managedAuthoredAt.of(authoredAt),
             effects: frontmatterHistory.of({
               before: previousContext,
