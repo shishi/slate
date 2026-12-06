@@ -822,7 +822,7 @@ export function registerMcpRoutes(
     );
     tool(
       "create_upload_url",
-      "Create a single-use HTTPS PUT URL for raw attachment bytes, valid for five minutes. Declare byteLength and SHA-256 revision. A fresh URL with the same operation ID and identical bytes can recover a lost response.",
+      "Create a single-use PUT URL on the configured origin for raw attachment bytes, valid for five minutes. Declare byteLength and SHA-256 revision. A fresh URL with the same operation ID and identical bytes can recover a lost response.",
       {
         path: pathSchema,
         byteLength: z.number().int().min(0),
@@ -1077,9 +1077,10 @@ export function registerMcpRoutes(
     );
     return server;
   });
-  const enforceOrigin: MiddlewareHandler = async (context, next) => {
-    // Blocks DNS rebinding and cross-site calls: Host must be the configured
-    // origin, and a browser-sent Origin must match it. This is not auth.
+  const rejectForeignHostOrOrigin: MiddlewareHandler = async (
+    context,
+    next,
+  ) => {
     if (
       new URL(context.req.url).host !== origin.host ||
       (context.req.header("Origin") &&
@@ -1088,8 +1089,8 @@ export function registerMcpRoutes(
       return context.json({ code: "mcp_origin_mismatch" }, 403);
     await next();
   };
-  app.use("/mcp", enforceOrigin);
-  app.use("/mcp/*", enforceOrigin);
+  app.use("/mcp", rejectForeignHostOrOrigin);
+  app.use("/mcp/*", rejectForeignHostOrOrigin);
   app.all("/mcp", (context) => handler.fetch(context.req.raw));
   app.put("/mcp/uploads/:id", async (context) => {
     const id = context.req.param("id");

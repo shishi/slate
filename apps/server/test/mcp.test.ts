@@ -96,8 +96,12 @@ async function rpc(
     { remoteAddress: options.address ?? "127.0.0.1" },
   );
 }
-async function result(method: string, params: Record<string, unknown> = {}) {
-  const response = await rpc(method, params);
+async function result(
+  method: string,
+  params: Record<string, unknown> = {},
+  options: Parameters<typeof rpc>[2] = {},
+) {
+  const response = await rpc(method, params, options);
   expect(response.status).toBe(200);
   const text = await response.text();
   const message = JSON.parse(
@@ -702,6 +706,16 @@ test("uploads exact bytes through a single-use HTTPS URL with expiry and idempot
       )
     ).status,
   ).toBe(403);
+  expect(
+    (
+      await app.fetch(
+        new Request(ticket.url.replace(origin, "https://evil.example"), {
+          method: "PUT",
+          body: content,
+        }),
+      )
+    ).status,
+  ).toBe(403);
   const uploaded = await app.fetch(
     new Request(ticket.url, { method: "PUT", body: content }),
   );
@@ -1260,6 +1274,16 @@ test("serves MCP on a custom-domain origin and rejects a mismatched Host or Orig
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ code: "mcp_origin_mismatch" });
   }
+  const httpOrigin = "http://127.0.0.1:8787";
+  app = createApp(
+    { ...config(), allowedOrigin: httpOrigin },
+    { ledger, coordinator },
+  );
+  expect(
+    (
+      await result("tools/list", {}, { host: httpOrigin, origin: httpOrigin })
+    ).tools.map((tool: { name: string }) => tool.name),
+  ).toContain("read_file");
   const readOnlyApp = createApp(
     { ...config(), allowedOrigin: customOrigin },
     { ledger },

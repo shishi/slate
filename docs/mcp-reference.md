@@ -4,7 +4,7 @@ Slate Main の `/mcp` は Model Context Protocol（MCP）の Streamable HTTP に
 
 ## 接続と参照範囲
 
-Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_ORIGIN` と一致すること、送信元が Origin を付けた場合はその値も一致することを検査し、外れた要求を `mcp_origin_mismatch` で拒否します。[運用ガイド](server-operations.md#公開範囲とホスト管理)に従い、localhost の Main に Tailscale Serve などから転送します。内蔵認証はないため、到達できる端末は tailnet などホスト側で限定してください。
+Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_ORIGIN` のホスト名とポートに一致すること、送信元が Origin を付けた場合はその値がスキームを含めて `SLATE_ALLOWED_ORIGIN` と一致することを検査し、外れた要求を `mcp_origin_mismatch` で拒否します。リバースプロキシは元の Host を転送してください。書き換えると、画面は使えても `/mcp` だけが `mcp_origin_mismatch` を返します。[運用ガイド](server-operations.md#公開範囲とホスト管理)に従い、localhost の Main に Tailscale Serve などから転送します。内蔵認証はないため、到達できる端末は tailnet などホスト側で限定してください。
 
 対象はサーバー上の Vault です。[同期対象外の一時ファイル](feature-reference.md#ファイル操作と添付)を除き、`.obsidian` や `.git` などの隠しファイルも含みます。端末だけの下書きは読めません。ごみ箱・履歴・サーバーの競合には専用ツールを使います。
 
@@ -89,7 +89,7 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 ## 添付の転送
 
 1. `create_upload_url` に `path`、`byteLength`、原バイト列の SHA-256（`revision`）、`operationId`、`client` を渡します。
-2. 返された `url` に原バイト列を HTTP PUT します。PUT の実行元から tailnet 内の HTTPS URL に到達できることが必要です。MCP トンネルは添付を中継しません。
+2. 返された `url` に原バイト列を HTTP PUT します。PUT の実行元から `SLATE_ALLOWED_ORIGIN` の URL に到達できることが必要です。MCP トンネルは添付を中継しません。
 
 URL は 1 回限り、最長 5 分で、再起動でも失効します。Slate は宣言した長さとハッシュを検査し、既存パスを上書きしません。ファイルサイズは保存先の空き容量までです。応答を失ったら同じ ID と内容で URL を取り直して再送できます。
 
