@@ -170,6 +170,9 @@ test("repairs externally renamed link targets from retained hashes after diff co
   await dialog
     .getByRole("button", { name: "確認したリンクを一括修復", exact: true })
     .click();
+  const content = async (path: string) =>
+    (await (await request.get("/api/v1/files", { params: { path } })).json())
+      .content;
   await closeAfterServerCompletion(dialog);
   for (const path of [
     "repair-source.md",
@@ -177,10 +180,7 @@ test("repairs externally renamed link targets from retained hashes after diff co
     "repair-page.html",
     "repair-style.css",
   ])
-    expect(
-      (await (await request.get("/api/v1/files", { params: { path } })).json())
-        .content,
-    ).toContain("repair-new");
+    await expect.poll(() => content(path)).toContain("repair-new");
   await expect(page.locator(".source-editor .cm-content")).toContainText(
     "repair-new",
   );
@@ -198,10 +198,7 @@ test("repairs externally renamed link targets from retained hashes after diff co
     "repair-page.html",
     "repair-style.css",
   ])
-    expect(
-      (await (await request.get("/api/v1/files", { params: { path } })).json())
-        .content,
-    ).toBe(original.get(path));
+    await expect.poll(() => content(path)).toBe(original.get(path));
 });
 
 test("switches document links and opens the related file", async ({ page }) => {

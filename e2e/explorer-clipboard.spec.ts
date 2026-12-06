@@ -174,9 +174,11 @@ for (const collision of [false, true]) {
           completionNotice(page, "ファイル操作を元に戻しました。"),
         ).toBeVisible();
         for (const name of names)
-          expect(
-            (await request.get(`/api/v1/files?path=${name}`)).status(),
-          ).toBe(404);
+          await expect
+            .poll(async () =>
+              (await request.get(`/api/v1/files?path=${name}`)).status(),
+            )
+            .toBe(404);
       }
     } finally {
       await context.setOffline(false);
@@ -315,11 +317,13 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
       completionNotice(page, "ファイル操作を元に戻しました。"),
     ).toBeVisible();
     for (const path of copiedPaths)
-      expect(
-        (
-          await request.get(`/api/v1/files?path=${encodeURIComponent(path)}`)
-        ).status(),
-      ).toBe(404);
+      await expect
+        .poll(async () =>
+          (
+            await request.get(`/api/v1/files?path=${encodeURIComponent(path)}`)
+          ).status(),
+        )
+        .toBe(404);
     expect(
       await (await request.get("/api/v1/content?path=image.png")).body(),
     ).toEqual(original);

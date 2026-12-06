@@ -2,6 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { confirmationPending } from "./operation-refresh";
 
 const vault = resolve(process.cwd(), "data/e2e-vault");
 
@@ -159,10 +160,9 @@ for (const delayed of [false, true]) {
         .click();
       // A move the server takes over 1.5 s to confirm is reported as
       // unconfirmed; syncing the Vault resends the kept request.
-      const unconfirmed = dialog.getByText(
-        "操作の結果を確認できていません。要求は端末に保持しています。同期の詳細から送信を再試行して確認できます。",
-        { exact: true },
-      );
+      const unconfirmed = dialog.getByText(confirmationPending, {
+        exact: true,
+      });
       await expect
         .poll(async () =>
           (await dialog.count()) === 0

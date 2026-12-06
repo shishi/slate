@@ -102,14 +102,17 @@ test("searches and replaces within a directory online and searches cached conten
     .getByRole("button", { name: "選択した候補を置換", exact: true })
     .click();
   await closeAfterServerCompletion(dialog);
-  for (const path of paths) {
-    const file = await (
-      await request.get("/api/v1/files", { params: { path } })
-    ).json();
-    expect(file.content).toBe(
-      path.startsWith("scope-context/") ? "Garnet scope" : "Ruby scope",
-    );
-  }
+  for (const path of paths)
+    await expect
+      .poll(
+        async () =>
+          (
+            await (
+              await request.get("/api/v1/files", { params: { path } })
+            ).json()
+          ).content,
+      )
+      .toBe(path.startsWith("scope-context/") ? "Garnet scope" : "Ruby scope");
   // The offline search below needs the device copy, which may still be refreshing.
   await page
     .getByRole("treeitem", { name: "scope-one.html", exact: true })
@@ -284,15 +287,14 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
   await dialog
     .getByRole("button", { name: "選択した候補を置換", exact: true })
     .click();
+  const content = async (path: string) =>
+    (await (await request.get("/api/v1/files", { params: { path } })).json())
+      .content;
   await closeAfterServerCompletion(dialog);
-  for (const [index, path] of paths.entries()) {
-    const file = await (
-      await request.get("/api/v1/files", { params: { path } })
-    ).json();
-    expect(file.content).toBe(
-      index === 0 ? "BatchDone1 VaultBatch2" : "BatchDone3",
-    );
-  }
+  for (const [index, path] of paths.entries())
+    await expect
+      .poll(() => content(path))
+      .toBe(index === 0 ? "BatchDone1 VaultBatch2" : "BatchDone3");
   await page.locator(".operation-notice summary").press("Escape");
   await page.locator(".operation-notice summary").click();
   await page
@@ -302,10 +304,7 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
     completionNotice(page, "ファイル操作を元に戻しました。"),
   ).toBeVisible();
   for (const [index, path] of paths.entries())
-    expect(
-      (await (await request.get("/api/v1/files", { params: { path } })).json())
-        .content,
-    ).toBe(sources[index]);
+    await expect.poll(() => content(path)).toBe(sources[index]);
   await preview();
   const other = await (
     await request.get("/api/v1/files", { params: { path: paths[1] } })
