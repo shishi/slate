@@ -3911,7 +3911,9 @@ describe("ChangeCoordinator", () => {
         ),
       ).toEqual(moves.map((move) => `${move.sourcePath}\n`));
     });
-  }, 15_000);
+    // About 7 s alone; 15 s expired while other worktrees' E2E runs loaded the host. The test checks the
+    // committed contents, not latency.
+  }, 60_000);
 
   test("rejects every batch move when a newly added reference changes its previewed diff", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
