@@ -2,14 +2,12 @@ import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 import {
   MAX_SEARCH_QUERY_BYTES,
-  matchesSearchPath,
-  type SearchDocument,
   searchVault,
-  VaultSearchIndex,
 } from "../../../../shared/vault-search";
 import { VaultError } from "../domain/errors";
 import { validateVaultPath } from "../domain/path-policy";
-import { mediaTypeFor, type VaultReader } from "../vault/vault-reader";
+import { VaultSearchCorpus } from "../vault/search-corpus";
+import type { VaultReader } from "../vault/vault-reader";
 import type { VaultScanner } from "../vault/vault-scanner";
 
 const pathQuery = z
@@ -332,8 +330,8 @@ export function registerVaultReadRoutes(
   app: OpenAPIHono,
   reader: VaultReader,
   prefix = "/api/v1",
+  searchCorpus = new VaultSearchCorpus(reader),
 ): void {
-  const searchIndex = new VaultSearchIndex();
   if (prefix === "/api/v1")
     app.openapi(searchRoute, async (context) => {
       const { query, ...options } = context.req.valid("query");
@@ -349,63 +347,10 @@ export function registerVaultReadRoutes(
         );
       }
       try {
-        const documents: SearchDocument[] = [];
-        const metadata = new Map<
-          string,
-          { size?: number; mediaType: string }
-        >();
-        const unavailablePaths: string[] = [];
-        const entries = (await reader.listTree()).filter(
-          (entry) =>
-            entry.type === "file" &&
-            matchesSearchPath(entry.path, options.path),
-        );
-        // Limit concurrent NAS reads to eight open files per search.
-        for (let offset = 0; offset < entries.length; offset += 8) {
-          await Promise.all(
-            entries.slice(offset, offset + 8).map(async (entry) => {
-              metadata.set(entry.path, {
-                size: entry.size,
-                mediaType: mediaTypeFor(entry.path),
-              });
-              try {
-                const file = await reader.readForSearch(entry.path);
-                metadata.set(entry.path, {
-                  size: file.size,
-                  mediaType: mediaTypeFor(entry.path),
-                });
-                documents.push({
-                  path: entry.path,
-                  ...(file.kind === "text" ? { content: file.content } : {}),
-                  updatedAt: file.updatedAt,
-                });
-                if (file.kind === "binary" && file.reason)
-                  unavailablePaths.push(entry.path);
-              } catch (error) {
-                if (
-                  error instanceof VaultError &&
-                  error.code === "vault_path_not_found"
-                )
-                  return;
-                documents.push({
-                  path: entry.path,
-                  updatedAt: entry.updatedAt,
-                });
-                unavailablePaths.push(entry.path);
-              }
-            }),
-          );
-        }
         return context.json(
           {
-            results: searchIndex
-              .search(documents, query, options)
-              .map((result) => ({
-                ...result,
-                ...metadata.get(result.path),
-              })),
+            ...(await searchCorpus.search(query, options)),
             scope: "vault" as const,
-            unavailablePaths: unavailablePaths.sort(),
           },
           200,
         );

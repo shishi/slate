@@ -17,6 +17,8 @@ export type VaultWatcherOptions = {
   onError?: (error: unknown) => void;
   now?: () => Date;
   onRevision?: (record: RevisionRecord) => void | Promise<void>;
+  /** Runs for every file or folder event the watcher observes. */
+  onChange?: () => void;
   reconciliationIntervalMs?: number;
   readAccess?: VaultReadAccess;
   watchFactory?: (
@@ -257,6 +259,7 @@ export async function startVaultWatcher(
       pollInterval: 20,
     },
   });
+  if (options.onChange) watcher.on("all", options.onChange);
   try {
     await new Promise<void>((resolveReady, reject) => {
       watcher.once("ready", resolveReady);

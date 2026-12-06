@@ -15,6 +15,9 @@ import {
   TextComparison,
 } from "../history/revision-history-pane";
 
+// Coalesces fast typing while staying below the ~100 ms people notice.
+const SEARCH_INPUT_DELAY_MS = 80;
+
 export function VaultSearch({
   search,
   flushDrafts,
@@ -243,7 +246,7 @@ export function VaultSearch({
           if (active) setLoading(false);
         }
       })();
-    }, 250);
+    }, SEARCH_INPUT_DELAY_MS);
     return () => {
       active = false;
       window.clearTimeout(timeout);

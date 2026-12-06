@@ -16,6 +16,7 @@ import { registerOperationRoutes } from "./routes/operations";
 import { registerRevisionRoutes } from "./routes/revisions";
 import { registerSettingsRoutes } from "./routes/settings";
 import type { Ledger } from "./storage/ledger";
+import type { VaultSearchCorpus } from "./vault/search-corpus";
 import { VaultReader } from "./vault/vault-reader";
 import { VaultScanner } from "./vault/vault-scanner";
 
@@ -44,6 +45,7 @@ export type AppServices = {
   coordinator?: ChangeCoordinator;
   ledger?: Ledger;
   scanner?: VaultScanner;
+  searchCorpus?: VaultSearchCorpus;
 };
 
 export function createApp(config: ServerConfig, services: AppServices = {}) {
@@ -81,7 +83,7 @@ export function createApp(config: ServerConfig, services: AppServices = {}) {
   );
   const scanner =
     services.scanner ?? new VaultScanner(reader, { ledger, readAccess });
-  registerVaultReadRoutes(app, reader);
+  registerVaultReadRoutes(app, reader, "/api/v1", services.searchCorpus);
   registerLinkMetadataRoutes(app, config.allowedOrigin);
   registerVaultReadRoutes(
     app,

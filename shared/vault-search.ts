@@ -386,58 +386,77 @@ export class VaultSearchIndex {
   >();
   private bytes = 0;
 
+  constructor(private readonly maxCachedBytes = MAX_CACHED_SEARCH_BYTES) {}
+
+  /** Parses documents ahead of the first search so it can reuse their fields. */
+  prepare(documents: readonly SearchDocument[]) {
+    const inactivePaths = this.inactivePaths(documents);
+    for (const document of documents) this.fields(document, inactivePaths);
+  }
+
   search(
     documents: readonly SearchDocument[],
     query: string,
     options: SearchOptions = {},
   ) {
-    const activePaths = new Set(
-      documents
-        .filter((document) => matchesSearchPath(document.path, options.path))
-        .map((document) => document.path),
+    const inactivePaths = this.inactivePaths(
+      documents.filter((document) =>
+        matchesSearchPath(document.path, options.path),
+      ),
     );
-    // Evicting files in this scan would discard fields before they can be reused.
-    const inactivePaths = [...this.cache.keys()]
+    return searchDocuments(documents, query, options, (document) =>
+      this.fields(document, inactivePaths),
+    );
+  }
+
+  // Evicting files in this scan would discard fields before they can be reused.
+  private inactivePaths(documents: readonly SearchDocument[]) {
+    const activePaths = new Set(documents.map((document) => document.path));
+    return [...this.cache.keys()]
       .filter((path) => !activePaths.has(path))
       .values();
-    return searchDocuments(documents, query, options, (document) => {
-      const cached = this.cache.get(document.path);
-      if (cached) {
-        this.cache.delete(document.path);
-        if (
-          cached.content === document.content &&
-          cached.updatedAt === document.updatedAt
-        ) {
-          this.cache.set(document.path, cached);
-          return cached.parsed;
-        }
-        this.bytes -= cached.bytes;
+  }
+
+  private fields(
+    document: SearchDocument,
+    inactivePaths: Iterator<string, undefined>,
+  ) {
+    const cached = this.cache.get(document.path);
+    if (cached) {
+      this.cache.delete(document.path);
+      if (
+        cached.content === document.content &&
+        cached.updatedAt === document.updatedAt
+      ) {
+        this.cache.set(document.path, cached);
+        return cached.parsed;
       }
-      const parsed = documentFields(document);
-      const bytes =
-        2 *
-        (document.path.length +
-          (document.content?.length ?? 0) +
-          parsed.fields.reduce(
-            (size, field) => size + field.value.length + field.text.length,
-            0,
-          ));
-      if (bytes > MAX_CACHED_SEARCH_BYTES) return parsed;
-      while (this.bytes + bytes > MAX_CACHED_SEARCH_BYTES) {
-        const path = inactivePaths.next().value;
-        if (path === undefined) return parsed;
-        this.bytes -= this.cache.get(path)?.bytes ?? 0;
-        this.cache.delete(path);
-      }
-      this.cache.set(document.path, {
-        content: document.content,
-        updatedAt: document.updatedAt,
-        parsed,
-        bytes,
-      });
-      this.bytes += bytes;
-      return parsed;
+      this.bytes -= cached.bytes;
+    }
+    const parsed = documentFields(document);
+    const bytes =
+      2 *
+      (document.path.length +
+        (document.content?.length ?? 0) +
+        parsed.fields.reduce(
+          (size, field) => size + field.value.length + field.text.length,
+          0,
+        ));
+    if (bytes > this.maxCachedBytes) return parsed;
+    while (this.bytes + bytes > this.maxCachedBytes) {
+      const path = inactivePaths.next().value;
+      if (path === undefined) return parsed;
+      this.bytes -= this.cache.get(path)?.bytes ?? 0;
+      this.cache.delete(path);
+    }
+    this.cache.set(document.path, {
+      content: document.content,
+      updatedAt: document.updatedAt,
+      parsed,
+      bytes,
     });
+    this.bytes += bytes;
+    return parsed;
   }
 }
 

@@ -488,6 +488,8 @@ export type ChangeCoordinatorOptions = {
   ledger: Ledger;
   now?: () => Date;
   mutationBarrier?: () => Promise<void>;
+  /** Runs after each mutation, whether or not it succeeded. */
+  onMutation?: () => void;
   createDirectoryCommitBarrier?: () => Promise<void>;
   writeFileTempSyncedBarrier?: () => Promise<void>;
   writeFileDestinationReplacedBarrier?: () => Promise<void>;
@@ -914,6 +916,7 @@ export class ChangeCoordinator {
   private readonly reader: VaultReader;
   private readonly now: () => Date;
   private readonly mutationBarrier?: () => Promise<void>;
+  private readonly onMutation?: () => void;
   private readonly createDirectoryCommitBarrier?: () => Promise<void>;
   private readonly writeFileTempSyncedBarrier?: () => Promise<void>;
   private readonly writeFileDestinationReplacedBarrier?: () => Promise<void>;
@@ -1032,6 +1035,7 @@ export class ChangeCoordinator {
     );
     this.now = options.now ?? (() => new Date());
     this.mutationBarrier = options.mutationBarrier;
+    this.onMutation = options.onMutation;
     this.createDirectoryCommitBarrier = options.createDirectoryCommitBarrier;
     this.writeFileTempSyncedBarrier = options.writeFileTempSyncedBarrier;
     this.writeFileDestinationReplacedBarrier =
@@ -6944,6 +6948,7 @@ export class ChangeCoordinator {
     try {
       return await operation();
     } finally {
+      this.onMutation?.();
       release();
     }
   }
