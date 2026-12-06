@@ -4955,6 +4955,7 @@ export function createOfflineApi(
           await mutationGate.runExclusive(() =>
             deleteUndoIntent(database, request.operationId),
           );
+          onCacheUpdated?.();
           return result;
         } catch {
           return {
