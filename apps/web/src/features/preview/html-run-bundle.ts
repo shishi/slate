@@ -3,7 +3,7 @@ import { init, parse as parseModules } from "es-module-lexer";
 import { type DefaultTreeAdapterMap, parse, serialize } from "parse5";
 import { mediaTypeForPath } from "../../../../../shared/media-kind";
 import { parseCss } from "./parse-css";
-import { vaultContentPath } from "./safe-url";
+import { embeddedSrcset, vaultContentPath } from "./safe-url";
 
 export const RUN_MAX_BYTES = 50 * 1024 * 1024;
 const MAX_DEPENDENCIES = 256;
@@ -28,6 +28,26 @@ function setAttribute(node: Element, name: string, value: string): void {
   const item = node.attrs.find((item) => item.name === name);
   if (item) item.value = value;
   else node.attrs.push({ name, value });
+}
+
+// The imgs a srcset applies to: the element itself, or every img after a source in its picture. Those
+// imgs come later in the walk, so their src is still the page's own value.
+function srcsetImages(node: Element): Element[] {
+  if (node.tagName === "img") return [node];
+  const parent = node.parentNode;
+  if (
+    node.tagName !== "source" ||
+    !parent ||
+    !("tagName" in parent) ||
+    parent.tagName !== "picture"
+  )
+    return [];
+  return parent.childNodes
+    .slice(parent.childNodes.indexOf(node) + 1)
+    .filter(
+      (child): child is Element =>
+        "tagName" in child && child.tagName === "img",
+    );
 }
 
 function elementText(node: Element): string {
@@ -180,9 +200,15 @@ export async function buildHtmlRunBundle(
   const document = parse(source);
   const visit = async (node: Node): Promise<void> => {
     if ("tagName" in node) {
-      node.attrs = node.attrs.filter(
-        (item) => !["integrity", "crossorigin", "srcset"].includes(item.name),
-      );
+      node.attrs = node.attrs.flatMap((item) => {
+        if (["integrity", "crossorigin"].includes(item.name)) return [];
+        if (item.name !== "srcset") return [item];
+        const kept = embeddedSrcset(
+          item.value,
+          srcsetImages(node).map((image) => attribute(image, "src")),
+        );
+        return kept ? [{ ...item, value: kept }] : [];
+      });
       if (node.tagName === "script") {
         const type = attribute(node, "type")?.toLowerCase();
         if (type === "importmap") setText(node, "{}");

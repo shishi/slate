@@ -8,10 +8,44 @@ import {
   sanitizeHtmlPreviewDocument,
 } from "./document-outline";
 import { parseCss } from "./parse-css";
-import { vaultContentPath, vaultContentUrl } from "./safe-url";
+import {
+  embeddedSrcset,
+  isEmbeddedImageOrFontUrl,
+  isEmbeddedImageUrl,
+  vaultContentPath,
+  vaultContentUrl,
+} from "./safe-url";
+
+const imageElements = new Set(["IMG", "SOURCE"]);
 
 function rewriteDependencyUrls(document: Document, path: string): void {
   for (const element of document.querySelectorAll("*")) {
+    const image = imageElements.has(element.tagName);
+    const rewrite = (rawUrl: string) =>
+      image && isEmbeddedImageUrl(rawUrl)
+        ? rawUrl
+        : vaultContentUrl(path, rawUrl);
+    const srcset = element.getAttribute("srcset");
+    if (srcset !== null) {
+      const images: Element[] = [];
+      if (element.tagName === "IMG") images.push(element);
+      else if (
+        element.tagName === "SOURCE" &&
+        element.parentElement?.tagName === "PICTURE"
+      )
+        for (
+          let next = element.nextElementSibling;
+          next;
+          next = next.nextElementSibling
+        )
+          if (next.tagName === "IMG") images.push(next);
+      const kept = embeddedSrcset(
+        srcset,
+        images.map((image) => image.getAttribute("src")),
+      );
+      if (kept) element.setAttribute("srcset", kept);
+      else element.removeAttribute("srcset");
+    }
     for (const attribute of ["href", "src"] as const) {
       const rawUrl = element.getAttribute(attribute);
       if (rawUrl === null) continue;
@@ -21,7 +55,7 @@ function rewriteDependencyUrls(document: Document, path: string): void {
         rawUrl.startsWith("#")
       )
         continue;
-      const rewritten = vaultContentUrl(path, rawUrl);
+      const rewritten = rewrite(rawUrl);
       if (rewritten === null) element.removeAttribute(attribute);
       else
         element.setAttribute(
@@ -45,7 +79,7 @@ function sanitizedHtml(source: string, path: string): Document {
   const policy = sanitized.createElement("meta");
   policy.httpEquiv = "Content-Security-Policy";
   policy.content =
-    "default-src 'none'; img-src 'self'; font-src 'self'; style-src 'unsafe-inline' blob:; base-uri 'none'; form-action 'none'";
+    "default-src 'none'; img-src 'self' data:; font-src 'self' data:; style-src 'unsafe-inline' blob:; base-uri 'none'; form-action 'none'";
   sanitized.head.append(policy);
   return sanitized;
 }
@@ -95,7 +129,8 @@ async function previewCss(
         this.function &&
         /^(?:-webkit-)?image(?:-set)?$/i.test(ident.decode(this.function.name)))
     ) {
-      node.value = vaultContentUrl(path, node.value) ?? "about:blank";
+      if (!isEmbeddedImageOrFontUrl(node.value))
+        node.value = vaultContentUrl(path, node.value) ?? "about:blank";
     }
   });
   await Promise.all(imports);

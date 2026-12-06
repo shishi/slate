@@ -99,6 +99,100 @@ describe("HtmlSafePreview", () => {
     expect(screen.queryByText(/CSSを読み込めませんでした/)).toBeNull();
   });
 
+  test("shows images and fonts embedded as data URLs without allowing other data URLs", async () => {
+    render(
+      <HtmlSafePreview
+        path="site/index.html"
+        source={[
+          "<style>.hero { color: rgb(4, 5, 6); background: url(data:image/png;base64,QkFDSw==) } @font-face { font-family: icon; src: url(data:font/woff;base64,Rk9OVA==) } .bad { background: url(data:text/html;base64,PHA+) }</style>",
+          '<img id="plain" src="data:image/png;base64,UExBSU4=">',
+          '<img id="svg" src=\'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"></svg>\'>',
+          '<img id="set" srcset="data:image/webp;base64,U0VU 1240w, ../img/wide.png 2x, https://example.com/x.png 3x" sizes="100vw">',
+          '<picture><source id="source" srcset="data:image/avif;base64,U09VUkNF"><img></picture>',
+          // A lazy-loading placeholder in srcset must not cover the real image in src, embedded or not.
+          '<img id="lazy" src="img/real.png" srcset="data:image/gif;base64,R0lG 1x">',
+          '<img id="lazy-embedded" src="data:image/png;base64,UkVBTA==" srcset="data:image/gif;base64,R0lG 1x">',
+          '<picture><source id="lazy-source" srcset="data:image/gif;base64,R0lG"><img id="fallback" src="img/p.png"></picture>',
+          // A picture source applies to every img after it.
+          '<picture><source id="shared-source" srcset="data:image/gif;base64,R0lG"><img><img src="img/second.png"></picture>',
+          '<img id="html" src="data:text/html,<script>parent.x=1</script>">',
+          '<a id="link" href="data:image/png;base64,TElOSw==">open</a>',
+        ].join("")}
+      />,
+    );
+    const frame = screen.getByTitle("HTML プレビュー");
+    await waitFor(() =>
+      expect(frame.getAttribute("srcdoc")).toContain("rgb(4,5,6)"),
+    );
+    const srcDoc = frame.getAttribute("srcdoc") ?? "";
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+    const attribute = (selector: string, name: string) =>
+      parsed.querySelector(selector)?.getAttribute(name) ?? null;
+    expect(attribute("#plain", "src")).toBe("data:image/png;base64,UExBSU4=");
+    expect(attribute("#svg", "src")).toBe(
+      'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    );
+    // A Vault candidate may not exist, and a high-density screen would pick it over a working src.
+    expect(attribute("#set", "srcset")).toBe(
+      "data:image/webp;base64,U0VU 1240w",
+    );
+    expect(attribute("#source", "srcset")).toBe(
+      "data:image/avif;base64,U09VUkNF",
+    );
+    expect(attribute("#lazy", "srcset")).toBeNull();
+    expect(attribute("#lazy", "src")).toBe(
+      "/api/v1/content?path=site%2Fimg%2Freal.png",
+    );
+    expect(attribute("#lazy-embedded", "srcset")).toBeNull();
+    expect(attribute("#lazy-source", "srcset")).toBeNull();
+    expect(attribute("#shared-source", "srcset")).toBeNull();
+    expect(attribute("#fallback", "src")).toBe(
+      "/api/v1/content?path=site%2Fimg%2Fp.png",
+    );
+    expect(attribute("#html", "src")).toBeNull();
+    expect(attribute("#link", "href")).toBeNull();
+    expect(parsed.head.textContent).toContain(
+      "url(data:image/png;base64,QkFDSw==)",
+    );
+    expect(parsed.head.textContent).toContain(
+      "url(data:font/woff;base64,Rk9OVA==)",
+    );
+    expect(parsed.head.textContent).not.toContain("data:text/html");
+    expect(srcDoc).not.toContain("example.com");
+    expect(
+      parsed
+        .querySelector('meta[http-equiv="Content-Security-Policy"]')
+        ?.getAttribute("content"),
+    ).toContain("img-src 'self' data:; font-src 'self' data:");
+  });
+
+  test("splits srcset candidates where browsers do so no URL hides in a descriptor", () => {
+    render(
+      <HtmlSafePreview
+        path="index.html"
+        source={[
+          '<img id="nested" srcset="data:image/png;base64,QQ== ((x) , /api/v1/status?probe=1 1x, data:image/png;base64,Qg== 2x">',
+          '<img id="invalid" srcset="data:image/png;base64,QQ== 1x /api/v1/status, data:image/png;base64,Qg== 2x">',
+          '<img id="nbsp" srcset="data:image/png;base64,QQ==&nbsp;1x, data:image/png;base64,Qg== 2x">',
+        ].join("")}
+      />,
+    );
+    const srcDoc =
+      screen.getByTitle("HTML プレビュー").getAttribute("srcdoc") ?? "";
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+    expect(parsed.querySelector("#nested")?.getAttribute("srcset")).toBe(
+      "data:image/png;base64,Qg== 2x",
+    );
+    expect(parsed.querySelector("#invalid")?.getAttribute("srcset")).toBe(
+      "data:image/png;base64,Qg== 2x",
+    );
+    // Only ASCII whitespace separates srcset parts, so a no-break space stays inside the URL.
+    expect(parsed.querySelector("#nbsp")?.getAttribute("srcset")).toBe(
+      "data:image/png;base64,QQ== 1x, data:image/png;base64,Qg== 2x",
+    );
+    expect(srcDoc).not.toContain("/api/v1/status");
+  });
+
   test("derives outline IDs from the post-sanitizer document", () => {
     const source = [
       "<h1>body</h1>",
@@ -239,8 +333,8 @@ describe("HtmlSafePreview", () => {
       parsed.querySelector('img[alt="ネットワーク画像"]')?.hasAttribute("src"),
     ).toBe(false);
     expect(
-      parsed.querySelector('img[alt="data画像"]')?.hasAttribute("src"),
-    ).toBe(false);
+      parsed.querySelector('img[alt="data画像"]')?.getAttribute("src"),
+    ).toBe("data:image/png;base64,AAAA");
     expect(srcDoc).not.toContain("allow-scripts");
     expect(source).toBe(original);
   });
