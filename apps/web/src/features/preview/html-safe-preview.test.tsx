@@ -108,10 +108,13 @@ describe("HtmlSafePreview", () => {
           '<img id="plain" src="data:image/png;base64,UExBSU4=">',
           '<img id="svg" src=\'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"></svg>\'>',
           '<img id="set" srcset="data:image/webp;base64,U0VU 1240w, ../img/wide.png 2x, https://example.com/x.png 3x" sizes="100vw">',
-          '<picture><source id="source" srcset="data:image/avif;base64,U09VUkNF"><img src="data:image/gif;base64,R0lG"></picture>',
-          // A lazy-loading placeholder in srcset must not cover the real image in src.
+          '<picture><source id="source" srcset="data:image/avif;base64,U09VUkNF"><img></picture>',
+          // A lazy-loading placeholder in srcset must not cover the real image in src, embedded or not.
           '<img id="lazy" src="img/real.png" srcset="data:image/gif;base64,R0lG 1x">',
+          '<img id="lazy-embedded" src="data:image/png;base64,UkVBTA==" srcset="data:image/gif;base64,R0lG 1x">',
           '<picture><source id="lazy-source" srcset="data:image/gif;base64,R0lG"><img id="fallback" src="img/p.png"></picture>',
+          // A picture source applies to every img after it.
+          '<picture><source id="shared-source" srcset="data:image/gif;base64,R0lG"><img><img src="img/second.png"></picture>',
           '<img id="html" src="data:text/html,<script>parent.x=1</script>">',
           '<a id="link" href="data:image/png;base64,TElOSw==">open</a>',
         ].join("")}
@@ -140,7 +143,9 @@ describe("HtmlSafePreview", () => {
     expect(attribute("#lazy", "src")).toBe(
       "/api/v1/content?path=site%2Fimg%2Freal.png",
     );
+    expect(attribute("#lazy-embedded", "srcset")).toBeNull();
     expect(attribute("#lazy-source", "srcset")).toBeNull();
+    expect(attribute("#shared-source", "srcset")).toBeNull();
     expect(attribute("#fallback", "src")).toBe(
       "/api/v1/content?path=site%2Fimg%2Fp.png",
     );

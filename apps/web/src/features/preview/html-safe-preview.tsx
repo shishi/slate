@@ -27,16 +27,22 @@ function rewriteDependencyUrls(document: Document, path: string): void {
         : vaultContentUrl(path, rawUrl);
     const srcset = element.getAttribute("srcset");
     if (srcset !== null) {
-      const imageElement =
-        element.tagName === "IMG"
-          ? element
-          : element.tagName === "SOURCE" &&
-              element.parentElement?.tagName === "PICTURE"
-            ? element.parentElement.querySelector(":scope > img")
-            : null;
-      const kept = imageElement
-        ? embeddedSrcset(srcset, imageElement.getAttribute("src"))
-        : null;
+      const images: Element[] = [];
+      if (element.tagName === "IMG") images.push(element);
+      else if (
+        element.tagName === "SOURCE" &&
+        element.parentElement?.tagName === "PICTURE"
+      )
+        for (
+          let next = element.nextElementSibling;
+          next;
+          next = next.nextElementSibling
+        )
+          if (next.tagName === "IMG") images.push(next);
+      const kept = embeddedSrcset(
+        srcset,
+        images.map((image) => image.getAttribute("src")),
+      );
       if (kept) element.setAttribute("srcset", kept);
       else element.removeAttribute("srcset");
     }

@@ -77,15 +77,17 @@ export function serializeSrcset(candidates: SrcsetCandidate[]): string {
     .join(", ");
 }
 
-// The srcset to keep, given the src of the image it belongs to (for a picture source, its img). Only
-// embedded images are kept, and only when that src supplies no other image: lazy-loading pages put a
-// transparent placeholder in srcset over the real image in src, and a Vault candidate may be missing
-// or count toward run limits. Returns null when the srcset should be removed.
+// The srcset to keep, given the src of every img it applies to: the img itself, or each img after a
+// source in its picture. Only embedded images are kept, and only when none of those imgs has a src:
+// lazy-loading pages put a transparent placeholder in srcset over the real image in src (a Vault file
+// or, in saved pages, a data URL), and a Vault candidate may be missing or count toward run limits.
+// Returns null when the srcset should be removed.
 export function embeddedSrcset(
   srcset: string,
-  imageSrc: string | null,
+  imageSources: readonly (string | null | undefined)[],
 ): string | null {
-  if (imageSrc && !isEmbeddedImageUrl(imageSrc)) return null;
+  if (!imageSources.length || imageSources.some((source) => source))
+    return null;
   const candidates = parseSrcset(srcset).filter(({ url }) =>
     isEmbeddedImageUrl(url),
   );

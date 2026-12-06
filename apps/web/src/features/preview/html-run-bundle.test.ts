@@ -102,10 +102,13 @@ describe("HTML実行 snapshot", () => {
       [
         '<img srcset="data:image/webp;base64,U0VU 1240w, missing@2x.png 2x" sizes="100vw">',
         '<img id="local" src="a.png" srcset="a.png 1x, b@2x.png 2x">',
-        '<picture><source srcset="data:image/avif;base64,U09VUkNF"><img src="data:image/gif;base64,R0lG"></picture>',
-        // A lazy-loading placeholder in srcset must not cover the real image in src.
+        '<picture><source srcset="data:image/avif;base64,U09VUkNF"><img></picture>',
+        // A lazy-loading placeholder in srcset must not cover the real image in src, embedded or not.
         '<img id="lazy" src="a.png" srcset="data:image/gif;base64,R0lG 1x">',
+        '<img id="lazy-embedded" src="data:image/png;base64,UkVBTA==" srcset="data:image/gif;base64,R0lG 1x">',
         '<picture><source id="lazy-source" srcset="data:image/gif;base64,R0lG"><img src="a.png"></picture>',
+        // A picture source applies to every img after it, even when an earlier img was already rewritten.
+        '<picture><img src="a.png"><source id="shared-source" srcset="data:image/gif;base64,R0lG"><img><img src="a.png"></picture>',
       ].join(""),
       read,
     );
@@ -117,7 +120,11 @@ describe("HTML実行 snapshot", () => {
     expect(bundle.html).toContain(
       '<img id="lazy" src="data:image/png;base64,iVBORw==">',
     );
+    expect(bundle.html).toContain(
+      '<img id="lazy-embedded" src="data:image/png;base64,UkVBTA==">',
+    );
     expect(bundle.html).toContain('<source id="lazy-source">');
+    expect(bundle.html).toContain('<source id="shared-source">');
     // Vault candidates would count toward the dependency and size limits that the page ran within.
     expect(read.mock.calls.flat()).toEqual(["site/a.png"]);
     expect(bundle.dependencies).toEqual(["site/a.png"]);

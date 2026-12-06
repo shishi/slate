@@ -30,16 +30,24 @@ function setAttribute(node: Element, name: string, value: string): void {
   else node.attrs.push({ name, value });
 }
 
-// The img whose src a srcset falls back to: the element itself, or a picture source's img.
-function srcsetImage(node: Element): Element | undefined {
-  if (node.tagName === "img") return node;
+// The imgs a srcset applies to: the element itself, or every img after a source in its picture. Those
+// imgs come later in the walk, so their src is still the page's own value.
+function srcsetImages(node: Element): Element[] {
+  if (node.tagName === "img") return [node];
   const parent = node.parentNode;
-  if (node.tagName !== "source" || !parent || !("tagName" in parent))
-    return undefined;
-  if (parent.tagName !== "picture") return undefined;
-  return parent.childNodes.find(
-    (child): child is Element => "tagName" in child && child.tagName === "img",
-  );
+  if (
+    node.tagName !== "source" ||
+    !parent ||
+    !("tagName" in parent) ||
+    parent.tagName !== "picture"
+  )
+    return [];
+  return parent.childNodes
+    .slice(parent.childNodes.indexOf(node) + 1)
+    .filter(
+      (child): child is Element =>
+        "tagName" in child && child.tagName === "img",
+    );
 }
 
 function elementText(node: Element): string {
@@ -195,10 +203,10 @@ export async function buildHtmlRunBundle(
       node.attrs = node.attrs.flatMap((item) => {
         if (["integrity", "crossorigin"].includes(item.name)) return [];
         if (item.name !== "srcset") return [item];
-        const image = srcsetImage(node);
-        const kept = image
-          ? embeddedSrcset(item.value, attribute(image, "src") ?? null)
-          : null;
+        const kept = embeddedSrcset(
+          item.value,
+          srcsetImages(node).map((image) => attribute(image, "src")),
+        );
         return kept ? [{ ...item, value: kept }] : [];
       });
       if (node.tagName === "script") {
