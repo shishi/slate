@@ -4655,6 +4655,8 @@ export function createOfflineApi(
           settled.kind === "network" ||
           (settled.kind === "deferred" &&
             (engine.state.status === "offline" ||
+              // An interrupted run hands the queued save to the one now running.
+              engine.state.status === "syncing" ||
               engine.state.status === "quota_error" ||
               (await offlineMoves.contains(effectivePath))))
         ) {

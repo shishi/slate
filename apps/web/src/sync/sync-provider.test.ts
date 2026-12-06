@@ -11547,6 +11547,52 @@ describe("createOfflineApi", () => {
     });
   });
 
+  test("queues a save that a running synchronization took over", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {} as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    // An interrupted synchronization defers the save to the one that replaced it.
+    vi.spyOn(engine, "synchronizeOperation").mockImplementation(
+      async (operationId) => ({
+        status: "retryable",
+        operationId,
+        kind: "deferred",
+      }),
+    );
+    vi.spyOn(engine, "state", "get").mockReturnValue({
+      status: "syncing",
+      persistentStorage: true,
+      pendingCount: 1,
+      conflicts: [],
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+
+    await expect(
+      api.saveText({
+        operationId: "taken-over",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "local literal",
+      }),
+    ).resolves.toMatchObject({ queued: true, revision: "server-1" });
+    expect(await database.get("pendingOperations", "taken-over")).toMatchObject(
+      { baseRevision: "server-1", content: "local literal" },
+    );
+  });
+
   test("returns a completed save while a following file is still synchronizing", async () => {
     database = await openSlateDatabase(databaseName);
     const vault = new MemoryVault();
