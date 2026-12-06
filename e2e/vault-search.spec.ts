@@ -241,7 +241,7 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
           `Replacement preview feedback: ${feedbackMs.toFixed(1)} ms`,
         );
         await expect.poll(() => readHeld).toBe(true);
-        await page.waitForTimeout(1200);
+        // Check while the read is held: the client abandons reads after 1.5 s.
         await expect(processing).toBeVisible();
         await expect(submit).toBeDisabled();
       }
