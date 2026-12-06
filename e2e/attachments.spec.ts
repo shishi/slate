@@ -322,7 +322,8 @@ test("receives shared files, retains them offline and retries failed attachments
   const started = new Promise<void>((resolve) => {
     uploadStarted = resolve;
   });
-  await page.route("**/api/v1/operations/upload?*", async (route) => {
+  // Any tab that starts online sends pending uploads, so fail them browser-wide.
+  await context.route("**/api/v1/operations/upload?*", async (route) => {
     if (
       !new URL(route.request().url()).searchParams
         .get("path")
