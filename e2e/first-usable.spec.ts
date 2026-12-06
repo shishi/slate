@@ -1,6 +1,7 @@
 import { readdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectRestoredEntry } from "./operation-refresh";
 import { removeOutageMarker } from "./outage-marker";
 
 const stateRoot = resolve(process.cwd(), "data/e2e-state");
@@ -576,10 +577,13 @@ test("completes the first usable Vault journey", async ({
     .getByRole("button", { name: "閉じる", exact: true })
     .click();
   await page.getByRole("button", { name: "元の場所へ復元" }).click();
+  await expectRestoredEntry(
+    page,
+    page.getByRole("treeitem", { name: "copy.md" }),
+  );
   await expect(
     page.getByRole("heading", { name: "ファイル一覧" }),
   ).toBeVisible();
-  await expect(page.getByRole("treeitem", { name: "copy.md" })).toBeVisible();
 
   await openExplorer(page);
   await page

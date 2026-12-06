@@ -8,6 +8,7 @@ import {
 } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import { completionNotice } from "./operation-refresh";
 
 const fixturePaths = [
   "copy-me.txt",
@@ -170,7 +171,7 @@ for (const collision of [false, true]) {
           .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
           .click({ timeout: 2000 });
         await expect(
-          page.getByText("ファイル操作を元に戻しました。", { exact: true }),
+          completionNotice(page, "ファイル操作を元に戻しました。"),
         ).toBeVisible();
         for (const name of names)
           expect(
@@ -311,7 +312,7 @@ test("duplicates cached binary files offline and synchronizes an undoable clipbo
       .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
       .click();
     await expect(
-      page.getByText("ファイル操作を元に戻しました。", { exact: true }),
+      completionNotice(page, "ファイル操作を元に戻しました。"),
     ).toBeVisible();
     for (const path of copiedPaths)
       expect(
@@ -431,7 +432,7 @@ test("duplicates UTF-16 text offline and restores an unsynced directory through 
       .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
       .click();
     await expect(
-      page.getByText("ファイル操作を元に戻しました。", { exact: true }),
+      completionNotice(page, "ファイル操作を元に戻しました。"),
     ).toBeVisible();
     await expect
       .poll(async () => {

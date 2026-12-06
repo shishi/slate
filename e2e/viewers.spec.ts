@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectRestoredEntry } from "./operation-refresh";
 import { pdfFixture } from "./pdf-fixture";
 
 test("uploads a large Explorer file offline and preserves every byte through browser restart, download and reconnect", async ({
@@ -526,7 +527,7 @@ test("shows a symlink as entry information and restores it offline without openi
   await page
     .getByRole("button", { name: "元の場所へ復元", exact: true })
     .click();
-  await expect(entry).toBeVisible();
+  await expectRestoredEntry(page, entry);
   expect(await readlink(join(process.cwd(), "data/e2e-vault/alias.md"))).toBe(
     "note.md",
   );

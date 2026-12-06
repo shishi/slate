@@ -1,4 +1,8 @@
 import { expect, test } from "@playwright/test";
+import {
+  closeAfterServerCompletion,
+  completionNotice,
+} from "./operation-refresh";
 
 test("searches and replaces within a directory online and searches cached contents offline", async ({
   page,
@@ -97,7 +101,7 @@ test("searches and replaces within a directory online and searches cached conten
   await dialog
     .getByRole("button", { name: "選択した候補を置換", exact: true })
     .click();
-  await expect(dialog).not.toBeVisible();
+  await closeAfterServerCompletion(dialog);
   for (const path of paths) {
     const file = await (
       await request.get("/api/v1/files", { params: { path } })
@@ -106,6 +110,13 @@ test("searches and replaces within a directory online and searches cached conten
       path.startsWith("scope-context/") ? "Garnet scope" : "Ruby scope",
     );
   }
+  // The offline search below needs the device copy, which may still be refreshing.
+  await page
+    .getByRole("treeitem", { name: "scope-one.html", exact: true })
+    .press("Enter");
+  await expect(
+    page.getByRole("textbox", { name: "本文エディター", exact: true }),
+  ).toContainText("Garnet scope");
   await expect
     .poll(() =>
       page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
@@ -273,7 +284,7 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
   await dialog
     .getByRole("button", { name: "選択した候補を置換", exact: true })
     .click();
-  await expect(dialog).toHaveCount(0);
+  await closeAfterServerCompletion(dialog);
   for (const [index, path] of paths.entries()) {
     const file = await (
       await request.get("/api/v1/files", { params: { path } })
@@ -288,9 +299,7 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
     .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
     .click();
   await expect(
-    page
-      .getByRole("status")
-      .filter({ hasText: "ファイル操作を元に戻しました。" }),
+    completionNotice(page, "ファイル操作を元に戻しました。"),
   ).toBeVisible();
   for (const [index, path] of paths.entries())
     expect(
@@ -387,7 +396,13 @@ test("previews selected current-file replacements and refuses a changed revision
   await dialog
     .getByRole("button", { name: "選択した候補を置換", exact: true })
     .click();
-  await expect(dialog).toHaveCount(0);
+  await closeAfterServerCompletion(dialog);
+  // The next preview reads the open document, which a pending refresh updates.
+  await expect(
+    page
+      .frameLocator('iframe[title="HTML プレビュー"]')
+      .getByText("日本語 [1234] / 日本語 5678", { exact: true }),
+  ).toBeVisible();
   const after = await (
     await request.get("/api/v1/files", { params: { path } })
   ).json();
