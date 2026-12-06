@@ -1311,7 +1311,15 @@ export function App({
               ? await api.readEditingFile(activeDocument.path, false)
               : await api.readFile(activeDocument.path);
           const canonical = toOpenDocument(activeDocument.path, file);
-          adoptRefreshedDocument(activeDocument, canonical);
+          // This session's own saves and drafts also refresh the replica. Their
+          // revision is already tracked by autosave; adopting it would discard
+          // an in-flight save and base the next one on a stale revision.
+          const textUnchanged =
+            !canonical.readOnly &&
+            !activeDocument.readOnly &&
+            (canonical.value === activeDocument.value ||
+              canonical.value === currentDocumentRef.current?.value);
+          if (!textUnchanged) adoptRefreshedDocument(activeDocument, canonical);
         } catch {
           if (!local) clearRefreshedDocument(activeDocument);
         }
