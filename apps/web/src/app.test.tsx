@@ -1114,6 +1114,72 @@ describe("App", () => {
     }
   });
 
+  test("keeps the editor text when a save racing an external change conflicts", async () => {
+    const firstSave = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    let replica: { content: string; revision: string; localEdit?: true } = {
+      content: "text",
+      revision: "revision-1",
+    };
+    const save = vi.fn<BrowserApi["saveText"]>(async (request) => {
+      await firstSave.promise;
+      // The sync engine keeps the rejected edit as a local conflict.
+      replica = {
+        content: request.content,
+        revision: "revision-1",
+        localEdit: true,
+      };
+      throw new ApiError(409, "revision_conflict");
+    });
+    const api = createApi({
+      getCachedTree: async () => tree,
+      readEditingFile: async () => {
+        reading.resolve();
+        return {
+          kind: "text",
+          ...replica,
+          size: replica.content.length,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText: save,
+    });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      replicaVersion: 0,
+    };
+    const mounted = render(<App api={api} sync={sync} />);
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      const view = EditorView.findFromDOM(editor);
+      if (!view) throw new Error("missing editor");
+      act(() =>
+        view.dispatch({
+          changes: { from: view.state.doc.length, insert: " mine" },
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      const typed = view.state.doc.toString();
+      replica = { content: "external", revision: "remote-2" };
+      mounted.rerender(<App api={api} sync={{ ...sync, replicaVersion: 1 }} />);
+      await reading.promise;
+      await settleEffects();
+      await act(async () => firstSave.resolve());
+      await settleEffects();
+      expect(view.state.doc.toString()).toBe(typed);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
   test("shows a binary file replaced in the replica while it is open", async () => {
     let size = 2048;
     const binary = async () => ({

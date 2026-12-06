@@ -1327,11 +1327,13 @@ export function App({
           let revision = autosave.snapshot().revision;
           let file = await read();
           while (editing && !ownText(file, revision)) {
-            await autosave.waitForSave();
+            const waited = await autosave.waitForSave();
             const settled = autosave.snapshot().revision;
-            if (settled === revision) break;
+            const changed = settled !== revision;
             revision = settled;
-            file = await read();
+            // A save that failed meanwhile leaves its text as a local conflict.
+            if (changed || waited) file = await read();
+            if (!changed) break;
           }
           if (!editing || !ownText(file, revision))
             adoptRefreshedDocument(

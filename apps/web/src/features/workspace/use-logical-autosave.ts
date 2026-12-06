@@ -48,7 +48,8 @@ export type LogicalAutosave = {
   status: AutosaveStatus;
   revision: string;
   flush: () => Promise<{ status: AutosaveStatus; revision: string }>;
-  waitForSave: () => Promise<void>;
+  /** Resolves true when it waited for a save that was in flight. */
+  waitForSave: () => Promise<boolean>;
   resolveConflict: (
     result: AutosaveRequest & { content?: string; queuedOperationId?: string },
   ) => void;
@@ -437,7 +438,10 @@ export function useLogicalAutosave({
     revision: currentRevision,
     flush,
     waitForSave: async () => {
-      await inFlightRef.current;
+      const running = inFlightRef.current;
+      if (!running) return false;
+      await running;
+      return true;
     },
     resolveConflict,
     confirmSave,
