@@ -85,6 +85,16 @@ describe("HTML実行 snapshot", () => {
     expect(bundle.html).not.toContain(":has(...)");
   });
 
+  test("drops only an at-rule whose prelude browsers reject", async () => {
+    const bundle = await buildHtmlRunBundle(
+      "index.html",
+      "<style>@supports selector(:has(...)) { .x { color: red } } .ok { color: blue }</style>",
+      async () => new Uint8Array(),
+    );
+    expect(bundle.html).toContain(".ok{color:blue}");
+    expect(bundle.html).not.toContain("@supports");
+  });
+
   test("refuses snapshots larger than 50 MiB before execution", async () => {
     await expect(
       buildHtmlRunBundle(

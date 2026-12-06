@@ -1,4 +1,11 @@
-import { type CssNode, type List, type ListItem, parse, walk } from "css-tree";
+import {
+  type CssNode,
+  find,
+  type List,
+  type ListItem,
+  parse,
+  walk,
+} from "css-tree";
 
 // Browsers drop only the rule or declaration they cannot parse, so one bad selector must not discard a
 // whole saved page's stylesheet. css-tree keeps such parts as Raw text, and Raw text is emitted without
@@ -14,11 +21,13 @@ export function parseCss(source: string): CssNode {
       });
       return;
     }
-    if (
-      (node.type === "Rule" && node.prelude.type === "Raw") ||
-      (node.type === "Atrule" && node.prelude?.type === "Raw") ||
-      (node.type === "Declaration" && node.value.type === "Raw")
-    ) {
+    const head =
+      node.type === "Rule" || node.type === "Atrule"
+        ? node.prelude
+        : node.type === "Declaration"
+          ? node.value
+          : null;
+    if (head && find(head, (child) => child.type === "Raw")) {
       list?.remove(item);
       return this.skip;
     }
