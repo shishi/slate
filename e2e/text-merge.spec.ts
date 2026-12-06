@@ -29,11 +29,9 @@ for (const restoreAsCopy of [false, true]) {
       .press("Enter");
     await page.getByRole("button", { name: "編集", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "本文エディター" });
-    await expect
-      .poll(() =>
-        page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-      )
-      .toBe(true);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await page.context().setOffline(true);
     await editor.fill(local);
     await expect(page.locator(".save-state-current")).toHaveText(
