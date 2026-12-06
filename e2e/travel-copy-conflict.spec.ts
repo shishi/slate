@@ -2,6 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { confirmationPending } from "./operation-refresh";
 
 const vault = resolve(process.cwd(), "data/e2e-vault");
 
@@ -157,6 +158,26 @@ for (const delayed of [false, true]) {
       await dialog
         .getByRole("button", { name: "リンクを更新して移動", exact: true })
         .click();
+      // A move the server takes over 1.5 s to confirm is reported as
+      // unconfirmed; syncing the Vault resends the kept request.
+      const unconfirmed = dialog.getByText(confirmationPending, {
+        exact: true,
+      });
+      await expect
+        .poll(async () =>
+          (await dialog.count()) === 0
+            ? "closed"
+            : (await unconfirmed.count()) > 0
+              ? "unconfirmed"
+              : "unsettled",
+        )
+        .toMatch(/^(closed|unconfirmed)$/);
+      if (await dialog.count()) {
+        await dialog
+          .getByRole("button", { name: "キャンセル", exact: true })
+          .click();
+        await page.getByRole("button", { name: /^Vault 全体を同期/ }).click();
+      }
       await expect(dialog).toHaveCount(0);
       await expect(
         page.getByRole("treeitem", { name: "evidence-renamed", exact: true }),

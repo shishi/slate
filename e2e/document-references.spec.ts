@@ -1,6 +1,10 @@
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import {
+  closeAfterServerCompletion,
+  completionNotice,
+} from "./operation-refresh";
 
 test("closes link repair while a candidate lookup is unresponsive", async ({
   page,
@@ -166,37 +170,17 @@ test("repairs externally renamed link targets from retained hashes after diff co
   await dialog
     .getByRole("button", { name: "確認したリンクを一括修復", exact: true })
     .click();
-  const refreshPending =
-    "操作はサーバーで完了しています。最新の表示を取得中です。ほかの作業を続けられます。";
-  await expect
-    .poll(async () => {
-      if ((await dialog.count()) === 0) return "closed";
-      return (await dialog.getByRole("status").allTextContents()).includes(
-        refreshPending,
-      )
-        ? "confirmed-refresh"
-        : "unsettled";
-    })
-    .toMatch(/^(closed|confirmed-refresh)$/);
-  if (await dialog.count()) {
-    await expect(
-      dialog.getByText(refreshPending, { exact: true }),
-    ).toBeVisible();
-    const close = dialog.getByRole("button", { name: "閉じる", exact: true });
-    await expect(close).toBeEnabled();
-    await close.click();
-  }
-  await expect(dialog).toHaveCount(0);
+  const content = async (path: string) =>
+    (await (await request.get("/api/v1/files", { params: { path } })).json())
+      .content;
+  await closeAfterServerCompletion(dialog);
   for (const path of [
     "repair-source.md",
     "repair-second.md",
     "repair-page.html",
     "repair-style.css",
   ])
-    expect(
-      (await (await request.get("/api/v1/files", { params: { path } })).json())
-        .content,
-    ).toContain("repair-new");
+    await expect.poll(() => content(path)).toContain("repair-new");
   await expect(page.locator(".source-editor .cm-content")).toContainText(
     "repair-new",
   );
@@ -206,9 +190,7 @@ test("repairs externally renamed link targets from retained hashes after diff co
     .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
     .click();
   await expect(
-    page
-      .getByRole("status")
-      .filter({ hasText: "ファイル操作を元に戻しました。" }),
+    completionNotice(page, "ファイル操作を元に戻しました。"),
   ).toBeVisible();
   for (const path of [
     "repair-source.md",
@@ -216,10 +198,7 @@ test("repairs externally renamed link targets from retained hashes after diff co
     "repair-page.html",
     "repair-style.css",
   ])
-    expect(
-      (await (await request.get("/api/v1/files", { params: { path } })).json())
-        .content,
-    ).toBe(original.get(path));
+    await expect.poll(() => content(path)).toBe(original.get(path));
 });
 
 test("switches document links and opens the related file", async ({ page }) => {

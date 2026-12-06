@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import { TextWriter, Uint8ArrayReader, ZipReader } from "@zip.js/zip.js";
+import { expectRestoredEntry } from "./operation-refresh";
 
 test("opens mobile sidebars only with interior header swipes and rotates the busy sync indicator", async ({
   page,
@@ -881,9 +882,10 @@ for (const directory of [false, true]) {
     await restore
       .getByRole("button", { name: "この場所へ復元", exact: true })
       .click();
-    await expect(
+    await expectRestoredEntry(
+      page,
       page.getByRole("treeitem", { name: destinationPath, exact: true }),
-    ).toBeVisible();
+    );
     expect(
       (
         await (

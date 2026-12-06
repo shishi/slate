@@ -574,6 +574,53 @@ describe("createOfflineApi", () => {
     expect(await database.get("undoIntents", result.operationId)).toBeDefined();
     await engine.stop();
   });
+  test("tells the workspace when a pending Undo refresh lands", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const tree = deferred<{
+      entries: { path: string; type: "file"; hidden: boolean }[];
+    }>();
+    const result = {
+      operationId: "slow-undo",
+      kind: "undo",
+      path: "restored.html",
+      warnings: [],
+      replayed: false,
+    };
+    const remote = {
+      undoOperation: async () => result,
+      getTree: () => tree.promise,
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const cacheUpdated = vi.fn();
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+      undefined,
+      undefined,
+      cacheUpdated,
+    );
+    const outcome = await api.undoOperation({
+      operationId: result.operationId,
+      actor: "user",
+      client: "slate-web",
+      targetOperationId: "original",
+    });
+    expect(outcome.warnings).toContain("replica_refresh_pending");
+    tree.resolve({
+      entries: [{ path: "restored.html", type: "file", hidden: false }],
+    });
+    await vi.waitFor(() => expect(cacheUpdated).toHaveBeenCalled());
+    expect(await database.get("replica", "restored.html")).toBeDefined();
+    await engine.stop();
+  });
   test.each([
     ["single", 404, "vault_path_not_found"],
     ["batch", 409, "batch_upload_partial"],

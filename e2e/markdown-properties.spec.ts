@@ -1,6 +1,7 @@
 import { readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import { closeAfterServerCompletion } from "./operation-refresh";
 
 test("shows managed dates above the editor on desktop and mobile", async ({
   page,
@@ -126,7 +127,7 @@ test("shares property display types offline and confirms a recoverable Vault-wid
     await dialog
       .getByRole("button", { name: "選択した値を変換", exact: true })
       .click();
-    await expect(dialog).toHaveCount(0);
+    await closeAfterServerCompletion(dialog);
     await expect
       .poll(() => readFile(first, "utf8"))
       .toContain("typed_score: 12 # retain");
