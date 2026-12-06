@@ -74,7 +74,9 @@ test("copied internal links reach their original files when pasted into another 
     const editor = page.getByRole("textbox", { name: "本文エディター" });
     await editor.fill("");
     await editor.press("Control+v");
-    await expect(editor).toHaveText(expectedLinks[index]);
+    await expect(editor.locator(".cm-line").last()).toHaveText(
+      expectedLinks[index],
+    );
     await editor.press("Control+s");
     await expect
       .poll(async () =>

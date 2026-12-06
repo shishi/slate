@@ -2119,3 +2119,45 @@ test("undoes and redoes a full replacement of an incomplete header without inser
   expect(view.state.doc.toString().match(/^created_at:/gm)).toHaveLength(1);
   expect(onChange.mock.lastCall?.[3]).toBeUndefined();
 });
+
+test.each([
+  ["a note without a header", "paste here", ""],
+  [
+    "a note with a header",
+    "---\ncreated_at: 2025-01-01T00:00:00.000+09:00\nupdated_at: old\n---\nBody",
+    "created_at: 2025-01-01T00:00:00.000+09:00\n",
+  ],
+])(
+  "types below the header inserted after deleting all of %s",
+  (_, value, created) => {
+    render(
+      <SourceEditor
+        language="markdown"
+        manageTimestamps
+        readOnly={false}
+        value={value}
+        onChange={vi.fn()}
+        onBlur={vi.fn()}
+      />,
+    );
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("missing editor");
+    act(() =>
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length },
+        userEvent: "delete",
+      }),
+    );
+    act(() =>
+      view.dispatch({
+        ...view.state.replaceSelection("typed"),
+        userEvent: "input.type",
+      }),
+    );
+    expect(
+      view.state.doc.toString().replace(/^updated_at: .+$/m, "updated_at: now"),
+    ).toBe(`---\n${created}updated_at: now\n---\ntyped`);
+  },
+);
