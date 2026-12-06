@@ -93,7 +93,9 @@ test.describe("Android EditContext keyboard", () => {
     ).toBe(true);
     await editor.press("Control+End");
     await page.clock.install();
-    await page.clock.pauseAt(new Date());
+    // The page clock keeps running until pauseAt reaches it, and pauseAt cannot
+    // go back, so aim beyond anything this 30 s test can reach.
+    await page.clock.pauseAt(Date.now() + 30_000);
     await page.keyboard.press("Enter");
     await page.keyboard.press("Enter");
     await page.clock.runFor(100);
