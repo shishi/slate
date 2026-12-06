@@ -34,11 +34,7 @@ test("highlights code consistently after editing and loads unused languages offl
     await editorKeyword.evaluate((node) => getComputedStyle(node).color),
   ).toBe(await previewKeyword.evaluate((node) => getComputedStyle(node).color));
   await expect(preview).toHaveText('class Hello\n  TEXT = "日本語 🐱"\nend\n');
-  await expect
-    .poll(() =>
-      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-    )
-    .toBe(true);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   await context.setOffline(true);
   // Nushell has not been rendered online in this browser context.
   await editor.fill('```nu\nlet greeting = "日本語 🐱"\nprint $greeting\n```');

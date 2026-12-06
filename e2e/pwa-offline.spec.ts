@@ -945,11 +945,9 @@ for (const collision of [false, true]) {
     await expect(
       page.getByRole("treeitem", { name: "note.md", exact: true }),
     ).toBeVisible();
-    await expect
-      .poll(() =>
-        page.evaluate(() => navigator.serviceWorker.controller !== null),
-      )
-      .toBe(true);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await context.setOffline(true);
     try {
       const explorer = page.getByRole("region", {
@@ -1119,11 +1117,7 @@ test("erases device Vault data offline and only replicates after explicit resume
   await page.getByRole("button", { name: "編集", exact: true }).click();
   const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toHaveAttribute("contenteditable", "true");
-  await expect
-    .poll(() =>
-      page.evaluate(() => navigator.serviceWorker.controller !== null),
-    )
-    .toBe(true);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   const other = await context.newPage();
   let paused: Awaited<ReturnType<typeof context.newPage>> | undefined;
   try {

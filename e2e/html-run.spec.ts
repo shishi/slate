@@ -91,9 +91,9 @@ test("HTML実行 isolates a fixed Vault snapshot and runs it again offline", asy
       ),
     ]);
     await page.goto("/");
-    await expect
-      .poll(() => page.evaluate(() => !!navigator.serviceWorker.controller))
-      .toBe(true);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await page
       .getByRole("treeitem", { name: files[0], exact: true })
       .press("Enter");

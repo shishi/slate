@@ -40,11 +40,9 @@ for (const collision of [false, true]) {
       .press("Enter");
     await page.getByRole("button", { name: "編集", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "本文エディター" });
-    await expect
-      .poll(() =>
-        page.evaluate(() => navigator.serviceWorker.controller !== null),
-      )
-      .toBe(true);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await context.setOffline(true);
     try {
       await page
