@@ -9,6 +9,56 @@ const scheme = /^[a-z][a-z\d+.-]*:/i;
 const absoluteHttpUrl = /^https?:\/\//i;
 const linkBaseFallback = "https://slate.invalid/";
 
+// Saved pages (SingleFile and similar) embed their images and fonts as data URLs. They load nothing from
+// the network, so the preview may show them; other data URL types (HTML, scripts) stay blocked.
+const embeddedImage = /^data:image\/[\w.+-]+[;,]/i;
+const embeddedFont = /^data:(?:font\/|application\/(?:x-)?font-)[\w.+-]+[;,]/i;
+
+export function isEmbeddedImageUrl(rawUrl: string): boolean {
+  return embeddedImage.test(rawUrl);
+}
+
+export function isEmbeddedImageOrFontUrl(rawUrl: string): boolean {
+  return embeddedImage.test(rawUrl) || embeddedFont.test(rawUrl);
+}
+
+export type SrcsetCandidate = { url: string; descriptor: string };
+
+// HTML's srcset parsing: a URL runs to the next whitespace, so a data URL keeps its commas, and its
+// descriptors run to the next comma outside parentheses.
+export function parseSrcset(value: string): SrcsetCandidate[] {
+  const candidates: SrcsetCandidate[] = [];
+  let position = 0;
+  while (position < value.length) {
+    while (position < value.length && /[\s,]/.test(value[position])) position++;
+    if (position >= value.length) break;
+    let end = position;
+    while (end < value.length && !/\s/.test(value[end])) end++;
+    let url = value.slice(position, end);
+    position = end;
+    let descriptor = "";
+    if (url.endsWith(",")) url = url.replace(/,+$/, "");
+    else {
+      const start = position;
+      let depth = 0;
+      while (position < value.length && (value[position] !== "," || depth)) {
+        if (value[position] === "(") depth++;
+        else if (value[position] === ")" && depth) depth--;
+        position++;
+      }
+      descriptor = value.slice(start, position).trim();
+    }
+    if (url) candidates.push({ url, descriptor });
+  }
+  return candidates;
+}
+
+export function serializeSrcset(candidates: SrcsetCandidate[]): string {
+  return candidates
+    .map(({ url, descriptor }) => (descriptor ? `${url} ${descriptor}` : url))
+    .join(", ");
+}
+
 export function vaultContentUrl(
   documentPath: string,
   rawUrl: string,

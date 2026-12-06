@@ -8,10 +8,36 @@ import {
   sanitizeHtmlPreviewDocument,
 } from "./document-outline";
 import { parseCss } from "./parse-css";
-import { vaultContentPath, vaultContentUrl } from "./safe-url";
+import {
+  isEmbeddedImageOrFontUrl,
+  isEmbeddedImageUrl,
+  parseSrcset,
+  serializeSrcset,
+  vaultContentPath,
+  vaultContentUrl,
+} from "./safe-url";
+
+const imageElements = new Set(["IMG", "SOURCE"]);
 
 function rewriteDependencyUrls(document: Document, path: string): void {
   for (const element of document.querySelectorAll("*")) {
+    const image = imageElements.has(element.tagName);
+    const rewrite = (rawUrl: string) =>
+      image && isEmbeddedImageUrl(rawUrl)
+        ? rawUrl
+        : vaultContentUrl(path, rawUrl);
+    const srcset = element.getAttribute("srcset");
+    if (srcset !== null) {
+      const candidates = image
+        ? parseSrcset(srcset).flatMap(({ url, descriptor }) => {
+            const rewritten = rewrite(url);
+            return rewritten ? [{ url: rewritten, descriptor }] : [];
+          })
+        : [];
+      if (candidates.length)
+        element.setAttribute("srcset", serializeSrcset(candidates));
+      else element.removeAttribute("srcset");
+    }
     for (const attribute of ["href", "src"] as const) {
       const rawUrl = element.getAttribute(attribute);
       if (rawUrl === null) continue;
@@ -21,7 +47,7 @@ function rewriteDependencyUrls(document: Document, path: string): void {
         rawUrl.startsWith("#")
       )
         continue;
-      const rewritten = vaultContentUrl(path, rawUrl);
+      const rewritten = rewrite(rawUrl);
       if (rewritten === null) element.removeAttribute(attribute);
       else
         element.setAttribute(
@@ -45,7 +71,7 @@ function sanitizedHtml(source: string, path: string): Document {
   const policy = sanitized.createElement("meta");
   policy.httpEquiv = "Content-Security-Policy";
   policy.content =
-    "default-src 'none'; img-src 'self'; font-src 'self'; style-src 'unsafe-inline' blob:; base-uri 'none'; form-action 'none'";
+    "default-src 'none'; img-src 'self' data:; font-src 'self' data:; style-src 'unsafe-inline' blob:; base-uri 'none'; form-action 'none'";
   sanitized.head.append(policy);
   return sanitized;
 }
@@ -95,7 +121,8 @@ async function previewCss(
         this.function &&
         /^(?:-webkit-)?image(?:-set)?$/i.test(ident.decode(this.function.name)))
     ) {
-      node.value = vaultContentUrl(path, node.value) ?? "about:blank";
+      if (!isEmbeddedImageOrFontUrl(node.value))
+        node.value = vaultContentUrl(path, node.value) ?? "about:blank";
     }
   });
   await Promise.all(imports);

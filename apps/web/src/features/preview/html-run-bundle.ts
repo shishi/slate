@@ -3,7 +3,7 @@ import { init, parse as parseModules } from "es-module-lexer";
 import { type DefaultTreeAdapterMap, parse, serialize } from "parse5";
 import { mediaTypeForPath } from "../../../../../shared/media-kind";
 import { parseCss } from "./parse-css";
-import { vaultContentPath } from "./safe-url";
+import { parseSrcset, serializeSrcset, vaultContentPath } from "./safe-url";
 
 export const RUN_MAX_BYTES = 50 * 1024 * 1024;
 const MAX_DEPENDENCIES = 256;
@@ -181,7 +181,9 @@ export async function buildHtmlRunBundle(
   const visit = async (node: Node): Promise<void> => {
     if ("tagName" in node) {
       node.attrs = node.attrs.filter(
-        (item) => !["integrity", "crossorigin", "srcset"].includes(item.name),
+        (item) =>
+          !["integrity", "crossorigin"].includes(item.name) &&
+          (item.name !== "srcset" || ["img", "source"].includes(node.tagName)),
       );
       if (node.tagName === "script") {
         const type = attribute(node, "type")?.toLowerCase();
@@ -249,6 +251,16 @@ export async function buildHtmlRunBundle(
           node.tagName,
         )
       ) {
+        const srcset = attribute(node, "srcset");
+        if (srcset) {
+          const candidates = [];
+          for (const { url, descriptor } of parseSrcset(srcset))
+            candidates.push({
+              url: await binaryUrl(path, url, 1),
+              descriptor,
+            });
+          setAttribute(node, "srcset", serializeSrcset(candidates));
+        }
         for (const name of ["src", "poster"]) {
           const url = attribute(node, name);
           if (url) setAttribute(node, name, await binaryUrl(path, url, 1));

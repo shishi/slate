@@ -95,6 +95,20 @@ describe("HTML実行 snapshot", () => {
     expect(bundle.html).not.toContain("@supports");
   });
 
+  test("keeps srcset images and freezes their Vault candidates", async () => {
+    const read = vi.fn(async () => new Uint8Array([137, 80, 78, 71]));
+    const bundle = await buildHtmlRunBundle(
+      "site/index.html",
+      '<img srcset="data:image/webp;base64,U0VU 1240w, wide.png 2x" sizes="100vw"><picture><source srcset="data:image/avif;base64,U09VUkNF"></picture>',
+      read,
+    );
+    expect(bundle.html).toContain(
+      'srcset="data:image/webp;base64,U0VU 1240w, data:image/png;base64,iVBORw== 2x"',
+    );
+    expect(bundle.html).toContain('srcset="data:image/avif;base64,U09VUkNF"');
+    expect(read).toHaveBeenCalledWith("site/wide.png");
+  });
+
   test("refuses snapshots larger than 50 MiB before execution", async () => {
     await expect(
       buildHtmlRunBundle(

@@ -61,7 +61,6 @@ export const htmlPreviewForbiddenTags = [
 export const htmlPreviewForbiddenAttributes = [
   "style",
   "srcdoc",
-  "srcset",
   "action",
   "formaction",
   "poster",
@@ -279,6 +278,9 @@ export function sanitizeHtmlPreviewDocument(document: Document): Document {
     WHOLE_DOCUMENT: true,
     ALLOW_DATA_ATTR: false,
     ALLOW_UNKNOWN_PROTOCOLS: false,
+    // DOMPurify rejects every srcset that starts with a data URL. The preview has already reduced each
+    // srcset to embedded images and Vault paths on image elements, so it is kept as written.
+    ADD_URI_SAFE_ATTR: ["srcset"],
     FORBID_ATTR: [...htmlPreviewForbiddenAttributes],
     FORBID_TAGS: [...htmlPreviewForbiddenTags],
   });
