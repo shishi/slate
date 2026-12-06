@@ -152,6 +152,28 @@ describe("HtmlSafePreview", () => {
     ).toContain("img-src 'self' data:; font-src 'self' data:");
   });
 
+  test("splits srcset candidates where browsers do so no URL hides in a descriptor", () => {
+    render(
+      <HtmlSafePreview
+        path="index.html"
+        source={[
+          '<img id="nested" srcset="data:image/png;base64,QQ== ((x) , /api/v1/status?probe=1 1x">',
+          '<img id="invalid" srcset="data:image/png;base64,QQ== 1x /api/v1/status, data:image/png;base64,Qg== 2x">',
+        ].join("")}
+      />,
+    );
+    const srcDoc =
+      screen.getByTitle("HTML プレビュー").getAttribute("srcdoc") ?? "";
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+    expect(parsed.querySelector("#nested")?.getAttribute("srcset")).toBe(
+      "/api/v1/content?path=api%2Fv1%2Fstatus 1x",
+    );
+    expect(parsed.querySelector("#invalid")?.getAttribute("srcset")).toBe(
+      "data:image/png;base64,Qg== 2x",
+    );
+    expect(srcDoc).not.toContain("/api/v1/status");
+  });
+
   test("derives outline IDs from the post-sanitizer document", () => {
     const source = [
       "<h1>body</h1>",

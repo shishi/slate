@@ -24,8 +24,13 @@ export function isEmbeddedImageOrFontUrl(rawUrl: string): boolean {
 
 export type SrcsetCandidate = { url: string; descriptor: string };
 
+const srcsetDescriptor =
+  /^(?:\d+[wh]|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?x)$/i;
+
 // HTML's srcset parsing: a URL runs to the next whitespace, so a data URL keeps its commas, and its
-// descriptors run to the next comma outside parentheses.
+// descriptors run to the next comma outside parentheses. Parentheses do not nest: the first `)` ends
+// them, as in browsers. Any other split would let a browser load a URL that this parser read as a
+// descriptor, so candidates with malformed descriptors are dropped as browsers drop them.
 export function parseSrcset(value: string): SrcsetCandidate[] {
   const candidates: SrcsetCandidate[] = [];
   let position = 0;
@@ -40,15 +45,23 @@ export function parseSrcset(value: string): SrcsetCandidate[] {
     if (url.endsWith(",")) url = url.replace(/,+$/, "");
     else {
       const start = position;
-      let depth = 0;
-      while (position < value.length && (value[position] !== "," || depth)) {
-        if (value[position] === "(") depth++;
-        else if (value[position] === ")" && depth) depth--;
+      let inParentheses = false;
+      while (position < value.length) {
+        const character = value[position];
+        if (inParentheses) inParentheses = character !== ")";
+        else if (character === "(") inParentheses = true;
+        else if (character === ",") break;
         position++;
       }
       descriptor = value.slice(start, position).trim();
     }
-    if (url) candidates.push({ url, descriptor });
+    if (
+      url &&
+      descriptor
+        .split(/\s+/)
+        .every((token) => !token || srcsetDescriptor.test(token))
+    )
+      candidates.push({ url, descriptor });
   }
   return candidates;
 }
