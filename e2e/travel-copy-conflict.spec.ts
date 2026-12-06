@@ -157,6 +157,27 @@ for (const delayed of [false, true]) {
       await dialog
         .getByRole("button", { name: "リンクを更新して移動", exact: true })
         .click();
+      // A move the server takes over 1.5 s to confirm is reported as
+      // unconfirmed; syncing the Vault resends the kept request.
+      const unconfirmed = dialog.getByText(
+        "操作の結果を確認できていません。要求は端末に保持しています。同期の詳細から送信を再試行して確認できます。",
+        { exact: true },
+      );
+      await expect
+        .poll(async () =>
+          (await dialog.count()) === 0
+            ? "closed"
+            : (await unconfirmed.count()) > 0
+              ? "unconfirmed"
+              : "unsettled",
+        )
+        .toMatch(/^(closed|unconfirmed)$/);
+      if (await dialog.count()) {
+        await dialog
+          .getByRole("button", { name: "キャンセル", exact: true })
+          .click();
+        await page.getByRole("button", { name: /^Vault 全体を同期/ }).click();
+      }
       await expect(dialog).toHaveCount(0);
       await expect(
         page.getByRole("treeitem", { name: "evidence-renamed", exact: true }),
