@@ -99,7 +99,14 @@ describe("HTML実行 snapshot", () => {
     const read = vi.fn(async () => new Uint8Array([137, 80, 78, 71]));
     const bundle = await buildHtmlRunBundle(
       "site/index.html",
-      '<img src="a.png" srcset="data:image/webp;base64,U0VU 1240w, missing@2x.png 2x" sizes="100vw"><img id="local" src="a.png" srcset="a.png 1x, b@2x.png 2x"><picture><source srcset="data:image/avif;base64,U09VUkNF"></picture>',
+      [
+        '<img srcset="data:image/webp;base64,U0VU 1240w, missing@2x.png 2x" sizes="100vw">',
+        '<img id="local" src="a.png" srcset="a.png 1x, b@2x.png 2x">',
+        '<picture><source srcset="data:image/avif;base64,U09VUkNF"><img src="data:image/gif;base64,R0lG"></picture>',
+        // A lazy-loading placeholder in srcset must not cover the real image in src.
+        '<img id="lazy" src="a.png" srcset="data:image/gif;base64,R0lG 1x">',
+        '<picture><source id="lazy-source" srcset="data:image/gif;base64,R0lG"><img src="a.png"></picture>',
+      ].join(""),
       read,
     );
     expect(bundle.html).toContain('srcset="data:image/webp;base64,U0VU 1240w"');
@@ -107,6 +114,10 @@ describe("HTML実行 snapshot", () => {
     expect(bundle.html).toContain(
       '<img id="local" src="data:image/png;base64,iVBORw==">',
     );
+    expect(bundle.html).toContain(
+      '<img id="lazy" src="data:image/png;base64,iVBORw==">',
+    );
+    expect(bundle.html).toContain('<source id="lazy-source">');
     // Vault candidates would count toward the dependency and size limits that the page ran within.
     expect(read.mock.calls.flat()).toEqual(["site/a.png"]);
     expect(bundle.dependencies).toEqual(["site/a.png"]);

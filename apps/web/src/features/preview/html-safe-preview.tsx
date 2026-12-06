@@ -9,10 +9,9 @@ import {
 } from "./document-outline";
 import { parseCss } from "./parse-css";
 import {
+  embeddedSrcset,
   isEmbeddedImageOrFontUrl,
   isEmbeddedImageUrl,
-  parseSrcset,
-  serializeSrcset,
   vaultContentPath,
   vaultContentUrl,
 } from "./safe-url";
@@ -28,13 +27,17 @@ function rewriteDependencyUrls(document: Document, path: string): void {
         : vaultContentUrl(path, rawUrl);
     const srcset = element.getAttribute("srcset");
     if (srcset !== null) {
-      // Only embedded images stay: a Vault candidate may be missing, and a high-density screen would
-      // pick it over a src that works.
-      const candidates = image
-        ? parseSrcset(srcset).filter(({ url }) => isEmbeddedImageUrl(url))
-        : [];
-      if (candidates.length)
-        element.setAttribute("srcset", serializeSrcset(candidates));
+      const imageElement =
+        element.tagName === "IMG"
+          ? element
+          : element.tagName === "SOURCE" &&
+              element.parentElement?.tagName === "PICTURE"
+            ? element.parentElement.querySelector(":scope > img")
+            : null;
+      const kept = imageElement
+        ? embeddedSrcset(srcset, imageElement.getAttribute("src"))
+        : null;
+      if (kept) element.setAttribute("srcset", kept);
       else element.removeAttribute("srcset");
     }
     for (const attribute of ["href", "src"] as const) {
