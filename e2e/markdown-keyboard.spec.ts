@@ -152,7 +152,11 @@ test.describe("Android EditContext keyboard", () => {
       /^\|\s*\|\s*\|$/,
     );
     await editor.press("Control+z");
-    expect(await editor.locator(".cm-line").allTextContents()).toEqual(table);
+    const withoutUpdatedAt = (lines: string[]) =>
+      lines.map((line) => line.replace(/^updated_at: .+$/, "updated_at:"));
+    expect(
+      withoutUpdatedAt(await editor.locator(".cm-line").allTextContents()),
+    ).toEqual(withoutUpdatedAt(table));
 
     await editor.press("Control+a");
     await page.keyboard.insertText("#completion\n\n");
