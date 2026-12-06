@@ -38,11 +38,15 @@ export class VaultSearchCorpus {
   private syncedGeneration = 0;
   private syncing?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
+  private readLimit?: number;
+  private readonly watched: boolean;
 
   constructor(
     private readonly reader: VaultReader,
-    private readonly watched = false,
-  ) {}
+    options: { watched?: boolean } = {},
+  ) {
+    this.watched = options.watched ?? false;
+  }
 
   invalidate(): void {
     this.generation++;
@@ -71,7 +75,9 @@ export class VaultSearchCorpus {
     query: string,
     options: SearchOptions,
   ): Promise<{ results: CorpusSearchResult[]; unavailablePaths: string[] }> {
-    if (!this.watched) this.generation++;
+    // A changed text size limit decides which files are readable at all.
+    if (!this.watched || this.reader.maxReadBytes !== this.readLimit)
+      this.generation++;
     await this.refresh();
     const entries = [...this.entries.values()].filter((entry) =>
       matchesSearchPath(entry.document.path, options.path),
@@ -109,15 +115,22 @@ export class VaultSearchCorpus {
 
   private async sync(): Promise<void> {
     const generation = this.generation;
+    const readLimit = this.reader.maxReadBytes;
+    const rereadAll = readLimit !== this.readLimit;
+    this.readLimit = readLimit;
     const files = (await this.reader.listTree()).filter(
       (entry) => entry.type === "file",
     );
     const present = new Set(files.map((entry) => entry.path));
     for (const path of this.entries.keys())
-      if (!present.has(path)) this.entries.delete(path);
+      if (!present.has(path)) {
+        this.entries.delete(path);
+        this.index.forget(path);
+      }
     const changed = files.filter((entry) => {
       const current = this.entries.get(entry.path);
       return (
+        rereadAll ||
         !current ||
         current.size !== entry.size ||
         current.updatedAt !== entry.updatedAt
@@ -146,6 +159,7 @@ export class VaultSearchCorpus {
               error.code === "vault_path_not_found"
             ) {
               this.entries.delete(entry.path);
+              this.index.forget(entry.path);
               return;
             }
             // Keep the entry unverified so the next search retries the read.

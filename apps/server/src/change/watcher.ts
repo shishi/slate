@@ -53,7 +53,7 @@ export class VaultWatcher {
     > &
       Pick<
         VaultWatcherOptions,
-        "onRevision" | "onError" | "revisionStore" | "readAccess"
+        "onRevision" | "onError" | "onChange" | "revisionStore" | "readAccess"
       >,
   ) {
     const enqueue = (absolute: string): void => {
@@ -108,6 +108,8 @@ export class VaultWatcher {
     this.reconciliationTimer = setTimeout(() => {
       this.work = this.work
         .then(() => this.reconcile())
+        // Reconciliation covers events the watcher missed, including deletions.
+        .then(() => this.options.onChange?.())
         .catch((error) => {
           this.reportError(error);
         })
@@ -274,6 +276,7 @@ export async function startVaultWatcher(
     ledger: options.ledger,
     now: options.now ?? (() => new Date()),
     onRevision: options.onRevision,
+    onChange: options.onChange,
     revisionStore: options.revisionStore,
     onError: options.onError,
     reconciliationIntervalMs: options.reconciliationIntervalMs ?? 60_000,

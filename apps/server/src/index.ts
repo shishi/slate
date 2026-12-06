@@ -50,7 +50,7 @@ try {
     () => coordinator.ledger.getTextReadSettings(),
     readAccess,
   );
-  searchCorpus = new VaultSearchCorpus(reader, true);
+  searchCorpus = new VaultSearchCorpus(reader, { watched: true });
   const scanner = new VaultScanner(reader, { ledger, readAccess });
   const initialScanStartedAt = performance.now();
   await scanner.start();

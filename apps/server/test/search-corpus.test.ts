@@ -43,7 +43,7 @@ test("an unwatched corpus sees external edits, additions and deletions on every 
 test("a watched corpus answers repeated searches without reading the Vault again", async () => {
   await withVault(async (root) => {
     const reader = new VaultReader(root);
-    const corpus = new VaultSearchCorpus(reader, true);
+    const corpus = new VaultSearchCorpus(reader, { watched: true });
     await corpus.warm();
     const listTree = spyOn(reader, "listTree");
     const readForSearch = spyOn(reader, "readForSearch");
@@ -59,7 +59,7 @@ test("a watched corpus answers repeated searches without reading the Vault again
 test("a watched corpus rereads only changed files after a change is reported", async () => {
   await withVault(async (root) => {
     const reader = new VaultReader(root);
-    const corpus = new VaultSearchCorpus(reader, true);
+    const corpus = new VaultSearchCorpus(reader, { watched: true });
     await corpus.warm();
     const readForSearch = spyOn(reader, "readForSearch");
 
@@ -78,7 +78,7 @@ test("a watched corpus rereads only changed files after a change is reported", a
 test("a change reported while a sync is reading is applied before the next search", async () => {
   await withVault(async (root) => {
     const reader = new VaultReader(root);
-    const corpus = new VaultSearchCorpus(reader, true);
+    const corpus = new VaultSearchCorpus(reader, { watched: true });
     const readForSearch = reader.readForSearch.bind(reader);
     let changeAfterRead = true;
     spyOn(reader, "readForSearch").mockImplementation(async (path) => {
@@ -99,7 +99,7 @@ test("a change reported while a sync is reading is applied before the next searc
 test("a file that could not be read is retried by the next search", async () => {
   await withVault(async (root) => {
     const reader = new VaultReader(root);
-    const corpus = new VaultSearchCorpus(reader, true);
+    const corpus = new VaultSearchCorpus(reader, { watched: true });
     const readForSearch = reader.readForSearch.bind(reader);
     let failures = 1;
     spyOn(reader, "readForSearch").mockImplementation(async (path) => {
@@ -138,7 +138,9 @@ test("a Slate change and an external edit both reach a watched corpus", async ()
     onChange: () => corpus?.invalidate(),
   });
   try {
-    corpus = new VaultSearchCorpus(new VaultReader(vaultRoot), true);
+    corpus = new VaultSearchCorpus(new VaultReader(vaultRoot), {
+      watched: true,
+    });
     await corpus.warm();
 
     await coordinator.createFile({
@@ -158,6 +160,59 @@ test("a Slate change and an external edit both reach a watched corpus", async ()
     )
       await new Promise((resolve) => setTimeout(resolve, 50));
     expect(await paths(corpus, "elsewhere")).toEqual(["outside.md"]);
+  } finally {
+    await watcher.close();
+    ledger.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a changed text size limit applies to the next search", async () => {
+  await withVault(async (root) => {
+    await writeFile(
+      join(root, "big.md"),
+      `needle\n${"x".repeat(2 * 1024 * 1024)}`,
+    );
+    const settings = { textWarningMiB: 1, textMaxMiB: 1 };
+    const reader = new VaultReader(root, () => settings);
+    const corpus = new VaultSearchCorpus(reader, { watched: true });
+    expect(await corpus.search("needle", {})).toMatchObject({
+      results: [],
+      unavailablePaths: ["big.md"],
+    });
+
+    settings.textMaxMiB = 3;
+
+    expect(await corpus.search("needle", {})).toMatchObject({
+      results: [{ path: "big.md" }],
+      unavailablePaths: [],
+    });
+  });
+});
+
+test("watcher reconciliation reports a pass so missed changes reach search", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-search-corpus-reconcile-"));
+  const vaultRoot = join(root, "vault");
+  await mkdir(vaultRoot);
+  const ledger = Ledger.open(join(root, "ledger.sqlite"));
+  const backend = {
+    on: () => backend,
+    once: (event: string, listener: () => void) => {
+      if (event === "ready") queueMicrotask(listener);
+      return backend;
+    },
+    close: async () => {},
+  };
+  const reported = Promise.withResolvers<void>();
+  const watcher = await startVaultWatcher({
+    vaultRoot,
+    ledger,
+    reconciliationIntervalMs: 10,
+    watchFactory: () => backend as never,
+    onChange: () => reported.resolve(),
+  });
+  try {
+    await reported.promise;
   } finally {
     await watcher.close();
     ledger.close();

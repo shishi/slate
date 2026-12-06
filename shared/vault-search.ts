@@ -394,6 +394,11 @@ export class VaultSearchIndex {
     for (const document of documents) this.fields(document, inactivePaths);
   }
 
+  forget(path: string) {
+    this.bytes -= this.cache.get(path)?.bytes ?? 0;
+    this.cache.delete(path);
+  }
+
   search(
     documents: readonly SearchDocument[],
     query: string,
