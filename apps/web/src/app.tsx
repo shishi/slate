@@ -232,6 +232,8 @@ export type BrowserApi = {
       baselineValue?: string;
       authoredAt?: string;
       frontmatterSource?: string;
+      // The text is this browser's unsynced draft, queued save or conflict.
+      localEdit?: boolean;
     }
   >;
   releaseEditingFile?: (path: string) => void;
@@ -1306,20 +1308,36 @@ export function App({
       );
       if (activeDocument && existingFileSet.has(activeDocument.path)) {
         try {
-          const file =
+          const read = () =>
             local && api.readEditingFile
-              ? await api.readEditingFile(activeDocument.path, false)
-              : await api.readFile(activeDocument.path);
-          const canonical = toOpenDocument(activeDocument.path, file);
-          // This session's own saves and drafts also refresh the replica. Their
-          // revision is already tracked by autosave; adopting it would discard
-          // an in-flight save and base the next one on a stale revision.
-          const textUnchanged =
-            !canonical.readOnly &&
-            !activeDocument.readOnly &&
-            (canonical.value === activeDocument.value ||
-              canonical.value === currentDocumentRef.current?.value);
-          if (!textUnchanged) adoptRefreshedDocument(activeDocument, canonical);
+              ? api.readEditingFile(activeDocument.path, false)
+              : api.readFile(activeDocument.path);
+          // In the editing tab, local drafts and queued saves trail the editor,
+          // and the tab's own saves reach the replica before autosave sees their
+          // results. Adopting that older text would drop newer typing, so only a
+          // revision that autosave lacks after its saves settle came from
+          // elsewhere.
+          const editing = !activeDocument.readOnly && ownsDocumentRef.current();
+          const ownText = (
+            file: Awaited<ReturnType<typeof read>>,
+            revision: string,
+          ) =>
+            ("localEdit" in file && file.localEdit === true) ||
+            file.revision === revision;
+          let revision = autosave.snapshot().revision;
+          let file = await read();
+          while (editing && !ownText(file, revision)) {
+            await autosave.waitForSave();
+            const settled = autosave.snapshot().revision;
+            if (settled === revision) break;
+            revision = settled;
+            file = await read();
+          }
+          if (!editing || !ownText(file, revision))
+            adoptRefreshedDocument(
+              activeDocument,
+              toOpenDocument(activeDocument.path, file),
+            );
         } catch {
           if (!local) clearRefreshedDocument(activeDocument);
         }

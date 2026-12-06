@@ -2047,6 +2047,67 @@ describe("createOfflineApi", () => {
     ]);
   });
 
+  test("marks editing reads that return this browser's unsynced text", async () => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    await vault.write("note.md", new TextEncoder().encode("server text"));
+    await database.put("replica", {
+      path: "note.md",
+      kind: "text",
+      entryType: "file",
+      revision: "server-1",
+      size: 11,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    const remote = {} as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const replica = await api.readEditingFile?.("note.md", false);
+    expect(replica).toMatchObject({
+      content: "server text",
+      revision: "server-1",
+    });
+    expect(replica?.localEdit).toBeUndefined();
+
+    await database.put("pendingOperations", {
+      operationId: "queued",
+      path: "note.md",
+      baseRevision: "server-1",
+      content: "queued text",
+      createdAt: 2,
+    });
+    expect(await api.readEditingFile?.("note.md", false)).toMatchObject({
+      content: "queued text",
+      queuedOperationId: "queued",
+      localEdit: true,
+    });
+
+    await database.put("drafts", {
+      path: "note.md",
+      revision: 1,
+      baseRevision: "server-1",
+      content: "draft text",
+      updatedAt: 3,
+    });
+    expect(await api.readEditingFile?.("note.md", false)).toMatchObject({
+      content: "draft text",
+      localEdit: true,
+    });
+    await engine.stop();
+  });
+
   test.each(["local", "server"] as const)(
     "keeps the latest conflicting text visible until explicit %s resolution",
     async (choice) => {

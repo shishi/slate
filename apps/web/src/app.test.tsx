@@ -849,7 +849,7 @@ describe("App", () => {
           content: remoteContent,
           frontmatterSource,
           baselineValue: remoteContent,
-          revision: "saved-1",
+          revision: "remote-2",
           size: remoteContent.length,
         });
       });
@@ -867,7 +867,7 @@ describe("App", () => {
           expect.objectContaining({
             content: `${latest}X`,
             frontmatterSource,
-            baseRevision: "saved-1",
+            baseRevision: "remote-2",
           }),
         ),
       );
@@ -907,6 +907,7 @@ describe("App", () => {
             kind: "text",
             content: pending.content,
             revision: pending.baseRevision,
+            localEdit: true,
             size: pending.content.length,
             encoding: "utf-8",
             bom: false,
@@ -966,6 +967,152 @@ describe("App", () => {
       }
     },
   );
+
+  test("keeps newer typing when a replica refresh reads back an older local draft", async () => {
+    const drafts: string[] = [];
+    const save = vi.fn<BrowserApi["saveText"]>(async (request) =>
+      operationResult(
+        request.operationId,
+        "save",
+        "note.md",
+        "saved-1",
+        request.content,
+      ),
+    );
+    const api = createApi({
+      getCachedTree: async () => tree,
+      readEditingFile: async () => {
+        // Drafts are written behind the editor, so this one lacks later typing.
+        const content = drafts[0];
+        if (content === undefined) throw new Error("missing draft");
+        return {
+          kind: "text",
+          content,
+          revision: "revision-1",
+          baselineValue: "text",
+          localEdit: true,
+          size: content.length,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText: save,
+    });
+    const sync = {
+      enqueueDraft: async (snapshot: { content: string }) => {
+        drafts.push(snapshot.content);
+      },
+      flushDrafts: async () => undefined,
+      replicaVersion: 0,
+    };
+    const mounted = render(<App api={api} sync={sync} />);
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      const view = EditorView.findFromDOM(editor);
+      if (!view) throw new Error("missing editor");
+      for (const text of [" one", " two"])
+        act(() =>
+          view.dispatch({
+            changes: { from: view.state.doc.length, insert: text },
+          }),
+        );
+      const typed = view.state.doc.toString();
+      mounted.rerender(<App api={api} sync={{ ...sync, replicaVersion: 1 }} />);
+      await settleEffects();
+      expect(view.state.doc.toString()).toBe(typed);
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() =>
+        expect(save).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            content: typed,
+            baseRevision: "revision-1",
+          }),
+        ),
+      );
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  test("keeps newer typing when a replica refresh reads back a save still in flight", async () => {
+    const firstSave = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    let replica = { content: "text", revision: "revision-1" };
+    let saves = 0;
+    const save = vi.fn<BrowserApi["saveText"]>(async (request) => {
+      saves += 1;
+      const revision = `saved-${saves}`;
+      // The sync engine updates the replica before the save resolves.
+      replica = { content: request.content, revision };
+      if (revision === "saved-1") await firstSave.promise;
+      return operationResult(
+        request.operationId,
+        "save",
+        "note.md",
+        revision,
+        request.content,
+      );
+    });
+    const api = createApi({
+      getCachedTree: async () => tree,
+      readEditingFile: async () => {
+        reading.resolve();
+        return {
+          kind: "text",
+          ...replica,
+          size: replica.content.length,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText: save,
+    });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      replicaVersion: 0,
+    };
+    const mounted = render(<App api={api} sync={sync} />);
+    try {
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      const view = EditorView.findFromDOM(editor);
+      if (!view) throw new Error("missing editor");
+      const append = (text: string) =>
+        act(() =>
+          view.dispatch({
+            changes: { from: view.state.doc.length, insert: text },
+          }),
+        );
+      append(" one");
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      append(" two");
+      const typed = view.state.doc.toString();
+      mounted.rerender(<App api={api} sync={{ ...sync, replicaVersion: 1 }} />);
+      await reading.promise;
+      await settleEffects();
+      await act(async () => firstSave.resolve());
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      await settleEffects();
+      expect(view.state.doc.toString()).toBe(typed);
+      expect(save.mock.calls[1]?.[0]).toMatchObject({
+        content: typed,
+        baseRevision: "saved-1",
+      });
+    } finally {
+      mounted.unmount();
+    }
+  });
 
   test("shows a binary file replaced in the replica while it is open", async () => {
     let size = 2048;

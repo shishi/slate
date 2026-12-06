@@ -2671,6 +2671,7 @@ export function createOfflineApi(
       return {
         kind: "text" as const,
         content,
+        localEdit: true,
         frontmatterSource: latestDraft
           ? latestDraft.frontmatterSource
           : pending
