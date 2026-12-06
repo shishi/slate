@@ -3789,6 +3789,76 @@ test.each(["md", "txt", "html"])(
   },
 );
 
+test.each(["conflicts", "pendingOperations"] as const)(
+  "restores deleted edits when %s are stored out of creation order",
+  async (store) => {
+    const save = vi.fn(
+      async (): Promise<SaveResult> => ({
+        status: "saved",
+        revision: "restored",
+      }),
+    );
+    const { engine, vault, database } = await createEngine({
+      remote: transport({ save }),
+    });
+    const deleted = {
+      path: "deleted.txt",
+      baseRevision: "base",
+      serverDeleted: true as const,
+      serverValue: "",
+      serverRevision: "",
+    };
+    if (store === "conflicts") {
+      await database.put("conflicts", {
+        ...deleted,
+        operationId: "b-older",
+        localValue: "older edit",
+        createdAt: 1,
+      });
+      await database.put("conflicts", {
+        ...deleted,
+        operationId: "a-newer",
+        localValue: "latest edit",
+        createdAt: 2,
+      });
+    } else {
+      await database.put("conflicts", {
+        ...deleted,
+        operationId: "deleted",
+        localValue: "first edit",
+        createdAt: 1,
+      });
+      await database.put("pendingOperations", {
+        operationId: "b-older",
+        path: deleted.path,
+        baseRevision: "base",
+        content: "older edit",
+        createdAt: 2,
+      });
+      await database.put("pendingOperations", {
+        operationId: "a-newer",
+        path: deleted.path,
+        baseRevision: "base",
+        content: "latest edit",
+        createdAt: 3,
+      });
+    }
+    await expect(
+      engine.restoreDeletedConflict(
+        store === "conflicts" ? "a-newer" : "deleted",
+        "restored.txt",
+        "latest edit",
+      ),
+    ).resolves.toMatchObject({ path: "restored.txt", revision: "restored" });
+    expect(await database.getAll("conflicts")).toEqual([]);
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(decoder.decode(await vault.read("restored.txt"))).toBe(
+      "latest edit",
+    );
+    await engine.stop();
+  },
+);
+
 test("publishes failed save identities until their operation succeeds", async () => {
   let fail = true;
   const { engine } = await createEngine({

@@ -3333,14 +3333,15 @@ export class SyncEngine {
           (item) => item.path === conflict.path,
         );
         const latest =
-          sourceConflicts
+          // Copy before sorting: the snapshot keeps stored order for the post-save check.
+          [...sourceConflicts]
             .sort((left, right) => left.createdAt - right.createdAt)
             .at(-1) ?? conflict;
         const pending = await this.#database.getAll("pendingOperations");
         const sourcePending = pending.filter(
           (item) => item.path === conflict.path,
         );
-        const latestPending = sourcePending.sort(byCreatedAt).at(-1);
+        const latestPending = [...sourcePending].sort(byCreatedAt).at(-1);
         const selectedDraft =
           draft &&
           (!latestPending || draft.updatedAt >= latestPending.createdAt)

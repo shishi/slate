@@ -106,11 +106,7 @@ test("searches and replaces within a directory online and searches cached conten
       path.startsWith("scope-context/") ? "Garnet scope" : "Ruby scope",
     );
   }
-  await expect
-    .poll(() =>
-      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-    )
-    .toBe(true);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   await page.context().setOffline(true);
   await page.getByRole("button", { name: "全文検索", exact: true }).click();
   await dialog
@@ -543,11 +539,7 @@ test("full-text search agrees with the server and prioritizes offline edits", as
   ).toHaveCount(0);
   await search.getByRole("button", { name: /search-tagged.md/ }).click();
   await page.getByRole("button", { name: "編集", exact: true }).click();
-  await expect
-    .poll(() =>
-      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-    )
-    .toBe(true);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   await page.context().setOffline(true);
   const editor = page.getByRole("textbox", { name: "本文エディター" });
   await editor.fill(

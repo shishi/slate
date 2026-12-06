@@ -239,11 +239,9 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
         ),
       )
       .toBe(path);
-    await expect
-      .poll(() =>
-        independent.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-      )
-      .toBe(true);
+    await independent.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await context.setOffline(true);
     await independent.reload();
     await expect(
@@ -298,11 +296,9 @@ test("coordinates editing ownership and handoff between same-origin tabs", async
       "false",
     );
     for (const tab of [page, follower]) {
-      await expect
-        .poll(() =>
-          tab.evaluate(() => navigator.serviceWorker.controller !== null),
-        )
-        .toBe(true);
+      await tab.waitForFunction(
+        () => navigator.serviceWorker.controller !== null,
+      );
     }
     await context.setOffline(true);
     await editor.fill("<p>offline handoff survives</p>");

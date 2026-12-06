@@ -29,11 +29,9 @@ for (const restoreAsCopy of [false, true]) {
       .press("Enter");
     await page.getByRole("button", { name: "編集", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "本文エディター" });
-    await expect
-      .poll(() =>
-        page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-      )
-      .toBe(true);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await page.context().setOffline(true);
     await editor.fill(local);
     await expect(page.locator(".save-state-current")).toHaveText(
@@ -261,11 +259,7 @@ test("deleted edits can be discarded offline after confirmation without changing
   const editor = page.getByRole("textbox", { name: "本文エディター" });
   await expect(editor).toHaveText(original);
   await expect(editor).toHaveAttribute("contenteditable", "true");
-  await expect
-    .poll(() =>
-      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-    )
-    .toBe(true);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   await page.context().setOffline(true);
   await editor.fill(local);
   await expect(page.locator(".save-state-current")).toHaveText(
@@ -541,11 +535,9 @@ test("independent device edits merge through newer typing and local Undo while o
     await expect(
       page.getByRole("region", { name: `同期競合: ${path}` }),
     ).toHaveCount(0);
-    await expect
-      .poll(() =>
-        page.evaluate(() => navigator.serviceWorker.controller !== null),
-      )
-      .toBe(true);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await page.context().setOffline(true);
     await editor.press("ControlOrMeta+End");
     await page.keyboard.insertText(" reloadY");

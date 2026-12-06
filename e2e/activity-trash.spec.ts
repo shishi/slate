@@ -32,11 +32,7 @@ test("pinned tabs and read-only Trash content", async ({
   ).json();
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.reload();
-  await expect
-    .poll(() =>
-      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
-    )
-    .toBe(true);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   const pageCount = page.context().pages().length;
   await page
     .getByRole("button", { name: "アクティビティ", exact: true })

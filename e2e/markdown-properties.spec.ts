@@ -205,12 +205,9 @@ test("confirms estimated timestamp repair and keeps it after offline reload", as
     expect(saved).toContain("created_at: 2019-01-01T00:00:00.000Z\r\n");
     expect(saved).toContain(`updated_at: ${modified}\r\n`);
     expect(saved.endsWith("Body\r\nMixed newline\n")).toBe(true);
-    await expect
-      .poll(
-        () => page.evaluate(() => navigator.serviceWorker.controller !== null),
-        { timeout: 10_000 },
-      )
-      .toBe(true);
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+    );
     await context.setOffline(true);
     await page.reload();
     await page
