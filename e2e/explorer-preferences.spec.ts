@@ -156,6 +156,37 @@ test("persists Explorer visibility, sorting, and expansion preferences", async (
   }
 });
 
+test("drops a file another client moved to Trash once the page reloads", async ({
+  page,
+}) => {
+  const path = `elsewhere-${Date.now()}.md`;
+  const created = await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path,
+      content: "Trashed elsewhere",
+      actor: "e2e",
+      client: "playwright",
+      operationId: crypto.randomUUID(),
+    },
+  });
+  expect(created.ok()).toBe(true);
+  await page.goto("/");
+  const entry = page.getByRole("treeitem", { name: path, exact: true });
+  await expect(entry).toBeVisible();
+  const trashed = await page.request.post("/api/v1/operations/trash", {
+    data: {
+      path,
+      actor: "e2e",
+      client: "other-device",
+      operationId: crypto.randomUUID(),
+    },
+  });
+  expect(trashed.ok()).toBe(true);
+  await page.reload();
+  await expect(page.getByRole("tree", { name: "ファイル一覧" })).toBeVisible();
+  await expect(entry).toHaveCount(0, { timeout: 2000 });
+});
+
 test("copies Explorer references and downloads a file", async ({
   context,
   page,

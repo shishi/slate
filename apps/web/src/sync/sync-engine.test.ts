@@ -110,6 +110,83 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  test("keeps a row a save wrote while the server listing was in flight", async () => {
+    const { engine, vault, database } = await createEngine({
+      remote: transport({
+        listEntries: async () => {
+          await vault.write("created.md", encoder.encode("new"));
+          await database.put("replica", {
+            path: "created.md",
+            kind: "text",
+            revision: "created",
+            size: 3,
+            entryType: "file",
+            synced: true,
+            onlineOnly: false,
+            lastAccessed: 1,
+          });
+          return [];
+        },
+      }),
+    });
+
+    await engine.refresh();
+
+    expect(await database.get("replica", "created.md")).toBeDefined();
+    expect(await vault.list()).toEqual(["created.md"]);
+  });
+
+  test("drops entries the server no longer lists unless local work still needs them", async () => {
+    const listed: RemoteEntry[] = [];
+    const { engine, vault, database } = await createEngine({
+      remote: transport({ listEntries: async () => listed }),
+    });
+    for (const path of ["kept.md", "removed.md", "drafted.md"]) {
+      await vault.write(path, encoder.encode(path));
+      await database.put("replica", {
+        path,
+        kind: "text",
+        revision: path,
+        size: path.length,
+        entryType: "file",
+        synced: true,
+        onlineOnly: false,
+        lastAccessed: 1,
+      });
+    }
+    await database.put("replica", {
+      path: "removed-folder",
+      kind: "metadata",
+      revision: "directory",
+      size: 0,
+      entryType: "directory",
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    await database.put("drafts", {
+      path: "drafted.md",
+      revision: 1,
+      content: "unsent",
+      baseRevision: "drafted.md",
+      updatedAt: 1,
+    });
+    listed.push({
+      path: "kept.md",
+      kind: "text",
+      revision: createHash("sha256").update("kept.md").digest("hex"),
+      size: 7,
+      entryType: "file",
+    });
+
+    await engine.refresh();
+
+    expect(
+      (await database.getAll("replica")).map((entry) => entry.path),
+    ).toEqual(["drafted.md", "kept.md"]);
+    expect(await vault.list()).toEqual(["drafted.md", "kept.md"]);
+  });
+
   test("keeps already restored pending content usable when storage cannot accept another write", async () => {
     const { engine, vault, database } = await createEngine({});
     const pending: SyncOperation[] = [
@@ -3466,6 +3543,16 @@ describe("SyncEngine", () => {
             entryType: "file",
             hidden: false,
           },
+          // Listed but unreadable, so this sync neither drops nor refetches them.
+          ...candidates.map(({ path }) => ({
+            path,
+            kind: "binary" as const,
+            revision: path,
+            size: 4,
+            entryType: "file" as const,
+            hidden: false,
+            unavailable: true as const,
+          })),
         ],
         readEntry: async () => new Uint8Array([5, 6, 7, 8]),
       }),

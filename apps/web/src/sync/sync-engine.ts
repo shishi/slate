@@ -48,6 +48,11 @@ import {
   operationId as newOperationId,
   sha256Digest,
 } from "../ui/browser-crypto";
+import {
+  protectedReplicaPaths,
+  pruneReplica,
+  withAncestors,
+} from "./replica-pruning";
 
 export type RemoteEntry = {
   frontmatterSource?: string;
@@ -3959,7 +3964,28 @@ export class SyncEngine {
       });
       if ((await mutationEpoch(this.#database)) !== before.epoch) return null;
     }
-    return entries;
+    if (this.#stopped) return entries;
+    const pruned = await this.#mutationGate.runExclusive(async () => {
+      if ((await mutationEpoch(this.#database)) !== before.epoch) return false;
+      // Rows written while the listing ran, such as a save that completed
+      // meanwhile, are newer than the listing and stay.
+      await pruneReplica(
+        this.#database,
+        this.#vault,
+        entries.map((entry) => entry.path),
+        withAncestors(
+          new Set([
+            ...protectedPaths,
+            ...(await protectedReplicaPaths(this.#database)),
+          ]),
+        ),
+        (cached) =>
+          before.replicas.has(cached.path) &&
+          isSameReplicaVersion(before.replicas.get(cached.path), cached),
+      );
+      return true;
+    });
+    return pruned ? entries : null;
   }
 
   async #recoverDrafts(

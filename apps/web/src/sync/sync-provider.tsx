@@ -99,6 +99,12 @@ import { ja } from "../ui/ja";
 import { recoverOfflineMoves } from "./offline-move-recovery";
 import { OfflineMoves } from "./offline-moves";
 import {
+  advanceMutationEpoch,
+  mutationClaim,
+  protectedReplicaPaths,
+  pruneReplica,
+} from "./replica-pruning";
+import {
   byCreatedAt,
   type OperationSynchronizationOutcome,
   type RemoteEntry,
@@ -1472,108 +1478,21 @@ export class BrowserSyncTransport implements SyncTransport {
   }
 }
 
-async function protectedReplicaPaths(
-  database: SlateDatabase,
-  completedMoveOperationId?: string,
-): Promise<Set<string>> {
-  const conflicts = (await database.getAll("conflicts")).filter(
-    (conflict) => !conflict.upload?.request && !conflict.serverRequest,
-  );
-  const roots = conflicts.flatMap(
-    (conflict) => conflict.trash?.roots?.map((root) => root.path) ?? [],
-  );
-  const protectedPaths = new Set([
-    ...(await database.getAll("drafts")).map((draft) => draft.path),
-    ...(await database.getAll("pendingOperations")).flatMap((operation) =>
-      operation.serverRequest ? operation.serverRequest.paths : [],
-    ),
-    ...(await database.getAll("pendingOperations"))
-      .filter(
-        (operation): operation is LocalPendingOperationRecord =>
-          !operation.upload?.request && !operation.serverRequest,
-      )
-      .flatMap(
-        (operation) =>
-          operation.trash?.items.map((item) => item.path) ??
-          operation.upload?.files?.map((file) => file.path) ?? [operation.path],
-      ),
-    ...conflicts.map((conflict) => conflict.path),
-    ...(roots.length
-      ? (await database.getAll("replica"))
-          .filter((entry) =>
-            roots.some((root) => isPathAtOrBelow(entry.path, root)),
-          )
-          .map((entry) => entry.path)
-      : []),
-  ]);
-  for (const record of await database.getAll("settings")) {
-    const claim = mutationClaim(record);
-    if (!claim) continue;
-    protectedPaths.add(claim.requestedPath);
-    protectedPaths.add(claim.effectivePath);
-  }
-  for (const intent of await database.getAll("moveIntents")) {
-    if (
-      intent.status === "conflict" ||
-      intent.operationId === completedMoveOperationId
-    )
-      continue;
-    for (const move of moveIntentMoves(intent)) {
-      protectedPaths.add(move.sourcePath);
-      protectedPaths.add(move.destinationPath);
-    }
-    for (const mapping of intent.mappings) {
-      protectedPaths.add(mapping.sourcePath);
-      protectedPaths.add(mapping.destinationPath);
-    }
-  }
-  for (const path of [...protectedPaths]) {
-    const segments = path.split("/");
-    for (let index = 1; index < segments.length; index += 1) {
-      protectedPaths.add(segments.slice(0, index).join("/"));
-    }
-  }
-  return protectedPaths;
-}
-
 async function cacheTree(
   database: SlateDatabase,
   vault: LocalVault,
   tree: VaultTreeResponse,
 ): Promise<void> {
-  const remotePaths = new Set(tree.entries.map((entry) => entry.path));
   const protectedPaths = await protectedReplicaPaths(database);
-  const cachedEntries = await database.getAll("replica");
-  const currentEntries = new Map(
-    cachedEntries.map((entry) => [entry.path, entry]),
+  await pruneReplica(
+    database,
+    vault,
+    tree.entries.map((entry) => entry.path),
+    protectedPaths,
   );
-  let deletionRecorded = false;
-  for (const cached of cachedEntries) {
-    const neededLegacyAncestor =
-      cached.entryType === undefined &&
-      [...remotePaths, ...protectedPaths].some((path) =>
-        isPathAtOrBelow(path, cached.path),
-      );
-    if (
-      remotePaths.has(cached.path) ||
-      protectedPaths.has(cached.path) ||
-      neededLegacyAncestor
-    ) {
-      continue;
-    }
-    if (!deletionRecorded) {
-      await advanceMutationEpoch(database);
-      deletionRecorded = true;
-    }
-    if (cached.entryType === "file") {
-      await vault.remove(cached.path);
-    } else if (cached.entryType === undefined) {
-      for (const path of await vault.list()) {
-        if (isPathAtOrBelow(path, cached.path)) await vault.remove(path);
-      }
-    }
-    await database.delete("replica", cached.path);
-  }
+  const currentEntries = new Map(
+    (await database.getAll("replica")).map((entry) => [entry.path, entry]),
+  );
   const updates: ReplicaRecord[] = [];
   for (const entry of tree.entries) {
     const current = currentEntries.get(entry.path);
@@ -1695,14 +1614,6 @@ async function moveCachedEntries(
     await transaction.store.delete(cached.path);
   }
   await transaction.done;
-}
-
-function mutationClaim(record: SettingRecord): MutationClaim | undefined {
-  return record.key.startsWith("mutationClaim:") &&
-    typeof record.value === "object" &&
-    "kind" in record.value
-    ? record.value
-    : undefined;
 }
 
 async function createMoveIntent(
@@ -2377,16 +2288,6 @@ async function cacheFile(
 async function mutationEpoch(database: SlateDatabase): Promise<number> {
   const record = await database.get("settings", "mutationEpoch");
   return typeof record?.value === "number" ? record.value : 0;
-}
-
-async function advanceMutationEpoch(database: SlateDatabase): Promise<void> {
-  const transaction = database.transaction("settings", "readwrite");
-  const current = await transaction.store.get("mutationEpoch");
-  await transaction.store.put({
-    key: "mutationEpoch",
-    value: typeof current?.value === "number" ? current.value + 1 : 1,
-  });
-  await transaction.done;
 }
 
 const MAX_COHERENT_READ_REFETCHES = 2;
