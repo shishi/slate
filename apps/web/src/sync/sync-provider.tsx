@@ -41,6 +41,7 @@ import {
 import {
   ApiError,
   NetworkError,
+  networkFetch,
   PendingMutationError,
   RequestTimeoutError,
 } from "../api/client";
@@ -780,7 +781,7 @@ export class BrowserSyncTransport implements SyncTransport {
     const controller = new AbortController();
     this.#requests.add(controller);
     try {
-      const response = await fetch(
+      const response = await networkFetch(
         `/api/v1/content?path=${encodeURIComponent(entry.path)}`,
         {
           credentials: "same-origin",

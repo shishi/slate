@@ -304,6 +304,44 @@ describe("browserApi", () => {
     await expect(result).rejects.toMatchObject({ name: "NetworkError" });
   });
 
+  test.each([502, 503, 504])(
+    "marks a gateway %i that never reached Slate as a network error",
+    async (status) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(new Response("Bad gateway", { status })),
+      );
+
+      const result = browserApi.saveText({
+        operationId: "stable-operation",
+        actor: "user",
+        client: "slate-web",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "local literal",
+      });
+
+      await expect(result).rejects.toMatchObject({ name: "NetworkError" });
+    },
+  );
+
+  test("keeps Slate's own 503 as an API error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ code: "vault_unavailable" }, { status: 503 }),
+        ),
+    );
+
+    await expect(browserApi.readFile("note.md")).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+      code: "vault_unavailable",
+    });
+  });
+
   test("marks a conflict-read connectivity failure with the same network error", async () => {
     vi.stubGlobal(
       "fetch",

@@ -3168,7 +3168,7 @@ describe("createOfflineApi", () => {
       } as unknown as BrowserApi;
       vi.stubGlobal("fetch", async () =>
         unavailable
-          ? new Response(null, { status: 503 })
+          ? Response.json({ code: "vault_unavailable" }, { status: 503 })
           : new Response(new Uint8Array([1, 2, 3])),
       );
       await vault.write(failedPath, new Uint8Array([9, 8, 7]));
@@ -11549,6 +11549,24 @@ describe("createOfflineApi", () => {
 
     expect(recreated.state.pendingCount).toBe(0);
     expect(await database.getAll("pendingOperations")).toEqual([]);
+  });
+
+  test("treats a gateway answer while reading a replica as a lost connection", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("Bad gateway", { status: 502 })),
+    );
+    const transport = new BrowserSyncTransport({} as BrowserApi);
+
+    await expect(
+      transport.readEntry({
+        path: "image.png",
+        kind: "binary",
+        revision: "server-1",
+        size: 4,
+        entryType: "file",
+      }),
+    ).rejects.toMatchObject({ name: "NetworkError" });
   });
 
   test("rejects a server save failure without losing pending work or its operation ID", async () => {

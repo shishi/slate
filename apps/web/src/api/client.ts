@@ -95,9 +95,10 @@ function unwrap<T>(
   throw new ApiError(response.status, code);
 }
 
-const networkFetch: typeof globalThis.fetch = async (input, init) => {
+export const networkFetch: typeof globalThis.fetch = async (input, init) => {
+  let response: Response;
   try {
-    return await fetch(input, init);
+    response = await fetch(input, init);
   } catch (error) {
     if (error instanceof TypeError) throw new NetworkError(error);
     if (init?.signal?.aborted)
@@ -106,6 +107,14 @@ const networkFetch: typeof globalThis.fetch = async (input, init) => {
       );
     throw error;
   }
+  // Slate answers errors in JSON. A gateway answers these without it while
+  // Slate is unreachable, such as during a restart, so the result is unknown.
+  if (
+    [502, 503, 504].includes(response.status) &&
+    !response.headers.get("Content-Type")?.includes("json")
+  )
+    throw new NetworkError(new TypeError("gateway_unavailable"));
+  return response;
 };
 
 async function foregroundRequest<T>(
