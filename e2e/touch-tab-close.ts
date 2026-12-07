@@ -42,6 +42,9 @@ export async function exerciseTouchTabClose(
   const initial = (name: string) => originals.get(name) ?? `Initial ${name}`;
   const suffix = (name: string) => ` offline-${name}`;
   const edited = (name: string) => initial(name) + suffix(name);
+  // Editing records the device time in updated_at, checked after the sync.
+  const withoutUpdatedAt = (text: string) =>
+    text.replace(/^updated_at: .+$/m, "updated_at:");
   const readMain = async (name: string) => {
     const response = await page.request.get(
       `/api/v1/files?path=${encodeURIComponent(path(name))}`,
@@ -122,7 +125,9 @@ export async function exerciseTouchTabClose(
     await expect(editor).toHaveAttribute("contenteditable", "true", {
       timeout: 2000,
     });
-    await expect.poll(() => editor.innerText()).toBe(content);
+    await expect
+      .poll(async () => withoutUpdatedAt(await editor.innerText()))
+      .toBe(withoutUpdatedAt(content));
   };
   for (const name of names) await open(name, initial(name));
   await expect
@@ -160,7 +165,9 @@ export async function exerciseTouchTabClose(
       await expect(editor).toBeFocused();
       const start = await page.evaluate(() => Date.now());
       await appendText(suffix(name));
-      await expect.poll(() => editor.innerText()).toBe(edited(name));
+      await expect
+        .poll(async () => withoutUpdatedAt(await editor.innerText()))
+        .toBe(withoutUpdatedAt(edited(name)));
       await expect(page.locator(".save-state-current")).toHaveText(
         "この端末に保存済み・未同期",
       );
