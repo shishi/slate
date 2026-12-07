@@ -49,6 +49,7 @@ import {
   sha256Digest,
 } from "../ui/browser-crypto";
 import {
+  advanceMutationEpoch,
   protectedReplicaPaths,
   pruneReplica,
   withAncestors,
@@ -105,6 +106,8 @@ export type SaveResult =
     }
   | {
       status: "trash_conflicts";
+      /** The server answered that the Trash target itself is missing. */
+      notFound?: true;
       files: Array<{
         path: string;
         serverValue?: string;
@@ -153,6 +156,8 @@ export type OperationSynchronizationOutcome =
       offlineUpload?: OfflineUploadConfirmation;
     }
   | { status: "conflict"; operationId: string }
+  /** Trash found the entries already gone from the server, so it has nothing to undo. */
+  | { status: "already_removed"; operationId: string }
   | {
       status: "retryable";
       operationId: string;
@@ -207,7 +212,12 @@ export type SyncState = {
   };
   rejectedCopy?: { operationId: string; paths: string[] };
   pendingTrash?: { operationId: string; paths: string[]; batch: boolean };
-  confirmedTrash?: { operationId: string; paths: string[]; batch: boolean };
+  confirmedTrash?: {
+    operationId: string;
+    paths: string[];
+    batch: boolean;
+    alreadyRemoved?: true;
+  };
   rejectedTrash?: { operationId: string; paths: string[] };
   confirmedUploadBatch?: {
     reused?: true;
@@ -304,6 +314,19 @@ function createSynchronizationGate(
       }
     },
   };
+}
+
+type TrashItem = NonNullable<
+  LocalPendingOperationRecord["trash"]
+>["items"][number];
+
+/** The server no longer has the file and the device holds no unsent edit of it, so Trash has nothing left to move. */
+function isAlreadyRemoved(item: TrashItem, serverDeleted: boolean): boolean {
+  return (
+    serverDeleted &&
+    item.replica.entryType !== "directory" &&
+    !item.pendingOperationId
+  );
 }
 
 function bytes(content: string | Uint8Array): Uint8Array {
@@ -1057,6 +1080,9 @@ export class SyncEngine {
         storageFull = true;
       }
     }
+    await this.#mutationGate.runExclusive(() =>
+      this.#retireSettledTrashConflicts(),
+    );
     const conflicts = await this.#database.getAll("conflicts");
     const lastTrash = pending.filter((operation) => operation.trash).at(-1);
     const lastCopy = pending
@@ -1099,6 +1125,42 @@ export class SyncEngine {
     }
     await this.#publishUploadRequests();
     if (storageFull) this.#update({ status: "quota_error" });
+  }
+
+  /** Earlier versions kept Trash for a file the server had already removed as a conflict, which blocked the device copy forever. */
+  async #retireSettledTrashConflicts(): Promise<void> {
+    const retired = (await this.#database.getAll("conflicts")).filter(
+      (conflict) =>
+        conflict.serverDeleted &&
+        conflict.trash?.items.every((item) => isAlreadyRemoved(item, true)),
+    );
+    if (retired.length === 0) return;
+    for (const conflict of retired)
+      await this.#database.delete("conflicts", conflict.operationId);
+    await this.#forgetRemovedPaths(retired.map((conflict) => conflict.path));
+  }
+
+  /** Drops device copies of entries the server reported missing, unless local work still needs them. */
+  forgetRemovedPaths(paths: string[]): Promise<void> {
+    return this.#mutationGate.runExclusive(() =>
+      this.#forgetRemovedPaths(paths),
+    );
+  }
+
+  async #forgetRemovedPaths(paths: string[]): Promise<void> {
+    const needed = await protectedReplicaPaths(this.#database);
+    let removed = false;
+    for (const path of paths) {
+      if (needed.has(path)) continue;
+      const replica = await this.#database.get("replica", path);
+      if (!replica) continue;
+      if (!removed) {
+        await advanceMutationEpoch(this.#database);
+        removed = true;
+      }
+      if (replica.entryType === "file") await this.#vault.remove(path);
+      await this.#database.delete("replica", path);
+    }
   }
 
   refresh(): Promise<void> {
@@ -2075,6 +2137,38 @@ export class SyncEngine {
         this.#update({ status: "save_error" });
         return;
       }
+      const trashFiles =
+        result.status === "trash_conflicts" ? result.files : [];
+      const trashNotFound =
+        result.status === "trash_conflicts" && result.notFound === true;
+      const serverDeleted = (path: string) =>
+        trashFiles.some(
+          (file) => file.path === path && file.serverRevision === undefined,
+        );
+      // Trash of files already gone from the server ends as a completed
+      // Trash; a completed Trash leaves no revision behind.
+      // A folder counts as gone only when the server said the target is missing.
+      const alreadyRemoved =
+        result.status === "trash_conflicts" &&
+        currentOperation.trash?.items.every(
+          (item) =>
+            isAlreadyRemoved(item, serverDeleted(item.path)) ||
+            (item.replica.entryType === "directory" &&
+              !item.pendingOperationId &&
+              trashNotFound),
+        ) === true;
+      if (alreadyRemoved) result = { status: "saved", revision: "" };
+      // A folder still on the server with none of the device's files left is
+      // a changed folder, which Trash rejects like any other changed folder.
+      else if (
+        result.status === "trash_conflicts" &&
+        currentOperation.trash?.items.every(
+          (item) =>
+            item.replica.entryType === "directory" ||
+            isAlreadyRemoved(item, serverDeleted(item.path)),
+        )
+      )
+        result = { status: "trash_rejected" };
 
       if (
         result.status === "server_rejected" &&
@@ -2118,6 +2212,12 @@ export class SyncEngine {
             .objectStore("pendingOperations")
             .delete(operation.operationId);
           await tx.done;
+          // Trash of an entry the server no longer has leaves only a stale row.
+          if (
+            operation.serverRequest?.kind === "trashEntry" &&
+            result.code === "vault_path_not_found"
+          )
+            await this.#forgetRemovedPaths(operation.serverRequest.paths);
         });
         await this.#publishUploadRequests();
         if (result.partial) void this.refresh();
@@ -2273,7 +2373,11 @@ export class SyncEngine {
             .get(operation.operationId);
           if (isSameOperationIdentity(operation, current)) {
             for (const [index, item] of trash.items.entries()) {
-              if (item.replica.entryType === "directory") continue;
+              if (
+                item.replica.entryType === "directory" ||
+                isAlreadyRemoved(item, serverDeleted(item.path))
+              )
+                continue;
               const server = result.files.find(
                 (entry) => entry.path === item.path,
               );
@@ -2397,9 +2501,18 @@ export class SyncEngine {
               operationId: operation.operationId,
               paths: (trash.roots ?? trash.items).map((item) => item.path),
               batch: trash.batch === true,
+              ...(alreadyRemoved ? { alreadyRemoved: true as const } : {}),
             },
           });
         });
+        if (alreadyRemoved)
+          this.#operationOutcomes.set(operation.operationId, {
+            operation,
+            outcome: {
+              status: "already_removed",
+              operationId: operation.operationId,
+            },
+          });
         continue;
       }
       const upload = operation.upload;

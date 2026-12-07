@@ -299,6 +299,9 @@ export const ja = {
     checkingScanStatus: "状態を確認中…",
     trashConflictRefreshFailed: "ごみ箱の競合後に一覧を更新できませんでした。",
     trashed: "ごみ箱へ移動しました。",
+    unconfirmedOperationCompleted:
+      "結果を確認できていなかった操作が完了しました。",
+    trashAlreadyRemoved: "対象はサーバーに既にないため、一覧から外しました。",
     ownershipOperationBusy:
       "ファイルの操作中のため、編集権を引き渡せませんでした。",
     ownershipConflict: "競合を解消してから編集権を引き渡してください。",

@@ -1187,7 +1187,11 @@ export class BrowserSyncTransport implements SyncTransport {
               files.push({ path: item.path });
             }
           }
-          return { status: "trash_conflicts", files };
+          return {
+            status: "trash_conflicts",
+            files,
+            ...(error.status === 404 ? { notFound: true as const } : {}),
+          };
         } catch (readError) {
           return transportFailure(readError);
         }
@@ -3138,6 +3142,8 @@ export function createOfflineApi(
     ]).finally(() => clearTimeout(timer));
     if (!settled || settled.status === "retryable") return result;
     if (settled.status === "conflict") throw { status: 409 };
+    if (settled.status === "already_removed")
+      throw new Error("trash_already_removed");
     if (settled.status === "server_saved") return settled.result;
     return {
       ...result,
@@ -4093,11 +4099,21 @@ export function createOfflineApi(
           )
         )
           throw error;
-        return sendServerOperation({
-          kind: "trashEntry",
-          request,
-          paths: [request.path],
-        });
+        try {
+          return await sendServerOperation({
+            kind: "trashEntry",
+            request,
+            paths: [request.path],
+          });
+        } catch (serverError) {
+          if (
+            !(serverError instanceof ApiError) ||
+            serverError.code !== "vault_path_not_found"
+          )
+            throw serverError;
+          await engine.forgetRemovedPaths([request.path]);
+          throw new Error("trash_already_removed");
+        }
       }
     },
     trashEntries: async (request) => {
@@ -4596,7 +4612,10 @@ export function createOfflineApi(
         }
         throw new Error("sync_save_failed");
       }
-      if (settled.status === "server_saved")
+      if (
+        settled.status === "server_saved" ||
+        settled.status === "already_removed"
+      )
         throw new Error("sync_save_failed");
       const saved = settled;
       let savedContent = saved.content;

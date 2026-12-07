@@ -1079,6 +1079,7 @@ export function App({
   const explorerUploadParentRef = useRef("");
   const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
+  const unconfirmedOperationRef = useRef<string | null>(null);
   const switcherTriggerRef = useRef<HTMLElement | null>(null);
   const shortcutHelpTriggerRef = useRef<HTMLElement | null>(null);
   const attachmentBusyRef = useRef(0);
@@ -1895,6 +1896,11 @@ export function App({
   }, [api, trashConflictIds]);
   useEffect(() => {
     if (!confirmedTrash) return;
+    if (confirmedTrash.alreadyRemoved) {
+      setUndoableOperation(null);
+      setNotice(ja.app.trashAlreadyRemoved);
+      return;
+    }
     setUndoableOperation({
       kind: "file",
       operationId: confirmedTrash.operationId,
@@ -2775,6 +2781,7 @@ export function App({
             ? globalThis.document.activeElement
             : null
           : returnFocus;
+      unconfirmedOperationRef.current = null;
       setOperation(nextOperation);
       setOperationPath(initialOperationPath(nextOperation));
       setMovePreview(null);
@@ -2898,6 +2905,7 @@ export function App({
   const finishOperationClose = useCallback(() => {
     const returnFocus = operationTriggerRef.current;
     operationTriggerRef.current = null;
+    unconfirmedOperationRef.current = null;
     orphanTrashPathRef.current = null;
     setOperation(null);
     setOperationPath("");
@@ -2916,6 +2924,80 @@ export function App({
     }
     finishOperationClose();
   }, [finishOperationClose]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: acts once per settled request, with the helpers of the render that saw it
+  useEffect(() => {
+    // The dialog that reported an unconfirmed result settles with the request.
+    const unconfirmed = serverRequests?.find(
+      (request) =>
+        request.operationId === unconfirmedOperationRef.current &&
+        request.status !== "pending",
+    );
+    if (!unconfirmed) return;
+    unconfirmedOperationRef.current = null;
+    if (unconfirmed.status === "saved") {
+      setError(null);
+      closeOperation();
+      setNotice(ja.app.unconfirmedOperationCompleted);
+    } else if (
+      unconfirmed.kind === "trashEntry" &&
+      unconfirmed.code === "vault_path_not_found"
+    ) {
+      setError(null);
+      forgetTrashedPaths(unconfirmed.paths);
+      closeOperation();
+      void refreshTree(true);
+      setNotice(ja.app.trashAlreadyRemoved);
+    } else if (unconfirmed.status === "partial") {
+      const description =
+        unconfirmed.kind === "trashEntries"
+          ? ja.app.batchTrashPartial
+          : unconfirmed.kind === "duplicateEntries"
+            ? ja.app.batchCopyPartial
+            : ja.app.batchMovePartial;
+      void refreshAuthoritativeWorkspace().then((refreshed) => {
+        closeOperation();
+        setError(
+          refreshed
+            ? ja.app.partialRefreshed(description)
+            : ja.app.partialRefreshFailed(description),
+        );
+      });
+    } else setError(ja.app.operationFailed);
+  }, [serverRequests, closeOperation]);
+
+  /** Closes what showed entries that just left the Vault, such as their tabs and orphan attachment hints. */
+  const forgetTrashedPaths = (paths: string[]) => {
+    setScan((current) =>
+      current
+        ? {
+            ...current,
+            orphanAssets: current.orphanAssets.filter(
+              (asset) =>
+                !paths.some((path) => isPathAtOrBelow(asset.path, path)),
+            ),
+          }
+        : current,
+    );
+    let nextWorkspace = workspaceRef.current;
+    for (const path of paths)
+      nextWorkspace = removeWorkspacePaths(nextWorkspace, path);
+    const displayedDocument = currentDocumentRef.current;
+    const displayedDocumentWasRemoved = Boolean(
+      displayedDocument &&
+        paths.some((path) => isPathAtOrBelow(displayedDocument.path, path)),
+    );
+    setWorkspace(
+      displayedDocumentWasRemoved
+        ? { ...nextWorkspace, activePath: null }
+        : nextWorkspace,
+    );
+    if (displayedDocumentWasRemoved) {
+      currentDocumentRef.current = null;
+      setDocument(null);
+      setPendingWorkspaceOpenPath(nextWorkspace.activePath);
+    }
+  };
 
   async function performMove(
     sourcePath: string,
@@ -4035,35 +4117,7 @@ export function App({
                 queued: result.queued,
               });
               if (result.queued) setNotice(ja.app.trashQueued);
-              setScan((current) =>
-                current
-                  ? {
-                      ...current,
-                      orphanAssets: current.orphanAssets.filter(
-                        (asset) => asset.path !== operation.path,
-                      ),
-                    }
-                  : current,
-              );
-              const nextWorkspace = removeWorkspacePaths(
-                workspaceRef.current,
-                operation.path,
-              );
-              const displayedDocument = currentDocumentRef.current;
-              const displayedDocumentWasRemoved = Boolean(
-                displayedDocument &&
-                  isPathAtOrBelow(displayedDocument.path, operation.path),
-              );
-              setWorkspace(
-                displayedDocumentWasRemoved
-                  ? { ...nextWorkspace, activePath: null }
-                  : nextWorkspace,
-              );
-              if (displayedDocumentWasRemoved) {
-                currentDocumentRef.current = null;
-                setDocument(null);
-                setPendingWorkspaceOpenPath(nextWorkspace.activePath);
-              }
+              forgetTrashedPaths([operation.path]);
             } finally {
               fileMutationBusyRef.current -= 1;
             }
@@ -4125,40 +4179,7 @@ export function App({
                 paths: operation.paths,
                 queued: result.queued,
               });
-              setScan((current) =>
-                current
-                  ? {
-                      ...current,
-                      orphanAssets: current.orphanAssets.filter(
-                        (asset) =>
-                          !operation.paths.some((path) =>
-                            isPathAtOrBelow(asset.path, path),
-                          ),
-                      ),
-                    }
-                  : current,
-              );
-              let nextWorkspace = workspaceRef.current;
-              for (const path of operation.paths) {
-                nextWorkspace = removeWorkspacePaths(nextWorkspace, path);
-              }
-              const displayedDocument = currentDocumentRef.current;
-              const displayedDocumentWasRemoved = Boolean(
-                displayedDocument &&
-                  operation.paths.some((path) =>
-                    isPathAtOrBelow(displayedDocument.path, path),
-                  ),
-              );
-              setWorkspace(
-                displayedDocumentWasRemoved
-                  ? { ...nextWorkspace, activePath: null }
-                  : nextWorkspace,
-              );
-              if (displayedDocumentWasRemoved) {
-                currentDocumentRef.current = null;
-                setDocument(null);
-                setPendingWorkspaceOpenPath(nextWorkspace.activePath);
-              }
+              forgetTrashedPaths(operation.paths);
               setNotice(
                 result.queued
                   ? ja.app.trashItemsQueued(operation.paths.length)
@@ -4242,6 +4263,16 @@ export function App({
         );
         return;
       }
+      if (operationMessage === "trash_already_removed") {
+        if (operation.kind === "batch_trash")
+          forgetTrashedPaths(operation.paths);
+        else if (operation.kind === "trash")
+          forgetTrashedPaths([operation.path]);
+        closeOperation();
+        await refreshTree(true);
+        setNotice(ja.app.trashAlreadyRemoved);
+        return;
+      }
       if (
         operationMessage === "batch_move_partial" ||
         operationMessage === "batch_trash_partial"
@@ -4259,6 +4290,8 @@ export function App({
         );
         return;
       }
+      if (operationError instanceof PendingMutationError)
+        unconfirmedOperationRef.current = operationError.operationId;
       setError(
         operationError instanceof PendingMutationError
           ? ja.app.operationUnconfirmed

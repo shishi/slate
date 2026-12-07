@@ -110,6 +110,250 @@ afterEach(async () => {
 });
 
 describe("SyncEngine", () => {
+  const gone = {
+    path: "gone.md",
+    kind: "text" as const,
+    revision: "gone-base",
+    size: 4,
+    entryType: "file" as const,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+  };
+
+  test("finishes Trash of a file the server already removed", async () => {
+    const { engine, vault, database } = await createEngine({
+      remote: transport({
+        save: async () => ({
+          status: "trash_conflicts",
+          files: [{ path: "gone.md" }],
+        }),
+      }),
+    });
+    await vault.write("gone.md", encoder.encode("gone"));
+    await database.put("replica", gone);
+    await database.put("pendingOperations", {
+      operationId: "trash-gone",
+      path: "gone.md",
+      baseRevision: "gone-base",
+      content: "",
+      createdAt: 1,
+      trash: {
+        actor: "user",
+        client: "slate-web",
+        items: [
+          {
+            path: "gone.md",
+            baseRevision: "gone-base",
+            content: encoder.encode("gone"),
+            replica: gone,
+          },
+        ],
+      },
+    });
+
+    await engine.synchronize();
+
+    expect(await database.getAll("conflicts")).toEqual([]);
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(await database.get("replica", "gone.md")).toBeUndefined();
+    expect(await vault.read("gone.md")).toBeUndefined();
+    expect(engine.state.confirmedTrash).toMatchObject({
+      paths: ["gone.md"],
+      alreadyRemoved: true,
+    });
+    await engine.stop();
+  });
+
+  test("finishes Trash of a folder whose files the server already removed", async () => {
+    const { engine, vault, database } = await createEngine({
+      remote: transport({
+        save: async () => ({
+          status: "trash_conflicts",
+          notFound: true,
+          files: [{ path: "folder/gone.md" }],
+        }),
+      }),
+    });
+    const folder = {
+      path: "folder",
+      kind: "metadata" as const,
+      revision: "directory",
+      size: 0,
+      entryType: "directory" as const,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    };
+    const file = { ...gone, path: "folder/gone.md" };
+    await vault.write(file.path, encoder.encode("gone"));
+    await database.put("replica", folder);
+    await database.put("replica", file);
+    await database.put("pendingOperations", {
+      operationId: "trash-folder",
+      path: "folder",
+      baseRevision: "folder-base",
+      content: "",
+      createdAt: 1,
+      trash: {
+        actor: "user",
+        client: "slate-web",
+        roots: [{ path: "folder", baseRevision: "folder-base" }],
+        items: [
+          {
+            path: "folder",
+            baseRevision: "folder-base",
+            content: new Uint8Array(),
+            replica: folder,
+          },
+          {
+            path: file.path,
+            baseRevision: "gone-base",
+            content: encoder.encode("gone"),
+            replica: file,
+          },
+        ],
+      },
+    });
+
+    await engine.synchronize();
+
+    expect(await database.getAll("conflicts")).toEqual([]);
+    expect(await database.getAll("replica")).toEqual([]);
+    expect(await vault.read(file.path)).toBeUndefined();
+    expect(engine.state.confirmedTrash?.alreadyRemoved).toBe(true);
+    await engine.stop();
+  });
+
+  test("drops a Trash conflict kept for a file the server already removed", async () => {
+    const { engine, vault, database } = await createEngine({});
+    await vault.write("gone.md", encoder.encode("gone"));
+    await database.put("replica", gone);
+    await database.put("conflicts", {
+      operationId: "trash-gone:trash:0",
+      path: "gone.md",
+      baseRevision: "gone-base",
+      createdAt: 1,
+      trash: {
+        actor: "user",
+        client: "slate-web",
+        items: [
+          {
+            path: "gone.md",
+            baseRevision: "gone-base",
+            content: encoder.encode("gone"),
+            replica: gone,
+          },
+        ],
+      },
+      localValue: "gone",
+      serverValue: "",
+      serverRevision: "",
+      serverDeleted: true,
+    });
+
+    await engine.initializeLocal();
+
+    expect(await database.getAll("conflicts")).toEqual([]);
+    expect(engine.state.conflicts).toEqual([]);
+    expect(await database.get("replica", "gone.md")).toBeUndefined();
+    expect(await vault.read("gone.md")).toBeUndefined();
+    await engine.stop();
+  });
+
+  test("rejects Trash of a folder the server still has after its files left", async () => {
+    const folder = {
+      path: "folder",
+      kind: "metadata" as const,
+      revision: "directory",
+      size: 0,
+      entryType: "directory" as const,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    };
+    const file = { ...gone, path: "folder/gone.md" };
+    const { engine, database } = await createEngine({
+      remote: transport({
+        save: async () => ({
+          status: "trash_conflicts",
+          files: [{ path: file.path }],
+        }),
+      }),
+    });
+    await database.put("replica", folder);
+    await database.put("replica", file);
+    await database.put("pendingOperations", {
+      operationId: "trash-folder",
+      path: "folder",
+      baseRevision: "folder-base",
+      content: "",
+      createdAt: 1,
+      trash: {
+        actor: "user",
+        client: "slate-web",
+        roots: [{ path: "folder", baseRevision: "folder-base" }],
+        items: [
+          {
+            path: "folder",
+            baseRevision: "folder-base",
+            content: new Uint8Array(),
+            replica: folder,
+          },
+          {
+            path: file.path,
+            baseRevision: "gone-base",
+            content: encoder.encode("gone"),
+            replica: file,
+          },
+        ],
+      },
+    });
+
+    await engine.synchronize();
+
+    expect(await database.get("replica", "folder")).toEqual(folder);
+    expect(engine.state.confirmedTrash).toBeUndefined();
+    expect(engine.state.rejectedTrash?.paths).toEqual(["folder"]);
+    await engine.stop();
+  });
+
+  test("keeps a Trash conflict whose file carries an unsent edit", async () => {
+    const { engine, vault, database } = await createEngine({});
+    await vault.write("gone.md", encoder.encode("unsent edit"));
+    await database.put("replica", { ...gone, synced: false });
+    const conflict = {
+      operationId: "trash-edited:trash:0",
+      path: "gone.md",
+      baseRevision: "gone-base",
+      createdAt: 1,
+      trash: {
+        actor: "user",
+        client: "slate-web",
+        items: [
+          {
+            path: "gone.md",
+            baseRevision: "gone-base",
+            pendingOperationId: "unsent-save",
+            content: encoder.encode("unsent edit"),
+            replica: { ...gone, synced: false },
+          },
+        ],
+      },
+      localValue: "unsent edit",
+      serverValue: "",
+      serverRevision: "",
+      serverDeleted: true as const,
+    };
+    await database.put("conflicts", conflict);
+
+    await engine.initializeLocal();
+
+    expect(await database.getAll("conflicts")).toEqual([conflict]);
+    expect(await vault.read("gone.md")).toEqual(encoder.encode("unsent edit"));
+    await engine.stop();
+  });
+
   test("keeps a row a save wrote while the server listing was in flight", async () => {
     const { engine, vault, database } = await createEngine({
       remote: transport({
