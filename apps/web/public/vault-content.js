@@ -244,3 +244,25 @@ self.addEventListener("fetch", (event) => {
     })(),
   );
 });
+
+// Only content reads need this worker among API requests. Sending the rest
+// straight to the network keeps the frequent status checks of open pages
+// from holding the outgoing worker busy, which in Chromium stalls
+// skipWaiting() and leaves an applied update waiting.
+self.addEventListener("install", (event) => {
+  if (typeof event.addRoutes !== "function") return;
+  event.waitUntil(
+    event
+      .addRoutes([
+        {
+          condition: { urlPattern: { pathname: "/api/v1/content" } },
+          source: "fetch-event",
+        },
+        {
+          condition: { urlPattern: { pathname: "/api/*" } },
+          source: "network",
+        },
+      ])
+      .catch(() => undefined),
+  );
+});

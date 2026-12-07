@@ -141,8 +141,8 @@ test.each(
         },
         self: {
           location: { origin: "http://slate.test" },
-          addEventListener: (_type: string, listener: typeof handleFetch) => {
-            handleFetch = listener;
+          addEventListener: (type: string, listener: typeof handleFetch) => {
+            if (type === "fetch") handleFetch = listener;
           },
         },
       },
@@ -165,3 +165,41 @@ test.each(
     );
   },
 );
+
+test("sends API requests other than content reads straight to the network", async () => {
+  let handleInstall!: (event: {
+    addRoutes: (rules: unknown) => Promise<void>;
+    waitUntil: (promise: Promise<unknown>) => void;
+  }) => void;
+  runInNewContext(
+    await readFile(
+      new URL("../../public/vault-content.js", import.meta.url),
+      "utf8",
+    ),
+    {
+      self: {
+        location: { origin: "http://slate.test" },
+        addEventListener: (type: string, listener: typeof handleInstall) => {
+          if (type === "install") handleInstall = listener;
+        },
+      },
+    },
+  );
+  let routes: unknown;
+  const waits: Promise<unknown>[] = [];
+  handleInstall({
+    addRoutes: async (rules) => {
+      routes = rules;
+    },
+    waitUntil: (promise) => waits.push(promise),
+  });
+  await Promise.all(waits);
+
+  expect(routes).toEqual([
+    {
+      condition: { urlPattern: { pathname: "/api/v1/content" } },
+      source: "fetch-event",
+    },
+    { condition: { urlPattern: { pathname: "/api/*" } }, source: "network" },
+  ]);
+});
