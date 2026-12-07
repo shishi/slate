@@ -52,6 +52,7 @@ import type {
   DocumentReferenceIndexResponse,
   DocumentReferencesResponse,
   OperationResult,
+  VaultEntry,
   VaultFileResponse,
   VaultTreeResponse,
 } from "../api/generated";
@@ -125,7 +126,8 @@ export type SyncServices = {
   prepareForReload: () => Promise<void>;
   updating: boolean;
   registerReloadCheck: (check: () => string | null) => () => void;
-  synchronize: () => Promise<void>;
+  /** `full` reads every file again; otherwise unchanged files are trusted by size and modification time. */
+  synchronize: (options?: { full?: boolean }) => Promise<void>;
   withForegroundDownload: <T>(operation: () => Promise<T>) => Promise<T>;
   synchronizing: boolean;
   replicaVersion?: number;
@@ -666,23 +668,59 @@ export class BrowserSyncTransport implements SyncTransport {
     while (this.#backgroundReadPause) await this.#backgroundReadPause;
   }
 
-  async listEntries(): Promise<RemoteEntry[]> {
+  async listEntries(
+    known?: ReadonlyMap<string, ReplicaRecord>,
+  ): Promise<RemoteEntry[]> {
     const controller = new AbortController();
     this.#requests.add(controller);
     try {
-      return await this.#listEntries(controller.signal);
+      return await this.#listEntries(controller.signal, known);
     } finally {
       this.#requests.delete(controller);
     }
   }
 
-  async #listEntries(signal: AbortSignal): Promise<RemoteEntry[]> {
+  async #listEntries(
+    signal: AbortSignal,
+    known?: ReadonlyMap<string, ReplicaRecord>,
+  ): Promise<RemoteEntry[]> {
     await this.#waitForForegroundDownload();
     const tree = await this.api.getTree("low", signal);
     const entries: RemoteEntry[] = [];
-    for (let offset = 0; offset < tree.entries.length; offset += 32) {
+    // Like Git's index, size and modification time decide whether a file
+    // changed, so an unchanged Vault costs one listing instead of every file.
+    const unchanged = (entry: VaultEntry) => {
+      const cached = known?.get(entry.path);
+      return entry.type === "file" &&
+        cached?.synced === true &&
+        !cached.onlineOnly &&
+        cached.entryType === "file" &&
+        cached.kind !== "metadata" &&
+        cached.listedAs !== undefined &&
+        cached.listedAs.updatedAt === entry.updatedAt &&
+        cached.listedAs.size === entry.size
+        ? cached
+        : undefined;
+    };
+    const files = tree.entries.filter(
+      (entry) => entry.type !== "file" || !unchanged(entry),
+    );
+    for (const entry of tree.entries) {
+      const cached = unchanged(entry);
+      if (!cached) continue;
+      const {
+        synced: _synced,
+        lastAccessed: _lastAccessed,
+        onlineOnly: _onlineOnly,
+        cacheExclusion: _cacheExclusion,
+        uploadOperationId: _uploadOperationId,
+        ...listed
+      } = cached;
+      entries.push({ ...listed, hidden: entry.hidden, unchanged: true });
+    }
+    for (let offset = 0; offset < files.length; offset += 32) {
       await this.#waitForForegroundDownload();
-      const batch = tree.entries.slice(offset, offset + 32);
+      const batch = files.slice(offset, offset + 32);
       const reads = await Promise.allSettled(
         batch.map((entry) =>
           entry.type === "file"
@@ -767,6 +805,10 @@ export class BrowserSyncTransport implements SyncTransport {
           entryType: "file",
           hidden: entry.hidden,
           updatedAt: entry.updatedAt,
+          // Listed before the read, so a later change always differs from it.
+          ...(entry.size !== undefined && entry.updatedAt !== undefined
+            ? { listedAs: { size: entry.size, updatedAt: entry.updatedAt } }
+            : {}),
         });
       }
     }
@@ -4942,6 +4984,9 @@ export function UpdateBanner({
   );
 }
 
+/** How often an open page checks the server for changes made elsewhere. */
+const REMOTE_REFRESH_INTERVAL_MS = 60_000;
+
 export function startAutomaticSync(
   engine: SyncEngine,
   isOnline = () => navigator.onLine,
@@ -5334,6 +5379,7 @@ export function SyncProvider({
       const synchronize = (
         sendPending = true,
         refreshRemote = true,
+        full = false,
       ): Promise<void> => {
         if (!active) return Promise.reject(new Error("sync_stopped"));
         if (backgroundSync) return backgroundSync;
@@ -5398,7 +5444,7 @@ export function SyncProvider({
           }
           if (engine.state.status === "save_error")
             throw new Error("sync_save_failed");
-          await engine.refresh();
+          await engine.refresh(full);
           await waitUntilVisible();
           await refreshStaleRecoveries();
           await waitUntilVisible();
@@ -5421,7 +5467,10 @@ export function SyncProvider({
         return running;
       };
       let resetting: Promise<void> | undefined;
-      const retrySynchronization = async (notify = true): Promise<void> => {
+      const retrySynchronization = async (
+        notify = true,
+        full = false,
+      ): Promise<void> => {
         if (!active) throw new Error("sync_stopped");
         if (notify) syncControl?.postMessage({ type: "retry" });
         if (!resetting) {
@@ -5436,7 +5485,7 @@ export function SyncProvider({
           });
         }
         await resetting;
-        return synchronize();
+        return synchronize(true, true, full);
       };
       const refreshResults = () => {
         if (!active || document.visibilityState === "hidden") return;
@@ -5476,6 +5525,32 @@ export function SyncProvider({
             })
           ).ok,
       );
+      // Picks up changes made elsewhere while the page stays open; returning
+      // to the page already refreshes through the reconnection above. An
+      // unchanged Vault costs one listing, and views reload only on change.
+      // Local work waiting to be sent goes first, and its state stays shown.
+      const refreshFromServer = () => {
+        const { status, pendingCount } = engine.state;
+        if (
+          !active ||
+          document.visibilityState === "hidden" ||
+          !navigator.onLine ||
+          backgroundSync ||
+          pendingCount > 0 ||
+          !["idle", "synced", "conflict", "error"].includes(status)
+        )
+          return;
+        void engine.refresh().catch(() => undefined);
+      };
+      const remoteRefreshTimer = window.setInterval(
+        refreshFromServer,
+        REMOTE_REFRESH_INTERVAL_MS,
+      );
+      const detachConnectionSync = detachAutomaticSync;
+      detachAutomaticSync = () => {
+        detachConnectionSync();
+        window.clearInterval(remoteRefreshTimer);
+      };
       const staleClaim = async (
         claimId: string,
         kind: MutationClaim["kind"],
@@ -5503,7 +5578,8 @@ export function SyncProvider({
         api: offlineApi,
         state: engine.state,
         draftStatus: null,
-        synchronize: retrySynchronization,
+        synchronize: (options) =>
+          retrySynchronization(true, options?.full === true),
         withForegroundDownload: (operation) =>
           active
             ? transport.withForegroundDownload(operation)

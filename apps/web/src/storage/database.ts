@@ -45,6 +45,8 @@ export type ReplicaRecord = {
   mediaType?: string;
   textFormat?: TextFormat;
   uploadOperationId?: string;
+  /** Size and modification time the server listed when this content was read; only the listing refresh sets them, so any other writer forces a reread. */
+  listedAs?: { size: number; updatedAt: string };
 };
 
 type ServerMutationRequests = {

@@ -188,6 +188,28 @@ test("drops a file another client moved to Trash once the page reloads", async (
 });
 
 async function setOnlineOnly(page: Page, path: string, onlineOnly: boolean) {
+  // Waits for the refresh that stores the content, which would otherwise
+  // rewrite the row after it is marked.
+  await expect
+    .poll(() =>
+      page.evaluate(
+        (replicaPath) =>
+          new Promise((resolve) => {
+            const opening = indexedDB.open("slate");
+            opening.onsuccess = () => {
+              const read = opening.result
+                .transaction("replica")
+                .objectStore("replica")
+                .get(replicaPath);
+              read.onsuccess = () => resolve(Boolean(read.result?.listedAs));
+              read.onerror = () => resolve(false);
+            };
+            opening.onerror = () => resolve(false);
+          }),
+        path,
+      ),
+    )
+    .toBe(true);
   await page.evaluate(
     ({ replicaPath, onlineOnly }) =>
       new Promise<void>((resolve, reject) => {
@@ -270,15 +292,10 @@ for (const route of ["device copy", "server", "slow server"] as const) {
       },
     });
     expect(trashed.ok()).toBe(true);
-    // The device keeps listing the file while it cannot finish refreshing.
-    await page.route("**/api/v1/files?**", (request) =>
-      request.request().method() === "GET"
-        ? request.abort("failed")
-        : request.fallback(),
-    );
+    // The device keeps listing the file while it cannot refresh the list.
+    await page.route("**/api/v1/tree", (request) => request.abort("failed"));
     await page.reload();
     await expect(entry).toBeVisible();
-    await page.unroute("**/api/v1/files?**");
     // Without a device copy, Trash asks the server directly.
     await setOnlineOnly(page, path, route !== "device copy");
     if (route === "slow server")
@@ -303,6 +320,7 @@ for (const route of ["device copy", "server", "slow server"] as const) {
     await expect(page.getByRole("dialog")).toHaveCount(0);
     // A delayed reply may be asked again with the same operation ID.
     if (route !== "slow server") expect(trashRequests).toBe(1);
+    await page.unroute("**/api/v1/tree");
     await page.reload();
     await expect(
       page.getByRole("tree", { name: "ファイル一覧" }),
@@ -356,6 +374,109 @@ test("closes the Trash dialog once a lost reply is confirmed", async ({
   ).toBeVisible();
   await expect(entry).toHaveCount(0);
   expect(trashCalls).toBe(2);
+});
+
+async function leaveAndReturn(page: Page) {
+  for (const state of ["hidden", "visible"])
+    await page.evaluate((state) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+}
+
+test("shows changes made elsewhere when the page comes back into view", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByRole("tree", { name: "ファイル一覧" })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Vault 全体を同期", exact: true }),
+  ).toHaveAttribute("aria-busy", "false");
+  const path = `elsewhere-new-${Date.now()}.md`;
+  const created = await page.request.post("/api/v1/operations/create-file", {
+    data: {
+      path,
+      content: "Created elsewhere",
+      actor: "e2e",
+      client: "other-device",
+      operationId: crypto.randomUUID(),
+    },
+  });
+  expect(created.ok()).toBe(true);
+  const entry = page.getByRole("treeitem", { name: path, exact: true });
+  await expect(entry).toHaveCount(0);
+
+  await leaveAndReturn(page);
+  await expect(entry).toBeVisible({ timeout: 2000 });
+
+  const trashed = await page.request.post("/api/v1/operations/trash", {
+    data: {
+      path,
+      actor: "e2e",
+      client: "other-device",
+      operationId: crypto.randomUUID(),
+    },
+  });
+  expect(trashed.ok()).toBe(true);
+  await leaveAndReturn(page);
+  await expect(entry).toHaveCount(0, { timeout: 2000 });
+});
+
+test("reads only changed files when the page reloads", async ({ page }) => {
+  const listed = await (await page.request.get("/api/v1/tree")).json();
+  const files = listed.entries.filter(
+    (entry: { type: string }) => entry.type === "file",
+  ).length;
+  expect(files).toBeGreaterThan(5);
+  const cachedFiles = () =>
+    page.evaluate(
+      () =>
+        new Promise<number>((resolve) => {
+          const opening = indexedDB.open("slate");
+          opening.onsuccess = () => {
+            const read = opening.result
+              .transaction("replica")
+              .objectStore("replica")
+              .getAll();
+            read.onsuccess = () =>
+              resolve(
+                read.result.filter(
+                  (row) =>
+                    row.entryType === "file" &&
+                    row.synced &&
+                    row.kind !== "metadata",
+                ).length,
+              );
+            read.onerror = () => resolve(0);
+          };
+          opening.onerror = () => resolve(0);
+        }),
+    );
+  await page.goto("/");
+  await expect.poll(cachedFiles, { timeout: 15_000 }).toBe(files);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/v1/files" && request.method() === "GET")
+      reads.push(url.searchParams.get("path") ?? "");
+  });
+
+  await page.reload();
+  await expect(page.getByRole("tree", { name: "ファイル一覧" })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Vault 全体を同期", exact: true }),
+  ).toHaveAttribute("aria-busy", "false");
+  await page.waitForTimeout(2000);
+  expect(reads).toEqual([]);
+
+  // The explicit command still rereads every file.
+  await page
+    .getByRole("button", { name: "Vault 全体を同期", exact: true })
+    .click();
+  await expect.poll(() => new Set(reads).size, { timeout: 15_000 }).toBe(files);
 });
 
 test("copies Explorer references and downloads a file", async ({

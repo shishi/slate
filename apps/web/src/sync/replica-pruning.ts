@@ -78,14 +78,14 @@ export function withAncestors(paths: Set<string>): Set<string> {
   return paths;
 }
 
-/** Removes device copies of entries the server no longer lists, keeping paths that local work still needs. */
+/** Removes device copies of entries the server no longer lists, keeping paths that local work still needs; true when it removed any. */
 export async function pruneReplica(
   database: SlateDatabase,
   vault: LocalVault,
   remotePaths: Iterable<string>,
   protectedPaths: Set<string>,
   removable: (cached: ReplicaRecord) => boolean = () => true,
-): Promise<void> {
+): Promise<boolean> {
   const listed = new Set(remotePaths);
   let deletionRecorded = false;
   for (const cached of await database.getAll("replica")) {
@@ -115,6 +115,7 @@ export async function pruneReplica(
     }
     await database.delete("replica", cached.path);
   }
+  return deletionRecorded;
 }
 
 export function mutationClaim(

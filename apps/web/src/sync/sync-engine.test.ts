@@ -121,6 +121,89 @@ describe("SyncEngine", () => {
     lastAccessed: 1,
   };
 
+  test("skips files the listing reports unchanged and rereads all on a full refresh", async () => {
+    const listed: Array<ReadonlyMap<string, unknown> | undefined> = [];
+    const readEntry = vi.fn(async () => "gone");
+    const { engine, vault, database } = await createEngine({
+      remote: transport({
+        listEntries: async (known) => {
+          listed.push(known);
+          const {
+            synced: _s,
+            lastAccessed: _l,
+            onlineOnly: _o,
+            ...entry
+          } = gone;
+          return [known ? { ...entry, unchanged: true as const } : entry];
+        },
+        readEntry,
+      }),
+    });
+    await vault.write("gone.md", encoder.encode("gone"));
+    await database.put("replica", gone);
+    const read = vi.spyOn(vault, "read");
+
+    await engine.refresh();
+
+    expect(listed[0]?.has("gone.md")).toBe(true);
+    expect(readEntry).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(engine.state.replicaVersion).toBeUndefined();
+
+    await engine.refresh(true);
+
+    expect(listed[1]).toBeUndefined();
+    expect(read).toHaveBeenCalledWith("gone.md");
+    expect(engine.state.replicaVersion).toBe(1);
+    await engine.stop();
+  });
+
+  test("reloads the views only after a refresh that changed rows", async () => {
+    let revision = "gone-base";
+    let failRead = false;
+    const { engine, database } = await createEngine({
+      remote: transport({
+        listEntries: async (known) => {
+          const {
+            synced: _s,
+            lastAccessed: _l,
+            onlineOnly: _o,
+            ...entry
+          } = gone;
+          return [
+            known?.get(gone.path)?.revision === revision
+              ? { ...entry, revision, unchanged: true as const }
+              : { ...entry, revision },
+          ];
+        },
+        readEntry: async () => {
+          if (failRead) throw new NetworkError(new TypeError("offline"));
+          return "edited elsewhere";
+        },
+      }),
+    });
+    await database.put("replica", gone);
+
+    await engine.refresh();
+    expect(engine.state.replicaVersion).toBeUndefined();
+
+    revision = "edited";
+    await engine.refresh();
+    expect(engine.state.replicaVersion).toBe(1);
+    expect(await database.get("replica", "gone.md")).toMatchObject({
+      revision: "edited",
+    });
+
+    await engine.refresh();
+    expect(engine.state.replicaVersion).toBe(1);
+
+    revision = "edited-again";
+    failRead = true;
+    await engine.refresh();
+    expect(engine.state.replicaVersion).toBe(1);
+    await engine.stop();
+  });
+
   test("finishes Trash of a file the server already removed", async () => {
     const { engine, vault, database } = await createEngine({
       remote: transport({

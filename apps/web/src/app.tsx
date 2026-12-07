@@ -5204,7 +5204,9 @@ export function App({
       const saved = await flushDocument();
       const identity = documentIdentity(currentDocumentRef.current);
       const generation = documentGenerationRef.current;
-      await sync.synchronize?.();
+      // The explicit command rereads every file, beyond what size and
+      // modification time reveal.
+      await sync.synchronize?.({ full: true });
       await refreshTree();
       if (
         identity &&

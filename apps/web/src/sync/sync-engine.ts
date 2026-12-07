@@ -59,6 +59,9 @@ export type RemoteEntry = {
   frontmatterSource?: string;
   path: string;
   unavailable?: true;
+  /** Listed with the same size and modification time as the device copy, so its content was not read again. */
+  unchanged?: true;
+  listedAs?: ReplicaRecord["listedAs"];
   kind: ReplicaRecord["kind"];
   revision: string;
   size: number;
@@ -178,7 +181,10 @@ type TransientOperationOutcome = {
 
 export interface SyncTransport {
   cancelPendingRequests?(): void;
-  listEntries(): Promise<RemoteEntry[]>;
+  /** Entries matching a known synced row by size and modification time come back as `unchanged` without reading their content. */
+  listEntries(
+    known?: ReadonlyMap<string, ReplicaRecord>,
+  ): Promise<RemoteEntry[]>;
   readEntry(entry: RemoteEntry): Promise<string | Uint8Array>;
   save(operation: SyncOperation): Promise<SaveResult>;
 }
@@ -326,6 +332,27 @@ function isAlreadyRemoved(item: TrashItem, serverDeleted: boolean): boolean {
     serverDeleted &&
     item.replica.entryType !== "directory" &&
     !item.pendingOperationId
+  );
+}
+
+/** Whether a refreshed row shows the same entry the views already list. */
+function isSameListedEntry(
+  previous: ReplicaRecord | undefined,
+  next: ReplicaRecord,
+): boolean {
+  return (
+    previous !== undefined &&
+    previous.synced === next.synced &&
+    previous.onlineOnly === next.onlineOnly &&
+    previous.revision === next.revision &&
+    previous.kind === next.kind &&
+    previous.size === next.size &&
+    previous.entryType === next.entryType &&
+    previous.hidden === next.hidden &&
+    // A folder's time moves whenever a file inside is saved; the list does
+    // not show it, so it alone does not reload the views.
+    (next.entryType === "directory" || previous.updatedAt === next.updatedAt) &&
+    previous.linkTarget === next.linkTarget
   );
 }
 
@@ -783,6 +810,8 @@ export class SyncEngine {
   #offlineMoveReconciler?: (localOnly: boolean) => Promise<void>;
   #synchronizing: Promise<void> | null = null;
   #refreshing: Promise<void> | null = null;
+  /** Set when a refresh changed rows the views show, until views are told. */
+  #replicaDirty = false;
   #synchronizationRequested = false;
   #interrupting = false;
   #synchronizationController = new AbortController();
@@ -1163,10 +1192,14 @@ export class SyncEngine {
     }
   }
 
-  refresh(): Promise<void> {
+  /** Brings the device copy up to the server; `full` reads every file again instead of trusting size and modification time. */
+  refresh(full = false): Promise<void> {
     if (this.#stopped || this.#interrupting) return Promise.resolve();
-    if (this.#refreshing) return this.#refreshing;
-    const running = this.#refreshReplica();
+    if (this.#refreshing)
+      return full
+        ? this.#refreshing.catch(() => undefined).then(() => this.refresh(true))
+        : this.#refreshing;
+    const running = this.#refreshReplica(full);
     this.#refreshing = running;
     const clear = () => {
       if (this.#refreshing === running) this.#refreshing = null;
@@ -1175,7 +1208,7 @@ export class SyncEngine {
     return running;
   }
 
-  async #refreshReplica(retries = 0): Promise<void> {
+  async #refreshReplica(full: boolean, retries = 0): Promise<void> {
     const pending = await this.#database.getAll("pendingOperations");
     const drafts = await this.#database.getAll("drafts");
     const conflicts = await this.#database.getAll("conflicts");
@@ -1227,6 +1260,7 @@ export class SyncEngine {
               ]) ?? [],
           ),
         ]),
+        full,
       );
       if (fetched === null) {
         if (
@@ -1234,13 +1268,14 @@ export class SyncEngine {
           !this.#stopped &&
           !this.#interrupting
         )
-          return this.#refreshReplica(retries + 1);
+          return this.#refreshReplica(full, retries + 1);
         throw new Error("replica_changed_during_refresh");
       }
       remoteEntries = fetched;
       await this.#database.put("settings", { key: "treeCached", value: true });
       this.#update({
-        replicaVersion: (this.#state.replicaVersion ?? 0) + 1,
+        // An unchanged listing leaves the views alone, so periodic checks stay quiet.
+        ...this.#publishReplicaChanges(full),
         unavailablePaths: fetched
           .filter((entry) => entry.unavailable)
           .map((entry) => entry.path),
@@ -1255,6 +1290,8 @@ export class SyncEngine {
       });
     } catch (error) {
       this.#update({
+        // Rows an interrupted refresh already wrote still reach the views.
+        ...this.#publishReplicaChanges(false),
         status: isQuotaExceeded(error)
           ? "quota_error"
           : pending.length + offlineMoves.length > 0
@@ -1265,6 +1302,13 @@ export class SyncEngine {
     await this.#mutationGate.runExclusive(() =>
       this.#recoverDrafts(remoteEntries),
     );
+  }
+
+  /** Bumps the version views reload on, only when a refresh wrote rows they show, so quiet periodic checks leave them alone. */
+  #publishReplicaChanges(full: boolean): Pick<SyncState, "replicaVersion"> {
+    if (!this.#replicaDirty && !full) return {};
+    this.#replicaDirty = false;
+    return { replicaVersion: (this.#state.replicaVersion ?? 0) + 1 };
   }
 
   async enqueue(
@@ -3945,6 +3989,7 @@ export class SyncEngine {
 
   async #initialReplica(
     protectedPaths: Set<string>,
+    full: boolean,
   ): Promise<RemoteEntry[] | null> {
     const before = await this.#mutationGate.runExclusive(async () => ({
       epoch: await mutationEpoch(this.#database),
@@ -3955,7 +4000,9 @@ export class SyncEngine {
         ]),
       ),
     }));
-    const entries = await this.#transport.listEntries();
+    const entries = await this.#transport.listEntries(
+      full ? undefined : before.replicas,
+    );
     entries.sort(
       (left, right) =>
         initialPriority(left) - initialPriority(right) ||
@@ -3972,6 +4019,8 @@ export class SyncEngine {
       }));
       const original = before.replicas.get(entry.path);
       if (snapshot.epoch !== before.epoch) return null;
+      if (entry.unchanged && isSameReplicaVersion(original, snapshot.replica))
+        continue;
       if (
         snapshot.replica?.kind !== "metadata" &&
         !isSameReplicaVersion(original, snapshot.replica) &&
@@ -4064,16 +4113,21 @@ export class SyncEngine {
                 onlineOnly: true,
                 cacheExclusion: "quota",
               });
+              this.#replicaDirty = true;
               return;
             }
           }
         }
-        await this.#database.put("replica", {
+        const previous = await this.#database.get("replica", entry.path);
+        const next = {
           ...entry,
           synced: true,
           lastAccessed: Date.now(),
           onlineOnly: false,
-        });
+        };
+        await this.#database.put("replica", next);
+        if (!isSameListedEntry(previous, next) || (content && !reused))
+          this.#replicaDirty = true;
       });
       if ((await mutationEpoch(this.#database)) !== before.epoch) return null;
     }
@@ -4082,20 +4136,23 @@ export class SyncEngine {
       if ((await mutationEpoch(this.#database)) !== before.epoch) return false;
       // Rows written while the listing ran, such as a save that completed
       // meanwhile, are newer than the listing and stay.
-      await pruneReplica(
-        this.#database,
-        this.#vault,
-        entries.map((entry) => entry.path),
-        withAncestors(
-          new Set([
-            ...protectedPaths,
-            ...(await protectedReplicaPaths(this.#database)),
-          ]),
-        ),
-        (cached) =>
-          before.replicas.has(cached.path) &&
-          isSameReplicaVersion(before.replicas.get(cached.path), cached),
-      );
+      if (
+        await pruneReplica(
+          this.#database,
+          this.#vault,
+          entries.map((entry) => entry.path),
+          withAncestors(
+            new Set([
+              ...protectedPaths,
+              ...(await protectedReplicaPaths(this.#database)),
+            ]),
+          ),
+          (cached) =>
+            before.replicas.has(cached.path) &&
+            isSameReplicaVersion(before.replicas.get(cached.path), cached),
+        )
+      )
+        this.#replicaDirty = true;
       return true;
     });
     return pruned ? entries : null;

@@ -27,6 +27,7 @@ import {
   type MutationClaim,
   openSlateDatabase,
   type PendingMutationClaim,
+  type ReplicaRecord,
   type SettingRecord,
   upgradeSlateDatabase,
 } from "../storage/database";
@@ -4028,6 +4029,94 @@ describe("SyncProvider", () => {
 });
 
 describe("BrowserSyncTransport", () => {
+  test("lists a file unchanged by size and modification time without reading it", async () => {
+    const api = transportApi(async () => {
+      throw new Error("unused");
+    });
+    api.getTree = async () => ({
+      entries: [
+        {
+          path: "same.md",
+          type: "file",
+          hidden: false,
+          size: 4,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          path: "edited.md",
+          type: "file",
+          hidden: false,
+          size: 14,
+          updatedAt: "2026-12-08T00:00:00.000Z",
+        },
+        {
+          path: "relisted.md",
+          type: "file",
+          hidden: false,
+          size: 4,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          path: "evicted.md",
+          type: "file",
+          hidden: false,
+          size: 4,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+    });
+    const read = vi.fn(api.readFile);
+    api.readFile = read;
+    const listedAs = { size: 4, updatedAt: "2026-12-01T00:00:00.000Z" };
+    const cached = (path: string) => ({
+      path,
+      kind: "text" as const,
+      revision: `${path}-revision`,
+      size: 4,
+      entryType: "file" as const,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+      updatedAt: listedAs.updatedAt,
+      listedAs,
+    });
+    // A row another writer refreshed from the listing alone, without
+    // reading its content, carries no listing of its own and is read.
+    const { listedAs: _listed, ...relisted } = cached("relisted.md");
+    const known = new Map<string, ReplicaRecord>([
+      ["same.md", cached("same.md")],
+      ["edited.md", cached("edited.md")],
+      ["relisted.md", relisted],
+      ["evicted.md", { ...cached("evicted.md"), onlineOnly: true }],
+    ]);
+
+    const entries = await new BrowserSyncTransport(api).listEntries(known);
+
+    expect(read.mock.calls.map(([path]) => path)).toEqual([
+      "edited.md",
+      "relisted.md",
+      "evicted.md",
+    ]);
+    expect(entries.find((entry) => entry.path === "same.md")).toMatchObject({
+      unchanged: true,
+      revision: "same.md-revision",
+    });
+    expect(entries.find((entry) => entry.path === "edited.md")).toMatchObject({
+      revision: "server-2",
+    });
+    expect(
+      entries.find((entry) => entry.path === "edited.md")?.unchanged,
+    ).toBeUndefined();
+
+    expect(
+      entries.find((entry) => entry.path === "edited.md")?.listedAs,
+    ).toEqual({ size: 14, updatedAt: "2026-12-08T00:00:00.000Z" });
+
+    read.mockClear();
+    await new BrowserSyncTransport(api).listEntries();
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
   test.each([404, 409])(
     "recognizes a deleted save target after HTTP %s",
     async (status) => {
