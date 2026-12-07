@@ -112,6 +112,53 @@ test("renders Obsidian Markdown and follows a wiki heading link", async ({
   ).toBeInViewport();
 });
 
+test("toggles a task checkbox in the preview and persists the Markdown marker", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const created = await request.post("/api/v1/operations/create-file", {
+    headers: { Origin: new URL(baseURL ?? "/", page.url()).origin },
+    data: {
+      path: "tasks.md",
+      content: "# Tasks\n\n- [ ] Write the draft\n- [x] Book the room\n",
+      operationId: crypto.randomUUID(),
+      actor: "e2e",
+      client: "markdown-tasks",
+    },
+  });
+  expect(created.ok()).toBe(true);
+  const savedSource = async () =>
+    (
+      await request.get("/api/v1/content", { params: { path: "tasks.md" } })
+    ).text();
+  await page.goto("/");
+  await page
+    .getByRole("treeitem", { name: "tasks.md", exact: true })
+    .press("Enter");
+  await page.getByRole("button", { name: "プレビュー", exact: true }).click();
+  const preview = page.getByRole("region", { name: "Markdown プレビュー" });
+  const draft = preview.getByRole("checkbox", { name: "Write the draft" });
+  const room = preview.getByRole("checkbox", { name: "Book the room" });
+  await expect(page.locator(".save-state-current")).toHaveText("同期済み");
+
+  await draft.click();
+  await expect(draft).toBeChecked();
+  await expect
+    .poll(savedSource)
+    .toContain("# Tasks\n\n- [x] Write the draft\n- [x] Book the room\n");
+
+  await page.reload();
+  await expect(draft).toBeChecked();
+  await expect(room).toBeEnabled();
+  await room.press("Space");
+  await expect(room).not.toBeChecked();
+  await expect(room).toBeFocused();
+  await expect
+    .poll(savedSource)
+    .toContain("# Tasks\n\n- [x] Write the draft\n- [ ] Book the room\n");
+});
+
 test("resizes an embedded image by dragging and persists the Markdown width", async ({
   page,
 }) => {

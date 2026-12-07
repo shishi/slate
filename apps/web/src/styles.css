@@ -1649,6 +1649,18 @@ select {
   color: var(--accent);
 }
 
+.safe-preview input[type="checkbox"]:enabled {
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .safe-preview .task-list-item input[type="checkbox"] {
+    inline-size: 1.25em;
+    block-size: 1.25em;
+    vertical-align: -0.25em;
+  }
+}
+
 .html-safe-preview {
   display: block;
   width: 100%;

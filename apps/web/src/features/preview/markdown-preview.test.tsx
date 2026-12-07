@@ -935,6 +935,77 @@ describe("MarkdownPreview", () => {
     expect(onChangeSource).not.toHaveBeenCalled();
   });
 
+  test.each([
+    [
+      "- [ ] first\n- [x] second\n  - [ ] nested",
+      "second",
+      "- [ ] first\n- [ ] second\n  - [ ] nested",
+    ],
+    [
+      "- [ ] first\n- [x] second\n  - [ ] nested",
+      "nested",
+      "- [ ] first\n- [x] second\n  - [x] nested",
+    ],
+    ["1. [ ] one\n\n2. [ ] two", "two", "1. [ ] one\n\n2. [x] two"],
+    ["> - [X] quoted", "quoted", "> - [ ] quoted"],
+  ])(
+    "toggles the clicked task and writes its marker to Markdown",
+    (source, name, expected) => {
+      const onChangeSource = vi.fn();
+      render(
+        <MarkdownPreview
+          onChangeSource={onChangeSource}
+          path="notes/day.md"
+          source={source}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("checkbox", { name }));
+
+      expect(onChangeSource).toHaveBeenCalledExactlyOnceWith(expected);
+    },
+  );
+
+  test("keeps task checkboxes read-only when the document cannot be changed", () => {
+    render(<MarkdownPreview path="notes/day.md" source="- [x] done" />);
+
+    expect(screen.getByRole("checkbox", { name: "done" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "done" })).toBeChecked();
+  });
+
+  test("keeps embedded note tasks read-only inside an editable task", async () => {
+    const onChangeSource = vi.fn();
+    render(
+      <MarkdownPreview
+        onChangeSource={onChangeSource}
+        path="notes/day.md"
+        readText={vi.fn().mockResolvedValue("- [ ] inner")}
+        source="- [ ] outer ![[target]]"
+      />,
+    );
+
+    const inner = await screen.findByRole("checkbox", { name: "inner" });
+    expect(inner).toBeDisabled();
+    fireEvent.click(inner);
+    expect(onChangeSource).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("checkbox", { name: "outer target" }),
+    ).toBeEnabled();
+  });
+
+  test("keeps an authored HTML checkbox as written", () => {
+    render(
+      <MarkdownPreview
+        onChangeSource={vi.fn()}
+        path="notes/day.md"
+        source={'- [ ] task <input type="checkbox" title="authored">'}
+      />,
+    );
+
+    expect(screen.getByRole("checkbox", { name: "authored" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "task" })).toBeEnabled();
+  });
+
   test("keeps a collapsed image reference resolved after adding a width", () => {
     const original = "![Photo][]\n\n[Photo]: ../_assets/photo.png";
     const resized = resizeMarkdownImage(original, {

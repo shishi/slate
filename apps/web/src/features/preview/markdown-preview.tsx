@@ -38,6 +38,7 @@ import {
   resizeMarkdownImage,
 } from "./markdown-image-size";
 import { markdownSanitizeSchema } from "./markdown-preview-policy";
+import { toggleMarkdownTask } from "./markdown-task";
 import { MermaidDiagram } from "./mermaid-diagram";
 import { remarkObsidian } from "./obsidian-markdown";
 import { safeLink, vaultContentPath, vaultContentUrl } from "./safe-url";
@@ -571,7 +572,60 @@ const MarkdownPreviewContext = createContext<
   MarkdownPreviewProps & { embedAncestors: readonly string[] }
 >({ source: "", path: "", embedAncestors: [] });
 
+const TaskItemContext = createContext<{
+  label: string;
+  toggle: (() => void) | null;
+} | null>(null);
+
+function taskItemLabel(node: HastNode): string {
+  if (node.type === "text") return node.value ?? "";
+  if (node.tagName === "ul" || node.tagName === "ol") return "";
+  return (node.children ?? []).map(taskItemLabel).join("");
+}
+
 const previewComponents: Components = {
+  li: ({ node, ...properties }) => {
+    const { source, onChangeSource } = useContext(MarkdownPreviewContext);
+    if (!properties.className?.split(/\s+/u).includes("task-list-item")) {
+      return <li {...properties} />;
+    }
+    const offset = node?.position?.start?.offset;
+    const nextSource =
+      onChangeSource && typeof offset === "number"
+        ? toggleMarkdownTask(source, offset)
+        : null;
+    return (
+      <TaskItemContext.Provider
+        value={{
+          label: node
+            ? taskItemLabel(node as HastNode)
+                .replace(/\s+/gu, " ")
+                .trim()
+            : "",
+          toggle:
+            onChangeSource && nextSource !== null
+              ? () => onChangeSource(nextSource)
+              : null,
+        }}
+      >
+        <li {...properties} />
+      </TaskItemContext.Provider>
+    );
+  },
+  input: ({ node, ...properties }) => {
+    const task = useContext(TaskItemContext);
+    if (properties.type !== "checkbox" || node?.position || !task) {
+      return <input {...properties} />;
+    }
+    return (
+      <input
+        {...properties}
+        aria-label={task.label || undefined}
+        disabled={!task.toggle}
+        onChange={task.toggle ?? undefined}
+      />
+    );
+  },
   a: ({ node: _node, href, children, ...properties }) => {
     const {
       source,
