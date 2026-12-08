@@ -1,13 +1,16 @@
-import { cp, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import {
+  findWorkerUpdate,
+  replaceServedFile,
+  replaceServedRoot,
+} from "./served-file";
 
 const webRoot = resolve(process.env.SLATE_UPDATE_WEB_ROOT ?? "apps/web/dist");
 
 async function waitForUpdate(page: Page): Promise<void> {
-  await page.evaluate(async () => {
-    await (await navigator.serviceWorker.ready).update();
-  });
+  await findWorkerUpdate(page);
   await expect(page.getByRole("status", { name: "アプリ更新" })).toBeVisible({
     timeout: 120_000,
   });
@@ -214,7 +217,7 @@ test("freezes late link and attachment completions while retaining pending uploa
     );
     await openText(page, path);
     const editor = page.getByRole("textbox", { name: "本文エディター" });
-    await writeFile(
+    await replaceServedFile(
       workerPath,
       `self.addEventListener("message", event => { if (event.data?.type === "SKIP_WAITING") { event.stopImmediatePropagation(); setTimeout(() => self.skipWaiting(), 1000); } }, true);\n${original}\n// late producer update ${crypto.randomUUID()}\n`,
     );
@@ -455,7 +458,7 @@ test("freezes late link and attachment completions while retaining pending uploa
     releasePending();
     releaseMetadata();
     await context.setOffline(false);
-    await writeFile(workerPath, original);
+    await replaceServedFile(workerPath, original);
   }
 });
 
@@ -485,7 +488,7 @@ test("applies an update already activated by another tab while local edits canno
     );
     await context.route("**/api/v1/**", (route) => route.abort());
     await context.setOffline(false);
-    await writeFile(
+    await replaceServedFile(
       workerPath,
       `${original}\n// peer tab update ${crypto.randomUUID()}\n`,
     );
@@ -551,7 +554,7 @@ test("applies an update already activated by another tab while local edits canno
       .toBe(content);
   } finally {
     await context.setOffline(false);
-    await writeFile(workerPath, original);
+    await replaceServedFile(workerPath, original);
   }
 });
 
@@ -584,7 +587,7 @@ test("keeps unsynchronized operations and both conflict versions through a real 
     await context.setOffline(false);
     const conflict = page.getByRole("region", { name: `同期競合: ${path}` });
     await expect(conflict).toBeVisible();
-    await writeFile(
+    await replaceServedFile(
       workerPath,
       `${original}\n// update conflict ${crypto.randomUUID()}\n`,
     );
@@ -651,7 +654,7 @@ test("keeps unsynchronized operations and both conflict versions through a real 
       .toBe(local);
   } finally {
     await context.setOffline(false);
-    await writeFile(workerPath, original);
+    await replaceServedFile(workerPath, original);
   }
 });
 
@@ -671,7 +674,7 @@ test("retains the visible edit after durable draft failure and retries the real 
       Boolean(navigator.serviceWorker.controller),
     );
     await openText(page, path);
-    await writeFile(
+    await replaceServedFile(
       workerPath,
       `${original}\n// update failed draft ${crypto.randomUUID()}\n`,
     );
@@ -704,7 +707,7 @@ test("retains the visible edit after durable draft failure and retries the real 
       .toBe(content);
   } finally {
     await context.setOffline(false);
-    await writeFile(workerPath, original);
+    await replaceServedFile(workerPath, original);
   }
 });
 
@@ -723,7 +726,7 @@ test("retains edits after update delivery fails and permits a retry", async ({
       Boolean(navigator.serviceWorker.controller),
     );
     await openText(page, path);
-    await writeFile(
+    await replaceServedFile(
       workerPath,
       `${original}\n// update channel failure ${crypto.randomUUID()}\n`,
     );
@@ -768,7 +771,7 @@ test("retains edits after update delivery fails and permits a retry", async ({
       .toBe(content);
   } finally {
     await context.setOffline(false);
-    await writeFile(workerPath, original);
+    await replaceServedFile(workerPath, original);
   }
 });
 
@@ -835,7 +838,7 @@ test("reaches the deployed fix when an older update is already waiting before de
     return snapshot;
   };
   try {
-    await cp(oldRoot as string, webRoot, { recursive: true });
+    await replaceServedRoot(oldRoot as string, webRoot);
     await page.goto("/");
     await page.waitForFunction(() =>
       Boolean(navigator.serviceWorker.controller),
@@ -851,7 +854,7 @@ test("reaches the deployed fix when an older update is already waiting before de
       resolve(oldRoot as string, "sw.js"),
       "utf8",
     );
-    await writeFile(
+    await replaceServedFile(
       resolve(webRoot, "sw.js"),
       `${oldWorker}\n// intermediate old update ${crypto.randomUUID()}\n`,
     );
@@ -865,7 +868,7 @@ test("reaches the deployed fix when an older update is already waiting before de
     );
     expect(initial.modules).toContain(oldModule);
     expect(initial.waiting?.state).toBe("installed");
-    await cp(candidateRoot as string, webRoot, { recursive: true });
+    await replaceServedRoot(candidateRoot as string, webRoot);
     const blank = await context.newPage();
     await blank.bringToFront();
     await page.bringToFront();
@@ -929,7 +932,7 @@ test("reaches the deployed fix when an older update is already waiting before de
     });
   } finally {
     await context.setOffline(false);
-    await cp(candidateRoot as string, webRoot, { recursive: true });
+    await replaceServedRoot(candidateRoot as string, webRoot);
   }
 });
 
@@ -949,7 +952,7 @@ for (const failedDraft of [false, true]) {
       "old application's last local edit\n日本語の全文\nlast line survives\n";
     await writeFile(resolve("data/e2e-vault", path), "baseline\n");
     try {
-      await cp(oldRoot as string, webRoot, { recursive: true });
+      await replaceServedRoot(oldRoot as string, webRoot);
       await page.goto("/");
       await page.waitForFunction(() =>
         Boolean(navigator.serviceWorker.controller),
@@ -966,7 +969,7 @@ for (const failedDraft of [false, true]) {
         await expect(
           page.getByText("ローカル保留", { exact: true }),
         ).toBeVisible();
-      await cp(candidateRoot as string, webRoot, { recursive: true });
+      await replaceServedRoot(candidateRoot as string, webRoot);
       await context.route("**/api/v1/**", (route) => route.abort());
       await context.setOffline(false);
       await waitForUpdate(page);
@@ -1017,7 +1020,7 @@ for (const failedDraft of [false, true]) {
           closedToUsableMs: Date.now() - closedAt,
         }),
       );
-      await writeFile(
+      await replaceServedFile(
         resolve(webRoot, "sw.js"),
         `${await readFile(resolve(candidateRoot as string, "sw.js"), "utf8")}\n// prove fixed UI ${crypto.randomUUID()}\n`,
       );
@@ -1041,7 +1044,7 @@ for (const failedDraft of [false, true]) {
         .toBe(content);
     } finally {
       await context.setOffline(false);
-      await cp(candidateRoot as string, webRoot, { recursive: true });
+      await replaceServedRoot(candidateRoot as string, webRoot);
     }
   });
 }

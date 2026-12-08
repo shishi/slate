@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import { TextWriter, Uint8ArrayReader, ZipReader } from "@zip.js/zip.js";
 import { expectRestoredEntry } from "./operation-refresh";
+import { findWorkerUpdate, replaceServedFile } from "./served-file";
 
 test("opens mobile sidebars only with interior header swipes and rotates the busy sync indicator", async ({
   page,
@@ -1276,7 +1277,7 @@ test("applies a real service worker update while edits cannot synchronize and pr
       });
       observer.observe(document, { childList: true, subtree: true });
     });
-    await writeFile(workerPath, legacyWorker);
+    await replaceServedFile(workerPath, legacyWorker);
     await page.goto("/");
     await page.waitForFunction(() =>
       Boolean(navigator.serviceWorker.controller),
@@ -1291,14 +1292,12 @@ test("applies a real service worker update while edits cannot synchronize and pr
     await page
       .getByRole("treeitem", { name: path, exact: true })
       .press("Enter");
-    await writeFile(shareTarget.path, updatedShareTarget);
-    await writeFile(
+    await replaceServedFile(shareTarget.path, updatedShareTarget);
+    await replaceServedFile(
       workerPath,
       `${updatedWorker}\n// E2E update ${crypto.randomUUID()}\n`,
     );
-    await page.evaluate(async () => {
-      await (await navigator.serviceWorker.ready).update();
-    });
+    await findWorkerUpdate(page);
     const banner = page.getByRole("status", { name: "アプリ更新" });
     const apply = banner.getByRole("button", { name: "更新を適用" });
     await expect(apply).toBeEnabled();
@@ -1375,8 +1374,8 @@ test("applies a real service worker update while edits cannot synchronize and pr
     }
   } finally {
     await context.setOffline(false);
-    await writeFile(workerPath, originalWorker);
-    await writeFile(shareTarget.path, shareTarget.content);
+    await replaceServedFile(workerPath, originalWorker);
+    await replaceServedFile(shareTarget.path, shareTarget.content);
   }
 });
 
