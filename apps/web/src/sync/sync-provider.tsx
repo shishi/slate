@@ -3037,9 +3037,16 @@ export function createOfflineApi(
           if (occupied.has(key)) throw new Error("vault_path_already_exists");
           occupied.add(key);
           const editable = replica.kind === "text" || replica.kind === "html";
+          // Only a queued upload's file is known to be stored as it is; any other
+          // file is read, so that the copy is still checked for text.
           const stored =
-            reuseStoredBytes && !metadata && !symlink && !editable
-              ? deviceCopySnapshot(
+            reuseStoredBytes &&
+            !metadata &&
+            !symlink &&
+            !editable &&
+            replica.uploadOperationId
+              ? await deviceCopySnapshot(
+                  database,
                   pending
                     .filter(
                       (operation) =>
@@ -3281,7 +3288,12 @@ export function createOfflineApi(
           : metadata
             ? new Uint8Array()
             : ((reuseStoredBytes
-                ? deviceCopySnapshot(dependency, moves, entry.path)
+                ? await deviceCopySnapshot(
+                    database,
+                    dependency,
+                    moves,
+                    entry.path,
+                  )
                 : undefined) ?? (await vault.read(entry.path)));
         if (!content) throw new Error("offline_file_unavailable");
         items.push({

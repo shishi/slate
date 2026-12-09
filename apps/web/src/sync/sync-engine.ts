@@ -11,7 +11,6 @@ import { hasMarkdownExtension } from "../../../../shared/markdown-path";
 import { mediaKind } from "../../../../shared/media-kind";
 import {
   decodeEditableText,
-  decodeTextToUtf8,
   encodeEditableText,
   type TextFormat,
 } from "../../../../shared/text-codec";
@@ -46,6 +45,7 @@ import {
   readByteSnapshot,
   readByteSnapshots,
   storeConflict,
+  uploadDeviceBytes,
   writeAtomically,
 } from "../storage/byte-snapshots";
 import { equalBytes } from "../storage/bytes";
@@ -573,20 +573,12 @@ function operationContentFiles(
     ? []
     : (operation.upload?.files
         ?.filter((file) => !file.entryType || file.entryType === "file")
-        .map((file) => ({
-          ...file,
-          content: file.textFormat
-            ? decodeTextToUtf8(file.content, file.textFormat.encoding).bytes
-            : file.content,
-        })) ?? [
+        .map((file) => ({ ...file, content: uploadDeviceBytes(file) })) ?? [
         {
           path: operation.path,
-          content: operation.upload?.textFormat
-            ? decodeTextToUtf8(
-                operation.upload.content,
-                operation.upload.textFormat.encoding,
-              ).bytes
-            : (operation.upload?.content ?? encoder.encode(content)),
+          content: operation.upload
+            ? uploadDeviceBytes(operation.upload)
+            : encoder.encode(content),
         },
       ]);
 }

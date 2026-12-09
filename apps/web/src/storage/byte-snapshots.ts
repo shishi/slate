@@ -1,4 +1,8 @@
 import type { IDBPObjectStore, IDBPTransaction, StoreNames } from "idb";
+import {
+  decodeTextToUtf8,
+  type TextFormat,
+} from "../../../../shared/text-codec";
 import { operationId } from "../ui/browser-crypto";
 import type {
   ConflictRecord,
@@ -203,40 +207,85 @@ export function mapMoveIntentBytes<From, To>(
   };
 }
 
-/**
- * The snapshot holding the device copy at `path` byte for byte, when `latest`, the
- * newest pending write there, wrote that copy from it unconverted and no offline
- * move has since put other bytes at the path. A record that follows `latest` can
- * reuse it instead of reading and storing the same bytes again.
- */
-export function deviceCopySnapshot(
-  latest: LocalPendingOperationRecord | undefined,
-  moveIntents: readonly MoveIntentRecord[],
+/** The bytes the device keeps for an uploaded file: text as UTF-8 without a BOM, anything else as uploaded. */
+export function uploadDeviceBytes(file: {
+  content: Uint8Array;
+  textFormat?: TextFormat;
+}): Uint8Array {
+  return file.textFormat
+    ? decodeTextToUtf8(file.content, file.textFormat.encoding).bytes
+    : file.content;
+}
+
+/** The snapshot `move` wrote to the device at `path`, while the move's entries still say what it wrote. */
+function movedSnapshot(
+  move: MoveIntentRecord,
   path: string,
 ): ByteSnapshotRef | undefined {
-  const upload = latest?.upload;
-  if (
-    !upload ||
-    upload.request ||
-    latest.createDirectory ||
-    moveIntents.some((intent) =>
-      intent.offline?.entries.some(
-        (entry) =>
-          entry.replica.path === path || entry.destinationPath === path,
-      ),
-    )
-  )
+  const offline = move.offline;
+  // A confirmed write the move waited for replaces entry bytes before the device copy follows.
+  if (!offline?.applied || offline.completedDependencies?.length)
     return undefined;
+  const entry = offline.entries.find((entry) => entry.destinationPath === path);
+  return entry?.rewrittenContent === undefined ? entry?.content : undefined;
+}
+
+/** The snapshot the upload `write` put on the device at `path` without converting it. */
+async function uploadedSnapshot(
+  database: SlateDatabase,
+  write: LocalPendingOperationRecord,
+  path: string,
+): Promise<ByteSnapshotRef | undefined> {
+  const upload = write.upload;
+  if (!upload || upload.request || write.createDirectory) return undefined;
   // Mirrors what enqueue writes: each listed file, or else the upload itself.
   const file = upload.files
     ? upload.files.find(
         (file) =>
           file.path === path && (!file.entryType || file.entryType === "file"),
       )
-    : latest.path === path
+    : write.path === path
       ? upload
       : undefined;
-  return file && !file.textFormat ? file.content : undefined;
+  if (!file?.textFormat) return file?.content;
+  // The device holds text as UTF-8 without a BOM; only bytes already in that form are kept as they are.
+  if (file.textFormat.encoding !== "utf-8" || file.textFormat.bom)
+    return undefined;
+  const bytes = await readByteSnapshot(database, file.content);
+  return bytes && uploadDeviceBytes({ ...file, content: bytes }) === bytes
+    ? file.content
+    : undefined;
+}
+
+/**
+ * The snapshot that holds the device copy at `path` byte for byte, so a record
+ * that needs those bytes can refer to it instead of reading and storing them again.
+ * The copy comes from the newer of `latest`, the newest pending write at the path,
+ * and the newest offline move that names the path. It has a snapshot when that is
+ * an upload stored unconverted, or a move that carried the bytes unchanged.
+ */
+export async function deviceCopySnapshot(
+  database: SlateDatabase,
+  latest: LocalPendingOperationRecord | undefined,
+  moveIntents: readonly MoveIntentRecord[],
+  path: string,
+): Promise<ByteSnapshotRef | undefined> {
+  const move = moveIntents
+    .filter((intent) =>
+      intent.offline?.entries.some(
+        (entry) =>
+          entry.replica.path === path || entry.destinationPath === path,
+      ),
+    )
+    .sort((left, right) => left.createdAt - right.createdAt)
+    .at(-1);
+  if (!move) return latest && uploadedSnapshot(database, latest, path);
+  if (!latest || latest.createdAt < move.createdAt)
+    return movedSnapshot(move, path);
+  // Equal timestamps do not say which of the two wrote the copy last.
+  return latest.createdAt > move.createdAt
+    ? uploadedSnapshot(database, latest, path)
+    : undefined;
 }
 
 function refsOf(

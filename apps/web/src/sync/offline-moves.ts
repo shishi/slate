@@ -345,11 +345,12 @@ export class OfflineMoves {
         continue;
       const content =
         replica.entryType === "file"
-          ? (deviceCopySnapshot(
+          ? ((await deviceCopySnapshot(
+              this.database,
               latestWrites.get(replica.path),
               intents,
               replica.path,
-            ) ?? (await this.vault.read(replica.path)))
+            )) ?? (await this.vault.read(replica.path)))
           : undefined;
       if (
         (!replica.synced && !dependentPath(replica.path)) ||
