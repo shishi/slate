@@ -1,5 +1,6 @@
 import { matchesSearchPath } from "../../../../shared/vault-search";
 import type { BrowserApi } from "../app";
+import { FOREGROUND_REQUEST_TIMEOUT_MS } from "./foreground-budget";
 import {
   getApiV1Files,
   getApiV1PropertyTypes,
@@ -119,7 +120,7 @@ export const networkFetch: typeof globalThis.fetch = async (input, init) => {
 
 async function foregroundRequest<T>(
   read: (options: RequestInit) => Promise<T>,
-  timeoutMs = 1_500,
+  timeoutMs = FOREGROUND_REQUEST_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<T> {
   if (typeof navigator !== "undefined" && navigator.onLine === false)
@@ -296,7 +297,7 @@ export const browserApi: BrowserApi = {
       : foregroundRequest(
           async (options) =>
             unwrap(await getApiV1Tree(options, networkFetch), 200),
-          1_500,
+          FOREGROUND_REQUEST_TIMEOUT_MS,
           signal,
         ),
   readFile: async (path, priority, signal) =>
@@ -319,7 +320,7 @@ export const browserApi: BrowserApi = {
               ),
               200,
             ),
-          1_500,
+          FOREGROUND_REQUEST_TIMEOUT_MS,
           signal,
         ),
   listRevisions: async (path) =>
@@ -423,7 +424,7 @@ export const browserApi: BrowserApi = {
           await postApiV1OperationsMove(request, options, networkFetch),
           200,
         ),
-      1_500,
+      FOREGROUND_REQUEST_TIMEOUT_MS,
       signal,
     ),
   previewMove: async (request) =>
@@ -442,7 +443,7 @@ export const browserApi: BrowserApi = {
           await postApiV1OperationsMoveBatch(request, options, networkFetch),
           200,
         ),
-      1_500,
+      FOREGROUND_REQUEST_TIMEOUT_MS,
       signal,
     ),
   previewMoveEntries: async (request) =>
@@ -533,7 +534,7 @@ export const browserApi: BrowserApi = {
           await postApiV1OperationsUndo(request, options, networkFetch),
           200,
         ),
-      1_500,
+      FOREGROUND_REQUEST_TIMEOUT_MS,
       signal,
     ),
 };

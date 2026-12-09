@@ -119,6 +119,7 @@ test.each(
       respondWith: (response: Promise<Response>) => void;
     }) => void;
     runInNewContext(worker, {
+      ...workerGlobals(),
       indexedDB,
       URL,
       Request,
@@ -201,12 +202,20 @@ test("sends API requests other than content reads straight to the network", asyn
   ]);
 });
 
-async function serveOffline(path: string): Promise<Response> {
+function workerGlobals() {
+  return { AbortController, AbortSignal, clearTimeout, setTimeout };
+}
+
+function dispatchContent(
+  request: Request,
+  overrides: Record<string, unknown> = {},
+) {
   let handleFetch!: (event: {
     request: Request;
     respondWith: (response: Promise<Response>) => void;
   }) => void;
   runInNewContext(worker, {
+    ...workerGlobals(),
     indexedDB,
     URL,
     Request,
@@ -218,6 +227,7 @@ async function serveOffline(path: string): Promise<Response> {
     fetch: async () => {
       throw new TypeError("server stopped");
     },
+    ...overrides,
     self: {
       location: { origin: "http://slate.test" },
       addEventListener: (type: string, listener: typeof handleFetch) => {
@@ -225,15 +235,191 @@ async function serveOffline(path: string): Promise<Response> {
       },
     },
   });
-  let response!: Promise<Response>;
+  let response: Promise<Response> | undefined;
   handleFetch({
-    request: new Request(`http://slate.test/api/v1/content?path=${path}`),
+    request,
     respondWith: (result) => {
       response = result;
     },
   });
   return response;
 }
+
+function serveOffline(path: string): Promise<Response> {
+  const response = dispatchContent(
+    new Request(`http://slate.test/api/v1/content?path=${path}`),
+  );
+  if (!response) throw new Error("content request was not handled");
+  return response;
+}
+
+test.each([
+  "cached range",
+  "range only on server",
+  "range unavailable on both",
+  "server only file",
+  "late server headers",
+  "cancel",
+] as const)(
+  "reads content with unresponsive server headers (%s)",
+  async (scenario) => {
+    const path = "sample.bin";
+    const database = await openSlateDatabase("slate");
+    await database.put("replica", {
+      path,
+      entryType: "file",
+      kind: "binary",
+      revision: "cached",
+      size: 4,
+      synced: true,
+      onlineOnly: scenario === "server only file",
+      lastAccessed: 1,
+    });
+    database.close();
+    const network = Promise.withResolvers<Response>();
+    const localFile = Promise.withResolvers<Blob>();
+    const getFile = vi.fn(() => localFile.promise);
+    const readDatabase = vi.spyOn(indexedDB, "databases");
+    const closeDatabase = vi.spyOn(IDBDatabase.prototype, "close");
+    const caller = new AbortController();
+    let networkSignal: AbortSignal | undefined;
+    const pastCachedEnd =
+      scenario === "range only on server" ||
+      scenario === "range unavailable on both";
+    const request = new Request(
+      "http://slate.test/api/v1/content?path=sample.bin",
+      {
+        signal: caller.signal,
+        headers: { Range: pastCachedEnd ? "bytes=4-5" : "bytes=1-2" },
+      },
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const result = dispatchContent(request, {
+        fetch: (request: Request, options?: RequestInit) => {
+          networkSignal = options?.signal ?? request.signal;
+          networkSignal.addEventListener(
+            "abort",
+            () => network.reject(networkSignal?.reason),
+            { once: true },
+          );
+          return network.promise;
+        },
+        navigator: {
+          storage: {
+            getDirectory: async () => ({
+              getFileHandle: async () => ({ getFile }),
+            }),
+          },
+        },
+      });
+      if (!result) throw new Error("content request was not handled");
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(readDatabase).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(readDatabase).toHaveBeenCalledOnce();
+      vi.useRealTimers();
+      if (scenario === "server only file") {
+        await vi.waitFor(() => expect(closeDatabase).toHaveBeenCalledOnce());
+        const response = new Response("server bytes");
+        network.resolve(response);
+        expect(await result).toBe(response);
+        expect(getFile).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() => expect(getFile).toHaveBeenCalledOnce());
+        if (pastCachedEnd) {
+          localFile.resolve(new Blob(["abcd"]));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          const available = scenario === "range only on server";
+          network.resolve(
+            available
+              ? new Response("ef", {
+                  status: 206,
+                  headers: { "Content-Range": "bytes 4-5/6" },
+                })
+              : new Response(null, { status: 404 }),
+          );
+          const response = await result;
+          expect(response.status).toBe(available ? 206 : 416);
+          expect(response.headers.get("Content-Range")).toBe(
+            available ? "bytes 4-5/6" : "bytes */4",
+          );
+          expect(await response.text()).toBe(available ? "ef" : "");
+          expect(networkSignal?.aborted).toBe(false);
+        } else if (scenario === "cancel") {
+          caller.abort();
+          await expect(result).rejects.toMatchObject({ name: "AbortError" });
+        } else if (scenario === "late server headers") {
+          const response = new Response(new ReadableStream({ start() {} }));
+          network.resolve(response);
+          expect(await result).toBe(response);
+          localFile.resolve(new Blob(["abcd"]));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          expect(networkSignal?.aborted).toBe(false);
+          await response.body?.cancel();
+        } else {
+          localFile.resolve(new Blob(["abcd"]));
+          const response = await result;
+          expect(response.status).toBe(206);
+          expect(await response.text()).toBe("bc");
+          expect(networkSignal?.aborted).toBe(true);
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+      readDatabase.mockRestore();
+      closeDatabase.mockRestore();
+      localFile.resolve(new Blob(["abcd"]));
+      network.resolve(new Response("server bytes"));
+    }
+  },
+);
+
+test.each(["no-cors", "cors", "same-origin"] as const)(
+  "forwards %s byte requests to the same-origin content route",
+  async (mode) => {
+    const url = "http://slate.test/api/v1/content?path=recording.webm";
+    const incoming = new Request(url, {
+      mode,
+      headers: { Range: "bytes=4-5" },
+    });
+    let outgoing: Request | undefined;
+    const response = await dispatchContent(incoming, {
+      fetch: async (input: Request, init?: RequestInit) => {
+        outgoing = new Request(input, init);
+        return new Response("ef", {
+          status: 206,
+          headers: { "Content-Range": "bytes 4-5/6" },
+        });
+      },
+    });
+    expect(outgoing?.mode).toBe("same-origin");
+    expect(outgoing?.url).toBe(url);
+    expect(outgoing?.headers.get("Range")).toBe("bytes=4-5");
+    expect(response?.status).toBe(206);
+    expect(await response?.text()).toBe("ef");
+  },
+);
+
+test("returns online headers without touching storage or waiting for the body", async () => {
+  const response = new Response(new ReadableStream({ start() {} }));
+  const before = vi.spyOn(indexedDB, "databases");
+  try {
+    const url = "http://slate.test/api/v1/content?path=sample.bin";
+    expect(
+      await dispatchContent(new Request(url), { fetch: async () => response }),
+    ).toBe(response);
+    expect(
+      dispatchContent(
+        new Request(url, { headers: { "X-Slate-Server-Content": "true" } }),
+      ),
+    ).toBeUndefined();
+    expect(before).not.toHaveBeenCalled();
+  } finally {
+    before.mockRestore();
+    await response.body?.cancel();
+  }
+});
 
 test.each(["stored once by reference", "inline from an earlier version"])(
   "serves a pending upload %s while the server is stopped",

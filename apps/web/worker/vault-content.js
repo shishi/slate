@@ -1,3 +1,4 @@
+import { FOREGROUND_REQUEST_TIMEOUT_MS } from "../src/api/foreground-budget";
 import { localFileView } from "../src/storage/local-file-view";
 
 function idbResult(request) {
@@ -14,7 +15,8 @@ async function existingDatabase(name) {
   return idbResult(indexedDB.open(name));
 }
 
-async function cachedVaultContent(path, request) {
+async function cachedVaultContent(path, request, signal) {
+  signal.throwIfAborted();
   const segments = path.split("/");
   if (
     path.includes("\\") ||
@@ -59,6 +61,7 @@ async function cachedVaultContent(path, request) {
         idbResult(transaction.objectStore("conflicts").getAll()),
         idbResult(transaction.objectStore("drafts").get(path)),
       ]);
+    signal.throwIfAborted();
     const view = localFileView(operations, moves, conflicts).at(path, draft);
     const original = view.original;
     replica = original?.replica ?? storedReplica;
@@ -92,6 +95,7 @@ async function cachedVaultContent(path, request) {
     !["binary", "text", "html"].includes(replica.kind)
   )
     return null;
+  signal.throwIfAborted();
   if (!bytes) {
     if (typeof navigator.storage?.getDirectory === "function") {
       let directory = await navigator.storage.getDirectory();
@@ -99,6 +103,7 @@ async function cachedVaultContent(path, request) {
         directory = await directory.getDirectoryHandle(segment);
       const handle = await directory.getFileHandle(segments.at(-1));
       const file = await handle.getFile();
+      signal.throwIfAborted();
       bytes = new Uint8Array(await file.arrayBuffer());
     } else {
       const fallback = await existingDatabase("slate-local-vault");
@@ -193,6 +198,73 @@ async function cachedVaultContent(path, request) {
   });
 }
 
+async function readDeviceResponse(path, request, signal) {
+  const read = () => cachedVaultContent(path, request, signal);
+  return navigator.locks
+    ? navigator.locks.request(
+        "slate-local-data-session",
+        { mode: "shared", signal },
+        () =>
+          navigator.locks.request("slate-browser-mutation", { signal }, read),
+      )
+    : read();
+}
+
+function requireContent(response) {
+  if (!response?.ok) throw new Error("content_unavailable");
+  return response;
+}
+
+async function serveVaultContent(request, path) {
+  request.signal.throwIfAborted();
+  const network = new AbortController();
+  const server = fetch(request, {
+    // Adding a signal to a no-cors request would strip the browser’s Range header.
+    mode: "same-origin",
+    signal: AbortSignal.any([request.signal, network.signal]),
+  }).then(requireContent);
+
+  let timer;
+  try {
+    const early = await Promise.race([
+      server.catch(() => undefined),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, FOREGROUND_REQUEST_TIMEOUT_MS);
+      }),
+    ]);
+    if (early) return early;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  request.signal.throwIfAborted();
+  const device = new AbortController();
+  const signal = AbortSignal.any([request.signal, device.signal]);
+  const aborted = new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), {
+      once: true,
+    });
+  });
+  const local = readDeviceResponse(path, request, signal).catch(() => null);
+  try {
+    const available = Promise.any([
+      server.then((response) => ({ response, local: false })),
+      local.then(requireContent).then((response) => ({
+        response,
+        local: true,
+      })),
+    ]);
+    const first = await Promise.race([available, aborted]);
+    if (first.local) network.abort();
+    return first.response;
+  } catch {
+    request.signal.throwIfAborted();
+    return (await local) ?? new Response(null, { status: 503 });
+  } finally {
+    device.abort();
+  }
+}
+
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (
@@ -203,29 +275,7 @@ self.addEventListener("fetch", (event) => {
   )
     return;
   event.respondWith(
-    (async () => {
-      try {
-        const response = await fetch(event.request);
-        if (response.ok) return response;
-      } catch {
-        // Local bytes also serve documents that have not reached the server yet.
-      }
-      const read = () =>
-        cachedVaultContent(url.searchParams.get("path") ?? "", event.request);
-      try {
-        const response = navigator.locks
-          ? await navigator.locks.request(
-              "slate-local-data-session",
-              { mode: "shared" },
-              () => navigator.locks.request("slate-browser-mutation", read),
-            )
-          : await read();
-        if (response) return response;
-      } catch {
-        // Missing, erased, evicted, or unavailable local bytes remain unavailable.
-      }
-      return new Response(null, { status: 503 });
-    })(),
+    serveVaultContent(event.request, url.searchParams.get("path") ?? ""),
   );
 });
 

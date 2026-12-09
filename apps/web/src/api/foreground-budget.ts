@@ -1,0 +1,1 @@
+export const FOREGROUND_REQUEST_TIMEOUT_MS = 1_500;
