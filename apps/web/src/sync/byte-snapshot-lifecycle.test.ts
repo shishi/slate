@@ -507,3 +507,32 @@ test("reports a save error on start when a queued upload's bytes cannot be read"
 
   expect(engine.state).toMatchObject({ status: "save_error", pendingCount: 1 });
 });
+
+test("sends nothing when sync stops while a queued upload's bytes are read", async () => {
+  database = await openSlateDatabase(databaseName);
+  await putPendingOperation(
+    database,
+    offlineUpload("stopping", new Uint8Array([1, 2, 3])),
+  );
+  const sent: string[] = [];
+  const engine = engineFor(new MemoryVault(), async (sending) => {
+    sent.push(sending.operationId);
+    return { status: "saved", revision: "server-1" };
+  });
+  let stopping: Promise<void> | undefined;
+  const get = IDBObjectStore.prototype.get;
+  vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (
+    this: IDBObjectStore,
+    ...args: Parameters<IDBObjectStore["get"]>
+  ) {
+    if (this.name === "byteSnapshots") stopping ??= engine.stop();
+    return get.apply(this, args);
+  });
+
+  await engine.synchronize();
+  await stopping;
+
+  expect(stopping).toBeDefined();
+  expect(sent).toEqual([]);
+  expect(await database.count("pendingOperations")).toBe(1);
+});

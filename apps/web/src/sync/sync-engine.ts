@@ -2203,6 +2203,7 @@ export class SyncEngine {
   }
 
   async #synchronizeOnce(): Promise<void> {
+    const signal = this.#synchronizationController.signal;
     try {
       await this.#offlineMoveReconciler?.(false);
     } catch (error) {
@@ -2404,6 +2405,8 @@ export class SyncEngine {
       try {
         const hydration = await this.#hydrateStored(currentOperation);
         if (!hydration) continue;
+        // Stopping cancels requests already sent; one started after it would still go out.
+        if (signal.aborted) return;
         ({ operation: sending, bytes: sentBytes } = hydration);
         result = await this.#transport.save(
           sending.serverRequest
