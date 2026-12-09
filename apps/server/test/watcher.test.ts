@@ -416,6 +416,72 @@ describe("Vault watcher", () => {
     }
   });
 
+  test("leaves a file that changes while it is read to the change that follows, without reporting an error", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-watcher-changing-"));
+    const vaultRoot = join(root, "vault");
+    const stateRoot = join(root, "state");
+    await mkdir(vaultRoot);
+    await mkdir(stateRoot);
+    const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
+    const { revisionStore } = new ChangeCoordinator({
+      vaultRoot,
+      stateRoot,
+      ledger,
+    });
+    const path = join(vaultRoot, "note.md");
+    const capture = revisionStore.captureStream.bind(revisionStore);
+    let writeWhileReading = true;
+    revisionStore.captureStream = async (revision, stream) => {
+      if (!writeWhileReading) return capture(revision, stream);
+      writeWhileReading = false;
+      const reader = stream.getReader();
+      await reader.read();
+      await writeFile(path, "settled content");
+      while (!(await reader.read()).done);
+    };
+    let enqueueChange: ((absolute: string) => void) | undefined;
+    const backend = {
+      on: (event: string, listener: (absolute: string) => void) => {
+        if (event === "change") enqueueChange = listener;
+        return backend;
+      },
+      once: (event: string, listener: () => void) => {
+        if (event === "ready") queueMicrotask(listener);
+        return backend;
+      },
+      close: async () => {},
+    };
+    const errors: unknown[] = [];
+    const watcher = await startVaultWatcher({
+      vaultRoot,
+      ledger,
+      revisionStore,
+      watchFactory: () => backend,
+      onError: (error: unknown) => errors.push(error),
+    } as unknown as VaultWatcherOptions);
+    try {
+      await writeFile(path, "first");
+      enqueueChange?.(path);
+      // The write made during the read notifies again.
+      enqueueChange?.(path);
+      const settled = createHash("sha256")
+        .update("settled content")
+        .digest("hex");
+      const deadline = Date.now() + 5_000;
+      while (
+        ledger.latestRevision("note.md")?.revision !== settled &&
+        Date.now() < deadline
+      )
+        await Bun.sleep(10);
+      expect(ledger.latestRevision("note.md")?.revision).toBe(settled);
+      expect(errors).toEqual([]);
+    } finally {
+      await watcher.close();
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("reconciles missed changes without notifications, deduplicates known revisions, and stops on close", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-watcher-scan-"));
     const vaultRoot = join(root, "vault");
@@ -576,6 +642,44 @@ describe("Vault watcher", () => {
       }
     },
   );
+
+  test("starts with an unreadable file and reports it once, from reading it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-watcher-unreadable-"));
+    const vaultRoot = join(root, "vault");
+    await mkdir(vaultRoot);
+    const unreadable = join(vaultRoot, "a-unreadable.md");
+    await writeFile(unreadable, "unreadable\n");
+    await chmod(unreadable, 0);
+    const ledger = Ledger.open(join(root, "ledger.sqlite"));
+    const errors: unknown[] = [];
+    let watcher: VaultWatcher | undefined;
+    try {
+      watcher = await startVaultWatcher({
+        vaultRoot,
+        ledger,
+        revisionStore: new RevisionStore(join(root, "state")),
+        onError: (error) => errors.push(error),
+        // A loaded host can deliver the watch's own errors before it is ready.
+        watchFactory: (path, options) => {
+          const backend: FSWatcher = watch(path, options);
+          const once = backend.once.bind(backend);
+          backend.once = ((event: string, listener: () => void) =>
+            event === "ready"
+              ? once("ready", () => setTimeout(listener, 200))
+              : once(event, listener)) as FSWatcher["once"];
+          return backend;
+        },
+      });
+      expect(errors).toEqual([
+        expect.objectContaining({ code: "EACCES", syscall: "open" }),
+      ]);
+    } finally {
+      await watcher?.close().catch(() => {});
+      await chmod(unreadable, 0o600);
+      ledger.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   test("closes an allocated watcher when readiness fails", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-watcher-ready-"));

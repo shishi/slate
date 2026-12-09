@@ -6,6 +6,7 @@ import type { Ledger, RevisionRecord } from "../storage/ledger";
 import type { RevisionStore } from "../storage/revision-store";
 import {
   isExcludedVaultEntry as isExcluded,
+  isFileChangedDuringRead,
   type VaultReadAccess,
   VaultReader,
 } from "../vault/vault-reader";
@@ -186,7 +187,8 @@ export class VaultWatcher {
         this.options.readAccess,
       ).openContent(path);
     } catch (error) {
-      if (error instanceof VaultError) return;
+      // A file written during the read is recorded after the change its write reports.
+      if (error instanceof VaultError || isFileChangedDuringRead(error)) return;
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return;
       if (code === "EACCES" || code === "EPERM") {
@@ -235,6 +237,9 @@ export class VaultWatcher {
       );
       if (record && (!initial || latest))
         await this.options.onRevision?.(record);
+    } catch (error) {
+      if (isFileChangedDuringRead(error)) return;
+      throw error;
     } finally {
       await content.close();
     }
@@ -255,6 +260,9 @@ export async function startVaultWatcher(
     binaryInterval: 1_000,
     ignoreInitial: true,
     followSymlinks: false,
+    // Reconciliation reads every file and reports one it cannot read. The
+    // watch's own report could arrive before it is ready and stop startup.
+    ignorePermissionErrors: true,
     ignored: (candidate) => ignored(vaultRoot, candidate),
     awaitWriteFinish: {
       stabilityThreshold: 100,

@@ -158,6 +158,11 @@ async function readBytesForHandle(
   return bytes;
 }
 
+/** The file changed while it was read; reading it again sees the newer content. */
+export function isFileChangedDuringRead(error: unknown): boolean {
+  return error instanceof Error && error.message === "file_changed_during_read";
+}
+
 async function assertFileUnchanged(
   handle: FileHandle,
   before: Stats,

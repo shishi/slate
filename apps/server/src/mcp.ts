@@ -27,6 +27,7 @@ import { validateVaultPath } from "./domain/path-policy";
 import type { Ledger } from "./storage/ledger";
 import {
   isExcludedVaultEntry,
+  isFileChangedDuringRead,
   MAX_READ_BYTES,
   mediaTypeFor,
   type VaultReader,
@@ -124,10 +125,7 @@ export function registerMcpRoutes(
         contentBase64: Buffer.from(bytes).toString("base64"),
       };
     } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === "file_changed_during_read"
-      )
+      if (isFileChangedDuringRead(error))
         return reader.read(path, MAX_READ_BYTES);
       throw error;
     } finally {
