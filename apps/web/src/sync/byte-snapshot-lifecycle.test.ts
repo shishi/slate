@@ -1038,6 +1038,7 @@ function offlineDevice() {
   vi.stubGlobal("navigator", { onLine: false });
   const server = new Map<string, Uint8Array>();
   const sent: HydratedPendingOperation[] = [];
+  const deliveries: string[] = [];
   /** What the server answers for an operation instead of accepting it. */
   const answers = new Map<string, SaveResult>();
   const network = { online: false };
@@ -1064,6 +1065,7 @@ function offlineDevice() {
         const answer = answers.get(operation.operationId);
         if (answer) return answer;
         sent.push(operation);
+        deliveries.push(operation.operationId);
         if (operation.serverRequest) throw new Error("unexpected request");
         if (operation.trash) {
           for (const item of operation.trash.items) server.delete(item.path);
@@ -1100,6 +1102,7 @@ function offlineDevice() {
     },
     moveEntry: async (request: Parameters<BrowserApi["moveEntry"]>[0]) => {
       if (!network.online) throw unreachable();
+      deliveries.push(request.operationId);
       const bytes = server.get(request.sourcePath);
       if (bytes) server.set(request.destinationPath, bytes);
       server.delete(request.sourcePath);
@@ -1124,7 +1127,17 @@ function offlineDevice() {
     network.online = true;
     await engine.synchronize();
   };
-  return { api, engine, vault, server, sent, answers, network, reconnect };
+  return {
+    api,
+    engine,
+    vault,
+    server,
+    sent,
+    deliveries,
+    answers,
+    network,
+    reconnect,
+  };
 }
 
 /** The bytes each sent operation carried, file by file. */
@@ -2099,6 +2112,85 @@ test("uses the current device bytes when another file in a moved folder was conf
 
   expect(await queuedTrashFiles("trash")).toEqual({ "g/b.bin": [7, 8, 9, 0] });
 });
+
+test("replays an in-flight move from a previous version before delivering its unsent queue", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const device = offlineDevice();
+  const other = new Uint8Array([1, 2, 3]);
+  device.server.set("other.bin", other);
+  device.network.online = true;
+  await device.engine.initialize();
+  device.network.online = false;
+  await uploadPhoto(device.api);
+  await renameOffline(device.api, "other.bin", "renamed.bin");
+  const id = "move:other.bin:renamed.bin";
+  const move = await database.get("moveIntents", id);
+  if (!move) throw new Error("move not queued");
+  await database.put("moveIntents", {
+    ...move,
+    confirmationId: "server-move",
+    status: "moving",
+  });
+
+  await device.reconnect();
+
+  expect(device.deliveries).toEqual([id, "upload"]);
+  expect(device.server.get("renamed.bin")).toEqual(other);
+  expect(device.server.get("photo.bin")).toEqual(photo);
+  expect(device.engine.state.status).toBe("synced");
+});
+
+test.each(["current", "legacy"])(
+  "delivers interleaved uploads and moves in one connection with a %s queue",
+  async (version) => {
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    const expected = [];
+    for (const path of ["a", "b", "c", "d", "e", "f"]) {
+      await device.api.uploadFiles?.({
+        ...audit,
+        operationId: path,
+        parentPath: "",
+        files: [new File([path], path)],
+      });
+      await renameOffline(device.api, path, `${path}.bin`);
+      expected.push(path, `move:${path}:${path}.bin`);
+    }
+    if (version === "legacy") await storeWithoutWriteOrder();
+
+    await device.reconnect();
+
+    expect(device.deliveries).toEqual(expected);
+    expect(device.engine.state.status).toBe("synced");
+  },
+);
+
+test.each(["current", "legacy"])(
+  "sends an upload before reusing its path across two moves with a %s queue",
+  async (version) => {
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    const other = new Uint8Array([1, 2, 3]);
+    device.server.set("other.bin", other);
+    device.network.online = true;
+    await device.engine.initialize();
+    device.network.online = false;
+
+    await uploadPhoto(device.api);
+    await movePhoto(device.api);
+    await renameOffline(device.api, "other.bin", "photo.bin");
+    if (version === "legacy") await storeWithoutWriteOrder();
+
+    await device.reconnect();
+
+    expect(device.server.get("photo.bin")).toEqual(other);
+    expect(device.server.get("moved.bin")).toEqual(photo);
+    expect(device.engine.state.status).toBe("synced");
+  },
+);
 
 test("stores a file once when it is moved offline and records stored without a write order hold the bytes on the device", async () => {
   database = await openSlateDatabase(databaseName);

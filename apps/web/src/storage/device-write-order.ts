@@ -63,6 +63,35 @@ export function lastDeviceWrite<Write extends DeviceWrite>(
   return tied ? "unknown" : last;
 }
 
+export function compareMoveOrder(
+  left: MoveIntentRecord,
+  right: MoveIntentRecord,
+): number {
+  return (
+    (left.deviceWriteOrder ?? 0) - (right.deviceWriteOrder ?? 0) ||
+    left.createdAt - right.createdAt ||
+    left.operationId.localeCompare(right.operationId)
+  );
+}
+
+/** Older moves have no shared sequence number but recorded which local writes they observed. */
+export function writesBeforeMove(
+  pending: readonly PendingOperationRecord[],
+  move: MoveIntentRecord,
+): LocalPendingOperationRecord[] {
+  const dependencies = new Set(
+    move.offline?.dependencies?.map((entry) => entry.operationId),
+  );
+  return pending.filter(
+    (operation): operation is LocalPendingOperationRecord =>
+      !operation.serverRequest &&
+      !operation.upload?.request &&
+      (dependencies.has(operation.operationId) ||
+        (move.deviceWriteOrder !== undefined &&
+          (operation.deviceWriteOrder ?? 0) < move.deviceWriteOrder)),
+  );
+}
+
 type LocalWrite = LocalPendingOperationRecord | MoveIntentRecord;
 export type LastDeviceWrite = LocalWrite | "unknown" | undefined;
 

@@ -34,7 +34,11 @@ import {
   type ReplicaRecord,
   type SlateDatabase,
 } from "../storage/database";
-import { nextDeviceWriteOrder } from "../storage/device-write-order";
+import {
+  compareMoveOrder,
+  nextDeviceWriteOrder,
+  writesBeforeMove,
+} from "../storage/device-write-order";
 import type { LocalVault } from "../storage/local-vault";
 import { operationId, sha256Digest } from "../ui/browser-crypto";
 
@@ -493,7 +497,7 @@ export class OfflineMoves {
     const laterPaths = new Set(
       offline.applied
         ? (await this.database.getAll("moveIntents")).flatMap((later) =>
-            later.createdAt > intent.createdAt
+            compareMoveOrder(later, intent) > 0
               ? (later.offline?.entries.map((entry) => entry.replica.path) ??
                 [])
               : [],
@@ -566,34 +570,26 @@ export class OfflineMoves {
   async reconcile(localOnly = false): Promise<void> {
     await this.gate.runExclusive(async () => {
       const ordered = (await this.database.getAll("moveIntents")).sort(
-        (left, right) =>
-          left.createdAt - right.createdAt ||
-          left.operationId.localeCompare(right.operationId),
+        compareMoveOrder,
       );
+      const pending =
+        !localOnly && ordered.some((move) => move.offline)
+          ? await this.database.getAll("pendingOperations")
+          : [];
       for (const record of ordered) {
         let intent = await this.database.get("moveIntents", record.operationId);
-        if (!intent) continue;
-        if (!intent.offline) continue;
+        if (!intent?.offline) continue;
         const offline = intent.offline;
         await this.#apply(intent);
         this.observe(intent);
-        if (localOnly || intent.status === "conflict") continue;
+        if (localOnly) continue;
+        if (
+          intent.status === "conflict" ||
+          (intent.status === "queued" &&
+            writesBeforeMove(pending, intent).length)
+        )
+          break;
         if (offline.dependencies?.length && !offline.dependenciesReady) {
-          const pending = (
-            await this.database.getAll("pendingOperations")
-          ).filter(
-            (operation): operation is LocalPendingOperationRecord =>
-              !operation.upload?.request && !operation.serverRequest,
-          );
-          const moves = await this.database.getAll("moveIntents");
-          if (
-            offline.dependencies.some((dependency) =>
-              [...pending, ...moves].some(
-                (operation) => operation.operationId === dependency.operationId,
-              ),
-            )
-          )
-            continue;
           if (
             offline.dependencies.some(
               (dependency) =>
@@ -609,11 +605,11 @@ export class OfflineMoves {
             };
             await this.database.put("moveIntents", intent);
             this.observe(intent);
-            continue;
+            break;
           }
           if (!(await this.#prepareAfterDependencies(intent))) {
             this.observe(intent);
-            continue;
+            break;
           }
         }
         if (intent.status === "queued") {
@@ -656,7 +652,7 @@ export class OfflineMoves {
             };
             await this.database.put("moveIntents", intent);
             this.observe(intent);
-            continue;
+            break;
           }
         }
         let result: OperationResult;
@@ -692,7 +688,7 @@ export class OfflineMoves {
               status: "queued",
               confirmationId: undefined,
             });
-            continue;
+            break;
           }
           if (
             (!(error instanceof ApiError) || error.status >= 500) &&
@@ -707,11 +703,12 @@ export class OfflineMoves {
             status: "conflict",
           });
           this.observe({ ...intent, status: "conflict" });
+          break;
         }
       }
       const remaining = (await this.database.getAll("moveIntents"))
         .filter((intent) => intent.offline)
-        .sort((left, right) => left.createdAt - right.createdAt);
+        .sort(compareMoveOrder);
       const visible =
         remaining.find((intent) => intent.status === "conflict") ??
         remaining.at(-1);
@@ -791,7 +788,7 @@ export class OfflineMoves {
       ...pending.map((operation) => operation.path),
       ...drafts.map((draft) => draft.path),
       ...(await this.database.getAll("moveIntents")).flatMap((later) =>
-        later.createdAt > intent.createdAt
+        compareMoveOrder(later, intent) > 0
           ? (later.offline?.entries.map((entry) => entry.replica.path) ?? [])
           : [],
       ),
@@ -1034,7 +1031,7 @@ export class OfflineMoves {
           await this.vault.remove(entry.destinationPath);
       const remaining = (await this.database.getAll("moveIntents"))
         .filter((item) => item.offline?.applied)
-        .sort((left, right) => left.createdAt - right.createdAt);
+        .sort(compareMoveOrder);
       this.observe(remaining.at(-1));
       return true;
     });

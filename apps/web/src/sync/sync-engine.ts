@@ -66,11 +66,13 @@ import type {
 } from "../storage/database";
 import {
   advanceDeviceWriteOrder,
+  compareMoveOrder,
   indexDeviceWrites,
   type LastDeviceWrite,
   lastDeviceWrite,
   nextDeviceWriteOrder,
   orderByLocalBase,
+  writesBeforeMove,
 } from "../storage/device-write-order";
 import type { DraftSnapshot } from "../storage/draft-queue";
 import type { LocalVault } from "../storage/local-vault";
@@ -2421,7 +2423,9 @@ export class SyncEngine {
       while (canPass()) {
         this.#synchronizationRequested = false;
         passes += 1;
-        await this.#synchronizeOnce();
+        while (await this.#synchronizeBatch()) {
+          if (this.#stopped || this.#interrupting) return;
+        }
       }
       // Sent, resolved and retired records leave bytes nothing refers to.
       if (await this.#database.count("byteSnapshots"))
@@ -2592,7 +2596,8 @@ export class SyncEngine {
     });
   }
 
-  async #synchronizeOnce(): Promise<void> {
+  /** Returns true when a preceding write left the queue and its move can be reconsidered. */
+  async #synchronizeBatch(): Promise<true | void> {
     const signal = this.#synchronizationController.signal;
     try {
       await this.#offlineMoveReconciler?.(false, signal);
@@ -2612,52 +2617,34 @@ export class SyncEngine {
       });
       return;
     }
-    const moveIntents = await this.#database.getAll("moveIntents");
-    const allPending = pendingInOrder(
-      await this.#database.getAll("pendingOperations"),
-    );
-    const moveDependencyIds = new Set(
-      moveIntents.flatMap((intent) =>
-        intent.status === "queued"
-          ? (intent.offline?.dependencies
-              ?.filter(
-                (dependency) =>
-                  !intent.offline?.completedDependencies?.includes(
-                    dependency.operationId,
-                  ),
-              )
-              .map((dependency) => dependency.operationId) ?? [])
-          : [],
-      ),
-    );
+    const queue = this.#database.transaction([
+      "moveIntents",
+      "pendingOperations",
+    ]);
+    const [moveIntents, operations] = await Promise.all([
+      queue.objectStore("moveIntents").getAll(),
+      queue.objectStore("pendingOperations").getAll(),
+    ]);
     const unresolved = moveIntents.filter(
       (intent) => intent.status !== "completed",
     );
-    const moveRecoveryUnresolved = unresolved.some(
-      (intent) =>
-        !intent.offline ||
-        intent.status !== "queued" ||
-        !intent.offline.dependencies?.some((dependency) =>
-          [...allPending, ...moveIntents].some(
-            (operation) => operation.operationId === dependency.operationId,
-          ),
-        ),
-    );
-    if (moveRecoveryUnresolved) {
+    const firstMove = unresolved.sort(compareMoveOrder)[0];
+    const pending = firstMove
+      ? localWritesInOrder(writesBeforeMove(operations, firstMove))
+      : pendingInOrder(operations);
+    if (
+      firstMove &&
+      (unresolved.some((intent) => !intent.offline) ||
+        firstMove.status !== "queued" ||
+        !pending.length)
+    ) {
       this.#moveRecoveryBlocked = true;
       this.#update({
         status: "save_error",
-        pendingCount:
-          (await this.#database.count("pendingOperations")) +
-          (await this.#database.count("moveIntents")),
+        pendingCount: operations.length + unresolved.length,
       });
       return;
     }
-    const pending = unresolved.length
-      ? allPending.filter((operation) =>
-          moveDependencyIds.has(operation.operationId),
-        )
-      : allPending;
     if (pending.length === 0) {
       const conflicts = await this.#database.getAll("conflicts");
       this.#update({
@@ -3937,27 +3924,19 @@ export class SyncEngine {
         });
     }
 
-    if (unresolved.length) {
-      try {
-        await this.#offlineMoveReconciler?.(false, signal);
-      } catch (error) {
-        this.#update({
-          status: error instanceof NetworkError ? "offline" : "save_error",
-        });
-        return;
-      }
-      const remainingMoves = await this.#database.count("moveIntents");
-      if (remainingMoves) {
-        this.#update({
-          status: "save_error",
-          conflicts: await this.#database.getAll("conflicts"),
-          pendingCount:
-            (await this.#database.count("pendingOperations")) + remainingMoves,
-        });
-        return;
-      }
-      this.#synchronizationRequested =
-        (await this.#database.count("pendingOperations")) > 0;
+    if (firstMove) {
+      const remaining = new Set(
+        await this.#database.getAllKeys("pendingOperations"),
+      );
+      if (pending.some((operation) => !remaining.has(operation.operationId)))
+        return true;
+      this.#update({
+        status: "save_error",
+        conflicts: await this.#database.getAll("conflicts"),
+        pendingCount:
+          remaining.size + (await this.#database.count("moveIntents")),
+      });
+      return;
     }
     const conflicts = await this.#database.getAll("conflicts");
     const pendingCount = await this.#database.count("pendingOperations");

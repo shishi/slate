@@ -4460,17 +4460,7 @@ describe("createOfflineApi", () => {
                 "create:folder/empty",
                 ...(kind === "create" ? [`create:${textPath}`] : ["upload"]),
               ];
-        expect(calls).toEqual(
-          fileMove
-            ? [
-                "create:folder",
-                "upload",
-                "move",
-                "create:folder/empty",
-                `save:${destinationPath}`,
-              ]
-            : [...expected, "move", `save:${destinationPath}`],
-        );
+        expect(calls).toEqual([...expected, "move", `save:${destinationPath}`]);
         expect(await database.count("pendingOperations")).toBe(0);
         expect(await database.get("replica", destinationPath)).toMatchObject({
           textFormat: format,
