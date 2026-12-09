@@ -10,7 +10,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-test("answers a request on a connection left idle past ten seconds", async () => {
+test("tells each client to close its connection after the answer", async () => {
   const directory = await mkdtemp(join(tmpdir(), "slate-backend-proxy-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
   const backend = Bun.serve({
@@ -26,9 +26,8 @@ test("answers a request on a connection left idle past ten seconds", async () =>
   });
   cleanups.push(() => proxy.stop(true));
   let received = "";
-  let closed = false;
-  // Playwright's request client keeps idle connections with no time limit
-  // and sends its next request on one of them.
+  // Playwright's request client keeps a connection the answer does not ask
+  // it to close, and later sends on it even as the proxy closes it.
   const connection = await Bun.connect({
     hostname: "127.0.0.1",
     port: proxy.port as number,
@@ -36,20 +35,14 @@ test("answers a request on a connection left idle past ten seconds", async () =>
       data(_socket, data) {
         received += data.toString();
       },
-      close() {
-        closed = true;
-      },
     },
   });
   cleanups.push(() => connection.end());
-  const answers = () => received.split("HTTP/1.1 200 OK").length - 1;
-  const request = `GET /ok HTTP/1.1\r\nHost: 127.0.0.1:${proxy.port}\r\n\r\n`;
-  connection.write(request);
-  while (answers() < 1) await Bun.sleep(10);
+  connection.write(`GET /ok HTTP/1.1\r\nHost: 127.0.0.1:${proxy.port}\r\n\r\n`);
+  const deadline = Date.now() + 2_000;
+  while (!received.endsWith("ok") && Date.now() < deadline) await Bun.sleep(10);
 
-  await Bun.sleep(12_000);
-  connection.write(request);
-  while (answers() < 2 && !closed) await Bun.sleep(10);
-
-  expect({ closed, answers: answers() }).toEqual({ closed: false, answers: 2 });
-}, 20_000);
+  const head = received.split("\r\n\r\n")[0]?.toLowerCase() ?? "";
+  expect(head.split("\r\n")).toContain("connection: close");
+  expect(received.endsWith("\r\n\r\nok")).toBe(true);
+});
