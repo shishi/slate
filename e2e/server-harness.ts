@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { startBackendProxy } from "./backend-proxy";
 import { removeOutageMarker } from "./outage-marker";
 
 const outageMarker = process.env.SLATE_E2E_OUTAGE_MARKER;
@@ -19,36 +20,10 @@ const backend = Bun.spawn(["bun", "apps/server/src/index.ts"], {
 });
 
 let stopping = false;
-const proxy = Bun.serve({
-  hostname: "127.0.0.1",
+const proxy = startBackendProxy({
   port: 8787,
-  maxRequestBodySize: Infinity,
-  async fetch(request) {
-    let outageMode: string | undefined;
-    try {
-      outageMode = (await Bun.file(outageMarker).text()).trim();
-    } catch (error) {
-      if (
-        !error ||
-        typeof error !== "object" ||
-        !("code" in error) ||
-        error.code !== "ENOENT"
-      )
-        throw error;
-    }
-    if (outageMode !== undefined) {
-      return outageMode === "network"
-        ? Response.error()
-        : new Response("E2E backend unavailable", { status: 503 });
-    }
-    const url = new URL(request.url);
-    url.port = "8788";
-    try {
-      return await fetch(new Request(url, request));
-    } catch {
-      return new Response("E2E backend proxy failure", { status: 502 });
-    }
-  },
+  backendPort: 8788,
+  outageMarker,
 });
 
 async function stop(): Promise<void> {
