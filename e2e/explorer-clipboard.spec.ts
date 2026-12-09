@@ -802,7 +802,7 @@ for (const collision of [false, true]) {
       if (collision) {
         await expect(
           page.getByText(
-            "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しており、複製後に編集していなければ保留を取り消せます。",
+            "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しています。複製後に編集していなければ保留を取り消せます。",
             { exact: true },
           ),
         ).toBeVisible();

@@ -369,6 +369,62 @@ for (const mobile of [false, true]) {
   });
 }
 
+test("offers mobile Undo when a delayed note creation is confirmed", async ({
+  page,
+}, testInfo) => {
+  const path = `late-create-${crypto.randomUUID()}.md`;
+  const release = Promise.withResolvers<void>();
+  const sent = Promise.withResolvers<string>();
+  await page.route("**/api/v1/operations/create-file", async (route) => {
+    const response = await route.fetch();
+    sent.resolve(route.request().postDataJSON().operationId);
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  const activate = (button: ReturnType<typeof page.getByRole>) =>
+    testInfo.project.use.hasTouch ? button.tap() : button.click();
+  try {
+    await page.goto("/");
+    await activate(
+      page
+        .getByRole("button", { name: "新しいノートを作成", exact: true })
+        .first(),
+    );
+    const dialog = page.getByRole("dialog", {
+      name: "ファイルを作成",
+      exact: true,
+    });
+    await dialog.getByRole("textbox").fill(path);
+    await activate(dialog.getByRole("button", { name: "作成", exact: true }));
+    const undo = page.getByRole("button", {
+      name: "ファイル操作を元に戻す",
+      exact: true,
+    });
+    const openDocument = page.locator(".editor-toolbar > .document-path");
+    await expect(openDocument).toHaveText(path);
+    await expect(undo).toHaveCount(0);
+    const operationId = await sent.promise;
+    release.resolve();
+    const undone = page.waitForResponse((response) =>
+      response.url().endsWith("/api/v1/operations/undo"),
+    );
+    await activate(undo);
+    expect(await (await undone).json()).toMatchObject({
+      undoneOperationId: operationId,
+      originalPath: path,
+    });
+    await expect(openDocument.filter({ hasText: path })).toHaveCount(0);
+    const trash = await (await page.request.get("/api/v1/trash")).json();
+    expect(
+      trash.items.filter(
+        (item: { originalPath: string }) => item.originalPath === path,
+      ),
+    ).toHaveLength(1);
+  } finally {
+    release.resolve();
+  }
+});
+
 test("shows create errors in the dialog, corrects a name, and cancels creation", async ({
   page,
 }) => {

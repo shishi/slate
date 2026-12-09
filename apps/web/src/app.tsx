@@ -815,6 +815,7 @@ export function App({
         Partial<
           Pick<
             SyncServices,
+            | "isFileCreationConfirmed"
             | "discardStaleMutation"
             | "draftStatus"
             | "recoverStaleMutation"
@@ -897,18 +898,132 @@ export function App({
     useState<DocumentReferencesResponse | null>(null);
   const [referencesLoading, setReferencesLoading] = useState(false);
   const [referencesError, setReferencesError] = useState<string | null>(null);
+  type UndoHint = { operationId: string; undoHint: string };
+  type NoticeState = {
+    text: string | null;
+    sequence: number;
+    undo?: UndoHint;
+  };
   const [noticeState, setNotice] = useReducer(
     (
-      current: { text: string | null; sequence: number },
-      update: string | null | ((text: string | null) => string | null),
-    ) => {
+      current: NoticeState,
+      update:
+        | string
+        | null
+        | ({ text: string } & UndoHint)
+        | ((text: string | null) => string | null),
+    ): NoticeState => {
+      if (update && typeof update === "object") {
+        const { text, ...undo } = update;
+        return { text, sequence: current.sequence + 1, undo };
+      }
       const text = typeof update === "function" ? update(current.text) : update;
       if (typeof update === "function" && text === current.text) return current;
       return { text, sequence: current.sequence + (text === null ? 0 : 1) };
     },
     { text: null, sequence: 0 },
   );
-  const notice = noticeState.text;
+
+  type FileUndoTarget =
+    | UndoableOperation
+    | { kind: "pending-create"; operationId: string; path: string }
+    | null;
+  const [fileUndo, setFileUndo] = useState<{
+    sequence: number;
+    owner?: string | null;
+    target: FileUndoTarget;
+  }>({ sequence: 0, target: null });
+  const lastFileOperation = fileUndo.target;
+  const fileActionSequence = useRef(0);
+  const trackFileAction = useCallback(
+    async <T extends { operationId: string }>(action: Promise<T>) => {
+      const sequence = ++fileActionSequence.current;
+      const select = (id: string) =>
+        setFileUndo((current) =>
+          sequence < current.sequence
+            ? current
+            : {
+                sequence,
+                owner: id,
+                target:
+                  current.target?.operationId === id ? current.target : null,
+              },
+        );
+      try {
+        const result = await action;
+        select(result.operationId);
+        return result;
+      } catch (error) {
+        if (error instanceof PendingMutationError) select(error.operationId);
+        throw error;
+      }
+    },
+    [],
+  );
+  const ownsUndo = useCallback(
+    (id: string) => fileUndo.owner === undefined || fileUndo.owner === id,
+    [fileUndo.owner],
+  );
+  const publishUndo = useCallback((id: string, target: FileUndoTarget) => {
+    setFileUndo((current) =>
+      (current.owner === undefined || current.owner === id) &&
+      current.target !== target
+        ? { ...current, target }
+        : current,
+    );
+  }, []);
+  const clearUndo = useCallback((id: string) => {
+    setFileUndo((current) =>
+      current.owner === id ||
+      (current.owner === undefined && current.target?.operationId === id)
+        ? { ...current, owner: null, target: null }
+        : current,
+    );
+  }, []);
+  const pendingCreation =
+    lastFileOperation?.kind === "pending-create" ? lastFileOperation : null;
+  const syncState = sync?.state;
+  const undoableOperation =
+    lastFileOperation?.kind === "pending-create" ? null : lastFileOperation;
+  const queuedCreationNotice =
+    pendingCreation &&
+    !syncState?.failedOperations?.some(
+      (operation) => operation.operationId === pendingCreation.operationId,
+    )
+      ? ja.app.fileCreatedLocally(pendingCreation.path)
+      : null;
+  const notice =
+    noticeState.undo &&
+    undoableOperation?.operationId === noticeState.undo.operationId
+      ? noticeState.text + noticeState.undo.undoHint
+      : (noticeState.text ?? queuedCreationNotice);
+  const isFileCreationConfirmed = sync?.isFileCreationConfirmed;
+  useEffect(() => {
+    if (!pendingCreation || !syncState || !isFileCreationConfirmed) return;
+    if (
+      syncState.conflicts.some(
+        (item) => item.operationId === pendingCreation.operationId,
+      )
+    ) {
+      publishUndo(pendingCreation.operationId, null);
+      return;
+    }
+    let active = true;
+    void isFileCreationConfirmed(pendingCreation.operationId).then(
+      (confirmed) => {
+        if (active && confirmed)
+          publishUndo(pendingCreation.operationId, {
+            ...pendingCreation,
+            kind: "file",
+            action: ja.app.create,
+          });
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [pendingCreation, syncState, isFileCreationConfirmed, publishUndo]);
   const autoCloseOperationNotice = useCallback(
     (details: HTMLDetailsElement | null) => {
       if (!details || notice === ja.app.copying || notice === ja.app.moving)
@@ -974,8 +1089,6 @@ export function App({
   );
   const [batchMovePreview, setBatchMovePreview] =
     useState<BatchMovePreviewResponse | null>(null);
-  const [undoableOperation, setUndoableOperation] =
-    useState<UndoableOperation | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
   const [operationSubmitting, setOperationSubmitting] = useState(false);
   const [switcherMode, setSwitcherMode] = useState<SwitcherMode | null>(null);
@@ -1830,7 +1943,7 @@ export function App({
         await sync?.flushDrafts?.();
         const result = await api.recoverOfflineMoves?.(moveRecoveryPath);
         if (!result) return;
-        setUndoableOperation(null);
+        if (pendingMove) clearUndo(pendingMove.operationId);
         const refreshed = await refreshAuthoritativeWorkspace(true);
         setError((current) =>
           current === ja.app.recoveryUnconfirmed ? null : current,
@@ -1865,22 +1978,34 @@ export function App({
       setMoveRecoveryBusy(false);
     }
   };
+  const retireQueuedUndo = useCallback((id: string | undefined) => {
+    if (!id) return;
+    setFileUndo((current) =>
+      current.target?.operationId === id &&
+      "queued" in current.target &&
+      current.target.queued
+        ? { ...current, target: null }
+        : current,
+    );
+  }, []);
+  const previouslyPendingMove = useRef<string | undefined>(undefined);
   const confirmedMove = sync?.state?.confirmedMove;
   const rejectedMove = sync?.state?.rejectedMove;
   useEffect(() => {
+    const previous = previouslyPendingMove.current;
+    previouslyPendingMove.current = pendingMove?.operationId;
     const intent = confirmedMove ?? pendingMove;
+    if (intent && !ownsUndo(intent.operationId)) return;
     if (
       intent?.status === "conflict" &&
       intent.offline &&
       !intent.offline.rejected
     ) {
-      setUndoableOperation(null);
+      publishUndo(intent.operationId, null);
       return;
     }
     if (!intent?.offline) {
-      setUndoableOperation((current) =>
-        current?.kind !== "file" && current?.queued ? null : current,
-      );
+      retireQueuedUndo(previous);
       return;
     }
     const common = {
@@ -1896,7 +2021,8 @@ export function App({
         0,
       ),
     };
-    setUndoableOperation(
+    publishUndo(
+      intent.operationId,
       intent.moves
         ? {
             kind: "batch",
@@ -1918,18 +2044,28 @@ export function App({
             },
           },
     );
-  }, [pendingMove, confirmedMove]);
+  }, [pendingMove, confirmedMove, ownsUndo, publishUndo, retireQueuedUndo]);
   useEffect(() => {
     if (rejectedMove) setNotice(ja.app.moveRejected);
   }, [rejectedMove]);
   const rejectedCopy = sync?.state?.rejectedCopy;
   useEffect(() => {
-    if (rejectedCopy) setNotice(ja.app.copyRejected);
+    if (rejectedCopy)
+      setNotice({
+        text: ja.app.copyRejected,
+        operationId: rejectedCopy.operationId,
+        undoHint: ja.app.copyRejectedUndo,
+      });
   }, [rejectedCopy]);
   const confirmedTrash = sync?.state?.confirmedTrash;
   const rejectedTrash = sync?.state?.rejectedTrash;
   useEffect(() => {
-    if (rejectedTrash) setNotice(ja.app.rejectedTrash(rejectedTrash.paths));
+    if (rejectedTrash)
+      setNotice({
+        text: ja.app.rejectedTrash(rejectedTrash.paths),
+        operationId: rejectedTrash.operationId,
+        undoHint: ja.app.rejectedTrashUndo,
+      });
   }, [rejectedTrash]);
   const trashConflictIds = sync?.state?.conflicts
     .filter((conflict) => conflict.trash)
@@ -1953,11 +2089,11 @@ export function App({
   useEffect(() => {
     if (!confirmedTrash) return;
     if (confirmedTrash.alreadyRemoved) {
-      setUndoableOperation(null);
+      publishUndo(confirmedTrash.operationId, null);
       setNotice(ja.app.trashAlreadyRemoved);
       return;
     }
-    setUndoableOperation({
+    publishUndo(confirmedTrash.operationId, {
       kind: "file",
       operationId: confirmedTrash.operationId,
       action: confirmedTrash.batch ? ja.app.trashBatch : ja.app.trashAction,
@@ -1969,10 +2105,16 @@ export function App({
         ? ja.app.trashedItems(confirmedTrash.paths.length)
         : ja.app.trashed,
     );
-  }, [confirmedTrash]);
+  }, [confirmedTrash, publishUndo]);
+  const previouslyPendingFiles = useRef<(string | undefined)[]>([]);
   useEffect(() => {
-    if (pendingTrash)
-      setUndoableOperation({
+    const previous = previouslyPendingFiles.current;
+    previouslyPendingFiles.current = [
+      pendingTrash?.operationId,
+      pendingCopy?.operationId,
+    ];
+    if (pendingTrash && ownsUndo(pendingTrash.operationId))
+      publishUndo(pendingTrash.operationId, {
         kind: "file",
         operationId: pendingTrash.operationId,
         action: pendingTrash.batch ? ja.app.trashBatch : ja.app.trashAction,
@@ -1980,8 +2122,8 @@ export function App({
         paths: pendingTrash.paths,
         queued: true,
       });
-    else if (pendingCopy)
-      setUndoableOperation({
+    else if (pendingCopy && ownsUndo(pendingCopy.operationId))
+      publishUndo(pendingCopy.operationId, {
         kind: "file",
         operationId: pendingCopy.operationId,
         action:
@@ -1992,11 +2134,10 @@ export function App({
         paths: pendingCopy.paths,
         queued: true,
       });
-    else
-      setUndoableOperation((current) =>
-        current?.kind === "file" && current.queued ? null : current,
-      );
-  }, [pendingTrash, pendingCopy]);
+    for (const id of previous)
+      if (id !== pendingTrash?.operationId && id !== pendingCopy?.operationId)
+        retireQueuedUndo(id);
+  }, [pendingTrash, pendingCopy, ownsUndo, publishUndo, retireQueuedUndo]);
   const serverRequests = sync?.state?.serverRequests;
   const observedServerResults = useRef<Set<string> | null>(null);
   useEffect(() => {
@@ -2014,17 +2155,19 @@ export function App({
       (left, right) => left.createdAt - right.createdAt,
     )) {
       if (observedServerResults.current.has(request.operationId)) continue;
+      if (!ownsUndo(request.operationId)) continue;
       observedServerResults.current.add(request.operationId);
       const undo = request.result ? fileUndoForResult(request.result) : null;
-      if (undo) setUndoableOperation(undo);
+      if (undo) publishUndo(request.operationId, undo);
     }
-  }, [serverRequests]);
+  }, [serverRequests, publishUndo, ownsUndo]);
   const confirmedUploadBatch = sync?.state?.confirmedUploadBatch;
   useEffect(() => {
     if (!confirmedUploadBatch) return;
     const parentPath =
       confirmedUploadBatch.paths[0]?.split("/").slice(0, -1).join("/") ?? "";
-    setUndoableOperation(
+    publishUndo(
+      confirmedUploadBatch.operationId,
       confirmedUploadBatch.reused
         ? null
         : {
@@ -2050,7 +2193,7 @@ export function App({
         ? ja.app.copiedItems(confirmedUploadBatch.paths.length)
         : ja.app.uploadedFiles(parentPath, confirmedUploadBatch.paths.length),
     );
-  }, [confirmedUploadBatch]);
+  }, [confirmedUploadBatch, publishUndo]);
   useEffect(() => {
     if (
       !autosave.pendingConfirmation ||
@@ -2327,8 +2470,8 @@ export function App({
     setHistoryBusy(true);
     fileMutationBusyRef.current += 1;
     try {
-      const result = await mutate();
-      setUndoableOperation({
+      const result = await trackFileAction(mutate());
+      publishUndo(result.operationId, {
         kind: "file",
         operationId: result.operationId,
         action,
@@ -3107,14 +3250,16 @@ export function App({
         return false;
       }
       const selected = currentDocumentRef.current;
-      const result = await api.moveEntry({
-        ...requestAudit,
-        sourcePath,
-        destinationPath,
-        baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
-        confirmationId: preview.confirmationId,
-      });
-      setUndoableOperation({
+      const result = await trackFileAction(
+        api.moveEntry({
+          ...requestAudit,
+          sourcePath,
+          destinationPath,
+          baseRevision: selectedPath === sourcePath ? savedRevision : undefined,
+          confirmationId: preview.confirmationId,
+        }),
+      );
+      publishUndo(result.operationId, {
         kind: "single",
         operationId: result.operationId,
         sourcePath,
@@ -3224,13 +3369,13 @@ export function App({
               ];
       const undone = await api.undoOperation(undoRequest, undoPaths);
       if (undone.warnings.includes("replica_refresh_pending")) {
-        setUndoableOperation(null);
+        clearUndo(undo.operationId);
         setNotice(ja.app.operationRefreshPending);
         return;
       }
 
       if (undo.kind === "file") {
-        setUndoableOperation(null);
+        clearUndo(undo.operationId);
         setNotice(ja.app.undoneFile);
         try {
           const nextTree = await refreshTree(true);
@@ -3325,7 +3470,7 @@ export function App({
           }
         }
       }
-      setUndoableOperation(null);
+      clearUndo(undo.operationId);
       setNotice(ja.app.undoneMove);
       try {
         await refreshTree(true);
@@ -3353,7 +3498,7 @@ export function App({
                     ? ja.app.upload
                     : ja.app.fileOperation;
         const refreshed = await refreshAuthoritativeWorkspace();
-        setUndoableOperation(null);
+        clearUndo(undo.operationId);
         setError(
           refreshed
             ? ja.app.undoPartialRefreshed(partialOperation)
@@ -3468,12 +3613,14 @@ export function App({
     fileMutationBusyRef.current += 1;
     try {
       const activeDocument = currentDocumentRef.current;
-      const result = await api.moveEntries({
-        ...requestAudit,
-        moves: preview.moves,
-        confirmationId: preview.confirmationId,
-      });
-      setUndoableOperation({
+      const result = await trackFileAction(
+        api.moveEntries({
+          ...requestAudit,
+          moves: preview.moves,
+          confirmationId: preview.confirmationId,
+        }),
+      );
+      publishUndo(result.operationId, {
         kind: "batch",
         operationId: result.operationId,
         moves: preview.moves,
@@ -3553,16 +3700,17 @@ export function App({
         setNotice(ja.app.copyAttachmentsBusy);
         return false;
       }
-      const result = await api.duplicateEntry({
-        ...requestAudit,
-        sourcePath,
-        destinationPath,
-        authoredAt,
-      });
-      if (result.queued) {
-        setNotice(ja.app.copyQueued);
-      } else
-        setUndoableOperation({
+      const result = await trackFileAction(
+        api.duplicateEntry({
+          ...requestAudit,
+          sourcePath,
+          destinationPath,
+          authoredAt,
+        }),
+      );
+      if (result.queued) setNotice(ja.app.copyQueued);
+      else
+        publishUndo(result.operationId, {
           kind: "file",
           operationId: result.operationId,
           action: ja.explorer.duplicate,
@@ -3610,15 +3758,16 @@ export function App({
         setNotice(ja.app.batchCopyAttachmentsBusy);
         return false;
       }
-      const result = await api.duplicateEntries({
-        ...requestAudit,
-        items,
-        authoredAt,
-      });
-      if (result.queued) {
-        setNotice(ja.app.copyQueued);
-      } else
-        setUndoableOperation({
+      const result = await trackFileAction(
+        api.duplicateEntries({
+          ...requestAudit,
+          items,
+          authoredAt,
+        }),
+      );
+      if (result.queued) setNotice(ja.app.copyQueued);
+      else
+        publishUndo(result.operationId, {
           kind: "file",
           operationId: result.operationId,
           action: ja.app.copyBatch,
@@ -3957,37 +4106,46 @@ export function App({
                 ),
               ),
             );
-            const result = await api.createFile({
-              ...requestAudit,
-              path: destinationPath,
-              content: /\.(md|markdown)$/i.test(destinationPath)
-                ? applyManagedTimestamps("", authoredAt, "lf").content
-                : "",
-              authoredAt,
-            });
+            const result = await trackFileAction(
+              api.createFile({
+                ...requestAudit,
+                path: destinationPath,
+                content: /\.(md|markdown)$/i.test(destinationPath)
+                  ? applyManagedTimestamps("", authoredAt, "lf").content
+                  : "",
+                authoredAt,
+              }),
+            );
             destinationPath = result.path;
-            if (result.queued) {
-              setNotice(ja.app.fileCreatedOffline);
-              setUndoableOperation(null);
-            } else
-              setUndoableOperation({
-                kind: "file",
-                operationId: result.operationId,
-                action: ja.app.create,
-                path: result.path,
-              });
+            publishUndo(
+              result.operationId,
+              result.queued
+                ? {
+                    kind: "pending-create",
+                    operationId: result.operationId,
+                    path: result.path,
+                  }
+                : {
+                    kind: "file",
+                    operationId: result.operationId,
+                    action: ja.app.create,
+                    path: result.path,
+                  },
+            );
           }
           break;
         case "create_directory": {
-          const result = await api.createDirectory({
-            ...requestAudit,
-            path: operationPath,
-          });
+          const result = await trackFileAction(
+            api.createDirectory({
+              ...requestAudit,
+              path: operationPath,
+            }),
+          );
           if (result.queued) {
             setNotice(ja.app.directoryCreatedOffline);
-            setUndoableOperation(null);
+            publishUndo(result.operationId, null);
           } else
-            setUndoableOperation({
+            publishUndo(result.operationId, {
               kind: "file",
               operationId: result.operationId,
               action: ja.app.create,
@@ -4175,13 +4333,15 @@ export function App({
                 setNotice(ja.app.trashAttachmentsBusy);
                 return;
               }
-              const result = await api.trashEntry({
-                ...requestAudit,
-                path: operation.path,
-                baseRevision:
-                  selectedPath === operation.path ? savedRevision : undefined,
-              });
-              setUndoableOperation({
+              const result = await trackFileAction(
+                api.trashEntry({
+                  ...requestAudit,
+                  path: operation.path,
+                  baseRevision:
+                    selectedPath === operation.path ? savedRevision : undefined,
+                }),
+              );
+              publishUndo(result.operationId, {
                 kind: "file",
                 operationId: result.operationId,
                 action: ja.app.trashAction,
@@ -4235,15 +4395,17 @@ export function App({
                 setNotice(ja.app.batchTrashAttachmentsBusy);
                 return;
               }
-              const result = await api.trashEntries({
-                ...requestAudit,
-                items: operation.paths.map((path) => ({
-                  path,
-                  baseRevision:
-                    selectedPath === path ? savedRevision : undefined,
-                })),
-              });
-              setUndoableOperation({
+              const result = await trackFileAction(
+                api.trashEntries({
+                  ...requestAudit,
+                  items: operation.paths.map((path) => ({
+                    path,
+                    baseRevision:
+                      selectedPath === path ? savedRevision : undefined,
+                  })),
+                }),
+              );
+              publishUndo(result.operationId, {
                 kind: "file",
                 operationId: result.operationId,
                 action: ja.app.trashBatch,
@@ -4816,12 +4978,14 @@ export function App({
         });
         let result: OperationResult & { queued?: boolean };
         try {
-          result = await upload({
-            ...audit,
-            operationId: operationId(),
-            parentPath,
-            files: portableFiles,
-          });
+          result = await trackFileAction(
+            upload({
+              ...audit,
+              operationId: operationId(),
+              parentPath,
+              files: portableFiles,
+            }),
+          );
         } catch (operationError) {
           const operationCode =
             operationError &&
@@ -4847,11 +5011,11 @@ export function App({
           setError(ja.app.refreshExplorerFailed);
         }
         if (result.queued) {
-          setUndoableOperation(null);
           setNotice(ja.app.uploadsQueued(portableFiles.length));
           return;
         }
-        setUndoableOperation(
+        publishUndo(
+          result.operationId,
           result.warnings.includes("asset_reused")
             ? null
             : {
@@ -4868,7 +5032,7 @@ export function App({
         setNotice((current) => (current === ja.app.uploading ? null : current));
       }
     },
-    [api.uploadFiles, refreshTree],
+    [api.uploadFiles, refreshTree, trackFileAction, publishUndo],
   );
   const documentContentUrl = document ? contentUrl(document.path) : "";
   const workspacePaths = workspace.tabs.map((tab) => tab.path);
@@ -5890,18 +6054,20 @@ export function App({
       destinationPath?: string,
       originalPath?: string,
     ) =>
-      api.restoreTrash(
-        {
-          ...audit,
-          operationId: operationId(),
-          trashId,
-          baseRevision,
-          destinationPath,
-        },
-        undefined,
-        originalPath,
+      trackFileAction(
+        api.restoreTrash(
+          {
+            ...audit,
+            operationId: operationId(),
+            trashId,
+            baseRevision,
+            destinationPath,
+          },
+          undefined,
+          originalPath,
+        ),
       ),
-    [api],
+    [api, trackFileAction],
   );
   const purgeTrashItem = useCallback(
     (trashId: string, baseRevision: string) =>
@@ -5916,7 +6082,7 @@ export function App({
   const handleTrashRestored = useCallback(
     (result: OperationResult) => {
       const path = result.path;
-      setUndoableOperation({
+      publishUndo(result.operationId, {
         kind: "file",
         operationId: result.operationId,
         action: ja.app.restore,
@@ -5940,7 +6106,7 @@ export function App({
         })
         .catch(() => setError(ja.app.restoreRefreshFailed));
     },
-    [openFile, refreshTree],
+    [openFile, refreshTree, publishUndo],
   );
   const documentProperties =
     documentLanguage === "markdown" && document && !document.readOnly ? (

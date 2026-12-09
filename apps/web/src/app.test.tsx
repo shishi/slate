@@ -550,6 +550,154 @@ describe("App", () => {
     },
   );
 
+  test.each(["uploaded", "reused"] as const)(
+    "keeps the newer note as the Undo target after an older photo is %s",
+    async (outcome) => {
+      const uploadFiles = vi.fn<NonNullable<BrowserApi["uploadFiles"]>>(
+        async (request) => ({
+          ...operationResult(
+            request.operationId,
+            "batch_upload",
+            "notes/photo.png",
+          ),
+          queued: true,
+        }),
+      );
+      const createFile = vi.fn<BrowserApi["createFile"]>(async (request) => ({
+        ...operationResult(request.operationId, "create_file", request.path),
+        queued: true,
+      }));
+      const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+        async (request) =>
+          operationResult(request.operationId, "undo", "new.md"),
+      );
+      const api = createApi({ uploadFiles, createFile, undoOperation });
+      let confirmed = false;
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        isFileCreationConfirmed: async () => confirmed,
+        state: {
+          status: "offline" as const,
+          persistentStorage: true,
+          pendingCount: 1,
+          conflicts: [],
+        },
+      };
+      const view = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      fireEvent.click(
+        openEntryActions("notes").getByRole("menuitem", {
+          name: "ファイルをアップロード",
+        }),
+      );
+      fireEvent.change(
+        screen.getByLabelText("ファイル一覧へファイルをアップロード"),
+        {
+          target: { files: [new File(["photo"], "photo.png")] },
+        },
+      );
+      await waitFor(() => expect(uploadFiles).toHaveBeenCalledOnce());
+      await settleEffects();
+      fireEvent.click(
+        (
+          await screen.findAllByRole("button", { name: "新しいノートを作成" })
+        )[0],
+      );
+      fireEvent.change(
+        screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+        { target: { value: "new.md" } },
+      );
+      fireEvent.click(screen.getByRole("button", { name: "作成" }));
+      await screen.findByRole("tab", { name: "new.md" });
+      const photo = {
+        operationId: uploadFiles.mock.calls[0][0].operationId,
+        paths: ["notes/photo.png"],
+        ...(outcome === "reused" ? { reused: true as const } : {}),
+      };
+      const syncing = { ...sync.state, confirmedUploadBatch: photo };
+      view.rerender(<App api={api} sync={{ ...sync, state: syncing }} />);
+      await settleEffects();
+      const undo = { name: "ファイル操作を元に戻す" };
+      expect(screen.queryByRole("button", undo)).toBeNull();
+      confirmed = true;
+      view.rerender(
+        <App
+          api={api}
+          sync={{ ...sync, state: { ...syncing, pendingCount: 0 } }}
+        />,
+      );
+      fireEvent.click(await screen.findByRole("button", undo));
+      await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+      expect(undoOperation.mock.calls[0][0].targetOperationId).toBe(
+        createFile.mock.calls[0][0].operationId,
+      );
+    },
+  );
+
+  test("keeps the newer file operation when a recovered copy is rejected", async () => {
+    const undoOperation = vi.fn<BrowserApi["undoOperation"]>(async (request) =>
+      operationResult(request.operationId, "undo", "new.md"),
+    );
+    const createFile = vi.fn<BrowserApi["createFile"]>(async (request) =>
+      operationResult(request.operationId, "create_file", request.path),
+    );
+    const api = createApi({ createFile, undoOperation });
+    const copy = {
+      operationId: "recovered-copy",
+      paths: ["copied.md"],
+      copy: "single" as const,
+    };
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      state: {
+        status: "offline" as const,
+        persistentStorage: true,
+        pendingCount: 1,
+        conflicts: [],
+      },
+    };
+    const view = render(
+      <App
+        api={api}
+        sync={{ ...sync, state: { ...sync.state, pendingCopy: copy } }}
+      />,
+    );
+    const undo = { name: "ファイル操作を元に戻す" };
+    expect(await screen.findByRole("button", undo)).toBeEnabled();
+    view.rerender(<App api={api} sync={sync} />);
+    await waitFor(() => expect(screen.queryByRole("button", undo)).toBeNull());
+    fireEvent.click(
+      (await screen.findAllByRole("button", { name: "新しいノートを作成" }))[0],
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+      { target: { value: "new.md" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "作成" }));
+    await screen.findByRole("tab", { name: "new.md" });
+    view.rerender(
+      <App
+        api={api}
+        sync={{
+          ...sync,
+          state: { ...sync.state, rejectedCopy: copy, pendingCopy: copy },
+        }}
+      />,
+    );
+    expect(
+      await screen.findByText(
+        "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しています。",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", undo));
+    await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+    expect(undoOperation.mock.calls[0][0].targetOperationId).toBe(
+      createFile.mock.calls[0][0].operationId,
+    );
+  });
+
   test("chooses the latest accepted operation when several late receipts arrive in UUID order", async () => {
     const undoOperation = vi.fn<BrowserApi["undoOperation"]>(async (request) =>
       operationResult(request.operationId, "undo", "target.md"),
@@ -5595,6 +5743,149 @@ describe("App", () => {
         }),
         expect.any(Array),
       );
+    },
+  );
+
+  test.each(["confirmed", "superseded", "conflict", "server error"] as const)(
+    "offers Undo only for a confirmed, current locally opened note: %s",
+    async (outcome) => {
+      const databaseName = `late-note-${outcome}`;
+      const createAnother = outcome === "superseded";
+      const files = new Map<string, string>();
+      const replies = new Map([
+        ["first.md", Promise.withResolvers<void>()],
+        ["second.md", Promise.withResolvers<void>()],
+      ]);
+      const createFile = vi.fn<BrowserApi["createFile"]>(async (request) => {
+        await replies.get(request.path)?.promise;
+        if (outcome === "conflict") {
+          files.set(request.path, "created elsewhere");
+          throw new ApiError(409, "destination_exists");
+        }
+        if (outcome === "server error") throw new ApiError(503, "unavailable");
+        const content = request.content ?? "";
+        files.set(request.path, content);
+        return operationResult(
+          request.operationId,
+          "create_file",
+          request.path,
+          "saved",
+          content,
+        );
+      });
+      const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+        async (request) => {
+          const path = createFile.mock.calls.find(
+            ([create]) => create.operationId === request.targetOperationId,
+          )?.[0].path;
+          if (!path) throw new Error("unknown creation");
+          files.delete(path);
+          return {
+            ...operationResult(request.operationId, "undo", path),
+            undoneOperationId: request.targetOperationId,
+          };
+        },
+      );
+      const api = createApi({
+        getTree: async () => ({
+          entries: Array.from(files, ([path, content]) => ({
+            path,
+            type: "file",
+            hidden: false,
+            size: content.length,
+          })),
+        }),
+        readFile: async (path) => ({
+          kind: "text",
+          content: files.get(path) ?? "",
+          size: files.get(path)?.length ?? 0,
+          revision: "saved",
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        }),
+        createFile,
+        undoOperation,
+      });
+      let localApi: BrowserApi;
+      function SyncedApp() {
+        const sync = useSyncServices();
+        if (!sync) return null;
+        localApi = sync.api;
+        return <App api={sync.api} sync={sync} />;
+      }
+      const view = render(
+        <SyncProvider
+          api={api}
+          openDatabase={() => openSlateDatabase(databaseName)}
+        >
+          <SyncedApp />
+        </SyncProvider>,
+      );
+      const undo = { name: "ファイル操作を元に戻す" };
+      async function createNote(name: string) {
+        fireEvent.click(
+          (
+            await screen.findAllByRole("button", { name: "新しいノートを作成" })
+          )[0],
+        );
+        fireEvent.change(
+          screen.getByRole("textbox", { name: "新しいファイルのパス" }),
+          { target: { value: name } },
+        );
+        const create = vi.spyOn(localApi, "createFile");
+        fireEvent.click(screen.getByRole("button", { name: "作成" }));
+        await waitFor(() =>
+          expect(create).toHaveBeenCalledWith(
+            expect.objectContaining({ path: name }),
+          ),
+        );
+        await act(async () => {
+          await create.mock.results.at(-1)?.value;
+        });
+        expect(await screen.findByRole("tab", { name })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        expect(
+          screen.getByText(
+            `「${name}」をこの端末に作成しました。サーバーへの同期を待っています。`,
+          ),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole("button", undo)).toBeNull();
+      }
+      try {
+        await createNote("first.md");
+        if (createAnother) await createNote("second.md");
+        replies.get("first.md")?.resolve();
+        if (outcome === "server error" || outcome === "conflict") {
+          await waitFor(() =>
+            expect(
+              screen.queryByText(/「first.md」をこの端末に作成しました/),
+            ).toBeNull(),
+          );
+          expect(screen.queryByRole("button", undo)).toBeNull();
+          return;
+        }
+        if (createAnother) {
+          await waitFor(() => expect(createFile).toHaveBeenCalledTimes(2));
+          expect(
+            screen.queryByText(/「first.md」をこの端末に作成しました/),
+          ).toBeNull();
+          expect(screen.queryByRole("button", undo)).toBeNull();
+          replies.get("second.md")?.resolve();
+        }
+        fireEvent.click(await screen.findByRole("button", undo));
+        await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+        expect(undoOperation.mock.calls[0][0].targetOperationId).toBe(
+          createFile.mock.calls.at(-1)?.[0].operationId,
+        );
+        expect([...files.keys()]).toEqual(createAnother ? ["first.md"] : []);
+      } finally {
+        for (const reply of replies.values()) reply.resolve();
+        view.unmount();
+        await deleteSlateDatabase(databaseName);
+      }
     },
   );
 

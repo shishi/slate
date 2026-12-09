@@ -193,7 +193,8 @@ export const ja = {
       "オフライン移動には、配下の全内容、移動先の親フォルダーとサーバー設定を端末に保持する必要があります。リンク修復が有効な場合は、Vault内の全Markdownの内容も必要です。",
     copiedItems: (count: number) => `${count}項目を複製しました。`,
     copyRejected:
-      "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しており、複製後に編集していなければ保留を取り消せます。",
+      "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しています。",
+    copyRejectedUndo: "複製後に編集していなければ保留を取り消せます。",
     copyUnavailable:
       "オフライン複製には、配下の全ファイルの内容と形式、リンクの情報、複製先の親フォルダーをこの端末に保持する必要があります。",
     copyConflictHelp:
@@ -202,7 +203,8 @@ export const ja = {
     confirmTrashItems: (count: number) => `${count}項目のごみ箱への移動を確認`,
     downloadItems: (count: number) => `${count}項目をダウンロード`,
     rejectedTrash: (paths: string[]) =>
-      `${paths.join("、")} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
+      `${paths.join("、")} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。`,
+    rejectedTrashUndo: "「ファイル操作を元に戻す」で保留を取り消せます。",
     trashedItems: (count: number) => `${count}項目をごみ箱へ移動しました。`,
     uploadTarget: (parent: string, count: number) =>
       `${parent || "Vaultルート"} の${count}件`,
@@ -395,8 +397,8 @@ export const ja = {
     scanUnconfirmed:
       "スキャンの開始結果を取得できていません。取得済みの一覧はそのまま使えます。通信が戻った後に、必要に応じて再実行できます。",
     operationFailed: "操作を完了できませんでした。",
-    fileCreatedOffline:
-      "ファイルをこの端末に作成しました。再接続後に同期します。",
+    fileCreatedLocally: (path: string) =>
+      `「${path}」をこの端末に作成しました。サーバーへの同期を待っています。`,
     directoryCreatedOffline:
       "フォルダーをこの端末に作成しました。再接続後に同期します。",
     batchMoveNamesCollide:

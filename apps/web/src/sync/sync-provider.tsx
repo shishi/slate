@@ -130,6 +130,7 @@ import {
 
 export type SyncServices = {
   api: BrowserApi;
+  isFileCreationConfirmed: (operationId: string) => Promise<boolean>;
   state: SyncState;
   draftStatus: DraftStatus | null;
   enqueueDraft: (snapshot: DraftSnapshot) => Promise<void>;
@@ -5653,6 +5654,13 @@ export function SyncProvider({
       };
       setServices({
         api: offlineApi,
+        isFileCreationConfirmed: async (operationId) =>
+          typeof (
+            await database.get(
+              "settings",
+              `createdRevision:local-create:${operationId}`,
+            )
+          )?.value === "string",
         state: engine.state,
         draftStatus: null,
         synchronize: (options) =>
