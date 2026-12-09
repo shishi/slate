@@ -4386,7 +4386,8 @@ export function App({
       ) {
         return;
       }
-      adoptRecoveredDocument(recovered);
+      if ("content" in recovered) adoptRecoveredDocument(recovered);
+      else setNotice(ja.app.recovered(recovered.path));
       await refreshTree(true);
     } catch (error) {
       if (

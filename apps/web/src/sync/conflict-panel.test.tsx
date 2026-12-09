@@ -22,6 +22,7 @@ import {
   saveWorkspaceState,
 } from "../features/workspace/workspace-state";
 import {
+  type ByteSnapshotId,
   hydratePendingOperation,
   putPendingOperation,
 } from "../storage/byte-snapshots";
@@ -2594,6 +2595,245 @@ describe("SyncProvider", () => {
     view.unmount();
     await deleteSlateDatabase(databaseName);
   });
+
+  async function renderStaleUpload(
+    files: Array<{ path: string; bytes: number[] }>,
+    api: Partial<BrowserApi>,
+  ) {
+    const databaseName = `slate-provider-stale-upload-${crypto.randomUUID()}`;
+    const database = await openSlateDatabase(databaseName);
+    const refs = files.map((file, index) => ({
+      byteSnapshotId: `stale-upload-${index}` as ByteSnapshotId,
+      byteLength: file.bytes.length,
+    }));
+    for (const [index, file] of files.entries())
+      await database.put("byteSnapshots", {
+        id: refs[index].byteSnapshotId,
+        bytes: new Uint8Array(file.bytes),
+      });
+    const first = files[0];
+    await database.put("settings", {
+      key: "mutationClaim:pending:stale-upload",
+      value: {
+        claimId: "stale-upload",
+        kind: "pending",
+        requestedPath: first.path,
+        effectivePath: first.path,
+        baseRevision: "local-upload:stale-upload",
+        errorCode: "stale_mutation_path",
+        payload: {
+          operationId: "stale-upload",
+          path: first.path,
+          baseRevision: "local-upload:stale-upload",
+          content: "",
+          createdAt: 2,
+          upload: {
+            actor: "user",
+            client: "slate-web",
+            content: refs[0],
+            mediaType: "application/octet-stream",
+            ...(files.length > 1
+              ? {
+                  files: files.map((file, index) => ({
+                    path: file.path,
+                    content: refs[index],
+                    mediaType: "application/octet-stream",
+                  })),
+                }
+              : {}),
+          },
+        },
+      },
+    });
+    database.close();
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      storage: { persist: async () => true },
+      serviceWorker: {
+        controller: {},
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        register: async () =>
+          Object.assign(new EventTarget(), { waiting: null }),
+      },
+    });
+    capturedSyncServices = null;
+    const view = render(
+      <SyncProvider
+        api={{
+          ...transportApi(async () => {
+            throw new Error("unexpected text save");
+          }),
+          createFile: async () => {
+            throw new Error("unexpected text copy");
+          },
+          ...api,
+        }}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <RecoveryProbe />
+      </SyncProvider>,
+    );
+    await waitFor(() =>
+      expect(capturedSyncServices?.staleRecoveries).toHaveLength(1),
+    );
+    const services = capturedSyncServices as SyncServices | null;
+    if (!services) throw new Error("sync services unavailable");
+    const remaining = async () => {
+      const reopened = await openSlateDatabase(databaseName);
+      const claim = await reopened.get(
+        "settings",
+        "mutationClaim:pending:stale-upload",
+      );
+      const snapshots = await reopened.count("byteSnapshots");
+      const pending = await reopened.count("pendingOperations");
+      reopened.close();
+      return { claim: claim !== undefined, snapshots, pending };
+    };
+    const cleanup = async () => {
+      view.unmount();
+      await deleteSlateDatabase(databaseName);
+    };
+    return { services, remaining, cleanup };
+  }
+
+  test("copies a stale upload's original bytes before releasing them", async () => {
+    const uploaded: Array<{ path: string; bytes: number[] }> = [];
+    const { services, remaining, cleanup } = await renderStaleUpload(
+      [{ path: "photo.bin", bytes: [255, 0, 8, 17] }],
+      {
+        uploadFile: async ({ content, ...request }) => {
+          uploaded.push({
+            path: request.path,
+            bytes: [...new Uint8Array(await content.arrayBuffer())],
+          });
+          return {
+            operationId: request.operationId,
+            kind: "upload",
+            path: request.path,
+            revision: "uploaded-revision",
+            replayed: false,
+            warnings: [],
+          };
+        },
+      },
+    );
+
+    let recovered:
+      | Awaited<ReturnType<SyncServices["recoverStaleMutation"]>>
+      | undefined;
+    await act(async () => {
+      recovered = await services.recoverStaleMutation({
+        claimId: "stale-upload",
+        kind: "pending",
+        mode: "copy",
+        destinationPath: "restored/photo.bin",
+      });
+    });
+
+    expect(uploaded).toEqual([
+      { path: "restored/photo.bin", bytes: [255, 0, 8, 17] },
+    ]);
+    expect(recovered).toEqual({
+      path: "restored/photo.bin",
+      revision: "uploaded-revision",
+    });
+    expect(await remaining()).toEqual({
+      claim: false,
+      snapshots: 0,
+      pending: 0,
+    });
+    await cleanup();
+  });
+
+  test("copies every file of a stale batch upload next to the destination", async () => {
+    const uploaded: Array<{ parentPath: string; files: unknown[] }> = [];
+    const { services, remaining, cleanup } = await renderStaleUpload(
+      [
+        { path: "inbox/a.bin", bytes: [1, 2] },
+        { path: "inbox/b.bin", bytes: [3, 4, 5] },
+      ],
+      {
+        uploadFiles: async ({ files, ...request }) => {
+          uploaded.push({
+            parentPath: request.parentPath,
+            files: await Promise.all(
+              files.map(async (file) => ({
+                name: file.name,
+                bytes: [...new Uint8Array(await file.arrayBuffer())],
+              })),
+            ),
+          });
+          return {
+            operationId: request.operationId,
+            kind: "batch_upload",
+            path: "restored/a copy.bin",
+            revision: "uploaded-revision",
+            replayed: false,
+            warnings: [],
+          } as Awaited<ReturnType<NonNullable<BrowserApi["uploadFiles"]>>>;
+        },
+      },
+    );
+
+    await act(async () => {
+      await services.recoverStaleMutation({
+        claimId: "stale-upload",
+        kind: "pending",
+        mode: "copy",
+        destinationPath: "restored/a copy.bin",
+      });
+    });
+
+    expect(uploaded).toEqual([
+      {
+        parentPath: "restored",
+        files: [
+          { name: "a copy.bin", bytes: [1, 2] },
+          { name: "b.bin", bytes: [3, 4, 5] },
+        ],
+      },
+    ]);
+    expect(await remaining()).toEqual({
+      claim: false,
+      snapshots: 0,
+      pending: 0,
+    });
+    await cleanup();
+  });
+
+  test.each([
+    ["reapplied to the open text", "reapply"],
+    ["copied when the upload fails", "copy"],
+  ] as const)(
+    "keeps a stale upload and its bytes when it cannot be %s",
+    async (_case, mode) => {
+      const { services, remaining, cleanup } = await renderStaleUpload(
+        [{ path: "photo.bin", bytes: [255, 0, 8, 17] }],
+        {
+          uploadFile: async () => {
+            throw new ApiError(409, "destination_exists");
+          },
+        },
+      );
+
+      await expect(
+        services.recoverStaleMutation({
+          claimId: "stale-upload",
+          kind: "pending",
+          mode,
+          destinationPath: "current.md",
+        }),
+      ).rejects.toThrow();
+
+      expect(await remaining()).toEqual({
+        claim: true,
+        snapshots: 1,
+        pending: 0,
+      });
+      await cleanup();
+    },
+  );
 
   test.each([
     {

@@ -70,7 +70,9 @@ import {
 } from "../storage/browser-mutation";
 import {
   ByteSnapshotMissingError,
+  hydrateBytes,
   readByteSnapshot,
+  readByteSnapshots,
 } from "../storage/byte-snapshots";
 import { equalBytes } from "../storage/bytes";
 import {
@@ -150,7 +152,7 @@ export type SyncServices = {
   staleRecoveries: StaleMutationRecovery[];
   recoverStaleMutation: (
     request: RecoverStaleMutationRequest,
-  ) => Promise<RecoveredStaleDocument>;
+  ) => Promise<RecoveredStaleDocument | RecoveredStaleUpload>;
   discardStaleMutation: (
     claimId: string,
     kind: MutationClaim["kind"],
@@ -196,6 +198,9 @@ export type RecoveredStaleDocument = {
   content: string;
   revision: string;
 };
+
+/** A recovered upload, which is not opened as text. */
+export type RecoveredStaleUpload = { path: string; revision: string };
 
 const SyncContext = createContext<SyncServices | null>(null);
 const decoder = new TextDecoder();
@@ -569,6 +574,67 @@ async function retireMatchingStaleSourceOperation(
     await transaction.store.delete(claim.payload.operationId);
   }
   await transaction.done;
+}
+
+/** Uploads a stale upload's original bytes, file by file, to a new path. */
+async function uploadStaleClaimBytes(
+  api: BrowserApi,
+  database: SlateDatabase,
+  claim: PendingMutationClaim,
+  destinationPath: string,
+  operationId: string,
+  signal: AbortSignal,
+): Promise<OperationResult | undefined> {
+  const upload = claim.payload.upload;
+  if (!upload) return undefined;
+  const files = upload.files ?? [
+    {
+      path: claim.payload.path,
+      content: upload.content,
+      mediaType: upload.mediaType,
+    },
+  ];
+  const bytes = hydrateBytes(
+    await readByteSnapshots(
+      database.transaction("byteSnapshots", "readonly").store,
+      files.map((file) => file.content),
+    ),
+  );
+  const blob = (file: (typeof files)[number]) =>
+    new Blob([Uint8Array.from(bytes(file.content)).buffer], {
+      type: file.mediaType,
+    });
+  const separator = destinationPath.lastIndexOf("/");
+  const audit = { operationId, actor: "user", client: "slate-web" };
+  // The destination names the first file; the rest keep their names beside it.
+  return upload.files
+    ? api.uploadFiles?.(
+        {
+          ...audit,
+          parentPath: destinationPath.slice(0, Math.max(separator, 0)),
+          exactPath: true,
+          files: files.map(
+            (file, index) =>
+              new File(
+                [blob(file)],
+                index === 0
+                  ? destinationPath.slice(separator + 1)
+                  : file.path.slice(file.path.lastIndexOf("/") + 1),
+                { type: file.mediaType },
+              ),
+          ),
+        },
+        signal,
+      )
+    : api.uploadFile?.(
+        {
+          ...audit,
+          path: destinationPath,
+          exactPath: "true",
+          content: blob(files[0]),
+        },
+        signal,
+      );
 }
 
 function requireSavedOutcome(
@@ -5681,6 +5747,18 @@ export function SyncProvider({
           destinationPath,
         }) => {
           const claim = await staleClaim(claimId, kind);
+          const upload =
+            claim.kind === "pending" ? claim.payload.upload : undefined;
+          // Reapplying or copying sends the claim's text; Trash, folders and
+          // copies have none, and an upload's bytes go only to a new path.
+          if (
+            claim.kind === "pending" &&
+            (claim.payload.trash ||
+              claim.payload.createDirectory ||
+              upload?.copy ||
+              (upload && mode !== "copy"))
+          )
+            throw new Error("stale_recovery_target_not_text");
           const content = claim.payload.content;
           const operationId = await staleRecoveryOperationId(
             claim,
@@ -5697,7 +5775,35 @@ export function SyncProvider({
           );
           if (mode === "copy") {
             const signal = recoveryController.signal;
-            const completing = (async () => {
+            const completing = (async (): Promise<
+              RecoveredStaleDocument | RecoveredStaleUpload
+            > => {
+              if (claim.kind === "pending" && upload) {
+                const uploaded = await uploadStaleClaimBytes(
+                  api,
+                  database,
+                  claim,
+                  destinationPath,
+                  operationId,
+                  signal,
+                );
+                if (!uploaded) throw new Error("upload_unavailable");
+                await mutationGate.runExclusive(() =>
+                  advanceMutationEpoch(database),
+                );
+                // Released only now that the server holds the bytes.
+                await mutationGate.runExclusive(() =>
+                  consumeMutationClaim(database, claim, {
+                    retirePendingOperation: true,
+                  }),
+                );
+                if (active) setCacheVersion((version) => version + 1);
+                await refreshStaleRecoveries();
+                return {
+                  path: uploaded.path,
+                  revision: uploaded.revision ?? "",
+                };
+              }
               const created = await api.createFile(
                 {
                   operationId,
