@@ -1126,7 +1126,10 @@ export class SyncEngine {
     );
   }
 
-  /** Reads a stored operation's bytes; undefined when another tab removed it meanwhile. */
+  /**
+   * Reads a stored operation's bytes; undefined when another tab removed it
+   * meanwhile. Throws `ByteSnapshotMissingError` when the row is still there.
+   */
   async #hydrateStored(operation: PendingOperationRecord): Promise<
     | {
         operation: HydratedPendingOperation;
@@ -1157,7 +1160,16 @@ export class SyncEngine {
         bytes,
       };
     } catch (error) {
-      if (error instanceof ByteSnapshotMissingError) return undefined;
+      // Collection keeps every snapshot a row refers to, so a snapshot missing
+      // under a row that is still there is lost data rather than a removal.
+      if (
+        error instanceof ByteSnapshotMissingError &&
+        !isSameOperationIdentity(
+          operation,
+          await this.#database.get("pendingOperations", operation.operationId),
+        )
+      )
+        return undefined;
       throw error;
     }
   }
@@ -1233,8 +1245,15 @@ export class SyncEngine {
       ),
     );
     const restoredFiles = new Map<string, Uint8Array>();
+    let unreadable = false;
     for (const stored of pending) {
-      const operation = (await this.#hydrateStored(stored))?.operation;
+      let operation: HydratedPendingOperation | undefined;
+      try {
+        operation = (await this.#hydrateStored(stored))?.operation;
+      } catch (error) {
+        if (!(error instanceof ByteSnapshotMissingError)) throw error;
+        unreadable = true;
+      }
       if (!operation) continue;
       if (operation.trash)
         for (const item of operation.trash.items)
@@ -1321,6 +1340,7 @@ export class SyncEngine {
     }
     await this.#publishUploadRequests();
     if (storageFull) this.#update({ status: "quota_error" });
+    else if (unreadable) this.#update({ status: "save_error" });
   }
 
   /** Earlier versions kept Trash for a file the server had already removed as a conflict, which blocked the device copy forever. */
@@ -2378,11 +2398,13 @@ export class SyncEngine {
           return;
         }
       }
-      const hydration = await this.#hydrateStored(currentOperation);
-      if (!hydration) continue;
-      const { operation: sending, bytes: sentBytes } = hydration;
+      let sending: HydratedPendingOperation;
+      let sentBytes: ReadonlyMap<ByteSnapshotId, Uint8Array>;
       let result: SaveResult;
       try {
+        const hydration = await this.#hydrateStored(currentOperation);
+        if (!hydration) continue;
+        ({ operation: sending, bytes: sentBytes } = hydration);
         result = await this.#transport.save(
           sending.serverRequest
             ? sending

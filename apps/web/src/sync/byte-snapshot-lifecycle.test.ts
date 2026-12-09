@@ -10,6 +10,7 @@ import {
 } from "../storage/browser-mutation";
 import {
   ByteSnapshotCapture,
+  type ByteSnapshotId,
   mapOperationBytes,
   putPendingOperation,
   readByteSnapshot,
@@ -462,4 +463,47 @@ test("sends a queued edit and the Trash after it once storing the edit's result 
 
   expect(sent).toEqual(["edit", "edit", "trash"]);
   expect(await database.count("pendingOperations")).toBe(0);
+});
+
+async function queueUploadWithoutBytes(): Promise<void> {
+  if (!database) throw new Error("database unavailable");
+  await database.put(
+    "pendingOperations",
+    mapOperationBytes(offlineUpload("unreadable", new Uint8Array([1])), () => ({
+      byteSnapshotId: "never-stored" as ByteSnapshotId,
+      byteLength: 1,
+    })),
+  );
+}
+
+test("reports a save error instead of skipping a queued upload whose bytes cannot be read", async () => {
+  database = await openSlateDatabase(databaseName);
+  await queueUploadWithoutBytes();
+  const sent: string[] = [];
+  const engine = engineFor(new MemoryVault(), async (sending) => {
+    sent.push(sending.operationId);
+    return { status: "saved", revision: "server-1" };
+  });
+
+  await engine.synchronize();
+
+  expect(sent).toEqual([]);
+  expect(engine.state).toMatchObject({
+    status: "save_error",
+    pendingCount: 1,
+    failedOperations: [{ operationId: "unreadable", path: "unreadable.bin" }],
+  });
+});
+
+test("reports a save error on start when a queued upload's bytes cannot be read", async () => {
+  database = await openSlateDatabase(databaseName);
+  await queueUploadWithoutBytes();
+  const engine = engineFor(new MemoryVault(), async () => ({
+    status: "saved",
+    revision: "server-1",
+  }));
+
+  await engine.initializeLocal();
+
+  expect(engine.state).toMatchObject({ status: "save_error", pendingCount: 1 });
 });
