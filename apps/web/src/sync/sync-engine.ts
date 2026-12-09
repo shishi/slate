@@ -872,8 +872,8 @@ export class SyncEngine {
   >();
   #stopped = false;
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
-  /** Whether the last request reached the server; until one does, stored bytes are read for a send only after the server answers. */
-  #serverAnswered = false;
+  /** Whether the last request to the server got an answer; undefined until one is made. */
+  #serverAnswered: boolean | undefined;
   #editingOperation: LocalPendingOperationRecord | null = null;
   #lastEnqueuedAt = 0;
   /** Snapshots never change, so a digest stays valid after the snapshot itself is collected. */
@@ -899,6 +899,11 @@ export class SyncEngine {
     this.#readPersistence = readPersistence;
     this.#mutationGate = mutationGate;
     this.#synchronizationGate = createSynchronizationGate();
+  }
+
+  /** Whether the last request to the server got an answer; undefined until one is made. */
+  get serverAnswered(): boolean | undefined {
+    return this.#serverAnswered;
   }
 
   get state(): SyncState {
@@ -1433,6 +1438,7 @@ export class SyncEngine {
         throw new Error("replica_changed_during_refresh");
       }
       remoteEntries = fetched;
+      this.#serverAnswered = true;
       await this.#database.put("settings", { key: "treeCached", value: true });
       this.#update({
         // An unchanged listing leaves the views alone, so periodic checks stay quiet.
@@ -1450,6 +1456,7 @@ export class SyncEngine {
                 : "synced",
       });
     } catch (error) {
+      if (error instanceof NetworkError) this.#serverAnswered = false;
       this.#update({
         // Rows an interrupted refresh already wrote still reach the views.
         ...this.#publishReplicaChanges(false),
@@ -2351,7 +2358,7 @@ export class SyncEngine {
       }
       if (!currentOperation) continue;
       if (
-        !this.#serverAnswered &&
+        this.#serverAnswered !== true &&
         pendingByteSnapshotRefs(currentOperation).length > 0
       ) {
         this.#serverAnswered =

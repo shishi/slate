@@ -225,7 +225,8 @@ describe("startAutomaticSync", () => {
       expect(save).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining(pending),
       );
-      expect(reconnect).toHaveBeenCalledTimes(trigger === "interval" ? 0 : 1);
+      // Only the offline event marks a lost connection; edits never sent do not.
+      expect(reconnect).toHaveBeenCalledTimes(trigger === "reconnect" ? 1 : 0);
     },
   );
 
@@ -422,6 +423,55 @@ describe("startAutomaticSync", () => {
       await engine.stop();
     }
   });
+
+  test.each([
+    ["has only just been queued", "saved", false],
+    ["got no answer", "failed", true],
+  ] as const)(
+    "treats the first server answer as a return only when a request %s",
+    async (_case, firstSend, reconnects) => {
+      const sent: string[] = [];
+      const engine = await engineWith({
+        listEntries: async () => [],
+        readEntry: async () => new Uint8Array(),
+        save: async (operation) => {
+          sent.push(operation.operationId);
+          return sent.length === 1 && firstSend === "failed"
+            ? { status: "failed", kind: "network" }
+            : { status: "saved", revision: "server-2" };
+        },
+      });
+      await engine.initialize();
+      await engine.enqueue({
+        operationId: "first-check",
+        path: "note.md",
+        baseRevision: "server-1",
+        content: "local literal",
+      });
+      if (firstSend === "failed") await engine.synchronize();
+      // Queued work waits for its own send in both cases.
+      expect(engine.state.status).toBe("offline");
+      const reconnect = vi.fn(async () => {
+        await engine.interruptSynchronization();
+        await engine.synchronize();
+      });
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      stopAutomaticSync = startAutomaticSync(
+        engine,
+        () => true,
+        window,
+        reconnect,
+        undefined,
+        async () => true,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      vi.useRealTimers();
+
+      await vi.waitFor(() => expect(engine.state.status).toBe("synced"));
+      expect(reconnect).toHaveBeenCalledTimes(reconnects ? 1 : 0);
+      expect(sent.at(-1)).toBe("first-check");
+    },
+  );
 
   test("does not retry save_error pending work on the interval", async () => {
     let attempts = 0;

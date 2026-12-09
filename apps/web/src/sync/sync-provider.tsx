@@ -5112,13 +5112,15 @@ export function startAutomaticSync(
         () => false,
       );
       if (stopped || !isOnline() || isHidden()) return;
+      // Queued work also reads as offline before its first send, so only a
+      // request that got no answer shows the server was away.
       const reconnected =
         reachable &&
         (serverOnline === false ||
           (!synchronizing &&
             (engine.state.status === "error" ||
               (serverOnline === undefined &&
-                (engine.state.status === "offline" ||
+                (engine.serverAnswered === false ||
                   engine.state.status === "save_error")))));
       serverOnline = reachable;
       if (reachable)
