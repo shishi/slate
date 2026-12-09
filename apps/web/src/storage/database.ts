@@ -36,6 +36,7 @@ import {
   newByteSnapshotId,
 } from "./byte-snapshots";
 import { equalBytes } from "./bytes";
+import type { PositionedDeviceWrite } from "./device-write-order";
 import type { DraftSnapshot } from "./draft-queue";
 
 export type ReplicaRecord = {
@@ -136,7 +137,11 @@ export type LocalPendingOperationRecord<Bytes = ByteSnapshotRef> = {
   baseRevision: string;
   content: string;
   createdAt: number;
-  /** Where this operation's change to the device's files falls among queued writes and offline moves. */
+  /**
+   * Where this operation's change to the device's files falls among queued writes
+   * and offline moves. Absent on a record stored before positions were kept, and
+   * on one that does not change the device's files.
+   */
   deviceWriteOrder?: number;
   autoMerge?: boolean;
   confirmationRequired?: boolean;
@@ -165,6 +170,10 @@ export type LocalPendingOperationRecord<Bytes = ByteSnapshotRef> = {
   /** Draft rebased onto a preceding queued save's confirmed content. */
   resolvedContent?: string;
 };
+
+/** A queued change to the device's files as this version stores it. */
+export type QueuedDeviceWrite<Bytes = ByteSnapshotRef> =
+  LocalPendingOperationRecord<Bytes> & PositionedDeviceWrite;
 
 export type ServerPendingOperationRecord = {
   operationId: string;
@@ -351,7 +360,11 @@ export type MoveIntentRecord<Bytes = ByteSnapshotRef> = {
   moves?: MoveIntentMove[];
   confirmationId?: string;
   createdAt: number;
-  /** Where an offline move's change to the device's files falls among queued writes and offline moves. */
+  /**
+   * Where an offline move's change to the device's files falls among queued
+   * writes and offline moves. Absent on a record stored before positions were
+   * kept, and on a move the server carries out.
+   */
   deviceWriteOrder?: number;
   status: "queued" | "moving" | "completed" | "conflict";
   offline?: {
@@ -389,6 +402,10 @@ export type MoveIntentRecord<Bytes = ByteSnapshotRef> = {
   mappings: MoveRedirectMapping[];
   result?: OperationResult;
 };
+
+/** An offline move as this version stores it. */
+export type OfflineMoveWrite<Bytes = ByteSnapshotRef> =
+  MoveIntentRecord<Bytes> & PositionedDeviceWrite;
 
 export function moveIntentMoves<Bytes>(
   intent: MoveIntentRecord<Bytes>,

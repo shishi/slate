@@ -32,6 +32,7 @@ import {
   type MoveIntentMove,
   type MoveIntentRecord,
   moveIntentMoves,
+  type OfflineMoveWrite,
   type ReplicaRecord,
   type SlateDatabase,
 } from "../storage/database";
@@ -485,18 +486,21 @@ export class OfflineMoves {
         );
       if ((await snapshot(fresh.offline)) !== (await snapshot(intent.offline)))
         throw new ApiError(409, "confirmation_stale");
-      intent.operationId = request.operationId;
-      intent.deviceWriteOrder = await nextDeviceWriteOrder(this.database);
+      const move: OfflineMoveWrite<Uint8Array | ByteSnapshotRef> = {
+        ...intent,
+        operationId: request.operationId,
+        deviceWriteOrder: await nextDeviceWriteOrder(this.database),
+      };
       // The bytes read for the move are stored once; applying reuses them from memory.
       const capture = new ByteSnapshotCapture();
-      const stored = await putMoveIntent(this.database, intent, capture);
+      const stored = await putMoveIntent(this.database, move, capture);
       await this.#apply(stored, capture.bytes);
       this.observe(stored);
       return {
-        operationId: intent.operationId,
-        kind: intent.moves ? "batch_move" : "move",
-        path: intent.destinationPath,
-        revision: (await this.database.get("replica", intent.destinationPath))
+        operationId: move.operationId,
+        kind: move.moves ? "batch_move" : "move",
+        path: move.destinationPath,
+        revision: (await this.database.get("replica", move.destinationPath))
           ?.revision,
         replayed: false,
         warnings: [],

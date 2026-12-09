@@ -7,9 +7,13 @@ import type {
 /**
  * A record that changed the device's files. Queued writes and offline moves share
  * one sequence of positions for the order they did so in; a larger position
- * changed the files later. A record stored before positions were kept has none.
+ * changed the files later. Only a record stored before positions were kept has
+ * none, and it changed the files before every record that has one.
  */
 export type DeviceWrite = { readonly deviceWriteOrder?: number };
+
+/** A `DeviceWrite` as this version stores it: always with its position. */
+export type PositionedDeviceWrite = { readonly deviceWriteOrder: number };
 
 /**
  * Takes the next position in the sequence. Call it under the mutation gate, just
@@ -27,23 +31,24 @@ export async function nextDeviceWriteOrder(
 }
 
 /**
- * The record among `writes` that changed the device last. `"unknown"` when their
- * positions cannot say: one has none, or two share the last one. Clock times are
- * no substitute, since two records can share one and a clock can be set back.
+ * The record among `writes` that changed the device last: the one with the
+ * highest position, or the only one. `"unknown"` when the positions cannot say:
+ * none of several records has one, or two share the highest. Clock times are no
+ * substitute, since two records can share one and a clock can be set back.
  */
 export function lastDeviceWrite<Write extends DeviceWrite>(
   writes: readonly Write[],
 ): Write | "unknown" | undefined {
-  if (writes.length < 2) return writes[0];
+  // A record without a position precedes every record that has one.
+  const position = (write: Write | undefined) =>
+    write?.deviceWriteOrder ?? Number.NEGATIVE_INFINITY;
   let last: Write | undefined;
   let tied = false;
   for (const write of writes) {
-    if (write.deviceWriteOrder === undefined) return "unknown";
-    const lastOrder = last?.deviceWriteOrder ?? Number.NEGATIVE_INFINITY;
-    if (write.deviceWriteOrder > lastOrder) {
+    if (!last || position(write) > position(last)) {
       last = write;
       tied = false;
-    } else if (write.deviceWriteOrder === lastOrder) tied = true;
+    } else if (position(write) === position(last)) tied = true;
   }
   return tied ? "unknown" : last;
 }

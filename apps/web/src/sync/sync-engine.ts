@@ -58,6 +58,7 @@ import type {
   OfflineUploadConfirmation,
   PendingOperationRecord,
   PendingUpload,
+  QueuedDeviceWrite,
   ReplicaRecord,
   ServerPendingOperationRecord,
   SlateDatabase,
@@ -1894,12 +1895,11 @@ export class SyncEngine {
         }
       }
       const hydrated = await this.#hydrateWith(operation, capture.bytes);
-      operation.deviceWriteOrder = await nextDeviceWriteOrder(this.#database);
-      if (
-        operation.createFile ||
-        operation.createDirectory ||
-        operation.upload
-      ) {
+      const queued: QueuedDeviceWrite = {
+        ...operation,
+        deviceWriteOrder: await nextDeviceWriteOrder(this.#database),
+      };
+      if (queued.createFile || queued.createDirectory || queued.upload) {
         const replicas = creationReplicas(hydrated);
         if (
           (
@@ -1922,39 +1922,39 @@ export class SyncEngine {
             transaction.objectStore("replica").put(replica),
           ),
         );
-        await transaction.objectStore("pendingOperations").put(operation);
+        await transaction.objectStore("pendingOperations").put(queued);
         await transaction.done;
       } else {
-        await this.#database.put("pendingOperations", operation);
+        await this.#database.put("pendingOperations", queued);
       }
       for (const file of operationContentFiles(hydrated))
         await this.#vault.write(file.path, file.content);
       const pendingCount = await this.#database.count("pendingOperations");
       this.#update({
         pendingCount,
-        ...(operation.upload?.copy
+        ...(queued.upload?.copy
           ? {
               pendingCopy: {
-                operationId: operation.operationId,
-                paths: operation.upload.copyItems?.map(
+                operationId: queued.operationId,
+                paths: queued.upload.copyItems?.map(
                   (item) => item.destinationPath,
                 ) ??
-                  operation.upload.files?.map((file) => file.path) ?? [
-                    operation.path,
+                  queued.upload.files?.map((file) => file.path) ?? [
+                    queued.path,
                   ],
-                copy: operation.upload.copy ?? "single",
+                copy: queued.upload.copy ?? "single",
               },
             }
           : {}),
         status: "offline",
-        ...(operation.trash
+        ...(queued.trash
           ? {
               pendingTrash: {
-                operationId: operation.operationId,
-                paths: (operation.trash.roots ?? operation.trash.items).map(
+                operationId: queued.operationId,
+                paths: (queued.trash.roots ?? queued.trash.items).map(
                   (item) => item.path,
                 ),
-                batch: operation.trash.batch === true,
+                batch: queued.trash.batch === true,
               },
             }
           : {}),
@@ -1969,7 +1969,7 @@ export class SyncEngine {
         throw new MutationPathError("move_reconciliation_conflict");
       }
       await consumeMutationClaim(this.#database, claim);
-      return operation;
+      return queued;
     });
   }
 
@@ -4310,7 +4310,7 @@ export class SyncEngine {
           createdAt: Date.now(),
           deviceWriteOrder: await nextDeviceWriteOrder(this.#database),
           confirmationRequired: true,
-        };
+        } satisfies QueuedDeviceWrite;
         const transaction = this.#database.transaction(
           ["conflicts", "pendingOperations", "drafts"],
           "readwrite",
@@ -4666,7 +4666,7 @@ export class SyncEngine {
           protectedPaths.add(draft.path);
           return;
         }
-        const operation: SyncOperation = {
+        const operation: QueuedDeviceWrite = {
           operationId: newOperationId(),
           path: draft.path,
           baseRevision: prior

@@ -1456,6 +1456,40 @@ test.each(misleadingClocks)(
   },
 );
 
+test("moves a file to Trash with an edit queued after records stored without a write order", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const device = offlineDevice();
+  await uploadNote(device.api);
+  await renameOffline(device.api, "note.md", "renamed.md");
+  await storeWithoutWriteOrder();
+  await device.engine.enqueue({
+    operationId: "edit",
+    path: "renamed.md",
+    baseRevision: (await database.get("replica", "renamed.md"))?.revision ?? "",
+    content: "edited\n",
+  });
+  device.answers.set("edit", { status: "saved", revision: "server:edited" });
+
+  await device.api.trashEntry({
+    ...audit,
+    operationId: "trash",
+    path: "renamed.md",
+  });
+
+  expect(await queuedTrashFiles("trash")).toEqual({
+    "renamed.md": [101, 100, 105, 116, 101, 100, 10],
+  });
+  await device.reconnect();
+  expect(
+    device.sent
+      .find((operation) => operation.operationId === "trash")
+      ?.trash?.items.map(
+        (item) => item.confirmed?.revision ?? item.baseRevision,
+      ),
+  ).toEqual(["server:edited"]);
+});
+
 test("copies a file from the server as text after an offline move when its bytes are text", async () => {
   database = await openSlateDatabase(databaseName);
   await database.put("settings", { key: "autoUpdateLinks", value: false });
