@@ -1116,10 +1116,7 @@ export class SyncEngine {
     );
   }
 
-  /**
-   * Reads a stored operation's bytes in the transaction that confirms its row
-   * still exists; undefined when another tab removed the row meanwhile.
-   */
+  /** Reads a stored operation's bytes; undefined when another tab removed it meanwhile. */
   async #hydrateStored(operation: PendingOperationRecord): Promise<
     | {
         operation: HydratedPendingOperation;
@@ -1133,19 +1130,16 @@ export class SyncEngine {
         operation: mapPendingBytes(operation, hydrateBytes(new Map())),
         bytes: new Map(),
       };
-    const transaction = this.#database.transaction(
-      ["pendingOperations", "byteSnapshots"],
-      "readonly",
-    );
     if (
-      !(await transaction
-        .objectStore("pendingOperations")
-        .getKey(operation.operationId))
+      !(await this.#database.getKey("pendingOperations", operation.operationId))
     )
       return undefined;
     try {
+      // A snapshot outlives its row only until collection, so a removed row
+      // shows up here as a missing snapshot. Reading in a transaction of its
+      // own keeps saves from waiting behind a large read.
       const bytes = await readByteSnapshots(
-        transaction.objectStore("byteSnapshots"),
+        this.#database.transaction("byteSnapshots", "readonly").store,
         refs,
       );
       return {

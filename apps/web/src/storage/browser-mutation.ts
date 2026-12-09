@@ -1,3 +1,4 @@
+import type { StoreNames } from "idb";
 import {
   type ByteSnapshotCapture,
   byteSnapshotOwnerStores,
@@ -16,6 +17,7 @@ import type {
   PendingUpload,
   ReplicaRecord,
   SlateDatabase,
+  SlateDatabaseSchema,
 } from "./database";
 import { moveIntentMoves } from "./database";
 import type { DraftSnapshot } from "./draft-queue";
@@ -400,18 +402,18 @@ export async function registerPendingMutationClaim(
   capture?: ByteSnapshotCapture,
 ): Promise<PendingMutationClaim> {
   const claimId = operation.operationId;
-  const transaction = database.transaction(
-    [
-      "settings",
-      "moveIntents",
-      "replica",
-      "pendingOperations",
-      "conflicts",
-      "undoIntents",
-      "byteSnapshots",
-    ],
-    "readwrite",
-  );
+  // Only a claim with new bytes takes the snapshot store, so a text save never
+  // waits behind a large snapshot being read elsewhere.
+  const stores: StoreNames<SlateDatabaseSchema>[] = [
+    "settings",
+    "moveIntents",
+    "replica",
+    "pendingOperations",
+    "conflicts",
+    "undoIntents",
+    ...(capture?.hasAdditions ? (["byteSnapshots"] as const) : []),
+  ];
+  const transaction = database.transaction(stores, "readwrite");
   try {
     const settings = transaction.objectStore("settings");
     const key = pendingClaimKey(claimId);
@@ -502,7 +504,8 @@ export async function registerPendingMutationClaim(
           ? { ...operation, autoMerge: false }
           : operation,
     };
-    await capture?.addTo(transaction.objectStore("byteSnapshots"));
+    if (capture?.hasAdditions)
+      await capture.addTo(transaction.objectStore("byteSnapshots"));
     await settings.put({ key, value: claim });
     await transaction.done;
     return claim;
@@ -723,8 +726,14 @@ export async function consumeMutationClaim(
     retirePendingOperation?: boolean;
   } = {},
 ): Promise<void> {
+  const released =
+    claim.kind === "pending"
+      ? pendingByteSnapshotRefs(claim.payload).map((ref) => ref.byteSnapshotId)
+      : [];
   const transaction = database.transaction(
-    [...byteSnapshotOwnerStores],
+    released.length > 0
+      ? [...byteSnapshotOwnerStores]
+      : ["settings", "moveIntents", "pendingOperations"],
     "readwrite",
   );
   const settings = transaction.objectStore("settings");
@@ -790,12 +799,7 @@ export async function consumeMutationClaim(
   }
   // Every path that drops a pending claim ends here, so its bytes go with the
   // last owner whether the claim became a pending operation or was abandoned.
-  if (claim.kind === "pending") {
-    const released = pendingByteSnapshotRefs(claim.payload).map(
-      (ref) => ref.byteSnapshotId,
-    );
-    if (released.length > 0)
-      await collectUnreferencedByteSnapshots(transaction, released);
-  }
+  if (released.length > 0)
+    await collectUnreferencedByteSnapshots(transaction, released);
   await transaction.done;
 }
