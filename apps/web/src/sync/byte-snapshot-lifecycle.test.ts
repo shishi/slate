@@ -13,6 +13,7 @@ import {
 import {
   ByteSnapshotCapture,
   type ByteSnapshotId,
+  deviceCopyBytes,
   hydratePendingOperation,
   mapOperationBytes,
   putPendingOperation,
@@ -1469,6 +1470,107 @@ test("moves a file to Trash with the bytes the device holds once the server conf
   expect(await queuedTrashFiles("trash")).toEqual({
     "moved/a.md": [101, 100, 105, 116, 101, 100, 10],
   });
+});
+
+/** Uploads `f/a.bin` and `f/b.bin`, renames `f` to `g`, and lets only `a.bin` reach the server, so the move keeps waiting. */
+async function confirmOneOfTwoMovedUploads(
+  device: ReturnType<typeof offlineDevice>,
+): Promise<void> {
+  if (!database) throw new Error("database unavailable");
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  await database.put("replica", {
+    path: "f",
+    kind: "other",
+    revision: "server:f",
+    size: 0,
+    entryType: "directory",
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+  });
+  for (const [name, bytes] of [
+    ["a.bin", new Uint8Array([1, 2, 3, 4])],
+    ["b.bin", photo],
+  ] as const)
+    await device.api.uploadFiles?.({
+      ...audit,
+      operationId: `upload:${name}`,
+      parentPath: "f",
+      files: [new File([bytes], name)],
+    });
+  await renameOffline(device.api, "f", "g");
+  device.answers.set("upload:b.bin", { status: "failed", kind: "network" });
+  await device.reconnect();
+  device.network.online = false;
+}
+
+test("stores an unedited upload once when it is moved to Trash after the server confirmed another file its folder's offline move waited for", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await confirmOneOfTwoMovedUploads(device);
+  const storedBefore = await database.count("byteSnapshots");
+
+  await device.api.trashEntry({
+    ...audit,
+    operationId: "trash",
+    path: "g/b.bin",
+  });
+
+  expect(await queuedTrashFiles("trash")).toEqual({
+    "g/b.bin": [255, 0, 8, 17],
+  });
+  expect(await database.count("byteSnapshots")).toBe(storedBefore);
+});
+
+test("takes an unedited upload's bytes without reading the device after the server confirmed another file its folder's offline move waited for", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await confirmOneOfTwoMovedUploads(device);
+  const upload = await database.get("pendingOperations", "upload:b.bin");
+  if (!upload || upload.serverRequest) throw new Error("expected the upload");
+
+  const bytes = await deviceCopyBytes(
+    database,
+    {
+      read: async () => {
+        throw new Error("read the device copy");
+      },
+    },
+    await database.getAll("pendingOperations"),
+    await database.getAll("moveIntents"),
+    "g/b.bin",
+  );
+
+  expect(bytes).toEqual(upload.upload?.files?.[0]?.content);
+});
+
+test("stores a file once when it is moved offline and records stored without a write order hold the bytes on the device", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const other = new Uint8Array([1, 2, 3]);
+  await database.put("replica", {
+    path: "other.bin",
+    kind: "binary",
+    revision: "server:other.bin",
+    size: other.byteLength,
+    mediaType: "application/octet-stream",
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+    entryType: "file",
+  });
+  const device = offlineDevice();
+  await device.vault.write("other.bin", other);
+  await uploadPhoto(device.api);
+  await movePhoto(device.api);
+  await renameOffline(device.api, "other.bin", "photo.bin");
+  await storeWithoutWriteOrder();
+  const storedBefore = await database.count("byteSnapshots");
+
+  await renameOffline(device.api, "photo.bin", "final.bin");
+
+  expect(await device.vault.read("final.bin")).toEqual(other);
+  expect(await database.count("byteSnapshots")).toBe(storedBefore);
 });
 
 test("moves a file whose links an offline move rewrote to Trash with the rewritten bytes", async () => {

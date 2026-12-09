@@ -71,7 +71,7 @@ import {
 import {
   ByteSnapshotMissingError,
   type ByteSnapshotRef,
-  deviceCopySnapshot,
+  deviceCopyBytes,
   hydrateBytes,
   isByteSnapshotRef,
   readByteSnapshot,
@@ -3039,24 +3039,19 @@ export function createOfflineApi(
           const editable = replica.kind === "text" || replica.kind === "html";
           // Only a queued upload's file is known to be stored as it is; any other
           // file is read, so that the copy is still checked for text.
-          const stored =
-            reuseStoredBytes &&
-            !metadata &&
-            !symlink &&
-            !editable &&
-            replica.uploadOperationId
-              ? await deviceCopySnapshot(
-                  database,
-                  pending,
-                  intents,
-                  replica.path,
-                )
-              : undefined;
           let content = metadata
             ? new Uint8Array()
             : symlink
               ? (replica.linkTargetBytes ?? encoder.encode(replica.linkTarget))
-              : (stored ?? (await vault.read(replica.path)));
+              : reuseStoredBytes && !editable && replica.uploadOperationId
+                ? await deviceCopyBytes(
+                    database,
+                    vault,
+                    pending,
+                    intents,
+                    replica.path,
+                  )
+                : await vault.read(replica.path);
           if (!content) throw new Error("offline_file_unavailable");
           if (
             symlink &&
@@ -3256,9 +3251,15 @@ export function createOfflineApi(
           ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
           : metadata
             ? new Uint8Array()
-            : ((reuseStoredBytes
-                ? await deviceCopySnapshot(database, pending, moves, entry.path)
-                : undefined) ?? (await vault.read(entry.path)));
+            : reuseStoredBytes
+              ? await deviceCopyBytes(
+                  database,
+                  vault,
+                  pending,
+                  moves,
+                  entry.path,
+                )
+              : await vault.read(entry.path);
         if (!content) throw new Error("offline_file_unavailable");
         items.push({
           path: entry.path,

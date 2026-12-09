@@ -21,7 +21,7 @@ import {
   ByteSnapshotCapture,
   type ByteSnapshotId,
   type ByteSnapshotRef,
-  deviceCopySnapshot,
+  deviceCopyBytes,
   isByteSnapshotRef,
   putMoveIntent,
   readByteSnapshot,
@@ -337,12 +337,13 @@ export class OfflineMoves {
         continue;
       const content =
         replica.entryType === "file"
-          ? ((await deviceCopySnapshot(
+          ? await deviceCopyBytes(
               this.database,
+              this.vault,
               pending,
               intents,
               replica.path,
-            )) ?? (await this.vault.read(replica.path)))
+            )
           : undefined;
       if (
         (!replica.synced && !dependentPath(replica.path)) ||

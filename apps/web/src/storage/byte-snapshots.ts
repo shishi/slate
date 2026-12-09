@@ -4,6 +4,7 @@ import {
   type TextFormat,
 } from "../../../../shared/text-codec";
 import { operationId } from "../ui/browser-crypto";
+import { equalBytes } from "./bytes";
 import type {
   ConflictRecord,
   LocalPendingOperationRecord,
@@ -18,6 +19,7 @@ import {
   lastDeviceWrite,
   queuedWritesAt,
 } from "./device-write-order";
+import type { LocalVault } from "./local-vault";
 
 declare const byteSnapshotIdBrand: unique symbol;
 export type ByteSnapshotId = string & { readonly [byteSnapshotIdBrand]: true };
@@ -222,17 +224,26 @@ export function uploadDeviceBytes(file: {
     : file.content;
 }
 
-/** The snapshot `move` wrote to the device at `path`, while the move's entries still say what it wrote. */
+/** A snapshot a record holds for a path, and whether the device copy is certain to have its bytes. */
+type HeldSnapshot = { snapshot: ByteSnapshotRef; onDevice: boolean };
+
+/** The snapshot `move` holds for the file it put on the device at `path` unchanged. */
 function movedSnapshot(
   move: MoveIntentRecord,
   path: string,
-): ByteSnapshotRef | undefined {
+): HeldSnapshot | undefined {
   const offline = move.offline;
-  // A confirmed write the move waited for replaces entry bytes before the device copy follows.
-  if (!offline?.applied || offline.completedDependencies?.length)
-    return undefined;
+  if (!offline?.applied) return undefined;
   const entry = offline.entries.find((entry) => entry.destinationPath === path);
-  return entry?.rewrittenContent === undefined ? entry?.content : undefined;
+  if (!entry?.content || entry.rewrittenContent !== undefined) return undefined;
+  // A confirmed write the move waited for replaces the bytes of the entries it
+  // wrote, before the device copy follows. Other entries keep what the move wrote.
+  const replaced = offline.dependencies?.some(
+    (dependency) =>
+      offline.completedDependencies?.includes(dependency.operationId) &&
+      dependency.paths.includes(entry.replica.path),
+  );
+  return { snapshot: entry.content, onDevice: !replaced };
 }
 
 /** The snapshot the upload `write` put on the device at `path` without converting it. */
@@ -263,23 +274,26 @@ async function uploadedSnapshot(
 }
 
 /**
- * The snapshot that holds the device copy at `path` byte for byte, so a record
- * that needs those bytes can refer to it instead of reading and storing them again.
- * The copy comes from whichever changed the device last: a queued write at the
- * path or an offline move that names it. It has a snapshot when that is an upload
- * stored unconverted, or a move that carried the bytes unchanged. When the
- * records cannot say which came last, the device copy has to be read.
+ * The bytes of the device copy at `path`, for a record that keeps them: the
+ * snapshot that already holds them, so that they are not read and stored again,
+ * or else the bytes read from the device.
+ * A snapshot is returned only when it is certain to equal the device copy. The
+ * copy comes from whichever changed the device last, a queued write at the path
+ * or an offline move that names it. That record's snapshot is certain when it is
+ * an upload stored unconverted or a move that carried the bytes unchanged. When
+ * the records cannot say which came last, or the last one's bytes were replaced
+ * since, a snapshot is used only if it holds the very bytes read from the device.
  */
-export async function deviceCopySnapshot(
+export async function deviceCopyBytes(
   database: SlateDatabase,
+  vault: Pick<LocalVault, "read">,
   operations: readonly PendingOperationRecord[],
   moveIntents: readonly MoveIntentRecord[],
   path: string,
-): Promise<ByteSnapshotRef | undefined> {
-  const last = lastDeviceWrite<
-    DeviceWrite &
-      ({ write: LocalPendingOperationRecord } | { move: MoveIntentRecord })
-  >([
+): Promise<ByteSnapshotRef | Uint8Array | undefined> {
+  type Writer = DeviceWrite &
+    ({ write: LocalPendingOperationRecord } | { move: MoveIntentRecord });
+  const writers: Writer[] = [
     ...queuedWritesAt(operations, path).map((write) => ({
       deviceWriteOrder: write.deviceWriteOrder,
       write,
@@ -292,11 +306,27 @@ export async function deviceCopySnapshot(
         ),
       )
       .map((move) => ({ deviceWriteOrder: move.deviceWriteOrder, move })),
-  ]);
-  if (!last || last === "unknown") return undefined;
-  return "move" in last
-    ? movedSnapshot(last.move, path)
-    : uploadedSnapshot(database, last.write, path);
+  ];
+  const held = async (writer: Writer): Promise<HeldSnapshot | undefined> => {
+    if ("move" in writer) return movedSnapshot(writer.move, path);
+    const snapshot = await uploadedSnapshot(database, writer.write, path);
+    return snapshot && { snapshot, onDevice: true };
+  };
+  const last = lastDeviceWrite(writers);
+  const candidates =
+    last === "unknown"
+      ? await Promise.all(writers.map(held))
+      : [last && (await held(last))];
+  if (last !== "unknown" && candidates[0]?.onDevice)
+    return candidates[0].snapshot;
+  const bytes = await vault.read(path);
+  if (!bytes) return undefined;
+  for (const candidate of candidates) {
+    if (candidate?.snapshot.byteLength !== bytes.byteLength) continue;
+    const stored = await readByteSnapshot(database, candidate.snapshot);
+    if (stored && equalBytes(stored, bytes)) return candidate.snapshot;
+  }
+  return bytes;
 }
 
 function refsOf(
