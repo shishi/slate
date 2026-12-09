@@ -607,6 +607,12 @@ function parseOperationReceipt(
       /^[0-9a-f]{64}$/.test(receipt.operationFingerprint)
         ? receipt.operationFingerprint
         : undefined;
+    const referenceFingerprint =
+      "referenceFingerprint" in receipt &&
+      typeof receipt.referenceFingerprint === "string" &&
+      /^[0-9a-f]{64}$/.test(receipt.referenceFingerprint)
+        ? receipt.referenceFingerprint
+        : undefined;
     const contentDigest =
       "contentDigest" in receipt &&
       typeof receipt.contentDigest === "string" &&
@@ -618,6 +624,7 @@ function parseOperationReceipt(
       path: receipt.path,
       revision: receipt.revision,
       ...(operationFingerprint ? { operationFingerprint } : {}),
+      ...(referenceFingerprint ? { referenceFingerprint } : {}),
       ...(contentDigest ? { contentDigest } : {}),
       ...("frontmatterSource" in receipt &&
       typeof receipt.frontmatterSource === "string"
@@ -848,6 +855,19 @@ async function isReceiptForOperation<Bytes>(
     receipt.operationFingerprint ===
       (await operationIdentityFingerprint(operation, digest))
   );
+}
+
+/**
+ * Snapshot IDs are never reused for other bytes, so an operation's identity
+ * with its snapshots named by ID matches without reading them; another tab
+ * may already have collected them after sending the operation.
+ */
+function referenceFingerprint(
+  operation: PendingOperationRecord,
+): Promise<string> | undefined {
+  return pendingByteSnapshotRefs(operation).length > 0
+    ? operationIdentityFingerprint(operation, async (ref) => ref.byteSnapshotId)
+    : undefined;
 }
 
 export class SyncEngine {
@@ -2019,6 +2039,9 @@ export class SyncEngine {
     if (
       saved?.operationId === operationId &&
       (!identity ||
+        (saved.referenceFingerprint !== undefined &&
+          saved.referenceFingerprint ===
+            (await referenceFingerprint(identity))) ||
         (await isReceiptForOperation(saved, identity, (ref) =>
           this.#snapshotDigest(ref),
         ).catch((error: unknown) => {
@@ -3046,6 +3069,7 @@ export class SyncEngine {
           { path: canonical.path, revision: result.revision },
         ];
         const fingerprint = await this.#fingerprint(operation, sentBytes);
+        const references = await referenceFingerprint(operation);
         const digest = await this.#snapshotDigest(upload.content, sentBytes);
         try {
           await this.#mutationGate.runExclusive(async () => {
@@ -3144,6 +3168,7 @@ export class SyncEngine {
                   path: operation.path,
                   revision: result.revision,
                   operationFingerprint: fingerprint,
+                  ...(references ? { referenceFingerprint: references } : {}),
                   contentDigest: digest,
                   createdAt: operation.createdAt,
                   result: canonical,
@@ -3212,6 +3237,7 @@ export class SyncEngine {
             currentPending,
           );
           if (!sameOperation) return false;
+          const references = await referenceFingerprint(operation);
           const receipt =
             currentPending?.confirmationRequired === true ||
             operation.upload?.offlineRequest
@@ -3220,6 +3246,7 @@ export class SyncEngine {
                     operation,
                     sentBytes,
                   ),
+                  ...(references ? { referenceFingerprint: references } : {}),
                   // The fingerprint already hashed an upload's bytes.
                   contentDigest:
                     !operation.serverRequest && operation.upload

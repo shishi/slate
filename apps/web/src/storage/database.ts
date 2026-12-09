@@ -195,6 +195,8 @@ type MutationReceiptResult =
 export type SyncOperationReceipt = {
   operationId: string;
   operationFingerprint?: string;
+  /** The same identity with byte snapshots named by ID, so it still matches after they are collected. */
+  referenceFingerprint?: string;
 } & (
   | {
       path: string;

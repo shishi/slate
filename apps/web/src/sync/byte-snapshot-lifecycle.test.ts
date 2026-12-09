@@ -623,3 +623,50 @@ test.each(["Trash", "copy"] as const)(
     ).toBe(true);
   },
 );
+
+test("reports an upload another tab sent as saved after its bytes are released", async () => {
+  database = await openSlateDatabase(databaseName);
+  await putPendingOperation(database, {
+    ...offlineUpload("shared", new Uint8Array([7, 8, 9])),
+    upload: {
+      actor: "user",
+      client: "slate-web",
+      content: new Uint8Array([7, 8, 9]),
+      mediaType: "application/octet-stream",
+      offlineRequest: {
+        operationId: "shared",
+        actor: "user",
+        client: "slate-web",
+        path: "shared.bin",
+      },
+    },
+  });
+  const sent: string[] = [];
+  let releaseSend!: () => void;
+  const sending = new Promise<void>((resolve) => {
+    releaseSend = resolve;
+  });
+  const sender = engineFor(new MemoryVault(), async (operation) => {
+    sent.push(operation.operationId);
+    await sending;
+    return { status: "saved", revision: "server-1" };
+  });
+  const waiter = engineFor(new MemoryVault(), async (operation) => {
+    sent.push(operation.operationId);
+    return { status: "saved", revision: "server-1" };
+  });
+
+  const senderPass = sender.synchronize();
+  await vi.waitFor(() => expect(sent).toEqual(["shared"]));
+  const waited = waiter.synchronizeOperation("shared");
+  releaseSend();
+  await senderPass;
+
+  expect(await waited).toMatchObject({
+    status: "saved",
+    operationId: "shared",
+    revision: "server-1",
+  });
+  expect(sent).toEqual(["shared"]);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
