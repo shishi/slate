@@ -536,3 +536,90 @@ test("sends nothing when sync stops while a queued upload's bytes are read", asy
   expect(sent).toEqual([]);
   expect(await database.count("pendingOperations")).toBe(1);
 });
+
+test.each(["Trash", "copy"] as const)(
+  "keeps a %s cancellable when the server did not answer before sending",
+  async (kind) => {
+    database = await openSlateDatabase(databaseName);
+    const bytes = new Uint8Array([4, 5, 6]);
+    const replica = {
+      path: "kept.bin",
+      kind: "binary" as const,
+      revision: "server-1",
+      size: bytes.byteLength,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+      entryType: "file" as const,
+    };
+    await database.put("replica", replica);
+    const sent: string[] = [];
+    const engine = new SyncEngine({
+      database,
+      vault: new MemoryVault(),
+      transport: {
+        listEntries: async () => [],
+        readEntry: async () => new Uint8Array(),
+        save: async (sending) => {
+          sent.push(sending.operationId);
+          return { status: "saved", revision: "server-2" };
+        },
+        serverAnswers: async () => false,
+      },
+      readPersistence: async () => true,
+    });
+    await engine.enqueue(
+      kind === "Trash"
+        ? {
+            operationId: "queued",
+            path: "kept.bin",
+            baseRevision: "server-1",
+            content: "",
+            trash: {
+              actor: "user",
+              client: "slate-web",
+              items: [
+                {
+                  path: "kept.bin",
+                  baseRevision: "server-1",
+                  content: bytes,
+                  replica,
+                },
+              ],
+            },
+          }
+        : {
+            operationId: "queued",
+            path: "kept copy.bin",
+            baseRevision: "local-upload:queued",
+            content: "",
+            upload: {
+              actor: "user",
+              client: "slate-web",
+              copy: "single",
+              copyItems: [
+                { sourcePath: "kept.bin", destinationPath: "kept copy.bin" },
+              ],
+              content: bytes,
+              mediaType: "application/octet-stream",
+              files: [
+                {
+                  path: "kept copy.bin",
+                  content: bytes,
+                  mediaType: "application/octet-stream",
+                },
+              ],
+            },
+          },
+    );
+
+    await engine.synchronize();
+
+    expect(sent).toEqual([]);
+    expect(
+      kind === "Trash"
+        ? await engine.cancelTrash("queued")
+        : await engine.cancelCopy("queued"),
+    ).toBe(true);
+  },
+);

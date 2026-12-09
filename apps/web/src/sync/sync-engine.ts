@@ -2281,7 +2281,7 @@ export class SyncEngine {
 
     for (const operation of pending) {
       if (this.#stopped || this.#interrupting) return;
-      let currentOperation = operation.serverRequest
+      const currentOperation = operation.serverRequest
         ? operation
         : operation.trash
           ? await this.#mutationGate.runExclusive(async () => {
@@ -2328,13 +2328,16 @@ export class SyncEngine {
                             entry.confirmed?.revision ?? entry.baseRevision,
                           ],
                   );
-                  item.confirmed = {
-                    revision: `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`,
-                    content: capture.ref(new Uint8Array()),
-                  };
+                  const revision = `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`;
+                  // A pass that stops before sending leaves this for the next one.
+                  if (item.confirmed?.revision !== revision)
+                    item.confirmed = {
+                      revision,
+                      content: capture.ref(new Uint8Array()),
+                    };
                 }
-                current.trash.started = true;
-                await putPendingOperation(this.#database, current, capture);
+                if (capture.hasAdditions)
+                  await putPendingOperation(this.#database, current, capture);
               }
               return current;
             })
@@ -2364,20 +2367,6 @@ export class SyncEngine {
                 return current;
               })
             : operation;
-      if (operation.upload?.copy) {
-        currentOperation = await this.#mutationGate.runExclusive(async () => {
-          const current = await this.#database.get(
-            "pendingOperations",
-            operation.operationId,
-          );
-          if (!current?.upload || !isSameOperationIdentity(operation, current))
-            return undefined;
-          current.upload.started = true;
-          await this.#database.put("pendingOperations", current);
-          return current;
-        });
-        this.#update({ pendingCopy: undefined });
-      }
       if (!currentOperation) continue;
       if (
         this.#serverAnswered !== true &&
@@ -2405,6 +2394,28 @@ export class SyncEngine {
       try {
         const hydration = await this.#hydrateStored(currentOperation);
         if (!hydration) continue;
+        // Cancelling a Trash or copy stays possible until its request is about to start.
+        if (
+          (currentOperation.trash && !currentOperation.trash.started) ||
+          (currentOperation.upload?.copy && !currentOperation.upload.started)
+        ) {
+          const started = await this.#mutationGate.runExclusive(async () => {
+            if (signal.aborted) return false;
+            const current = await this.#database.get(
+              "pendingOperations",
+              operation.operationId,
+            );
+            if (!current || !isSameOperationIdentity(currentOperation, current))
+              return false;
+            if (current.trash) current.trash.started = true;
+            else if (current.upload) current.upload.started = true;
+            await this.#database.put("pendingOperations", current);
+            return true;
+          });
+          if (!started) continue;
+          if (currentOperation.upload?.copy)
+            this.#update({ pendingCopy: undefined });
+        }
         // Stopping cancels requests already sent; one started after it would still go out.
         if (signal.aborted) return;
         ({ operation: sending, bytes: sentBytes } = hydration);
