@@ -226,6 +226,49 @@ export function conflictByteSnapshotRefs(
   return refsOf((collect) => mapConflictBytes(conflict, collect));
 }
 
+declare const atomicWriteBrand: unique symbol;
+
+/** A readwrite transaction from `writeAtomically`; only such a transaction can add snapshots. */
+export type AtomicWriteTransaction<
+  Stores extends ArrayLike<StoreNames<SlateDatabaseSchema>> = ArrayLike<
+    StoreNames<SlateDatabaseSchema>
+  >,
+> = IDBPTransaction<SlateDatabaseSchema, Stores, "readwrite"> & {
+  readonly [atomicWriteBrand]: true;
+};
+
+/**
+ * Runs `write` in one readwrite transaction and aborts it when `write` throws.
+ * IndexedDB commits every request issued before the throw otherwise, which can
+ * delete or repoint an owner without the snapshot it now refers to.
+ */
+export async function writeAtomically<
+  Stores extends ArrayLike<StoreNames<SlateDatabaseSchema>>,
+  T,
+>(
+  database: SlateDatabase,
+  stores: Stores,
+  write: (transaction: AtomicWriteTransaction<Stores>) => Promise<T>,
+): Promise<T> {
+  const transaction = database.transaction(
+    stores,
+    "readwrite",
+  ) as AtomicWriteTransaction<Stores>;
+  try {
+    const result = await write(transaction);
+    await transaction.done;
+    return result;
+  } catch (error) {
+    void transaction.done.catch(() => undefined);
+    try {
+      transaction.abort();
+    } catch {
+      // The transaction already finished or aborted.
+    }
+    throw error;
+  }
+}
+
 /**
  * Turns byte arrays into references for one write. The same array object gets the
  * same reference, so a batch upload's first file and its primary content stay one snapshot.
@@ -267,17 +310,8 @@ export class ByteSnapshotCapture {
   }
 
   /** Adds the new snapshots; call inside the transaction that writes their first owner. */
-  async addTo(
-    store: Pick<
-      IDBPObjectStore<
-        SlateDatabaseSchema,
-        ArrayLike<StoreNames<SlateDatabaseSchema>>,
-        "byteSnapshots",
-        "readwrite"
-      >,
-      "add"
-    >,
-  ): Promise<void> {
+  async addTo(transaction: AtomicWriteTransaction): Promise<void> {
+    const store = transaction.objectStore("byteSnapshots");
     // Taken first, so a capture shared by several writes adds each snapshot once.
     for (const id of this.#added.splice(0)) {
       const bytes = this.#bytes.get(id);
@@ -347,45 +381,39 @@ export async function hydrateConflict(
   return mapConflictBytes(conflict, hydrateBytes(bytes));
 }
 
-type WriteTransaction = IDBPTransaction<
-  SlateDatabaseSchema,
-  ArrayLike<StoreNames<SlateDatabaseSchema>>,
-  "readwrite"
->;
-
 /**
  * Writes a record whose byte fields may still hold arrays: each array becomes a
  * snapshot added in the same transaction, and stored references pass through.
  */
 export async function storePendingOperation(
-  transaction: WriteTransaction,
+  transaction: AtomicWriteTransaction,
   operation: PendingOperationRecord<Uint8Array | ByteSnapshotRef>,
   capture = new ByteSnapshotCapture(),
 ): Promise<PendingOperationRecord> {
   const stored = mapPendingBytes(operation, capture.ref);
-  await capture.addTo(transaction.objectStore("byteSnapshots"));
+  await capture.addTo(transaction);
   await transaction.objectStore("pendingOperations").put(stored);
   return stored;
 }
 
 export async function storeConflict(
-  transaction: WriteTransaction,
+  transaction: AtomicWriteTransaction,
   conflict: ConflictRecord<Uint8Array | ByteSnapshotRef>,
   capture = new ByteSnapshotCapture(),
 ): Promise<ConflictRecord> {
   const stored = mapConflictBytes(conflict, capture.ref);
-  await capture.addTo(transaction.objectStore("byteSnapshots"));
+  await capture.addTo(transaction);
   await transaction.objectStore("conflicts").put(stored);
   return stored;
 }
 
 export async function storeMoveIntent(
-  transaction: WriteTransaction,
+  transaction: AtomicWriteTransaction,
   intent: MoveIntentRecord<Uint8Array | ByteSnapshotRef>,
   capture = new ByteSnapshotCapture(),
 ): Promise<MoveIntentRecord> {
   const stored = mapMoveIntentBytes(intent, capture.ref);
-  await capture.addTo(transaction.objectStore("byteSnapshots"));
+  await capture.addTo(transaction);
   await transaction.objectStore("moveIntents").put(stored);
   return stored;
 }
@@ -396,26 +424,22 @@ export async function putPendingOperation(
   operation: PendingOperationRecord<Uint8Array | ByteSnapshotRef>,
   capture?: ByteSnapshotCapture,
 ): Promise<PendingOperationRecord> {
-  const transaction = database.transaction(
+  return writeAtomically(
+    database,
     ["pendingOperations", "byteSnapshots"],
-    "readwrite",
+    (transaction) => storePendingOperation(transaction, operation, capture),
   );
-  const stored = await storePendingOperation(transaction, operation, capture);
-  await transaction.done;
-  return stored;
 }
 
 export async function putConflict(
   database: SlateDatabase,
   conflict: ConflictRecord<Uint8Array | ByteSnapshotRef>,
 ): Promise<ConflictRecord> {
-  const transaction = database.transaction(
+  return writeAtomically(
+    database,
     ["conflicts", "byteSnapshots"],
-    "readwrite",
+    (transaction) => storeConflict(transaction, conflict),
   );
-  const stored = await storeConflict(transaction, conflict);
-  await transaction.done;
-  return stored;
 }
 
 export async function putMoveIntent(
@@ -423,13 +447,11 @@ export async function putMoveIntent(
   intent: MoveIntentRecord<Uint8Array | ByteSnapshotRef>,
   capture?: ByteSnapshotCapture,
 ): Promise<MoveIntentRecord> {
-  const transaction = database.transaction(
+  return writeAtomically(
+    database,
     ["moveIntents", "byteSnapshots"],
-    "readwrite",
+    (transaction) => storeMoveIntent(transaction, intent, capture),
   );
-  const stored = await storeMoveIntent(transaction, intent, capture);
-  await transaction.done;
-  return stored;
 }
 
 export async function readByteSnapshot(

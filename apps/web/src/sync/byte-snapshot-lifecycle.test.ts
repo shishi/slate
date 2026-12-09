@@ -400,3 +400,66 @@ test("restores and sends a queued Trash's file bytes after a restart, then relea
   expect(await database.count("pendingOperations")).toBe(0);
   expect(await database.count("byteSnapshots")).toBe(0);
 });
+
+test("sends a queued edit and the Trash after it once storing the edit's result can be written again", async () => {
+  database = await openSlateDatabase(databaseName);
+  const replica = {
+    path: "note.md",
+    kind: "text" as const,
+    revision: "server-1",
+    size: 4,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+    entryType: "file" as const,
+  };
+  await database.put("replica", replica);
+  const vault = new MemoryVault();
+  await vault.write("note.md", new TextEncoder().encode("old\n"));
+  const sent: string[] = [];
+  const engine = engineFor(vault, async (sending) => {
+    sent.push(sending.operationId);
+    return { status: "saved", revision: `server-${sent.length + 1}` };
+  });
+  await engine.enqueue({
+    operationId: "edit",
+    path: "note.md",
+    baseRevision: "server-1",
+    content: "edited\n",
+  });
+  await engine.enqueue({
+    operationId: "trash",
+    path: "note.md",
+    baseRevision: "server-1",
+    content: "",
+    trash: {
+      actor: "user",
+      client: "slate-web",
+      items: [
+        {
+          path: "note.md",
+          baseRevision: "server-1",
+          pendingOperationId: "edit",
+          content: new TextEncoder().encode("edited\n"),
+          replica,
+        },
+      ],
+    },
+  });
+  const add = IDBObjectStore.prototype.add;
+  vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
+    this: IDBObjectStore,
+    ...args: Parameters<IDBObjectStore["add"]>
+  ) {
+    if (this.name === "byteSnapshots")
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    return add.apply(this, args);
+  });
+  await engine.synchronize();
+  vi.restoreAllMocks();
+
+  await engine.synchronize();
+
+  expect(sent).toEqual(["edit", "edit", "trash"]);
+  expect(await database.count("pendingOperations")).toBe(0);
+});

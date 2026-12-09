@@ -46,6 +46,7 @@ import {
   readByteSnapshot,
   readByteSnapshots,
   storeConflict,
+  writeAtomically,
 } from "../storage/byte-snapshots";
 import { equalBytes } from "../storage/bytes";
 import type {
@@ -2634,76 +2635,77 @@ export class SyncEngine {
         const trash = currentOperation.trash;
         const sent = hydrateBytes(sentBytes);
         await this.#mutationGate.runExclusive(async () => {
-          const transaction = this.#database.transaction(
+          await writeAtomically(
+            this.#database,
             ["pendingOperations", "conflicts", "byteSnapshots"],
-            "readwrite",
-          );
-          const current = await transaction
-            .objectStore("pendingOperations")
-            .get(operation.operationId);
-          if (isSameOperationIdentity(operation, current)) {
-            for (const [index, item] of trash.items.entries()) {
-              if (
-                item.replica.entryType === "directory" ||
-                isAlreadyRemoved(item, serverDeleted(item.path))
-              )
-                continue;
-              const server = result.files.find(
-                (entry) => entry.path === item.path,
-              );
-              await storeConflict(transaction, {
-                operationId: `${operation.operationId}:trash:${index}`,
-                path: item.path,
-                baseRevision: item.confirmed?.revision ?? item.baseRevision,
-                createdAt: operation.createdAt,
-                trash: {
-                  ...trash,
-                  items: [item],
-                  ...(trash.roots
-                    ? {
-                        roots: trash.roots.filter(
-                          (root) =>
-                            item.path === root.path ||
-                            item.path.startsWith(`${root.path}/`),
-                        ),
-                      }
-                    : {}),
-                },
-                localValue:
-                  item.replica.kind === "binary"
-                    ? ""
-                    : decoder.decode(
-                        sent(item.confirmed?.content ?? item.content),
-                      ),
-                ...(item.replica.kind === "binary"
-                  ? { localBytes: item.confirmed?.content ?? item.content }
-                  : {}),
-                serverValue: server?.serverValue ?? "",
-                serverRevision: server?.serverRevision ?? "",
-                ...(server?.serverRevision
-                  ? {
-                      serverBytes: server.serverBytes,
-                      serverMediaType: server.serverMediaType,
-                      serverLinkTarget: server.serverLinkTarget,
-                      serverUpdatedAt: server.serverUpdatedAt,
-                      ...(server.serverFrontmatterSource !== undefined
+            async (transaction) => {
+              const current = await transaction
+                .objectStore("pendingOperations")
+                .get(operation.operationId);
+              if (isSameOperationIdentity(operation, current)) {
+                for (const [index, item] of trash.items.entries()) {
+                  if (
+                    item.replica.entryType === "directory" ||
+                    isAlreadyRemoved(item, serverDeleted(item.path))
+                  )
+                    continue;
+                  const server = result.files.find(
+                    (entry) => entry.path === item.path,
+                  );
+                  await storeConflict(transaction, {
+                    operationId: `${operation.operationId}:trash:${index}`,
+                    path: item.path,
+                    baseRevision: item.confirmed?.revision ?? item.baseRevision,
+                    createdAt: operation.createdAt,
+                    trash: {
+                      ...trash,
+                      items: [item],
+                      ...(trash.roots
                         ? {
-                            serverFrontmatterSource:
-                              server.serverFrontmatterSource,
+                            roots: trash.roots.filter(
+                              (root) =>
+                                item.path === root.path ||
+                                item.path.startsWith(`${root.path}/`),
+                            ),
                           }
                         : {}),
-                      ...(server.serverTextFormat
-                        ? { serverTextFormat: server.serverTextFormat }
-                        : {}),
-                    }
-                  : { serverDeleted: true }),
-              });
-            }
-            await transaction
-              .objectStore("pendingOperations")
-              .delete(operation.operationId);
-          }
-          await transaction.done;
+                    },
+                    localValue:
+                      item.replica.kind === "binary"
+                        ? ""
+                        : decoder.decode(
+                            sent(item.confirmed?.content ?? item.content),
+                          ),
+                    ...(item.replica.kind === "binary"
+                      ? { localBytes: item.confirmed?.content ?? item.content }
+                      : {}),
+                    serverValue: server?.serverValue ?? "",
+                    serverRevision: server?.serverRevision ?? "",
+                    ...(server?.serverRevision
+                      ? {
+                          serverBytes: server.serverBytes,
+                          serverMediaType: server.serverMediaType,
+                          serverLinkTarget: server.serverLinkTarget,
+                          serverUpdatedAt: server.serverUpdatedAt,
+                          ...(server.serverFrontmatterSource !== undefined
+                            ? {
+                                serverFrontmatterSource:
+                                  server.serverFrontmatterSource,
+                              }
+                            : {}),
+                          ...(server.serverTextFormat
+                            ? { serverTextFormat: server.serverTextFormat }
+                            : {}),
+                        }
+                      : { serverDeleted: true }),
+                  });
+                }
+                await transaction
+                  .objectStore("pendingOperations")
+                  .delete(operation.operationId);
+              }
+            },
+          );
         });
         if (this.#state.pendingTrash?.operationId === operation.operationId)
           this.#update({ pendingTrash: undefined });
@@ -2792,7 +2794,8 @@ export class SyncEngine {
         const files = upload.files;
         await this.#mutationGate.runExclusive(async () => {
           const capture = new ByteSnapshotCapture();
-          const transaction = this.#database.transaction(
+          await writeAtomically(
+            this.#database,
             [
               "pendingOperations",
               "conflicts",
@@ -2800,85 +2803,87 @@ export class SyncEngine {
               "drafts",
               "byteSnapshots",
             ],
-            "readwrite",
-          );
-          const current = await transaction
-            .objectStore("pendingOperations")
-            .get(operation.operationId);
-          if (isSameOperationIdentity(operation, current)) {
-            for (const [index, file] of files.entries()) {
-              const server = result.files.find(
-                (entry) => entry.path === file.path,
-              );
-              const operationId = `${operation.operationId}:upload:${index}`;
-              const { files: _, ...singleUpload } = upload;
-              let content = file.content;
-              if (file.textFormat) {
-                const related = (
-                  await transaction.objectStore("pendingOperations").getAll()
-                )
-                  .filter(
-                    (candidate) =>
-                      candidate.path === file.path &&
-                      !candidate.upload &&
-                      !candidate.trash,
-                  )
-                  .sort(byCreatedAt);
-                const latest = related.at(-1);
-                const draft = await transaction
-                  .objectStore("drafts")
-                  .get(file.path);
-                const value =
-                  draft && (!latest || draft.updatedAt >= latest.createdAt)
-                    ? draft.content
-                    : latest?.content;
-                if (value !== undefined)
-                  content = capture.ref(
-                    encodeEditableText(value, file.textFormat),
+            async (transaction) => {
+              const current = await transaction
+                .objectStore("pendingOperations")
+                .get(operation.operationId);
+              if (isSameOperationIdentity(operation, current)) {
+                for (const [index, file] of files.entries()) {
+                  const server = result.files.find(
+                    (entry) => entry.path === file.path,
                   );
-                for (const candidate of related)
-                  await transaction
-                    .objectStore("pendingOperations")
-                    .delete(candidate.operationId);
-              }
-              await storeConflict(
-                transaction,
-                {
-                  operationId,
-                  path: file.path,
-                  baseRevision: operation.baseRevision,
-                  createdAt: operation.createdAt,
-                  localValue: "",
-                  serverValue: "",
-                  upload: {
-                    ...singleUpload,
-                    content,
-                    mediaType: file.mediaType,
-                  },
-                  serverRevision: server?.serverRevision ?? "",
-                  ...(server?.serverBytes
-                    ? {
-                        serverBytes: server.serverBytes,
-                        serverMediaType: server.serverMediaType,
-                        serverUpdatedAt: server.serverUpdatedAt,
-                      }
-                    : { serverDeleted: true }),
-                },
-                capture,
-              );
-              const replica = await transaction
-                .objectStore("replica")
-                .get(file.path);
-              if (replica)
+                  const operationId = `${operation.operationId}:upload:${index}`;
+                  const { files: _, ...singleUpload } = upload;
+                  let content = file.content;
+                  if (file.textFormat) {
+                    const related = (
+                      await transaction
+                        .objectStore("pendingOperations")
+                        .getAll()
+                    )
+                      .filter(
+                        (candidate) =>
+                          candidate.path === file.path &&
+                          !candidate.upload &&
+                          !candidate.trash,
+                      )
+                      .sort(byCreatedAt);
+                    const latest = related.at(-1);
+                    const draft = await transaction
+                      .objectStore("drafts")
+                      .get(file.path);
+                    const value =
+                      draft && (!latest || draft.updatedAt >= latest.createdAt)
+                        ? draft.content
+                        : latest?.content;
+                    if (value !== undefined)
+                      content = capture.ref(
+                        encodeEditableText(value, file.textFormat),
+                      );
+                    for (const candidate of related)
+                      await transaction
+                        .objectStore("pendingOperations")
+                        .delete(candidate.operationId);
+                  }
+                  await storeConflict(
+                    transaction,
+                    {
+                      operationId,
+                      path: file.path,
+                      baseRevision: operation.baseRevision,
+                      createdAt: operation.createdAt,
+                      localValue: "",
+                      serverValue: "",
+                      upload: {
+                        ...singleUpload,
+                        content,
+                        mediaType: file.mediaType,
+                      },
+                      serverRevision: server?.serverRevision ?? "",
+                      ...(server?.serverBytes
+                        ? {
+                            serverBytes: server.serverBytes,
+                            serverMediaType: server.serverMediaType,
+                            serverUpdatedAt: server.serverUpdatedAt,
+                          }
+                        : { serverDeleted: true }),
+                    },
+                    capture,
+                  );
+                  const replica = await transaction
+                    .objectStore("replica")
+                    .get(file.path);
+                  if (replica)
+                    await transaction
+                      .objectStore("replica")
+                      .put({ ...replica, uploadOperationId: operationId });
+                }
                 await transaction
-                  .objectStore("replica")
-                  .put({ ...replica, uploadOperationId: operationId });
-            }
-            await transaction
-              .objectStore("pendingOperations")
-              .delete(operation.operationId);
-          }
-          await transaction.done;
+                  .objectStore("pendingOperations")
+                  .delete(operation.operationId);
+              }
+            },
+          );
         });
         continue;
       }
@@ -2938,44 +2943,45 @@ export class SyncEngine {
                 )
               : encoder.encode(conflict.localValue);
           }
-          const transaction = this.#database.transaction(
+          await writeAtomically(
+            this.#database,
             ["pendingOperations", "conflicts", "drafts", "byteSnapshots"],
-            "readwrite",
-          );
-          const pendingOperations =
-            transaction.objectStore("pendingOperations");
-          const currentPending = await pendingOperations.get(
-            operation.operationId,
-          );
-          if (isSameOperationIdentity(operation, currentPending)) {
-            if (operation.createFile) {
-              const related = (await pendingOperations.getAll())
-                .filter(
-                  (candidate): candidate is LocalPendingOperationRecord =>
-                    candidate.path === operation.path &&
-                    candidate.baseRevision === operation.baseRevision,
-                )
-                .sort(byCreatedAt);
-              const latest = related.at(-1);
-              const draft = await transaction
-                .objectStore("drafts")
-                .get(operation.path);
-              const selected =
-                draft && (!latest || draft.updatedAt >= latest.createdAt)
-                  ? draft
-                  : latest;
-              if (selected) {
-                conflict.localValue = selected.content;
-                conflict.frontmatterSource = selected.frontmatterSource;
-                conflict.authoredAt = selected.authoredAt;
+            async (transaction) => {
+              const pendingOperations =
+                transaction.objectStore("pendingOperations");
+              const currentPending = await pendingOperations.get(
+                operation.operationId,
+              );
+              if (isSameOperationIdentity(operation, currentPending)) {
+                if (operation.createFile) {
+                  const related = (await pendingOperations.getAll())
+                    .filter(
+                      (candidate): candidate is LocalPendingOperationRecord =>
+                        candidate.path === operation.path &&
+                        candidate.baseRevision === operation.baseRevision,
+                    )
+                    .sort(byCreatedAt);
+                  const latest = related.at(-1);
+                  const draft = await transaction
+                    .objectStore("drafts")
+                    .get(operation.path);
+                  const selected =
+                    draft && (!latest || draft.updatedAt >= latest.createdAt)
+                      ? draft
+                      : latest;
+                  if (selected) {
+                    conflict.localValue = selected.content;
+                    conflict.frontmatterSource = selected.frontmatterSource;
+                    conflict.authoredAt = selected.authoredAt;
+                  }
+                  for (const candidate of related)
+                    await pendingOperations.delete(candidate.operationId);
+                }
+                await storeConflict(transaction, conflict);
+                await pendingOperations.delete(operation.operationId);
               }
-              for (const candidate of related)
-                await pendingOperations.delete(candidate.operationId);
-            }
-            await storeConflict(transaction, conflict);
-            await pendingOperations.delete(operation.operationId);
-          }
-          await transaction.done;
+            },
+          );
         });
         continue;
       }
@@ -3232,7 +3238,8 @@ export class SyncEngine {
             if (!cached || !equalBytes(cached, file.content))
               await this.#vault.write(file.path, file.content);
           }
-          const transaction = this.#database.transaction(
+          await writeAtomically(
+            this.#database,
             [
               "replica",
               "pendingOperations",
@@ -3241,204 +3248,211 @@ export class SyncEngine {
               "conflicts",
               "byteSnapshots",
             ],
-            "readwrite",
-          );
-          // Bytes sent unchanged keep their snapshot; converted text gets a new one.
-          const capture = new ByteSnapshotCapture(sentBytes);
-          const pendingOperations =
-            transaction.objectStore("pendingOperations");
-          const requests: Array<PromiseLike<unknown>> = uploadedReplicas
-            ? uploadedReplicas
-                .filter((replica) => !moveOwnedPaths.has(replica.path))
-                .map((replica) =>
-                  transaction.objectStore("replica").put(replica),
-                )
-            : moveOwnedPaths.has(operation.path)
-              ? []
-              : [
-                  transaction.objectStore("replica").put({
-                    path: operation.path,
-                    kind:
-                      operation.upload && !operation.upload.textFormat
-                        ? "binary"
-                        : operation.createDirectory
-                          ? "metadata"
-                          : current?.kind === "html"
-                            ? "html"
-                            : "text",
-                    revision: result.revision,
-                    frontmatterSource: result.frontmatterSource,
-                    size: canonicalBytes.byteLength,
-                    synced: true,
-                    lastAccessed: Date.now(),
-                    onlineOnly: false,
-                    entryType: current?.entryType ?? "file",
-                    hidden: current?.hidden,
-                    updatedAt: result.updatedAt ?? current?.updatedAt,
-                    ...(current?.textFormat
-                      ? { textFormat: current.textFormat }
-                      : {}),
-                    ...(operation.upload
-                      ? { mediaType: operation.upload.mediaType }
-                      : {}),
-                  }),
-                ];
-          for (const intent of dependentMoves) {
-            if (!intent.offline) continue;
-            const dependency = intent.offline.dependencies?.find(
-              (dependency) => dependency.operationId === operation.operationId,
-            );
-            for (const entry of intent.offline.entries) {
-              if (!dependency?.paths.includes(entry.replica.path)) continue;
-              const revision =
-                result.uploadedEntries?.find(
-                  (file) => file.path === entry.replica.path,
-                )?.revision ?? result.revision;
-              entry.replica = {
-                ...entry.replica,
-                revision,
-                synced: true,
-                updatedAt: result.updatedAt ?? entry.replica.updatedAt,
-                uploadOperationId: undefined,
-              };
-              const content = operationContentFiles(
-                sending,
-                canonicalContent,
-              ).find((file) => file.path === entry.replica.path)?.content;
-              if (content) entry.content = capture.ref(content);
-              if (entry.replica.path in intent.offline.referenceRevisions)
-                intent.offline.referenceRevisions[entry.replica.path] =
-                  revision;
-            }
-            intent.offline.completedDependencies = [
-              ...(intent.offline.completedDependencies ?? []),
-              operation.operationId,
-            ];
-            requests.push(transaction.objectStore("moveIntents").put(intent));
-          }
-          requests.push(pendingOperations.delete(operation.operationId));
-          for (const queued of await pendingOperations.getAll()) {
-            if (
-              !operation.upload &&
-              !operation.createFile &&
-              queued.baseRevision ===
-                `local-create:${operation.operationId}:${encodeURIComponent(operation.path)}`
-            ) {
-              const merged = mergeText(
-                operation.content,
-                queued.content,
-                canonicalContent,
-              );
-              if (merged === null) {
-                requests.push(
-                  transaction.objectStore("conflicts").put({
-                    operationId: queued.operationId,
-                    path: queued.path,
-                    baseRevision: result.revision,
-                    localValue: queued.content,
-                    authoredAt: queued.authoredAt,
-                    frontmatterSource: queued.frontmatterSource,
-                    serverValue: canonicalContent,
-                    serverRevision: result.revision,
-                    serverFrontmatterSource: result.frontmatterSource,
-                    ...(current?.textFormat
-                      ? { serverTextFormat: current.textFormat }
-                      : {}),
-                    createdAt: queued.createdAt,
-                  }),
+            async (transaction) => {
+              // Bytes sent unchanged keep their snapshot; converted text gets a new one.
+              const capture = new ByteSnapshotCapture(sentBytes);
+              const pendingOperations =
+                transaction.objectStore("pendingOperations");
+              const requests: Array<PromiseLike<unknown>> = uploadedReplicas
+                ? uploadedReplicas
+                    .filter((replica) => !moveOwnedPaths.has(replica.path))
+                    .map((replica) =>
+                      transaction.objectStore("replica").put(replica),
+                    )
+                : moveOwnedPaths.has(operation.path)
+                  ? []
+                  : [
+                      transaction.objectStore("replica").put({
+                        path: operation.path,
+                        kind:
+                          operation.upload && !operation.upload.textFormat
+                            ? "binary"
+                            : operation.createDirectory
+                              ? "metadata"
+                              : current?.kind === "html"
+                                ? "html"
+                                : "text",
+                        revision: result.revision,
+                        frontmatterSource: result.frontmatterSource,
+                        size: canonicalBytes.byteLength,
+                        synced: true,
+                        lastAccessed: Date.now(),
+                        onlineOnly: false,
+                        entryType: current?.entryType ?? "file",
+                        hidden: current?.hidden,
+                        updatedAt: result.updatedAt ?? current?.updatedAt,
+                        ...(current?.textFormat
+                          ? { textFormat: current.textFormat }
+                          : {}),
+                        ...(operation.upload
+                          ? { mediaType: operation.upload.mediaType }
+                          : {}),
+                      }),
+                    ];
+              for (const intent of dependentMoves) {
+                if (!intent.offline) continue;
+                const dependency = intent.offline.dependencies?.find(
+                  (dependency) =>
+                    dependency.operationId === operation.operationId,
                 );
-                requests.push(pendingOperations.delete(queued.operationId));
-              } else {
-                queued.resolvedBaseRevision = result.revision;
-                queued.resolvedContent = merged;
+                for (const entry of intent.offline.entries) {
+                  if (!dependency?.paths.includes(entry.replica.path)) continue;
+                  const revision =
+                    result.uploadedEntries?.find(
+                      (file) => file.path === entry.replica.path,
+                    )?.revision ?? result.revision;
+                  entry.replica = {
+                    ...entry.replica,
+                    revision,
+                    synced: true,
+                    updatedAt: result.updatedAt ?? entry.replica.updatedAt,
+                    uploadOperationId: undefined,
+                  };
+                  const content = operationContentFiles(
+                    sending,
+                    canonicalContent,
+                  ).find((file) => file.path === entry.replica.path)?.content;
+                  if (content) entry.content = capture.ref(content);
+                  if (entry.replica.path in intent.offline.referenceRevisions)
+                    intent.offline.referenceRevisions[entry.replica.path] =
+                      revision;
+                }
+                intent.offline.completedDependencies = [
+                  ...(intent.offline.completedDependencies ?? []),
+                  operation.operationId,
+                ];
+                requests.push(
+                  transaction.objectStore("moveIntents").put(intent),
+                );
+              }
+              requests.push(pendingOperations.delete(operation.operationId));
+              for (const queued of await pendingOperations.getAll()) {
+                if (
+                  !operation.upload &&
+                  !operation.createFile &&
+                  queued.baseRevision ===
+                    `local-create:${operation.operationId}:${encodeURIComponent(operation.path)}`
+                ) {
+                  const merged = mergeText(
+                    operation.content,
+                    queued.content,
+                    canonicalContent,
+                  );
+                  if (merged === null) {
+                    requests.push(
+                      transaction.objectStore("conflicts").put({
+                        operationId: queued.operationId,
+                        path: queued.path,
+                        baseRevision: result.revision,
+                        localValue: queued.content,
+                        authoredAt: queued.authoredAt,
+                        frontmatterSource: queued.frontmatterSource,
+                        serverValue: canonicalContent,
+                        serverRevision: result.revision,
+                        serverFrontmatterSource: result.frontmatterSource,
+                        ...(current?.textFormat
+                          ? { serverTextFormat: current.textFormat }
+                          : {}),
+                        createdAt: queued.createdAt,
+                      }),
+                    );
+                    requests.push(pendingOperations.delete(queued.operationId));
+                  } else {
+                    queued.resolvedBaseRevision = result.revision;
+                    queued.resolvedContent = merged;
+                    requests.push(pendingOperations.put(queued));
+                  }
+                }
+                if (
+                  !queued.trash?.items.some(
+                    (item) => item.pendingOperationId === operation.operationId,
+                  )
+                )
+                  continue;
+                for (const item of queued.trash.items) {
+                  if (item.pendingOperationId !== operation.operationId)
+                    continue;
+                  const uploaded = sending.serverRequest
+                    ? undefined
+                    : sending.upload?.files?.find(
+                        (file) => file.path === item.path,
+                      );
+                  const content =
+                    operation.createDirectory ||
+                    uploaded?.entryType === "directory"
+                      ? new Uint8Array()
+                      : uploaded?.entryType === "symlink"
+                        ? uploaded.content
+                        : operationContentFiles(sending, canonicalContent).find(
+                            (file) => file.path === item.path,
+                          )?.content;
+                  const revision =
+                    result.uploadedEntries?.find(
+                      (file) => file.path === item.path,
+                    )?.revision ?? result.revision;
+                  if (content)
+                    item.confirmed = {
+                      revision,
+                      content: capture.ref(content),
+                    };
+                }
                 requests.push(pendingOperations.put(queued));
               }
-            }
-            if (
-              !queued.trash?.items.some(
-                (item) => item.pendingOperationId === operation.operationId,
-              )
-            )
-              continue;
-            for (const item of queued.trash.items) {
-              if (item.pendingOperationId !== operation.operationId) continue;
-              const uploaded = sending.serverRequest
-                ? undefined
-                : sending.upload?.files?.find(
-                    (file) => file.path === item.path,
+              if (uploadedReplicas && createdUploads)
+                for (const [index, replica] of uploadedReplicas.entries()) {
+                  if (!replica.textFormat) continue;
+                  const local = createdUploads[index];
+                  requests.push(
+                    transaction.objectStore("settings").put({
+                      key: `createdRevision:${local.revision}`,
+                      value: replica.revision,
+                    }),
                   );
-              const content =
-                operation.createDirectory || uploaded?.entryType === "directory"
-                  ? new Uint8Array()
-                  : uploaded?.entryType === "symlink"
-                    ? uploaded.content
-                    : operationContentFiles(sending, canonicalContent).find(
-                        (file) => file.path === item.path,
-                      )?.content;
-              const revision =
-                result.uploadedEntries?.find((file) => file.path === item.path)
-                  ?.revision ?? result.revision;
-              if (content)
-                item.confirmed = { revision, content: capture.ref(content) };
-            }
-            requests.push(pendingOperations.put(queued));
-          }
-          if (uploadedReplicas && createdUploads)
-            for (const [index, replica] of uploadedReplicas.entries()) {
-              if (!replica.textFormat) continue;
-              const local = createdUploads[index];
-              requests.push(
-                transaction.objectStore("settings").put({
-                  key: `createdRevision:${local.revision}`,
-                  value: replica.revision,
-                }),
-              );
-            }
-          if (operation.baseRevision.startsWith("local-create:")) {
-            requests.push(
-              transaction.objectStore("settings").put({
-                key: `createdRevision:${operation.baseRevision}`,
-                value: result.revision,
-              }),
-            );
-          }
-          if (
-            operation.upload?.textFormat &&
-            originalCreatedRevision?.startsWith("local-create:")
-          )
-            requests.push(
-              transaction.objectStore("settings").put({
-                key: `createdRevision:${originalCreatedRevision}`,
-                value: result.revision,
-              }),
-            );
-          if (receipt) {
-            requests.push(
-              transaction.objectStore("settings").put({
-                key: operationOutcomeKey(operation.operationId),
-                value: JSON.stringify({
-                  operationId: operation.operationId,
-                  path: operation.path,
-                  revision: result.revision,
-                  ...receipt,
-                  ...(operation.upload?.offlineRequest
-                    ? {
-                        offlineUpload: {
-                          request: operation.upload.offlineRequest,
-                          mediaType: operation.upload.mediaType,
-                        },
-                      }
-                    : {}),
-                  ...(contentMerged ? { merged: true } : {}),
-                }),
-              }),
-            );
-          }
-          requests.push(
-            capture.addTo(transaction.objectStore("byteSnapshots")),
+                }
+              if (operation.baseRevision.startsWith("local-create:")) {
+                requests.push(
+                  transaction.objectStore("settings").put({
+                    key: `createdRevision:${operation.baseRevision}`,
+                    value: result.revision,
+                  }),
+                );
+              }
+              if (
+                operation.upload?.textFormat &&
+                originalCreatedRevision?.startsWith("local-create:")
+              )
+                requests.push(
+                  transaction.objectStore("settings").put({
+                    key: `createdRevision:${originalCreatedRevision}`,
+                    value: result.revision,
+                  }),
+                );
+              if (receipt) {
+                requests.push(
+                  transaction.objectStore("settings").put({
+                    key: operationOutcomeKey(operation.operationId),
+                    value: JSON.stringify({
+                      operationId: operation.operationId,
+                      path: operation.path,
+                      revision: result.revision,
+                      ...receipt,
+                      ...(operation.upload?.offlineRequest
+                        ? {
+                            offlineUpload: {
+                              request: operation.upload.offlineRequest,
+                              mediaType: operation.upload.mediaType,
+                            },
+                          }
+                        : {}),
+                      ...(contentMerged ? { merged: true } : {}),
+                    }),
+                  }),
+                );
+              }
+              requests.push(capture.addTo(transaction));
+              await Promise.all(requests);
+            },
           );
-          await Promise.all(requests);
-          await transaction.done;
           return true;
         });
       } catch {

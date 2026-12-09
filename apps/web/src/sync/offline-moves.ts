@@ -24,6 +24,7 @@ import {
   isByteSnapshotRef,
   putMoveIntent,
   readByteSnapshot,
+  writeAtomically,
 } from "../storage/byte-snapshots";
 import {
   type LocalPendingOperationRecord,
@@ -826,7 +827,8 @@ export class OfflineMoves {
     intent: MoveIntentRecord,
     result: OperationResult,
   ): Promise<void> {
-    if (!intent.offline) return;
+    const offline = intent.offline;
+    if (!offline) return;
     const pending = (await this.database.getAll("pendingOperations")).filter(
       (operation): operation is LocalPendingOperationRecord =>
         !operation.upload?.request && !operation.serverRequest,
@@ -863,7 +865,8 @@ export class OfflineMoves {
       if (!edited.has(updated.path))
         await this.vault.write(updated.path, encoder.encode(file.content));
     }
-    const transaction = this.database.transaction(
+    await writeAtomically(
+      this.database,
       [
         "replica",
         "settings",
@@ -871,111 +874,111 @@ export class OfflineMoves {
         "pendingOperations",
         "byteSnapshots",
       ],
-      "readwrite",
-    );
-    // Bytes the move already stored keep their snapshot; converted text gets a new one.
-    const capture = new ByteSnapshotCapture();
-    for (const queued of pending) {
-      if (!queued.trash) continue;
-      let changed = false;
-      for (const item of queued.trash.items) {
-        if (item.pendingOperationId !== intent.operationId) continue;
-        const entry = intent.offline.entries.find(
-          (entry) => entry.destinationPath === item.path,
-        );
-        if (!entry) continue;
-        const updated = canonical.get(item.path);
-        item.confirmed = {
-          revision: updated?.revision ?? entry.replica.revision,
-          content: capture.ref(
-            entry.replica.entryType === "directory"
-              ? new Uint8Array()
-              : entry.replica.entryType === "symlink"
-                ? (entry.replica.linkTargetBytes ??
-                  encoder.encode(entry.replica.linkTarget))
-                : updated
-                  ? encoder.encode(updated.content)
-                  : entry.rewrittenContent === undefined
-                    ? (entry.content ?? item.content)
-                    : encoder.encode(entry.rewrittenContent),
-          ),
-        };
-        changed = true;
-      }
-      if (changed)
-        await transaction.objectStore("pendingOperations").put(queued);
-    }
-    for (const entry of intent.offline.entries) {
-      const current = await transaction
-        .objectStore("replica")
-        .get(entry.destinationPath);
-      const updated = canonical.get(entry.destinationPath);
-      const revision = updated?.revision ?? entry.replica.revision;
-      if (
-        entry.rewrittenContent !== undefined ||
-        (entry.replica.entryType === "file" &&
-          intent.offline.dependencies?.some((dependency) =>
-            dependency.paths.includes(entry.replica.path),
-          ))
-      )
+      async (transaction) => {
+        // Bytes the move already stored keep their snapshot; converted text gets a new one.
+        const capture = new ByteSnapshotCapture();
+        for (const queued of pending) {
+          if (!queued.trash) continue;
+          let changed = false;
+          for (const item of queued.trash.items) {
+            if (item.pendingOperationId !== intent.operationId) continue;
+            const entry = offline.entries.find(
+              (entry) => entry.destinationPath === item.path,
+            );
+            if (!entry) continue;
+            const updated = canonical.get(item.path);
+            item.confirmed = {
+              revision: updated?.revision ?? entry.replica.revision,
+              content: capture.ref(
+                entry.replica.entryType === "directory"
+                  ? new Uint8Array()
+                  : entry.replica.entryType === "symlink"
+                    ? (entry.replica.linkTargetBytes ??
+                      encoder.encode(entry.replica.linkTarget))
+                    : updated
+                      ? encoder.encode(updated.content)
+                      : entry.rewrittenContent === undefined
+                        ? (entry.content ?? item.content)
+                        : encoder.encode(entry.rewrittenContent),
+              ),
+            };
+            changed = true;
+          }
+          if (changed)
+            await transaction.objectStore("pendingOperations").put(queued);
+        }
+        for (const entry of offline.entries) {
+          const current = await transaction
+            .objectStore("replica")
+            .get(entry.destinationPath);
+          const updated = canonical.get(entry.destinationPath);
+          const revision = updated?.revision ?? entry.replica.revision;
+          if (
+            entry.rewrittenContent !== undefined ||
+            (entry.replica.entryType === "file" &&
+              offline.dependencies?.some((dependency) =>
+                dependency.paths.includes(entry.replica.path),
+              ))
+          )
+            await transaction.objectStore("settings").put({
+              key: `createdRevision:local-create:${intent.operationId}:${encodeURIComponent(entry.destinationPath)}`,
+              value: revision,
+            });
+          if (
+            current &&
+            !dependents.some((later) =>
+              later.offline?.entries.some(
+                (item) => item.replica.path === entry.destinationPath,
+              ),
+            )
+          )
+            await transaction.objectStore("replica").put({
+              ...current,
+              revision,
+              synced: !edited.has(entry.destinationPath),
+              size: updated?.size ?? current.size,
+            });
+          for (const dependent of dependents) {
+            const child = dependent.offline?.entries.find(
+              (item) => item.replica.path === entry.destinationPath,
+            );
+            if (!child) continue;
+            child.replica = { ...child.replica, revision, synced: true };
+            const content = updated
+              ? encoder.encode(updated.content)
+              : entry.rewrittenContent === undefined
+                ? entry.content
+                : encoder.encode(entry.rewrittenContent);
+            child.content = content && capture.ref(content);
+            if (
+              dependent.offline &&
+              entry.destinationPath in dependent.offline.referenceRevisions
+            )
+              dependent.offline.referenceRevisions[entry.destinationPath] =
+                revision;
+          }
+        }
+        for (const dependent of dependents) {
+          if (!dependent.offline) continue;
+          dependent.offline.completedDependencies = [
+            ...new Set([
+              ...(dependent.offline.completedDependencies ?? []),
+              intent.operationId,
+            ]),
+          ];
+          await transaction.objectStore("moveIntents").put(dependent);
+        }
+        await capture.addTo(transaction);
+        const epoch = await transaction
+          .objectStore("settings")
+          .get("mutationEpoch");
         await transaction.objectStore("settings").put({
-          key: `createdRevision:local-create:${intent.operationId}:${encodeURIComponent(entry.destinationPath)}`,
-          value: revision,
+          key: "mutationEpoch",
+          value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
         });
-      if (
-        current &&
-        !dependents.some((later) =>
-          later.offline?.entries.some(
-            (item) => item.replica.path === entry.destinationPath,
-          ),
-        )
-      )
-        await transaction.objectStore("replica").put({
-          ...current,
-          revision,
-          synced: !edited.has(entry.destinationPath),
-          size: updated?.size ?? current.size,
-        });
-      for (const dependent of dependents) {
-        const child = dependent.offline?.entries.find(
-          (item) => item.replica.path === entry.destinationPath,
-        );
-        if (!child) continue;
-        child.replica = { ...child.replica, revision, synced: true };
-        const content = updated
-          ? encoder.encode(updated.content)
-          : entry.rewrittenContent === undefined
-            ? entry.content
-            : encoder.encode(entry.rewrittenContent);
-        child.content = content && capture.ref(content);
-        if (
-          dependent.offline &&
-          entry.destinationPath in dependent.offline.referenceRevisions
-        )
-          dependent.offline.referenceRevisions[entry.destinationPath] =
-            revision;
-      }
-    }
-    for (const dependent of dependents) {
-      if (!dependent.offline) continue;
-      dependent.offline.completedDependencies = [
-        ...new Set([
-          ...(dependent.offline.completedDependencies ?? []),
-          intent.operationId,
-        ]),
-      ];
-      await transaction.objectStore("moveIntents").put(dependent);
-    }
-    await capture.addTo(transaction.objectStore("byteSnapshots"));
-    const epoch = await transaction
-      .objectStore("settings")
-      .get("mutationEpoch");
-    await transaction.objectStore("settings").put({
-      key: "mutationEpoch",
-      value: typeof epoch?.value === "number" ? epoch.value + 1 : 1,
-    });
-    await transaction.objectStore("moveIntents").delete(intent.operationId);
-    await transaction.done;
+        await transaction.objectStore("moveIntents").delete(intent.operationId);
+      },
+    );
     this.observe({ ...intent, result, status: "completed" }, true);
   }
 

@@ -5,6 +5,7 @@ import {
   collectUnreferencedByteSnapshots,
   isSameSnapshot,
   pendingByteSnapshotRefs,
+  writeAtomically,
 } from "./byte-snapshots";
 import { equalBytes } from "./bytes";
 import type {
@@ -413,8 +414,7 @@ export async function registerPendingMutationClaim(
     "undoIntents",
     ...(capture?.hasAdditions ? (["byteSnapshots"] as const) : []),
   ];
-  const transaction = database.transaction(stores, "readwrite");
-  try {
+  return writeAtomically(database, stores, async (transaction) => {
     const settings = transaction.objectStore("settings");
     const key = pendingClaimKey(claimId);
     const [
@@ -439,7 +439,6 @@ export async function registerPendingMutationClaim(
       typeof existing.value === "object" &&
       "kind" in existing.value
     ) {
-      await transaction.done;
       if (existing.value.kind !== "pending") {
         throw new Error("mutation_claim_kind_mismatch");
       }
@@ -453,7 +452,6 @@ export async function registerPendingMutationClaim(
     ) {
       await settings.put({ key, value: legacy.value });
       await settings.delete(legacy.key);
-      await transaction.done;
       return legacy.value;
     }
     const activeIntents = await retireRecreatedCompletedMappings(
@@ -504,28 +502,10 @@ export async function registerPendingMutationClaim(
           ? { ...operation, autoMerge: false }
           : operation,
     };
-    if (capture?.hasAdditions)
-      await capture.addTo(transaction.objectStore("byteSnapshots"));
+    if (capture?.hasAdditions) await capture.addTo(transaction);
     await settings.put({ key, value: claim });
-    await transaction.done;
     return claim;
-  } catch (error) {
-    // Requests already issued would otherwise commit without the claim that owns them.
-    abortQuietly(transaction);
-    throw error;
-  }
-}
-
-function abortQuietly(transaction: {
-  abort(): void;
-  done: Promise<void>;
-}): void {
-  void transaction.done.catch(() => undefined);
-  try {
-    transaction.abort();
-  } catch {
-    // The transaction already finished or aborted.
-  }
+  });
 }
 
 export async function readMutationClaim(
