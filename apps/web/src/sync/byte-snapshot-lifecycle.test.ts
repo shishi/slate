@@ -1077,6 +1077,80 @@ test("moves a file offline with the bytes an earlier offline move put at its pat
   expect(await device.vault.read("final.bin")).toEqual(other);
 });
 
+test("moves a folder to Trash offline with the file an offline move put where its upload was", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const other = new Uint8Array([1, 2, 3]);
+  const synced = {
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+  } as const;
+  await database.put("replica", {
+    path: "folder",
+    kind: "other",
+    revision: "server:folder",
+    size: 0,
+    entryType: "directory",
+    ...synced,
+  });
+  await database.put("replica", {
+    path: "other.bin",
+    kind: "binary",
+    revision: "server:other.bin",
+    size: other.byteLength,
+    mediaType: "application/octet-stream",
+    entryType: "file",
+    ...synced,
+  });
+  const device = offlineDevice();
+  device.server.set("other.bin", other);
+  await device.vault.write("other.bin", other);
+  await device.api.uploadFiles?.({
+    ...audit,
+    operationId: "upload",
+    parentPath: "folder",
+    files: [new File([photo], "photo.bin")],
+  });
+  const moveOffline = async (sourcePath: string, destinationPath: string) => {
+    const move = { ...audit, sourcePath, destinationPath };
+    const preview = await device.api.previewMove(move);
+    await device.api.moveEntry({
+      ...move,
+      operationId: `move:${destinationPath}`,
+      confirmationId: preview.confirmationId,
+    });
+  };
+  await moveOffline("folder/photo.bin", "folder/moved.bin");
+  await moveOffline("other.bin", "folder/photo.bin");
+
+  await device.api.trashEntry({
+    ...audit,
+    operationId: "trash",
+    path: "folder",
+  });
+
+  await device.reconnect();
+  const trash = device.sent.find(
+    (operation) => operation.operationId === "trash",
+  );
+  // A move keeps a file's revision, so each file carries the revision of the
+  // file that was moved to its path last.
+  expect(
+    Object.fromEntries(
+      (trash?.trash?.items ?? [])
+        .filter((item) => item.replica.entryType === "file")
+        .map((item) => [
+          item.path,
+          [item.confirmed?.revision ?? item.baseRevision, [...item.content]],
+        ]),
+    ),
+  ).toEqual({
+    "folder/moved.bin": ["server:folder/photo.bin", [255, 0, 8, 17]],
+    "folder/photo.bin": ["server:other.bin", [1, 2, 3]],
+  });
+});
+
 test("queues Trash with the device's bytes when the upload it follows is sent meanwhile", async () => {
   database = await openSlateDatabase(databaseName);
   const device = offlineDevice();

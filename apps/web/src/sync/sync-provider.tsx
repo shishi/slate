@@ -128,6 +128,7 @@ import {
   SyncEngine,
   type SyncState,
   type SyncTransport,
+  trashDependency,
 } from "./sync-engine";
 
 export type SyncServices = {
@@ -3262,8 +3263,7 @@ export function createOfflineApi(
             (item) => item.destinationPath === entry.path,
           ),
         );
-        const dependencyId =
-          dependency?.operationId ?? movedDependency?.operationId;
+        const dependencyId = trashDependency(dependency, movedDependency);
         const symlink =
           entry.entryType === "symlink" && entry.linkTarget !== undefined;
         const metadata = entry.entryType === "directory";

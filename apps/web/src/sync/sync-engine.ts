@@ -458,6 +458,19 @@ export function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
   );
 }
 
+/**
+ * The write a queued Trash of a path follows: the newer of the last queued
+ * write at the path and the last offline move into it.
+ */
+export function trashDependency(
+  write: { operationId: string; createdAt: number } | undefined,
+  move: { operationId: string; createdAt: number } | undefined,
+): string | undefined {
+  return write && (!move || write.createdAt > move.createdAt)
+    ? write.operationId
+    : move?.operationId;
+}
+
 function creationReplica(
   operation: LocalPendingOperationRecord<Uint8Array>,
   file?: NonNullable<
@@ -1857,7 +1870,7 @@ export class SyncEngine {
               ),
             );
             if (
-              (latest?.operationId ?? movedDependency?.operationId) !==
+              trashDependency(latest, movedDependency) !==
               item.pendingOperationId
             ) {
               await consumeMutationClaim(this.#database, claim);
