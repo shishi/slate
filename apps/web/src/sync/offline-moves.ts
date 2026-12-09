@@ -35,6 +35,7 @@ import {
   type ReplicaRecord,
   type SlateDatabase,
 } from "../storage/database";
+import { nextDeviceWriteOrder } from "../storage/device-write-order";
 import type { LocalVault } from "../storage/local-vault";
 import { operationId, sha256Digest } from "../ui/browser-crypto";
 
@@ -320,15 +321,6 @@ export class OfflineMoves {
       existingPaths,
       sources,
     });
-    const latestWrites = new Map<string, LocalPendingOperationRecord>();
-    for (const operation of [...pending].sort(
-      (left, right) => left.createdAt - right.createdAt,
-    ))
-      if (!operation.trash)
-        for (const path of operation.upload?.files?.map(
-          (file) => file.path,
-        ) ?? [operation.path])
-          latestWrites.set(path, operation);
     const entries: NonNullable<PreparedMoveIntent["offline"]>["entries"] = [];
     for (const replica of replicas) {
       const destinationPath = mappedPath(replica.path, canonicalMoves);
@@ -347,7 +339,7 @@ export class OfflineMoves {
         replica.entryType === "file"
           ? ((await deviceCopySnapshot(
               this.database,
-              latestWrites.get(replica.path),
+              pending,
               intents,
               replica.path,
             )) ?? (await this.vault.read(replica.path)))
@@ -493,6 +485,7 @@ export class OfflineMoves {
       if ((await snapshot(fresh.offline)) !== (await snapshot(intent.offline)))
         throw new ApiError(409, "confirmation_stale");
       intent.operationId = request.operationId;
+      intent.deviceWriteOrder = await nextDeviceWriteOrder(this.database);
       // The bytes read for the move are stored once; applying reuses them from memory.
       const capture = new ByteSnapshotCapture();
       const stored = await putMoveIntent(this.database, intent, capture);

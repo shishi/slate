@@ -2153,9 +2153,12 @@ describe("SyncEngine", () => {
             "syncOperationOutcome:stale-success-snapshot",
           ),
         ).toBeUndefined();
-        expect(
-          await firstDatabase.get("pendingOperations", original.operationId),
-        ).toEqual(currentRecord === "deleted" ? undefined : replacement);
+        const remaining = await firstDatabase.get(
+          "pendingOperations",
+          original.operationId,
+        );
+        if (currentRecord === "deleted") expect(remaining).toBeUndefined();
+        else expect(remaining).toMatchObject(replacement);
         expect(await firstDatabase.get("replica", "note.md")).toEqual(
           existingReplica,
         );

@@ -136,6 +136,8 @@ export type LocalPendingOperationRecord<Bytes = ByteSnapshotRef> = {
   baseRevision: string;
   content: string;
   createdAt: number;
+  /** Where this operation's change to the device's files falls among queued writes and offline moves. */
+  deviceWriteOrder?: number;
   autoMerge?: boolean;
   confirmationRequired?: boolean;
   serverRequest?: never;
@@ -236,7 +238,7 @@ export type SyncOperationReceipt = {
 
 export type ConflictRecord<Bytes = ByteSnapshotRef> = Omit<
   LocalPendingOperationRecord<Bytes>,
-  "content"
+  "content" | "deviceWriteOrder"
 > & {
   localValue: string;
   serverValue: string;
@@ -313,6 +315,11 @@ export type SettingRecord =
       value: number;
     }
   | {
+      /** The last position handed out by `nextDeviceWriteOrder`. */
+      key: "deviceWriteOrder";
+      value: number;
+    }
+  | {
       key: `documentReferences:${string}`;
       value: string;
     };
@@ -339,6 +346,8 @@ export type MoveIntentRecord<Bytes = ByteSnapshotRef> = {
   moves?: MoveIntentMove[];
   confirmationId?: string;
   createdAt: number;
+  /** Where an offline move's change to the device's files falls among queued writes and offline moves. */
+  deviceWriteOrder?: number;
   status: "queued" | "moving" | "completed" | "conflict";
   offline?: {
     applied?: true;

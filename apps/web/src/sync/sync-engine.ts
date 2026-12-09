@@ -63,6 +63,11 @@ import type {
   SlateDatabase,
   SyncOperationReceipt,
 } from "../storage/database";
+import {
+  lastDeviceWrite,
+  nextDeviceWriteOrder,
+  queuedWritesAt,
+} from "../storage/device-write-order";
 import type { LocalVault } from "../storage/local-vault";
 import {
   operationId as newOperationId,
@@ -459,16 +464,23 @@ export function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
 }
 
 /**
- * The write a queued Trash of a path follows: the newer of the last queued
- * write at the path and the last offline move into it.
+ * The operation a queued Trash of `path` follows: whichever of the queued writes
+ * at the path and the offline moves into it changed the device last.
+ * `"unknown"` when the records cannot say which that is.
  */
 export function trashDependency(
-  write: { operationId: string; createdAt: number } | undefined,
-  move: { operationId: string; createdAt: number } | undefined,
-): string | undefined {
-  return write && (!move || write.createdAt > move.createdAt)
-    ? write.operationId
-    : move?.operationId;
+  path: string,
+  operations: readonly PendingOperationRecord[],
+  moveIntents: readonly MoveIntentRecord[],
+): LocalPendingOperationRecord | MoveIntentRecord | "unknown" | undefined {
+  return lastDeviceWrite<LocalPendingOperationRecord | MoveIntentRecord>([
+    ...queuedWritesAt(operations, path),
+    ...moveIntents.filter(
+      (intent) =>
+        intent.offline?.applied &&
+        intent.offline.entries.some((entry) => entry.destinationPath === path),
+    ),
+  ]);
 }
 
 function creationReplica(
@@ -1811,9 +1823,7 @@ export class SyncEngine {
           await consumeMutationClaim(this.#database, claim);
           throw new Error("trash_blocked_by_unsynced_work");
         }
-        const moved = (await this.#database.getAll("moveIntents"))
-          .filter((intent) => intent.offline?.applied)
-          .sort((left, right) => left.createdAt - right.createdAt);
+        const moveIntents = await this.#database.getAll("moveIntents");
         if (operation.path !== claim.payload.path) {
           await consumeMutationClaim(this.#database, claim);
           throw new MutationPathError("stale_mutation_path");
@@ -1845,25 +1855,10 @@ export class SyncEngine {
             throw new Error("trash_blocked_by_unsynced_work");
           }
           if (item.pendingOperationId) {
-            const latest = pending
-              .filter(
-                (candidate) =>
-                  !candidate.trash &&
-                  (candidate.path === item.path ||
-                    candidate.upload?.files?.some(
-                      (file) => file.path === item.path,
-                    )),
-              )
-              .sort(byCreatedAt)
-              .at(-1);
-            const movedDependency = moved.findLast((intent) =>
-              intent.offline?.entries.some(
-                (entry) => entry.destinationPath === item.path,
-              ),
-            );
+            const followed = trashDependency(item.path, pending, moveIntents);
             if (
-              trashDependency(latest, movedDependency) !==
-              item.pendingOperationId
+              followed === "unknown" ||
+              followed?.operationId !== item.pendingOperationId
             ) {
               await consumeMutationClaim(this.#database, claim);
               throw new Error("trash_blocked_by_unsynced_work");
@@ -1899,6 +1894,7 @@ export class SyncEngine {
         }
       }
       const hydrated = await this.#hydrateWith(operation, capture.bytes);
+      operation.deviceWriteOrder = await nextDeviceWriteOrder(this.#database);
       if (
         operation.createFile ||
         operation.createDirectory ||
@@ -3030,7 +3026,12 @@ export class SyncEngine {
             operationId: operation.operationId,
           },
         });
-        const { content, ...operationIdentity } = operation;
+        // A conflict is no longer a write waiting on the device, so it leaves the write order.
+        const {
+          content,
+          deviceWriteOrder: _order,
+          ...operationIdentity
+        } = operation;
         const conflict: ConflictRecord<Uint8Array | ByteSnapshotRef> = {
           ...operationIdentity,
           localValue: content,
@@ -4307,6 +4308,7 @@ export class SyncEngine {
             latestPending?.authoredAt ??
             conflict.authoredAt,
           createdAt: Date.now(),
+          deviceWriteOrder: await nextDeviceWriteOrder(this.#database),
           confirmationRequired: true,
         };
         const transaction = this.#database.transaction(
@@ -4679,6 +4681,7 @@ export class SyncEngine {
             draft.updatedAt,
             prior ? prior.createdAt + 1 : draft.updatedAt,
           ),
+          deviceWriteOrder: await nextDeviceWriteOrder(this.#database),
         };
         await this.#vault.write(draft.path, encoder.encode(draft.content));
         const transaction = this.#database.transaction(

@@ -1209,6 +1209,148 @@ test.each([
   },
 );
 
+/** Device clocks under which timestamps do not say what was written last. */
+const misleadingClocks = [
+  ["two offline moves and the edit share one clock value", 2, 2_000],
+  ["the device clock moved back before the edit", 1, 1_500],
+] as const;
+
+/** Uploads a note, renames it `renames` times at one clock value, then edits it with the clock at `editAt`. */
+async function editAfterRenames(
+  device: ReturnType<typeof offlineDevice>,
+  renames: number,
+  editAt: number,
+): Promise<string> {
+  vi.setSystemTime(1_000);
+  await uploadNote(device.api);
+  vi.setSystemTime(2_000);
+  let path = "note.md";
+  for (let index = 0; index < renames; index += 1) {
+    await renameOffline(device.api, path, `renamed-${index}.md`);
+    path = `renamed-${index}.md`;
+  }
+  vi.setSystemTime(editAt);
+  await device.engine.enqueue({
+    operationId: "edit",
+    path,
+    baseRevision: (await database?.get("replica", path))?.revision ?? "",
+    content: "edited\n",
+  });
+  return path;
+}
+
+test.each(misleadingClocks)(
+  "moves a file offline with its edited bytes when %s",
+  async (_case, renames, editAt) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    const path = await editAfterRenames(device, renames, editAt);
+
+    await renameOffline(device.api, path, "final.md");
+
+    expect(new TextDecoder().decode(await device.vault.read("final.md"))).toBe(
+      "edited\n",
+    );
+  },
+);
+
+test.each(misleadingClocks)(
+  "moves a file to Trash with its edited bytes when %s",
+  async (_case, renames, editAt) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    const path = await editAfterRenames(device, renames, editAt);
+
+    await device.api.trashEntry({ ...audit, operationId: "trash", path });
+
+    expect(await queuedTrashFiles("trash")).toEqual({
+      [path]: [101, 100, 105, 116, 101, 100, 10],
+    });
+  },
+);
+
+test.each(misleadingClocks)(
+  "sends Trash for the revision its file's edit got when %s",
+  async (_case, renames, editAt) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    const path = await editAfterRenames(device, renames, editAt);
+    device.answers.set("edit", { status: "saved", revision: "server:edited" });
+    await device.api.trashEntry({ ...audit, operationId: "trash", path });
+
+    await device.reconnect();
+
+    const trash = device.sent.find(
+      (operation) => operation.operationId === "trash",
+    );
+    expect(
+      trash?.trash?.items.map(
+        (item) => item.confirmed?.revision ?? item.baseRevision,
+      ),
+    ).toEqual(["server:edited"]);
+  },
+);
+
+/** Leaves queued writes and offline moves as a version that kept no write order stored them. */
+async function storeWithoutWriteOrder(): Promise<void> {
+  if (!database) throw new Error("database unavailable");
+  for (const operation of await database.getAll("pendingOperations")) {
+    if (operation.serverRequest) continue;
+    const { deviceWriteOrder: _order, ...stored } = operation;
+    await database.put("pendingOperations", stored);
+  }
+  for (const intent of await database.getAll("moveIntents")) {
+    const { deviceWriteOrder: _order, ...stored } = intent;
+    await database.put("moveIntents", stored);
+  }
+}
+
+test.each(misleadingClocks)(
+  "moves a file offline with its edited bytes when no write order was stored and %s",
+  async (_case, renames, editAt) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    const path = await editAfterRenames(device, renames, editAt);
+    await storeWithoutWriteOrder();
+
+    await renameOffline(device.api, path, "final.md");
+
+    expect(new TextDecoder().decode(await device.vault.read("final.md"))).toBe(
+      "edited\n",
+    );
+  },
+);
+
+test.each(misleadingClocks)(
+  "refuses Trash until the file is synced when no write order was stored and %s",
+  async (_case, renames, editAt) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    const path = await editAfterRenames(device, renames, editAt);
+    await storeWithoutWriteOrder();
+
+    await expect(
+      device.api.trashEntry({ ...audit, operationId: "trash", path }),
+    ).rejects.toThrow("trash_blocked_by_unsynced_work");
+
+    expect(await database.get("pendingOperations", "trash")).toBeUndefined();
+    await device.reconnect();
+    expect(
+      await device.api.trashEntry({ ...audit, operationId: "trash", path }),
+    ).toMatchObject({ path });
+  },
+);
+
 test("copies a file from the server as text after an offline move when its bytes are text", async () => {
   database = await openSlateDatabase(databaseName);
   await database.put("settings", { key: "autoUpdateLinks", value: false });

@@ -3047,17 +3047,7 @@ export function createOfflineApi(
             replica.uploadOperationId
               ? await deviceCopySnapshot(
                   database,
-                  pending
-                    .filter(
-                      (operation) =>
-                        !operation.trash &&
-                        (operation.path === replica.path ||
-                          operation.upload?.files?.some(
-                            (file) => file.path === replica.path,
-                          )),
-                    )
-                    .sort(byCreatedAt)
-                    .at(-1),
+                  pending,
                   intents,
                   replica.path,
                 )
@@ -3210,9 +3200,6 @@ export function createOfflineApi(
         !operation.upload?.request && !operation.serverRequest,
     );
     const moves = await database.getAll("moveIntents");
-    const moved = moves
-      .filter((intent) => intent.offline?.applied)
-      .sort((left, right) => left.createdAt - right.createdAt);
     const roots: Array<{ path: string; baseRevision: string }> = [];
     for (const root of requested) {
       const replica = replicas.find((entry) => entry.path === root.path);
@@ -3249,33 +3236,12 @@ export function createOfflineApi(
           )
         )
           throw new Error("move_reconciliation_pending");
-        const dependency =
-          entry.entryType === "file" ||
-          entry.entryType === "directory" ||
-          entry.entryType === "symlink"
-            ? pending
-                .filter(
-                  (operation) =>
-                    !operation.trash &&
-                    (operation.path === entry.path ||
-                      operation.upload?.files?.some(
-                        (file) => file.path === entry.path,
-                      )),
-                )
-                .sort(byCreatedAt)
-                .at(-1)
-            : undefined;
-        const movedDependency = moved.findLast((intent) =>
-          intent.offline?.entries.some(
-            (item) => item.destinationPath === entry.path,
-          ),
-        );
-        const dependencyId = trashDependency(dependency, movedDependency);
+        const followed = trashDependency(entry.path, pending, moves);
         const symlink =
           entry.entryType === "symlink" && entry.linkTarget !== undefined;
         const metadata = entry.entryType === "directory";
         if (
-          (!entry.synced && !dependencyId) ||
+          (!entry.synced && !followed) ||
           entry.onlineOnly ||
           (!metadata &&
             !symlink &&
@@ -3283,24 +3249,22 @@ export function createOfflineApi(
               !["text", "html", "binary"].includes(entry.kind)))
         )
           throw new Error("offline_trash_unavailable");
+        // Trash is sent for the revision that change produces, so it is not queued on a guess.
+        if (followed === "unknown")
+          throw new Error("trash_blocked_by_unsynced_work");
         const content = symlink
           ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
           : metadata
             ? new Uint8Array()
             : ((reuseStoredBytes
-                ? await deviceCopySnapshot(
-                    database,
-                    dependency,
-                    moves,
-                    entry.path,
-                  )
+                ? await deviceCopySnapshot(database, pending, moves, entry.path)
                 : undefined) ?? (await vault.read(entry.path)));
         if (!content) throw new Error("offline_file_unavailable");
         items.push({
           path: entry.path,
           baseRevision: entry.path === root.path ? revision : entry.revision,
           replica: entry,
-          ...(dependencyId ? { pendingOperationId: dependencyId } : {}),
+          ...(followed ? { pendingOperationId: followed.operationId } : {}),
           content,
         });
       }

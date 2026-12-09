@@ -13,6 +13,11 @@ import type {
   SlateDatabase,
   SlateDatabaseSchema,
 } from "./database";
+import {
+  type DeviceWrite,
+  lastDeviceWrite,
+  queuedWritesAt,
+} from "./device-write-order";
 
 declare const byteSnapshotIdBrand: unique symbol;
 export type ByteSnapshotId = string & { readonly [byteSnapshotIdBrand]: true };
@@ -260,32 +265,38 @@ async function uploadedSnapshot(
 /**
  * The snapshot that holds the device copy at `path` byte for byte, so a record
  * that needs those bytes can refer to it instead of reading and storing them again.
- * The copy comes from the newer of `latest`, the newest pending write at the path,
- * and the newest offline move that names the path. It has a snapshot when that is
- * an upload stored unconverted, or a move that carried the bytes unchanged.
+ * The copy comes from whichever changed the device last: a queued write at the
+ * path or an offline move that names it. It has a snapshot when that is an upload
+ * stored unconverted, or a move that carried the bytes unchanged. When the
+ * records cannot say which came last, the device copy has to be read.
  */
 export async function deviceCopySnapshot(
   database: SlateDatabase,
-  latest: LocalPendingOperationRecord | undefined,
+  operations: readonly PendingOperationRecord[],
   moveIntents: readonly MoveIntentRecord[],
   path: string,
 ): Promise<ByteSnapshotRef | undefined> {
-  const move = moveIntents
-    .filter((intent) =>
-      intent.offline?.entries.some(
-        (entry) =>
-          entry.replica.path === path || entry.destinationPath === path,
-      ),
-    )
-    .sort((left, right) => left.createdAt - right.createdAt)
-    .at(-1);
-  if (!move) return latest && uploadedSnapshot(database, latest, path);
-  if (!latest || latest.createdAt < move.createdAt)
-    return movedSnapshot(move, path);
-  // Equal timestamps do not say which of the two wrote the copy last.
-  return latest.createdAt > move.createdAt
-    ? uploadedSnapshot(database, latest, path)
-    : undefined;
+  const last = lastDeviceWrite<
+    DeviceWrite &
+      ({ write: LocalPendingOperationRecord } | { move: MoveIntentRecord })
+  >([
+    ...queuedWritesAt(operations, path).map((write) => ({
+      deviceWriteOrder: write.deviceWriteOrder,
+      write,
+    })),
+    ...moveIntents
+      .filter((intent) =>
+        intent.offline?.entries.some(
+          (entry) =>
+            entry.replica.path === path || entry.destinationPath === path,
+        ),
+      )
+      .map((move) => ({ deviceWriteOrder: move.deviceWriteOrder, move })),
+  ]);
+  if (!last || last === "unknown") return undefined;
+  return "move" in last
+    ? movedSnapshot(last.move, path)
+    : uploadedSnapshot(database, last.write, path);
 }
 
 function refsOf(
