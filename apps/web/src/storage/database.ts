@@ -462,25 +462,47 @@ type UpgradeTransaction = IDBPTransaction<
 type StoredBytes = Uint8Array | ByteSnapshotRef;
 
 /**
+ * FNV-1a over little-endian 32-bit words, with an xor-shift so high bits reach
+ * low ones. Synchronous because the upgrade transaction commits at the first
+ * await that is not an IndexedDB request.
+ */
+function bytesHash(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const mix = (hash: number, value: number) => {
+    const mixed = Math.imul(hash ^ value, 0x01000193);
+    return mixed ^ (mixed >>> 15);
+  };
+  let hash = 0x811c9dc5;
+  let index = 0;
+  for (; index + 4 <= bytes.byteLength; index += 4)
+    hash = mix(hash, view.getUint32(index, true));
+  for (; index < bytes.byteLength; index += 1)
+    hash = mix(hash, view.getUint8(index));
+  return hash >>> 0;
+}
+
+/**
  * Moves byte arrays that earlier versions embedded in records into `byteSnapshots`.
  * Equal bytes get one snapshot, so records that earlier compared equal by content
  * (a claim and the pending operation it became) still compare equal by reference.
+ * Only snapshots with the same length and hash are read back to compare bytes.
  */
 async function migrateInlineBytes(
   transaction: UpgradeTransaction,
 ): Promise<void> {
   const snapshots = transaction.objectStore("byteSnapshots");
-  const idsByLength = new Map<number, ByteSnapshotId[]>();
+  const idsByContent = new Map<string, ByteSnapshotId[]>();
   const snapshotFor = async (bytes: Uint8Array): Promise<ByteSnapshotRef> => {
-    const sameLength = idsByLength.get(bytes.byteLength) ?? [];
-    for (const byteSnapshotId of sameLength) {
+    const key = `${bytes.byteLength}:${bytesHash(bytes)}`;
+    const candidates = idsByContent.get(key) ?? [];
+    for (const byteSnapshotId of candidates) {
       const candidate = await snapshots.get(byteSnapshotId);
       if (candidate && equalBytes(candidate.bytes, bytes))
         return { byteSnapshotId, byteLength: bytes.byteLength };
     }
     const byteSnapshotId = newByteSnapshotId();
     await snapshots.add({ id: byteSnapshotId, bytes });
-    idsByLength.set(bytes.byteLength, [...sameLength, byteSnapshotId]);
+    idsByContent.set(key, [...candidates, byteSnapshotId]);
     return { byteSnapshotId, byteLength: bytes.byteLength };
   };
   const referenceInline = async <Row>(

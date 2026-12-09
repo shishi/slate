@@ -389,6 +389,118 @@ describe("byte snapshot migration", () => {
     },
   );
 
+  test("reads at most one snapshot back per row when many rows share one byte length", async () => {
+    const name = "slate-byte-migration-same-length";
+    const operations = Array.from({ length: 32 }, (_, index) => ({
+      operationId: `upload-${index}`,
+      path: `upload-${index}.bin`,
+      baseRevision: `local-create:upload-${index}`,
+      content: "",
+      createdAt: index,
+      upload: {
+        ...actor,
+        content: new Uint8Array(16_384).fill(index),
+        mediaType: binary,
+      },
+    }));
+    const claims = operations.map((operation) => ({
+      key: `mutationClaim:${operation.operationId}`,
+      value: {
+        claimId: operation.operationId,
+        kind: "pending",
+        requestedPath: operation.path,
+        effectivePath: operation.path,
+        baseRevision: operation.baseRevision,
+        payload: structuredClone(operation),
+      },
+    }));
+    (
+      await createLegacyDatabase(name, 6, {
+        pendingOperations: operations,
+        settings: claims,
+      })
+    ).close();
+    let snapshotReads = 0;
+    const get = IDBObjectStore.prototype.get;
+    vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args
+    ) {
+      if (this.name === "byteSnapshots") snapshotReads += 1;
+      return get.apply(this, args);
+    });
+
+    await upgradeSlateDatabase(name);
+
+    // 32 pending operations plus the 32 claims that copy their bytes.
+    expect(snapshotReads).toBeLessThanOrEqual(64);
+    const database = await openSlateDatabase(name);
+    try {
+      expect(await database.count("byteSnapshots")).toBe(32);
+      for (const { operationId } of operations) {
+        const migrated = await database.get("pendingOperations", operationId);
+        const claim = (
+          await database.get("settings", `mutationClaim:${operationId}`)
+        )?.value;
+        if (
+          !migrated ||
+          typeof claim !== "object" ||
+          !("kind" in claim) ||
+          claim.kind !== "pending"
+        )
+          throw new Error(`migrated ${operationId} missing`);
+        expect(isSamePendingOperation(claim.payload, migrated)).toBe(true);
+      }
+    } finally {
+      database.close();
+    }
+  });
+
+  test("keeps distinct bytes of one length in separate snapshots when their hashes match", async () => {
+    const name = "slate-byte-migration-hash-match";
+    // These two values hash alike in the migration, so only a byte compare tells them apart.
+    const first = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]);
+    const second = new Uint8Array([1, 0, 0, 0, 147, 4, 0, 1]);
+    const upload = (operationId: string, content: Uint8Array) => ({
+      operationId,
+      path: `${operationId}.bin`,
+      baseRevision: `local-create:${operationId}`,
+      content: "",
+      createdAt: 1,
+      upload: { ...actor, content, mediaType: binary },
+    });
+    (
+      await createLegacyDatabase(name, 6, {
+        pendingOperations: [upload("first", first), upload("second", second)],
+      })
+    ).close();
+
+    await upgradeSlateDatabase(name);
+
+    const database = await openSlateDatabase(name);
+    try {
+      const transaction = database.transaction(
+        ["pendingOperations", "byteSnapshots"],
+        "readonly",
+      );
+      const snapshots = transaction.objectStore("byteSnapshots");
+      const operations = transaction.objectStore("pendingOperations");
+      expect(await snapshots.count()).toBe(2);
+      for (const [operationId, content] of [
+        ["first", new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0])],
+        ["second", new Uint8Array([1, 0, 0, 0, 147, 4, 0, 1])],
+      ] as const) {
+        const migrated = await operations.get(operationId);
+        if (!migrated) throw new Error(`migrated ${operationId} missing`);
+        expect(
+          (await hydratePendingOperation(snapshots, migrated)).upload?.content,
+        ).toEqual(content);
+      }
+    } finally {
+      database.close();
+    }
+  });
+
   test.each(["QuotaExceededError", "UnknownError"])(
     "keeps the earlier layout unchanged when the migration fails with %s",
     async (nameOfError) => {
