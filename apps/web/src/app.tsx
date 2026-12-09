@@ -182,6 +182,8 @@ export type BrowserApi = {
     url: string,
   ) => Promise<import("./api/generated").LinkMetadata>;
   getRunOrigin?: () => Promise<string | null>;
+  /** Whether Slate answers a request now; a gateway answering for it does not count. */
+  serverAnswers?: (signal?: AbortSignal) => Promise<boolean>;
   readRunDependency?: (path: string) => Promise<Uint8Array>;
   readFileBytes?: (path: string, signal?: AbortSignal) => Promise<Uint8Array>;
   getPropertyTypes?: () => Promise<PropertyTypes>;

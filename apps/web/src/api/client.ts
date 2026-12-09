@@ -248,6 +248,19 @@ export const browserApi: BrowserApi = {
     foregroundRequest(async (options) =>
       unwrap(await getApiV1PropertyTypes(options, networkFetch), 200),
     ),
+  serverAnswers: async (signal) => {
+    try {
+      await networkFetch("/api/v1/status", {
+        ...sameOrigin,
+        cache: "no-store",
+        signal,
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof NetworkError) return false;
+      throw error;
+    }
+  },
   getRunOrigin: async () =>
     foregroundRequest(async (options) => {
       const response = await getApiV1Status(options, networkFetch);

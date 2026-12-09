@@ -205,6 +205,8 @@ export interface SyncTransport {
   ): Promise<RemoteEntry[]>;
   readEntry(entry: RemoteEntry): Promise<string | Uint8Array>;
   save(operation: HydratedPendingOperation): Promise<SaveResult>;
+  /** Whether the server answers a request now. A transport without the check is taken to answer. */
+  serverAnswers?(): Promise<boolean>;
 }
 
 export type SyncState = {
@@ -870,6 +872,8 @@ export class SyncEngine {
   >();
   #stopped = false;
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
+  /** Whether the last request reached the server; until one does, stored bytes are read for a send only after the server answers. */
+  #serverAnswered = false;
   #editingOperation: LocalPendingOperationRecord | null = null;
   #lastEnqueuedAt = 0;
   /** Snapshots never change, so a digest stays valid after the snapshot itself is collected. */
@@ -2346,6 +2350,26 @@ export class SyncEngine {
         this.#update({ pendingCopy: undefined });
       }
       if (!currentOperation) continue;
+      if (
+        !this.#serverAnswered &&
+        pendingByteSnapshotRefs(currentOperation).length > 0
+      ) {
+        this.#serverAnswered =
+          (await this.#transport.serverAnswers?.()) ?? true;
+        // Reading the bytes would only prepare a request that cannot arrive.
+        if (!this.#serverAnswered) {
+          this.#operationOutcomes.set(operation.operationId, {
+            operation,
+            outcome: {
+              status: "retryable",
+              operationId: operation.operationId,
+              kind: "network",
+            },
+          });
+          this.#update({ status: "offline" });
+          return;
+        }
+      }
       const hydration = await this.#hydrateStored(currentOperation);
       if (!hydration) continue;
       const { operation: sending, bytes: sentBytes } = hydration;
@@ -2373,6 +2397,8 @@ export class SyncEngine {
         this.#update({ status: "save_error" });
         return;
       }
+      this.#serverAnswered =
+        result.status !== "failed" || result.kind !== "network";
       const trashFiles =
         result.status === "trash_conflicts" ? result.files : [];
       const trashNotFound =

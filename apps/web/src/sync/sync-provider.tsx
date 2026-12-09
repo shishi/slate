@@ -851,6 +851,17 @@ export class BrowserSyncTransport implements SyncTransport {
     }
   }
 
+  async serverAnswers(): Promise<boolean> {
+    if (!this.api.serverAnswers) return true;
+    const controller = new AbortController();
+    this.#requests.add(controller);
+    try {
+      return await this.api.serverAnswers(controller.signal);
+    } finally {
+      this.#requests.delete(controller);
+    }
+  }
+
   async save(
     operation: Parameters<SyncTransport["save"]>[0],
   ): Promise<SaveResult> {

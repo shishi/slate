@@ -4141,6 +4141,20 @@ describe("SyncProvider", () => {
 });
 
 describe("BrowserSyncTransport", () => {
+  test("stops waiting for the server's answer when pending requests are cancelled", async () => {
+    const api = transportApi(async () => {
+      throw new Error("unused");
+    });
+    api.serverAnswers = (signal) =>
+      new Promise((resolve) =>
+        signal?.addEventListener("abort", () => resolve(false)),
+      );
+    const transport = new BrowserSyncTransport(api);
+    const answering = transport.serverAnswers();
+    transport.cancelPendingRequests();
+    await expect(answering).resolves.toBe(false);
+  });
+
   test("lists a file unchanged by size and modification time without reading it", async () => {
     const api = transportApi(async () => {
       throw new Error("unused");

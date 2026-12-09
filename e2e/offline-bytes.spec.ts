@@ -225,13 +225,13 @@ test("keeps an explicit text save fast while three large uploads wait offline", 
     ).toBeVisible();
     await context.setOffline(true);
     const idle: number[] = [];
-    for (let trial = 0; trial < 3; trial++)
+    for (let trial = 0; trial < 5; trial++)
       idle.push(await saveExplicitly(page, ` idle ${trial}`));
     const uploads = [];
     for (const file of files)
       uploads.push(await uploadThroughExplorer(page, [file.path], [file.name]));
     const queued: number[] = [];
-    for (let trial = 0; trial < 3; trial++)
+    for (let trial = 0; trial < 5; trial++)
       queued.push(await saveExplicitly(page, ` queued ${trial}`));
     Object.assign(observations, { idle, uploads, queued });
     // Every queued upload is still readable from the device before reconnecting.
@@ -255,12 +255,11 @@ test("keeps an explicit text save fast while three large uploads wait offline", 
       expect
         .soft(ms, "save with three uploads queued")
         .toBeLessThanOrEqual(1000);
-    // An offline save still starts a send attempt, which reads the first queued
-    // upload before failing; it no longer reads every queued upload.
     expect
       .soft(median(queued) - median(idle), "slowdown from queued uploads")
-      .toBeLessThanOrEqual(500);
+      .toBeLessThanOrEqual(100);
   } finally {
+    console.log("queued-upload-timing", JSON.stringify(observations));
     await testInfo.attach("queued-upload-observations", {
       body: JSON.stringify(observations, null, 2),
       contentType: "application/json",

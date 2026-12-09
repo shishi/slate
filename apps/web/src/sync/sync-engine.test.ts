@@ -1376,6 +1376,122 @@ describe("SyncEngine", () => {
     },
   );
 
+  test("keeps a queued upload unsent until the server answers again", async () => {
+    const content = new Uint8Array([0, 128, 255, 13, 10]);
+    let answering = false;
+    const sent: HydratedPendingOperation[] = [];
+    const { engine, database } = await createEngine({
+      remote: transport({
+        serverAnswers: async () => answering,
+        save: async (operation) => {
+          sent.push(operation);
+          return answering
+            ? {
+                status: "saved",
+                revision: "uploaded",
+                uploadedEntries: [{ path: "raw.bin", revision: "uploaded" }],
+              }
+            : { status: "failed", kind: "network" };
+        },
+      }),
+    });
+    const operation = await engine.enqueue({
+      operationId: "upload-unanswered",
+      path: "raw.bin",
+      baseRevision: "local-upload:upload-unanswered",
+      content: "",
+      upload: {
+        actor: "user",
+        client: "slate-web",
+        content,
+        mediaType: "application/octet-stream",
+      },
+    });
+
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toEqual({
+      status: "retryable",
+      operationId: operation.operationId,
+      kind: "network",
+    });
+    expect(sent).toEqual([]);
+    expect(engine.state.status).toBe("offline");
+    expect(
+      await database.get("pendingOperations", operation.operationId),
+    ).toBeDefined();
+
+    answering = true;
+    await expect(
+      engine.synchronizeOperation(operation.operationId),
+    ).resolves.toMatchObject({ status: "saved", revision: "uploaded" });
+    expect(sent.map((operation) => operation.upload?.content)).toEqual([
+      content,
+    ]);
+    await engine.stop();
+  });
+
+  test("asks whether the server answers only after a request got no answer", async () => {
+    let reachable = true;
+    const serverAnswers = vi.fn(async () => reachable);
+    const { engine } = await createEngine({
+      remote: transport({
+        serverAnswers,
+        save: async (operation) =>
+          !reachable
+            ? { status: "failed", kind: "network" }
+            : operation.upload
+              ? {
+                  status: "saved",
+                  revision: "uploaded",
+                  uploadedEntries: [
+                    { path: operation.path, revision: "uploaded" },
+                  ],
+                }
+              : { status: "saved", revision: "saved" },
+      }),
+    });
+    const upload = (operationId: string) =>
+      engine.enqueue({
+        operationId,
+        path: `${operationId}.bin`,
+        baseRevision: `local-upload:${operationId}`,
+        content: "",
+        upload: {
+          actor: "user",
+          client: "slate-web",
+          content: new Uint8Array([1, 2, 3]),
+          mediaType: "application/octet-stream",
+        },
+      });
+    const text = await engine.enqueue({
+      operationId: "answered-text",
+      path: "answered.md",
+      baseRevision: "server-1",
+      content: "answered",
+    });
+    await expect(
+      engine.synchronizeOperation(text.operationId),
+    ).resolves.toMatchObject({ status: "saved" });
+    const answered = await upload("answered-upload");
+    await expect(
+      engine.synchronizeOperation(answered.operationId),
+    ).resolves.toMatchObject({ status: "saved" });
+    expect(serverAnswers).not.toHaveBeenCalled();
+
+    reachable = false;
+    const unanswered = await upload("unanswered-upload");
+    await expect(
+      engine.synchronizeOperation(unanswered.operationId),
+    ).resolves.toMatchObject({ status: "retryable", kind: "network" });
+    reachable = true;
+    await expect(
+      engine.synchronizeOperation(unanswered.operationId),
+    ).resolves.toMatchObject({ status: "saved" });
+    expect(serverAnswers).toHaveBeenCalledOnce();
+    await engine.stop();
+  });
+
   test("keeps remote success retryable until canonical content is durably persisted", async () => {
     const attempts: string[] = [];
     const vault = new OneCanonicalWriteFailureVault();

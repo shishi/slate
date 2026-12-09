@@ -443,6 +443,43 @@ describe("browserApi", () => {
     });
   });
 
+  test.each([
+    [
+      "answers",
+      () => Promise.resolve(Response.json({ status: "ok" }, { status: 200 })),
+      true,
+    ],
+    [
+      "answers with an error",
+      () =>
+        Promise.resolve(
+          Response.json({ code: "internal_error" }, { status: 500 }),
+        ),
+      true,
+    ],
+    [
+      "is behind an unavailable gateway",
+      () => Promise.resolve(new Response("Bad Gateway", { status: 502 })),
+      false,
+    ],
+    [
+      "cannot be reached",
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      false,
+    ],
+  ] as const)(
+    "reports whether Slate answers when it %s",
+    async (_case, respond, answers) => {
+      const request = vi.fn(respond);
+      vi.stubGlobal("fetch", request);
+      await expect(browserApi.serverAnswers?.()).resolves.toBe(answers);
+      expect(request).toHaveBeenCalledWith(
+        "/api/v1/status",
+        expect.objectContaining({ cache: "no-store" }),
+      );
+    },
+  );
+
   test("does not mark response-processing TypeError as a network failure", async () => {
     vi.stubGlobal(
       "fetch",
