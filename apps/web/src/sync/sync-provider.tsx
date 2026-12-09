@@ -642,6 +642,9 @@ function transportFailure(error: unknown): SaveResult {
   return { status: "failed", kind: "protocol" };
 }
 
+/** How long a check for a server answer waits before counting it as none. */
+const SERVER_CHECK_TIMEOUT_MS = 1_500;
+
 export class BrowserSyncTransport implements SyncTransport {
   readonly #files = new Map<string, VaultFileResponse>();
   readonly #requests = new Set<AbortController>();
@@ -855,9 +858,15 @@ export class BrowserSyncTransport implements SyncTransport {
     if (!this.api.serverAnswers) return true;
     const controller = new AbortController();
     this.#requests.add(controller);
+    // Like the periodic check, an answer that takes longer counts as none.
+    const timeout = setTimeout(
+      () => controller.abort(),
+      SERVER_CHECK_TIMEOUT_MS,
+    );
     try {
       return await this.api.serverAnswers(controller.signal);
     } finally {
+      clearTimeout(timeout);
       this.#requests.delete(controller);
     }
   }
@@ -5106,7 +5115,10 @@ export function startAutomaticSync(
     if (!checkConnection || checkingConnection || stopped || isHidden()) return;
     const controller = new AbortController();
     checkingConnection = controller;
-    const timeout = browserWindow.setTimeout(() => controller.abort(), 1_500);
+    const timeout = browserWindow.setTimeout(
+      () => controller.abort(),
+      SERVER_CHECK_TIMEOUT_MS,
+    );
     try {
       const reachable = await checkConnection(controller.signal).catch(
         () => false,

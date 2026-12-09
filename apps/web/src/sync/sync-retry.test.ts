@@ -679,3 +679,55 @@ describe("startAutomaticSync", () => {
     expect(remote.moveEntry).toHaveBeenCalledOnce();
   });
 });
+
+describe("server check before reading queued bytes", () => {
+  test("counts a server check that takes longer than the periodic one as no answer", async () => {
+    vi.useFakeTimers();
+    const transport = new BrowserSyncTransport({
+      serverAnswers: (signal?: AbortSignal) =>
+        new Promise<boolean>((resolve) =>
+          signal?.addEventListener("abort", () => resolve(false)),
+        ),
+    } as unknown as BrowserApi);
+    const answered = vi.fn();
+
+    void transport.serverAnswers().then(answered);
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(answered).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(answered).toHaveBeenCalledWith(false);
+  });
+
+  test("keeps a queued upload for the next pass when the server check fails", async () => {
+    const sent: string[] = [];
+    const engine = await engineWith({
+      listEntries: async () => [],
+      readEntry: async () => new Uint8Array(),
+      save: async (operation) => {
+        sent.push(operation.operationId);
+        return { status: "saved", revision: "server-1" };
+      },
+      serverAnswers: async () => {
+        throw new Error("status_unreadable");
+      },
+    });
+    await engine.enqueue({
+      operationId: "queued-upload",
+      path: "queued.bin",
+      baseRevision: "local-upload:queued-upload",
+      content: "",
+      upload: {
+        actor: "user",
+        client: "slate-web",
+        content: new Uint8Array([1, 2, 3]),
+        mediaType: "application/octet-stream",
+      },
+    });
+
+    await engine.synchronize();
+
+    expect(sent).toEqual([]);
+    expect(engine.state).toMatchObject({ status: "offline", pendingCount: 1 });
+  });
+});

@@ -2372,8 +2372,9 @@ export class SyncEngine {
         this.#serverAnswered !== true &&
         pendingByteSnapshotRefs(currentOperation).length > 0
       ) {
+        // A check that fails says no more than one that got no answer.
         this.#serverAnswered =
-          (await this.#transport.serverAnswers?.()) ?? true;
+          (await this.#transport.serverAnswers?.().catch(() => false)) ?? true;
         // Reading the bytes would only prepare a request that cannot arrive.
         if (!this.#serverAnswered) {
           this.#operationOutcomes.set(operation.operationId, {
