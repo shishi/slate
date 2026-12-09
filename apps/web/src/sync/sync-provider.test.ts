@@ -2,6 +2,7 @@
 
 import "fake-indexeddb/auto";
 import { createHash } from "node:crypto";
+import { openDB } from "idb";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   decodeEditableText,
@@ -28,6 +29,7 @@ import {
 } from "../storage/byte-snapshots";
 import {
   deleteSlateDatabase,
+  type HydratedPendingOperation,
   openSlateDatabase,
   type SlateDatabase,
   upgradeSlateDatabase,
@@ -163,6 +165,142 @@ async function storedConflict(source: SlateDatabase, operationId: string) {
     conflict &&
     hydrateConflict(transaction.objectStore("byteSnapshots"), conflict)
   );
+}
+
+/** Writes records in the v6 layout, whose rows held their bytes inline. */
+async function createV6Database(records: Record<string, unknown[]>) {
+  const legacy = await openDB(databaseName, 6, {
+    upgrade(source, _oldVersion, _newVersion, transaction) {
+      source.createObjectStore("drafts", { keyPath: "path" });
+      source.createObjectStore("replica", { keyPath: "path" });
+      source.createObjectStore("pendingOperations", { keyPath: "operationId" });
+      source.createObjectStore("conflicts", { keyPath: "operationId" });
+      source.createObjectStore("settings", { keyPath: "key" });
+      source.createObjectStore("moveIntents", { keyPath: "operationId" });
+      source.createObjectStore("undoIntents", { keyPath: "operationId" });
+      transaction
+        .objectStore("pendingOperations")
+        .createIndex("trashActor", "trash.actor", { unique: false });
+    },
+  });
+  for (const [store, values] of Object.entries(records))
+    for (const value of values) await legacy.put(store, value);
+  legacy.close();
+}
+
+/**
+ * `operationIdentityFingerprint` from ce45ea3, the last v6 build, which hashed
+ * bytes inline. Only its name, parameter type and local encoder differ, so
+ * receipts built with it stay what that build wrote.
+ */
+async function legacyOperationFingerprint(
+  operation: HydratedPendingOperation,
+): Promise<string> {
+  const encoder = new TextEncoder();
+  if (operation.serverRequest)
+    return sha256Digest(
+      encoder.encode(
+        JSON.stringify([
+          operation.operationId,
+          operation.createdAt,
+          operation.serverRequest,
+        ]),
+      ),
+    );
+  const serialized = JSON.stringify([
+    "slate-content-operation-v1",
+    ["operationId", "string", operation.operationId],
+    ["path", "string", operation.path],
+    ["baseRevision", "string", operation.baseRevision],
+    ["content", "string", operation.content],
+    ...(operation.authoredAt !== undefined
+      ? [["authoredAt", "string", operation.authoredAt]]
+      : []),
+    ...(operation.frontmatterSource !== undefined
+      ? [["frontmatterSource", "string", operation.frontmatterSource]]
+      : []),
+    ...(operation.trash
+      ? [
+          [
+            "trash",
+            operation.trash.actor,
+            operation.trash.client,
+            operation.trash.batch === true,
+            operation.trash.roots,
+            await Promise.all(
+              operation.trash.items.map(async (item) => [
+                item.path,
+                item.baseRevision,
+                item.replica,
+                await sha256Digest(item.content),
+              ]),
+            ),
+          ],
+        ]
+      : []),
+    ["createdAt", "number", operation.createdAt],
+    ...(operation.createFile
+      ? [
+          [
+            "createFile",
+            operation.createFile.actor,
+            operation.createFile.client,
+            ...(operation.createFile.contentOmitted ? [true] : []),
+          ],
+        ]
+      : []),
+    ...(operation.createDirectory
+      ? [
+          [
+            "createDirectory",
+            operation.createDirectory.actor,
+            operation.createDirectory.client,
+          ],
+        ]
+      : []),
+    ...(operation.upload
+      ? [
+          [
+            "upload",
+            operation.upload.actor,
+            operation.upload.client,
+            ...(operation.upload.request ? [operation.upload.request] : []),
+            ...(operation.upload.offlineRequest
+              ? [["offlineRequest", operation.upload.offlineRequest]]
+              : []),
+            ...(operation.upload.attachment ? ["attachment"] : []),
+            operation.upload.mediaType,
+            await sha256Digest(operation.upload.content),
+            ...(operation.upload.textFormat
+              ? [
+                  [
+                    "textFormat",
+                    operation.upload.textFormat.encoding,
+                    operation.upload.textFormat.bom,
+                    operation.upload.textFormat.newline,
+                  ],
+                ]
+              : []),
+            ...(operation.upload.files
+              ? [
+                  await Promise.all(
+                    operation.upload.files.map(async (file) => [
+                      file.path,
+                      file.mediaType,
+                      await sha256Digest(file.content),
+                      ...(file.frontmatterSource !== undefined
+                        ? [["frontmatterSource", file.frontmatterSource]]
+                        : []),
+                    ]),
+                  ),
+                ]
+              : []),
+          ],
+        ]
+      : []),
+    ...(operation.autoMerge === true ? [["autoMerge", "boolean", true]] : []),
+  ]);
+  return sha256Digest(encoder.encode(serialized));
 }
 
 describe("createOfflineApi", () => {
@@ -1567,6 +1705,163 @@ describe("createOfflineApi", () => {
       }
     },
   );
+
+  test("replays an offline upload confirmed before the v7 migration without uploading it again", async () => {
+    const bytes = Uint8Array.from([0, 255, 3]);
+    const offlineRequest = {
+      operationId: "v6-offline-upload",
+      actor: "user",
+      client: "slate-web",
+      path: "_assets/share.bin",
+    };
+    // The row v6 queued offline, then deleted when it wrote the receipt.
+    const sent: HydratedPendingOperation = {
+      operationId: offlineRequest.operationId,
+      path: offlineRequest.path,
+      baseRevision: `local-upload:${offlineRequest.operationId}`,
+      content: "",
+      createdAt: 1,
+      upload: {
+        actor: offlineRequest.actor,
+        client: offlineRequest.client,
+        content: bytes,
+        mediaType: "application/octet-stream",
+        offlineRequest,
+      },
+    };
+    await createV6Database({
+      settings: [
+        {
+          key: `syncOperationOutcome:${offlineRequest.operationId}`,
+          value: JSON.stringify({
+            operationId: offlineRequest.operationId,
+            path: sent.path,
+            revision: "server-1",
+            operationFingerprint: await legacyOperationFingerprint(sent),
+            contentDigest: createHash("sha256").update(bytes).digest("hex"),
+            offlineUpload: {
+              request: offlineRequest,
+              mediaType: "application/octet-stream",
+            },
+          }),
+        },
+      ],
+    });
+    await upgradeSlateDatabase(databaseName);
+    database = await openSlateDatabase(databaseName);
+    const upload = vi.fn<NonNullable<BrowserApi["uploadFile"]>>();
+    const remote = { uploadFile: upload } as unknown as BrowserApi;
+    const vault = new MemoryVault();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    try {
+      await expect(
+        api.uploadFile?.({
+          ...offlineRequest,
+          content: new Blob([bytes], { type: "application/octet-stream" }),
+        }),
+      ).resolves.toEqual({
+        operationId: "v6-offline-upload",
+        kind: "upload",
+        path: "_assets/share.bin",
+        revision: "server-1",
+        replayed: true,
+        warnings: [],
+        queued: false,
+      });
+      expect(upload).not.toHaveBeenCalled();
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  test("returns an upload confirmed before the v7 migration by its v6 fingerprint without uploading it again", async () => {
+    const bytes = Uint8Array.from([0, 255, 3]);
+    const request = {
+      operationId: "v6-upload",
+      actor: "user",
+      client: "slate-web",
+      path: "photo.bin",
+    };
+    // The row v6 sent online, then deleted when it wrote the receipt.
+    const sent: HydratedPendingOperation = {
+      operationId: request.operationId,
+      path: request.path,
+      baseRevision: `local-upload:${request.operationId}`,
+      content: "",
+      createdAt: 1,
+      upload: {
+        actor: request.actor,
+        client: request.client,
+        content: bytes,
+        mediaType: "application/octet-stream",
+        request: { kind: "upload", path: request.path },
+      },
+    };
+    const confirmed = {
+      operationId: "v6-upload",
+      kind: "upload",
+      path: "photo.bin",
+      revision: "server-1",
+      replayed: false,
+      warnings: [],
+    };
+    await createV6Database({
+      settings: [
+        {
+          key: `syncOperationOutcome:${request.operationId}`,
+          value: JSON.stringify({
+            operationId: request.operationId,
+            path: sent.path,
+            revision: "server-1",
+            // A resend matches this receipt only when its fingerprint is equal.
+            operationFingerprint: await legacyOperationFingerprint(sent),
+            contentDigest: createHash("sha256").update(bytes).digest("hex"),
+            createdAt: sent.createdAt,
+            result: confirmed,
+          }),
+        },
+      ],
+    });
+    await upgradeSlateDatabase(databaseName);
+    database = await openSlateDatabase(databaseName);
+    const upload = vi.fn<NonNullable<BrowserApi["uploadFile"]>>();
+    const remote = { uploadFile: upload } as unknown as BrowserApi;
+    const vault = new MemoryVault();
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    try {
+      await expect(
+        api.uploadFile?.({
+          ...request,
+          content: new Blob([bytes], { type: "application/octet-stream" }),
+        }),
+      ).resolves.toEqual({ ...confirmed, queued: false });
+      expect(upload).not.toHaveBeenCalled();
+    } finally {
+      await engine.stop();
+    }
+  });
 
   test("retains an upload's original request while its canonical path is unknown", async () => {
     database = await openSlateDatabase(databaseName);
