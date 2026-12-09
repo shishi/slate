@@ -57,6 +57,7 @@ import type {
   MutationClaim,
   OfflineUploadConfirmation,
   PendingOperationRecord,
+  PendingUpload,
   ReplicaRecord,
   ServerPendingOperationRecord,
   SlateDatabase,
@@ -96,19 +97,38 @@ export type RemoteEntry = {
 export type SyncOperation = PendingOperationRecord;
 type LocalEnqueueOperation = Omit<
   LocalPendingOperationRecord<Uint8Array>,
-  "operationId" | "createdAt" | "trash"
+  "operationId" | "createdAt" | "trash" | "upload"
 > & {
   operationId?: string;
   createdAt?: number;
   precedingOperationId?: string;
   /** A file still as its preceding upload stored it passes that upload's reference instead of its bytes. */
   trash?: LocalPendingOperationRecord<Uint8Array | ByteSnapshotRef>["trash"];
+  /**
+   * An upload the server carries out passes its bytes. One the device sends
+   * may pass a reference for a file still as its preceding upload stored it.
+   */
+  upload?:
+    | RequestedUpload
+    | (PendingUpload<Uint8Array | ByteSnapshotRef> & { request?: undefined });
+};
+type RequestedUpload = PendingUpload<Uint8Array> & {
+  request: NonNullable<PendingUpload["request"]>;
 };
 type ServerEnqueueOperation = Omit<
   ServerPendingOperationRecord,
   "operationId" | "createdAt"
 > & { operationId?: string; createdAt?: number };
 export type EnqueueOperation = LocalEnqueueOperation | ServerEnqueueOperation;
+
+/** Work the server carries out: a server request, or an upload it is sent to perform. */
+function carriedByServer(
+  input: EnqueueOperation,
+): input is
+  | ServerEnqueueOperation
+  | (LocalEnqueueOperation & { upload: RequestedUpload }) {
+  return Boolean(input.serverRequest || input.upload?.request);
+}
 
 export type SaveResult =
   | { status: "server_saved"; result: OperationResult }
@@ -1556,7 +1576,7 @@ export class SyncEngine {
         ...pending.map((operation) => operation.createdAt + 1),
       );
     this.#lastEnqueuedAt = Math.max(this.#lastEnqueuedAt, createdAt);
-    if (input.upload?.request || input.serverRequest) {
+    if (carriedByServer(input)) {
       return this.#mutationGate.runExclusive(async () => {
         if (this.#stopped) throw new Error("sync_stopped");
         const current = await this.#database.get(

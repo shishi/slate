@@ -849,6 +849,33 @@ test("stores an unedited upload once when it is moved offline", async () => {
   expect(await database.count("byteSnapshots")).toBe(0);
 });
 
+function copyPhoto(api: BrowserApi) {
+  return api.duplicateEntry({
+    ...audit,
+    operationId: "copy",
+    sourcePath: "photo.bin",
+    destinationPath: "copy.bin",
+  });
+}
+
+test("stores an unedited upload once when it is copied offline", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+
+  await copyPhoto(device.api);
+
+  expect(await database.count("byteSnapshots")).toBe(1);
+  expect(await device.vault.read("copy.bin")).toEqual(photo);
+  await device.reconnect();
+  expect(sentFiles(device.sent)).toEqual([
+    { operationId: "upload", files: [[255, 0, 8, 17]] },
+    { operationId: "copy", files: [[255, 0, 8, 17]] },
+  ]);
+  expect(device.server.get("copy.bin")).toEqual(photo);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
 /** Files whose device copy no longer matches the bytes their upload stored. */
 const changedOnDevice = [
   [
@@ -935,6 +962,85 @@ test.each(changedOnDevice)(
     expect([...((await device.vault.read("moved.bin")) ?? [])]).toEqual(held);
   },
 );
+
+test.each(changedOnDevice)(
+  "copies a file %s offline with the bytes the device holds",
+  async (_case, prepare, held) => {
+    database = await openSlateDatabase(databaseName);
+    const device = offlineDevice();
+    await prepare(device);
+
+    await copyPhoto(device.api);
+
+    expect([...((await device.vault.read("copy.bin")) ?? [])]).toEqual(held);
+  },
+);
+
+test("copies a file offline with the bytes an earlier offline move put at its path", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const other = new Uint8Array([1, 2, 3]);
+  await database.put("replica", {
+    path: "other.bin",
+    kind: "binary",
+    revision: "server:other.bin",
+    size: other.byteLength,
+    mediaType: "application/octet-stream",
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+    entryType: "file",
+  });
+  const device = offlineDevice();
+  await device.vault.write("other.bin", other);
+  await uploadPhoto(device.api);
+  await movePhoto(device.api);
+  const move = {
+    ...audit,
+    sourcePath: "other.bin",
+    destinationPath: "photo.bin",
+  };
+  const preview = await device.api.previewMove(move);
+  await device.api.moveEntry({
+    ...move,
+    operationId: "move:photo.bin",
+    confirmationId: preview.confirmationId,
+  });
+
+  await copyPhoto(device.api);
+
+  expect(await device.vault.read("copy.bin")).toEqual(other);
+});
+
+test("queues a copy with the device's bytes when the upload it follows is sent meanwhile", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+  const enqueue = device.engine.enqueue.bind(device.engine);
+  let sentMeanwhile = false;
+  vi.spyOn(device.engine, "enqueue").mockImplementation((async (
+    input: EnqueueOperation,
+  ) => {
+    if (!sentMeanwhile && "upload" in input && input.upload?.copy) {
+      sentMeanwhile = true;
+      // The upload is sent, and its bytes released, after the copy read its record.
+      await device.reconnect();
+      device.network.online = false;
+    }
+    return enqueue(input);
+  }) as SyncEngine["enqueue"]);
+
+  expect(await copyPhoto(device.api)).toMatchObject({ queued: true });
+
+  expect(sentMeanwhile).toBe(true);
+  expect(await device.vault.read("copy.bin")).toEqual(photo);
+  await device.reconnect();
+  expect(sentFiles(device.sent)).toEqual([
+    { operationId: "upload", files: [[255, 0, 8, 17]] },
+    { operationId: "copy", files: [[255, 0, 8, 17]] },
+  ]);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
 
 test("moves a file offline with the bytes an earlier offline move put at its path", async () => {
   database = await openSlateDatabase(databaseName);

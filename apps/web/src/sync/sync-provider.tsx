@@ -70,8 +70,10 @@ import {
 } from "../storage/browser-mutation";
 import {
   ByteSnapshotMissingError,
+  type ByteSnapshotRef,
   deviceCopySnapshot,
   hydrateBytes,
+  isByteSnapshotRef,
   readByteSnapshot,
   readByteSnapshots,
 } from "../storage/byte-snapshots";
@@ -89,6 +91,7 @@ import {
   openSlateDatabase,
   type PendingMutationClaim,
   type PendingOperationRecord,
+  type PendingUploadFile,
   type ReplicaRecord,
   readPendingTrashOperations,
   type SettingRecord,
@@ -2858,7 +2861,9 @@ export function createOfflineApi(
             (file.entryType === "directory" || file.entryType === "symlink")) ||
           file.textFormat ||
           /^(?:image|audio|video)\//.test(file.mediaType) ||
-          file.mediaType === "application/pdf"
+          file.mediaType === "application/pdf" ||
+          // Bytes reused from an upload that stored them without text conversion.
+          isByteSnapshotRef(file.content)
         )
           continue;
         const decoded = decodeEditableText(file.content);
@@ -2955,12 +2960,14 @@ export function createOfflineApi(
     items: BatchDuplicateRequest["items"],
     copy: "single" | "batch",
     serverCopy = false,
-  ) => {
+    reuseStoredBytes = true,
+  ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
     const snapshot = await mutationGate.runExclusive(async () => {
       const replicas = await database.getAll("replica");
-      const unfinishedMoves = (await database.getAll("moveIntents")).filter(
+      const intents = await database.getAll("moveIntents");
+      const unfinishedMoves = intents.filter(
         (intent) => intent.offline && !intent.offline.applied,
       );
       const occupied = new Set(
@@ -2968,9 +2975,7 @@ export function createOfflineApi(
           entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
         ),
       );
-      const files: NonNullable<
-        NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>["files"]
-      > = [];
+      const files: PendingUploadFile<Uint8Array | ByteSnapshotRef>[] = [];
       let structural = false;
       const pending = (await database.getAll("pendingOperations")).filter(
         (operation): operation is LocalPendingOperationRecord =>
@@ -3030,14 +3035,34 @@ export function createOfflineApi(
             .toLocaleLowerCase("en-US");
           if (occupied.has(key)) throw new Error("vault_path_already_exists");
           occupied.add(key);
+          const editable = replica.kind === "text" || replica.kind === "html";
+          const stored =
+            reuseStoredBytes && !metadata && !symlink && !editable
+              ? deviceCopySnapshot(
+                  pending
+                    .filter(
+                      (operation) =>
+                        !operation.trash &&
+                        (operation.path === replica.path ||
+                          operation.upload?.files?.some(
+                            (file) => file.path === replica.path,
+                          )),
+                    )
+                    .sort(byCreatedAt)
+                    .at(-1),
+                  intents,
+                  replica.path,
+                )
+              : undefined;
           let content = metadata
             ? new Uint8Array()
             : symlink
               ? (replica.linkTargetBytes ?? encoder.encode(replica.linkTarget))
-              : await vault.read(replica.path);
+              : (stored ?? (await vault.read(replica.path)));
           if (!content) throw new Error("offline_file_unavailable");
           if (
             symlink &&
+            !isByteSnapshotRef(content) &&
             !replica.revision.startsWith("local-upload:") &&
             (await sha256Digest(
               new Uint8Array([...encoder.encode("symlink\0"), ...content]),
@@ -3045,7 +3070,8 @@ export function createOfflineApi(
           )
             throw new Error("offline_copy_unavailable");
           let frontmatterSource = replica.frontmatterSource;
-          if (replica.kind === "text" || replica.kind === "html") {
+          // Text is copied as it was last saved; only other files reuse a snapshot.
+          if (editable && !isByteSnapshotRef(content)) {
             if (!replica.textFormat)
               throw new Error("offline_copy_unavailable");
             const draft = await database.get("drafts", replica.path);
@@ -3120,28 +3146,36 @@ export function createOfflineApi(
     const files = snapshot.files;
     const first = files[0];
     if (!first) throw new Error("copy_requires_files");
-    const result = await queueOfflineCreation(
-      { ...request, path: first.path },
-      false,
-      {
-        actor: request.actor,
-        client: request.client,
-        copy,
-        ...(snapshot.structural ||
-        serverCopy ||
-        files.some((file) => file.frontmatterSource !== undefined)
-          ? {
-              copyItems: items.map(({ sourcePath, destinationPath }) => ({
-                sourcePath,
-                destinationPath,
-              })),
-            }
-          : {}),
-        content: first.content,
-        mediaType: first.mediaType,
-        files,
-      },
-    );
+    let result: OperationResult & { queued: true };
+    try {
+      result = await queueOfflineCreation(
+        { ...request, path: first.path },
+        false,
+        {
+          actor: request.actor,
+          client: request.client,
+          copy,
+          ...(snapshot.structural ||
+          serverCopy ||
+          files.some((file) => file.frontmatterSource !== undefined)
+            ? {
+                copyItems: items.map(({ sourcePath, destinationPath }) => ({
+                  sourcePath,
+                  destinationPath,
+                })),
+              }
+            : {}),
+          content: first.content,
+          mediaType: first.mediaType,
+          files,
+        },
+      );
+    } catch (error) {
+      // The upload these bytes came from was sent and released meanwhile.
+      if (!reuseStoredBytes || !(error instanceof ByteSnapshotMissingError))
+        throw error;
+      return queueOfflineCopy(request, items, copy, serverCopy, false);
+    }
     return {
       ...result,
       warnings: snapshot.warnings,
