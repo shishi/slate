@@ -10,6 +10,7 @@ import {
   hydrateConflict,
   hydratePendingOperation,
   mapMoveIntentBytes,
+  mapPendingBytes,
   putPendingOperation,
   readByteSnapshots,
 } from "./byte-snapshots";
@@ -501,37 +502,174 @@ describe("byte snapshot migration", () => {
     }
   });
 
+  test("stores one byte sequence per transaction while converting an earlier layout", async () => {
+    const name = "slate-byte-migration-bounded";
+    const fixture = legacyUploads();
+    (await createLegacyDatabase(name, 6, fixture.records)).close();
+    const sequencesWritten = new Map<IDBTransaction, number>();
+    const count = (transaction: IDBTransaction, value: unknown) =>
+      sequencesWritten.set(
+        transaction,
+        (sequencesWritten.get(transaction) ?? 0) + inlineByteCount(value),
+      );
+    for (const method of ["add", "put"] as const) {
+      const write = IDBObjectStore.prototype[method];
+      vi.spyOn(IDBObjectStore.prototype, method).mockImplementation(function (
+        this: IDBObjectStore,
+        ...args
+      ) {
+        count(this.transaction, args[0]);
+        return write.apply(this, args);
+      });
+    }
+    const update = IDBCursor.prototype.update;
+    vi.spyOn(IDBCursor.prototype, "update").mockImplementation(function (
+      this: IDBCursor,
+      value,
+    ) {
+      count((this.source as IDBObjectStore).transaction, value);
+      return update.call(this, value);
+    });
+
+    await upgradeSlateDatabase(name);
+
+    expect(Math.max(...sequencesWritten.values())).toBe(1);
+    const database = await openSlateDatabase(name);
+    try {
+      expect(await database.count("byteSnapshots")).toBe(fixture.distinctBytes);
+    } finally {
+      database.close();
+    }
+  });
+
   test.each(["QuotaExceededError", "UnknownError"])(
-    "keeps the earlier layout unchanged when the migration fails with %s",
+    "keeps every record readable and finishes on the next attempt when %s interrupts the conversion",
     async (nameOfError) => {
       const name = `slate-byte-migration-failed-${nameOfError}`;
       const fixture = legacyUploads();
       (await createLegacyDatabase(name, 6, fixture.records)).close();
       const failure = new DOMException("no space", nameOfError);
-      vi.spyOn(IDBObjectStore.prototype, "add").mockImplementationOnce(() => {
-        throw failure;
+      const add = IDBObjectStore.prototype.add;
+      let adds = 0;
+      // Fails partway: some records are converted, and one has part of its bytes stored.
+      vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
+        this: IDBObjectStore,
+        ...args
+      ) {
+        adds += 1;
+        if (adds === 5) throw failure;
+        return add.apply(this, args);
       });
+      const operationsInKeyOrder = [
+        fixture.batchOperation,
+        fixture.singleOperation,
+        fixture.trashOperation,
+      ];
 
       await expect(upgradeSlateDatabase(name)).rejects.toBe(failure);
 
-      expect(await storedVersion(name)).toBe(6);
-      const legacy = await openDB(name);
-      try {
-        expect(await legacy.get("pendingOperations", "single")).toEqual(
-          fixture.singleOperation,
-        );
-      } finally {
-        legacy.close();
-      }
       await expect(openSlateDatabase(name)).rejects.toBeInstanceOf(
         DatabaseMigrationRequiredError,
       );
+      const interrupted = await openDB(name);
+      try {
+        const stored = new Map<string, Uint8Array>(
+          (await interrupted.getAll("byteSnapshots")).map((snapshot) => [
+            snapshot.id,
+            snapshot.bytes,
+          ]),
+        );
+        const bytesOf = (value: Uint8Array | ByteSnapshotRef) =>
+          ArrayBuffer.isView(value) ? value : stored.get(value.byteSnapshotId);
+        expect(
+          (await interrupted.getAll("pendingOperations")).map((operation) =>
+            mapPendingBytes(operation, bytesOf),
+          ),
+        ).toEqual(operationsInKeyOrder);
+      } finally {
+        interrupted.close();
+      }
+
       await upgradeSlateDatabase(name);
+
       const database = await openSlateDatabase(name);
-      expect(database.version).toBe(7);
-      database.close();
+      try {
+        const operations = await database.getAll("pendingOperations");
+        const settings = await database.getAll("settings");
+        expect(
+          inlineByteCount([
+            operations,
+            await database.getAll("conflicts"),
+            settings,
+            await database.getAll("moveIntents"),
+          ]),
+        ).toBe(0);
+        const snapshots = database.transaction("byteSnapshots").store;
+        expect(
+          await Promise.all(
+            operations.map((operation) =>
+              hydratePendingOperation(snapshots, operation),
+            ),
+          ),
+        ).toEqual(operationsInKeyOrder);
+        // Bytes stored before the interruption are used again, not stored twice.
+        expect(await database.count("byteSnapshots")).toBe(
+          fixture.distinctBytes,
+        );
+        // A claim converted after the interruption still identifies the
+        // operation converted before it.
+        const claim = settings.find(
+          (setting) => setting.key === "mutationClaim:pending:single",
+        )?.value;
+        if (typeof claim !== "object" || !("kind" in claim))
+          throw new Error("migrated claim missing");
+        expect(
+          claim.kind === "pending" &&
+            isSamePendingOperation(
+              claim.payload,
+              operations.find(
+                (operation) => operation.operationId === "single",
+              ),
+            ),
+        ).toBe(true);
+      } finally {
+        database.close();
+      }
     },
   );
+
+  test("stops converting when cancelled and finishes on the next attempt", async () => {
+    const name = "slate-byte-migration-cancelled";
+    const fixture = legacyUploads();
+    (await createLegacyDatabase(name, 6, fixture.records)).close();
+    const controller = new AbortController();
+    const add = IDBObjectStore.prototype.add;
+    let adds = 0;
+    vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args
+    ) {
+      adds += 1;
+      controller.abort();
+      return add.apply(this, args);
+    });
+
+    await expect(
+      upgradeSlateDatabase(name, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    expect(adds).toBe(1);
+    await expect(openSlateDatabase(name)).rejects.toBeInstanceOf(
+      DatabaseMigrationRequiredError,
+    );
+    await upgradeSlateDatabase(name);
+    const database = await openSlateDatabase(name);
+    try {
+      expect(await database.count("byteSnapshots")).toBe(fixture.distinctBytes);
+    } finally {
+      database.close();
+    }
+  });
 
   test("refuses to open an earlier layout without migrating it", async () => {
     const name = "slate-migration-required";

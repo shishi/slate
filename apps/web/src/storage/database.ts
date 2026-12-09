@@ -322,6 +322,11 @@ export type SettingRecord =
   | {
       key: `documentReferences:${string}`;
       value: string;
+    }
+  | {
+      /** Present while records of an earlier layout may still embed their bytes. */
+      key: "embeddedBytesPending";
+      value: true;
     };
 
 export type MoveRedirectMapping = {
@@ -460,6 +465,7 @@ export class DatabaseMigrationRequiredError extends Error {
 }
 
 const DATABASE_VERSION = 7;
+const EMBEDDED_BYTES_PENDING = "embeddedBytesPending";
 const DATABASE_OPEN_START_TIMEOUT_MS = 2_000;
 // Rejected open promises can still leave uncancellable requests in IndexedDB's queue.
 const pendingRawOpenings = new Map<string, Set<Promise<SlateDatabase>>>();
@@ -474,8 +480,8 @@ type StoredBytes = Uint8Array | ByteSnapshotRef;
 
 /**
  * FNV-1a over little-endian 32-bit words, with an xor-shift so high bits reach
- * low ones. Synchronous because the upgrade transaction commits at the first
- * await that is not an IndexedDB request.
+ * low ones. Synchronous, so a cursor's transaction stays open while each of its
+ * values is hashed.
  */
 function bytesHash(bytes: Uint8Array): number {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -492,27 +498,68 @@ function bytesHash(bytes: Uint8Array): number {
   return hash >>> 0;
 }
 
+/** A readwrite transaction that reaches the disk before it completes, where the browser can promise that. */
+function durableTransaction<Store extends StoreNames<SlateDatabaseSchema>>(
+  database: SlateDatabase,
+  store: Store,
+): IDBPTransaction<SlateDatabaseSchema, [Store], "readwrite"> {
+  try {
+    return database.transaction(store, "readwrite", { durability: "strict" });
+  } catch {
+    return database.transaction(store, "readwrite");
+  }
+}
+
 /**
  * Moves byte arrays that earlier versions embedded in records into `byteSnapshots`.
  * Equal bytes get one snapshot, so records that earlier compared equal by content
  * (a claim and the pending operation it became) still compare equal by reference.
  * Only snapshots with the same length and hash are read back to compare bytes.
+ *
+ * Each transaction stores one byte sequence. A browser keeps every large value of
+ * a transaction in memory until it commits, and Chromium refuses more than 500 MiB
+ * of them until it has finished starting. A record is rewritten only after all its
+ * bytes are stored, so a run that stops partway leaves every record readable and
+ * the next run continues it.
  */
-async function migrateInlineBytes(
-  transaction: UpgradeTransaction,
+async function moveEmbeddedBytes(
+  database: SlateDatabase,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const snapshots = transaction.objectStore("byteSnapshots");
   const idsByContent = new Map<string, ByteSnapshotId[]>();
+  const contentKey = (bytes: Uint8Array) =>
+    `${bytes.byteLength}:${bytesHash(bytes)}`;
+  // Snapshots an interrupted run stored, so that it finds their bytes again.
+  for (
+    let cursor = await database.transaction("byteSnapshots").store.openCursor();
+    cursor;
+    cursor = await cursor.continue()
+  ) {
+    const key = contentKey(cursor.value.bytes);
+    idsByContent.set(key, [...(idsByContent.get(key) ?? []), cursor.value.id]);
+  }
+  const write = async (
+    store: StoreNames<SlateDatabaseSchema>,
+    method: "add" | "put",
+    value: unknown,
+  ) => {
+    signal?.throwIfAborted();
+    const transaction = durableTransaction(database, store);
+    void transaction.done.catch(() => undefined);
+    await transaction.store[method](value as never);
+    await transaction.done;
+  };
   const snapshotFor = async (bytes: Uint8Array): Promise<ByteSnapshotRef> => {
-    const key = `${bytes.byteLength}:${bytesHash(bytes)}`;
+    const key = contentKey(bytes);
     const candidates = idsByContent.get(key) ?? [];
     for (const byteSnapshotId of candidates) {
-      const candidate = await snapshots.get(byteSnapshotId);
+      const candidate = await database.get("byteSnapshots", byteSnapshotId);
       if (candidate && equalBytes(candidate.bytes, bytes))
         return { byteSnapshotId, byteLength: bytes.byteLength };
     }
     const byteSnapshotId = newByteSnapshotId();
-    await snapshots.add({ id: byteSnapshotId, bytes });
+    const snapshot: ByteSnapshotRecord = { id: byteSnapshotId, bytes };
+    await write("byteSnapshots", "add", snapshot);
     idsByContent.set(key, [...candidates, byteSnapshotId]);
     return { byteSnapshotId, byteLength: bytes.byteLength };
   };
@@ -538,12 +585,9 @@ async function migrateInlineBytes(
     convert: (value: unknown) => Promise<unknown>,
     range?: IDBKeyRange,
   ) => {
-    let cursor = await transaction.objectStore(store).openCursor(range);
-    while (cursor) {
-      const converted = await convert(cursor.value);
-      if (converted !== undefined)
-        await cursor.update(converted as typeof cursor.value);
-      cursor = await cursor.continue();
+    for (const key of await database.getAllKeys(store, range)) {
+      const converted = await convert(await database.get(store, key));
+      if (converted !== undefined) await write(store, "put", converted);
     }
   };
   await rewrite("pendingOperations", (value) =>
@@ -693,11 +737,15 @@ function openSlateDatabaseVersion(
         transaction.abort();
         return;
       }
+      // Records of an earlier layout embed their bytes until `upgradeSlateDatabase` moves them.
       if (oldVersion > 0)
-        migrateInlineBytes(transaction).catch((error: unknown) => {
-          upgradeFailure ??= error;
-          abortUpgrade();
-        });
+        transaction
+          .objectStore("settings")
+          .put({ key: EMBEDDED_BYTES_PENDING, value: true })
+          .catch((error: unknown) => {
+            upgradeFailure ??= error;
+            abortUpgrade();
+          });
     },
     blocked() {
       interrupt(new DatabaseUpgradeBlockedError());
@@ -792,7 +840,20 @@ export async function openSlateDatabase(
   ]).finally(() => clearTimeout(startTimer));
   if (stored > 0 && stored < DATABASE_VERSION)
     throw new DatabaseMigrationRequiredError();
-  return openSlateDatabaseVersion(name);
+  const database = await openSlateDatabaseVersion(name);
+  // An interrupted conversion leaves records that embed their bytes, which only
+  // `upgradeSlateDatabase` reads.
+  const unconverted = await database
+    .get("settings", EMBEDDED_BYTES_PENDING)
+    .catch((error: unknown) => {
+      database.close();
+      throw error;
+    });
+  if (unconverted) {
+    database.close();
+    throw new DatabaseMigrationRequiredError();
+  }
+  return database;
 }
 
 // The caller holds the exclusive local-data session lock until this settles.
@@ -804,7 +865,14 @@ export async function upgradeSlateDatabase(
     migrate: true,
     signal,
   });
-  database.close();
+  try {
+    if (await database.get("settings", EMBEDDED_BYTES_PENDING)) {
+      await moveEmbeddedBytes(database, signal);
+      await database.delete("settings", EMBEDDED_BYTES_PENDING);
+    }
+  } finally {
+    database.close();
+  }
 }
 
 export async function readPendingTrashOperations(
@@ -836,18 +904,7 @@ export async function writeDraft(
   database: SlateDatabase,
   snapshot: DraftSnapshot,
 ): Promise<void> {
-  let transaction: IDBPTransaction<
-    SlateDatabaseSchema,
-    ["drafts"],
-    "readwrite"
-  >;
-  try {
-    transaction = database.transaction("drafts", "readwrite", {
-      durability: "strict",
-    });
-  } catch {
-    transaction = database.transaction("drafts", "readwrite");
-  }
+  const transaction = durableTransaction(database, "drafts");
   await transaction.store.put(snapshot);
   await transaction.done;
 }
