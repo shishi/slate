@@ -165,6 +165,13 @@ async function saveExplicitly(page: Page, text: string): Promise<number> {
   return timing.saved - timing.start;
 }
 
+async function medianSaveMs(page: Page, text: string): Promise<number> {
+  const times: number[] = [];
+  for (let index = 0; index < 3; index += 1)
+    times.push(await saveExplicitly(page, index === 0 ? text : ` ${index}`));
+  return times.sort((left, right) => left - right)[1] as number;
+}
+
 /** Number of stored byte snapshots, read in the page that owns them. */
 function snapshotCount(page: Page): Promise<number> {
   return page.evaluate(async () => {
@@ -302,7 +309,10 @@ test("sends an offline text upload before the edit made to it before reconnectin
     await page.getByRole("treeitem", { name, exact: true }).press("Enter");
     const editor = page.getByRole("textbox", { name: "本文エディター" });
     await expect(editor).toBeVisible();
-    const pendingSaveMs = await saveExplicitly(page, "edited after upload");
+    // Each side is the median of three saves: the first one right after the
+    // page loads can wait behind its startup work, which says nothing about
+    // the pending upload.
+    const pendingSaveMs = await medianSaveMs(page, "edited after upload");
     await page.reload();
     await page.getByRole("treeitem", { name, exact: true }).press("Enter");
     await expect(editor).toContainText("edited after upload");
@@ -325,7 +335,7 @@ test("sends an offline text upload before the edit made to it before reconnectin
     await expect.poll(() => snapshotCount(page), { timeout: 15_000 }).toBe(0);
     // The same file once synchronized, to separate the size of the text from the pending upload.
     await context.setOffline(true);
-    const syncedSaveMs = await saveExplicitly(page, " and again");
+    const syncedSaveMs = await medianSaveMs(page, " and again");
     observations.saveMs = {
       pendingUpload: pendingSaveMs,
       synced: syncedSaveMs,
