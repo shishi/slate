@@ -14,6 +14,7 @@ import {
 import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ApiError, NetworkError } from "./api/client";
+import { putPendingOperation } from "./storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "./storage/database";
 import * as localVaultStorage from "./storage/local-vault";
 import {
@@ -9857,6 +9858,121 @@ describe("App", () => {
     expect(
       screen.getByRole("status", { name: "Vault 全体の同期" }),
     ).toHaveTextContent("容量エラー");
+  });
+
+  test("shows the capacity error after a whole-Vault sync that could not prepare a queued folder Trash", async () => {
+    const databaseName = "slate-app-full-sync-capacity";
+    await deleteSlateDatabase(databaseName);
+    const database = await openSlateDatabase(databaseName);
+    const synced = {
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    } as const;
+    const edited = new TextEncoder().encode("edited\n");
+    // Sending this Trash first stores the folder's confirmed content, which needs room.
+    await putPendingOperation(database, {
+      operationId: "trash",
+      path: "folder",
+      baseRevision: "server:folder",
+      content: "",
+      createdAt: 1,
+      trash: {
+        actor: "user",
+        client: "slate-web",
+        roots: [{ path: "folder", baseRevision: "server:folder" }],
+        items: [
+          {
+            path: "folder",
+            baseRevision: "server:folder",
+            content: new Uint8Array(),
+            replica: {
+              path: "folder",
+              kind: "other",
+              revision: "server:folder",
+              size: 0,
+              entryType: "directory",
+              ...synced,
+            },
+          },
+          {
+            path: "folder/note.md",
+            baseRevision: "server-1",
+            pendingOperationId: "edit",
+            confirmed: { revision: "server-2", content: edited },
+            content: edited,
+            replica: {
+              path: "folder/note.md",
+              kind: "text",
+              revision: "server-1",
+              size: 4,
+              entryType: "file",
+              ...synced,
+            },
+          },
+        ],
+      },
+    });
+    database.close();
+    const files = new Map<string, Uint8Array>();
+    vi.spyOn(localVaultStorage, "createLocalVault").mockResolvedValue({
+      read: async (path: string) => files.get(path),
+      write: async (path: string, bytes: Uint8Array) => {
+        files.set(path, bytes);
+      },
+      list: async () => [...files.keys()],
+      remove: async (path: string) => {
+        files.delete(path);
+      },
+      close: async () => {},
+    } as Awaited<ReturnType<typeof localVaultStorage.createLocalVault>>);
+    const add = IDBObjectStore.prototype.add;
+    vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["add"]>
+    ) {
+      if (this.name === "byteSnapshots")
+        throw new DOMException("quota exceeded", "QuotaExceededError");
+      return add.apply(this, args);
+    });
+    function SyncedApp() {
+      const sync = useSyncServices();
+      return sync ? <App api={sync.api} sync={sync} /> : null;
+    }
+    const rendered = render(
+      <SyncProvider
+        api={createApi({
+          getTree: async () => ({
+            entries: [
+              { path: "folder", type: "directory", hidden: false },
+              { path: "folder/note.md", type: "file", hidden: false, size: 7 },
+            ],
+          }),
+        })}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <SyncedApp />
+      </SyncProvider>,
+    );
+    try {
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Vault 全体を同期" }),
+      );
+      await waitFor(
+        () =>
+          expect(
+            screen.getByRole("button", { name: "Vault 全体を同期" }),
+          ).toBeEnabled(),
+        { timeout: 5000 },
+      );
+
+      expect(
+        screen.getByRole("status", { name: "Vault 全体の同期" }),
+      ).toHaveTextContent("容量エラー");
+    } finally {
+      rendered.unmount();
+      await deleteSlateDatabase(databaseName);
+    }
   });
 
   test("surfaces a server save failure while retaining pending work", () => {

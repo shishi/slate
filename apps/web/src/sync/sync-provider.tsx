@@ -5616,7 +5616,11 @@ export function SyncProvider({
             await waitUntilVisible();
             return;
           }
-          if (engine.state.status === "save_error")
+          // Refetching would replace the reason queued work could not be sent.
+          if (
+            engine.state.status === "save_error" ||
+            engine.state.status === "quota_error"
+          )
             throw new Error("sync_save_failed");
           await engine.refresh(full);
           await waitUntilVisible();
