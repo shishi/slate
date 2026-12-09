@@ -3612,7 +3612,7 @@ describe("createOfflineApi", () => {
     });
     await engine.synchronize();
     expect(engine.state.status).toBe("conflict");
-    const conflict = await database.get("conflicts", "binary-replacement");
+    const conflict = await storedConflict(database, "binary-replacement");
     expect(conflict).toMatchObject({
       localValue: content,
       localBytes: encodeEditableText(content, format),
@@ -3631,7 +3631,13 @@ describe("createOfflineApi", () => {
       new DraftQueue({ database }),
     );
     await engine.initialize();
-    expect(engine.state.conflicts).toEqual([conflict]);
+    expect(
+      await Promise.all(
+        engine.state.conflicts.map((listed) =>
+          storedConflict(database as SlateDatabase, listed.operationId),
+        ),
+      ),
+    ).toEqual([conflict]);
     expect(await api.readFile("replaced.html")).toMatchObject({
       kind: "text",
       content,
@@ -5547,10 +5553,12 @@ describe("createOfflineApi", () => {
             (entry) => entry.path === notePath,
           )?.localValue,
         ).toBe(canonical);
+        const binaryConflict = (await database.getAll("conflicts")).find(
+          (entry) => entry.path === "new.bin",
+        );
         expect(
-          (await database.getAll("conflicts")).find(
-            (entry) => entry.path === "new.bin",
-          ),
+          binaryConflict &&
+            (await storedConflict(database, binaryConflict.operationId)),
         ).toMatchObject({
           localBytes: binary,
           serverBytes: new Uint8Array([9, 8, 7]),
@@ -6211,10 +6219,11 @@ describe("createOfflineApi", () => {
       new DraftQueue({ database }),
     );
     await engine.initialize();
+    const trashed = await storedPending(database, "large-trash");
     expect(
-      (
-        await database.get("pendingOperations", "large-trash")
-      )?.trash?.items[0]?.content.at(-1),
+      trashed?.serverRequest
+        ? undefined
+        : trashed?.trash?.items[0]?.content.at(-1),
     ).toBe(255);
     expect(
       (await database.get("moveIntents", "large-move"))?.offline?.entries[0]
@@ -6476,7 +6485,7 @@ describe("createOfflineApi", () => {
           engine.state.conflicts[0].operationId,
         );
         expect(conflict?.upload?.content).toEqual(localBytes);
-        expect(engine.state.conflicts[0].serverBytes).toEqual(serverBytes);
+        expect(conflict?.serverBytes).toEqual(serverBytes);
         await expect(
           engine.resolveConflict("offline-upload", "local"),
         ).rejects.toThrow("creation_conflict_requires_copy");
@@ -6871,10 +6880,11 @@ describe("createOfflineApi", () => {
             new DraftQueue({ database }),
           );
         }
-        const conflict = engine.state.conflicts.find(
+        const listed = engine.state.conflicts.find(
           (entry) => entry.path === contentPath,
         );
-        if (!conflict) throw new Error("Trash content conflict is missing");
+        if (!listed) throw new Error("Trash content conflict is missing");
+        const conflict = await storedConflict(database, listed.operationId);
         expect(conflict).toMatchObject({
           path: contentPath,
           ...(binary
@@ -6904,7 +6914,7 @@ describe("createOfflineApi", () => {
             linkTarget: "note.md",
           });
         }
-        await engine.resolveConflict(conflict.operationId, "server");
+        await engine.resolveConflict(listed.operationId, "server");
         if (kind === "folder") {
           const link = engine.state.conflicts.find((entry) =>
             entry.path.endsWith("/outside.md"),

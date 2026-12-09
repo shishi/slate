@@ -1,8 +1,8 @@
 import {
   type ByteSnapshotCapture,
-  type ByteSnapshotRef,
   byteSnapshotOwnerStores,
   collectUnreferencedByteSnapshots,
+  isSameSnapshot,
   pendingByteSnapshotRefs,
 } from "./byte-snapshots";
 import { equalBytes } from "./bytes";
@@ -570,7 +570,7 @@ export async function listStaleMutationClaims(
   );
 }
 
-function isSameUploadWith<Bytes>(
+export function isSameUploadWith<Bytes>(
   left: PendingUpload<Bytes> | undefined,
   right: PendingUpload<Bytes> | undefined,
   sameBytes: (left: Bytes, right: Bytes) => boolean,
@@ -615,16 +615,12 @@ function isSameUploadWith<Bytes>(
   );
 }
 
-function sameSnapshot(left: ByteSnapshotRef, right: ByteSnapshotRef): boolean {
-  return left.byteSnapshotId === right.byteSnapshotId;
-}
-
 /** Stored uploads are the same when they refer to the same snapshots; snapshots are never rewritten. */
 export function isSameUpload(
   left: PendingUpload | undefined,
   right: PendingUpload | undefined,
 ): boolean {
-  return isSameUploadWith(left, right, sameSnapshot);
+  return isSameUploadWith(left, right, isSameSnapshot);
 }
 
 /** Compares uploads by content, for input that has not been stored yet. */
@@ -636,8 +632,16 @@ export function isSameUploadContent(
 }
 
 export function isSameTrash(
-  left: PendingOperationRecord["trash"],
-  right: PendingOperationRecord["trash"],
+  left: LocalPendingOperationRecord["trash"],
+  right: LocalPendingOperationRecord["trash"],
+): boolean {
+  return isSameTrashWith(left, right, isSameSnapshot);
+}
+
+export function isSameTrashWith<Bytes>(
+  left: LocalPendingOperationRecord<Bytes>["trash"],
+  right: LocalPendingOperationRecord<Bytes>["trash"],
+  sameBytes: (left: Bytes, right: Bytes) => boolean,
 ): boolean {
   if (!left || !right) return left === right;
   return (
@@ -654,7 +658,7 @@ export function isSameTrash(
         item.baseRevision === other.baseRevision &&
         item.pendingOperationId === other.pendingOperationId &&
         JSON.stringify(item.replica) === JSON.stringify(other.replica) &&
-        equalBytes(item.content, other.content)
+        sameBytes(item.content, other.content)
       );
     })
   );

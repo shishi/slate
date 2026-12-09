@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 import { openDB } from "idb";
 import { afterEach, expect, test } from "vitest";
 import { encodeEditableText } from "../../../../shared/text-codec";
-import { putPendingOperation } from "../storage/byte-snapshots";
+import { putMoveIntent, putPendingOperation } from "../storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "../storage/database";
 
 afterEach(async () => {
@@ -49,7 +49,7 @@ test.each(
     } as const;
     await database.put("replica", replica);
     if (state === "moving")
-      await database.put("moveIntents", {
+      await putMoveIntent(database, {
         operationId: "partial-move",
         actor: "user",
         client: "web",

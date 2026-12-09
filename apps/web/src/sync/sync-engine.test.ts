@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { NetworkError } from "../api/client";
 import { createBrowserMutationGate } from "../storage/browser-mutation";
+import { putConflict, putPendingOperation } from "../storage/byte-snapshots";
 import {
   deleteSlateDatabase,
   type HydratedPendingOperation,
@@ -216,7 +217,7 @@ describe("SyncEngine", () => {
     });
     await vault.write("gone.md", encoder.encode("gone"));
     await database.put("replica", gone);
-    await database.put("pendingOperations", {
+    await putPendingOperation(database, {
       operationId: "trash-gone",
       path: "gone.md",
       baseRevision: "gone-base",
@@ -273,7 +274,7 @@ describe("SyncEngine", () => {
     await vault.write(file.path, encoder.encode("gone"));
     await database.put("replica", folder);
     await database.put("replica", file);
-    await database.put("pendingOperations", {
+    await putPendingOperation(database, {
       operationId: "trash-folder",
       path: "folder",
       baseRevision: "folder-base",
@@ -313,7 +314,7 @@ describe("SyncEngine", () => {
     const { engine, vault, database } = await createEngine({});
     await vault.write("gone.md", encoder.encode("gone"));
     await database.put("replica", gone);
-    await database.put("conflicts", {
+    await putConflict(database, {
       operationId: "trash-gone:trash:0",
       path: "gone.md",
       baseRevision: "gone-base",
@@ -367,7 +368,7 @@ describe("SyncEngine", () => {
     });
     await database.put("replica", folder);
     await database.put("replica", file);
-    await database.put("pendingOperations", {
+    await putPendingOperation(database, {
       operationId: "trash-folder",
       path: "folder",
       baseRevision: "folder-base",
@@ -429,11 +430,11 @@ describe("SyncEngine", () => {
       serverRevision: "",
       serverDeleted: true as const,
     };
-    await database.put("conflicts", conflict);
+    const stored = await putConflict(database, conflict);
 
     await engine.initializeLocal();
 
-    expect(await database.getAll("conflicts")).toEqual([conflict]);
+    expect(await database.getAll("conflicts")).toEqual([stored]);
     expect(await vault.read("gone.md")).toEqual(encoder.encode("unsent edit"));
     await engine.stop();
   });
@@ -1258,9 +1259,9 @@ describe("SyncEngine", () => {
     const { engine, vault } = await createEngine({
       remote: transport({
         save: async (pending) => {
-          if (pending.serverRequest || pending.upload)
+          if (pending.serverRequest || pending.upload || pending.trash)
             throw new Error("expected_local_operation");
-          const { upload: _upload, ...text } = pending;
+          const { upload: _upload, trash: _trash, ...text } = pending;
           await database?.put("pendingOperations", {
             ...text,
             confirmationRequired: true,

@@ -4,10 +4,13 @@ import type { BrowserApi } from "../app";
 import type { BrowserMutationGate } from "../storage/browser-mutation";
 import {
   type ByteSnapshotRef,
+  isByteSnapshotRef,
+  putMoveIntent,
   readByteSnapshot,
 } from "../storage/byte-snapshots";
 import {
   type LocalPendingOperationRecord,
+  type MoveIntentRecord,
   moveIntentMoves,
   type ReplicaRecord,
   type SlateDatabase,
@@ -17,8 +20,24 @@ import { operationId } from "../ui/browser-crypto";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+type RecoveryEntry = NonNullable<
+  NonNullable<
+    MoveIntentRecord<Uint8Array | ByteSnapshotRef>["offline"]
+  >["recovery"]
+>["entries"][number];
 const atOrBelow = (path: string, root: string) =>
   path === root || path.startsWith(`${root}/`);
+
+async function storedBytes(
+  database: SlateDatabase,
+  content: Uint8Array | ByteSnapshotRef,
+): Promise<Uint8Array> {
+  if (!isByteSnapshotRef(content)) return content;
+  const bytes = await readByteSnapshot(database, content);
+  if (!bytes) throw new Error("offline_file_unavailable");
+  return bytes;
+}
 
 /** Save copies before retiring an ambiguous local move; replay every request after a lost response. */
 export async function recoverOfflineMoves(
@@ -80,13 +99,14 @@ export async function recoverOfflineMoves(
         generation: 0,
       };
     }
-    const entries = new Map(
+    // New entries hold bytes until the owner is stored; earlier ones refer to snapshots.
+    const entries = new Map<string, RecoveryEntry>(
       recovery.entries.map((entry) => [entry.path, entry]),
     );
     const add = (
       path: string,
       entryType: "file" | "directory" | "symlink",
-      content?: Uint8Array,
+      content?: Uint8Array | ByteSnapshotRef,
       linkTarget?: string,
     ) => {
       const parts = path.split("/");
@@ -114,15 +134,10 @@ export async function recoverOfflineMoves(
           )
         : content;
     };
-    const storedBytes = async (ref: ByteSnapshotRef) => {
-      const content = await readByteSnapshot(database, ref);
-      if (!content) throw new Error("offline_file_unavailable");
-      return content;
-    };
-    const addReplica = (
+    const addReplica = async (
       prefix: string,
       replica: ReplicaRecord,
-      content?: Uint8Array,
+      content?: Uint8Array | ByteSnapshotRef,
     ) => {
       const path = `${prefix}/${replica.path}`;
       if (replica.entryType === "directory") add(path, "directory");
@@ -140,7 +155,7 @@ export async function recoverOfflineMoves(
           replica.textFormat
             ? encodeEditableText(
                 normalizeNewlines(
-                  decoder.decode(content),
+                  decoder.decode(await storedBytes(database, content)),
                   replica.textFormat.newline,
                 ),
                 replica.textFormat,
@@ -165,7 +180,7 @@ export async function recoverOfflineMoves(
     if (!owner.offline.recovery) {
       for (const [index, intent] of intents.entries())
         for (const entry of intent.offline?.entries ?? [])
-          addReplica(
+          await addReplica(
             `${destinationPath}/before/${index + 1}`,
             entry.replica,
             entry.content,
@@ -173,7 +188,7 @@ export async function recoverOfflineMoves(
       for (const replica of replicas.filter((replica) =>
         touched(replica.path),
       )) {
-        addReplica(
+        await addReplica(
           `${destinationPath}/local`,
           replica,
           replica.entryType === "file"
@@ -239,7 +254,7 @@ export async function recoverOfflineMoves(
       const prefix = `${group}/operations/${index + 1}`;
       if (operation.trash)
         for (const item of operation.trash.items)
-          addReplica(prefix, item.replica, item.content);
+          await addReplica(prefix, item.replica, item.content);
       else if (operation.upload)
         for (const file of operation.upload.files ?? [
           { ...operation.upload, path: operation.path },
@@ -247,7 +262,7 @@ export async function recoverOfflineMoves(
           add(
             `${prefix}/${file.path}`,
             "entryType" in file ? (file.entryType ?? "file") : "file",
-            await storedBytes(file.content),
+            file.content,
             "linkTarget" in file ? file.linkTarget : undefined,
           );
       else if (operation.createDirectory)
@@ -273,15 +288,14 @@ export async function recoverOfflineMoves(
       const prefix = `${group}/conflicts/${index + 1}`;
       if (conflict.trash)
         for (const item of conflict.trash.items)
-          addReplica(prefix, item.replica, item.content);
+          await addReplica(prefix, item.replica, item.content);
       else
         add(
           `${prefix}/${conflict.path}`,
           "file",
           conflict.localBytes ??
-            (conflict.upload
-              ? await storedBytes(conflict.upload.content)
-              : bytes(conflict.path, encoder.encode(conflict.localValue))),
+            conflict.upload?.content ??
+            bytes(conflict.path, encoder.encode(conflict.localValue)),
         );
     }
     if (newPending.length || newDrafts.length || newConflicts.length)
@@ -296,12 +310,17 @@ export async function recoverOfflineMoves(
           .map((replica) => replica.path),
       ]),
     ];
-    recovery.entries = [...entries.values()];
-    owner.offline.recovery = recovery;
-    await database.put("moveIntents", owner);
+    const stored = await putMoveIntent(database, {
+      ...owner,
+      offline: {
+        ...owner.offline,
+        recovery: { ...recovery, entries: [...entries.values()] },
+      },
+    });
+    if (!stored.offline?.recovery) throw new Error("move_recovery_unavailable");
     return {
-      owner,
-      recovery,
+      owner: stored,
+      recovery: stored.offline.recovery,
       metadata,
       touched,
       pending,
@@ -329,13 +348,17 @@ export async function recoverOfflineMoves(
           ...audit,
           path: entry.path,
           exactPath: "true",
-          content: new Blob([entry.content.slice().buffer]),
+          content: new Blob([
+            (await storedBytes(database, entry.content)).slice().buffer,
+          ]),
         },
         signal,
       );
     } else {
       let binary = "";
-      const raw = entry.content ?? new Uint8Array();
+      const raw = entry.content
+        ? await storedBytes(database, entry.content)
+        : new Uint8Array();
       for (let offset = 0; offset < raw.length; offset += 8192)
         binary += String.fromCharCode(...raw.subarray(offset, offset + 8192));
       await remote.duplicateEntry(

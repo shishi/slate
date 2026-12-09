@@ -153,8 +153,8 @@ export type LocalPendingOperationRecord<Bytes = ByteSnapshotRef> = {
       baseRevision: string;
       pendingOperationId?: string;
       /** Published atomically with the preceding create, upload, save or move. */
-      confirmed?: { revision: string; content: Uint8Array };
-      content: Uint8Array;
+      confirmed?: { revision: string; content: Bytes };
+      content: Bytes;
       replica: ReplicaRecord;
     }>;
   };
@@ -243,8 +243,8 @@ export type ConflictRecord<Bytes = ByteSnapshotRef> = Omit<
   serverTextFormat?: TextFormat;
   serverFrontmatterSource?: string;
   serverDeleted?: true;
-  serverBytes?: Uint8Array;
-  localBytes?: Uint8Array;
+  serverBytes?: Bytes;
+  localBytes?: Bytes;
   serverMediaType?: string;
   serverLinkTarget?: string;
 };
@@ -353,7 +353,7 @@ export type MoveIntentRecord<Bytes = ByteSnapshotRef> = {
       entries: Array<{
         path: string;
         entryType: "file" | "directory" | "symlink";
-        content?: Uint8Array;
+        content?: Bytes;
         linkTarget?: string;
       }>;
       moveOperationIds: string[];
@@ -366,7 +366,7 @@ export type MoveIntentRecord<Bytes = ByteSnapshotRef> = {
     entries: Array<{
       replica: ReplicaRecord;
       destinationPath: string;
-      content?: Uint8Array;
+      content?: Bytes;
       rewrittenContent?: string;
     }>;
   };
@@ -374,7 +374,9 @@ export type MoveIntentRecord<Bytes = ByteSnapshotRef> = {
   result?: OperationResult;
 };
 
-export function moveIntentMoves(intent: MoveIntentRecord): MoveIntentMove[] {
+export function moveIntentMoves<Bytes>(
+  intent: MoveIntentRecord<Bytes>,
+): MoveIntentMove[] {
   return (
     intent.moves ?? [
       {

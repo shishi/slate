@@ -86,6 +86,14 @@ export function isByteSnapshotRef(value: unknown): value is ByteSnapshotRef {
   );
 }
 
+/** Snapshots are never rewritten, so equal IDs mean equal bytes. */
+export function isSameSnapshot(
+  left: ByteSnapshotRef,
+  right: ByteSnapshotRef,
+): boolean {
+  return left.byteSnapshotId === right.byteSnapshotId;
+}
+
 export function mapUploadBytes<From, To>(
   upload: PendingUpload<From>,
   map: (bytes: From) => To,
@@ -102,14 +110,40 @@ export function mapUploadBytes<From, To>(
   };
 }
 
+type PendingTrash<Bytes> = NonNullable<
+  LocalPendingOperationRecord<Bytes>["trash"]
+>;
+
+export function mapTrashBytes<From, To>(
+  trash: PendingTrash<From>,
+  map: (bytes: From) => To,
+): PendingTrash<To> {
+  return {
+    ...trash,
+    items: trash.items.map(({ content, confirmed, ...item }) => ({
+      ...item,
+      content: map(content),
+      ...(confirmed
+        ? {
+            confirmed: {
+              revision: confirmed.revision,
+              content: map(confirmed.content),
+            },
+          }
+        : {}),
+    })),
+  };
+}
+
 export function mapOperationBytes<From, To>(
   operation: LocalPendingOperationRecord<From>,
   map: (bytes: From) => To,
 ): LocalPendingOperationRecord<To> {
-  const { upload, ...rest } = operation;
+  const { upload, trash, ...rest } = operation;
   return {
     ...rest,
     ...(upload ? { upload: mapUploadBytes(upload, map) } : {}),
+    ...(trash ? { trash: mapTrashBytes(trash, map) } : {}),
   };
 }
 
@@ -126,10 +160,13 @@ export function mapConflictBytes<From, To>(
   conflict: ConflictRecord<From>,
   map: (bytes: From) => To,
 ): ConflictRecord<To> {
-  const { upload, ...rest } = conflict;
+  const { upload, trash, serverBytes, localBytes, ...rest } = conflict;
   return {
     ...rest,
     ...(upload ? { upload: mapUploadBytes(upload, map) } : {}),
+    ...(trash ? { trash: mapTrashBytes(trash, map) } : {}),
+    ...(serverBytes !== undefined ? { serverBytes: map(serverBytes) } : {}),
+    ...(localBytes !== undefined ? { localBytes: map(localBytes) } : {}),
   };
 }
 
@@ -139,15 +176,23 @@ export function mapMoveIntentBytes<From, To>(
 ): MoveIntentRecord<To> {
   const { offline, ...rest } = intent;
   if (!offline) return rest;
-  const { recovery, ...offlineRest } = offline;
+  const { entries, recovery, ...offlineRest } = offline;
   return {
     ...rest,
     offline: {
       ...offlineRest,
+      entries: entries.map(({ content, ...entry }) => ({
+        ...entry,
+        ...(content !== undefined ? { content: map(content) } : {}),
+      })),
       ...(recovery
         ? {
             recovery: {
               ...recovery,
+              entries: recovery.entries.map(({ content, ...entry }) => ({
+                ...entry,
+                ...(content !== undefined ? { content: map(content) } : {}),
+              })),
               conflicts: recovery.conflicts.map((conflict) =>
                 mapConflictBytes(conflict, map),
               ),
@@ -233,7 +278,8 @@ export class ByteSnapshotCapture {
       "add"
     >,
   ): Promise<void> {
-    for (const id of this.#added) {
+    // Taken first, so a capture shared by several writes adds each snapshot once.
+    for (const id of this.#added.splice(0)) {
       const bytes = this.#bytes.get(id);
       if (bytes) await store.add({ id, bytes });
     }
@@ -301,19 +347,87 @@ export async function hydrateConflict(
   return mapConflictBytes(conflict, hydrateBytes(bytes));
 }
 
+type WriteTransaction = IDBPTransaction<
+  SlateDatabaseSchema,
+  ArrayLike<StoreNames<SlateDatabaseSchema>>,
+  "readwrite"
+>;
+
+/**
+ * Writes a record whose byte fields may still hold arrays: each array becomes a
+ * snapshot added in the same transaction, and stored references pass through.
+ */
+export async function storePendingOperation(
+  transaction: WriteTransaction,
+  operation: PendingOperationRecord<Uint8Array | ByteSnapshotRef>,
+  capture = new ByteSnapshotCapture(),
+): Promise<PendingOperationRecord> {
+  const stored = mapPendingBytes(operation, capture.ref);
+  await capture.addTo(transaction.objectStore("byteSnapshots"));
+  await transaction.objectStore("pendingOperations").put(stored);
+  return stored;
+}
+
+export async function storeConflict(
+  transaction: WriteTransaction,
+  conflict: ConflictRecord<Uint8Array | ByteSnapshotRef>,
+  capture = new ByteSnapshotCapture(),
+): Promise<ConflictRecord> {
+  const stored = mapConflictBytes(conflict, capture.ref);
+  await capture.addTo(transaction.objectStore("byteSnapshots"));
+  await transaction.objectStore("conflicts").put(stored);
+  return stored;
+}
+
+export async function storeMoveIntent(
+  transaction: WriteTransaction,
+  intent: MoveIntentRecord<Uint8Array | ByteSnapshotRef>,
+  capture = new ByteSnapshotCapture(),
+): Promise<MoveIntentRecord> {
+  const stored = mapMoveIntentBytes(intent, capture.ref);
+  await capture.addTo(transaction.objectStore("byteSnapshots"));
+  await transaction.objectStore("moveIntents").put(stored);
+  return stored;
+}
+
 /** Stores the operation with its byte arrays turned into snapshots, in one transaction. */
 export async function putPendingOperation(
   database: SlateDatabase,
   operation: PendingOperationRecord<Uint8Array | ByteSnapshotRef>,
+  capture?: ByteSnapshotCapture,
 ): Promise<PendingOperationRecord> {
-  const capture = new ByteSnapshotCapture();
-  const stored = mapPendingBytes(operation, capture.ref);
   const transaction = database.transaction(
     ["pendingOperations", "byteSnapshots"],
     "readwrite",
   );
-  await capture.addTo(transaction.objectStore("byteSnapshots"));
-  await transaction.objectStore("pendingOperations").put(stored);
+  const stored = await storePendingOperation(transaction, operation, capture);
+  await transaction.done;
+  return stored;
+}
+
+export async function putConflict(
+  database: SlateDatabase,
+  conflict: ConflictRecord<Uint8Array | ByteSnapshotRef>,
+): Promise<ConflictRecord> {
+  const transaction = database.transaction(
+    ["conflicts", "byteSnapshots"],
+    "readwrite",
+  );
+  const stored = await storeConflict(transaction, conflict);
+  await transaction.done;
+  return stored;
+}
+
+export async function putMoveIntent(
+  database: SlateDatabase,
+  intent: MoveIntentRecord<Uint8Array | ByteSnapshotRef>,
+  capture?: ByteSnapshotCapture,
+): Promise<MoveIntentRecord> {
+  const transaction = database.transaction(
+    ["moveIntents", "byteSnapshots"],
+    "readwrite",
+  );
+  const stored = await storeMoveIntent(transaction, intent, capture);
   await transaction.done;
   return stored;
 }

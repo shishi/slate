@@ -5,9 +5,13 @@ import { openDB } from "idb";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { isSamePendingOperation } from "./browser-mutation";
 import {
+  type ByteSnapshotRef,
+  hydrateBytes,
   hydrateConflict,
   hydratePendingOperation,
+  mapMoveIntentBytes,
   putPendingOperation,
+  readByteSnapshots,
 } from "./byte-snapshots";
 import {
   DatabaseMigrationRequiredError,
@@ -70,11 +74,13 @@ afterEach(async () => {
 const actor = { actor: "user", client: "slate-web" };
 const binary = "application/octet-stream";
 
+/** Counts byte arrays outside replica metadata, which keeps small link targets inline. */
 function inlineByteCount(value: unknown): number {
   if (ArrayBuffer.isView(value)) return 1;
   if (!value || typeof value !== "object") return 0;
-  return Object.values(value).reduce<number>(
-    (count, entry) => count + inlineByteCount(entry),
+  return Object.entries(value).reduce<number>(
+    (count, [key, entry]) =>
+      key === "linkTargetBytes" ? count : count + inlineByteCount(entry),
     0,
   );
 }
@@ -131,6 +137,49 @@ function legacyUploads() {
       request: { kind: "upload" as const, path: "rejected.bin" },
     },
   };
+  const replica = (path: string) => ({
+    path,
+    kind: "binary" as const,
+    revision: `${path}-base`,
+    size: 2,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+  });
+  const trashOperation = {
+    operationId: "trashed",
+    path: "trashed.bin",
+    baseRevision: "trashed.bin-base",
+    content: "",
+    createdAt: 6,
+    trash: {
+      ...actor,
+      items: [
+        {
+          path: "trashed.bin",
+          baseRevision: "trashed.bin-base",
+          pendingOperationId: "edited",
+          content: new Uint8Array([10, 10]),
+          confirmed: { revision: "trashed-2", content: new Uint8Array([11]) },
+          replica: {
+            ...replica("trashed.bin"),
+            linkTargetBytes: new Uint8Array([12]),
+          },
+        },
+      ],
+    },
+  };
+  const binaryConflict = {
+    operationId: "binary-conflict",
+    path: "binary.bin",
+    baseRevision: "binary.bin-base",
+    createdAt: 7,
+    localValue: "",
+    serverValue: "",
+    serverRevision: "binary-server",
+    serverBytes: new Uint8Array([13, 13, 13]),
+    localBytes: new Uint8Array([14]),
+  };
   const recoveryConflict = {
     ...conflictUpload,
     operationId: "moved:upload:0",
@@ -153,10 +202,12 @@ function legacyUploads() {
     conflictUpload,
     retained,
     recoveryConflict,
-    distinctBytes: 6,
+    trashOperation,
+    binaryConflict,
+    distinctBytes: 12,
     records: {
-      pendingOperations: [singleOperation, batchOperation],
-      conflicts: [conflictUpload],
+      pendingOperations: [singleOperation, batchOperation, trashOperation],
+      conflicts: [conflictUpload, binaryConflict],
       settings: [
         { key: "mutationClaim:pending:single", value: claim(singleOperation) },
         { key: "mutationClaim:batch", value: claim(batchOperation) },
@@ -184,11 +235,24 @@ function legacyUploads() {
             autoUpdateLinks: false,
             referenceRevisions: {},
             previewFiles: [],
-            entries: [],
+            entries: [
+              {
+                replica: replica("folder/moved.bin"),
+                destinationPath: "renamed/moved.bin",
+                content: new Uint8Array([15, 15]),
+              },
+            ],
             recovery: {
               operationId: "recovery",
               destinationPath: "recovered",
-              entries: [],
+              entries: [
+                { path: "recovered", entryType: "directory" },
+                {
+                  path: "recovered/moved.bin",
+                  entryType: "file",
+                  content: new Uint8Array([16]),
+                },
+              ],
               moveOperationIds: ["moved"],
               pendingOperationIds: [],
               drafts: [],
@@ -205,7 +269,7 @@ function legacyUploads() {
 
 describe("byte snapshot migration", () => {
   test.each([5, 6])(
-    "moves every inline upload of v%s into one snapshot per distinct byte sequence",
+    "moves every inline byte sequence of v%s into one snapshot per distinct value",
     async (version) => {
       const name = `slate-byte-migration-${version}`;
       const fixture = legacyUploads();
@@ -270,6 +334,38 @@ describe("byte snapshot migration", () => {
         expect(
           await hydratePendingOperation(snapshots, receipt.retainedUpload),
         ).toEqual(fixture.retained);
+        const trashed = await transaction
+          .objectStore("pendingOperations")
+          .get("trashed");
+        const binaryConflict = await transaction
+          .objectStore("conflicts")
+          .get("binary-conflict");
+        if (!trashed || !binaryConflict)
+          throw new Error("migrated trash or conflict missing");
+        expect(await hydratePendingOperation(snapshots, trashed)).toEqual(
+          fixture.trashOperation,
+        );
+        expect(await hydrateConflict(snapshots, binaryConflict)).toEqual(
+          fixture.binaryConflict,
+        );
+        const moveRefs: ByteSnapshotRef[] = [];
+        mapMoveIntentBytes(move, (ref) => {
+          moveRefs.push(ref);
+          return ref;
+        });
+        const moveBytes = hydrateBytes(
+          await readByteSnapshots(snapshots, moveRefs),
+        );
+        expect(
+          move.offline.entries.map(
+            (entry) => entry.content && moveBytes(entry.content),
+          ),
+        ).toEqual([new Uint8Array([15, 15])]);
+        expect(
+          move.offline.recovery.entries.map(
+            (entry) => entry.content && moveBytes(entry.content),
+          ),
+        ).toEqual([undefined, new Uint8Array([16])]);
         const [recoveryConflict] = move.offline.recovery.conflicts;
         if (!recoveryConflict) throw new Error("recovery conflict missing");
         expect(await hydrateConflict(snapshots, recoveryConflict)).toEqual(
@@ -532,19 +628,20 @@ describe("database migration", () => {
           },
         }),
       );
+      const stored = [];
       for (const record of records)
-        await database.put("pendingOperations", record);
+        stored.push(await putPendingOperation(database, record));
       expect(
         (await readPendingTrashOperations(database)).sort((a, b) =>
           a.operationId.localeCompare(b.operationId),
         ),
-      ).toEqual(records);
+      ).toEqual(stored);
       await database.delete("pendingOperations", base.operationId);
       expect(
         (await readPendingTrashOperations(database)).sort((a, b) =>
           a.operationId.localeCompare(b.operationId),
         ),
-      ).toEqual(records.slice(1));
+      ).toEqual(stored.slice(1));
     } finally {
       database.close();
     }

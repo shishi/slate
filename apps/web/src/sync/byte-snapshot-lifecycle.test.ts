@@ -253,6 +253,10 @@ test("keeps an upload conflict's bytes until the conflict is resolved", async ()
   expect(conflicts.map((conflict) => sha256(conflict.upload?.content))).toEqual(
     [sha256(first), sha256(second)],
   );
+  expect(conflicts.map((conflict) => conflict.serverBytes)).toEqual([
+    new Uint8Array([9]),
+    new Uint8Array([9]),
+  ]);
   for (const operationId of ["batch:upload:0", "batch:upload:1"])
     await engine.resolveConflict(operationId, "server");
   await engine.synchronize();
@@ -335,3 +339,64 @@ test.each([
     );
   },
 );
+
+test("restores and sends a queued Trash's file bytes after a restart, then releases them", async () => {
+  database = await openSlateDatabase(databaseName);
+  const bytes = new Uint8Array(randomBytes(8192));
+  const replica = {
+    path: "trashed.bin",
+    kind: "binary" as const,
+    revision: "server-1",
+    size: bytes.byteLength,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+    entryType: "file" as const,
+  };
+  await database.put("replica", replica);
+  const vault = new MemoryVault();
+  await vault.write("trashed.bin", bytes);
+  const offline = engineFor(vault, async () => ({
+    status: "failed",
+    kind: "network",
+  }));
+  await offline.enqueue({
+    operationId: "trash",
+    path: "trashed.bin",
+    baseRevision: "server-1",
+    content: "",
+    trash: {
+      actor: "user",
+      client: "slate-web",
+      items: [
+        {
+          path: "trashed.bin",
+          baseRevision: "server-1",
+          content: bytes,
+          replica,
+        },
+      ],
+    },
+  });
+  await offline.stop();
+  const restartedVault = new MemoryVault();
+  const sent: HydratedPendingOperation[] = [];
+  const restarted = engineFor(restartedVault, async (sending) => {
+    sent.push(sending);
+    return { status: "saved", revision: "" };
+  });
+
+  await restarted.initializeLocal();
+  expect(sha256(await restartedVault.read("trashed.bin"))).toBe(sha256(bytes));
+  await restarted.synchronize();
+
+  expect(
+    sent.map((operation) =>
+      operation.serverRequest
+        ? undefined
+        : operation.trash?.items.map((item) => sha256(item.content)),
+    ),
+  ).toEqual([[sha256(bytes)]]);
+  expect(await database.count("pendingOperations")).toBe(0);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});

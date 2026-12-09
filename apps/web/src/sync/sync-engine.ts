@@ -23,9 +23,8 @@ import {
   type BrowserMutationGate,
   consumeMutationClaim,
   createBrowserMutationGate,
-  isSameTrash,
-  isSameUpload,
-  isSameUploadContent,
+  isSameTrashWith,
+  isSameUploadWith,
   MutationPathError,
   pendingUploadBlocksPath,
   readMutationClaim,
@@ -39,12 +38,14 @@ import {
   collectUnreferencedByteSnapshotsIn,
   hydrateBytes,
   hydrateConflict,
+  isSameSnapshot,
   mapOperationBytes,
   mapPendingBytes,
   pendingByteSnapshotRefs,
   putPendingOperation,
   readByteSnapshot,
   readByteSnapshots,
+  storeConflict,
 } from "../storage/byte-snapshots";
 import { equalBytes } from "../storage/bytes";
 import type {
@@ -672,16 +673,13 @@ function isSameOperationIdentity(
   left: PendingOperationRecord,
   right: PendingOperationRecord | undefined,
 ): boolean {
-  return isSameOperationIdentityWith(left, right, isSameUpload);
+  return isSameOperationIdentityWith(left, right, isSameSnapshot);
 }
 
 function isSameOperationIdentityWith<Bytes>(
   left: PendingOperationRecord<Bytes>,
   right: PendingOperationRecord<Bytes> | undefined,
-  sameUpload: (
-    left: LocalPendingOperationRecord<Bytes>["upload"],
-    right: LocalPendingOperationRecord<Bytes>["upload"],
-  ) => boolean,
+  sameBytes: (left: Bytes, right: Bytes) => boolean,
 ): boolean {
   return Boolean(
     right &&
@@ -698,8 +696,8 @@ function isSameOperationIdentityWith<Bytes>(
       left.createDirectory?.client === right.createDirectory?.client &&
       JSON.stringify(left.serverRequest) ===
         JSON.stringify(right.serverRequest) &&
-      sameUpload(left.upload, right.upload) &&
-      isSameTrash(left.trash, right.trash) &&
+      isSameUploadWith(left.upload, right.upload, sameBytes) &&
+      isSameTrashWith(left.trash, right.trash, sameBytes) &&
       (left.autoMerge === true) === (right.autoMerge === true) &&
       left.createdAt === right.createdAt,
   );
@@ -760,7 +758,7 @@ async function operationIdentityFingerprint<Bytes>(
                 item.path,
                 item.baseRevision,
                 item.replica,
-                await sha256Digest(item.content),
+                await digest(item.content),
               ]),
             ),
           ],
@@ -1590,13 +1588,7 @@ export class SyncEngine {
         }
         if (current) {
           const currentBytes = (await this.#hydrateStored(current))?.operation;
-          if (
-            !isSameOperationIdentityWith(
-              operation,
-              currentBytes,
-              isSameUploadContent,
-            )
-          )
+          if (!isSameOperationIdentityWith(operation, currentBytes, equalBytes))
             throw new Error("operation_id_reused");
         }
         const stored =
@@ -2282,6 +2274,7 @@ export class SyncEngine {
               )
                 return undefined;
               if (!current.trash.started) {
+                const capture = new ByteSnapshotCapture();
                 for (const root of current.trash.roots ?? current.trash.items) {
                   const item = current.trash.items.find(
                     (item) => item.path === root.path,
@@ -2310,11 +2303,11 @@ export class SyncEngine {
                   );
                   item.confirmed = {
                     revision: `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`,
-                    content: new Uint8Array(),
+                    content: capture.ref(new Uint8Array()),
                   };
                 }
                 current.trash.started = true;
-                await this.#database.put("pendingOperations", current);
+                await putPendingOperation(this.#database, current, capture);
               }
               return current;
             })
@@ -2612,9 +2605,10 @@ export class SyncEngine {
 
       if (result.status === "trash_conflicts" && currentOperation.trash) {
         const trash = currentOperation.trash;
+        const sent = hydrateBytes(sentBytes);
         await this.#mutationGate.runExclusive(async () => {
           const transaction = this.#database.transaction(
-            ["pendingOperations", "conflicts"],
+            ["pendingOperations", "conflicts", "byteSnapshots"],
             "readwrite",
           );
           const current = await transaction
@@ -2630,7 +2624,7 @@ export class SyncEngine {
               const server = result.files.find(
                 (entry) => entry.path === item.path,
               );
-              await transaction.objectStore("conflicts").put({
+              await storeConflict(transaction, {
                 operationId: `${operation.operationId}:trash:${index}`,
                 path: item.path,
                 baseRevision: item.confirmed?.revision ?? item.baseRevision,
@@ -2651,7 +2645,9 @@ export class SyncEngine {
                 localValue:
                   item.replica.kind === "binary"
                     ? ""
-                    : decoder.decode(item.confirmed?.content ?? item.content),
+                    : decoder.decode(
+                        sent(item.confirmed?.content ?? item.content),
+                      ),
                 ...(item.replica.kind === "binary"
                   ? { localBytes: item.confirmed?.content ?? item.content }
                   : {}),
@@ -2818,28 +2814,31 @@ export class SyncEngine {
                     .objectStore("pendingOperations")
                     .delete(candidate.operationId);
               }
-              const conflict: ConflictRecord = {
-                operationId,
-                path: file.path,
-                baseRevision: operation.baseRevision,
-                createdAt: operation.createdAt,
-                localValue: "",
-                serverValue: "",
-                upload: {
-                  ...singleUpload,
-                  content,
-                  mediaType: file.mediaType,
+              await storeConflict(
+                transaction,
+                {
+                  operationId,
+                  path: file.path,
+                  baseRevision: operation.baseRevision,
+                  createdAt: operation.createdAt,
+                  localValue: "",
+                  serverValue: "",
+                  upload: {
+                    ...singleUpload,
+                    content,
+                    mediaType: file.mediaType,
+                  },
+                  serverRevision: server?.serverRevision ?? "",
+                  ...(server?.serverBytes
+                    ? {
+                        serverBytes: server.serverBytes,
+                        serverMediaType: server.serverMediaType,
+                        serverUpdatedAt: server.serverUpdatedAt,
+                      }
+                    : { serverDeleted: true }),
                 },
-                serverRevision: server?.serverRevision ?? "",
-                ...(server?.serverBytes
-                  ? {
-                      serverBytes: server.serverBytes,
-                      serverMediaType: server.serverMediaType,
-                      serverUpdatedAt: server.serverUpdatedAt,
-                    }
-                  : { serverDeleted: true }),
-              };
-              await transaction.objectStore("conflicts").put(conflict);
+                capture,
+              );
               const replica = await transaction
                 .objectStore("replica")
                 .get(file.path);
@@ -2848,7 +2847,6 @@ export class SyncEngine {
                   .objectStore("replica")
                   .put({ ...replica, uploadOperationId: operationId });
             }
-            await capture.addTo(transaction.objectStore("byteSnapshots"));
             await transaction
               .objectStore("pendingOperations")
               .delete(operation.operationId);
@@ -2870,7 +2868,7 @@ export class SyncEngine {
           },
         });
         const { content, ...operationIdentity } = operation;
-        const conflict: ConflictRecord = {
+        const conflict: ConflictRecord<Uint8Array | ByteSnapshotRef> = {
           ...operationIdentity,
           localValue: content,
           serverValue: result.status === "deleted" ? "" : result.serverValue,
@@ -2914,7 +2912,7 @@ export class SyncEngine {
               : encoder.encode(conflict.localValue);
           }
           const transaction = this.#database.transaction(
-            ["pendingOperations", "conflicts", "drafts"],
+            ["pendingOperations", "conflicts", "drafts", "byteSnapshots"],
             "readwrite",
           );
           const pendingOperations =
@@ -2947,10 +2945,8 @@ export class SyncEngine {
               for (const candidate of related)
                 await pendingOperations.delete(candidate.operationId);
             }
-            await Promise.all([
-              transaction.objectStore("conflicts").put(conflict),
-              pendingOperations.delete(operation.operationId),
-            ]);
+            await storeConflict(transaction, conflict);
+            await pendingOperations.delete(operation.operationId);
           }
           await transaction.done;
         });
@@ -3216,9 +3212,12 @@ export class SyncEngine {
               "settings",
               "moveIntents",
               "conflicts",
+              "byteSnapshots",
             ],
             "readwrite",
           );
+          // Bytes sent unchanged keep their snapshot; converted text gets a new one.
+          const capture = new ByteSnapshotCapture(sentBytes);
           const pendingOperations =
             transaction.objectStore("pendingOperations");
           const requests: Array<PromiseLike<unknown>> = uploadedReplicas
@@ -3279,7 +3278,7 @@ export class SyncEngine {
                 sending,
                 canonicalContent,
               ).find((file) => file.path === entry.replica.path)?.content;
-              if (content) entry.content = content;
+              if (content) entry.content = capture.ref(content);
               if (entry.replica.path in intent.offline.referenceRevisions)
                 intent.offline.referenceRevisions[entry.replica.path] =
                   revision;
@@ -3352,7 +3351,8 @@ export class SyncEngine {
               const revision =
                 result.uploadedEntries?.find((file) => file.path === item.path)
                   ?.revision ?? result.revision;
-              if (content) item.confirmed = { revision, content };
+              if (content)
+                item.confirmed = { revision, content: capture.ref(content) };
             }
             requests.push(pendingOperations.put(queued));
           }
@@ -3407,6 +3407,9 @@ export class SyncEngine {
               }),
             );
           }
+          requests.push(
+            capture.addTo(transaction.objectStore("byteSnapshots")),
+          );
           await Promise.all(requests);
           await transaction.done;
           return true;
@@ -4046,8 +4049,10 @@ export class SyncEngine {
           : undefined;
       let replacement: SyncOperation | undefined;
       if (choice === "server") {
-        const content =
-          conflict.serverBytes ?? encoder.encode(conflict.serverValue);
+        const content = conflict.serverBytes
+          ? await readByteSnapshot(this.#database, conflict.serverBytes)
+          : encoder.encode(conflict.serverValue);
+        if (!content) throw new Error("conflict_not_found");
         if (conflict.serverLinkTarget === undefined)
           await this.#vault.write(conflict.path, content);
         const current = await this.#database.get("replica", conflict.path);

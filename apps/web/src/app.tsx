@@ -7328,29 +7328,34 @@ export function App({
                     }
                     onClose={() => setConflictPanelClosed(true)}
                     onDownloadServer={(conflict) => {
-                      if (conflict.serverBytes)
-                        downloadFile(conflict.path, conflict.serverBytes);
+                      if (!conflict.serverBytes) return;
+                      void sync
+                        ?.readConflictBytes?.(conflict.operationId)
+                        .then((stored) =>
+                          stored.serverBytes
+                            ? downloadFile(conflict.path, stored.serverBytes)
+                            : undefined,
+                        )
+                        .catch(() => setError(ja.common.downloadFailed));
                     }}
                     onKeepLocal={() => {
-                      if (syncConflict?.trash || syncConflict?.localBytes) {
-                        downloadFile(
-                          document.path,
-                          syncConflict.localBytes ?? syncConflict.localValue,
-                        );
-                        return;
-                      }
-                      if (syncConflict?.upload) {
+                      // Stored conflict bytes are read when the download is requested.
+                      if (syncConflict?.localBytes || syncConflict?.upload) {
                         void sync
                           ?.readConflictBytes?.(syncConflict.operationId)
-                          .then((conflict) =>
-                            conflict.upload
-                              ? downloadFile(
-                                  document.path,
-                                  conflict.upload.content,
-                                )
-                              : undefined,
+                          .then((stored) =>
+                            downloadFile(
+                              document.path,
+                              stored.localBytes ??
+                                stored.upload?.content ??
+                                stored.localValue,
+                            ),
                           )
                           .catch(() => setError(ja.common.downloadFailed));
+                        return;
+                      }
+                      if (syncConflict?.trash) {
+                        downloadFile(document.path, syncConflict.localValue);
                         return;
                       }
                       if (
