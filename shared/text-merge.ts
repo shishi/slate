@@ -43,3 +43,13 @@ export function mergeText(
   result.push(base.slice(end));
   return result.join("");
 }
+
+export function editAfterSave(
+  submitted: string,
+  current: string,
+  canonical: string,
+  merged: boolean,
+): string | null {
+  if (current === submitted) return canonical;
+  return merged ? mergeText(submitted, current, canonical) : current;
+}

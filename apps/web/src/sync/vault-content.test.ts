@@ -1,13 +1,20 @@
 // @vitest-environment node
 
 import "fake-indexeddb/auto";
-import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import { openDB } from "idb";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { encodeEditableText } from "../../../../shared/text-codec";
+import { buildVaultContent } from "../../build-vault-content";
+import type { BrowserApi } from "../app";
 import { putMoveIntent, putPendingOperation } from "../storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "../storage/database";
+import { DraftQueue } from "../storage/draft-queue";
+import { createLocalVault } from "../storage/local-vault";
+import { SyncEngine } from "./sync-engine";
+import { BrowserSyncTransport, createOfflineApi } from "./sync-provider";
+
+const worker = buildVaultContent();
 
 afterEach(async () => {
   await deleteSlateDatabase("slate");
@@ -111,44 +118,38 @@ test.each(
       request: Request;
       respondWith: (response: Promise<Response>) => void;
     }) => void;
-    runInNewContext(
-      await readFile(
-        new URL("../../public/vault-content.js", import.meta.url),
-        "utf8",
-      ),
-      {
-        indexedDB,
-        URL,
-        Request,
-        Response,
-        Uint8Array,
-        TextEncoder,
-        TextDecoder,
-        navigator: {
-          storage: {
-            getDirectory: async () => ({
-              getFileHandle: async () => ({
-                getFile: async () =>
-                  new Blob([
-                    new TextEncoder().encode(
-                      state === "cached" ? content : "old cached text",
-                    ),
-                  ]),
-              }),
+    runInNewContext(worker, {
+      indexedDB,
+      URL,
+      Request,
+      Response,
+      Uint8Array,
+      TextEncoder,
+      TextDecoder,
+      navigator: {
+        storage: {
+          getDirectory: async () => ({
+            getFileHandle: async () => ({
+              getFile: async () =>
+                new Blob([
+                  new TextEncoder().encode(
+                    state === "cached" ? content : "old cached text",
+                  ),
+                ]),
             }),
-          },
-        },
-        fetch: async () => {
-          throw new TypeError("server stopped");
-        },
-        self: {
-          location: { origin: "http://slate.test" },
-          addEventListener: (type: string, listener: typeof handleFetch) => {
-            if (type === "fetch") handleFetch = listener;
-          },
+          }),
         },
       },
-    );
+      fetch: async () => {
+        throw new TypeError("server stopped");
+      },
+      self: {
+        location: { origin: "http://slate.test" },
+        addEventListener: (type: string, listener: typeof handleFetch) => {
+          if (type === "fetch") handleFetch = listener;
+        },
+      },
+    });
     let response!: Promise<Response>;
     handleFetch({
       request: new Request(`http://slate.test/api/v1/content?path=${path}`),
@@ -173,20 +174,14 @@ test("sends API requests other than content reads straight to the network", asyn
     addRoutes: (rules: unknown) => Promise<void>;
     waitUntil: (promise: Promise<unknown>) => void;
   }) => void;
-  runInNewContext(
-    await readFile(
-      new URL("../../public/vault-content.js", import.meta.url),
-      "utf8",
-    ),
-    {
-      self: {
-        location: { origin: "http://slate.test" },
-        addEventListener: (type: string, listener: typeof handleInstall) => {
-          if (type === "install") handleInstall = listener;
-        },
+  runInNewContext(worker, {
+    self: {
+      location: { origin: "http://slate.test" },
+      addEventListener: (type: string, listener: typeof handleInstall) => {
+        if (type === "install") handleInstall = listener;
       },
     },
-  );
+  });
   let routes: unknown;
   const waits: Promise<unknown>[] = [];
   handleInstall({
@@ -211,37 +206,25 @@ async function serveOffline(path: string): Promise<Response> {
     request: Request;
     respondWith: (response: Promise<Response>) => void;
   }) => void;
-  runInNewContext(
-    await readFile(
-      new URL("../../public/vault-content.js", import.meta.url),
-      "utf8",
-    ),
-    {
-      indexedDB,
-      URL,
-      Request,
-      Response,
-      Uint8Array,
-      TextEncoder,
-      TextDecoder,
-      navigator: {
-        storage: {
-          getDirectory: async () => {
-            throw new Error("device copy unavailable");
-          },
-        },
-      },
-      fetch: async () => {
-        throw new TypeError("server stopped");
-      },
-      self: {
-        location: { origin: "http://slate.test" },
-        addEventListener: (type: string, listener: typeof handleFetch) => {
-          if (type === "fetch") handleFetch = listener;
-        },
+  runInNewContext(worker, {
+    indexedDB,
+    URL,
+    Request,
+    Response,
+    Uint8Array,
+    TextEncoder,
+    TextDecoder,
+    navigator: { storage: {} },
+    fetch: async () => {
+      throw new TypeError("server stopped");
+    },
+    self: {
+      location: { origin: "http://slate.test" },
+      addEventListener: (type: string, listener: typeof handleFetch) => {
+        if (type === "fetch") handleFetch = listener;
       },
     },
-  );
+  });
   let response!: Promise<Response>;
   handleFetch({
     request: new Request(`http://slate.test/api/v1/content?path=${path}`),
@@ -309,5 +292,82 @@ test.each(["stored once by reference", "inline from an earlier version"])(
 
     expect(downloaded.status).toBe(200);
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(bytes);
+  },
+);
+
+test.each([
+  "device positions",
+  "legacy revision dependency",
+  "unordered legacy edits",
+] as const)(
+  "opens, searches and downloads the last applied edit using %s",
+  async (order) => {
+    vi.stubGlobal("navigator", { onLine: false });
+    const database = await openSlateDatabase("slate");
+    const vault = await createLocalVault();
+    const remote = {} as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const path = "note.md";
+    try {
+      await database.put("replica", {
+        path,
+        kind: "text",
+        entryType: "file",
+        revision: "server",
+        synced: false,
+        onlineOnly: false,
+        size: 10,
+        lastAccessed: 1,
+      });
+      await database.put("pendingOperations", {
+        operationId: "first",
+        path,
+        content: "#first",
+        createdAt: 20,
+        baseRevision: "server",
+        ...(order === "device positions" ? { deviceWriteOrder: 1 } : {}),
+      });
+      await database.put("pendingOperations", {
+        operationId: "recovered",
+        path,
+        content: "#recovered",
+        createdAt: 10,
+        baseRevision:
+          order === "legacy revision dependency"
+            ? "local-create:first:note.md"
+            : "server",
+        ...(order === "device positions" ? { deviceWriteOrder: 2 } : {}),
+      });
+      await vault.write(
+        path,
+        new TextEncoder().encode(
+          order === "unordered legacy edits" ? "#recovered" : "#first",
+        ),
+      );
+      const api = createOfflineApi(
+        remote,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      expect((await api.readFile(path)).content).toBe("#recovered");
+      expect(
+        (await api.search?.("recovered"))?.results.map((result) => result.path),
+      ).toEqual([path]);
+      expect(await api.listTags?.()).toEqual(["recovered"]);
+      const download = await serveOffline(path);
+      expect(await download.text()).toBe("#recovered");
+    } finally {
+      await engine.stop();
+      database.close();
+      await vault.close();
+      await deleteSlateDatabase("slate-local-vault");
+      vi.unstubAllGlobals();
+    }
   },
 );

@@ -1633,6 +1633,48 @@ describe("SyncEngine", () => {
     },
   );
 
+  test("accepts the original upload against a v7 receipt after its UUID snapshot was collected", async () => {
+    const { database, engine } = await createEngine({});
+    const upload = {
+      operationId: "old",
+      path: "a.bin",
+      baseRevision: "local-upload:old",
+      createdAt: 4,
+      content: "",
+      upload: {
+        actor: "user",
+        client: "slate-web",
+        mediaType: "application/octet-stream",
+        request: { kind: "upload" as const, path: "a.bin" },
+        content: new Uint8Array([0, 255, 1]),
+      },
+    };
+    await database.put("settings", {
+      key: "syncOperationOutcome:old",
+      value: JSON.stringify({
+        operationId: "old",
+        path: "a.bin",
+        revision: "confirmed",
+        createdAt: 4,
+        operationFingerprint:
+          "51a1afc4bbb6c6fa6d8f3610b4bcdb43f857a50f69cd9323a0947fb8cd311229",
+        referenceFingerprint:
+          "12f8c6a53750ef6c3ff1c0eb08f5b1aa86196c5a1c1dd284cf5a2fef361d8853",
+      }),
+    });
+    await expect(engine.enqueue(upload)).resolves.toMatchObject({
+      operationId: "old",
+    });
+    await expect(
+      engine.enqueue({
+        ...upload,
+        upload: { ...upload.upload, content: new Uint8Array([1, 255, 0]) },
+      }),
+    ).rejects.toThrow("operation_id_reused");
+    expect(await database.count("pendingOperations")).toBe(0);
+    expect(await database.count("byteSnapshots")).toBe(0);
+  });
+
   test("does not accept an exact fingerprint when the receipt path differs", async () => {
     const attempts: HydratedPendingOperation[] = [];
     const { engine } = await createEngine({
@@ -4415,4 +4457,205 @@ test("publishes failed save identities until their operation succeeds", async ()
   fail = false;
   await engine.synchronizeOperation(operation.operationId);
   expect(engine.state.failedOperations ?? []).toEqual([]);
+});
+
+test("opening another tab during confirmation keeps the later offline edit", async () => {
+  const remote = transport({
+    save: async (operation) =>
+      operation.operationId === "first"
+        ? { status: "saved", revision: "confirmed" }
+        : { status: "failed", kind: "network" },
+  });
+  const { engine, vault, database } = await createEngine({ remote });
+  const path = "note.md";
+  await database.put("replica", {
+    path,
+    revision: "base",
+    kind: "text",
+    size: 0,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 0,
+    entryType: "file",
+  });
+  await engine.enqueue({
+    operationId: "first",
+    path,
+    baseRevision: "base",
+    content: "first edit",
+    confirmationRequired: true,
+  });
+  await engine.enqueue({
+    operationId: "second",
+    path,
+    baseRevision: "base",
+    content: "latest edit",
+  });
+  const checked = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const opening = new SyncEngine({
+    database,
+    transport: remote,
+    vault: {
+      read: async (path) => {
+        const content = await vault.read(path);
+        checked.resolve();
+        await resume.promise;
+        return content;
+      },
+      write: vault.write.bind(vault),
+      remove: vault.remove.bind(vault),
+      list: vault.list.bind(vault),
+    },
+  });
+  const initializing = opening.initializeLocal();
+  try {
+    await checked.promise;
+    await engine.synchronize();
+    expect(decoder.decode(await vault.read(path))).toBe("latest edit");
+  } finally {
+    resume.resolve();
+    await initializing;
+  }
+  expect(decoder.decode(await vault.read(path))).toBe("latest edit");
+  expect(await database.getAllKeys("pendingOperations")).toEqual(["second"]);
+  expect(await opening.operationOutcome("first")).toMatchObject({
+    status: "saved",
+    revision: "confirmed",
+  });
+});
+
+test("a confirmed upload leaves a later edit at its path while confirming each file", async () => {
+  const { engine, vault, database } = await createEngine({
+    remote: transport({
+      save: async (operation) =>
+        operation.upload
+          ? {
+              status: "saved",
+              revision: "uploaded",
+              uploadedEntries: [
+                { path: "a.txt", revision: "server-a" },
+                { path: "b.txt", revision: "server-b" },
+              ],
+            }
+          : { status: "failed", kind: "network" },
+    }),
+  });
+  const files = ["a.txt", "b.txt"].map((path) => ({
+    path,
+    content: encoder.encode(path),
+    mediaType: "text/plain",
+    textFormat: { encoding: "utf-8", bom: false, newline: "lf" } as const,
+  }));
+  await engine.enqueue({
+    operationId: "batch",
+    path: "a.txt",
+    baseRevision: "local-upload:batch",
+    content: "",
+    upload: { actor: "user", client: "slate-web", ...files[0], files },
+  });
+  const replica = await database.get("replica", "a.txt");
+  await engine.enqueue({
+    operationId: "later",
+    path: "a.txt",
+    baseRevision: replica?.revision ?? "",
+    content: "edited a",
+  });
+  await engine.synchronize();
+  expect(decoder.decode(await vault.read("a.txt"))).toBe("edited a");
+  expect(decoder.decode(await vault.read("b.txt"))).toBe("b.txt");
+  expect((await database.get("replica", "b.txt"))?.revision).toBe("server-b");
+  expect(
+    (await database.get("pendingOperations", "later"))?.resolvedBaseRevision,
+  ).toBe("server-a");
+});
+
+test("keeps the current edit rebased onto its predecessor's confirmed content", async () => {
+  const { engine, vault, database } = await createEngine({
+    remote: transport({
+      save: async (operation) =>
+        operation.operationId === "first"
+          ? {
+              status: "saved",
+              revision: "confirmed",
+              content: "canonical\nbase\nend",
+            }
+          : { status: "failed", kind: "network" },
+    }),
+  });
+  await engine.enqueue({
+    operationId: "first",
+    path: "note.txt",
+    baseRevision: "original",
+    content: "base\nend",
+  });
+  await engine.enqueue({
+    operationId: "second",
+    path: "note.txt",
+    baseRevision: "local-create:first:note.txt",
+    content: "base\nnew end",
+  });
+  await engine.synchronize();
+  expect(
+    (await database.get("pendingOperations", "second"))?.resolvedContent,
+  ).toBe("canonical\nbase\nnew end");
+  expect(decoder.decode(await vault.read("note.txt"))).toBe(
+    "canonical\nbase\nnew end",
+  );
+});
+
+test("accepting the server for a conflict leaves an edit made after the selection in place", async () => {
+  const { engine, vault, database } = await createEngine({});
+  await database.put("conflicts", {
+    operationId: "conflict",
+    path: "note.md",
+    baseRevision: "one",
+    localValue: "selection",
+    serverValue: "server",
+    serverRevision: "two",
+    createdAt: 1,
+  });
+  await engine.enqueue({
+    operationId: "newer",
+    path: "note.md",
+    baseRevision: "one",
+    content: "typed after selection",
+  });
+  await expect(
+    engine.resolveConflict("conflict", "local", "selection"),
+  ).rejects.toThrow("conflict_selection_changed");
+  await engine.resolveConflict("conflict", "server", "selection");
+  expect(await database.getAllKeys("pendingOperations")).toEqual(["newer"]);
+  expect(decoder.decode(await vault.read("note.md"))).toBe(
+    "typed after selection",
+  );
+});
+
+test("resolving a conflict with a draft leaves its replacement available offline", async () => {
+  const { engine, vault, database } = await createEngine({});
+  const path = "note.md";
+  await vault.write(path, encoder.encode("original edit"));
+  await database.put("conflicts", {
+    operationId: "conflict",
+    path,
+    baseRevision: "one",
+    localValue: "original edit",
+    serverValue: "server",
+    serverRevision: "two",
+    createdAt: 1,
+  });
+  await database.put("drafts", {
+    path,
+    baseRevision: "one",
+    content: "selected draft",
+    revision: 3,
+    updatedAt: 3,
+  });
+  const replacement = await engine.resolveConflict(
+    "conflict",
+    "local",
+    "selected draft",
+  );
+  expect(replacement?.content).toBe("selected draft");
+  expect(decoder.decode(await vault.read(path))).toBe("selected draft");
 });

@@ -27,7 +27,11 @@ import type {
   SearchOptions,
   SearchResponse,
 } from "../../../shared/vault-search";
-import { NetworkError, PendingMutationError } from "./api/client";
+import {
+  NetworkError,
+  PendingMutationError,
+  readServerFile,
+} from "./api/client";
 import type {
   BatchDuplicateRequest,
   BatchMovePreviewRequest,
@@ -153,7 +157,10 @@ import {
 } from "./features/workspace/source-editor";
 import { sourceLanguageForPath } from "./features/workspace/source-language";
 import { TabMenu } from "./features/workspace/tab-menu";
-import { useLogicalAutosave } from "./features/workspace/use-logical-autosave";
+import {
+  type StoredEdit,
+  useLogicalAutosave,
+} from "./features/workspace/use-logical-autosave";
 import { VaultSearch } from "./features/workspace/vault-search";
 import {
   closeWorkspacePath,
@@ -223,14 +230,25 @@ export type BrowserApi = {
     priority?: RequestPriority,
     signal?: AbortSignal,
   ) => Promise<
-    VaultFileResponse & { queuedOperationId?: string; authoredAt?: string }
+    VaultFileResponse & {
+      queuedOperationId?: string;
+      authoredAt?: string;
+      draftId?: string;
+    }
   >;
+  readServerFile?: (path: string) => Promise<VaultFileResponse>;
+  retireDraft?: (
+    path: string,
+    draftId: string,
+    expected: string | VaultFileResponse,
+  ) => Promise<StoredEdit | undefined>;
   readEditingFile?: (
     path: string,
     refreshRemote?: boolean,
   ) => Promise<
     VaultFileResponse & {
       queuedOperationId?: string;
+      draftId?: string;
       baselineValue?: string;
       authoredAt?: string;
       frontmatterSource?: string;
@@ -253,7 +271,10 @@ export type BrowserApi = {
   getReferences: (path: string) => Promise<DocumentReferencesResponse>;
   getReferenceIndex: () => Promise<DocumentReferenceIndexResponse>;
   saveText: (
-    request: SaveTextRequest & { precedingOperationId?: string },
+    request: SaveTextRequest & {
+      precedingOperationId?: string;
+      submittedDraftId?: string;
+    },
     signal?: AbortSignal,
   ) => Promise<OperationResult & { queued?: boolean }>;
   replaceText?: (request: SaveTextRequest) => Promise<OperationResult>;
@@ -350,6 +371,7 @@ export type BrowserApi = {
 };
 
 type OpenDocument = {
+  draftId?: string;
   authoredAt?: string;
   frontmatterSource?: string;
   path: string;
@@ -724,6 +746,7 @@ function toOpenDocument(
       size: file.size,
       largeFileWarning: file.warning === "large_file",
       queuedOperationId: file.queuedOperationId,
+      draftId: file.draftId,
       baselineValue: file.baselineValue,
       authoredAt: file.authoredAt,
       frontmatterSource: file.frontmatterSource,
@@ -1008,9 +1031,9 @@ export function App({
   const [sourceNavigation, setSourceNavigation] = useState<
     (SourceNavigation & { sessionId: string }) | null
   >(null);
-  const [conflictServer, setConflictServer] = useState<OpenDocument | null>(
-    null,
-  );
+  const [conflictServer, setConflictServer] = useState<
+    (OpenDocument & { file: VaultFileResponse }) | null
+  >(null);
   const [conflictLoading, setConflictLoading] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [conflictResolving, setConflictResolving] = useState(false);
@@ -1131,6 +1154,10 @@ export function App({
   } | null>(null);
   const draftRevisionRef = useRef(0);
   const displayedDocumentPathRef = useRef<string | null>(null);
+  const submittedEditRef = useRef<{
+    sessionId: string;
+    operationId: string;
+  } | null>(null);
   const effectiveSavePathRef = useRef<string | null>(null);
   const initialScanRequestedRef = useRef(false);
   const scanRefreshPromiseRef = useRef<Promise<ScanStatusResponse> | null>(
@@ -1616,16 +1643,32 @@ export function App({
       const displayedPath = displayedDocumentPathRef.current;
       const path = effectiveSavePathRef.current ?? displayedPath;
       if (!path) throw new Error("missing_document_path");
+      const opId = operationId();
+      const editing = currentDocumentRef.current;
+      const prior =
+        precedingOperationId ??
+        (submittedEditRef.current?.sessionId === editing?.sessionId
+          ? submittedEditRef.current?.operationId
+          : undefined);
+      if (editing)
+        submittedEditRef.current = {
+          sessionId: editing.sessionId,
+          operationId: opId,
+        };
       const result = await api.saveText({
         ...audit,
-        operationId: operationId(),
+        operationId: opId,
         path,
         baseRevision: revision,
         content: value,
         authoredAt,
         frontmatterSource,
         autoMerge: autoMerge !== false,
-        ...(precedingOperationId ? { precedingOperationId } : {}),
+        ...(currentDocumentRef.current?.value === value &&
+        currentDocumentRef.current.draftId
+          ? { submittedDraftId: currentDocumentRef.current.draftId }
+          : {}),
+        ...(prior ? { precedingOperationId: prior } : {}),
       });
       const savedRevision = result.revision;
       if (typeof savedRevision !== "string" || savedRevision.length === 0) {
@@ -1700,6 +1743,16 @@ export function App({
     authoredAt: document?.authoredAt,
     frontmatterSource: document?.frontmatterSource,
     save: saveDocument,
+    onSettledEdit: (sessionId, value) => {
+      const current = currentDocumentRef.current;
+      if (
+        current?.sessionId === sessionId &&
+        current.value === value &&
+        current.draftId &&
+        ownsDocumentRef.current()
+      )
+        return api.retireDraft?.(current.path, current.draftId, value);
+    },
     onCanonicalContent: (content, savedValue) => {
       const current = currentDocumentRef.current;
       if (!current || current.value !== savedValue) return;
@@ -2229,7 +2282,7 @@ export function App({
         return ja.app.operationRefreshPending;
       let file: VaultFileResponse;
       try {
-        file = await api.readFile(result.path);
+        file = await readServerFile(api, result.path);
         if (file.revision !== result.revision)
           throw new Error("history_current_revision_changed");
       } catch {
@@ -2297,7 +2350,7 @@ export function App({
       );
       if (current && identity && updated) {
         try {
-          const file = await api.readFile(current.path);
+          const file = await readServerFile(api, current.path);
           if (file.revision !== updated.revision)
             throw new Error("history_current_revision_changed");
           const next = toOpenDocument(current.path, file);
@@ -2366,6 +2419,11 @@ export function App({
       await sync.enqueueDraft({
         path: snapshot.path,
         revision: draftRevisionRef.current,
+        draftId: snapshot.draftId,
+        precedingOperationId:
+          submittedEditRef.current?.sessionId === snapshot.sessionId
+            ? submittedEditRef.current.operationId
+            : autosave.snapshot().queuedOperationId,
         baseRevision: autosave.snapshot().revision,
         content: snapshot.value,
         authoredAt: snapshot.authoredAt,
@@ -2423,6 +2481,7 @@ export function App({
         frontmatterSource = undefined;
       const nextDocument = {
         ...current,
+        draftId: sync ? operationId() : undefined,
         value,
         authoredAt,
         frontmatterSource,
@@ -2439,7 +2498,7 @@ export function App({
           : candidate,
       );
     },
-    [persistDocumentDraft],
+    [persistDocumentDraft, sync],
   );
 
   useEffect(() => {
@@ -2627,11 +2686,10 @@ export function App({
     setConflictLoading(true);
     setConflictServer(null);
     setConflictError(null);
-    void api
-      .readFile(path)
+    void readServerFile(api, path)
       .then((file) => {
         if (active && requestedReload === conflictReload) {
-          setConflictServer(toOpenDocument(path, file));
+          setConflictServer({ ...toOpenDocument(path, file), file });
           setConflictPanelClosed(false);
         }
       })
@@ -2649,12 +2707,22 @@ export function App({
     };
   }, [api, autosave.status, conflictPath, conflictReload, syncConflictId]);
 
-  const adoptServerConflict = () => {
-    if (!canEditDocumentRef.current()) return;
-    if (!conflictServer) return;
+  const adoptServerConflict = async () => {
+    const selected = currentDocumentRef.current;
+    if (!canEditDocumentRef.current() || !conflictServer || !selected) return;
+    const { file, ...adopted } = conflictServer;
+    if (selected.draftId && api.retireDraft) {
+      try {
+        await api.retireDraft(selected.path, selected.draftId, file);
+      } catch {
+        setConflictError(ja.app.conflictAgain);
+        return;
+      }
+      if (currentDocumentRef.current !== selected) return;
+    }
     setDocument((current) =>
       current?.path === conflictServer.path
-        ? { ...conflictServer, sessionId: current.sessionId }
+        ? { ...adopted, sessionId: current.sessionId }
         : current,
     );
     setConflictServer(null);
@@ -2676,6 +2744,7 @@ export function App({
         operationId: operationId(),
         path,
         baseRevision: conflictServer.revision,
+        ...(document.draftId ? { submittedDraftId: document.draftId } : {}),
         content: localValue,
         authoredAt: document.authoredAt,
         frontmatterSource: document.frontmatterSource,
@@ -6454,7 +6523,6 @@ export function App({
           className="stale-recovery-list"
         >
           <h2 id="stale-recovery-heading">{ja.app.recoveryTitle}</h2>
-          <p>{ja.app.recoveryHelp}</p>
           {recoveryError ? <p role="alert">{recoveryError}</p> : null}
           {sync.staleRecoveries.map((recovery) => {
             const recoveryIdentity = staleRecoveryIdentity(
@@ -6463,6 +6531,8 @@ export function App({
             );
             const destination = recoveryDestinations[recoveryIdentity] ?? "";
             const busy = recoveryBusy[recoveryIdentity] === true;
+            const canReapply = recovery.actions.includes("reapply");
+            const canCopy = recovery.actions.includes("copy");
             const expanded = expandedRecoveries[recoveryIdentity] === true;
             const truncated =
               recovery.content.length > STALE_RECOVERY_PREVIEW_CHARACTER_LIMIT;
@@ -6482,75 +6552,92 @@ export function App({
                   {ja.app.originalPath}
                   <code>{recovery.requestedPath}</code>
                 </p>
-                <p
-                  aria-label={ja.app.recoveryPreview}
-                  className="stale-recovery-preview"
-                  role="note"
-                >
-                  {preview}
+                <p>
+                  {canReapply
+                    ? ja.app.recoveryHelp
+                    : canCopy
+                      ? ja.app.recoveryUploadHelp
+                      : ja.app.recoveryRetainedHelp}
                 </p>
-                <button
-                  aria-expanded={expanded}
-                  onClick={() =>
-                    setExpandedRecoveries((current) => ({
-                      ...current,
-                      [recoveryIdentity]: !expanded,
-                    }))
-                  }
-                  type="button"
-                >
-                  {expanded ? ja.app.closeRecovery : ja.app.showRecovery}
-                </button>
-                {expanded ? (
-                  <label>
-                    {ja.app.recoveryContent}
-                    <textarea readOnly value={recovery.content} />
-                  </label>
-                ) : null}
-                <fieldset disabled={busy || undefined}>
-                  <button
-                    disabled={!document || busy}
-                    onClick={() => {
-                      if (document) {
-                        void recoverStaleMutation(
-                          recovery.claimId,
-                          recovery.kind,
-                          "reapply",
-                          document.path,
-                        );
-                      }
-                    }}
-                    type="button"
-                  >
-                    {ja.app.recoveryApply}
-                  </button>
-                  <label>
-                    {ja.app.recoveryCopyPath}
-                    <input
-                      onChange={(event) => {
-                        const value = event.currentTarget.value;
-                        setRecoveryDestinations((current) => ({
+                {canReapply && (
+                  <>
+                    <p
+                      aria-label={ja.app.recoveryPreview}
+                      className="stale-recovery-preview"
+                      role="note"
+                    >
+                      {preview}
+                    </p>
+                    <button
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setExpandedRecoveries((current) => ({
                           ...current,
-                          [recoveryIdentity]: value,
-                        }));
+                          [recoveryIdentity]: !expanded,
+                        }))
+                      }
+                      type="button"
+                    >
+                      {expanded ? ja.app.closeRecovery : ja.app.showRecovery}
+                    </button>
+                    {expanded ? (
+                      <label>
+                        {ja.app.recoveryContent}
+                        <textarea readOnly value={recovery.content} />
+                      </label>
+                    ) : null}
+                  </>
+                )}
+                <fieldset disabled={busy || undefined}>
+                  {canReapply && (
+                    <button
+                      disabled={!document || busy}
+                      onClick={() => {
+                        if (document) {
+                          void recoverStaleMutation(
+                            recovery.claimId,
+                            recovery.kind,
+                            "reapply",
+                            document.path,
+                          );
+                        }
                       }}
-                      value={destination}
-                    />
-                  </label>
-                  <button
-                    disabled={!destination.trim() || busy}
-                    onClick={() =>
-                      void recoverStaleMutation(
-                        recovery.claimId,
-                        recovery.kind,
-                        "copy",
-                        destination,
-                      )
-                    }
-                    type="button"
-                  >
-                    {ja.app.recoveryCopy}
-                  </button>
+                      type="button"
+                    >
+                      {ja.app.recoveryApply}
+                    </button>
+                  )}
+                  {canCopy && (
+                    <>
+                      <label>
+                        {ja.app.recoveryCopyPath}
+                        <input
+                          onChange={(event) => {
+                            const value = event.currentTarget.value;
+                            setRecoveryDestinations((current) => ({
+                              ...current,
+                              [recoveryIdentity]: value,
+                            }));
+                          }}
+                          value={destination}
+                        />
+                      </label>
+                      <button
+                        disabled={!destination.trim() || busy}
+                        onClick={() =>
+                          void recoverStaleMutation(
+                            recovery.claimId,
+                            recovery.kind,
+                            "copy",
+                            destination,
+                          )
+                        }
+                        type="button"
+                      >
+                        {ja.app.recoveryCopy}
+                      </button>
+                    </>
+                  )}
                   <p>{ja.app.recoveryDiscardHelp}</p>
                   <button
                     onClick={() =>

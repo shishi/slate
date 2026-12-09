@@ -425,7 +425,7 @@ export const ja = {
     recoveryFailed:
       "復旧内容を適用できませんでした。対象パスと接続状態を確認してください。",
     recoveryDiscardConfirm:
-      "復旧用に保持した編集内容を完全に破棄します。この操作は取り消せません。",
+      "この端末に保持した復旧用のデータを破棄します。この操作は取り消せません。",
     recoveryDiscarded: "復旧用の編集内容を破棄しました。",
     recoveryDiscardFailed: "復旧用の編集内容を破棄できませんでした。",
     uploadUnavailable: "ファイルをアップロードできません。",
@@ -526,12 +526,16 @@ export const ja = {
     recoveryTitle: "移動前の編集を復旧",
     recoveryHelp:
       "自動保存できなかった内容です。現在のファイルへ再適用するか、別のパスへコピーしてください。",
+    recoveryUploadHelp:
+      "アップロードするファイルを端末に保持しています。コピー先のパスを入力すると、元の内容をその場所に保存できます。",
+    recoveryRetainedHelp:
+      "この操作は端末に保持しています。復旧先を指定できないため、必要なファイルを確認するまでこの項目を残してください。",
     recoveryContent: "復旧内容",
     recoveryApply: "現在のファイルへ再適用",
     recoveryCopyPath: "コピー先のパス",
     recoveryCopy: "指定先へコピー",
     recoveryDiscardHelp:
-      "破棄すると、保持している編集内容をローカルから削除します。",
+      "破棄すると、この端末に保持した復旧用のデータが消えます。",
     discard: "破棄",
     loadingTree: "ファイル一覧を読み込み中",
     capacityError: "容量エラー",
@@ -697,7 +701,7 @@ export const ja = {
     initializationFailed:
       "ローカルデータを準備できませんでした。再試行してください。",
     initializationStorageFull:
-      "端末の空き容量が足りないため、ローカルデータを新しい形式に移せませんでした。データは元の形式のまま残っています。空き容量を増やしてから再試行してください。",
+      "端末の空き容量が足りないため、データの移行が止まりました。データは端末に残っています。空き容量を増やしてから再試行してください。",
     retry: "再試行",
     initializing: "ローカルデータを準備中",
   },

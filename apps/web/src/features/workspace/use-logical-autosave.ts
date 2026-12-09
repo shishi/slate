@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { mergeText } from "../../../../../shared/text-merge";
+import { editAfterSave } from "../../../../../shared/text-merge";
 
 export type AutosaveStatus =
   | "disabled"
@@ -25,6 +25,12 @@ export type AutosaveResult = {
   queuedOperationId?: string;
 };
 
+export type StoredEdit = {
+  content: string;
+  revision: string;
+  queuedOperationId?: string;
+};
+
 export type LogicalAutosaveOptions = {
   authoredAt?: string;
   frontmatterSource?: string;
@@ -35,7 +41,11 @@ export type LogicalAutosaveOptions = {
   queuedOperationId?: string;
   save: (request: AutosaveRequest) => Promise<AutosaveResult>;
   baselineValue?: string;
-  onCanonicalContent?: (content: string, savedValue: string) => void;
+  onCanonicalContent?: (content: string, previous: string) => void;
+  onSettledEdit?: (
+    documentKey: string | null,
+    content: string,
+  ) => Promise<StoredEdit | undefined> | undefined;
 };
 
 export type LogicalAutosave = {
@@ -91,6 +101,7 @@ export function useLogicalAutosave({
   baselineValue,
   save,
   onCanonicalContent,
+  onSettledEdit,
 }: LogicalAutosaveOptions): LogicalAutosave {
   const [status, setStatus] = useState<AutosaveStatus>(
     enabled ? "synced" : "disabled",
@@ -104,6 +115,7 @@ export function useLogicalAutosave({
   const frontmatterSourceRef = useRef(frontmatterSource);
   const saveRef = useRef(save);
   const onCanonicalContentRef = useRef(onCanonicalContent);
+  const onSettledEditRef = useRef(onSettledEdit);
   const revisionRef = useRef(revision);
   const baselineValueRef = useRef(baselineValue ?? value);
   const pendingValueRef = useRef<string | null>(null);
@@ -123,6 +135,7 @@ export function useLogicalAutosave({
   frontmatterSourceRef.current = frontmatterSource;
   saveRef.current = save;
   onCanonicalContentRef.current = onCanonicalContent;
+  onSettledEditRef.current = onSettledEdit;
 
   const updateStatus = useCallback((next: AutosaveStatus) => {
     statusRef.current = next;
@@ -138,44 +151,66 @@ export function useLogicalAutosave({
     maximumTimerRef.current = null;
   }, []);
 
+  const reconcileCurrentEdit = useCallback(async () => {
+    const current = valueRef.current;
+    if (current === baselineValueRef.current) {
+      pendingValueRef.current = null;
+      const generation = generationRef.current;
+      const revision = revisionRef.current;
+      const queued = queuedOperationRef.current;
+      const stored = await onSettledEditRef.current?.(
+        externalDocumentRef.current.path,
+        current,
+      );
+      if (
+        generation !== generationRef.current ||
+        revision !== revisionRef.current ||
+        current !== baselineValueRef.current ||
+        queued !== queuedOperationRef.current
+      )
+        return;
+      if (stored) {
+        baselineValueRef.current = stored.content;
+        revisionRef.current = stored.revision;
+        queuedOperationRef.current = stored.queuedOperationId ?? null;
+        if (mountedRef.current) setCurrentRevision(stored.revision);
+      }
+    }
+    pendingValueRef.current =
+      valueRef.current === baselineValueRef.current ? null : valueRef.current;
+    if (pendingValueRef.current !== null) return;
+    firstDirtyAtRef.current = null;
+    clearTimers();
+  }, [clearTimers]);
+
   const adoptSave = useCallback(
-    (savingValue: string, result: AutosaveResult): boolean => {
+    async (savingValue: string, result: AutosaveResult): Promise<boolean> => {
       revisionRef.current = result.revision;
       queuedOperationRef.current = result.queuedOperationId ?? null;
       if (mountedRef.current) setCurrentRevision(result.revision);
-      const canonicalValue = result.content ?? savingValue;
-      baselineValueRef.current = canonicalValue;
-      if (valueRef.current === savingValue) {
-        pendingValueRef.current = null;
-        if (result.content !== undefined) {
-          valueRef.current = result.content;
-          onCanonicalContentRef.current?.(result.content, savingValue);
-        }
-      } else {
-        const latestValue = valueRef.current;
-        if (result.merged === true) {
-          const rebasedValue = mergeText(
-            savingValue,
-            latestValue,
-            canonicalValue,
-          );
-          if (rebasedValue === null) {
-            conflictRef.current = true;
-            clearTimers();
-            updateStatus("conflict");
-            return false;
-          }
-          valueRef.current = rebasedValue;
-          onCanonicalContentRef.current?.(rebasedValue, latestValue);
-          pendingValueRef.current =
-            rebasedValue === canonicalValue ? null : rebasedValue;
-        } else {
-          pendingValueRef.current = latestValue;
-        }
+      const canonical = result.content ?? savingValue;
+      baselineValueRef.current = canonical;
+      const current = valueRef.current;
+      const next = editAfterSave(
+        savingValue,
+        current,
+        canonical,
+        result.merged === true,
+      );
+      if (next === null) {
+        conflictRef.current = true;
+        clearTimers();
+        updateStatus("conflict");
+        return false;
       }
+      if (next !== current) {
+        valueRef.current = next;
+        onCanonicalContentRef.current?.(next, current);
+      }
+      await reconcileCurrentEdit();
       return true;
     },
-    [clearTimers, updateStatus],
+    [clearTimers, reconcileCurrentEdit, updateStatus],
   );
 
   const drain = useCallback((): Promise<AutosaveStatus> => {
@@ -217,7 +252,7 @@ export function useLogicalAutosave({
               : {}),
           });
           if (generation !== generationRef.current) return statusRef.current;
-          if (!adoptSave(savingValue, result)) return "conflict";
+          if (!(await adoptSave(savingValue, result))) return "conflict";
         } catch (error) {
           if (generation !== generationRef.current) return statusRef.current;
           pendingValueRef.current =
@@ -286,35 +321,34 @@ export function useLogicalAutosave({
     [drain, updateStatus],
   );
 
-  const resolveConflict = useCallback(
-    ({
-      value: savedValue,
-      revision: nextRevision,
-      content,
-      queuedOperationId: pendingOperationId,
-    }: AutosaveRequest & { content?: string; queuedOperationId?: string }) => {
+  const applyExternalSave = useCallback(
+    (savedValue: string, result: AutosaveResult) => {
+      const generation = generationRef.current;
+      void adoptSave(savedValue, result)
+        .then((accepted) => {
+          if (!accepted || generation !== generationRef.current) return;
+          if (pendingValueRef.current !== null)
+            schedule(pendingValueRef.current);
+          else updateStatus("synced");
+        })
+        .catch(() => {
+          if (generation !== generationRef.current) return;
+          errorRef.current = true;
+          updateStatus("error");
+        });
+    },
+    [adoptSave, schedule, updateStatus],
+  );
+
+  const resolveConflict = useCallback<LogicalAutosave["resolveConflict"]>(
+    ({ value, ...result }) => {
       if (!mountedRef.current || !enabledRef.current) return;
       clearTimers();
       conflictRef.current = false;
       errorRef.current = false;
-      queuedOperationRef.current = pendingOperationId ?? null;
-      revisionRef.current = nextRevision;
-      setCurrentRevision(nextRevision);
-      const canonicalValue = content ?? savedValue;
-      baselineValueRef.current = canonicalValue;
-      pendingValueRef.current = null;
-      firstDirtyAtRef.current = null;
-      if (valueRef.current === savedValue) {
-        if (content !== undefined) {
-          valueRef.current = content;
-          onCanonicalContentRef.current?.(content, savedValue);
-        }
-        updateStatus("synced");
-      } else {
-        schedule(valueRef.current);
-      }
+      applyExternalSave(value, result);
     },
-    [clearTimers, schedule, updateStatus],
+    [applyExternalSave, clearTimers],
   );
 
   const confirmSave = useCallback<LogicalAutosave["confirmSave"]>(
@@ -330,11 +364,9 @@ export function useLogicalAutosave({
         baselineValueRef.current !== confirmation.savedValue
       )
         return;
-      if (!adoptSave(confirmation.savedValue, confirmation)) return;
-      if (pendingValueRef.current !== null) schedule(pendingValueRef.current);
-      else updateStatus("synced");
+      applyExternalSave(confirmation.savedValue, confirmation);
     },
-    [adoptSave, schedule, updateStatus],
+    [applyExternalSave],
   );
 
   useEffect(() => {
@@ -392,10 +424,27 @@ export function useLogicalAutosave({
     }
     if (conflictRef.current) return;
     if (value === baselineValueRef.current) {
-      pendingValueRef.current = null;
-      firstDirtyAtRef.current = null;
-      clearTimers();
-      if (!inFlightRef.current) updateStatus("synced");
+      if (pendingValueRef.current !== null && !inFlightRef.current) {
+        const generation = generationRef.current;
+        clearTimers();
+        void reconcileCurrentEdit()
+          .then(() => {
+            if (generation !== generationRef.current) return;
+            if (pendingValueRef.current !== null)
+              schedule(pendingValueRef.current);
+            else updateStatus("synced");
+          })
+          .catch(() => {
+            if (generation !== generationRef.current) return;
+            errorRef.current = true;
+            updateStatus("error");
+          });
+      } else {
+        pendingValueRef.current = null;
+        firstDirtyAtRef.current = null;
+        clearTimers();
+        if (!inFlightRef.current) updateStatus("synced");
+      }
       return;
     }
     schedule(value);
@@ -405,6 +454,7 @@ export function useLogicalAutosave({
     baselineValue,
     enabled,
     clearTimers,
+    reconcileCurrentEdit,
     schedule,
     updateStatus,
   ]);

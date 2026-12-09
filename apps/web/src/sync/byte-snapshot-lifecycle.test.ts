@@ -13,7 +13,6 @@ import {
 import {
   ByteSnapshotCapture,
   type ByteSnapshotId,
-  deviceCopyBytes,
   hydratePendingOperation,
   mapOperationBytes,
   putPendingOperation,
@@ -113,6 +112,156 @@ function sentUploadDigests(sent: HydratedPendingOperation[]) {
   );
 }
 
+test("concurrent independent uploads keep one snapshot for the same bytes", async () => {
+  database = await openSlateDatabase(databaseName);
+  await Promise.all([
+    putPendingOperation(
+      database,
+      offlineUpload("first", new Uint8Array([1, 2])),
+    ),
+    putPendingOperation(
+      database,
+      offlineUpload("second", new Uint8Array([1, 2])),
+    ),
+    putPendingOperation(
+      database,
+      offlineUpload("third", new Uint8Array([2, 1])),
+    ),
+  ]);
+  expect(await database.count("byteSnapshots")).toBe(2);
+  for (const [id, expected] of [
+    ["first", [1, 2]],
+    ["second", [1, 2]],
+    ["third", [2, 1]],
+  ] as const) {
+    const op = await database.get("pendingOperations", id);
+    if (!op?.upload) throw new Error("missing upload");
+    expect(await readByteSnapshot(database, op.upload.content)).toEqual(
+      new Uint8Array(expected),
+    );
+  }
+});
+
+test.each(["move", "trash"])(
+  "keeps the confirmed file, directory and raw symlink target needed by a waiting %s",
+  async (owner) => {
+    database = await openSlateDatabase(databaseName);
+    const files = (
+      [
+        ["a", "file", [1, 255]],
+        ["b", "directory", []],
+        ["c", "symlink", [128, 47, 120]],
+      ] as const
+    ).map(([path, entryType, content]) => ({
+      path,
+      entryType,
+      content: Uint8Array.from(content),
+      mediaType: "application/octet-stream",
+      ...(entryType === "symlink" ? { linkTarget: "�/x" } : {}),
+    }));
+    const engine = engineFor(new MemoryVault(), async (operation) =>
+      operation.operationId === "upload"
+        ? {
+            status: "saved",
+            revision: "server",
+            uploadedEntries: files.map(({ path }) => ({
+              path,
+              revision: `saved-${path}`,
+            })),
+          }
+        : { status: "failed", kind: "network" },
+    );
+    await engine.enqueue({
+      ...offlineUpload("upload", files[0].content),
+      path: "a",
+      upload: {
+        actor: "user",
+        client: "slate-web",
+        content: files[0].content,
+        files,
+        mediaType: "application/octet-stream",
+      },
+    });
+    const replicas = await database.getAll("replica");
+    if (owner === "move") {
+      await database.put("moveIntents", {
+        actor: "user",
+        client: "slate-web",
+        operationId: "move",
+        createdAt: 2,
+        status: "queued",
+        sourcePath: "a",
+        destinationPath: "moved/a",
+        mappings: [],
+        offline: {
+          applied: true,
+          autoUpdateLinks: false,
+          referenceRevisions: {},
+          previewFiles: [],
+          dependencies: [
+            { operationId: "upload", paths: files.map((file) => file.path) },
+          ],
+          entries: replicas.map((replica) => ({
+            replica,
+            destinationPath: `moved/${replica.path}`,
+          })),
+        },
+      });
+    } else {
+      await putPendingOperation(database, {
+        operationId: "trash",
+        path: "a",
+        baseRevision: "local-upload:upload",
+        createdAt: 2,
+        content: "",
+        trash: {
+          actor: "user",
+          client: "slate-web",
+          items: replicas.map((replica, index) => ({
+            path: replica.path,
+            replica,
+            baseRevision: replica.revision,
+            pendingOperationId: "upload",
+            content: files[index].content,
+          })),
+        },
+      });
+    }
+
+    await engine.synchronize();
+
+    if (owner === "move") {
+      const entries = (await database.get("moveIntents", "move"))?.offline
+        ?.entries;
+      if (!entries?.[0]?.content) throw new Error("missing confirmed file");
+      expect(await readByteSnapshot(database, entries[0].content)).toEqual(
+        new Uint8Array([1, 255]),
+      );
+      expect(entries.slice(1).map((entry) => entry.content)).toEqual([
+        undefined,
+        undefined,
+      ]);
+      expect(entries[2].replica.linkTargetBytes).toEqual(
+        new Uint8Array([128, 47, 120]),
+      );
+      expect(await database.count("byteSnapshots")).toBe(1);
+    } else {
+      const queued = await database.get("pendingOperations", "trash");
+      if (!queued?.trash) throw new Error("missing trash");
+      const hydrated = await hydratePendingOperation(
+        database.transaction("byteSnapshots").store,
+        queued,
+      );
+      expect(
+        hydrated.trash?.items.map(
+          (item) => item.confirmed && [...item.confirmed.content],
+        ),
+      ).toEqual([[1, 255], [], [128, 47, 120]]);
+      expect(await database.count("byteSnapshots")).toBe(3);
+    }
+  },
+);
+
 test.each([
   "claim only",
   "claim and pending operation",
@@ -124,7 +273,7 @@ test.each([
     const bytes = new Uint8Array(randomBytes(64 * 1024));
     const operation = offlineUpload("stopped", bytes);
     const capture = new ByteSnapshotCapture();
-    let stored = mapOperationBytes(operation, capture.ref);
+    let stored = await capture.operation(operation);
     if (stage !== "pending operation only")
       await registerPendingMutationClaim(database, stored, capture);
     if (stage === "claim and pending operation")
@@ -337,9 +486,8 @@ test.each([
   async (_outcome, pendingStillRefers) => {
     database = await openSlateDatabase(databaseName);
     const capture = new ByteSnapshotCapture();
-    const stored = mapOperationBytes(
+    const stored = await capture.operation(
       offlineUpload("discarded", new Uint8Array([5, 6, 7])),
-      capture.ref,
     );
     const claim = await registerPendingMutationClaim(database, stored, capture);
     if (pendingStillRefers) await database.put("pendingOperations", stored);
@@ -432,7 +580,11 @@ test("sends a queued edit and the Trash after it once storing the edit's result 
   const sent: string[] = [];
   const engine = engineFor(vault, async (sending) => {
     sent.push(sending.operationId);
-    return { status: "saved", revision: `server-${sent.length + 1}` };
+    return {
+      status: "saved",
+      revision: `server-${sent.length + 1}`,
+      content: "server edit\n",
+    };
   });
   await engine.enqueue({
     operationId: "edit",
@@ -602,14 +754,14 @@ test("reports full storage for a queued folder Trash and sends it once there is 
     sent.push(sending.operationId);
     return { status: "saved", revision: "" };
   });
-  const add = IDBObjectStore.prototype.add;
-  vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
+  const put = IDBObjectStore.prototype.put;
+  vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
     this: IDBObjectStore,
-    ...args: Parameters<IDBObjectStore["add"]>
+    ...args: Parameters<IDBObjectStore["put"]>
   ) {
-    if (this.name === "byteSnapshots")
+    if (this.name === "pendingOperations")
       throw new DOMException("quota exceeded", "QuotaExceededError");
-    return add.apply(this, args);
+    return put.apply(this, args);
   });
 
   await engine.synchronize();
@@ -624,6 +776,46 @@ test("reports full storage for a queued folder Trash and sends it once there is 
   await engine.synchronize();
   expect(sent).toEqual(["trash"]);
   expect(await database.count("pendingOperations")).toBe(0);
+});
+
+test("sends the current upload if another tab replaces it while checking the server", async () => {
+  database = await openSlateDatabase(databaseName);
+  const original = offlineUpload("a-upload", new Uint8Array([1, 2]));
+  const replacement = offlineUpload("a-upload", new Uint8Array([3, 4]));
+  await putPendingOperation(database, original);
+  await putPendingOperation(database, {
+    ...original,
+    operationId: "other",
+    path: "other.bin",
+  });
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<boolean>();
+  const sent: number[][] = [];
+  const engine = new SyncEngine({
+    database,
+    vault: new MemoryVault(),
+    transport: {
+      listEntries: async () => [],
+      readEntry: async () => new Uint8Array(),
+      serverAnswers: () => {
+        checking.resolve();
+        return release.promise;
+      },
+      save: async (op) => {
+        if (op.operationId === "a-upload" && op.upload)
+          sent.push([...op.upload.content]);
+        return { status: "saved", revision: "server" };
+      },
+    },
+    readPersistence: async () => true,
+  });
+  const syncing = engine.synchronize();
+  await checking.promise;
+  await putPendingOperation(database, replacement);
+  release.resolve(true);
+  await syncing;
+  await engine.synchronize();
+  expect(sent).toEqual([[3, 4]]);
 });
 
 test("sends nothing when sync stops while a queued upload's bytes are read", async () => {
@@ -1018,6 +1210,108 @@ function copyPhoto(api: BrowserApi) {
     destinationPath: "copy.bin",
   });
 }
+
+test("opening another tab cannot restore a copy cancelled while checking its device contents", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+  await copyPhoto(device.api);
+  await device.vault.remove("copy.bin");
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const read = device.vault.read.bind(device.vault);
+  const opening = engineFor(device.vault, async () => ({
+    status: "failed",
+    kind: "network",
+  }));
+  vi.spyOn(device.vault, "read").mockImplementation(async (path) => {
+    const content = await read(path);
+    if (path === "copy.bin") {
+      started.resolve();
+      await release.promise;
+    }
+    return content;
+  });
+  const restoring = opening.initializeLocal();
+  try {
+    await started.promise;
+    expect(await device.engine.cancelCopy("copy")).toBe(true);
+  } finally {
+    release.resolve();
+    await restoring;
+  }
+
+  expect(await device.vault.read("photo.bin")).toEqual(photo);
+  expect(await device.vault.read("copy.bin")).toBeUndefined();
+  expect(await database.get("replica", "copy.bin")).toBeUndefined();
+  expect(opening.state.pendingCopy).toBeUndefined();
+  expect(opening.state.pendingCount).toBe(1);
+});
+
+test("a save in another tab finishes while startup reads the old file and keeps its contents", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadNote(device.api);
+  await device.vault.remove("note.md");
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const read = device.vault.read.bind(device.vault);
+  vi.spyOn(device.vault, "read").mockImplementationOnce(async (path) => {
+    const content = await read(path);
+    started.resolve();
+    await release.promise;
+    return content;
+  });
+  const opening = engineFor(device.vault, async () => ({
+    status: "failed",
+    kind: "network",
+  }));
+  const restoring = opening.initializeLocal();
+  try {
+    await started.promise;
+    const replica = await database.get("replica", "note.md");
+    if (!replica) throw new Error("missing note");
+    await device.engine.enqueue({
+      operationId: "edit",
+      path: replica.path,
+      baseRevision: replica.revision,
+      content: "# newer\n",
+    });
+  } finally {
+    release.resolve();
+    await restoring;
+  }
+
+  expect(new TextDecoder().decode(await device.vault.read("note.md"))).toBe(
+    "# newer\n",
+  );
+  expect(opening.state.pendingCount).toBe(2);
+});
+
+test.each([false, true])(
+  "preserves an ambiguous legacy queue at startup (cache present: %s)",
+  async (cached) => {
+    database = await openSlateDatabase(databaseName);
+    const device = offlineDevice();
+    for (const content of ["first", "second"]) {
+      await database.put("pendingOperations", {
+        path: "note.md",
+        operationId: content,
+        baseRevision: "server",
+        content,
+        createdAt: 1,
+      });
+    }
+    const before = cached
+      ? new TextEncoder().encode("still usable")
+      : undefined;
+    if (before) await device.vault.write("note.md", before);
+    await device.engine.initializeLocal();
+    expect(await device.vault.read("note.md")).toEqual(before);
+    expect(device.engine.state.pendingCount).toBe(2);
+    if (!cached) expect(device.engine.state.status).toBe("save_error");
+  },
+);
 
 test("stores an unedited upload once when it is copied offline", async () => {
   database = await openSlateDatabase(databaseName);
@@ -1416,6 +1710,119 @@ async function storeWithoutWriteOrder(): Promise<void> {
   }
 }
 
+function interruptPendingWrite(operationId: string) {
+  const original = IDBObjectStore.prototype.put;
+  return vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+    this: IDBObjectStore,
+    ...args: Parameters<IDBObjectStore["put"]>
+  ) {
+    if (
+      this.name === "pendingOperations" &&
+      args[0].operationId === operationId
+    )
+      throw new Error("interrupted");
+    return original.apply(this, args);
+  });
+}
+
+test.each(["legacy pending records", "an interrupted edit"])(
+  "moves the edited upload to Trash with %s",
+  async (stage) => {
+    database = await openSlateDatabase(databaseName);
+    const device = offlineDevice();
+    await uploadNote(device.api);
+    const edit = {
+      operationId: "edit",
+      path: "note.md",
+      baseRevision: (await database.get("replica", "note.md"))?.revision ?? "",
+      content: "edited\n",
+    };
+    if (stage === "legacy pending records") {
+      await device.engine.enqueue(edit);
+      await storeWithoutWriteOrder();
+    } else {
+      const stop = interruptPendingWrite("edit");
+      await expect(device.engine.enqueue(edit)).rejects.toThrow("interrupted");
+      stop.mockRestore();
+    }
+    device.engine.stop();
+    const restarted = offlineDevice();
+    await restarted.engine.initializeLocal();
+    await restarted.engine.initializeLocal();
+    restarted.answers.set("edit", {
+      status: "saved",
+      revision: "server:edited",
+    });
+    await restarted.api.trashEntry({
+      ...audit,
+      operationId: "trash",
+      path: "note.md",
+    });
+    expect(await queuedTrashFiles("trash")).toEqual({
+      "note.md": [101, 100, 105, 116, 101, 100, 10],
+    });
+    await restarted.reconnect();
+    const trash = restarted.sent.find((operation) => operation.trash);
+    expect(trash?.trash?.items[0].confirmed?.revision).toBe("server:edited");
+  },
+);
+
+test("applies unfinished edits once after another tab's queued edit, in their dependency order", async () => {
+  database = await openSlateDatabase(databaseName);
+  const first = offlineDevice();
+  await uploadNote(first.api);
+  const baseRevision =
+    (await database.get("replica", "note.md"))?.revision ?? "";
+  const common = { path: "note.md", baseRevision, createdAt: 10 };
+  const base = { ...common, operationId: "z-base", content: "base" };
+  await registerPendingMutationClaim(database, base);
+  const last = {
+    ...common,
+    operationId: "a-last",
+    baseRevision: "local-create:z-base:note.md",
+    content: "last",
+  };
+  await registerPendingMutationClaim(database, last);
+  await first.engine.enqueue({
+    ...common,
+    operationId: "other-tab",
+    content: "other",
+    createdAt: 11,
+  });
+  first.engine.stop();
+  const restarted = offlineDevice();
+  const stop = interruptPendingWrite(last.operationId);
+  await expect(restarted.engine.initializeLocal()).rejects.toThrow(
+    "interrupted",
+  );
+  stop.mockRestore();
+  await restarted.engine.initializeLocal();
+  await registerPendingMutationClaim(database, base);
+  await restarted.engine.initializeLocal();
+  expect(new TextDecoder().decode(await restarted.vault.read("note.md"))).toBe(
+    "last",
+  );
+  expect(await restarted.api.readFile("note.md")).toMatchObject({
+    content: "last",
+  });
+  await restarted.api.trashEntry({
+    ...audit,
+    operationId: "trash",
+    path: "note.md",
+  });
+  expect(await queuedTrashFiles("trash")).toEqual({
+    "note.md": [108, 97, 115, 116],
+  });
+  await restarted.reconnect();
+  expect(restarted.sent.map((operation) => operation.operationId)).toEqual([
+    "upload",
+    "other-tab",
+    "z-base",
+    "a-last",
+    "trash",
+  ]);
+});
+
 test.each(misleadingClocks)(
   "moves a file offline with its edited bytes when no write order was stored and %s",
   async (_case, renames, editAt) => {
@@ -1435,7 +1842,7 @@ test.each(misleadingClocks)(
 );
 
 test.each(misleadingClocks)(
-  "refuses Trash until the file is synced when no write order was stored and %s",
+  "follows the edit based on the legacy move when %s",
   async (_case, renames, editAt) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     database = await openSlateDatabase(databaseName);
@@ -1443,18 +1850,36 @@ test.each(misleadingClocks)(
     const device = offlineDevice();
     const path = await editAfterRenames(device, renames, editAt);
     await storeWithoutWriteOrder();
+    device.answers.set("edit", { status: "saved", revision: "server:edited" });
 
-    await expect(
-      device.api.trashEntry({ ...audit, operationId: "trash", path }),
-    ).rejects.toThrow("trash_blocked_by_unsynced_work");
-
-    expect(await database.get("pendingOperations", "trash")).toBeUndefined();
+    await device.api.trashEntry({ ...audit, operationId: "trash", path });
     await device.reconnect();
-    expect(
-      await device.api.trashEntry({ ...audit, operationId: "trash", path }),
-    ).toMatchObject({ path });
+
+    const trash = device.sent.find((operation) => operation.trash);
+    expect(trash?.trash?.items[0].confirmed?.revision).toBe("server:edited");
   },
 );
+
+test("refuses Trash for independent legacy edits based on the same upload", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadNote(device.api);
+  const baseRevision =
+    (await database.get("replica", "note.md"))?.revision ?? "";
+  for (const operationId of ["edit A", "edit B"])
+    await device.engine.enqueue({
+      operationId,
+      content: operationId,
+      path: "note.md",
+      baseRevision,
+    });
+  await storeWithoutWriteOrder();
+
+  await expect(
+    device.api.trashEntry({ ...audit, operationId: "trash", path: "note.md" }),
+  ).rejects.toThrow("trash_blocked_by_unsynced_work");
+  expect(await database.get("pendingOperations", "trash")).toBeUndefined();
+});
 
 test("moves a file to Trash with an edit queued after records stored without a write order", async () => {
   database = await openSlateDatabase(databaseName);
@@ -1660,26 +2085,19 @@ test("stores an unedited upload once when it is moved to Trash after the server 
   expect(await database.count("byteSnapshots")).toBe(storedBefore);
 });
 
-test("takes an unedited upload's bytes without reading the device after the server confirmed another file its folder's offline move waited for", async () => {
+test("uses the current device bytes when another file in a moved folder was confirmed", async () => {
   database = await openSlateDatabase(databaseName);
   const device = offlineDevice();
   await confirmOneOfTwoMovedUploads(device);
-  const upload = await database.get("pendingOperations", "upload:b.bin");
-  if (!upload || upload.serverRequest) throw new Error("expected the upload");
+  await device.vault.write("g/b.bin", new Uint8Array([7, 8, 9, 0]));
 
-  const bytes = await deviceCopyBytes(
-    database,
-    {
-      read: async () => {
-        throw new Error("read the device copy");
-      },
-    },
-    await database.getAll("pendingOperations"),
-    await database.getAll("moveIntents"),
-    "g/b.bin",
-  );
+  await device.api.trashEntry({
+    ...audit,
+    operationId: "trash",
+    path: "g/b.bin",
+  });
 
-  expect(bytes).toEqual(upload.upload?.files?.[0]?.content);
+  expect(await queuedTrashFiles("trash")).toEqual({ "g/b.bin": [7, 8, 9, 0] });
 });
 
 test("stores a file once when it is moved offline and records stored without a write order hold the bytes on the device", async () => {
@@ -2045,19 +2463,16 @@ test("queues Trash with the device's bytes when the upload it follows is sent me
   database = await openSlateDatabase(databaseName);
   const device = offlineDevice();
   await uploadPhoto(device.api);
-  const enqueue = device.engine.enqueue.bind(device.engine);
+  const enqueue = device.engine.enqueuePreparedTrash.bind(device.engine);
   let sentMeanwhile = false;
-  vi.spyOn(device.engine, "enqueue").mockImplementation((async (
-    input: EnqueueOperation,
-  ) => {
-    if (!sentMeanwhile && "trash" in input && input.trash) {
-      sentMeanwhile = true;
-      // The upload is sent, and its bytes released, after Trash read its record.
+  vi.spyOn(device.engine, "enqueuePreparedTrash").mockImplementation(
+    async (prepare) => {
       await device.reconnect();
+      sentMeanwhile = true;
       device.network.online = false;
-    }
-    return enqueue(input);
-  }) as SyncEngine["enqueue"]);
+      return enqueue(prepare);
+    },
+  );
 
   expect(
     await device.api.trashEntry({
@@ -2109,4 +2524,49 @@ test("moves an upload sent after the move preview once the move is previewed aga
   await device.reconnect();
   expect(device.server.get("moved.bin")).toEqual(photo);
   expect(await database.count("byteSnapshots")).toBe(0);
+});
+
+test("opening the vault with full storage keeps an already applied offline move visible", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const device = offlineDevice();
+  await device.engine.enqueue({
+    operationId: "other",
+    path: "other.md",
+    baseRevision: "base",
+    content: "pending",
+  });
+  await uploadPhoto(device.api);
+  await movePhoto(device.api);
+  await device.vault.remove("other.md");
+  vi.spyOn(device.vault, "write").mockRejectedValue(
+    new DOMException("full", "QuotaExceededError"),
+  );
+  await device.engine.initializeLocal();
+  expect(device.engine.state.status).toBe("quota_error");
+  expect(device.engine.state.pendingMove?.destinationPath).toBe("moved.bin");
+});
+
+test("a pending move keeps the copy it depends on until it can synchronize", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+  await copyPhoto(device.api);
+  const move = {
+    ...audit,
+    sourcePath: "copy.bin",
+    destinationPath: "moved-copy.bin",
+  };
+  const preview = await device.api.previewMove(move);
+  await device.api.moveEntry({
+    ...move,
+    operationId: "move-copy",
+    confirmationId: preview.confirmationId,
+  });
+  await expect(device.engine.cancelCopy("copy")).rejects.toThrow(
+    "copy_blocked_by_unsynced_work",
+  );
+  expect(await database.get("pendingOperations", "copy")).toBeDefined();
+  expect(await device.vault.read("moved-copy.bin")).toEqual(photo);
 });

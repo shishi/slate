@@ -16,9 +16,12 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { ApiError, NetworkError } from "./api/client";
 import { putPendingOperation } from "./storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "./storage/database";
+import { DraftQueue } from "./storage/draft-queue";
 import * as localVaultStorage from "./storage/local-vault";
+import { SyncEngine } from "./sync/sync-engine";
 import {
   BrowserSyncTransport,
+  createOfflineApi,
   SyncProvider,
   useSyncServices,
 } from "./sync/sync-provider";
@@ -9045,6 +9048,7 @@ describe("App", () => {
             {
               claimId: "draft:note.md",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "note.md",
               effectivePath: "note.md",
               content: "literal kept across restart",
@@ -9105,10 +9109,53 @@ describe("App", () => {
     await settleEffects();
 
     expect(confirm).toHaveBeenCalledWith(
-      "復旧用に保持した編集内容を完全に破棄します。この操作は取り消せません。",
+      "この端末に保持した復旧用のデータを破棄します。この操作は取り消せません。",
     );
     expect(discardStaleMutation).toHaveBeenCalledWith("draft:note.md", "draft");
   });
+
+  test.each([
+    { actions: ["copy"] as const, canCopy: true },
+    { actions: [] as const, canCopy: false },
+  ])(
+    "offers the supported recovery actions for a pending file operation ($actions)",
+    async ({ actions, canCopy }) => {
+      render(
+        <App
+          api={createApi()}
+          sync={{
+            enqueueDraft: async () => undefined,
+            flushDrafts: async () => undefined,
+            staleRecoveries: [
+              {
+                claimId: "operation",
+                kind: "pending",
+                requestedPath: "item.bin",
+                effectivePath: "item.bin",
+                content: "",
+                updatedAt: 1,
+                actions,
+              },
+            ],
+          }}
+        />,
+      );
+      await settleEffects();
+      const panel = within(
+        screen.getByRole("region", { name: "移動前の編集 item.bin" }),
+      );
+      expect(
+        panel.queryByRole("button", { name: "現在のファイルへ再適用" }),
+      ).toBeNull();
+      expect(
+        Boolean(panel.queryByRole("button", { name: "指定先へコピー" })),
+      ).toBe(canCopy);
+      expect(
+        Boolean(panel.queryByRole("textbox", { name: "コピー先のパス" })),
+      ).toBe(canCopy);
+      expect(panel.getByRole("button", { name: "破棄" })).toBeEnabled();
+    },
+  );
 
   test("keeps destinations independent when draft and pending recoveries share a claim ID", async () => {
     render(
@@ -9121,6 +9168,7 @@ describe("App", () => {
             {
               claimId: "shared-claim",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "draft.md",
               effectivePath: "draft.md",
               content: "draft literal",
@@ -9129,6 +9177,7 @@ describe("App", () => {
             {
               claimId: "shared-claim",
               kind: "pending",
+              actions: ["reapply", "copy"],
               requestedPath: "pending.md",
               effectivePath: "pending.md",
               content: "pending literal",
@@ -9182,6 +9231,7 @@ describe("App", () => {
             {
               claimId: "shared-claim",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "draft.md",
               effectivePath: "draft.md",
               content: "draft literal",
@@ -9190,6 +9240,7 @@ describe("App", () => {
             {
               claimId: "shared-claim",
               kind: "pending",
+              actions: ["reapply", "copy"],
               requestedPath: "pending.md",
               effectivePath: "pending.md",
               content: "pending literal",
@@ -9264,6 +9315,7 @@ describe("App", () => {
             {
               claimId: "large-claim",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "large.md",
               effectivePath: "large.md",
               content,
@@ -9331,6 +9383,7 @@ describe("App", () => {
             {
               claimId: "draft:old.md",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "old.md",
               effectivePath: "old.md",
               content: "recovered literal",
@@ -9418,6 +9471,7 @@ describe("App", () => {
             {
               claimId: "draft:stale.md",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "stale.md",
               effectivePath: "stale.md",
               content: "stale recovery",
@@ -9476,6 +9530,7 @@ describe("App", () => {
             {
               claimId: "draft:first.md",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "first.md",
               effectivePath: "first.md",
               content: "first literal",
@@ -9484,6 +9539,7 @@ describe("App", () => {
             {
               claimId: "draft:second.md",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "second.md",
               effectivePath: "second.md",
               content: "second literal",
@@ -9555,6 +9611,7 @@ describe("App", () => {
             {
               claimId: "draft:stale.md",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "stale.md",
               effectivePath: "stale.md",
               content: "recover me",
@@ -9870,7 +9927,6 @@ describe("App", () => {
       lastAccessed: 1,
     } as const;
     const edited = new TextEncoder().encode("edited\n");
-    // Sending this Trash first stores the folder's confirmed content, which needs room.
     await putPendingOperation(database, {
       operationId: "trash",
       path: "folder",
@@ -9915,26 +9971,30 @@ describe("App", () => {
     });
     database.close();
     const files = new Map<string, Uint8Array>();
-    vi.spyOn(localVaultStorage, "createLocalVault").mockResolvedValue({
-      read: async (path: string) => files.get(path),
-      write: async (path: string, bytes: Uint8Array) => {
-        files.set(path, bytes);
-      },
-      list: async () => [...files.keys()],
-      remove: async (path: string) => {
-        files.delete(path);
-      },
-      close: async () => {},
-    } as Awaited<ReturnType<typeof localVaultStorage.createLocalVault>>);
-    const add = IDBObjectStore.prototype.add;
-    vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
-      this: IDBObjectStore,
-      ...args: Parameters<IDBObjectStore["add"]>
-    ) {
-      if (this.name === "byteSnapshots")
-        throw new DOMException("quota exceeded", "QuotaExceededError");
-      return add.apply(this, args);
-    });
+    const vaultMock = vi
+      .spyOn(localVaultStorage, "createLocalVault")
+      .mockResolvedValue({
+        read: async (path: string) => files.get(path),
+        write: async (path: string, bytes: Uint8Array) => {
+          files.set(path, bytes);
+        },
+        list: async () => [...files.keys()],
+        remove: async (path: string) => {
+          files.delete(path);
+        },
+        close: async () => {},
+      } as Awaited<ReturnType<typeof localVaultStorage.createLocalVault>>);
+    const put = IDBObjectStore.prototype.put;
+    const quotaMock = vi
+      .spyOn(IDBObjectStore.prototype, "put")
+      .mockImplementation(function (
+        this: IDBObjectStore,
+        ...args: Parameters<IDBObjectStore["put"]>
+      ) {
+        if (this.name === "pendingOperations")
+          throw new DOMException("quota exceeded", "QuotaExceededError");
+        return put.apply(this, args);
+      });
     function SyncedApp() {
       const sync = useSyncServices();
       return sync ? <App api={sync.api} sync={sync} /> : null;
@@ -9971,6 +10031,8 @@ describe("App", () => {
       ).toHaveTextContent("容量エラー");
     } finally {
       rendered.unmount();
+      quotaMock.mockRestore();
+      vaultMock.mockRestore();
       await deleteSlateDatabase(databaseName);
     }
   });
@@ -11713,6 +11775,7 @@ describe("App", () => {
             {
               claimId: "draft:note.md",
               kind: "draft",
+              actions: ["reapply", "copy"],
               requestedPath: "note.md",
               effectivePath: "note.md",
               content: "recoverable edit",
@@ -12636,3 +12699,309 @@ describe("App", () => {
     ).toBeNull();
   });
 });
+
+const initialText = "one\ntwo\n";
+const submittedText = "one\nsubmitted\n";
+const laterText = "one\nlater\n";
+const mergedText = "remote\none\nlater\n";
+const serverText = "one\nserver\n";
+
+test.each([
+  // Scenario, server's first reply, merged, last input, expected device text, number of saves.
+  ["reverted before sending", initialText, false, initialText, initialText, 0],
+  ["save", submittedText, false, laterText, laterText, 2],
+  ["refused before queueing", initialText, false, initialText, initialText, 0],
+  ["retry after 503", submittedText, false, initialText, initialText, 3],
+  ["live retry after 503", submittedText, false, initialText, initialText, 3],
+  ["retry after lost reply", submittedText, false, initialText, initialText, 3],
+  ["merged", "remote\none\nsubmitted\n", true, laterText, mergedText, 2],
+  ["converged", laterText, true, laterText, laterText, 1],
+  ["plain convergence", laterText, false, laterText, laterText, 1],
+  [
+    "returned to submitted",
+    submittedText,
+    false,
+    submittedText,
+    submittedText,
+    1,
+  ],
+  [
+    "normalized after returning",
+    serverText,
+    false,
+    submittedText,
+    serverText,
+    1,
+  ],
+  ["returned to initial", submittedText, false, initialText, initialText, 2],
+  ["queued then confirmed", serverText, true, submittedText, serverText, 1],
+  [
+    "another tab owns the draft",
+    submittedText,
+    false,
+    submittedText,
+    submittedText,
+    1,
+  ],
+  ["server conflict", serverText, true, laterText, "latest server", 1],
+  ["keep local", serverText, true, laterText, laterText, 2],
+] as const)(
+  "retains the correct version after typing during an online save (%s)",
+  async (choice, firstReply, merged, lastInput, expected, saveCount) => {
+    const name = `slate-in-flight-edit-${choice}`;
+    const db = await openSlateDatabase(name);
+    const path = "note.txt";
+    let content = "one\ntwo\n";
+    let revision = "r1";
+    let offline = false;
+    const pending = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const writes: Array<[string, string]> = [];
+    let submittedId: string | undefined;
+    const remote = createApi({
+      getTree: async () => ({
+        entries: [{ path, type: "file", hidden: false, size: content.length }],
+      }),
+      readFile: async () => {
+        if (offline) throw new NetworkError(new TypeError("offline"));
+        if (choice === "server conflict" && revision === "r2") {
+          revision = "external";
+          content = "latest server";
+        }
+        return {
+          kind: "text",
+          content,
+          revision,
+          size: content.length,
+          encoding: "utf-8",
+          bom: false,
+          newline: "lf",
+        };
+      },
+      saveText: async (request) => {
+        writes.push([request.baseRevision, request.content]);
+        if (
+          choice === "retry after lost reply" &&
+          request.operationId === submittedId
+        )
+          return operationResult(
+            request.operationId,
+            "save",
+            path,
+            revision,
+            content,
+          );
+        if (request.baseRevision !== revision)
+          throw new ApiError(409, "revision_conflict");
+        if (writes.length === 1) {
+          pending.resolve();
+          await release.promise;
+          if (choice.endsWith("retry after 503"))
+            throw new ApiError(503, "unavailable");
+          revision = "r2";
+          content = firstReply;
+          if (choice === "retry after lost reply") {
+            submittedId = request.operationId;
+            throw new NetworkError(new TypeError("reply lost"));
+          }
+        } else {
+          revision = "r3";
+          content = request.content;
+        }
+        return {
+          ...operationResult(
+            request.operationId,
+            "save",
+            path,
+            revision,
+            content,
+          ),
+          merged: writes.length === 1 && merged,
+        };
+      },
+    });
+    const files = new Map<string, Uint8Array>();
+    const vault = {
+      read: async (key: string) => files.get(key),
+      write: async (key: string, value: Uint8Array) => {
+        files.set(key, value);
+      },
+      remove: async (key: string) => {
+        files.delete(key);
+      },
+      list: async () => [...files.keys()],
+    };
+    const queue = new DraftQueue({ database: db });
+    const engine = new SyncEngine({
+      database: db,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(remote, db, vault, engine, queue);
+    const sync = {
+      enqueueDraft: queue.enqueue.bind(queue),
+      flushDrafts: queue.flush.bind(queue),
+    };
+    const queued = Promise.withResolvers<void>();
+    const observedApi: BrowserApi = {
+      ...api,
+      saveText: async (...args) => {
+        const result = await api.saveText(...args);
+        if (result.queued) queued.resolve();
+        return result;
+      },
+    };
+    const app = render(<App api={observedApi} sync={sync} />);
+    const put = IDBObjectStore.prototype.put;
+    const rejecting =
+      choice === "refused before queueing"
+        ? vi
+            .spyOn(IDBObjectStore.prototype, "put")
+            .mockImplementation(function (
+              this: IDBObjectStore,
+              ...args: Parameters<IDBObjectStore["put"]>
+            ) {
+              if (
+                this.name === "settings" &&
+                String(args[0].key).startsWith("mutationClaim:pending:")
+              )
+                throw new DOMException("full", "QuotaExceededError");
+              return put.apply(this, args);
+            })
+        : undefined;
+    try {
+      fireEvent.click(await screen.findByRole("treeitem", { name: path }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      const view = EditorView.findFromDOM(editor);
+      if (!view) throw new Error("missing editor");
+      const edit = (value: string) =>
+        act(() =>
+          view.dispatch({
+            changes: { from: 0, to: view.state.doc.length, insert: value },
+          }),
+        );
+      edit(submittedText);
+      if (
+        choice === "refused before queueing" ||
+        choice.endsWith("retry after 503") ||
+        choice === "retry after lost reply"
+      ) {
+        if (choice !== "refused before queueing") {
+          await pending.promise;
+          release.resolve();
+        }
+        if (choice === "retry after lost reply")
+          await act(async () => queued.promise);
+        else
+          await waitFor(() =>
+            expect(
+              document.querySelector(".save-state-current")?.textContent,
+            ).toMatch(/エラー|失敗/),
+          );
+        expect(await db.count("pendingOperations")).toBe(
+          choice === "refused before queueing" ? 0 : 1,
+        );
+        edit(initialText);
+        await queue.flush();
+        if (choice === "live retry after 503")
+          await waitFor(() => expect(writes).toHaveLength(3), {
+            timeout: 3000,
+          });
+        app.unmount();
+        const restarted = new SyncEngine({
+          database: db,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+        });
+        await restarted.initializeLocal();
+        await restarted.synchronize();
+        const local = await api.readCachedFile?.(path);
+        expect(local?.content).toBe(initialText);
+        expect(content).toBe(initialText);
+        expect(writes).toHaveLength(saveCount);
+        expect(await db.getAll("conflicts")).toEqual([]);
+        expect(await db.getAll("pendingOperations")).toEqual([]);
+        await restarted.stop();
+        return;
+      }
+      if (saveCount === 0) {
+        edit(initialText);
+        await queue.flush();
+        await waitFor(async () =>
+          expect(await db.get("drafts", path)).toBeUndefined(),
+        );
+        app.unmount();
+        await engine.initializeLocal();
+        expect(await db.count("pendingOperations")).toBe(0);
+        expect(writes).toHaveLength(0);
+        return;
+      }
+      await pending.promise;
+      if (choice === "queued then confirmed")
+        await act(async () => queued.promise);
+      edit("one\nlater\n");
+      await queue.flush();
+      expect(await db.get("drafts", path)).toMatchObject({
+        content: "one\nlater\n",
+        baseRevision: "r1",
+      });
+      if (lastInput !== laterText) edit(lastInput);
+      await queue.flush();
+      const peer = {
+        path,
+        draftId: "separate-tab",
+        revision: 100,
+        updatedAt: Date.now(),
+        baseRevision: "r1",
+        content: lastInput,
+      };
+      if (choice === "another tab owns the draft") await queue.enqueue(peer);
+      release.resolve();
+      if (choice === "queued then confirmed") {
+        await waitFor(() =>
+          expect(engine.state.confirmedSave?.revision).toBe("r2"),
+        );
+        app.rerender(
+          <App api={observedApi} sync={{ ...sync, state: engine.state }} />,
+        );
+      }
+      if (choice === "keep local" || choice === "server conflict") {
+        fireEvent.click(
+          await screen.findByRole("button", {
+            name:
+              choice === "keep local" ? "ローカル版を保持" : "サーバー版を使用",
+          }),
+        );
+      }
+      await waitFor(() => expect(view.state.doc.toString()).toBe(expected));
+      if (saveCount === 2)
+        await waitFor(() => expect(writes[1]).toEqual(["r2", expected]));
+      await waitFor(async () =>
+        expect(await db.count("pendingOperations")).toBe(0),
+      );
+      expect(writes).toHaveLength(saveCount);
+      if (choice === "another tab owns the draft") {
+        expect(await db.get("drafts", path)).toEqual(peer);
+        return;
+      }
+      await waitFor(async () =>
+        expect(await db.get("drafts", path)).toBeUndefined(),
+      );
+      app.unmount();
+      offline = true;
+      await engine.initializeLocal();
+      expect(await db.count("pendingOperations")).toBe(0);
+      expect((await api.readFile(path)).content).toBe(expected);
+    } finally {
+      release.resolve();
+      rejecting?.mockRestore();
+      app.unmount();
+      await engine.stop();
+      db.close();
+      await deleteSlateDatabase(name);
+    }
+  },
+  10000,
+);

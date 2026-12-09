@@ -11,7 +11,10 @@ import type { LocalVault } from "../storage/local-vault";
 /** Paths whose device copy local work still needs, so a server listing must not remove them. */
 export async function protectedReplicaPaths(
   database: SlateDatabase,
-  completedMoveOperationId?: string,
+  except: {
+    completedMoveOperationId?: string;
+    draft?: { path: string; draftId: string };
+  } = {},
 ): Promise<Set<string>> {
   const conflicts = (await database.getAll("conflicts")).filter(
     (conflict) => !conflict.upload?.request && !conflict.serverRequest,
@@ -20,7 +23,14 @@ export async function protectedReplicaPaths(
     (conflict) => conflict.trash?.roots?.map((root) => root.path) ?? [],
   );
   const protectedPaths = new Set([
-    ...(await database.getAll("drafts")).map((draft) => draft.path),
+    ...(await database.getAll("drafts"))
+      .filter(
+        (draft) =>
+          !except.draft ||
+          draft.path !== except.draft.path ||
+          draft.draftId !== except.draft.draftId,
+      )
+      .map((draft) => draft.path),
     ...(await database.getAll("pendingOperations")).flatMap((operation) =>
       operation.serverRequest ? operation.serverRequest.paths : [],
     ),
@@ -52,7 +62,7 @@ export async function protectedReplicaPaths(
   for (const intent of await database.getAll("moveIntents")) {
     if (
       intent.status === "conflict" ||
-      intent.operationId === completedMoveOperationId
+      intent.operationId === except.completedMoveOperationId
     )
       continue;
     for (const move of moveIntentMoves(intent)) {

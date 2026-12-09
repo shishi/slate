@@ -44,6 +44,7 @@ import {
   networkFetch,
   PendingMutationError,
   RequestTimeoutError,
+  readServerFile,
 } from "../api/client";
 import type {
   BatchDuplicateRequest,
@@ -70,13 +71,9 @@ import {
 } from "../storage/browser-mutation";
 import {
   ByteSnapshotMissingError,
-  type ByteSnapshotRef,
-  deviceCopyBytes,
   hydrateBytes,
-  isByteSnapshotRef,
   readByteSnapshot,
   readByteSnapshots,
-  textCopyBytes,
 } from "../storage/byte-snapshots";
 import { equalBytes } from "../storage/bytes";
 import {
@@ -91,7 +88,6 @@ import {
   moveIntentMoves,
   openSlateDatabase,
   type PendingMutationClaim,
-  type PendingOperationRecord,
   type PendingUploadFile,
   type ReplicaRecord,
   readPendingTrashOperations,
@@ -100,17 +96,19 @@ import {
   type UndoIntentRecord,
   upgradeSlateDatabase,
 } from "../storage/database";
+import { indexDeviceWrites } from "../storage/device-write-order";
 import {
   DraftQueue,
   type DraftSnapshot,
   type DraftStatus,
 } from "../storage/draft-queue";
+import { localFileView } from "../storage/local-file-view";
 import {
   createLocalVault,
   eraseLocalVault,
   type LocalVault,
 } from "../storage/local-vault";
-import { sha256Digest } from "../ui/browser-crypto";
+import { readUploadBytes, sha256Digest } from "../ui/browser-crypto";
 import { ja } from "../ui/ja";
 import { recoverOfflineMoves } from "./offline-move-recovery";
 import { OfflineMoves } from "./offline-moves";
@@ -121,7 +119,6 @@ import {
   pruneReplica,
 } from "./replica-pruning";
 import {
-  byCreatedAt,
   type OperationSynchronizationOutcome,
   type RemoteEntry,
   type SaveResult,
@@ -129,7 +126,6 @@ import {
   SyncEngine,
   type SyncState,
   type SyncTransport,
-  trashDependency,
 } from "./sync-engine";
 
 export type SyncServices = {
@@ -184,6 +180,7 @@ export type SyncServices = {
 export type StaleMutationRecovery = {
   claimId: string;
   kind: MutationClaim["kind"];
+  actions: readonly RecoverStaleMutationRequest["mode"][];
   requestedPath: string;
   effectivePath: string;
   content: string;
@@ -322,12 +319,24 @@ async function cacheDocumentReferenceIndex(
   await transaction.done;
 }
 
+function staleRecoveryActions(
+  claim: MutationClaim,
+): readonly RecoverStaleMutationRequest["mode"][] {
+  if (claim.kind === "pending") {
+    const { createDirectory, trash, upload } = claim.payload;
+    if (createDirectory || trash || upload?.copy) return [];
+    if (upload) return ["copy"];
+  }
+  return ["reapply", "copy"];
+}
+
 async function staleMutationRecoveries(
   database: SlateDatabase,
 ): Promise<StaleMutationRecovery[]> {
   return (await listStaleMutationClaims(database)).map((claim) => ({
     claimId: claim.claimId,
     kind: claim.kind,
+    actions: staleRecoveryActions(claim),
     requestedPath: claim.requestedPath,
     effectivePath: claim.effectivePath,
     content: claim.payload.content,
@@ -948,7 +957,9 @@ export class BrowserSyncTransport implements SyncTransport {
 
   async save(
     operation: Parameters<SyncTransport["save"]>[0],
+    signal?: AbortSignal,
   ): Promise<SaveResult> {
+    if (signal) return this.#save(operation, signal);
     const controller = new AbortController();
     this.#requests.add(controller);
     try {
@@ -2103,6 +2114,7 @@ async function applyUndoResult(
           if (!(await protectedReplicaPaths(database)).has(result.path))
             await cacheFile(database, vault, result.path, file);
         },
+        result.path,
       );
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
@@ -2316,9 +2328,9 @@ async function refreshUpdatedLinkCaches(
   for (const updated of updatedLinks) {
     await mutationGate.runExclusive(async () => {
       if (
-        (await protectedReplicaPaths(database, completedMoveOperationId)).has(
-          updated.path,
-        )
+        (
+          await protectedReplicaPaths(database, { completedMoveOperationId })
+        ).has(updated.path)
       )
         return;
       await vault.remove(updated.path);
@@ -2349,11 +2361,14 @@ async function refreshUpdatedLinkCaches(
           if (
             file.revision === updated.revision &&
             !(
-              await protectedReplicaPaths(database, completedMoveOperationId)
+              await protectedReplicaPaths(database, {
+                completedMoveOperationId,
+              })
             ).has(updated.path)
           )
             await cacheFile(database, vault, updated.path, file);
         },
+        updated.path,
       );
     } catch {
       // The canonical revision remains metadata-only instead of serving stale bytes.
@@ -2366,13 +2381,22 @@ async function cacheFile(
   vault: LocalVault,
   path: string,
   file: VaultFileResponse,
+  selectedDraftId?: string,
 ): Promise<void> {
   const content = file.kind === "text" ? file.content : undefined;
-  if (
-    file.kind === "symlink" &&
-    (await protectedReplicaPaths(database)).has(path)
-  )
-    return;
+  if (file.kind === "symlink" || selectedDraftId !== undefined) {
+    const protectedPaths = await protectedReplicaPaths(
+      database,
+      selectedDraftId === undefined
+        ? {}
+        : { draft: { path, draftId: selectedDraftId } },
+    );
+    if (protectedPaths.has(path)) {
+      if (selectedDraftId !== undefined)
+        throw new Error("conflict_selection_changed");
+      return;
+    }
+  }
   if (content !== undefined)
     await vault.write(path, new TextEncoder().encode(content));
   const current = await database.get("replica", path);
@@ -2457,6 +2481,7 @@ async function fetchAndCacheCoherently<T>(
   mutationGate: BrowserMutationGate,
   fetchRemote: () => Promise<T>,
   commitCache: (value: T) => Promise<void>,
+  filePath?: string,
 ): Promise<T> {
   for (
     let refetches = 0;
@@ -2464,9 +2489,18 @@ async function fetchAndCacheCoherently<T>(
     refetches += 1
   ) {
     const before = await mutationEpoch(database);
+    const revision =
+      filePath === undefined
+        ? undefined
+        : (await database.get("replica", filePath))?.revision;
     const value = await fetchRemote();
     const committed = await mutationGate.runExclusive(async () => {
-      if ((await mutationEpoch(database)) !== before) return false;
+      if (
+        (await mutationEpoch(database)) !== before ||
+        (filePath !== undefined &&
+          (await database.get("replica", filePath))?.revision !== revision)
+      )
+        return false;
       await commitCache(value);
       return true;
     });
@@ -2526,9 +2560,8 @@ export function createOfflineApi(
     mutationGate,
     (intent, confirmed) => engine.observeOfflineMove(intent, confirmed),
   );
-  engine.setOfflineMoveReconciler(async (localOnly) => {
+  engine.setOfflineMoveReconciler(async (localOnly, signal) => {
     if (!localOnly) {
-      const signal = getRecoverySignal();
       await reconcileMoveIntents(remote, database, vault, mutationGate, signal);
       await reconcileUndoIntents(remote, database, vault, mutationGate, signal);
     }
@@ -2603,31 +2636,24 @@ export function createOfflineApi(
     await reconcileUndoIntents(remote, database, vault, mutationGate, signal);
     await engine.resumeAfterMoveRecovery();
   };
+  const readLocalView = async (moves?: MoveIntentRecord[]) =>
+    localFileView(
+      ...(await Promise.all([
+        database.getAll("pendingOperations"),
+        moves ?? database.getAll("moveIntents"),
+        database.getAll("conflicts"),
+      ])),
+    );
   const readDurableEditingFile = async (
     path: string,
     observeEditing = true,
-    pendingSnapshot?: readonly PendingOperationRecord[],
+    snapshot?: ReturnType<ReturnType<typeof localFileView>["at"]>,
   ) => {
-    const draft = await database.get("drafts", path);
-    // A supplied snapshot stays within the caller's current mutation-gate scope.
-    const pending = (
-      pendingSnapshot ?? (await database.getAll("pendingOperations"))
-    )
-      .filter(
-        (operation): operation is LocalPendingOperationRecord =>
-          !operation.upload?.request && !operation.serverRequest,
-      )
-      .filter(
-        (operation) =>
-          !operation.trash &&
-          (operation.path === path ||
-            operation.upload?.files?.some((file) => file.path === path)),
-      )
-      .sort((left, right) => right.createdAt - left.createdAt)[0];
-    const uploadFile = pending?.upload?.files?.find(
-      (file) => file.path === path,
-    );
-    const uploadFormat = uploadFile?.textFormat ?? pending?.upload?.textFormat;
+    const view =
+      snapshot ??
+      (await readLocalView()).at(path, await database.get("drafts", path));
+    const { pending, draft, conflict: textConflict, upload, uploadFile } = view;
+    const uploadFormat = upload?.textFormat;
     if (uploadFile?.entryType === "symlink")
       return {
         kind: "symlink" as const,
@@ -2635,27 +2661,17 @@ export function createOfflineApi(
         revision: pending?.baseRevision ?? "",
         size: uploadFile.content.byteLength,
       };
-    if (pending?.upload && !uploadFormat)
+    if (pending && upload && !uploadFormat)
       return {
         kind: "binary" as const,
         revision: pending.baseRevision,
-        size: (
-          pending.upload.files?.find((file) => file.path === path) ??
-          pending.upload
-        ).content.byteLength,
-        mediaType: (
-          pending.upload.files?.find((file) => file.path === path) ??
-          pending.upload
-        ).mediaType,
+        size: upload.content.byteLength,
+        mediaType: upload.mediaType,
       };
-    const conflicts = (await database.getAll("conflicts")).filter(
-      (conflict) => !conflict.upload?.request && !conflict.serverRequest,
-    );
-    const linkConflict = conflicts.find(
-      (conflict) =>
-        conflict.path === path &&
-        conflict.trash?.items[0]?.replica.entryType === "symlink",
-    );
+    const linkConflict =
+      textConflict?.trash?.items[0]?.replica.entryType === "symlink"
+        ? textConflict
+        : undefined;
     if (linkConflict) {
       const replica = linkConflict.trash?.items[0]?.replica;
       return {
@@ -2666,11 +2682,10 @@ export function createOfflineApi(
         updatedAt: replica?.updatedAt,
       };
     }
-    const binaryConflict = conflicts.find(
-      (conflict) =>
-        conflict.path === path &&
-        (conflict.upload || (conflict.trash && conflict.localBytes)),
-    );
+    const binaryConflict =
+      textConflict?.upload || (textConflict?.trash && textConflict.localBytes)
+        ? textConflict
+        : undefined;
     if (binaryConflict && (binaryConflict.upload || binaryConflict.localBytes))
       return {
         kind: "binary" as const,
@@ -2683,9 +2698,6 @@ export function createOfflineApi(
           binaryConflict.trash?.items[0]?.replica.mediaType ??
           "application/octet-stream",
       };
-    const textConflict = conflicts
-      .filter((conflict) => conflict.path === path)
-      .sort((left, right) => right.createdAt - left.createdAt)[0];
     if (observeEditing && pending && !pending.upload) {
       await database.put("pendingOperations", {
         ...pending,
@@ -2698,30 +2710,16 @@ export function createOfflineApi(
     }
     if (draft || pending || textConflict) {
       const uploadBytes =
-        uploadFormat && pending?.upload
-          ? await readByteSnapshot(
-              database,
-              uploadFile?.content ?? pending.upload.content,
-            )
+        uploadFormat && upload
+          ? await readByteSnapshot(database, upload.content)
           : undefined;
       // The pending upload was removed after it was listed, so its text is gone with it.
-      if (uploadFormat && pending?.upload && !uploadBytes)
-        throw new ByteSnapshotMissingError();
+      if (uploadFormat && !uploadBytes) throw new ByteSnapshotMissingError();
       const decodedUpload =
         uploadFormat && uploadBytes
           ? decodeTextToUtf8(uploadBytes, uploadFormat.encoding)
           : undefined;
-      const latestDraft =
-        draft && (!pending || draft.updatedAt >= pending.createdAt)
-          ? draft
-          : undefined;
-      const content = latestDraft
-        ? latestDraft.content
-        : (decodedUpload?.text ??
-          pending?.resolvedContent ??
-          pending?.content ??
-          textConflict?.localValue ??
-          "");
+      const content = view.text ?? decodedUpload?.text ?? "";
       const replica = await database.get("replica", path);
       let baselineValue =
         decodedUpload?.text ?? pending?.content ?? textConflict?.localValue;
@@ -2733,17 +2731,13 @@ export function createOfflineApi(
         kind: "text" as const,
         content,
         localEdit: true,
-        frontmatterSource: latestDraft
-          ? latestDraft.frontmatterSource
-          : pending
-            ? (uploadFile?.frontmatterSource ?? pending.frontmatterSource)
-            : textConflict?.frontmatterSource,
-        authoredAt:
-          draft && (!pending || draft.updatedAt >= pending.createdAt)
-            ? draft.authoredAt
-            : (pending?.authoredAt ?? textConflict?.authoredAt),
+        draftId: draft?.draftId,
+        frontmatterSource: view.frontmatterSource,
+        authoredAt: draft
+          ? draft.authoredAt
+          : (pending?.authoredAt ?? textConflict?.authoredAt),
         revision:
-          (draft && (!pending || draft.updatedAt >= pending.createdAt)
+          (draft
             ? draft.baseRevision
             : pending?.upload
               ? replica?.revision
@@ -2757,7 +2751,7 @@ export function createOfflineApi(
           ? { queuedOperationId: pending.operationId }
           : {}),
         size:
-          !latestDraft && decodedUpload
+          !draft && decodedUpload
             ? decodedUpload.bytes.byteLength
             : new TextEncoder().encode(content).length,
         ...(replica?.textFormat ?? {
@@ -2767,6 +2761,9 @@ export function createOfflineApi(
         }),
       };
     }
+    if (view.original || (view.write && view.write !== "unknown"))
+      return offlineMoves.readFile(path, view.original);
+    if (view.write === "unknown") return readReplicaFile(path);
     return undefined;
   };
   const readCachedTree = async () => {
@@ -2789,14 +2786,11 @@ export function createOfflineApi(
       throw new Error("offline_tree_unavailable");
     return hidePendingTrash({ entries });
   };
-  const readCachedFile = async (
+  const readCachedFile = async (path: string) =>
+    (await readDurableEditingFile(path, false)) ?? readReplicaFile(path);
+  const readReplicaFile = async (
     path: string,
   ): ReturnType<BrowserApi["readFile"]> => {
-    const pendingSnapshot = await database.getAll("pendingOperations");
-    const durable = await readDurableEditingFile(path, false, pendingSnapshot);
-    if (durable) return durable;
-    const moved = await offlineMoves.readFile(path);
-    if (moved) return moved;
     const replica = await database.get("replica", path);
     if (replica?.entryType === "symlink" && replica.linkTarget !== undefined)
       return {
@@ -2818,28 +2812,11 @@ export function createOfflineApi(
         mediaType: replica.mediaType ?? "application/octet-stream",
       };
     const value = decoder.decode(content);
-    const pending = pendingSnapshot
-      .filter(
-        (operation): operation is LocalPendingOperationRecord =>
-          !operation.upload?.request && !operation.serverRequest,
-      )
-      .filter(
-        (operation) => operation.path === path && operation.content === value,
-      )
-      .sort((left, right) => right.createdAt - left.createdAt)[0];
     return {
       kind: "text",
       content: value,
-      frontmatterSource: pending
-        ? pending.frontmatterSource
-        : replica.frontmatterSource,
-      revision: pending?.baseRevision ?? replica.revision,
-      ...(pending
-        ? {
-            queuedOperationId: pending.operationId,
-            authoredAt: pending.authoredAt,
-          }
-        : {}),
+      frontmatterSource: replica.frontmatterSource,
+      revision: replica.revision,
       size: replica.size,
       ...(replica.textFormat ?? {
         encoding: "utf-8" as const,
@@ -2863,9 +2840,7 @@ export function createOfflineApi(
             (file.entryType === "directory" || file.entryType === "symlink")) ||
           file.textFormat ||
           /^(?:image|audio|video)\//.test(file.mediaType) ||
-          file.mediaType === "application/pdf" ||
-          // Bytes reused from an upload that stored them without text conversion.
-          isByteSnapshotRef(file.content)
+          file.mediaType === "application/pdf"
         )
           continue;
         const decoded = decodeEditableText(file.content);
@@ -2962,7 +2937,6 @@ export function createOfflineApi(
     items: BatchDuplicateRequest["items"],
     copy: "single" | "batch",
     serverCopy = false,
-    reuseStoredBytes = true,
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
@@ -2977,15 +2951,9 @@ export function createOfflineApi(
           entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
         ),
       );
-      const files: PendingUploadFile<Uint8Array | ByteSnapshotRef>[] = [];
+      const files: PendingUploadFile<Uint8Array>[] = [];
       let structural = false;
-      const pending = (await database.getAll("pendingOperations")).filter(
-        (operation): operation is LocalPendingOperationRecord =>
-          !operation.upload?.request && !operation.serverRequest,
-      );
-      const conflicts = (await database.getAll("conflicts")).filter(
-        (conflict) => !conflict.upload?.request && !conflict.serverRequest,
-      );
+      const view = await readLocalView(intents);
       const warnings = new Set<"invalid_frontmatter">();
       const parent = items[0]?.destinationPath
         .split("/")
@@ -3038,25 +3006,14 @@ export function createOfflineApi(
           if (occupied.has(key)) throw new Error("vault_path_already_exists");
           occupied.add(key);
           const editable = replica.kind === "text" || replica.kind === "html";
-          // Only a queued upload's file is known to be stored as it is; any other
-          // file is read, so that the copy is still checked for text.
           let content = metadata
             ? new Uint8Array()
             : symlink
               ? (replica.linkTargetBytes ?? encoder.encode(replica.linkTarget))
-              : reuseStoredBytes && !editable && replica.uploadOperationId
-                ? await deviceCopyBytes(
-                    database,
-                    vault,
-                    pending,
-                    intents,
-                    replica.path,
-                  )
-                : await vault.read(replica.path);
+              : await vault.read(replica.path);
           if (!content) throw new Error("offline_file_unavailable");
           if (
             symlink &&
-            !isByteSnapshotRef(content) &&
             !replica.revision.startsWith("local-upload:") &&
             (await sha256Digest(
               new Uint8Array([...encoder.encode("symlink\0"), ...content]),
@@ -3065,46 +3022,23 @@ export function createOfflineApi(
             throw new Error("offline_copy_unavailable");
           let frontmatterSource = replica.frontmatterSource;
           // Text is copied as it was last saved.
-          if (editable && !isByteSnapshotRef(content)) {
+          if (editable) {
             if (!replica.textFormat)
               throw new Error("offline_copy_unavailable");
-            const draft = await database.get("drafts", replica.path);
-            const save = pending
-              .filter(
-                (operation) =>
-                  !operation.upload &&
-                  !operation.trash &&
-                  operation.path === replica.path,
-              )
-              .sort(byCreatedAt)
-              .at(-1);
-            const conflict = conflicts.find(
-              (entry) => entry.path === replica.path,
+            const current = view.at(
+              replica.path,
+              await database.get("drafts", replica.path),
             );
-            const useDraft =
-              draft && (!save || draft.updatedAt >= save.createdAt);
-            const conflictUpload =
-              !useDraft && !save && conflict?.upload
-                ? await readByteSnapshot(database, conflict.upload.content)
-                : undefined;
-            if (!useDraft && !save && conflict?.upload && !conflictUpload)
-              throw new Error("offline_copy_unavailable");
-            let value = useDraft
-              ? draft.content
-              : (save?.content ??
-                (conflictUpload
-                  ? new TextDecoder(replica.textFormat.encoding).decode(
-                      conflictUpload,
-                    )
-                  : (conflict?.localValue ?? decoder.decode(content))));
-            frontmatterSource =
-              draft && (!save || draft.updatedAt >= save.createdAt)
-                ? draft.frontmatterSource
-                : save
-                  ? save.frontmatterSource
-                  : conflict
-                    ? conflict.frontmatterSource
-                    : replica.frontmatterSource;
+            const upload = current.upload ?? current.conflict?.upload;
+            let value = current.text;
+            if (value === undefined && upload) {
+              const raw = await readByteSnapshot(database, upload.content);
+              if (!raw) throw new Error("offline_copy_unavailable");
+              value = new TextDecoder(replica.textFormat.encoding).decode(raw);
+            }
+            value ??= decoder.decode(content);
+            if (current.draft || current.pending || current.conflict)
+              frontmatterSource = current.frontmatterSource;
             if (/\.(md|markdown)$/i.test(replica.path)) {
               const duplicated = duplicateMarkdown(
                 frontmatterSource ??
@@ -3118,17 +3052,7 @@ export function createOfflineApi(
               } else value = duplicated.content;
               if (duplicated.warning) warnings.add(duplicated.warning);
             }
-            const encoded = encodeEditableText(value, replica.textFormat);
-            content =
-              reuseStoredBytes && replica.uploadOperationId
-                ? await textCopyBytes(
-                    database,
-                    pending,
-                    intents,
-                    replica.path,
-                    encoded,
-                  )
-                : encoded;
+            content = encodeEditableText(value, replica.textFormat);
           }
           files.push({
             path: destinationPath,
@@ -3150,36 +3074,28 @@ export function createOfflineApi(
     const files = snapshot.files;
     const first = files[0];
     if (!first) throw new Error("copy_requires_files");
-    let result: OperationResult & { queued: true };
-    try {
-      result = await queueOfflineCreation(
-        { ...request, path: first.path },
-        false,
-        {
-          actor: request.actor,
-          client: request.client,
-          copy,
-          ...(snapshot.structural ||
-          serverCopy ||
-          files.some((file) => file.frontmatterSource !== undefined)
-            ? {
-                copyItems: items.map(({ sourcePath, destinationPath }) => ({
-                  sourcePath,
-                  destinationPath,
-                })),
-              }
-            : {}),
-          content: first.content,
-          mediaType: first.mediaType,
-          files,
-        },
-      );
-    } catch (error) {
-      // The upload these bytes came from was sent and released meanwhile.
-      if (!reuseStoredBytes || !(error instanceof ByteSnapshotMissingError))
-        throw error;
-      return queueOfflineCopy(request, items, copy, serverCopy, false);
-    }
+    const result = await queueOfflineCreation(
+      { ...request, path: first.path },
+      false,
+      {
+        actor: request.actor,
+        client: request.client,
+        copy,
+        ...(snapshot.structural ||
+        serverCopy ||
+        files.some((file) => file.frontmatterSource !== undefined)
+          ? {
+              copyItems: items.map(({ sourcePath, destinationPath }) => ({
+                sourcePath,
+                destinationPath,
+              })),
+            }
+          : {}),
+        content: first.content,
+        mediaType: first.mediaType,
+        files,
+      },
+    );
     return {
       ...result,
       warnings: snapshot.warnings,
@@ -3193,99 +3109,90 @@ export function createOfflineApi(
     request: { operationId: string; actor: string; client: string },
     requested: Array<{ path: string; baseRevision?: string }>,
     batch: boolean,
-    reuseStoredBytes = true,
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
-    const items: NonNullable<
-      Parameters<SyncEngine["enqueue"]>[0]["trash"]
-    >["items"] = [];
-    const replicas = await database.getAll("replica");
-    const pending = (await database.getAll("pendingOperations")).filter(
-      (operation): operation is LocalPendingOperationRecord =>
-        !operation.upload?.request && !operation.serverRequest,
-    );
-    const moves = await database.getAll("moveIntents");
-    const roots: Array<{ path: string; baseRevision: string }> = [];
-    for (const root of requested) {
-      const replica = replicas.find((entry) => entry.path === root.path);
-      if (!replica) throw new Error("offline_trash_unavailable");
-      const directory = replica.entryType === "directory";
-      const descendants = directory
-        ? replicas.filter((entry) => entry.path.startsWith(`${root.path}/`))
-        : [];
-      const snapshot = descendants.map(
-        (entry): DirectoryContentEntry =>
-          entry.entryType === "directory"
-            ? [entry.path.slice(root.path.length + 1), "directory"]
-            : [
-                entry.path.slice(root.path.length + 1),
-                entry.entryType === "symlink" ? "symlink" : "file",
-                entry.revision,
-              ],
+    const operation = await engine.enqueuePreparedTrash(async () => {
+      const items: NonNullable<
+        Parameters<SyncEngine["enqueue"]>[0]["trash"]
+      >["items"] = [];
+      const replicas = await database.getAll("replica");
+      const pending = (await database.getAll("pendingOperations")).filter(
+        (operation): operation is LocalPendingOperationRecord =>
+          !operation.upload?.request && !operation.serverRequest,
       );
-      const revision = directory
-        ? `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`
-        : replica.revision;
-      if (root.baseRevision && root.baseRevision !== revision)
-        throw new Error("trash_blocked_by_unsynced_work");
-      roots.push({ path: root.path, baseRevision: revision });
-      for (const entry of [replica, ...descendants]) {
-        if (
-          moves.some(
-            (intent) =>
-              intent.offline &&
-              !intent.offline.applied &&
-              intent.offline.entries.some(
-                (item) => item.replica.path === entry.path,
-              ),
-          )
-        )
-          throw new Error("move_reconciliation_pending");
-        const followed = trashDependency(entry.path, pending, moves);
-        const symlink =
-          entry.entryType === "symlink" && entry.linkTarget !== undefined;
-        const metadata = entry.entryType === "directory";
-        if (
-          (!entry.synced && !followed) ||
-          entry.onlineOnly ||
-          (!metadata &&
-            !symlink &&
-            (entry.entryType !== "file" ||
-              !["text", "html", "binary"].includes(entry.kind)))
-        )
-          throw new Error("offline_trash_unavailable");
-        // Trash is sent for the revision that change produces, so it is not queued on a guess.
-        if (followed === "unknown")
+      const moves = await database.getAll("moveIntents");
+      const writes = indexDeviceWrites(pending, moves);
+      const roots: Array<{ path: string; baseRevision: string }> = [];
+      for (const root of requested) {
+        const replica = replicas.find((entry) => entry.path === root.path);
+        if (!replica) throw new Error("offline_trash_unavailable");
+        const directory = replica.entryType === "directory";
+        const descendants = directory
+          ? replicas.filter((entry) => entry.path.startsWith(`${root.path}/`))
+          : [];
+        const snapshot = descendants.map(
+          (entry): DirectoryContentEntry =>
+            entry.entryType === "directory"
+              ? [entry.path.slice(root.path.length + 1), "directory"]
+              : [
+                  entry.path.slice(root.path.length + 1),
+                  entry.entryType === "symlink" ? "symlink" : "file",
+                  entry.revision,
+                ],
+        );
+        const revision = directory
+          ? `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`
+          : replica.revision;
+        if (root.baseRevision && root.baseRevision !== revision)
           throw new Error("trash_blocked_by_unsynced_work");
-        const content = symlink
-          ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
-          : metadata
-            ? new Uint8Array()
-            : reuseStoredBytes
-              ? await deviceCopyBytes(
-                  database,
-                  vault,
-                  pending,
-                  moves,
-                  entry.path,
-                )
+        roots.push({ path: root.path, baseRevision: revision });
+        for (const entry of [replica, ...descendants]) {
+          if (
+            moves.some(
+              (intent) =>
+                intent.offline &&
+                !intent.offline.applied &&
+                intent.offline.entries.some(
+                  (item) => item.replica.path === entry.path,
+                ),
+            )
+          )
+            throw new Error("move_reconciliation_pending");
+          const followed = writes.lastAt(entry.path);
+          const symlink =
+            entry.entryType === "symlink" && entry.linkTarget !== undefined;
+          const metadata = entry.entryType === "directory";
+          if (
+            (!entry.synced && !followed) ||
+            entry.onlineOnly ||
+            (!metadata &&
+              !symlink &&
+              (entry.entryType !== "file" ||
+                !["text", "html", "binary"].includes(entry.kind)))
+          )
+            throw new Error("offline_trash_unavailable");
+          // Trash is sent for the revision that change produces, so it is not queued on a guess.
+          if (followed === "unknown")
+            throw new Error("trash_blocked_by_unsynced_work");
+          const content = symlink
+            ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
+            : metadata
+              ? new Uint8Array()
               : await vault.read(entry.path);
-        if (!content) throw new Error("offline_file_unavailable");
-        items.push({
-          path: entry.path,
-          baseRevision: entry.path === root.path ? revision : entry.revision,
-          replica: entry,
-          ...(followed ? { pendingOperationId: followed.operationId } : {}),
-          content,
-        });
+          if (!content) throw new Error("offline_file_unavailable");
+          items.push({
+            path: entry.path,
+            baseRevision: entry.path === root.path ? revision : entry.revision,
+            replica: entry,
+            ...(followed ? { pendingOperationId: followed.operationId } : {}),
+            content,
+          });
+        }
       }
-    }
-    const first = items[0];
-    if (!first) throw new Error("trash_requires_entries");
-    let operation: LocalPendingOperationRecord;
-    try {
-      operation = await engine.enqueue({
+      const first = items[0];
+      if (!first) throw new Error("trash_requires_entries");
+      return {
         operationId: request.operationId,
         path: first.path,
         baseRevision: first.baseRevision,
@@ -3299,18 +3206,13 @@ export function createOfflineApi(
             : {}),
           items,
         },
-      });
-    } catch (error) {
-      // The write these bytes came from was sent and released meanwhile.
-      if (!reuseStoredBytes || !(error instanceof ByteSnapshotMissingError))
-        throw error;
-      return queueOfflineTrash(request, requested, batch, false);
-    }
+      };
+    });
     return {
       operationId: operation.operationId,
-      path: first.path,
+      path: operation.path,
       kind: batch ? ("batch_trash" as const) : ("trash" as const),
-      revision: first.baseRevision,
+      revision: operation.baseRevision,
       replayed: false,
       warnings: [],
       queued: true,
@@ -3446,6 +3348,7 @@ export function createOfflineApi(
                 return;
               await cacheFile(database, vault, entry.path, file);
             },
+            entry.path,
           );
         }
         await fetchAndCacheCoherently(
@@ -3500,29 +3403,7 @@ export function createOfflineApi(
       const drafts = new Map(
         (await database.getAll("drafts")).map((draft) => [draft.path, draft]),
       );
-      const pending = new Map(
-        (await database.getAll("pendingOperations"))
-          .filter(
-            (operation): operation is LocalPendingOperationRecord =>
-              !operation.upload?.request && !operation.serverRequest,
-          )
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .flatMap((operation) =>
-            (
-              operation.upload?.files?.map((file) => file.path) ?? [
-                operation.path,
-              ]
-            ).map((path) => [path, operation] as const),
-          ),
-      );
-      const conflicts = new Map(
-        (await database.getAll("conflicts"))
-          .filter(
-            (conflict) => !conflict.upload?.request && !conflict.serverRequest,
-          )
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .map((conflict) => [conflict.path, conflict]),
-      );
+      const view = await readLocalView();
       const replica = new Map(
         (await database.getAll("replica"))
           .filter((entry) => entry.entryType === "file")
@@ -3532,40 +3413,31 @@ export function createOfflineApi(
       for (const path of new Set([
         ...replica.keys(),
         ...drafts.keys(),
-        ...pending.keys(),
-        ...conflicts.keys(),
+        ...view.paths,
       ])) {
         if (!matchesSearchPath(path, selectedPath)) continue;
-        const entry = replica.get(path);
-        const draft = drafts.get(path);
-        const operation = pending.get(path);
-        const conflict = conflicts.get(path);
-        const upload =
-          operation?.upload?.files?.find((file) => file.path === path) ??
-          operation?.upload;
-        if (localOnly && !draft && !operation && !conflict) continue;
-        const useDraft =
-          draft && (!operation || draft.updatedAt >= operation.createdAt);
-        const uploadText =
-          !useDraft && upload?.textFormat
-            ? await readByteSnapshot(database, upload.content)
-            : undefined;
-        let content = useDraft
-          ? draft.content
-          : operation?.upload
-            ? upload?.textFormat && uploadText
-              ? new TextDecoder(upload.textFormat.encoding).decode(uploadText)
-              : undefined
-            : (operation?.resolvedContent ??
-              operation?.content ??
-              conflict?.localValue);
+        const { draft, write, upload, hasConflict, original, text } = view.at(
+          path,
+          drafts.get(path),
+        );
+        const entry = original?.replica ?? replica.get(path);
+        if (localOnly && !draft && !write && !hasConflict && !original)
+          continue;
+        let content = text;
+        if (content === undefined && upload?.textFormat) {
+          const raw = await readByteSnapshot(database, upload.content);
+          if (raw)
+            content = new TextDecoder(upload.textFormat.encoding).decode(raw);
+        }
         if (
           content === undefined &&
           entry &&
           !entry.onlineOnly &&
           (entry.kind === "text" || entry.kind === "html")
         ) {
-          const moved = await offlineMoves.readFile(path);
+          const moved = original
+            ? await offlineMoves.readFile(path, original)
+            : undefined;
           if (moved?.kind === "text") content = moved.content;
           else {
             const cached = await vault.read(path);
@@ -3576,11 +3448,11 @@ export function createOfflineApi(
           path,
           content,
           updatedAt: entry?.updatedAt,
-          ...(conflict
+          ...(hasConflict
             ? { local: "conflict" as const }
             : draft
               ? { local: "draft" as const }
-              : operation
+              : write
                 ? { local: "pending" as const }
                 : {}),
         });
@@ -4146,26 +4018,29 @@ export function createOfflineApi(
     uploadFiles: uploadFiles
       ? async (request) => {
           await reconcileMutationIntents();
-          if (typeof navigator !== "undefined" && navigator.onLine === false) {
-            const occupied = new Set(
-              (await database.getAll("replica")).map((entry) =>
-                entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
-              ),
-            );
-            const files = await Promise.all(
-              request.files.map(async (file) => ({
-                path: availableFilePath(
-                  request.parentPath
-                    ? `${request.parentPath}/${file.name}`
-                    : file.name,
-                  occupied,
+          const offline =
+            typeof navigator !== "undefined" && navigator.onLine === false;
+          const occupied = offline
+            ? new Set(
+                (await database.getAll("replica")).map((entry) =>
+                  entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
                 ),
-                content: new Uint8Array(await file.arrayBuffer()),
-                mediaType: mediaTypeForPath(file.name, file.type),
-              })),
-            );
-            const first = files[0];
-            if (!first) throw new Error("upload_requires_files");
+              )
+            : undefined;
+          const contents = await readUploadBytes(request.files);
+          const files = request.files.map((file, index) => {
+            const path = request.parentPath
+              ? `${request.parentPath}/${file.name}`
+              : file.name;
+            return {
+              path: occupied ? availableFilePath(path, occupied) : path,
+              content: contents[index],
+              mediaType: mediaTypeForPath(file.name, file.type),
+            };
+          });
+          const first = files[0];
+          if (!first) throw new Error("upload_requires_files");
+          if (offline)
             return queueOfflineCreation(
               { ...request, path: first.path },
               false,
@@ -4177,18 +4052,6 @@ export function createOfflineApi(
                 files,
               },
             );
-          }
-          const files = await Promise.all(
-            request.files.map(async (file) => ({
-              path: request.parentPath
-                ? `${request.parentPath}/${file.name}`
-                : file.name,
-              content: new Uint8Array(await file.arrayBuffer()),
-              mediaType: mediaTypeForPath(file.name, file.type),
-            })),
-          );
-          const first = files[0];
-          if (!first) throw new Error("upload_requires_files");
           return sendCanonicalOperation({
             operationId: request.operationId,
             path: first.path,
@@ -4507,8 +4370,6 @@ export function createOfflineApi(
         readDurableEditingFile(path),
       );
       if (durable) return durable;
-      const moved = await offlineMoves.readFile(path);
-      if (moved) return moved;
       const cached = await mutationGate.runExclusive(() =>
         readCachedFile(path).catch(() => undefined),
       );
@@ -4527,6 +4388,7 @@ export function createOfflineApi(
               latest = await readDurableEditingFile(path);
               if (!latest) await cacheFile(database, vault, path, file);
             },
+            path,
           );
           if (cached && !latest && file.revision !== cached.revision)
             onCacheUpdated?.();
@@ -4543,88 +4405,100 @@ export function createOfflineApi(
       void reading.catch(() => undefined);
       return cached;
     },
+    readServerFile: (path) =>
+      fetchAndCacheCoherently(
+        database,
+        mutationGate,
+        () => remote.readFile(path),
+        async (file) => {
+          if (!(await protectedReplicaPaths(database)).has(path))
+            await cacheFile(database, vault, path, file);
+        },
+        path,
+      ),
+    retireDraft: async (path, draftId, expected) => {
+      await queue.flush();
+      return mutationGate.runExclusive(async () => {
+        const draft = await database.get("drafts", path);
+        if (draft?.draftId !== draftId) {
+          if (typeof expected !== "string")
+            throw new Error("conflict_selection_changed");
+          return;
+        }
+        if (typeof expected !== "string") {
+          await cacheFile(database, vault, path, expected, draftId);
+          await database.delete("drafts", path);
+          return;
+        }
+        const view = (await readLocalView()).at(path);
+        const prior = draft.precedingOperationId;
+        if (
+          !view.write &&
+          (
+            await protectedReplicaPaths(database, { draft: { path, draftId } })
+          ).has(path)
+        )
+          throw new Error("draft_save_unconfirmed");
+        if (
+          view.hasConflict ||
+          view.write === "unknown" ||
+          view.original ||
+          (view.write && !view.pending)
+        )
+          throw new Error("conflict_selection_changed");
+        const file =
+          view.pending && !view.pending.upload && view.text !== undefined
+            ? {
+                kind: "text" as const,
+                content: view.text,
+                revision: view.pending.baseRevision,
+              }
+            : view.pending
+              ? await readDurableEditingFile(path, false, view)
+              : await readReplicaFile(path);
+        if (
+          view.pending &&
+          prior !== view.pending.operationId &&
+          draft.baseRevision !==
+            `local-create:${view.pending.operationId}:${encodeURIComponent(path)}`
+        )
+          throw new Error("conflict_selection_changed");
+        if (file?.kind !== "text" || file.content === undefined)
+          throw new Error("offline_file_unavailable");
+        const matches = file.content === expected;
+        if (matches) await database.delete("drafts", path);
+        return {
+          content: file.content,
+          revision: matches
+            ? file.revision
+            : (view.pending?.baseRevision ??
+              draft.baseRevision ??
+              file.revision),
+          ...(view.pending &&
+          draft.precedingOperationId === view.pending.operationId
+            ? { queuedOperationId: view.pending.operationId }
+            : {}),
+        };
+      });
+    },
     readFile: async (path) => {
-      const moved = await offlineMoves.readFile(path);
-      if (moved)
-        return (
-          (await mutationGate.runExclusive(() =>
-            readDurableEditingFile(path, false),
-          )) ?? moved
-        );
-      const conflicts = (await database.getAll("conflicts")).filter(
-        (conflict) => !conflict.upload?.request && !conflict.serverRequest,
+      const durable = await mutationGate.runExclusive(() =>
+        readDurableEditingFile(path, false),
       );
-      if (
-        conflicts.some(
-          (conflict) =>
-            conflict.path === path &&
-            conflict.serverBytes &&
-            !conflict.upload &&
-            !conflict.trash,
-        )
-      )
-        return mutationGate.runExclusive(async () => {
-          const durable = await readDurableEditingFile(path);
-          if (!durable) throw new Error("offline_file_unavailable");
-          return durable;
-        });
-      const linkConflict = conflicts.find(
-        (conflict) =>
-          conflict.path === path &&
-          conflict.trash?.items[0]?.replica.entryType === "symlink",
-      );
-      if (linkConflict) {
-        const replica = linkConflict.trash?.items[0]?.replica;
-        return {
-          kind: "symlink",
-          linkTarget: replica?.linkTarget ?? linkConflict.localValue,
-          revision: linkConflict.baseRevision,
-          size: replica?.size ?? 0,
-          updatedAt: replica?.updatedAt,
-        };
-      }
-      const upload = (await database.getAll("pendingOperations"))
-        .filter(
-          (operation): operation is LocalPendingOperationRecord =>
-            !operation.upload?.request && !operation.serverRequest,
-        )
-        .find(
-          (operation) =>
-            operation.upload &&
-            (operation.path === path ||
-              operation.upload.files?.some((file) => file.path === path)),
-        );
-      if (
-        upload?.upload?.textFormat ||
-        upload?.upload?.files?.find((file) => file.path === path)?.textFormat ||
-        upload?.upload?.files?.find((file) => file.path === path)?.entryType ===
-          "symlink"
-      )
-        return mutationGate.runExclusive(async () => {
-          const durable = await readDurableEditingFile(path);
-          if (!durable) throw new Error("offline_file_unavailable");
-          return durable;
-        });
-      if (upload?.upload)
-        return {
-          kind: "binary",
-          revision: upload.baseRevision,
-          size: (
-            upload.upload.files?.find((file) => file.path === path) ??
-            upload.upload
-          ).content.byteLength,
-          mediaType: (
-            upload.upload.files?.find((file) => file.path === path) ??
-            upload.upload
-          ).mediaType,
-        };
+      if (durable) return durable;
       try {
-        return await fetchAndCacheCoherently(
+        let latest: VaultFileResponse | undefined;
+        const file = await fetchAndCacheCoherently(
           database,
           mutationGate,
           () => remote.readFile(path),
-          (file) => cacheFile(database, vault, path, file),
+          async (file) => {
+            latest = await readDurableEditingFile(path, false);
+            if (!latest) await cacheFile(database, vault, path, file);
+          },
+          path,
         );
+        return latest ?? file;
       } catch {
         return mutationGate.runExclusive(() => readCachedFile(path));
       }
@@ -4692,24 +4566,18 @@ export function createOfflineApi(
             : {}),
           confirmationRequired: true,
           precedingOperationId: request.precedingOperationId,
+          submittedDraftId: request.submittedDraftId,
         });
         effectivePath = operation.path;
         effectiveBaseRevision = operation.baseRevision;
-        await database.delete("drafts", operation.path);
         outcome = { status: "pending", operationId: operation.operationId };
-      } else {
-        await database.delete("drafts", request.path);
-        if (outcome.status === "pending") {
-          const pending = await database.get(
-            "pendingOperations",
-            request.operationId,
-          );
-          effectivePath = pending?.path ?? request.path;
-          effectiveBaseRevision = pending?.baseRevision ?? request.baseRevision;
-          if (effectivePath !== request.path) {
-            await database.delete("drafts", effectivePath);
-          }
-        }
+      } else if (outcome.status === "pending") {
+        const pending = await database.get(
+          "pendingOperations",
+          request.operationId,
+        );
+        effectivePath = pending?.path ?? request.path;
+        effectiveBaseRevision = pending?.baseRevision ?? request.baseRevision;
       }
       const synchronization =
         outcome.status === "pending"
@@ -4846,9 +4714,6 @@ export function createOfflineApi(
         savedContent = decoder.decode(persistedContent);
       }
       await engine.retireOperationOutcome(request.operationId);
-      if (saved.path !== request.path) {
-        await database.delete("drafts", saved.path);
-      }
       return operationResult(
         {
           ...request,
@@ -5243,7 +5108,7 @@ export function startAutomaticSync(
           reconnected
             ? (reconnect ??
                 (async () => {
-                  await engine.interruptSynchronization();
+                  await engine.interruptSynchronization("background");
                   await engine.synchronize();
                   await engine.refresh();
                 }))
@@ -5267,7 +5132,7 @@ export function startAutomaticSync(
       reconnected
         ? (reconnect ??
             (async () => {
-              await engine.interruptSynchronization();
+              await engine.interruptSynchronization("background");
               await engine.synchronize();
             }))
         : undefined,
@@ -5428,6 +5293,7 @@ export function SyncProvider({
     let ownedTransport: BrowserSyncTransport | undefined;
     let ownedQueue: DraftQueue | undefined;
     let recoveryController = new AbortController();
+    let synchronizationController = new AbortController();
     let releaseSession: (() => Promise<void>) | undefined;
     let unsubscribe: (() => void) | undefined;
     let detachAutomaticSync: (() => void) | undefined;
@@ -5440,6 +5306,7 @@ export function SyncProvider({
     const close = (): Promise<void> => {
       active = false;
       recoveryController.abort();
+      synchronizationController.abort();
       detachAutomaticSync?.();
       syncControl?.close();
       unsubscribe?.();
@@ -5572,7 +5439,7 @@ export function SyncProvider({
         if (backgroundSync) return backgroundSync;
         setSynchronizing(true);
         const running = (async () => {
-          const signal = recoveryController.signal;
+          const signal = synchronizationController.signal;
           const waitUntilVisible = async () => {
             signal.throwIfAborted();
             if (document.visibilityState === "hidden")
@@ -5658,25 +5525,44 @@ export function SyncProvider({
         return running;
       };
       let resetting: Promise<void> | undefined;
+      const interruptBackgroundSync = () => {
+        if (!resetting) {
+          const previous = backgroundSync;
+          const interrupting = engine.interruptSynchronization("background");
+          synchronizationController.abort();
+          resetting = (async () => {
+            await Promise.all([previous?.catch(() => undefined), interrupting]);
+            if (active) synchronizationController = new AbortController();
+          })().finally(() => {
+            resetting = undefined;
+          });
+        }
+        return resetting;
+      };
+      let manualSync: Promise<void> | undefined;
+      const reconnect = async () => {
+        if (!active) return;
+        if (!manualSync) await interruptBackgroundSync();
+        return manualSync ?? synchronize();
+      };
       const retrySynchronization = async (
         notify = true,
         full = false,
       ): Promise<void> => {
         if (!active) throw new Error("sync_stopped");
         if (notify) syncControl?.postMessage({ type: "retry" });
-        if (!resetting) {
-          const previous = backgroundSync;
-          const interrupting = engine.interruptSynchronization();
-          recoveryController.abort();
-          resetting = (async () => {
-            await Promise.all([previous?.catch(() => undefined), interrupting]);
-            recoveryController = new AbortController();
-          })().finally(() => {
-            resetting = undefined;
-          });
+        recoveryController.abort();
+        recoveryController = new AbortController();
+        const running = Promise.all([
+          engine.interruptRecoveries(),
+          interruptBackgroundSync(),
+        ]).then(() => synchronize(true, true, full));
+        manualSync = running;
+        try {
+          await running;
+        } finally {
+          if (manualSync === running) manualSync = undefined;
         }
-        await resetting;
-        return synchronize(true, true, full);
       };
       const refreshResults = () => {
         if (!active || document.visibilityState === "hidden") return;
@@ -5705,7 +5591,7 @@ export function SyncProvider({
         engine,
         () => navigator.onLine,
         window,
-        () => retrySynchronization(false),
+        reconnect,
         refreshResults,
         async (signal) =>
           (
@@ -5806,15 +5692,7 @@ export function SyncProvider({
           const claim = await staleClaim(claimId, kind);
           const upload =
             claim.kind === "pending" ? claim.payload.upload : undefined;
-          // Reapplying or copying sends the claim's text; Trash, folders and
-          // copies have none, and an upload's bytes go only to a new path.
-          if (
-            claim.kind === "pending" &&
-            (claim.payload.trash ||
-              claim.payload.createDirectory ||
-              upload?.copy ||
-              (upload && mode !== "copy"))
-          )
+          if (!staleRecoveryActions(claim).includes(mode))
             throw new Error("stale_recovery_target_not_text");
           const content = claim.payload.content;
           const operationId = await staleRecoveryOperationId(
@@ -5886,7 +5764,15 @@ export function SyncProvider({
               await mutationGate.runExclusive(() =>
                 advanceMutationEpoch(database),
               );
-              const file = await offlineApi.readFile(created.path);
+              const file = await readServerFile(offlineApi, created.path).catch(
+                (error: unknown) => {
+                  if (error instanceof NetworkError)
+                    throw new Error("offline_file_unavailable", {
+                      cause: error,
+                    });
+                  throw error;
+                },
+              );
               if (file.kind !== "text" || file.content === undefined) {
                 throw new Error("stale_recovery_target_not_text");
               }

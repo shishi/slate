@@ -1,3 +1,5 @@
+import { localFileView } from "../src/storage/local-file-view";
+
 function idbResult(request) {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
@@ -49,75 +51,36 @@ async function cachedVaultContent(path, request) {
         )
       )?.bytes;
     };
-    replica = await idbResult(transaction.objectStore("replica").get(path));
-    const moves = await idbResult(
-      transaction.objectStore("moveIntents").getAll(),
-    );
-    const original = moves
-      .filter((intent) => intent.offline && !intent.offline.applied)
-      .flatMap((intent) => intent.offline.entries)
-      .find((entry) => entry.replica.path === path);
-    if (original) {
-      replica = original.replica;
-      bytes = await storedBytes(original.content);
-      normalizedText = replica.kind === "text" || replica.kind === "html";
-    }
-    if (!bytes && replica?.uploadOperationId) {
-      const [pending, conflict] = await Promise.all([
-        idbResult(
-          transaction
-            .objectStore("pendingOperations")
-            .get(replica.uploadOperationId),
-        ),
-        idbResult(
-          transaction.objectStore("conflicts").get(replica.uploadOperationId),
-        ),
-      ]);
-      const upload = pending?.upload ?? conflict?.upload;
-      bytes = await storedBytes(
-        upload?.files
-          ? upload.files.find((file) => file.path === path)?.content
-          : upload?.content,
-      );
-    }
-    if (replica?.kind === "text" || replica?.kind === "html") {
-      const [draft, operations, conflicts] = await Promise.all([
-        idbResult(transaction.objectStore("drafts").get(path)),
+    const [storedReplica, moves, operations, conflicts, draft] =
+      await Promise.all([
+        idbResult(transaction.objectStore("replica").get(path)),
+        idbResult(transaction.objectStore("moveIntents").getAll()),
         idbResult(transaction.objectStore("pendingOperations").getAll()),
         idbResult(transaction.objectStore("conflicts").getAll()),
+        idbResult(transaction.objectStore("drafts").get(path)),
       ]);
-      const pending = operations
-        .filter(
-          (operation) =>
-            !operation.serverRequest &&
-            !operation.upload?.request &&
-            !operation.trash &&
-            (operation.path === path ||
-              operation.upload?.files?.some((file) => file.path === path)),
-        )
-        .sort((left, right) => right.createdAt - left.createdAt)[0];
-      const conflict = conflicts
-        .filter(
-          (entry) =>
-            entry.path === path &&
-            !entry.serverRequest &&
-            !entry.upload &&
-            !entry.trash &&
-            !entry.localBytes,
-        )
-        .sort((left, right) => right.createdAt - left.createdAt)[0];
-      const content =
-        draft && (!pending || draft.updatedAt >= pending.createdAt)
-          ? draft.content
-          : pending && !pending.upload
-            ? (pending.resolvedContent ?? pending.content)
-            : !pending
-              ? conflict?.localValue
-              : undefined;
-      if (content !== undefined) {
-        bytes = new TextEncoder().encode(content);
-        normalizedText = true;
-      }
+    const view = localFileView(operations, moves, conflicts).at(path, draft);
+    const original = view.original;
+    replica = original?.replica ?? storedReplica;
+    const editable = replica?.kind === "text" || replica?.kind === "html";
+    if (editable && view.text !== undefined) {
+      bytes = new TextEncoder().encode(view.text);
+      normalizedText = true;
+    } else if (original) {
+      bytes = await storedBytes(original.content);
+      normalizedText = editable;
+    } else {
+      const recovery =
+        !view.write && replica?.uploadOperationId
+          ? conflicts.find(
+              (item) => item.operationId === replica.uploadOperationId,
+            )?.upload
+          : undefined;
+      const upload =
+        view.upload ??
+        recovery?.files?.find((file) => file.path === path) ??
+        recovery;
+      if (upload) bytes = await storedBytes(upload.content);
     }
   } finally {
     database.close();

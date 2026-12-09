@@ -25,17 +25,18 @@ import type {
   TimestampRepairRequest,
   TrashEntryRequest,
 } from "../api/generated";
+import { sha256Digest } from "../ui/browser-crypto";
 import {
   type ByteSnapshotId,
+  ByteSnapshotMissingError,
   type ByteSnapshotRecord,
   type ByteSnapshotRef,
+  isByteSnapshotRef,
   mapConflictBytes,
   mapMoveIntentBytes,
   mapOperationBytes,
   mapPendingBytes,
-  newByteSnapshotId,
 } from "./byte-snapshots";
-import { equalBytes } from "./bytes";
 import type { PositionedDeviceWrite } from "./device-write-order";
 import type { DraftSnapshot } from "./draft-queue";
 
@@ -279,6 +280,9 @@ export type DraftMutationClaim = {
 };
 
 export type PendingMutationClaim = {
+  submittedDraft?:
+    | { draftId: string }
+    | Pick<DraftSnapshot, "revision" | "updatedAt">;
   claimId: string;
   kind: "pending";
   requestedPath: string;
@@ -481,7 +485,7 @@ export class DatabaseMigrationRequiredError extends Error {
   }
 }
 
-const DATABASE_VERSION = 7;
+const DATABASE_VERSION = 8;
 const EMBEDDED_BYTES_PENDING = "embeddedBytesPending";
 const DATABASE_OPEN_START_TIMEOUT_MS = 2_000;
 // Rejected open promises can still leave uncancellable requests in IndexedDB's queue.
@@ -494,26 +498,6 @@ type UpgradeTransaction = IDBPTransaction<
 >;
 
 type StoredBytes = Uint8Array | ByteSnapshotRef;
-
-/**
- * FNV-1a over little-endian 32-bit words, with an xor-shift so high bits reach
- * low ones. Synchronous, so a cursor's transaction stays open while each of its
- * values is hashed.
- */
-function bytesHash(bytes: Uint8Array): number {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const mix = (hash: number, value: number) => {
-    const mixed = Math.imul(hash ^ value, 0x01000193);
-    return mixed ^ (mixed >>> 15);
-  };
-  let hash = 0x811c9dc5;
-  let index = 0;
-  for (; index + 4 <= bytes.byteLength; index += 4)
-    hash = mix(hash, view.getUint32(index, true));
-  for (; index < bytes.byteLength; index += 1)
-    hash = mix(hash, view.getUint8(index));
-  return hash >>> 0;
-}
 
 /** A readwrite transaction that reaches the disk before it completes, where the browser can promise that. */
 function durableTransaction<Store extends StoreNames<SlateDatabaseSchema>>(
@@ -531,7 +515,7 @@ function durableTransaction<Store extends StoreNames<SlateDatabaseSchema>>(
  * Moves byte arrays that earlier versions embedded in records into `byteSnapshots`.
  * Equal bytes get one snapshot, so records that earlier compared equal by content
  * (a claim and the pending operation it became) still compare equal by reference.
- * Only snapshots with the same length and hash are read back to compare bytes.
+ * Version 7 UUID snapshots stay readable until all of their owners have moved.
  *
  * Each transaction stores one byte sequence. A browser keeps every large value of
  * a transaction in memory until it commits, and Chromium refuses more than 500 MiB
@@ -543,18 +527,10 @@ async function moveEmbeddedBytes(
   database: SlateDatabase,
   signal?: AbortSignal,
 ): Promise<void> {
-  const idsByContent = new Map<string, ByteSnapshotId[]>();
-  const contentKey = (bytes: Uint8Array) =>
-    `${bytes.byteLength}:${bytesHash(bytes)}`;
-  // Snapshots an interrupted run stored, so that it finds their bytes again.
-  for (
-    let cursor = await database.transaction("byteSnapshots").store.openCursor();
-    cursor;
-    cursor = await cursor.continue()
-  ) {
-    const key = contentKey(cursor.value.bytes);
-    idsByContent.set(key, [...(idsByContent.get(key) ?? []), cursor.value.id]);
-  }
+  const legacyIds = (await database.getAllKeys("byteSnapshots")).filter(
+    (id) => !/^[0-9a-f]{64}$/.test(id),
+  );
+  const convertedIds = new Map<ByteSnapshotId, ByteSnapshotRef>();
   const write = async (
     store: StoreNames<SlateDatabaseSchema>,
     method: "add" | "put",
@@ -566,36 +542,46 @@ async function moveEmbeddedBytes(
     await transaction.store[method](value as never);
     await transaction.done;
   };
-  const snapshotFor = async (bytes: Uint8Array): Promise<ByteSnapshotRef> => {
-    const key = contentKey(bytes);
-    const candidates = idsByContent.get(key) ?? [];
-    for (const byteSnapshotId of candidates) {
-      const candidate = await database.get("byteSnapshots", byteSnapshotId);
-      if (candidate && equalBytes(candidate.bytes, bytes))
-        return { byteSnapshotId, byteLength: bytes.byteLength };
-    }
-    const byteSnapshotId = newByteSnapshotId();
-    const snapshot: ByteSnapshotRecord = { id: byteSnapshotId, bytes };
-    await write("byteSnapshots", "add", snapshot);
-    idsByContent.set(key, [...candidates, byteSnapshotId]);
-    return { byteSnapshotId, byteLength: bytes.byteLength };
+  const snapshotFor = async (value: StoredBytes): Promise<ByteSnapshotRef> => {
+    let bytes: Uint8Array;
+    if (isByteSnapshotRef(value)) {
+      if (/^[0-9a-f]{64}$/.test(value.byteSnapshotId)) return value;
+      const converted = convertedIds.get(value.byteSnapshotId);
+      if (converted) return converted;
+      const snapshot = await database.get(
+        "byteSnapshots",
+        value.byteSnapshotId,
+      );
+      if (!snapshot) throw new ByteSnapshotMissingError();
+      bytes = snapshot.bytes;
+    } else bytes = value;
+    const byteSnapshotId = (await sha256Digest(bytes)) as ByteSnapshotId;
+    if ((await database.getKey("byteSnapshots", byteSnapshotId)) === undefined)
+      await write("byteSnapshots", "add", {
+        id: byteSnapshotId,
+        bytes,
+      } satisfies ByteSnapshotRecord);
+    const ref = { byteSnapshotId, byteLength: bytes.byteLength };
+    if (isByteSnapshotRef(value)) convertedIds.set(value.byteSnapshotId, ref);
+    return ref;
   };
   const referenceInline = async <Row>(
     row: Row,
     mapBytes: (row: Row, map: (bytes: StoredBytes) => StoredBytes) => unknown,
   ): Promise<unknown> => {
-    const inline: Uint8Array[] = [];
-    mapBytes(row, (bytes) => {
-      if (ArrayBuffer.isView(bytes)) inline.push(bytes);
-      return bytes;
+    const inputs = new Set<StoredBytes>();
+    mapBytes(row, (value) => {
+      if (
+        !isByteSnapshotRef(value) ||
+        !/^[0-9a-f]{64}$/.test(value.byteSnapshotId)
+      )
+        inputs.add(value);
+      return value;
     });
-    if (inline.length === 0) return undefined;
-    const refs = new Map<Uint8Array, ByteSnapshotRef>();
-    for (const bytes of inline)
-      if (!refs.has(bytes)) refs.set(bytes, await snapshotFor(bytes));
-    return mapBytes(row, (bytes) =>
-      ArrayBuffer.isView(bytes) ? (refs.get(bytes) ?? bytes) : bytes,
-    );
+    if (!inputs.size) return undefined;
+    const refs = new Map<StoredBytes, ByteSnapshotRef>();
+    for (const value of inputs) refs.set(value, await snapshotFor(value));
+    return mapBytes(row, (value) => refs.get(value) ?? value);
   };
   const rewrite = async (
     store: Exclude<StoreNames<SlateDatabaseSchema>, "byteSnapshots">,
@@ -665,6 +651,10 @@ async function moveEmbeddedBytes(
     },
     IDBKeyRange.bound("syncOperationOutcome:", "syncOperationOutcome:\uffff"),
   );
+  signal?.throwIfAborted();
+  const gc = durableTransaction(database, "byteSnapshots");
+  await Promise.all(legacyIds.map((id) => gc.store.delete(id)));
+  await gc.done;
 }
 
 function openSlateDatabaseVersion(
@@ -748,7 +738,8 @@ function openSlateDatabaseVersion(
             .objectStore("pendingOperations")
             .createIndex("trashActor", "trash.actor", { unique: false });
         }
-        database.createObjectStore("byteSnapshots", { keyPath: "id" });
+        if (oldVersion < 7)
+          database.createObjectStore("byteSnapshots", { keyPath: "id" });
       } catch (error) {
         upgradeFailure = error;
         transaction.abort();

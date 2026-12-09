@@ -26,6 +26,7 @@
     "../../shared/directory-content.ts",
     "../../shared/property-types.ts",
     "vite.config.ts",
+    "build-vault-content.ts",
     "../../shared/frontmatter.ts",
     "../../shared/text-codec.ts",
     "../../shared/text-merge.ts",

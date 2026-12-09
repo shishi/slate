@@ -12978,3 +12978,350 @@ test.each([false, true])(
     }
   },
 );
+
+test("a remote file read cannot replace a save confirmed while it was in flight", async () => {
+  database = await openSlateDatabase(databaseName);
+  const vault = new MemoryVault();
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let version = "original";
+  const remote = {
+    readFile: async () => {
+      const content = version;
+      started.resolve();
+      await resume.promise;
+      return {
+        kind: "text",
+        content,
+        revision: content,
+        size: content.length,
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      };
+    },
+    saveText: async (request: Parameters<BrowserApi["saveText"]>[0]) => {
+      version = request.content;
+      return {
+        operationId: request.operationId,
+        kind: "save",
+        path: request.path,
+        replayed: false,
+        warnings: [],
+        content: version,
+        revision: version,
+      };
+    },
+  } as unknown as BrowserApi;
+  const engine = new SyncEngine({
+    database,
+    vault,
+    transport: new BrowserSyncTransport(remote),
+  });
+  const api = createOfflineApi(
+    remote,
+    database,
+    vault,
+    engine,
+    new DraftQueue({ database }),
+  );
+  const reading = api.readFile("note.md");
+  await started.promise;
+  try {
+    await api.saveText({
+      actor: "user",
+      client: "slate-web",
+      operationId: "save",
+      path: "note.md",
+      baseRevision: "original",
+      content: "confirmed",
+    });
+  } finally {
+    resume.resolve();
+  }
+  expect((await reading).content).toBe("confirmed");
+  expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
+    "confirmed",
+  );
+});
+
+test.each(["later draft", "saved text"])(
+  "replaying an earlier save keeps the subsequent draft %s",
+  async (content) => {
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const path = "note.md";
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: {
+        listEntries: async () => [],
+        readEntry: async () => "",
+        save: async () => ({ status: "saved", revision: "saved" }),
+      },
+    });
+    const queue = new DraftQueue({ database });
+    const api = createOfflineApi(
+      {} as BrowserApi,
+      database,
+      vault,
+      engine,
+      queue,
+    );
+    const request = {
+      actor: "user",
+      client: "slate-web",
+      operationId: "saved",
+      path,
+      baseRevision: "original",
+      content: "saved text",
+    };
+    await engine.enqueue({ ...request, confirmationRequired: true });
+    await engine.synchronize();
+    const draft = {
+      path,
+      revision: 2,
+      baseRevision: "original",
+      updatedAt: Date.now(),
+      content,
+    };
+    await queue.enqueue(draft);
+    await expect(api.saveText(request)).resolves.toMatchObject({
+      content: "saved text",
+    });
+    expect(await database.get("drafts", path)).toEqual(draft);
+  },
+);
+
+test("a save consumes only the draft that existed when its operation was registered", async () => {
+  database = await openSlateDatabase(databaseName);
+  const path = "note.md";
+  const vault = new MemoryVault();
+  const queue = new DraftQueue({ database });
+  const checked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const engine = new SyncEngine({
+    database,
+    vault,
+    mutationGate: {
+      runExclusive: async (work) => {
+        checked.resolve();
+        await release.promise;
+        return work();
+      },
+    },
+    transport: {
+      listEntries: async () => [],
+      readEntry: async () => "",
+      save: async () => ({ status: "saved", revision: "next" }),
+    },
+  });
+  const api = createOfflineApi(
+    {} as BrowserApi,
+    database,
+    vault,
+    engine,
+    queue,
+  );
+  const first = {
+    path,
+    revision: 1,
+    updatedAt: 1,
+    baseRevision: "base",
+    content: "same text",
+  };
+  await queue.enqueue(first);
+  const saving = api.saveText({
+    actor: "user",
+    client: "slate-web",
+    operationId: "first",
+    path,
+    baseRevision: "base",
+    content: "same text",
+  });
+  const later = { ...first, revision: 2, updatedAt: 2 };
+  try {
+    await checked.promise;
+    await queue.enqueue(later);
+  } finally {
+    release.resolve();
+  }
+  await saving;
+  expect(await database.get("drafts", path)).toEqual(later);
+});
+
+test.each([false, true])(
+  "recovers a submitted edit without consuming later typing (new draft: %s)",
+  async (later) => {
+    database = await openSlateDatabase(databaseName);
+    const path = "note.txt";
+    const queue = new DraftQueue({ database });
+    const draft = {
+      path,
+      revision: 1,
+      updatedAt: 1,
+      baseRevision: "r1",
+      content: "typed",
+      draftId: "submitted",
+    };
+    await queue.enqueue(draft);
+    const vault = new MemoryVault();
+    const options = {
+      database,
+      vault,
+      transport: {
+        listEntries: async () => [],
+        readEntry: async () => "",
+        save: async () => ({ status: "saved" as const, revision: "r3" }),
+      },
+    };
+    const closed = new SyncEngine({
+      ...options,
+      mutationGate: {
+        runExclusive: async () => {
+          throw new Error("closed after registration");
+        },
+      },
+    });
+    const request = {
+      operationId: "save",
+      path,
+      baseRevision: "r2",
+      content: "rebased typed",
+      submittedDraftId: "submitted",
+    };
+    await expect(closed.enqueue(request)).rejects.toThrow(
+      "closed after registration",
+    );
+    const next = { ...draft, draftId: "next" };
+    if (later) await queue.enqueue(next);
+    const recovered = new SyncEngine(options);
+    await recovered.initializeLocal();
+    expect(await database.get("drafts", path)).toEqual(
+      later ? next : undefined,
+    );
+    expect(await database.get("pendingOperations", "save")).toMatchObject({
+      baseRevision: "r2",
+      content: "rebased typed",
+    });
+  },
+);
+
+test("settling a submitted 20 MiB document does not reread its cached body", async () => {
+  database = await openSlateDatabase(databaseName);
+  const path = "large.txt";
+  const content = "x".repeat(20 * 1024 * 1024);
+  const vault = new MemoryVault();
+  const queue = new DraftQueue({ database });
+  const engine = new SyncEngine({
+    database,
+    vault,
+    transport: {
+      listEntries: async () => [],
+      readEntry: async () => "",
+      save: async () => ({ status: "saved", revision: "confirmed" }),
+    },
+  });
+  const api = createOfflineApi(
+    {} as BrowserApi,
+    database,
+    vault,
+    engine,
+    queue,
+  );
+  await queue.enqueue({
+    path,
+    revision: 1,
+    updatedAt: 1,
+    content,
+    draftId: "submitted",
+    baseRevision: "r1",
+  });
+  await engine.enqueue({
+    operationId: "text-save",
+    path,
+    baseRevision: "r1",
+    content,
+    submittedDraftId: "submitted",
+  });
+  await engine.synchronize();
+  expect(await database.get("drafts", path)).toBeUndefined();
+  const read = vi.spyOn(vault, "read");
+  await api.retireDraft?.(path, "submitted", content);
+  expect(read).not.toHaveBeenCalled();
+});
+
+test.each([false, true])(
+  "restarts an edit based on a save confirmed after the edit (interrupted draft write: %s)",
+  async (interrupted) => {
+    database = await openSlateDatabase(databaseName);
+    const db = database;
+    const path = "draft.txt";
+    const vault = new MemoryVault();
+    const save = vi.fn<BrowserApi["saveText"]>(async (request) => {
+      if (request.operationId === "before")
+        return {
+          operationId: "before",
+          kind: "save",
+          path,
+          replayed: false,
+          warnings: [],
+          revision: "r2",
+          content: "header\na\nb\n",
+          merged: true,
+        };
+      if (request.baseRevision !== "r2")
+        throw new ApiError(409, "revision_conflict");
+      return {
+        operationId: request.operationId,
+        kind: "save",
+        path,
+        replayed: false,
+        warnings: [],
+        revision: "r3",
+        content: request.content,
+      };
+    });
+    const remote = { ...browserApi, saveText: save };
+    const options = {
+      database: db,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    };
+    const engine = new SyncEngine(options);
+    await engine.enqueue({
+      operationId: "before",
+      path,
+      content: "a\nb\n",
+      baseRevision: "r1",
+    });
+    const draft = {
+      path,
+      revision: 7,
+      updatedAt: 77,
+      content: "a\nafter\n",
+      baseRevision: "r1",
+      draftId: "after",
+      precedingOperationId: "before",
+    };
+    if (interrupted) await registerDraftMutationClaim(db, draft);
+    else await new DraftQueue({ database: db }).enqueue(draft);
+    await engine.synchronize();
+    const restarted = new SyncEngine(options);
+    await restarted.initializeLocal();
+    await restarted.synchronize();
+    expect(
+      save.mock.calls.map(([request]) => [
+        request.baseRevision,
+        request.content,
+      ]),
+    ).toEqual([
+      ["r1", "a\nb\n"],
+      ["r2", "header\na\nafter\n"],
+    ]);
+    expect(new TextDecoder().decode(await vault.read(path))).toBe(
+      "header\na\nafter\n",
+    );
+    expect(await db.count("conflicts")).toBe(0);
+  },
+);

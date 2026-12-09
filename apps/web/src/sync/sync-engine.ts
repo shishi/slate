@@ -14,7 +14,7 @@ import {
   encodeEditableText,
   type TextFormat,
 } from "../../../../shared/text-codec";
-import { mergeText } from "../../../../shared/text-merge";
+import { editAfterSave, mergeText } from "../../../../shared/text-merge";
 import { ApiError, NetworkError } from "../api/client";
 import type { OperationResult } from "../api/generated";
 import { DOCUMENT_EDIT_LOCK_PREFIX } from "../features/workspace/document-ownership";
@@ -44,7 +44,6 @@ import {
   putPendingOperation,
   readByteSnapshot,
   readByteSnapshots,
-  storeConflict,
   uploadDeviceBytes,
   writeAtomically,
 } from "../storage/byte-snapshots";
@@ -56,6 +55,7 @@ import type {
   MoveIntentRecord,
   MutationClaim,
   OfflineUploadConfirmation,
+  PendingMutationClaim,
   PendingOperationRecord,
   PendingUpload,
   QueuedDeviceWrite,
@@ -65,10 +65,14 @@ import type {
   SyncOperationReceipt,
 } from "../storage/database";
 import {
+  advanceDeviceWriteOrder,
+  indexDeviceWrites,
+  type LastDeviceWrite,
   lastDeviceWrite,
   nextDeviceWriteOrder,
-  queuedWritesAt,
+  orderByLocalBase,
 } from "../storage/device-write-order";
+import type { DraftSnapshot } from "../storage/draft-queue";
 import type { LocalVault } from "../storage/local-vault";
 import {
   operationId as newOperationId,
@@ -103,20 +107,12 @@ export type RemoteEntry = {
 export type SyncOperation = PendingOperationRecord;
 type LocalEnqueueOperation = Omit<
   LocalPendingOperationRecord<Uint8Array>,
-  "operationId" | "createdAt" | "trash" | "upload"
+  "operationId" | "createdAt"
 > & {
   operationId?: string;
   createdAt?: number;
   precedingOperationId?: string;
-  /** A file still as its preceding upload stored it passes that upload's reference instead of its bytes. */
-  trash?: LocalPendingOperationRecord<Uint8Array | ByteSnapshotRef>["trash"];
-  /**
-   * An upload the server carries out passes its bytes. One the device sends
-   * may pass a reference for a file still as its preceding upload stored it.
-   */
-  upload?:
-    | RequestedUpload
-    | (PendingUpload<Uint8Array | ByteSnapshotRef> & { request?: undefined });
+  submittedDraftId?: string;
 };
 type RequestedUpload = PendingUpload<Uint8Array> & {
   request: NonNullable<PendingUpload["request"]>;
@@ -237,7 +233,10 @@ export interface SyncTransport {
     known?: ReadonlyMap<string, ReplicaRecord>,
   ): Promise<RemoteEntry[]>;
   readEntry(entry: RemoteEntry): Promise<string | Uint8Array>;
-  save(operation: HydratedPendingOperation): Promise<SaveResult>;
+  save(
+    operation: HydratedPendingOperation,
+    signal?: AbortSignal,
+  ): Promise<SaveResult>;
   /** Whether the server answers a request now. A transport without the check is taken to answer. */
   serverAnswers?(): Promise<boolean>;
 }
@@ -464,24 +463,112 @@ export function byCreatedAt(left: SyncOperation, right: SyncOperation): number {
   );
 }
 
-/**
- * The operation a queued Trash of `path` follows: whichever of the queued writes
- * at the path and the offline moves into it changed the device last.
- * `"unknown"` when the records cannot say which that is.
- */
-export function trashDependency(
+export function localWritesInOrder<T extends LocalPendingOperationRecord>(
+  writes: T[],
+): T[] {
+  const sorted = writes.sort(
+    (left, right) =>
+      (left.deviceWriteOrder ?? 0) - (right.deviceWriteOrder ?? 0) ||
+      byCreatedAt(left, right),
+  );
+  const legacyCount = sorted.findIndex(
+    (write) => write.deviceWriteOrder !== undefined,
+  );
+  if (legacyCount === 0 || legacyCount === 1 || sorted.length < 2)
+    return sorted;
+  const split = legacyCount < 0 ? sorted.length : legacyCount;
+  return [...orderByLocalBase(sorted.slice(0, split)), ...sorted.slice(split)];
+}
+
+/** Preserve the queue slots of unrelated requests while sending edits of one file in device order. */
+function pendingInOrder(operations: SyncOperation[]): SyncOperation[] {
+  const ordered = operations.sort(byCreatedAt);
+  const editSlots = new Map<string, number[]>();
+  for (const [index, write] of ordered.entries()) {
+    if (
+      write.serverRequest ||
+      write.upload ||
+      write.trash ||
+      write.createFile ||
+      write.createDirectory
+    )
+      continue;
+    const slots = editSlots.get(write.path);
+    if (slots) slots.push(index);
+    else editSlots.set(write.path, [index]);
+  }
+  for (const slots of editSlots.values()) {
+    if (slots.length < 2) continue;
+    const edits = localWritesInOrder(
+      slots.map((index) => ordered[index] as LocalPendingOperationRecord),
+    );
+    for (const [index, slot] of slots.entries()) ordered[slot] = edits[index];
+  }
+  return ordered;
+}
+
+async function retireSubmittedDraft(
+  store: {
+    get(path: string): Promise<DraftSnapshot | undefined>;
+    delete(path: string): Promise<void>;
+  },
+  claim: PendingMutationClaim,
+) {
+  if (!claim.submittedDraft) return;
+  const draft = await store.get(claim.effectivePath);
+  if (
+    "draftId" in claim.submittedDraft
+      ? draft?.draftId === claim.submittedDraft.draftId
+      : !draft?.draftId &&
+        draft?.revision === claim.submittedDraft.revision &&
+        draft.updatedAt === claim.submittedDraft.updatedAt &&
+        draft.content === claim.payload.content &&
+        (!draft.baseRevision || draft.baseRevision === claim.baseRevision) &&
+        draft.authoredAt === claim.payload.authoredAt &&
+        draft.frontmatterSource === claim.payload.frontmatterSource
+  )
+    await store.delete(claim.effectivePath);
+}
+
+function rebaseFollowingDraft(
+  draft: DraftSnapshot | undefined,
+  saved: LocalPendingOperationRecord,
+  revision: string,
+  canonical: string,
+  contentMerged: boolean,
+) {
+  if (!draft || draft.precedingOperationId !== saved.operationId) return;
+  const { precedingOperationId: _, ...next } = draft;
+  const merged = editAfterSave(
+    saved.content,
+    draft.content,
+    canonical,
+    contentMerged,
+  );
+  return merged === null
+    ? next
+    : { ...next, content: merged, baseRevision: revision };
+}
+
+function restoreContentOwner(
   path: string,
-  operations: readonly PendingOperationRecord[],
-  moveIntents: readonly MoveIntentRecord[],
-): LocalPendingOperationRecord | MoveIntentRecord | "unknown" | undefined {
-  return lastDeviceWrite<LocalPendingOperationRecord | MoveIntentRecord>([
-    ...queuedWritesAt(operations, path),
-    ...moveIntents.filter(
-      (intent) =>
-        intent.offline?.applied &&
-        intent.offline.entries.some((entry) => entry.destinationPath === path),
-    ),
-  ]);
+  candidates: LocalPendingOperationRecord[],
+  latest: LastDeviceWrite,
+) {
+  const trash = candidates.filter((operation) => operation.trash);
+  if (!trash.length || latest === "unknown") return latest;
+  if (
+    trash.length === 1 &&
+    latest &&
+    trash[0]?.trash?.items.some(
+      (item) =>
+        item.path === path && item.pendingOperationId === latest.operationId,
+    )
+  )
+    return trash[0];
+  return lastDeviceWrite<LocalPendingOperationRecord | MoveIntentRecord>(
+    latest ? [...trash, latest] : trash,
+  );
 }
 
 function creationReplica(
@@ -757,6 +844,38 @@ function isSameOperationIdentityWith<Bytes>(
   );
 }
 
+function samePendingVersion(
+  expected: PendingOperationRecord,
+  current: PendingOperationRecord | undefined,
+): boolean {
+  return (
+    current !== undefined &&
+    isSameOperationIdentity(expected, current) &&
+    expected.deviceWriteOrder === current.deviceWriteOrder &&
+    expected.resolvedBaseRevision === current.resolvedBaseRevision &&
+    expected.resolvedContent === current.resolvedContent &&
+    (expected.trash?.items ?? []).every((item, index) => {
+      const other = current.trash?.items[index]?.confirmed;
+      return (
+        item.confirmed?.revision === other?.revision &&
+        item.confirmed?.content.byteSnapshotId === other?.content.byteSnapshotId
+      );
+    })
+  );
+}
+
+type RestorePath = {
+  candidates: LocalPendingOperationRecord[];
+  replicas: Map<LocalPendingOperationRecord, ReplicaRecord>;
+};
+
+type PreparedRestore = {
+  source: PendingOperationRecord;
+  replicas: ReplicaRecord[];
+  writes: Map<string, { content: Uint8Array; missing: boolean }>;
+  unreadable: boolean;
+};
+
 function isConflictForOperation(
   operation: PendingOperationRecord,
   conflict: ConflictRecord,
@@ -771,7 +890,7 @@ function isConflictForOperation(
   );
 }
 
-type DigestBytes<Bytes> = (bytes: Bytes) => Promise<string>;
+type DigestBytes<Bytes> = (bytes: Bytes) => string | Promise<string>;
 
 async function operationIdentityFingerprint<Bytes>(
   operation: PendingOperationRecord<Bytes>,
@@ -888,30 +1007,28 @@ async function isReceiptForOperation<Bytes>(
   operation: PendingOperationRecord<Bytes>,
   digest: DigestBytes<Bytes>,
 ): Promise<boolean> {
+  const pathMatches = operation.serverRequest
+    ? Boolean(receipt.serverRequest)
+    : (receipt.retainedUpload?.path ?? receipt.path) === operation.path;
+  if (
+    receipt.operationId !== operation.operationId ||
+    !pathMatches ||
+    (!receipt.operationFingerprint && !receipt.referenceFingerprint)
+  )
+    return false;
+  const fingerprint = await operationIdentityFingerprint(operation, digest);
   return (
-    receipt.operationId === operation.operationId &&
-    (operation.serverRequest
-      ? Boolean(receipt.serverRequest)
-      : receipt.retainedUpload
-        ? receipt.retainedUpload.path === operation.path
-        : receipt.path === operation.path) &&
-    receipt.operationFingerprint !== undefined &&
-    receipt.operationFingerprint ===
-      (await operationIdentityFingerprint(operation, digest))
+    fingerprint === receipt.operationFingerprint ||
+    fingerprint === receipt.referenceFingerprint
   );
 }
 
-/**
- * Snapshot IDs are never reused for other bytes, so an operation's identity
- * with its snapshots named by ID matches without reading them; another tab
- * may already have collected them after sending the operation.
- */
-function referenceFingerprint(
+const snapshotDigest = (ref: ByteSnapshotRef) => ref.byteSnapshotId;
+
+function storedOperationFingerprint(
   operation: PendingOperationRecord,
-): Promise<string> | undefined {
-  return pendingByteSnapshotRefs(operation).length > 0
-    ? operationIdentityFingerprint(operation, async (ref) => ref.byteSnapshotId)
-    : undefined;
+): Promise<string> {
+  return operationIdentityFingerprint(operation, snapshotDigest);
 }
 
 export class SyncEngine {
@@ -923,7 +1040,10 @@ export class SyncEngine {
   readonly #synchronizationGate: SynchronizationGate;
   readonly #listeners = new Set<(state: SyncState) => void>();
   #moveRecoveryBlocked = false;
-  #offlineMoveReconciler?: (localOnly: boolean) => Promise<void>;
+  #offlineMoveReconciler?: (
+    localOnly: boolean,
+    signal?: AbortSignal,
+  ) => Promise<void>;
   #synchronizing: Promise<void> | null = null;
   #refreshing: Promise<void> | null = null;
   /** Set when a refresh changed rows the views show, until views are told. */
@@ -941,8 +1061,6 @@ export class SyncEngine {
   #serverAnswered: boolean | undefined;
   #editingOperation: LocalPendingOperationRecord | null = null;
   #lastEnqueuedAt = 0;
-  /** Snapshots never change, so a digest stays valid after the snapshot itself is collected. */
-  readonly #snapshotDigests = new Map<ByteSnapshotId, string>();
   #state: SyncState = {
     status: "idle",
     persistentStorage: null,
@@ -1166,34 +1284,6 @@ export class SyncEngine {
     return hydrateConflict(transaction.objectStore("byteSnapshots"), conflict);
   }
 
-  async #snapshotDigest(
-    ref: ByteSnapshotRef,
-    known?: ReadonlyMap<ByteSnapshotId, Uint8Array>,
-  ): Promise<string> {
-    const remembered = this.#snapshotDigests.get(ref.byteSnapshotId);
-    if (remembered) return remembered;
-    const bytes =
-      known?.get(ref.byteSnapshotId) ??
-      (await readByteSnapshot(this.#database, ref));
-    if (!bytes) throw new ByteSnapshotMissingError();
-    const digest = await sha256Digest(bytes);
-    this.#snapshotDigests.set(ref.byteSnapshotId, digest);
-    return digest;
-  }
-
-  #fingerprint(
-    operation: PendingOperationRecord,
-    known?: ReadonlyMap<ByteSnapshotId, Uint8Array>,
-  ): Promise<string> {
-    return operationIdentityFingerprint(operation, (ref) =>
-      this.#snapshotDigest(ref, known),
-    );
-  }
-
-  /**
-   * Reads a stored operation's bytes; undefined when another tab removed it
-   * meanwhile. Throws `ByteSnapshotMissingError` when the row is still there.
-   */
   async #hydrateStored(operation: PendingOperationRecord): Promise<
     | {
         operation: HydratedPendingOperation;
@@ -1207,14 +1297,7 @@ export class SyncEngine {
         operation: mapPendingBytes(operation, hydrateBytes(new Map())),
         bytes: new Map(),
       };
-    if (
-      !(await this.#database.getKey("pendingOperations", operation.operationId))
-    )
-      return undefined;
     try {
-      // A snapshot outlives its row only until collection, so a removed row
-      // shows up here as a missing snapshot. Reading in a transaction of its
-      // own keeps saves from waiting behind a large read.
       const bytes = await readByteSnapshots(
         this.#database.transaction("byteSnapshots", "readonly").store,
         refs,
@@ -1228,7 +1311,7 @@ export class SyncEngine {
       // under a row that is still there is lost data rather than a removal.
       if (
         error instanceof ByteSnapshotMissingError &&
-        !isSameOperationIdentity(
+        !samePendingVersion(
           operation,
           await this.#database.get("pendingOperations", operation.operationId),
         )
@@ -1279,122 +1362,58 @@ export class SyncEngine {
       value: persistentStorage,
     });
 
-    await this.#recoverMutationClaims();
-    await this.#mutationGate.runExclusive(() =>
-      collectUnreferencedByteSnapshotsIn(this.#database),
-    );
+    await this.#mutationGate.runExclusive(async () => {
+      await this.#recoverMutationClaims();
+      await collectUnreferencedByteSnapshotsIn(this.#database);
+    });
 
-    const pending = (await this.#database.getAll("pendingOperations")).sort(
-      byCreatedAt,
-    );
-    const offlineMoves = (await this.#database.getAll("moveIntents")).filter(
-      (intent) => intent.offline,
-    );
-    if (storageFull)
-      this.observeOfflineMove(
-        offlineMoves.find((intent) => !intent.offline?.applied),
-      );
-    const moveDependencyIds = new Set(
-      offlineMoves.flatMap(
-        (intent) =>
-          intent.offline?.dependencies?.map(
-            (dependency) => dependency.operationId,
-          ) ?? [],
-      ),
-    );
-    const moveOwnedPaths = new Set(
-      offlineMoves.flatMap(
-        (intent) =>
-          intent.offline?.entries.map((entry) => entry.replica.path) ?? [],
-      ),
-    );
-    const restoredFiles = new Map<string, Uint8Array>();
-    let unreadable = false;
-    for (const stored of pending) {
-      let operation: HydratedPendingOperation | undefined;
-      try {
-        operation = (await this.#hydrateStored(stored))?.operation;
-      } catch (error) {
-        if (!(error instanceof ByteSnapshotMissingError)) throw error;
-        unreadable = true;
-      }
-      if (!operation) continue;
-      if (operation.trash)
-        for (const item of operation.trash.items)
-          if (!(await this.#database.get("replica", item.path)))
-            await this.#database.put("replica", item.replica);
-      if (operation.createFile || operation.createDirectory || operation.upload)
-        for (const replica of creationReplicas(operation))
-          if (
-            !(
-              moveDependencyIds.has(operation.operationId) &&
-              moveOwnedPaths.has(replica.path)
-            ) &&
-            !(await this.#database.get("replica", replica.path))
-          )
-            await this.#database.put("replica", replica);
-      for (const file of operationContentFiles(operation))
-        if (
-          !(
-            moveDependencyIds.has(operation.operationId) &&
-            moveOwnedPaths.has(file.path)
-          )
-        ) {
-          restoredFiles.delete(file.path);
-          restoredFiles.set(file.path, file.content);
-        }
-    }
-    for (const [path, content] of restoredFiles) {
-      let current: Uint8Array | undefined;
-      try {
-        current = await this.#vault.read(path);
-      } catch {
-        // An unreadable cache still needs the durable pending copy restored.
-      }
-      if (current && equalBytes(current, content)) continue;
-      try {
-        await this.#vault.write(path, content);
-      } catch (error) {
-        if (!isQuotaExceeded(error)) throw error;
-        storageFull = true;
-      }
-    }
-    await this.#mutationGate.runExclusive(() =>
-      this.#retireSettledTrashConflicts(),
-    );
-    const conflicts = await this.#database.getAll("conflicts");
-    const lastTrash = pending.filter((operation) => operation.trash).at(-1);
-    const lastCopy = pending
-      .filter(
-        (operation) => operation.upload?.copy && !operation.upload.started,
-      )
-      .at(-1);
-    this.#update({
-      pendingCopy: lastCopy?.upload?.copy
-        ? {
-            operationId: lastCopy.operationId,
-            paths: lastCopy.upload.copyItems?.map(
-              (item) => item.destinationPath,
-            ) ??
-              lastCopy.upload.files?.map((file) => file.path) ?? [
-                lastCopy.path,
-              ],
-            copy: lastCopy.upload.copy,
-          }
-        : undefined,
-      persistentStorage,
-      pendingCount: pending.length + offlineMoves.length,
-      conflicts,
-      pendingTrash: lastTrash?.trash
-        ? {
-            operationId: lastTrash.operationId,
-            paths: (lastTrash.trash.roots ?? lastTrash.trash.items).map(
-              (item) => item.path,
-            ),
-            batch: lastTrash.trash.batch === true,
-          }
-        : undefined,
-      status: conflicts.length > 0 ? "conflict" : "idle",
+    const restored = await this.#restorePendingFiles();
+    await this.#mutationGate.runExclusive(async () => {
+      await this.#retireSettledTrashConflicts();
+      const [queued, moves, conflicts] = await Promise.all([
+        this.#database.getAll("pendingOperations"),
+        this.#database.getAll("moveIntents"),
+        this.#database.getAll("conflicts"),
+      ]);
+      const pending = pendingInOrder(queued);
+      const offlineMoves = moves.filter((move) => move.offline);
+      if (storageFull)
+        this.observeOfflineMove(
+          offlineMoves.find((move) => !move.offline?.applied),
+        );
+      const lastTrash = pending.filter((operation) => operation.trash).at(-1);
+      const lastCopy = pending
+        .filter(
+          (operation) => operation.upload?.copy && !operation.upload.started,
+        )
+        .at(-1);
+      this.#update({
+        pendingCopy: lastCopy?.upload?.copy
+          ? {
+              operationId: lastCopy.operationId,
+              paths: lastCopy.upload.copyItems?.map(
+                (item) => item.destinationPath,
+              ) ??
+                lastCopy.upload.files?.map((file) => file.path) ?? [
+                  lastCopy.path,
+                ],
+              copy: lastCopy.upload.copy,
+            }
+          : undefined,
+        persistentStorage,
+        pendingCount: pending.length + offlineMoves.length,
+        conflicts,
+        pendingTrash: lastTrash?.trash
+          ? {
+              operationId: lastTrash.operationId,
+              paths: (lastTrash.trash.roots ?? lastTrash.trash.items).map(
+                (item) => item.path,
+              ),
+              batch: lastTrash.trash.batch === true,
+            }
+          : undefined,
+        status: conflicts.length > 0 ? "conflict" : "idle",
+      });
     });
     try {
       await this.#mutationGate.runExclusive(() => this.#recoverDrafts([]));
@@ -1403,8 +1422,152 @@ export class SyncEngine {
       storageFull = true;
     }
     await this.#publishUploadRequests();
-    if (storageFull) this.#update({ status: "quota_error" });
-    else if (unreadable) this.#update({ status: "save_error" });
+    if (storageFull || restored.storageFull)
+      this.#update({ status: "quota_error" });
+    else if (restored.unreadable) this.#update({ status: "save_error" });
+  }
+
+  async #prepareRestore(
+    source: PendingOperationRecord,
+  ): Promise<PreparedRestore> {
+    const result: PreparedRestore = {
+      source,
+      replicas: [],
+      writes: new Map(),
+      unreadable: false,
+    };
+    try {
+      const operation = (await this.#hydrateStored(source))?.operation;
+      if (!operation) return result;
+      if (operation.trash)
+        result.replicas = operation.trash.items.map((item) => item.replica);
+      else if (
+        operation.createFile ||
+        operation.createDirectory ||
+        operation.upload
+      )
+        result.replicas = creationReplicas(operation);
+      for (const file of operationContentFiles(operation)) {
+        const current = await this.#vault
+          .read(file.path)
+          .catch(() => undefined);
+        if (!current || !equalBytes(current, file.content))
+          result.writes.set(file.path, {
+            content: file.content,
+            missing: !current,
+          });
+      }
+    } catch (error) {
+      if (!(error instanceof ByteSnapshotMissingError)) throw error;
+      result.unreadable = true;
+    }
+    return result;
+  }
+
+  async #restorePendingFiles() {
+    const prepared = new Map<string, PreparedRestore>();
+    let missing = await this.#database.getAll("pendingOperations");
+    for (;;) {
+      for (const source of missing)
+        prepared.set(source.operationId, await this.#prepareRestore(source));
+
+      const restored = await this.#mutationGate.runExclusive(async () => {
+        const pending = await this.#database.getAll("pendingOperations");
+        missing = pending.filter(
+          (source) =>
+            !samePendingVersion(
+              source,
+              prepared.get(source.operationId)?.source,
+            ),
+        );
+        if (missing.length) return;
+        const offlineMoves = (
+          await this.#database.getAll("moveIntents")
+        ).filter((intent) => intent.offline);
+        const movedSources = new Map<string, Set<string>>();
+        const destinations = new Map<string, MoveIntentRecord[]>();
+        for (const move of offlineMoves) {
+          const entries = move.offline?.entries ?? [];
+          const sources = new Set(entries.map((entry) => entry.replica.path));
+          for (const dependency of move.offline?.dependencies ?? []) {
+            const moved = movedSources.get(dependency.operationId) ?? new Set();
+            for (const path of dependency.paths)
+              if (sources.has(path)) moved.add(path);
+            movedSources.set(dependency.operationId, moved);
+          }
+          if (move.offline?.applied)
+            for (const entry of entries) {
+              const moves = destinations.get(entry.destinationPath) ?? [];
+              moves.push(move);
+              destinations.set(entry.destinationPath, moves);
+            }
+        }
+
+        let unreadable = false;
+        let storageFull = false;
+        const paths = new Map<string, RestorePath>();
+        for (const source of pending) {
+          const record = prepared.get(source.operationId);
+          if (!record) continue;
+          unreadable ||= record.unreadable;
+          if (source.serverRequest) continue;
+          const replicas = new Map(
+            record.replicas.map((entry) => [entry.path, entry]),
+          );
+          const moved = movedSources.get(source.operationId);
+          for (const path of new Set([
+            ...replicas.keys(),
+            ...operationContentPaths(source),
+          ])) {
+            if (moved?.has(path)) continue;
+            const target: RestorePath = paths.get(path) ?? {
+              candidates: [],
+              replicas: new Map(),
+            };
+            target.candidates.push(source);
+            const replica = replicas.get(path);
+            if (replica) target.replicas.set(source, replica);
+            paths.set(path, target);
+          }
+        }
+        const writes = indexDeviceWrites(pending, offlineMoves);
+        for (const [path, { candidates, replicas }] of paths) {
+          const moves = destinations.get(path) ?? [];
+          const latest =
+            candidates.length === 1 && !moves.length
+              ? candidates[0]
+              : restoreContentOwner(path, candidates, writes.lastAt(path));
+          if (latest === "unknown") {
+            unreadable ||= candidates.some(
+              (candidate) =>
+                prepared.get(candidate.operationId)?.writes.get(path)?.missing,
+            );
+            continue;
+          }
+          if (!latest || "mappings" in latest || !candidates.includes(latest))
+            continue;
+          const replica =
+            replicas.get(latest) ??
+            (replicas.size === 1 && moves.length === 0
+              ? replicas.values().next().value
+              : undefined);
+          if (replica && !(await this.#database.getKey("replica", path)))
+            await this.#database.put("replica", replica);
+          const content = prepared
+            .get(latest.operationId)
+            ?.writes.get(path)?.content;
+          if (!content) continue;
+          try {
+            await this.#vault.write(path, content);
+          } catch (error) {
+            if (!isQuotaExceeded(error)) throw error;
+            storageFull = true;
+          }
+        }
+        return { storageFull, unreadable };
+      });
+      if (restored) return restored;
+    }
   }
 
   /** Earlier versions kept Trash for a file the server had already removed as a conflict, which blocked the device copy forever. */
@@ -1564,6 +1727,20 @@ export class SyncEngine {
     return { replicaVersion: (this.#state.replicaVersion ?? 0) + 1 };
   }
 
+  async enqueuePreparedTrash(
+    prepare: () => Promise<LocalEnqueueOperation & { operationId: string }>,
+  ) {
+    return this.#mutationGate.runExclusive(async () => {
+      const input = await prepare();
+      await this.#enqueue(input, (write) => write());
+      return {
+        operationId: input.operationId,
+        path: input.path,
+        baseRevision: input.baseRevision,
+      };
+    });
+  }
+
   async enqueue(
     input: LocalEnqueueOperation,
   ): Promise<LocalPendingOperationRecord>;
@@ -1572,6 +1749,15 @@ export class SyncEngine {
   ): Promise<ServerPendingOperationRecord>;
   async enqueue(input: EnqueueOperation): Promise<SyncOperation>;
   async enqueue(input: EnqueueOperation): Promise<SyncOperation> {
+    return this.#enqueue(input, (write) =>
+      this.#mutationGate.runExclusive(write),
+    );
+  }
+
+  async #enqueue(
+    input: EnqueueOperation,
+    runExclusive: BrowserMutationGate["runExclusive"],
+  ): Promise<SyncOperation> {
     if (this.#stopped) throw new Error("sync_stopped");
     const precedingOperationId =
       "precedingOperationId" in input ? input.precedingOperationId : undefined;
@@ -1595,7 +1781,7 @@ export class SyncEngine {
       );
     this.#lastEnqueuedAt = Math.max(this.#lastEnqueuedAt, createdAt);
     if (carriedByServer(input)) {
-      return this.#mutationGate.runExclusive(async () => {
+      return runExclusive(async () => {
         if (this.#stopped) throw new Error("sync_stopped");
         const current = await this.#database.get(
           "pendingOperations",
@@ -1620,10 +1806,12 @@ export class SyncEngine {
           createdAt: current?.createdAt ?? acceptedAt ?? createdAt,
         };
         if (receipt) {
-          if (!(await isReceiptForOperation(receipt, operation, sha256Digest)))
+          const stored = operation.serverRequest
+            ? operation
+            : await new ByteSnapshotCapture().operation(operation);
+          if (!(await isReceiptForOperation(receipt, stored, snapshotDigest)))
             throw new Error("operation_id_reused");
-          // Already settled: the caller only reads the identity, so no bytes are stored again.
-          return mapPendingBytes(operation, new ByteSnapshotCapture().ref);
+          return stored;
         }
         if (operation.serverRequest && !current) {
           const otherPending = (
@@ -1697,35 +1885,33 @@ export class SyncEngine {
     const capture = new ByteSnapshotCapture();
     const registered = await registerPendingMutationClaim(
       this.#database,
-      mapOperationBytes(
-        {
-          operationId,
-          path: input.path,
-          baseRevision: input.baseRevision,
-          content: input.content,
-          ...(input.authoredAt !== undefined
-            ? { authoredAt: input.authoredAt }
-            : {}),
-          ...(input.frontmatterSource !== undefined
-            ? { frontmatterSource: input.frontmatterSource }
-            : {}),
-          createdAt,
-          ...(input.autoMerge !== undefined
-            ? { autoMerge: input.autoMerge }
-            : {}),
-          confirmationRequired: input.confirmationRequired,
-          ...(input.createFile ? { createFile: input.createFile } : {}),
-          ...(input.createDirectory
-            ? { createDirectory: input.createDirectory }
-            : {}),
-          ...(input.upload ? { upload: input.upload } : {}),
-          ...(input.trash ? { trash: input.trash } : {}),
-        },
-        capture.ref,
-      ),
+      await capture.operation({
+        operationId,
+        path: input.path,
+        baseRevision: input.baseRevision,
+        content: input.content,
+        ...(input.authoredAt !== undefined
+          ? { authoredAt: input.authoredAt }
+          : {}),
+        ...(input.frontmatterSource !== undefined
+          ? { frontmatterSource: input.frontmatterSource }
+          : {}),
+        createdAt,
+        ...(input.autoMerge !== undefined
+          ? { autoMerge: input.autoMerge }
+          : {}),
+        confirmationRequired: input.confirmationRequired,
+        ...(input.createFile ? { createFile: input.createFile } : {}),
+        ...(input.createDirectory
+          ? { createDirectory: input.createDirectory }
+          : {}),
+        ...(input.upload ? { upload: input.upload } : {}),
+        ...(input.trash ? { trash: input.trash } : {}),
+      }),
       capture,
+      input.submittedDraftId,
     );
-    return this.#mutationGate.runExclusive(async () => {
+    return runExclusive(async () => {
       if (
         (input.createFile ||
           input.createDirectory ||
@@ -1841,6 +2027,7 @@ export class SyncEngine {
           await consumeMutationClaim(this.#database, claim);
           throw new Error("trash_blocked_by_unsynced_work");
         }
+        const writes = indexDeviceWrites(pending, moveIntents);
         for (const item of operation.trash.items) {
           const current = await this.#database.get("replica", item.path);
           const directory =
@@ -1856,7 +2043,7 @@ export class SyncEngine {
             throw new Error("trash_blocked_by_unsynced_work");
           }
           if (item.pendingOperationId) {
-            const followed = trashDependency(item.path, pending, moveIntents);
+            const followed = writes.lastAt(item.path);
             if (
               followed === "unknown" ||
               followed?.operationId !== item.pendingOperationId
@@ -1924,6 +2111,14 @@ export class SyncEngine {
         );
         await transaction.objectStore("pendingOperations").put(queued);
         await transaction.done;
+      } else if (claim.submittedDraft) {
+        const tx = this.#database.transaction(
+          ["drafts", "pendingOperations"],
+          "readwrite",
+        );
+        await tx.objectStore("pendingOperations").put(queued);
+        await retireSubmittedDraft(tx.objectStore("drafts"), claim);
+        await tx.done;
       } else {
         await this.#database.put("pendingOperations", queued);
       }
@@ -2014,16 +2209,23 @@ export class SyncEngine {
     return running;
   }
 
-  async interruptSynchronization(): Promise<void> {
+  async interruptRecoveries(): Promise<void> {
+    for (const controller of this.#recoveries.keys()) controller.abort();
+    await Promise.allSettled(this.#recoveries.values());
+  }
+
+  async interruptSynchronization(
+    scope: "all" | "background" = "all",
+  ): Promise<void> {
     this.#interrupting = true;
     this.#synchronizationController.abort();
-    for (const controller of this.#recoveries.keys()) controller.abort();
+    const recoveries = scope === "all" ? this.interruptRecoveries() : undefined;
     this.#synchronizationRequested = false;
     this.#transport.cancelPendingRequests?.();
     try {
       await this.#synchronizing;
       await this.#refreshing;
-      await Promise.allSettled(this.#recoveries.values());
+      await recoveries;
     } finally {
       this.#interrupting = false;
     }
@@ -2032,12 +2234,12 @@ export class SyncEngine {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#synchronizationController.abort();
-    for (const controller of this.#recoveries.keys()) controller.abort();
+    const recoveries = this.interruptRecoveries();
     this.#transport.cancelPendingRequests?.();
     this.#synchronizationRequested = false;
     await this.#synchronizing;
     await this.#refreshing;
-    await Promise.allSettled(this.#recoveries.values());
+    await recoveries;
   }
 
   async operationOutcome(
@@ -2068,16 +2270,7 @@ export class SyncEngine {
     if (
       saved?.operationId === operationId &&
       (!identity ||
-        (saved.referenceFingerprint !== undefined &&
-          saved.referenceFingerprint ===
-            (await referenceFingerprint(identity))) ||
-        (await isReceiptForOperation(saved, identity, (ref) =>
-          this.#snapshotDigest(ref),
-        ).catch((error: unknown) => {
-          // Without the bytes or their digest the receipt cannot be matched.
-          if (error instanceof ByteSnapshotMissingError) return false;
-          throw error;
-        })))
+        (await isReceiptForOperation(saved, identity, snapshotDigest)))
     ) {
       if (saved.rejection)
         return {
@@ -2310,10 +2503,10 @@ export class SyncEngine {
                 if (item.confirmed?.revision !== revision)
                   item.confirmed = {
                     revision,
-                    content: capture.ref(new Uint8Array()),
+                    content: await capture.capture(new Uint8Array()),
                   };
               }
-              if (capture.hasAdditions)
+              if (capture.touchesSnapshots)
                 await putPendingOperation(this.#database, current, capture);
             }
             return current;
@@ -2346,6 +2539,44 @@ export class SyncEngine {
           : operation;
   }
 
+  #startSend(
+    expected: PendingOperationRecord,
+    sending: HydratedPendingOperation,
+    signal: AbortSignal,
+  ): Promise<{ request: Promise<SaveResult> } | undefined> {
+    return this.#mutationGate.runExclusive(async () => {
+      const current = await this.#database.get(
+        "pendingOperations",
+        expected.operationId,
+      );
+      if (signal.aborted || !current || !samePendingVersion(expected, current))
+        return;
+      const cancellable =
+        current.trash ?? (current.upload?.copy ? current.upload : undefined);
+      if (cancellable && !cancellable.started) {
+        cancellable.started = true;
+        await this.#database.put("pendingOperations", current);
+        if (signal.aborted) {
+          delete cancellable.started;
+          await this.#database.put("pendingOperations", current);
+          return;
+        }
+        if (current.upload?.copy) this.#update({ pendingCopy: undefined });
+      }
+      const request = this.#transport.save(
+        sending.serverRequest
+          ? sending
+          : {
+              ...sending,
+              content: sending.resolvedContent ?? sending.content,
+              baseRevision:
+                sending.resolvedBaseRevision ?? sending.baseRevision,
+            },
+      );
+      return { request };
+    });
+  }
+
   /** Ends a pass at an operation that could not be prepared or sent; its row stays queued. */
   #reportUnsent(operation: PendingOperationRecord, error: unknown): void {
     this.#operationOutcomes.set(operation.operationId, {
@@ -2364,7 +2595,7 @@ export class SyncEngine {
   async #synchronizeOnce(): Promise<void> {
     const signal = this.#synchronizationController.signal;
     try {
-      await this.#offlineMoveReconciler?.(false);
+      await this.#offlineMoveReconciler?.(false, signal);
     } catch (error) {
       const pendingMoves = (await this.#database.getAll("moveIntents")).filter(
         (intent) => intent.offline,
@@ -2382,8 +2613,8 @@ export class SyncEngine {
       return;
     }
     const moveIntents = await this.#database.getAll("moveIntents");
-    const allPending = (await this.#database.getAll("pendingOperations")).sort(
-      byCreatedAt,
+    const allPending = pendingInOrder(
+      await this.#database.getAll("pendingOperations"),
     );
     const moveDependencyIds = new Set(
       moveIntents.flatMap((intent) =>
@@ -2475,59 +2706,14 @@ export class SyncEngine {
       try {
         const hydration = await this.#hydrateStored(currentOperation);
         if (!hydration) continue;
-        // Cancelling a Trash or copy stays possible until its request is about to start.
-        const marksStart =
-          (currentOperation.trash && !currentOperation.trash.started) ||
-          (currentOperation.upload?.copy && !currentOperation.upload.started);
-        if (marksStart) {
-          const started = await this.#mutationGate.runExclusive(async () => {
-            if (signal.aborted) return false;
-            const current = await this.#database.get(
-              "pendingOperations",
-              operation.operationId,
-            );
-            if (!current || !isSameOperationIdentity(currentOperation, current))
-              return false;
-            if (current.trash) current.trash.started = true;
-            else if (current.upload) current.upload.started = true;
-            await this.#database.put("pendingOperations", current);
-            return true;
-          });
-          if (!started) continue;
-        }
-        // Stopping cancels requests already sent; one started after it would still go out.
-        if (signal.aborted) {
-          // The request this run marked as started is never sent, so it can still be cancelled.
-          if (marksStart)
-            await this.#mutationGate.runExclusive(async () => {
-              const current = await this.#database.get(
-                "pendingOperations",
-                operation.operationId,
-              );
-              if (
-                !current ||
-                !isSameOperationIdentity(currentOperation, current)
-              )
-                return;
-              if (current.trash) delete current.trash.started;
-              else if (current.upload) delete current.upload.started;
-              await this.#database.put("pendingOperations", current);
-            });
-          return;
-        }
-        if (marksStart && currentOperation.upload?.copy)
-          this.#update({ pendingCopy: undefined });
         ({ operation: sending, bytes: sentBytes } = hydration);
-        result = await this.#transport.save(
-          sending.serverRequest
-            ? sending
-            : {
-                ...sending,
-                content: sending.resolvedContent ?? sending.content,
-                baseRevision:
-                  sending.resolvedBaseRevision ?? sending.baseRevision,
-              },
+        const started = await this.#startSend(
+          currentOperation,
+          sending,
+          signal,
         );
+        if (!started) continue;
+        result = await started.request;
       } catch (error) {
         this.#reportUnsent(operation, error);
         return;
@@ -2571,7 +2757,7 @@ export class SyncEngine {
         result.status === "server_rejected" &&
         (operation.serverRequest || operation.upload?.request)
       ) {
-        const fingerprint = await this.#fingerprint(operation, sentBytes);
+        const fingerprint = await storedOperationFingerprint(operation);
         await this.#mutationGate.runExclusive(async () => {
           const current = await this.#database.get(
             "pendingOperations",
@@ -2629,7 +2815,7 @@ export class SyncEngine {
         operation.serverRequest &&
         result.result
       ) {
-        const fingerprint = await this.#fingerprint(operation);
+        const fingerprint = await storedOperationFingerprint(operation);
         await this.#mutationGate.runExclusive(async () => {
           const current = await this.#database.get(
             "pendingOperations",
@@ -2762,6 +2948,67 @@ export class SyncEngine {
         const trash = currentOperation.trash;
         const sent = hydrateBytes(sentBytes);
         await this.#mutationGate.runExclusive(async () => {
+          const capture = new ByteSnapshotCapture();
+          const conflicts: ConflictRecord[] = [];
+          for (const [index, item] of trash.items.entries()) {
+            if (
+              item.replica.entryType === "directory" ||
+              isAlreadyRemoved(item, serverDeleted(item.path))
+            )
+              continue;
+            const server = result.files.find(
+              (entry) => entry.path === item.path,
+            );
+            conflicts.push(
+              await capture.conflict({
+                operationId: `${operation.operationId}:trash:${index}`,
+                path: item.path,
+                baseRevision: item.confirmed?.revision ?? item.baseRevision,
+                createdAt: operation.createdAt,
+                trash: {
+                  ...trash,
+                  items: [item],
+                  ...(trash.roots
+                    ? {
+                        roots: trash.roots.filter(
+                          (root) =>
+                            item.path === root.path ||
+                            item.path.startsWith(`${root.path}/`),
+                        ),
+                      }
+                    : {}),
+                },
+                localValue:
+                  item.replica.kind === "binary"
+                    ? ""
+                    : decoder.decode(
+                        sent(item.confirmed?.content ?? item.content),
+                      ),
+                ...(item.replica.kind === "binary"
+                  ? { localBytes: item.confirmed?.content ?? item.content }
+                  : {}),
+                serverValue: server?.serverValue ?? "",
+                serverRevision: server?.serverRevision ?? "",
+                ...(server?.serverRevision
+                  ? {
+                      serverBytes: server.serverBytes,
+                      serverMediaType: server.serverMediaType,
+                      serverLinkTarget: server.serverLinkTarget,
+                      serverUpdatedAt: server.serverUpdatedAt,
+                      ...(server.serverFrontmatterSource !== undefined
+                        ? {
+                            serverFrontmatterSource:
+                              server.serverFrontmatterSource,
+                          }
+                        : {}),
+                      ...(server.serverTextFormat
+                        ? { serverTextFormat: server.serverTextFormat }
+                        : {}),
+                    }
+                  : { serverDeleted: true }),
+              }),
+            );
+          }
           await writeAtomically(
             this.#database,
             ["pendingOperations", "conflicts", "byteSnapshots"],
@@ -2770,63 +3017,9 @@ export class SyncEngine {
                 .objectStore("pendingOperations")
                 .get(operation.operationId);
               if (isSameOperationIdentity(operation, current)) {
-                for (const [index, item] of trash.items.entries()) {
-                  if (
-                    item.replica.entryType === "directory" ||
-                    isAlreadyRemoved(item, serverDeleted(item.path))
-                  )
-                    continue;
-                  const server = result.files.find(
-                    (entry) => entry.path === item.path,
-                  );
-                  await storeConflict(transaction, {
-                    operationId: `${operation.operationId}:trash:${index}`,
-                    path: item.path,
-                    baseRevision: item.confirmed?.revision ?? item.baseRevision,
-                    createdAt: operation.createdAt,
-                    trash: {
-                      ...trash,
-                      items: [item],
-                      ...(trash.roots
-                        ? {
-                            roots: trash.roots.filter(
-                              (root) =>
-                                item.path === root.path ||
-                                item.path.startsWith(`${root.path}/`),
-                            ),
-                          }
-                        : {}),
-                    },
-                    localValue:
-                      item.replica.kind === "binary"
-                        ? ""
-                        : decoder.decode(
-                            sent(item.confirmed?.content ?? item.content),
-                          ),
-                    ...(item.replica.kind === "binary"
-                      ? { localBytes: item.confirmed?.content ?? item.content }
-                      : {}),
-                    serverValue: server?.serverValue ?? "",
-                    serverRevision: server?.serverRevision ?? "",
-                    ...(server?.serverRevision
-                      ? {
-                          serverBytes: server.serverBytes,
-                          serverMediaType: server.serverMediaType,
-                          serverLinkTarget: server.serverLinkTarget,
-                          serverUpdatedAt: server.serverUpdatedAt,
-                          ...(server.serverFrontmatterSource !== undefined
-                            ? {
-                                serverFrontmatterSource:
-                                  server.serverFrontmatterSource,
-                              }
-                            : {}),
-                          ...(server.serverTextFormat
-                            ? { serverTextFormat: server.serverTextFormat }
-                            : {}),
-                        }
-                      : { serverDeleted: true }),
-                  });
-                }
+                await capture.addTo(transaction);
+                for (const conflict of conflicts)
+                  await transaction.objectStore("conflicts").put(conflict);
                 await transaction
                   .objectStore("pendingOperations")
                   .delete(operation.operationId);
@@ -2921,6 +3114,63 @@ export class SyncEngine {
         const files = upload.files;
         await this.#mutationGate.runExclusive(async () => {
           const capture = new ByteSnapshotCapture();
+          const pending = await this.#database.getAll("pendingOperations");
+          const conflicts: ConflictRecord[] = [];
+          const replaced: string[] = [];
+          for (const [index, file] of files.entries()) {
+            const server = result.files.find(
+              (entry) => entry.path === file.path,
+            );
+            const operationId = `${operation.operationId}:upload:${index}`;
+            const { files: _, ...singleUpload } = upload;
+            let content = file.content;
+            if (file.textFormat) {
+              const related = localWritesInOrder(
+                pending.filter(
+                  (candidate): candidate is LocalPendingOperationRecord =>
+                    !candidate.serverRequest &&
+                    candidate.path === file.path &&
+                    !candidate.upload &&
+                    !candidate.trash,
+                ),
+              );
+              const latest = related.at(-1);
+              const draft = await this.#database.get("drafts", file.path);
+              const value =
+                draft && (!latest || draft.updatedAt >= latest.createdAt)
+                  ? draft.content
+                  : latest?.content;
+              if (value !== undefined)
+                content = await capture.capture(
+                  encodeEditableText(value, file.textFormat),
+                );
+              for (const candidate of related)
+                replaced.push(candidate.operationId);
+            }
+            conflicts.push(
+              await capture.conflict({
+                operationId,
+                path: file.path,
+                baseRevision: operation.baseRevision,
+                createdAt: operation.createdAt,
+                localValue: "",
+                serverValue: "",
+                upload: {
+                  ...singleUpload,
+                  content,
+                  mediaType: file.mediaType,
+                },
+                serverRevision: server?.serverRevision ?? "",
+                ...(server?.serverBytes
+                  ? {
+                      serverBytes: server.serverBytes,
+                      serverMediaType: server.serverMediaType,
+                      serverUpdatedAt: server.serverUpdatedAt,
+                    }
+                  : { serverDeleted: true }),
+              }),
+            );
+          }
           await writeAtomically(
             this.#database,
             [
@@ -2935,75 +3185,19 @@ export class SyncEngine {
                 .objectStore("pendingOperations")
                 .get(operation.operationId);
               if (isSameOperationIdentity(operation, current)) {
-                for (const [index, file] of files.entries()) {
-                  const server = result.files.find(
-                    (entry) => entry.path === file.path,
-                  );
-                  const operationId = `${operation.operationId}:upload:${index}`;
-                  const { files: _, ...singleUpload } = upload;
-                  let content = file.content;
-                  if (file.textFormat) {
-                    const related = (
-                      await transaction
-                        .objectStore("pendingOperations")
-                        .getAll()
-                    )
-                      .filter(
-                        (candidate) =>
-                          candidate.path === file.path &&
-                          !candidate.upload &&
-                          !candidate.trash,
-                      )
-                      .sort(byCreatedAt);
-                    const latest = related.at(-1);
-                    const draft = await transaction
-                      .objectStore("drafts")
-                      .get(file.path);
-                    const value =
-                      draft && (!latest || draft.updatedAt >= latest.createdAt)
-                        ? draft.content
-                        : latest?.content;
-                    if (value !== undefined)
-                      content = capture.ref(
-                        encodeEditableText(value, file.textFormat),
-                      );
-                    for (const candidate of related)
-                      await transaction
-                        .objectStore("pendingOperations")
-                        .delete(candidate.operationId);
-                  }
-                  await storeConflict(
-                    transaction,
-                    {
-                      operationId,
-                      path: file.path,
-                      baseRevision: operation.baseRevision,
-                      createdAt: operation.createdAt,
-                      localValue: "",
-                      serverValue: "",
-                      upload: {
-                        ...singleUpload,
-                        content,
-                        mediaType: file.mediaType,
-                      },
-                      serverRevision: server?.serverRevision ?? "",
-                      ...(server?.serverBytes
-                        ? {
-                            serverBytes: server.serverBytes,
-                            serverMediaType: server.serverMediaType,
-                            serverUpdatedAt: server.serverUpdatedAt,
-                          }
-                        : { serverDeleted: true }),
-                    },
-                    capture,
-                  );
+                await capture.addTo(transaction);
+                for (const id of replaced)
+                  await transaction.objectStore("pendingOperations").delete(id);
+                for (const conflict of conflicts) {
+                  await transaction.objectStore("conflicts").put(conflict);
                   const replica = await transaction
                     .objectStore("replica")
-                    .get(file.path);
+                    .get(conflict.path);
                   if (replica)
-                    await transaction
-                      .objectStore("replica")
-                      .put({ ...replica, uploadOperationId: operationId });
+                    await transaction.objectStore("replica").put({
+                      ...replica,
+                      uploadOperationId: conflict.operationId,
+                    });
                 }
                 await transaction
                   .objectStore("pendingOperations")
@@ -3075,6 +3269,8 @@ export class SyncEngine {
                 )
               : encoder.encode(conflict.localValue);
           }
+          const capture = new ByteSnapshotCapture();
+          const stored = await capture.conflict(conflict);
           await writeAtomically(
             this.#database,
             ["pendingOperations", "conflicts", "drafts", "byteSnapshots"],
@@ -3086,13 +3282,13 @@ export class SyncEngine {
               );
               if (isSameOperationIdentity(operation, currentPending)) {
                 if (operation.createFile) {
-                  const related = (await pendingOperations.getAll())
-                    .filter(
+                  const related = localWritesInOrder(
+                    (await pendingOperations.getAll()).filter(
                       (candidate): candidate is LocalPendingOperationRecord =>
                         candidate.path === operation.path &&
                         candidate.baseRevision === operation.baseRevision,
-                    )
-                    .sort(byCreatedAt);
+                    ),
+                  );
                   const latest = related.at(-1);
                   const draft = await transaction
                     .objectStore("drafts")
@@ -3102,14 +3298,15 @@ export class SyncEngine {
                       ? draft
                       : latest;
                   if (selected) {
-                    conflict.localValue = selected.content;
-                    conflict.frontmatterSource = selected.frontmatterSource;
-                    conflict.authoredAt = selected.authoredAt;
+                    stored.localValue = selected.content;
+                    stored.frontmatterSource = selected.frontmatterSource;
+                    stored.authoredAt = selected.authoredAt;
                   }
                   for (const candidate of related)
                     await pendingOperations.delete(candidate.operationId);
                 }
-                await storeConflict(transaction, conflict);
+                await capture.addTo(transaction);
+                await transaction.objectStore("conflicts").put(stored);
                 await pendingOperations.delete(operation.operationId);
               }
             },
@@ -3140,9 +3337,8 @@ export class SyncEngine {
         const canonicalEntries = canonical.uploadedEntries ?? [
           { path: canonical.path, revision: result.revision },
         ];
-        const fingerprint = await this.#fingerprint(operation, sentBytes);
-        const references = await referenceFingerprint(operation);
-        const digest = await this.#snapshotDigest(upload.content, sentBytes);
+        const fingerprint = await storedOperationFingerprint(operation);
+        const digest = upload.content.byteSnapshotId;
         try {
           await this.#mutationGate.runExclusive(async () => {
             const pending = await this.#database.get(
@@ -3151,31 +3347,7 @@ export class SyncEngine {
             );
             if (!isSameOperationIdentity(operation, pending))
               throw new Error("upload_changed");
-            const protectedPaths = new Set([
-              ...(await this.#database.getAll("drafts")).map(
-                (draft) => draft.path,
-              ),
-              ...(await this.#database.getAll("pendingOperations"))
-                .filter(
-                  (other) =>
-                    other.operationId !== operation.operationId &&
-                    !other.upload?.request &&
-                    !other.serverRequest,
-                )
-                .flatMap(
-                  (other) =>
-                    other.trash?.items.map((item) => item.path) ??
-                    other.upload?.files?.map((file) => file.path) ?? [
-                      other.path,
-                    ],
-                ),
-              ...(await this.#database.getAll("conflicts"))
-                .filter(
-                  (conflict) =>
-                    !conflict.upload?.request && !conflict.serverRequest,
-                )
-                .map((conflict) => conflict.path),
-            ]);
+            const protectedPaths = await protectedReplicaPaths(this.#database);
             const replicas: ReplicaRecord[] = [];
             if (
               upload.request?.kind === "upload" ||
@@ -3240,7 +3412,7 @@ export class SyncEngine {
                   path: operation.path,
                   revision: result.revision,
                   operationFingerprint: fingerprint,
-                  ...(references ? { referenceFingerprint: references } : {}),
+                  referenceFingerprint: fingerprint,
                   contentDigest: digest,
                   createdAt: operation.createdAt,
                   result: canonical,
@@ -3309,30 +3481,26 @@ export class SyncEngine {
             currentPending,
           );
           if (!sameOperation) return false;
-          const references = await referenceFingerprint(operation);
-          const receipt =
+          const fingerprint =
             currentPending?.confirmationRequired === true ||
             operation.upload?.offlineRequest
-              ? {
-                  operationFingerprint: await this.#fingerprint(
-                    operation,
-                    sentBytes,
-                  ),
-                  ...(references ? { referenceFingerprint: references } : {}),
-                  // The fingerprint already hashed an upload's bytes.
-                  contentDigest:
-                    !operation.serverRequest && operation.upload
-                      ? await this.#snapshotDigest(
-                          operation.upload.content,
-                          sentBytes,
-                        )
-                      : await sha256Digest(canonicalBytes),
-                  frontmatterSource: result.frontmatterSource,
-                }
+              ? await storedOperationFingerprint(operation)
               : undefined;
-          const dependentMoves = (
-            await this.#database.getAll("moveIntents")
-          ).filter((intent) =>
+          const receipt = fingerprint
+            ? {
+                operationFingerprint: fingerprint,
+                ...(pendingByteSnapshotRefs(operation).length
+                  ? { referenceFingerprint: fingerprint }
+                  : {}),
+                contentDigest:
+                  !operation.serverRequest && operation.upload
+                    ? operation.upload.content.byteSnapshotId
+                    : await sha256Digest(canonicalBytes),
+                frontmatterSource: result.frontmatterSource,
+              }
+            : undefined;
+          const moves = await this.#database.getAll("moveIntents");
+          const dependentMoves = moves.filter((intent) =>
             intent.offline?.dependencies?.some(
               (dependency) => dependency.operationId === operation.operationId,
             ),
@@ -3366,29 +3534,171 @@ export class SyncEngine {
               uploadOperationId: undefined,
             };
           });
-          for (const file of operationContentFiles(sending, canonicalContent)) {
+          const contentFiles = operationContentFiles(sending, canonicalContent);
+          const queuedOperations =
+            await this.#database.getAll("pendingOperations");
+          const owners = indexDeviceWrites(queuedOperations, moves);
+          const rebased = new Map<string, string | null>();
+          if (!operation.upload && !operation.createFile) {
+            const base = `local-create:${operation.operationId}:${encodeURIComponent(operation.path)}`;
+            for (const queued of queuedOperations) {
+              if (
+                queued.path === operation.path &&
+                queued.baseRevision === base
+              )
+                rebased.set(
+                  queued.operationId,
+                  mergeText(
+                    operation.content,
+                    queued.content,
+                    canonicalContent,
+                  ),
+                );
+            }
+          }
+          for (const file of contentFiles) {
             if (moveOwnedPaths.has(file.path)) continue;
+            let content = file.content;
+            const owner = owners.lastAt(file.path);
+            if (!owner || owner === "unknown") continue;
+            if (owner.operationId !== operation.operationId) {
+              const merged = rebased.get(owner.operationId);
+              if (
+                typeof merged !== "string" ||
+                !("content" in owner) ||
+                merged === owner.content
+              )
+                continue;
+              content = encoder.encode(merged);
+            }
             const cached = await this.#vault
               .read(file.path)
               .catch(() => undefined);
-            if (!cached || !equalBytes(cached, file.content))
-              await this.#vault.write(file.path, file.content);
+            if (!cached || !equalBytes(cached, content))
+              await this.#vault.write(file.path, content);
           }
+          const capture = new ByteSnapshotCapture(sentBytes);
+          const trashPaths = new Set(
+            queuedOperations.flatMap(
+              (queued) =>
+                queued.trash?.items
+                  .filter(
+                    (item) => item.pendingOperationId === operation.operationId,
+                  )
+                  .map((item) => item.path) ?? [],
+            ),
+          );
+          const requiredPaths = new Set([
+            ...trashPaths,
+            ...dependentMoves.flatMap(
+              (move) =>
+                move.offline?.dependencies?.find(
+                  (dependency) =>
+                    dependency.operationId === operation.operationId,
+                )?.paths ?? [],
+            ),
+          ]);
+          const confirmedFiles = new Map<string, ByteSnapshotRef>();
+          for (const file of contentFiles) {
+            if (requiredPaths.has(file.path))
+              confirmedFiles.set(
+                file.path,
+                await capture.capture(file.content),
+              );
+          }
+          const confirmedTrash = new Map(confirmedFiles);
+          if (operation.createDirectory && trashPaths.has(operation.path))
+            confirmedTrash.set(
+              operation.path,
+              await capture.capture(new Uint8Array()),
+            );
+          for (const file of sending.upload?.files ?? []) {
+            if (
+              !trashPaths.has(file.path) ||
+              (file.entryType !== "symlink" && file.entryType !== "directory")
+            )
+              continue;
+            confirmedTrash.set(
+              file.path,
+              await capture.capture(
+                file.entryType === "directory"
+                  ? new Uint8Array()
+                  : file.content,
+              ),
+            );
+          }
+          const confirmsText =
+            !operation.upload &&
+            !operation.createDirectory &&
+            !operation.createFile &&
+            !moveOwnedPaths.has(operation.path);
           await writeAtomically(
             this.#database,
             [
               "replica",
               "pendingOperations",
               "settings",
+              ...(confirmsText ? (["drafts"] as const) : []),
               "moveIntents",
               "conflicts",
               "byteSnapshots",
-            ],
+            ] as const,
             async (transaction) => {
-              // Bytes sent unchanged keep their snapshot; converted text gets a new one.
-              const capture = new ByteSnapshotCapture(sentBytes);
               const pendingOperations =
                 transaction.objectStore("pendingOperations");
+              if (confirmsText) {
+                const drafts = transaction.objectStore("drafts");
+                const draft = rebaseFollowingDraft(
+                  await drafts.get(operation.path),
+                  operation,
+                  result.revision,
+                  canonicalContent,
+                  contentMerged,
+                );
+                if (draft) await drafts.put(draft);
+                const settings = transaction.objectStore("settings");
+                const keys = new Set([
+                  operation.path,
+                  ...moves.flatMap((move) =>
+                    move.mappings.flatMap((mapping) =>
+                      operation.path === mapping.destinationPath ||
+                      operation.path.startsWith(`${mapping.destinationPath}/`)
+                        ? [
+                            mapping.sourcePath +
+                              operation.path.slice(
+                                mapping.destinationPath.length,
+                              ),
+                          ]
+                        : [],
+                    ),
+                  ),
+                ]);
+                for (const path of keys) {
+                  const key =
+                    `mutationClaim:draft:${encodeURIComponent(path)}` as const;
+                  const record = await settings.get(key);
+                  if (
+                    !record ||
+                    typeof record.value !== "object" ||
+                    !("kind" in record.value) ||
+                    record.value.kind !== "draft" ||
+                    record.value.effectivePath !== operation.path
+                  )
+                    continue;
+                  const payload = rebaseFollowingDraft(
+                    record.value.payload,
+                    operation,
+                    result.revision,
+                    canonicalContent,
+                    contentMerged,
+                  );
+                  if (payload)
+                    await settings.put({
+                      key,
+                      value: { ...record.value, payload },
+                    });
+                }
+              }
               const requests: Array<PromiseLike<unknown>> = uploadedReplicas
                 ? uploadedReplicas
                     .filter((replica) => !moveOwnedPaths.has(replica.path))
@@ -3444,11 +3754,8 @@ export class SyncEngine {
                     updatedAt: result.updatedAt ?? entry.replica.updatedAt,
                     uploadOperationId: undefined,
                   };
-                  const content = operationContentFiles(
-                    sending,
-                    canonicalContent,
-                  ).find((file) => file.path === entry.replica.path)?.content;
-                  if (content) entry.content = capture.ref(content);
+                  const content = confirmedFiles.get(entry.replica.path);
+                  if (content) entry.content = content;
                   if (entry.replica.path in intent.offline.referenceRevisions)
                     intent.offline.referenceRevisions[entry.replica.path] =
                       revision;
@@ -3462,18 +3769,10 @@ export class SyncEngine {
                 );
               }
               requests.push(pendingOperations.delete(operation.operationId));
-              for (const queued of await pendingOperations.getAll()) {
-                if (
-                  !operation.upload &&
-                  !operation.createFile &&
-                  queued.baseRevision ===
-                    `local-create:${operation.operationId}:${encodeURIComponent(operation.path)}`
-                ) {
-                  const merged = mergeText(
-                    operation.content,
-                    queued.content,
-                    canonicalContent,
-                  );
+              for (const queued of queuedOperations) {
+                if (queued.operationId === operation.operationId) continue;
+                const merged = rebased.get(queued.operationId);
+                if (!queued.serverRequest && merged !== undefined) {
                   if (merged === null) {
                     requests.push(
                       transaction.objectStore("conflicts").put({
@@ -3508,20 +3807,7 @@ export class SyncEngine {
                 for (const item of queued.trash.items) {
                   if (item.pendingOperationId !== operation.operationId)
                     continue;
-                  const uploaded = sending.serverRequest
-                    ? undefined
-                    : sending.upload?.files?.find(
-                        (file) => file.path === item.path,
-                      );
-                  const content =
-                    operation.createDirectory ||
-                    uploaded?.entryType === "directory"
-                      ? new Uint8Array()
-                      : uploaded?.entryType === "symlink"
-                        ? uploaded.content
-                        : operationContentFiles(sending, canonicalContent).find(
-                            (file) => file.path === item.path,
-                          )?.content;
+                  const content = confirmedTrash.get(item.path);
                   const revision =
                     result.uploadedEntries?.find(
                       (file) => file.path === item.path,
@@ -3529,7 +3815,7 @@ export class SyncEngine {
                   if (content)
                     item.confirmed = {
                       revision,
-                      content: capture.ref(content),
+                      content,
                     };
                 }
                 requests.push(pendingOperations.put(queued));
@@ -3554,6 +3840,7 @@ export class SyncEngine {
                 );
               }
               if (
+                !uploadedReplicas &&
                 operation.upload?.textFormat &&
                 originalCreatedRevision?.startsWith("local-create:")
               )
@@ -3652,7 +3939,7 @@ export class SyncEngine {
 
     if (unresolved.length) {
       try {
-        await this.#offlineMoveReconciler?.(false);
+        await this.#offlineMoveReconciler?.(false, signal);
       } catch (error) {
         this.#update({
           status: error instanceof NetworkError ? "offline" : "save_error",
@@ -3711,6 +3998,11 @@ export class SyncEngine {
               ? entry.serverRequest.paths.some(inside)
               : inside(entry.path) ||
                 entry.upload?.files?.some((file) => inside(file.path))),
+        ) ||
+        (await this.#database.getAll("moveIntents")).some((move) =>
+          move.offline?.dependencies?.some(
+            (dependency) => dependency.operationId === operationId,
+          ),
         ) ||
         (await this.#database.getAll("drafts")).some((draft) =>
           inside(draft.path),
@@ -3771,7 +4063,7 @@ export class SyncEngine {
   }
 
   setOfflineMoveReconciler(
-    reconcile: (localOnly: boolean) => Promise<void>,
+    reconcile: (localOnly: boolean, signal?: AbortSignal) => Promise<void>,
   ): void {
     this.#offlineMoveReconciler = reconcile;
   }
@@ -3914,7 +4206,7 @@ export class SyncEngine {
         const sourcePending = pending.filter(
           (item) => item.path === conflict.path,
         );
-        const latestPending = [...sourcePending].sort(byCreatedAt).at(-1);
+        const latestPending = pendingInOrder([...sourcePending]).at(-1);
         const selectedDraft =
           draft &&
           (!latestPending || draft.updatedAt >= latestPending.createdAt)
@@ -4002,27 +4294,31 @@ export class SyncEngine {
       });
       const { recoveryId, conflict, sourceConflicts, sourcePending, bytes } =
         snapshot;
+      controller.signal.throwIfAborted();
       content = snapshot.content;
-      const result = await this.#transport.save({
-        operationId: recoveryId,
-        path: destinationPath,
-        content,
-        baseRevision: conflict.baseRevision,
-        createdAt: Date.now(),
-        ...(snapshot.frontmatterSource !== undefined
-          ? {
-              frontmatterSource: snapshot.frontmatterSource,
-              createFile: { actor: "user", client: "slate-web" },
-            }
-          : {
-              upload: {
-                actor: "user",
-                client: "slate-web",
-                content: bytes,
-                mediaType: "text/plain",
-              },
-            }),
-      });
+      const result = await this.#transport.save(
+        {
+          operationId: recoveryId,
+          path: destinationPath,
+          content,
+          baseRevision: conflict.baseRevision,
+          createdAt: Date.now(),
+          ...(snapshot.frontmatterSource !== undefined
+            ? {
+                frontmatterSource: snapshot.frontmatterSource,
+                createFile: { actor: "user", client: "slate-web" },
+              }
+            : {
+                upload: {
+                  actor: "user",
+                  client: "slate-web",
+                  content: bytes,
+                  mediaType: "text/plain",
+                },
+              }),
+        },
+        controller.signal,
+      );
       if (result.status === "conflict") throw new Error("destination_exists");
       if (result.status === "failed")
         throw new NetworkError(new TypeError("recovery_confirmation_pending"));
@@ -4172,17 +4468,17 @@ export class SyncEngine {
         currentSelectionDraft?.content === selectedContent
           ? currentSelectionDraft
           : undefined;
-      const candidates = (await this.#database.getAll("pendingOperations"))
-        .filter(
-          (item): item is LocalPendingOperationRecord =>
-            item.path === conflict.path &&
-            !item.serverRequest &&
-            !item.upload &&
-            !item.trash &&
-            !item.createDirectory &&
-            !item.createFile,
-        )
-        .sort(byCreatedAt);
+      const candidates = (
+        await this.#database.getAll("pendingOperations")
+      ).filter(
+        (item): item is LocalPendingOperationRecord =>
+          item.path === conflict.path &&
+          !item.serverRequest &&
+          !item.upload &&
+          !item.trash &&
+          !item.createDirectory &&
+          !item.createFile,
+      );
       const pending = candidates.filter(
         (item) =>
           selectedContent === undefined ||
@@ -4203,7 +4499,6 @@ export class SyncEngine {
           pending.push(predecessor);
         }
       }
-      pending.sort(byCreatedAt);
       const retiredDependencies = new Set(
         [...pending, ...resolvedConflicts].map(
           (item) =>
@@ -4219,7 +4514,19 @@ export class SyncEngine {
         )
       )
         throw new Error("conflict_selection_changed");
-      const latestPending = pending.at(-1);
+      const selectionIncludesPending = candidates.every((candidate) =>
+        included.has(candidate.operationId),
+      );
+      const latestPending = localWritesInOrder(pending).at(-1);
+      if (
+        choice === "local" &&
+        (!selectionIncludesPending ||
+          (currentSelectionDraft &&
+            !draft &&
+            currentSelectionDraft.updatedAt >=
+              (latestPending?.createdAt ?? conflict.createdAt)))
+      )
+        throw new Error("conflict_selection_changed");
       const latestDraft =
         draft && (!latestPending || draft.updatedAt >= latestPending.createdAt)
           ? draft
@@ -4230,7 +4537,7 @@ export class SyncEngine {
           ? await readByteSnapshot(this.#database, conflict.serverBytes)
           : encoder.encode(conflict.serverValue);
         if (!content) throw new Error("conflict_not_found");
-        if (conflict.serverLinkTarget === undefined)
+        if (conflict.serverLinkTarget === undefined && selectionIncludesPending)
           await this.#vault.write(conflict.path, content);
         const current = await this.#database.get("replica", conflict.path);
         const transaction = this.#database.transaction(
@@ -4335,6 +4642,10 @@ export class SyncEngine {
             .objectStore("pendingOperations")
             .delete(item.operationId);
         await transaction.done;
+        await this.#vault.write(
+          replacement.path,
+          encoder.encode(replacement.content),
+        );
       }
 
       const conflicts = await this.#database.getAll("conflicts");
@@ -4584,6 +4895,12 @@ export class SyncEngine {
         !operation.upload?.request && !operation.serverRequest,
     );
     const conflicts = await this.#database.getAll("conflicts");
+    const writers = indexDeviceWrites(
+      preceding,
+      drafts.length && preceding.length
+        ? await this.#database.getAll("moveIntents")
+        : [],
+    );
     const protectedPaths = new Set([
       ...preceding.flatMap(
         (operation) =>
@@ -4599,19 +4916,26 @@ export class SyncEngine {
     for (const draft of drafts) {
       if (paths && !paths.has(draft.path)) continue;
       const recover = async () => {
+        const writer = writers.lastAt(draft.path);
+        const after =
+          writer &&
+          writer !== "unknown" &&
+          "path" in writer &&
+          writer.operationId === draft.precedingOperationId
+            ? writer
+            : undefined;
         const prior = paths
-          ? preceding
-              .filter(
+          ? localWritesInOrder(
+              preceding.filter(
                 (operation) =>
                   !operation.trash &&
                   (operation.path === draft.path ||
                     operation.upload?.files?.some(
                       (file) => file.path === draft.path,
                     )),
-              )
-              .sort(byCreatedAt)
-              .at(-1)
-          : undefined;
+              ),
+            ).at(-1)
+          : after;
         if (
           protectedPaths.has(draft.path) &&
           (!prior ||
@@ -4724,65 +5048,83 @@ export class SyncEngine {
   }
 
   async #recoverMutationClaims(): Promise<void> {
-    const transaction = this.#database.transaction(
+    await writeAtomically(
+      this.#database,
       ["settings", "moveIntents", "drafts", "pendingOperations"],
-      "readwrite",
+      async (transaction) => {
+        const settings = transaction.objectStore("settings");
+        const moveIntents = transaction.objectStore("moveIntents");
+        const unapplied = new Map<string, LocalPendingOperationRecord>();
+        for (const record of await settings.getAll()) {
+          if (
+            !record.key.startsWith("mutationClaim:") ||
+            typeof record.value !== "object" ||
+            !("kind" in record.value)
+          ) {
+            continue;
+          }
+          const claim: MutationClaim = record.value;
+          const intent = claim.moveIntentId
+            ? await moveIntents.get(claim.moveIntentId)
+            : undefined;
+          if (
+            (intent?.offline && !intent.offline.applied) ||
+            (intent?.status === "moving" && !intent.offline?.applied) ||
+            (intent?.status === "conflict" && !intent.offline?.applied) ||
+            claim.errorCode === "stale_mutation_path"
+          ) {
+            continue;
+          }
+          if (claim.kind === "draft") {
+            const drafts = transaction.objectStore("drafts");
+            const existing = await drafts.get(claim.effectivePath);
+            if (!existing || existing.updatedAt <= claim.payload.updatedAt) {
+              await drafts.put({
+                ...claim.payload,
+                path: claim.effectivePath,
+              });
+            }
+          } else {
+            const pending = transaction.objectStore("pendingOperations");
+            if (
+              !unapplied.has(claim.payload.operationId) &&
+              !(await pending.get(claim.payload.operationId))
+            ) {
+              await retireSubmittedDraft(
+                transaction.objectStore("drafts"),
+                claim,
+              );
+              unapplied.set(claim.payload.operationId, {
+                ...claim.payload,
+                path: claim.effectivePath,
+              });
+            }
+          }
+          if (intent?.status === "completed") {
+            const mappings = intent.mappings.filter(
+              (mapping) =>
+                mapping.sourcePath !== claim.requestedPath ||
+                mapping.destinationPath !== claim.effectivePath,
+            );
+            if (mappings.length === 0) {
+              await moveIntents.delete(intent.operationId);
+            } else {
+              await moveIntents.put({ ...intent, mappings });
+            }
+          }
+          await settings.delete(record.key);
+        }
+        for (const write of orderByLocalBase(
+          [...unapplied.values()].sort(byCreatedAt),
+        )) {
+          const queued: QueuedDeviceWrite = {
+            ...write,
+            deviceWriteOrder: await advanceDeviceWriteOrder(settings),
+          };
+          await transaction.objectStore("pendingOperations").put(queued);
+        }
+      },
     );
-    const settings = transaction.objectStore("settings");
-    const moveIntents = transaction.objectStore("moveIntents");
-    for (const record of await settings.getAll()) {
-      if (
-        !record.key.startsWith("mutationClaim:") ||
-        typeof record.value !== "object" ||
-        !("kind" in record.value)
-      ) {
-        continue;
-      }
-      const claim: MutationClaim = record.value;
-      const intent = claim.moveIntentId
-        ? await moveIntents.get(claim.moveIntentId)
-        : undefined;
-      if (
-        (intent?.offline && !intent.offline.applied) ||
-        (intent?.status === "moving" && !intent.offline?.applied) ||
-        (intent?.status === "conflict" && !intent.offline?.applied) ||
-        claim.errorCode === "stale_mutation_path"
-      ) {
-        continue;
-      }
-      if (claim.kind === "draft") {
-        const drafts = transaction.objectStore("drafts");
-        const existing = await drafts.get(claim.effectivePath);
-        if (!existing || existing.updatedAt <= claim.payload.updatedAt) {
-          await drafts.put({
-            ...claim.payload,
-            path: claim.effectivePath,
-          });
-        }
-      } else {
-        const pending = transaction.objectStore("pendingOperations");
-        if (!(await pending.get(claim.payload.operationId))) {
-          await pending.put({
-            ...claim.payload,
-            path: claim.effectivePath,
-          });
-        }
-      }
-      if (intent?.status === "completed") {
-        const mappings = intent.mappings.filter(
-          (mapping) =>
-            mapping.sourcePath !== claim.requestedPath ||
-            mapping.destinationPath !== claim.effectivePath,
-        );
-        if (mappings.length === 0) {
-          await moveIntents.delete(intent.operationId);
-        } else {
-          await moveIntents.put({ ...intent, mappings });
-        }
-      }
-      await settings.delete(record.key);
-    }
-    await transaction.done;
   }
 
   #update(patch: Partial<SyncState>): void {

@@ -47,6 +47,8 @@ async function createLegacyDatabase(
         database.createObjectStore("moveIntents", { keyPath: "operationId" });
       if (version >= 4)
         database.createObjectStore("undoIntents", { keyPath: "operationId" });
+      if (version >= 7)
+        database.createObjectStore("byteSnapshots", { keyPath: "id" });
       if (version >= 6)
         transaction
           .objectStore("pendingOperations")
@@ -269,6 +271,60 @@ function legacyUploads() {
 }
 
 describe("byte snapshot migration", () => {
+  test("reuses a v7 UUID upload and its retained bytes for a new upload", async () => {
+    const name = "slate-migrate-v7";
+    const original = legacyUploads().singleOperation;
+    const bytes = original.upload.content;
+    const id = "f7000000-0000-4000-8000-000000000001";
+    const content = { byteSnapshotId: id, byteLength: bytes.byteLength };
+    const oldUpload = { ...original, upload: { ...original.upload, content } };
+    (
+      await createLegacyDatabase(name, 7, {
+        byteSnapshots: [{ id, bytes }],
+        pendingOperations: [oldUpload],
+        settings: [
+          {
+            key: "syncOperationOutcome:single",
+            value: {
+              operationId: "single",
+              retainedUpload: oldUpload,
+              rejection: { status: 409, code: "rejected" },
+            },
+          },
+        ],
+      })
+    ).close();
+    await upgradeSlateDatabase(name);
+    const db = await openSlateDatabase(name);
+    try {
+      await putPendingOperation(db, { ...original, operationId: "another" });
+      expect(await db.count("byteSnapshots")).toBe(1);
+      const kept = await db.get("pendingOperations", original.operationId);
+      const receipt = (await db.get("settings", "syncOperationOutcome:single"))
+        ?.value;
+      if (
+        !kept?.upload ||
+        typeof receipt !== "object" ||
+        !("retainedUpload" in receipt) ||
+        !receipt.retainedUpload
+      )
+        throw new Error("missing v7 owners");
+      expect(receipt.retainedUpload.upload?.content).toEqual(
+        kept.upload.content,
+      );
+      expect(
+        (
+          await hydratePendingOperation(
+            db.transaction("byteSnapshots").store,
+            kept,
+          )
+        ).upload?.content,
+      ).toEqual(bytes);
+    } finally {
+      db.close();
+    }
+  });
+
   test.each([5, 6])(
     "moves every inline byte sequence of v%s into one snapshot per distinct value",
     async (version) => {
@@ -280,7 +336,7 @@ describe("byte snapshot migration", () => {
 
       const database = await openSlateDatabase(name);
       try {
-        expect(database.version).toBe(7);
+        expect(database.version).toBe(8);
         const transaction = database.transaction(
           [
             "pendingOperations",
@@ -457,9 +513,8 @@ describe("byte snapshot migration", () => {
     }
   });
 
-  test("keeps distinct bytes of one length in separate snapshots when their hashes match", async () => {
+  test("keeps distinct bytes of one length in separate snapshots", async () => {
     const name = "slate-byte-migration-hash-match";
-    // These two values hash alike in the migration, so only a byte compare tells them apart.
     const first = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]);
     const second = new Uint8Array([1, 0, 0, 0, 147, 4, 0, 1]);
     const upload = (operationId: string, content: Uint8Array) => ({
@@ -701,7 +756,7 @@ describe("database migration", () => {
     const open = indexedDB.open.bind(indexedDB);
     vi.spyOn(indexedDB, "open").mockImplementation((databaseName, version) => {
       const request = open(databaseName, version);
-      if (databaseName === name && version === 7)
+      if (databaseName === name && version === 8)
         request.addEventListener(
           "success",
           () => {
@@ -716,7 +771,7 @@ describe("database migration", () => {
     });
     expect(controller.signal.aborted).toBe(true);
     const reopened = await openSlateDatabase(name);
-    expect(reopened.version).toBe(7);
+    expect(reopened.version).toBe(8);
     reopened.close();
   });
 
@@ -789,7 +844,7 @@ describe("database migration", () => {
       await upgradeSlateDatabase(name);
       const current = await openSlateDatabase(name);
       try {
-        expect(current.version).toBe(7);
+        expect(current.version).toBe(8);
         expect([...current.objectStoreNames]).toEqual([
           "byteSnapshots",
           "conflicts",
@@ -923,7 +978,7 @@ describe("database migration", () => {
     expect(await storedVersion(name)).toBe(6);
     await upgradeSlateDatabase(name);
     const retried = await openSlateDatabase(name);
-    expect(retried.version).toBe(7);
+    expect(retried.version).toBe(8);
     retried.close();
   });
 
@@ -989,7 +1044,7 @@ describe("database migration", () => {
     );
     await upgradeSlateDatabase(name);
     const current = await openSlateDatabase(name);
-    expect(current.version).toBe(7);
+    expect(current.version).toBe(8);
     current.close();
     await vi.advanceTimersByTimeAsync(2001);
     (await openSlateDatabase(name)).close();
@@ -1046,14 +1101,14 @@ describe("openSlateDatabase", () => {
     databaseNames.add(name);
     const database = await openSlateDatabase(name);
     try {
-      expect(database.version).toBe(7);
+      expect(database.version).toBe(8);
       expect(database.objectStoreNames).toContain("byteSnapshots");
     } finally {
       database.close();
     }
   });
 
-  test("reopens v7 without changing its version or durable payloads", async () => {
+  test("reopens v8 without changing its version or durable payloads", async () => {
     const name = "slate-reopen-current";
     databaseNames.add(name);
     const initial = await openSlateDatabase(name);
@@ -1082,7 +1137,7 @@ describe("openSlateDatabase", () => {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const reopened = await openSlateDatabase(name);
       try {
-        expect(reopened.version).toBe(7);
+        expect(reopened.version).toBe(8);
         expect(await reopened.get("drafts", draft.path)).toEqual(draft);
         expect(
           await reopened.get("pendingOperations", pending.operationId),
@@ -1099,10 +1154,10 @@ describe("openSlateDatabase", () => {
     }
   });
 
-  test("refuses a database version newer than v7", async () => {
+  test("refuses a database version newer than v8", async () => {
     const name = "slate-future-version";
     databaseNames.add(name);
-    const future = await openDB(name, 8);
+    const future = await openDB(name, 9);
     future.close();
     await expect(openSlateDatabase(name)).rejects.toMatchObject({
       name: "VersionError",

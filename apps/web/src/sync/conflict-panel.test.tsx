@@ -1060,7 +1060,7 @@ describe("SyncProvider", () => {
         expect(prepareDatabase).toHaveBeenCalledOnce();
         const current = await openSlateDatabase(name);
         try {
-          expect(current.version).toBe(7);
+          expect(current.version).toBe(8);
           const transaction = current.transaction(
             ["pendingOperations", "byteSnapshots"],
             "readonly",
@@ -1161,7 +1161,7 @@ describe("SyncProvider", () => {
       await screen.findByText("opened after retry");
       const current = await openSlateDatabase(name);
       try {
-        expect(current.version).toBe(7);
+        expect(current.version).toBe(8);
         expect(await current.get("drafts", draft.path)).toEqual(draft);
       } finally {
         current.close();
@@ -1478,6 +1478,100 @@ describe("SyncProvider", () => {
     },
   );
 
+  test.each(["automatic", "manual", "close"])(
+    "keeps a retained move recoverable when %s synchronization overlaps its copy",
+    async (trigger) => {
+      const databaseName = `move-recovery-interruption-${trigger}`;
+      const database = await openSlateDatabase(databaseName);
+      await database.put("moveIntents", {
+        operationId: "move",
+        actor: "user",
+        client: "slate-web",
+        sourcePath: "a",
+        destinationPath: "b",
+        createdAt: 1,
+        mappings: [],
+        status: "conflict",
+        offline: {
+          applied: true,
+          autoUpdateLinks: false,
+          referenceRevisions: {},
+          previewFiles: [],
+          entries: [],
+          recovery: {
+            operationId: "copy",
+            destinationPath: "restored",
+            entries: [{ path: "restored", entryType: "directory" }],
+            moveOperationIds: ["move"],
+            pendingOperationIds: [],
+            drafts: [],
+            conflicts: [],
+            replicaPaths: [],
+            generation: 0,
+          },
+        },
+      });
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const api = transportApi(vi.fn());
+      const createDirectory = api.createDirectory;
+      api.createDirectory = async (request, signal) => {
+        started.resolve();
+        signal?.addEventListener("abort", () => release.reject(signal.reason), {
+          once: true,
+        });
+        await release.promise;
+        return createDirectory(request);
+      };
+      const status = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(new Response());
+      const visibility = vi
+        .spyOn(document, "visibilityState", "get")
+        .mockReturnValue("visible");
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      capturedSyncServices = null;
+      const view = render(
+        <SyncProvider api={api} openDatabase={async () => database}>
+          <RecoveryProbe />
+        </SyncProvider>,
+      );
+      try {
+        await vi.waitFor(() =>
+          expect(capturedSyncServices?.synchronizing).toBe(false),
+        );
+        const services = capturedSyncServices as SyncServices | null;
+        if (!services?.api.recoverOfflineMoves)
+          throw new Error("sync services unavailable");
+        const copy = services.api.recoverOfflineMoves("restored");
+        void copy.catch(() => undefined);
+        await started.promise;
+        if (trigger === "automatic") {
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(status).toHaveBeenCalledWith(
+            "/api/v1/status",
+            expect.anything(),
+          );
+          release.resolve();
+          await expect(copy).resolves.toEqual({ path: "restored" });
+          expect(await database.getAll("moveIntents")).toEqual([]);
+        } else {
+          if (trigger === "manual")
+            void services.synchronize().catch(() => undefined);
+          else view.unmount();
+          await expect(copy).rejects.toMatchObject({ name: "AbortError" });
+        }
+      } finally {
+        release.resolve();
+        view.unmount();
+        vi.useRealTimers();
+        visibility.mockRestore();
+        status.mockRestore();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
+
   test.each(["startup", "offline-startup", "stale-startup", "peer-retry"])(
     "resumes hidden recovery after %s while preserving edits and startup restrictions",
     async (trigger) => {
@@ -1780,6 +1874,9 @@ describe("SyncProvider", () => {
     async (completion) => {
       const databaseName = `hidden-manual-sync-completion-${completion}`;
       const database = await openSlateDatabase(databaseName);
+      const status = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(new Response());
       const visibility = vi
         .spyOn(document, "visibilityState", "get")
         .mockReturnValue("visible");
@@ -1821,6 +1918,7 @@ describe("SyncProvider", () => {
         void completing.catch(() => undefined);
         await began.promise;
         visibility.mockReturnValue("hidden");
+        fireEvent(document, new Event("visibilitychange"));
         await act(async () => {
           release.resolve();
           await refreshed.promise;
@@ -1843,6 +1941,10 @@ describe("SyncProvider", () => {
           await completing;
         });
         expect(callerRead).toHaveBeenCalledTimes(1);
+        expect(status).toHaveBeenCalledWith(
+          "/api/v1/status",
+          expect.anything(),
+        );
         expect(
           (capturedSyncServices as SyncServices | null)?.synchronizing,
         ).toBe(false);
@@ -1852,6 +1954,7 @@ describe("SyncProvider", () => {
         view.unmount();
         await completing?.catch(() => undefined);
         visibility.mockRestore();
+        status.mockRestore();
         refreshSpy.mockRestore();
         await deleteSlateDatabase(databaseName);
       }
@@ -2831,6 +2934,7 @@ describe("SyncProvider", () => {
       },
     );
 
+    expect(services.staleRecoveries[0]?.actions).toEqual(["copy"]);
     let recovered:
       | Awaited<ReturnType<SyncServices["recoverStaleMutation"]>>
       | undefined;

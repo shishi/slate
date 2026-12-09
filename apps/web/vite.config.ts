@@ -5,6 +5,9 @@ import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
 import { defineConfig } from "vitest/config";
 
+import { buildVaultContent } from "./build-vault-content.ts";
+
+const vaultContent = buildVaultContent();
 const pdfRoot = new URL("./node_modules/pdfjs-dist/", import.meta.url);
 const pdfAssets = new Map<string, URL>(
   ["cmaps", "standard_fonts", "wasm", "iccs"].flatMap((directory) =>
@@ -77,6 +80,16 @@ export default defineConfig({
           });
       },
     },
+    {
+      name: "vault-content",
+      generateBundle() {
+        this.emitFile({
+          type: "asset",
+          fileName: "vault-content.js",
+          source: vaultContent,
+        });
+      },
+    },
     react(),
     VitePWA({
       registerType: "prompt",
@@ -126,7 +139,11 @@ export default defineConfig({
       workbox: {
         importScripts: ["share-target.js", "vault-content.js"].map((name) => {
           const digest = createHash("sha256")
-            .update(readFileSync(new URL(`./public/${name}`, import.meta.url)))
+            .update(
+              name === "vault-content.js"
+                ? vaultContent
+                : readFileSync(new URL(`./public/${name}`, import.meta.url)),
+            )
             .digest("hex");
           return `/${name}?v=${digest}`;
         }),

@@ -66,6 +66,61 @@ afterEach(async () => {
 });
 
 describe("startAutomaticSync", () => {
+  test("finishes restoring deleted edits during an automatic reconnect", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const uploadFile: BrowserApi["uploadFile"] = async (request, signal) => {
+      started.resolve();
+      signal?.addEventListener("abort", () => release.reject(signal.reason), {
+        once: true,
+      });
+      await release.promise;
+      return {
+        operationId: request.operationId,
+        path: request.path,
+        kind: "upload",
+        revision: "restored",
+        warnings: [],
+        replayed: false,
+      };
+    };
+    const engine = await engineWith(
+      new BrowserSyncTransport({ uploadFile } as BrowserApi),
+    );
+    await database?.put("conflicts", {
+      operationId: "deleted",
+      path: "deleted.md",
+      baseRevision: "old",
+      localValue: "retained edit",
+      serverValue: "",
+      serverRevision: "",
+      serverDeleted: true,
+      createdAt: 1,
+    });
+    let online = false;
+    stopAutomaticSync = startAutomaticSync(engine, () => online, window);
+    const restoring = engine.restoreDeletedConflict(
+      "deleted",
+      "restored.md",
+      "retained edit",
+    );
+    void restoring.catch(() => undefined);
+    try {
+      await started.promise;
+      online = true;
+      window.dispatchEvent(new Event("online"));
+      await Promise.resolve();
+      release.resolve();
+      await expect(restoring).resolves.toMatchObject({
+        path: "restored.md",
+        content: "retained edit",
+      });
+      expect(await database?.getAll("conflicts")).toEqual([]);
+    } finally {
+      release.resolve();
+    }
+  });
+
   test.each(["startup", "later outage"])(
     "refreshes remote files after a server-only %s failure without pending edits or an online event",
     async (failure) => {

@@ -616,9 +616,10 @@ test("asks for free space when moving earlier data runs out of room, and keeps i
 }, testInfo) => {
   test.setTimeout(120_000);
   const directory = await mkdtemp(join(tmpdir(), "slate-quota-migration-"));
-  const name = "quota-upload.bin";
-  const bytes = payload(16 * MiB, name);
-  await writeFile(join(directory, name), bytes);
+  const names = ["quota-first.bin", "quota-second.bin"];
+  const files = names.map((name) => join(directory, name));
+  const bytes = names.map((name) => payload(8 * MiB, name));
+  for (const [i, file] of files.entries()) await writeFile(file, bytes[i]);
   const context = await persistentContext(
     playwright,
     browserName,
@@ -629,7 +630,7 @@ test("asks for free space when moving earlier data runs out of room, and keeps i
   try {
     let page = await openReady(context);
     await context.setOffline(true);
-    await uploadThroughExplorer(page, [join(directory, name)], [name]);
+    await uploadThroughExplorer(page, files, names);
     const holder = await context.newPage();
     await holder.route("**/activity?earlier-data", (route) =>
       route.fulfill({
@@ -644,13 +645,17 @@ test("asks for free space when moving earlier data runs out of room, and keeps i
     page = await context.newPage();
     // Writing the moved bytes fails the way a full disk does until space is freed.
     await page.addInitScript(() => {
+      let snapshotsWritten = 0;
       const add = IDBObjectStore.prototype.add;
       IDBObjectStore.prototype.add = function (
         this: IDBObjectStore,
         ...args: Parameters<IDBObjectStore["add"]>
       ) {
-        if (this.name === "byteSnapshots" && !Reflect.get(window, "spaceFreed"))
-          throw new DOMException("no space left", "QuotaExceededError");
+        if (this.name === "byteSnapshots") {
+          if (snapshotsWritten > 0 && !Reflect.get(window, "spaceFreed"))
+            throw new DOMException("no space left", "QuotaExceededError");
+          snapshotsWritten++;
+        }
         return add.apply(this, args);
       };
     });
@@ -660,26 +665,23 @@ test("asks for free space when moving earlier data runs out of room, and keeps i
         exact: false,
       }),
     ).toBeVisible();
-    expect(
-      await page.evaluate(
-        async () =>
-          (await indexedDB.databases()).find(
-            (database) => database.name === "slate",
-          )?.version,
-      ),
-    ).toBe(6);
+    await expect(page.getByRole("tree")).toBeHidden();
+    expect(await snapshotCount(page)).toBe(1);
     await page.evaluate(() => Reflect.set(window, "spaceFreed", true));
     await page.getByRole("button", { name: "再試行", exact: true }).click();
-    await expect(
-      page.getByRole("treeitem", { name, exact: true }),
-    ).toBeVisible();
+    for (const name of names)
+      await expect(
+        page.getByRole("treeitem", { name, exact: true }),
+      ).toBeVisible();
     await context.setOffline(false);
-    await expect
-      .poll(() => serverDigest(name), { timeout: 30_000 })
-      .toBe(digest(bytes));
+    for (const [i, name] of names.entries())
+      await expect
+        .poll(() => serverDigest(name), { timeout: 30_000 })
+        .toBe(digest(bytes[i]));
+    await expect.poll(() => snapshotCount(page), { timeout: 15_000 }).toBe(0);
   } finally {
     await context.close();
     await rm(directory, { recursive: true, force: true });
-    await rm(vaultPath(name), { force: true });
+    for (const name of names) await rm(vaultPath(name), { force: true });
   }
 });

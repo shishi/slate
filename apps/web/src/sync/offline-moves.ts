@@ -21,8 +21,6 @@ import {
   ByteSnapshotCapture,
   type ByteSnapshotId,
   type ByteSnapshotRef,
-  deviceCopyBytes,
-  isByteSnapshotRef,
   putMoveIntent,
   readByteSnapshot,
   writeAtomically,
@@ -73,15 +71,11 @@ async function directoryRevision(
   return `tree-v1:${await sha256Digest(encoder.encode(serializeDirectoryContent(descendants)))}`;
 }
 
-/** An intent whose entries may still hold bytes read from the device copy. */
-type PreparedMoveIntent = MoveIntentRecord<Uint8Array | ByteSnapshotRef>;
-
 async function entryBytes(
   database: SlateDatabase,
-  content: Uint8Array | ByteSnapshotRef,
+  content: ByteSnapshotRef,
   known?: ReadonlyMap<ByteSnapshotId, Uint8Array>,
 ): Promise<Uint8Array> {
-  if (!isByteSnapshotRef(content)) return content;
   const bytes =
     known?.get(content.byteSnapshotId) ??
     (await readByteSnapshot(database, content));
@@ -93,7 +87,7 @@ async function entryBytes(
 export class OfflineMoves {
   readonly #confirmations = new Map<
     string,
-    { intent: PreparedMoveIntent; expiresAt: number }
+    { intent: MoveIntentRecord; expiresAt: number }
   >();
   constructor(
     readonly remote: BrowserApi,
@@ -166,7 +160,8 @@ export class OfflineMoves {
     actor: string,
     client: string,
     moves: MoveIntentMove[],
-  ): Promise<PreparedMoveIntent> {
+    capture = new ByteSnapshotCapture(),
+  ): Promise<MoveIntentRecord> {
     const intents = await this.database.getAll("moveIntents");
     const activeMoves = intents.filter(
       (intent) => intent.status !== "completed",
@@ -322,7 +317,7 @@ export class OfflineMoves {
       existingPaths,
       sources,
     });
-    const entries: NonNullable<PreparedMoveIntent["offline"]>["entries"] = [];
+    const entries: NonNullable<MoveIntentRecord["offline"]>["entries"] = [];
     for (const replica of replicas) {
       const destinationPath = mappedPath(replica.path, canonicalMoves);
       const rewrite = plan.files.find((file) => file.path === replica.path);
@@ -338,13 +333,7 @@ export class OfflineMoves {
         continue;
       const content =
         replica.entryType === "file"
-          ? await deviceCopyBytes(
-              this.database,
-              this.vault,
-              pending,
-              intents,
-              replica.path,
-            )
+          ? await this.vault.read(replica.path)
           : undefined;
       if (
         (!replica.synced && !dependentPath(replica.path)) ||
@@ -355,7 +344,7 @@ export class OfflineMoves {
       entries.push({
         replica,
         destinationPath,
-        content,
+        content: content && (await capture.capture(content)),
         ...(rewrite ? { rewrittenContent: rewrite.rewrittenSource } : {}),
       });
     }
@@ -460,39 +449,25 @@ export class OfflineMoves {
         )
       )
         throw new Error("confirmation_stale");
+      const capture = new ByteSnapshotCapture();
       const fresh = await this.#prepare(
         intent.actor,
         intent.client,
         moveIntentMoves(intent),
+        capture,
       );
-      const snapshot = async (offline: PreparedMoveIntent["offline"]) =>
-        JSON.stringify(
-          offline && {
-            ...offline,
-            entries: await Promise.all(
-              offline.entries.map(async (entry) => ({
-                ...entry,
-                // A snapshot is never rewritten, so its ID stands for its bytes.
-                content:
-                  entry.content === undefined
-                    ? undefined
-                    : isByteSnapshotRef(entry.content)
-                      ? entry.content.byteSnapshotId
-                      : await sha256Digest(entry.content),
-              })),
-            ),
-          },
-          (key, value) => (key === "lastAccessed" ? undefined : value),
+      const snapshot = (offline: MoveIntentRecord["offline"]) =>
+        JSON.stringify(offline, (key, value) =>
+          key === "lastAccessed" ? undefined : value,
         );
-      if ((await snapshot(fresh.offline)) !== (await snapshot(intent.offline)))
+      if (snapshot(fresh.offline) !== snapshot(intent.offline))
         throw new ApiError(409, "confirmation_stale");
-      const move: OfflineMoveWrite<Uint8Array | ByteSnapshotRef> = {
+      const move: OfflineMoveWrite = {
         ...intent,
         operationId: request.operationId,
         deviceWriteOrder: await nextDeviceWriteOrder(this.database),
       };
-      // The bytes read for the move are stored once; applying reuses them from memory.
-      const capture = new ByteSnapshotCapture();
+
       const stored = await putMoveIntent(this.database, move, capture);
       await this.#apply(stored, capture.bytes);
       this.observe(stored);
@@ -881,6 +856,60 @@ export class OfflineMoves {
       if (!edited.has(updated.path))
         await this.vault.write(updated.path, encoder.encode(file.content));
     }
+    const capture = new ByteSnapshotCapture();
+    const changedTrash: LocalPendingOperationRecord[] = [];
+    for (const queued of pending) {
+      if (!queued.trash) continue;
+      let changed = false;
+      for (const item of queued.trash.items) {
+        if (item.pendingOperationId !== intent.operationId) continue;
+        const entry = offline.entries.find(
+          (entry) => entry.destinationPath === item.path,
+        );
+        if (!entry) continue;
+        const updated = canonical.get(item.path);
+        item.confirmed = {
+          revision: updated?.revision ?? entry.replica.revision,
+          content: await capture.capture(
+            entry.replica.entryType === "directory"
+              ? new Uint8Array()
+              : entry.replica.entryType === "symlink"
+                ? (entry.replica.linkTargetBytes ??
+                  encoder.encode(entry.replica.linkTarget))
+                : updated
+                  ? encoder.encode(updated.content)
+                  : entry.rewrittenContent === undefined
+                    ? (entry.content ?? item.content)
+                    : encoder.encode(entry.rewrittenContent),
+          ),
+        };
+        changed = true;
+      }
+      if (changed) changedTrash.push(queued);
+    }
+    for (const entry of offline.entries) {
+      const updated = canonical.get(entry.destinationPath);
+      const revision = updated?.revision ?? entry.replica.revision;
+      for (const dependent of dependents) {
+        const child = dependent.offline?.entries.find(
+          (item) => item.replica.path === entry.destinationPath,
+        );
+        if (!child) continue;
+        child.replica = { ...child.replica, revision, synced: true };
+        const content = updated
+          ? encoder.encode(updated.content)
+          : entry.rewrittenContent === undefined
+            ? entry.content
+            : encoder.encode(entry.rewrittenContent);
+        child.content = content && (await capture.capture(content));
+        if (
+          dependent.offline &&
+          entry.destinationPath in dependent.offline.referenceRevisions
+        )
+          dependent.offline.referenceRevisions[entry.destinationPath] =
+            revision;
+      }
+    }
     await writeAtomically(
       this.database,
       [
@@ -891,38 +920,8 @@ export class OfflineMoves {
         "byteSnapshots",
       ],
       async (transaction) => {
-        // Bytes the move already stored keep their snapshot; converted text gets a new one.
-        const capture = new ByteSnapshotCapture();
-        for (const queued of pending) {
-          if (!queued.trash) continue;
-          let changed = false;
-          for (const item of queued.trash.items) {
-            if (item.pendingOperationId !== intent.operationId) continue;
-            const entry = offline.entries.find(
-              (entry) => entry.destinationPath === item.path,
-            );
-            if (!entry) continue;
-            const updated = canonical.get(item.path);
-            item.confirmed = {
-              revision: updated?.revision ?? entry.replica.revision,
-              content: capture.ref(
-                entry.replica.entryType === "directory"
-                  ? new Uint8Array()
-                  : entry.replica.entryType === "symlink"
-                    ? (entry.replica.linkTargetBytes ??
-                      encoder.encode(entry.replica.linkTarget))
-                    : updated
-                      ? encoder.encode(updated.content)
-                      : entry.rewrittenContent === undefined
-                        ? (entry.content ?? item.content)
-                        : encoder.encode(entry.rewrittenContent),
-              ),
-            };
-            changed = true;
-          }
-          if (changed)
-            await transaction.objectStore("pendingOperations").put(queued);
-        }
+        for (const queued of changedTrash)
+          await transaction.objectStore("pendingOperations").put(queued);
         for (const entry of offline.entries) {
           const current = await transaction
             .objectStore("replica")
@@ -954,25 +953,6 @@ export class OfflineMoves {
               synced: !edited.has(entry.destinationPath),
               size: updated?.size ?? current.size,
             });
-          for (const dependent of dependents) {
-            const child = dependent.offline?.entries.find(
-              (item) => item.replica.path === entry.destinationPath,
-            );
-            if (!child) continue;
-            child.replica = { ...child.replica, revision, synced: true };
-            const content = updated
-              ? encoder.encode(updated.content)
-              : entry.rewrittenContent === undefined
-                ? entry.content
-                : encoder.encode(entry.rewrittenContent);
-            child.content = content && capture.ref(content);
-            if (
-              dependent.offline &&
-              entry.destinationPath in dependent.offline.referenceRevisions
-            )
-              dependent.offline.referenceRevisions[entry.destinationPath] =
-                revision;
-          }
         }
         for (const dependent of dependents) {
           if (!dependent.offline) continue;
@@ -1068,23 +1048,10 @@ export class OfflineMoves {
     );
   }
 
-  async readFile(path: string): Promise<VaultFileResponse | undefined> {
-    const intents = await this.database.getAll("moveIntents");
-    const original = intents
-      .filter((intent) => intent.offline && !intent.offline.applied)
-      .flatMap((intent) => intent.offline?.entries ?? [])
-      .find((entry) => entry.replica.path === path);
-    if (
-      !original &&
-      !intents.some(
-        (intent) =>
-          intent.offline?.applied &&
-          intent.offline.entries.some(
-            (entry) => entry.destinationPath === path,
-          ),
-      )
-    )
-      return undefined;
+  async readFile(
+    path: string,
+    original?: NonNullable<MoveIntentRecord["offline"]>["entries"][number],
+  ): Promise<VaultFileResponse | undefined> {
     const replica =
       original?.replica ?? (await this.database.get("replica", path));
     if (!replica) return undefined;

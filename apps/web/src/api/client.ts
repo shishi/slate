@@ -147,6 +147,10 @@ async function foregroundRequest<T>(
   }
 }
 
+export function readServerFile(api: BrowserApi, path: string) {
+  return (api.readServerFile ?? api.readFile)(path);
+}
+
 export const browserApi: BrowserApi = {
   readLinkMetadata: async (url) =>
     foregroundRequest(async (options) =>
@@ -360,7 +364,10 @@ export const browserApi: BrowserApi = {
     foregroundRequest(async (options) =>
       unwrap(await getApiV1ReferenceIndex(options, networkFetch), 200),
     ),
-  saveText: async ({ precedingOperationId: _, ...request }, signal) =>
+  saveText: async (
+    { precedingOperationId: _, submittedDraftId: _draft, ...request },
+    signal,
+  ) =>
     unwrap(
       await postApiV1OperationsSave(
         request,

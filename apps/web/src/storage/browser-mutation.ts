@@ -401,8 +401,15 @@ export async function registerPendingMutationClaim(
   database: SlateDatabase,
   operation: LocalPendingOperationRecord,
   capture?: ByteSnapshotCapture,
+  submittedDraftId?: string,
 ): Promise<PendingMutationClaim> {
   const claimId = operation.operationId;
+  const checkLegacyDraft =
+    submittedDraftId === undefined &&
+    !operation.upload &&
+    !operation.createDirectory &&
+    !operation.createFile &&
+    !operation.trash;
   // Only a claim that stores bytes or reuses a stored reference takes the
   // snapshot store, so a text save never waits behind a large snapshot read.
   const stores: StoreNames<SlateDatabaseSchema>[] = [
@@ -412,6 +419,7 @@ export async function registerPendingMutationClaim(
     "pendingOperations",
     "conflicts",
     "undoIntents",
+    ...(checkLegacyDraft ? (["drafts"] as const) : []),
     ...(capture?.touchesSnapshots ? (["byteSnapshots"] as const) : []),
   ];
   return writeAtomically(database, stores, async (transaction) => {
@@ -489,7 +497,23 @@ export async function registerPendingMutationClaim(
         record.operationId !== operation.operationId &&
         record.path === resolution.path,
     );
+    const draft = checkLegacyDraft
+      ? await transaction.objectStore("drafts").get(resolution.path)
+      : undefined;
+    const submittedDraft =
+      submittedDraftId !== undefined
+        ? { draftId: submittedDraftId }
+        : draft &&
+            !draft.draftId &&
+            draft.content === operation.content &&
+            (!draft.baseRevision ||
+              draft.baseRevision === operation.baseRevision) &&
+            draft.authoredAt === operation.authoredAt &&
+            draft.frontmatterSource === operation.frontmatterSource
+          ? { revision: draft.revision, updatedAt: draft.updatedAt }
+          : undefined;
     const claim: PendingMutationClaim = {
+      ...(submittedDraft ? { submittedDraft } : {}),
       claimId,
       kind: "pending",
       requestedPath: operation.path,

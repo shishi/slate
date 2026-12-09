@@ -1,4 +1,4 @@
-import { sha256 } from "@noble/hashes/sha2.js";
+import { digestBytes } from "./sha256";
 
 export function operationId(): string {
   if (typeof globalThis.crypto.randomUUID === "function") {
@@ -13,18 +13,86 @@ export function operationId(): string {
     .join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10).join("")}`;
 }
 
+const chunkSize = 4 * 1024 * 1024;
+
+type HashedBytes = { bytes: Uint8Array<ArrayBuffer>; digest: string };
+
+export async function hashByteCopy(content: Uint8Array): Promise<HashedBytes> {
+  const bytes = new Uint8Array(content.byteLength);
+  if (content.byteLength <= chunkSize || typeof window === "undefined") {
+    bytes.set(content);
+    return { bytes, digest: await digestBytes(bytes) };
+  }
+
+  const continuation = new MessageChannel();
+  try {
+    let started = performance.now();
+    for (let offset = 0; offset < content.byteLength; offset += chunkSize) {
+      bytes.set(content.subarray(offset, offset + chunkSize), offset);
+      if (performance.now() - started >= 8) {
+        await new Promise<void>((resolve) => {
+          continuation.port1.onmessage = () => resolve();
+          continuation.port2.postMessage(null);
+        });
+        started = performance.now();
+      }
+    }
+  } finally {
+    continuation.port1.close();
+    continuation.port2.close();
+  }
+  return runByteWorker(bytes);
+}
+
+type UploadBytes = Uint8Array<ArrayBuffer>[];
+
+export async function readUploadBytes(
+  files: readonly Blob[],
+): Promise<UploadBytes> {
+  if (
+    typeof Worker === "undefined" ||
+    files.reduce((total, file) => total + file.size, 0) <= chunkSize
+  )
+    return Promise.all(
+      files.map(async (file) => new Uint8Array(await file.arrayBuffer())),
+    );
+  return runByteWorker(files);
+}
+
+function runByteWorker(input: readonly Blob[]): Promise<UploadBytes>;
+function runByteWorker(input: Uint8Array<ArrayBuffer>): Promise<HashedBytes>;
+async function runByteWorker(
+  input: readonly Blob[] | Uint8Array<ArrayBuffer>,
+): Promise<UploadBytes | HashedBytes> {
+  const worker = new Worker(new URL("./sha256.worker.ts", import.meta.url), {
+    type: "module",
+  });
+  try {
+    return await new Promise<UploadBytes | HashedBytes>((resolve, reject) => {
+      worker.onmessage = ({
+        data,
+      }: MessageEvent<UploadBytes | HashedBytes | { error: string }>) => {
+        if ("error" in data) reject(new Error(data.error));
+        else resolve(data);
+      };
+      worker.onerror = (event) => reject(new Error(event.message));
+      worker.onmessageerror = () => reject(new Error("digest_message_error"));
+      worker.postMessage(
+        input,
+        input instanceof Uint8Array ? [input.buffer] : [],
+      );
+    });
+  } finally {
+    worker.terminate();
+  }
+}
+
 export async function sha256Digest(content: Uint8Array): Promise<string> {
-  const digestSource =
-    content.buffer instanceof ArrayBuffer &&
-    !("resizable" in content.buffer && content.buffer.resizable)
+  if (content.byteLength > chunkSize)
+    return (await hashByteCopy(content)).digest;
+  const source =
+    content.buffer instanceof ArrayBuffer && !content.buffer.resizable
       ? new Uint8Array(content.buffer, content.byteOffset, content.byteLength)
       : Uint8Array.from(content);
-  const digest = globalThis.crypto.subtle
-    ? new Uint8Array(
-        await globalThis.crypto.subtle.digest("SHA-256", digestSource),
-      )
-    : sha256(digestSource);
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join(
-    "",
-  );
+  return digestBytes(source);
 }

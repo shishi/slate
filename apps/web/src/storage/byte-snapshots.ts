@@ -3,8 +3,7 @@ import {
   decodeTextToUtf8,
   type TextFormat,
 } from "../../../../shared/text-codec";
-import { operationId } from "../ui/browser-crypto";
-import { equalBytes } from "./bytes";
+import { hashByteCopy } from "../ui/browser-crypto";
 import type {
   ConflictRecord,
   LocalPendingOperationRecord,
@@ -14,12 +13,6 @@ import type {
   SlateDatabase,
   SlateDatabaseSchema,
 } from "./database";
-import {
-  type DeviceWrite,
-  lastDeviceWrite,
-  queuedWritesAt,
-} from "./device-write-order";
-import type { LocalVault } from "./local-vault";
 
 declare const byteSnapshotIdBrand: unique symbol;
 export type ByteSnapshotId = string & { readonly [byteSnapshotIdBrand]: true };
@@ -79,10 +72,6 @@ export class ByteSnapshotMissingError extends Error {
   constructor() {
     super("byte_snapshot_missing");
   }
-}
-
-export function newByteSnapshotId(): ByteSnapshotId {
-  return operationId() as ByteSnapshotId;
 }
 
 export function isByteSnapshotRef(value: unknown): value is ByteSnapshotRef {
@@ -224,158 +213,6 @@ export function uploadDeviceBytes(file: {
     : file.content;
 }
 
-/** A snapshot a record holds for a path, and whether the device copy is certain to have its bytes. */
-type HeldSnapshot = { snapshot: ByteSnapshotRef; onDevice: boolean };
-
-/** The snapshot `move` holds for the file it put on the device at `path` unchanged. */
-function movedSnapshot(
-  move: MoveIntentRecord,
-  path: string,
-): HeldSnapshot | undefined {
-  const offline = move.offline;
-  if (!offline?.applied) return undefined;
-  const entry = offline.entries.find((entry) => entry.destinationPath === path);
-  if (!entry?.content || entry.rewrittenContent !== undefined) return undefined;
-  // A confirmed write the move waited for replaces the bytes of the entries it
-  // wrote, before the device copy follows. Other entries keep what the move wrote.
-  const replaced = offline.dependencies?.some(
-    (dependency) =>
-      offline.completedDependencies?.includes(dependency.operationId) &&
-      dependency.paths.includes(entry.replica.path),
-  );
-  return { snapshot: entry.content, onDevice: !replaced };
-}
-
-/** The file the upload `write` put on the device at `path`. */
-function uploadedFile(write: LocalPendingOperationRecord, path: string) {
-  const upload = write.upload;
-  if (!upload || upload.request || write.createDirectory) return undefined;
-  // Mirrors what enqueue writes: each listed file, or else the upload itself.
-  return upload.files
-    ? upload.files.find(
-        (file) =>
-          file.path === path && (!file.entryType || file.entryType === "file"),
-      )
-    : write.path === path
-      ? upload
-      : undefined;
-}
-
-/** The snapshot the upload `write` put on the device at `path` without converting it. */
-async function uploadedSnapshot(
-  database: SlateDatabase,
-  write: LocalPendingOperationRecord,
-  path: string,
-): Promise<ByteSnapshotRef | undefined> {
-  const file = uploadedFile(write, path);
-  if (!file?.textFormat) return file?.content;
-  // The device holds text as UTF-8 without a BOM; only bytes already in that form are kept as they are.
-  if (file.textFormat.encoding !== "utf-8" || file.textFormat.bom)
-    return undefined;
-  const bytes = await readByteSnapshot(database, file.content);
-  return bytes && uploadDeviceBytes({ ...file, content: bytes }) === bytes
-    ? file.content
-    : undefined;
-}
-
-/**
- * The bytes of the device copy at `path`, for a record that keeps them: the
- * snapshot that already holds them, so that they are not read and stored again,
- * or else the bytes read from the device.
- * A snapshot is returned only when it is certain to equal the device copy. The
- * copy comes from whichever changed the device last, a queued write at the path
- * or an offline move that names it. That record's snapshot is certain when it is
- * an upload stored unconverted or a move that carried the bytes unchanged. When
- * the records cannot say which came last, or the last one's bytes were replaced
- * since, a snapshot is used only if it holds the very bytes read from the device.
- */
-export async function deviceCopyBytes(
-  database: SlateDatabase,
-  vault: Pick<LocalVault, "read">,
-  operations: readonly PendingOperationRecord[],
-  moveIntents: readonly MoveIntentRecord[],
-  path: string,
-): Promise<ByteSnapshotRef | Uint8Array | undefined> {
-  type Writer = DeviceWrite &
-    ({ write: LocalPendingOperationRecord } | { move: MoveIntentRecord });
-  const writers: Writer[] = [
-    ...queuedWritesAt(operations, path).map((write) => ({
-      deviceWriteOrder: write.deviceWriteOrder,
-      write,
-    })),
-    ...moveIntents
-      .filter((intent) =>
-        intent.offline?.entries.some(
-          (entry) =>
-            entry.replica.path === path || entry.destinationPath === path,
-        ),
-      )
-      .map((move) => ({ deviceWriteOrder: move.deviceWriteOrder, move })),
-  ];
-  const held = async (writer: Writer): Promise<HeldSnapshot | undefined> => {
-    if ("move" in writer) return movedSnapshot(writer.move, path);
-    const snapshot = await uploadedSnapshot(database, writer.write, path);
-    return snapshot && { snapshot, onDevice: true };
-  };
-  const last = lastDeviceWrite(writers);
-  const candidates =
-    last === "unknown"
-      ? await Promise.all(writers.map(held))
-      : [last && (await held(last))];
-  if (last !== "unknown" && candidates[0]?.onDevice)
-    return candidates[0].snapshot;
-  const bytes = await vault.read(path);
-  if (!bytes) return undefined;
-  return (
-    (await snapshotHolding(
-      database,
-      candidates.map((candidate) => candidate?.snapshot),
-      bytes,
-    )) ?? bytes
-  );
-}
-
-/** The first of `snapshots` that holds exactly `bytes`. */
-async function snapshotHolding(
-  database: SlateDatabase,
-  snapshots: ReadonlyArray<ByteSnapshotRef | undefined>,
-  bytes: Uint8Array,
-): Promise<ByteSnapshotRef | undefined> {
-  for (const snapshot of snapshots) {
-    if (snapshot?.byteLength !== bytes.byteLength) continue;
-    const stored = await readByteSnapshot(database, snapshot);
-    if (stored && equalBytes(stored, bytes)) return snapshot;
-  }
-  return undefined;
-}
-
-/**
- * `bytes` built from the text of the file at `path`, for a record that keeps
- * them: the snapshot a queued upload or an offline move holds for the file when
- * it has exactly these bytes, as it does while the text is as uploaded, or else
- * `bytes` themselves.
- */
-export async function textCopyBytes(
-  database: SlateDatabase,
-  operations: readonly PendingOperationRecord[],
-  moveIntents: readonly MoveIntentRecord[],
-  path: string,
-  bytes: Uint8Array,
-): Promise<ByteSnapshotRef | Uint8Array> {
-  return (
-    (await snapshotHolding(
-      database,
-      [
-        ...queuedWritesAt(operations, path).map(
-          (write) => uploadedFile(write, path)?.content,
-        ),
-        ...moveIntents.map((move) => movedSnapshot(move, path)?.snapshot),
-      ],
-      bytes,
-    )) ?? bytes
-  );
-}
-
 function refsOf(
   visit: (collect: (ref: ByteSnapshotRef) => ByteSnapshotRef) => void,
 ): ByteSnapshotRef[] {
@@ -442,71 +279,81 @@ export async function writeAtomically<
   }
 }
 
-/**
- * Turns byte arrays into references for one write. The same array object gets the
- * same reference, so a batch upload's first file and its primary content stay one snapshot.
- */
+type SnapshotSource = Uint8Array | ByteSnapshotRef;
+
+/** Holds the bytes for one write until their owner and any missing snapshots commit together. */
 export class ByteSnapshotCapture {
   readonly #refs = new Map<Uint8Array, ByteSnapshotRef>();
   readonly #bytes = new Map<ByteSnapshotId, Uint8Array>();
-  readonly #added: ByteSnapshotId[] = [];
-  readonly #copied = new Set<ByteSnapshotId>();
+  readonly #needed = new Set<ByteSnapshotId>();
 
-  /** `stored` are snapshots already written; capturing their arrays reuses them instead of adding copies. */
-  constructor(stored: ReadonlyMap<ByteSnapshotId, Uint8Array> = new Map()) {
-    for (const [byteSnapshotId, bytes] of stored) {
+  constructor(stored?: ReadonlyMap<ByteSnapshotId, Uint8Array>) {
+    for (const [byteSnapshotId, bytes] of stored ?? []) {
       this.#refs.set(bytes, { byteSnapshotId, byteLength: bytes.byteLength });
       this.#bytes.set(byteSnapshotId, bytes);
     }
   }
 
-  readonly ref = (bytes: Uint8Array | ByteSnapshotRef): ByteSnapshotRef => {
-    if (isByteSnapshotRef(bytes)) {
-      if (!this.#bytes.has(bytes.byteSnapshotId))
-        this.#copied.add(bytes.byteSnapshotId);
-      return bytes;
+  async capture(value: SnapshotSource): Promise<ByteSnapshotRef> {
+    if (isByteSnapshotRef(value)) {
+      this.#needed.add(value.byteSnapshotId);
+      return value;
     }
-    const known = this.#refs.get(bytes);
-    if (known) return known;
-    const ref = {
-      byteSnapshotId: newByteSnapshotId(),
-      byteLength: bytes.byteLength,
-    };
-    this.#refs.set(bytes, ref);
-    this.#bytes.set(ref.byteSnapshotId, bytes);
-    this.#added.push(ref.byteSnapshotId);
+    let ref = this.#refs.get(value);
+    if (!ref) {
+      const { digest, bytes } = await hashByteCopy(value);
+      ref = {
+        byteSnapshotId: digest as ByteSnapshotId,
+        byteLength: bytes.byteLength,
+      };
+      this.#refs.set(value, ref);
+      this.#bytes.set(ref.byteSnapshotId, bytes);
+    }
+    this.#needed.add(ref.byteSnapshotId);
+    return ref;
+  }
+
+  async prepare(
+    visit: (collect: (value: SnapshotSource) => void) => unknown,
+  ): Promise<void> {
+    const values = new Set<SnapshotSource>();
+    visit((value) => values.add(value));
+    for (const value of values) await this.capture(value);
+  }
+
+  readonly ref = (value: SnapshotSource): ByteSnapshotRef => {
+    if (isByteSnapshotRef(value)) return value;
+    const ref = this.#refs.get(value);
+    if (!ref) throw new Error("snapshot_not_prepared");
     return ref;
   };
 
-  /** Every byte sequence this capture knows by reference, for reading records back without IndexedDB. */
+  async operation(value: LocalPendingOperationRecord<SnapshotSource>) {
+    await this.prepare((collect) => mapOperationBytes(value, collect));
+    return mapOperationBytes(value, this.ref);
+  }
+
+  async conflict(value: ConflictRecord<SnapshotSource>) {
+    await this.prepare((collect) => mapConflictBytes(value, collect));
+    return mapConflictBytes(value, this.ref);
+  }
+
   get bytes(): ReadonlyMap<ByteSnapshotId, Uint8Array> {
     return this.#bytes;
   }
 
-  get hasAdditions(): boolean {
-    return this.#added.length > 0;
-  }
-
-  /** Whether the write needs `byteSnapshots`: to add bytes, or to check that copied references still have theirs. */
   get touchesSnapshots(): boolean {
-    return this.#added.length > 0 || this.#copied.size > 0;
+    return this.#needed.size > 0;
   }
 
-  /**
-   * Adds the new snapshots; call inside the transaction that writes their first owner.
-   * A reference copied from another row must still have its snapshot here, since
-   * collection may have released it after that row was read.
-   */
   async addTo(transaction: AtomicWriteTransaction): Promise<void> {
+    if (!this.#needed.size) return;
     const store = transaction.objectStore("byteSnapshots");
-    const copied = [...this.#copied];
-    this.#copied.clear();
-    const stored = await Promise.all(copied.map((id) => store.getKey(id)));
-    if (stored.includes(undefined)) throw new ByteSnapshotMissingError();
-    // Taken first, so a capture shared by several writes adds each snapshot once.
-    for (const id of this.#added.splice(0)) {
+    for (const id of this.#needed) {
+      if ((await store.getKey(id)) !== undefined) continue;
       const bytes = this.#bytes.get(id);
-      if (bytes) await store.add({ id, bytes });
+      if (!bytes) throw new ByteSnapshotMissingError();
+      await store.add({ id, bytes });
     }
   }
 }
@@ -572,77 +419,58 @@ export async function hydrateConflict(
   return mapConflictBytes(conflict, hydrateBytes(bytes));
 }
 
-/**
- * Writes a record whose byte fields may still hold arrays: each array becomes a
- * snapshot added in the same transaction, and stored references pass through.
- */
-export async function storePendingOperation(
-  transaction: AtomicWriteTransaction,
-  operation: PendingOperationRecord<Uint8Array | ByteSnapshotRef>,
-  capture = new ByteSnapshotCapture(),
-): Promise<PendingOperationRecord> {
-  const stored = mapPendingBytes(operation, capture.ref);
-  await capture.addTo(transaction);
-  await transaction.objectStore("pendingOperations").put(stored);
-  return stored;
-}
-
-export async function storeConflict(
-  transaction: AtomicWriteTransaction,
-  conflict: ConflictRecord<Uint8Array | ByteSnapshotRef>,
-  capture = new ByteSnapshotCapture(),
-): Promise<ConflictRecord> {
-  const stored = mapConflictBytes(conflict, capture.ref);
-  await capture.addTo(transaction);
-  await transaction.objectStore("conflicts").put(stored);
-  return stored;
-}
-
-export async function storeMoveIntent(
-  transaction: AtomicWriteTransaction,
-  intent: MoveIntentRecord<Uint8Array | ByteSnapshotRef>,
-  capture = new ByteSnapshotCapture(),
-): Promise<MoveIntentRecord> {
-  const stored = mapMoveIntentBytes(intent, capture.ref);
-  await capture.addTo(transaction);
-  await transaction.objectStore("moveIntents").put(stored);
-  return stored;
-}
-
-/** Stores the operation with its byte arrays turned into snapshots, in one transaction. */
 export async function putPendingOperation(
   database: SlateDatabase,
-  operation: PendingOperationRecord<Uint8Array | ByteSnapshotRef>,
-  capture?: ByteSnapshotCapture,
+  operation: PendingOperationRecord<SnapshotSource>,
+  capture = new ByteSnapshotCapture(),
 ): Promise<PendingOperationRecord> {
-  return writeAtomically(
+  const stored = operation.serverRequest
+    ? operation
+    : await capture.operation(operation);
+  await writeAtomically(
     database,
     ["pendingOperations", "byteSnapshots"],
-    (transaction) => storePendingOperation(transaction, operation, capture),
+    async (transaction) => {
+      await capture.addTo(transaction);
+      await transaction.objectStore("pendingOperations").put(stored);
+    },
   );
+  return stored;
 }
 
 export async function putConflict(
   database: SlateDatabase,
-  conflict: ConflictRecord<Uint8Array | ByteSnapshotRef>,
+  conflict: ConflictRecord<SnapshotSource>,
 ): Promise<ConflictRecord> {
-  return writeAtomically(
+  const capture = new ByteSnapshotCapture();
+  const stored = await capture.conflict(conflict);
+  await writeAtomically(
     database,
     ["conflicts", "byteSnapshots"],
-    (transaction) => storeConflict(transaction, conflict),
+    async (transaction) => {
+      await capture.addTo(transaction);
+      await transaction.objectStore("conflicts").put(stored);
+    },
   );
+  return stored;
 }
 
 export async function putMoveIntent(
   database: SlateDatabase,
-  intent: MoveIntentRecord<Uint8Array | ByteSnapshotRef>,
-  capture?: ByteSnapshotCapture,
+  intent: MoveIntentRecord<SnapshotSource>,
+  capture = new ByteSnapshotCapture(),
 ): Promise<MoveIntentRecord> {
-  return writeAtomically(
+  await capture.prepare((collect) => mapMoveIntentBytes(intent, collect));
+  const stored = mapMoveIntentBytes(intent, capture.ref);
+  await writeAtomically(
     database,
     ["moveIntents", "byteSnapshots"],
-    (transaction) => storeMoveIntent(transaction, intent, capture),
+    async (transaction) => {
+      await capture.addTo(transaction);
+      await transaction.objectStore("moveIntents").put(stored);
+    },
   );
+  return stored;
 }
 
 export async function readByteSnapshot(
