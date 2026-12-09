@@ -73,21 +73,22 @@ async function uploadThroughExplorer(
             return;
           observation.start = event.timeStamp;
           const frame = () => {
+            const now = performance.now();
             const text = document.body.innerText;
-            if (
-              !observation.reaction &&
-              text.includes("アップロードしています…")
-            )
-              observation.reaction = performance.now();
-            if (
+            const usable =
               text.includes(message) &&
               names.every((name) =>
                 document.querySelector(
                   `[role="treeitem"][aria-label="${name}"]`,
                 ),
-              )
+              );
+            // The progress text, or the result when it comes first, is the reaction.
+            if (
+              !observation.reaction &&
+              (usable || text.includes("アップロードしています…"))
             )
-              observation.usable = performance.now();
+              observation.reaction = now;
+            if (usable) observation.usable = now;
             else requestAnimationFrame(frame);
           };
           requestAnimationFrame(frame);
@@ -116,6 +117,9 @@ async function uploadThroughExplorer(
   const timing = (await page.evaluate(() =>
     Reflect.get(window, "uploadObservation"),
   )) as { start: number; reaction: number; usable: number };
+  // An unseen reaction stays 0, which would read as a negative time.
+  expect(timing.start).toBeGreaterThan(0);
+  expect(timing.reaction).toBeGreaterThanOrEqual(timing.start);
   return {
     reactionMs: timing.reaction - timing.start,
     usableMs: timing.usable - timing.start,
