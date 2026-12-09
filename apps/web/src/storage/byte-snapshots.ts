@@ -246,16 +246,12 @@ function movedSnapshot(
   return { snapshot: entry.content, onDevice: !replaced };
 }
 
-/** The snapshot the upload `write` put on the device at `path` without converting it. */
-async function uploadedSnapshot(
-  database: SlateDatabase,
-  write: LocalPendingOperationRecord,
-  path: string,
-): Promise<ByteSnapshotRef | undefined> {
+/** The file the upload `write` put on the device at `path`. */
+function uploadedFile(write: LocalPendingOperationRecord, path: string) {
   const upload = write.upload;
   if (!upload || upload.request || write.createDirectory) return undefined;
   // Mirrors what enqueue writes: each listed file, or else the upload itself.
-  const file = upload.files
+  return upload.files
     ? upload.files.find(
         (file) =>
           file.path === path && (!file.entryType || file.entryType === "file"),
@@ -263,6 +259,15 @@ async function uploadedSnapshot(
     : write.path === path
       ? upload
       : undefined;
+}
+
+/** The snapshot the upload `write` put on the device at `path` without converting it. */
+async function uploadedSnapshot(
+  database: SlateDatabase,
+  write: LocalPendingOperationRecord,
+  path: string,
+): Promise<ByteSnapshotRef | undefined> {
+  const file = uploadedFile(write, path);
   if (!file?.textFormat) return file?.content;
   // The device holds text as UTF-8 without a BOM; only bytes already in that form are kept as they are.
   if (file.textFormat.encoding !== "utf-8" || file.textFormat.bom)
@@ -321,12 +326,54 @@ export async function deviceCopyBytes(
     return candidates[0].snapshot;
   const bytes = await vault.read(path);
   if (!bytes) return undefined;
-  for (const candidate of candidates) {
-    if (candidate?.snapshot.byteLength !== bytes.byteLength) continue;
-    const stored = await readByteSnapshot(database, candidate.snapshot);
-    if (stored && equalBytes(stored, bytes)) return candidate.snapshot;
+  return (
+    (await snapshotHolding(
+      database,
+      candidates.map((candidate) => candidate?.snapshot),
+      bytes,
+    )) ?? bytes
+  );
+}
+
+/** The first of `snapshots` that holds exactly `bytes`. */
+async function snapshotHolding(
+  database: SlateDatabase,
+  snapshots: ReadonlyArray<ByteSnapshotRef | undefined>,
+  bytes: Uint8Array,
+): Promise<ByteSnapshotRef | undefined> {
+  for (const snapshot of snapshots) {
+    if (snapshot?.byteLength !== bytes.byteLength) continue;
+    const stored = await readByteSnapshot(database, snapshot);
+    if (stored && equalBytes(stored, bytes)) return snapshot;
   }
-  return bytes;
+  return undefined;
+}
+
+/**
+ * `bytes` built from the text of the file at `path`, for a record that keeps
+ * them: the snapshot a queued upload or an offline move holds for the file when
+ * it has exactly these bytes, as it does while the text is as uploaded, or else
+ * `bytes` themselves.
+ */
+export async function textCopyBytes(
+  database: SlateDatabase,
+  operations: readonly PendingOperationRecord[],
+  moveIntents: readonly MoveIntentRecord[],
+  path: string,
+  bytes: Uint8Array,
+): Promise<ByteSnapshotRef | Uint8Array> {
+  return (
+    (await snapshotHolding(
+      database,
+      [
+        ...queuedWritesAt(operations, path).map(
+          (write) => uploadedFile(write, path)?.content,
+        ),
+        ...moveIntents.map((move) => movedSnapshot(move, path)?.snapshot),
+      ],
+      bytes,
+    )) ?? bytes
+  );
 }
 
 function refsOf(

@@ -1098,6 +1098,110 @@ test("stores an unedited UTF-8 text upload once when it is moved offline", async
   expect(await database.count("byteSnapshots")).toBe(0);
 });
 
+const memo = new TextEncoder().encode("memo\n");
+
+async function uploadMemo(api: BrowserApi): Promise<void> {
+  await api.uploadFiles?.({
+    ...audit,
+    operationId: "upload",
+    parentPath: "",
+    files: [new File([memo], "memo.txt")],
+  });
+}
+
+function copyMemo(api: BrowserApi, sourcePath = "memo.txt") {
+  return api.duplicateEntry({
+    ...audit,
+    operationId: "copy",
+    sourcePath,
+    destinationPath: "copy.txt",
+  });
+}
+
+test("stores an unedited UTF-8 text upload once when it is copied offline", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadMemo(device.api);
+
+  await copyMemo(device.api);
+
+  expect(await database.count("byteSnapshots")).toBe(1);
+  expect(await device.vault.read("copy.txt")).toEqual(memo);
+  await device.reconnect();
+  expect(sentFiles(device.sent)).toEqual([
+    { operationId: "upload", files: [[109, 101, 109, 111, 10]] },
+    { operationId: "copy", files: [[109, 101, 109, 111, 10]] },
+  ]);
+  expect(device.server.get("copy.txt")).toEqual(memo);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
+test("stores an unedited UTF-8 text upload once when it is moved offline and then copied", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const device = offlineDevice();
+  await uploadMemo(device.api);
+  await renameOffline(device.api, "memo.txt", "moved.txt");
+
+  await copyMemo(device.api, "moved.txt");
+
+  expect(await database.count("byteSnapshots")).toBe(1);
+  expect(await device.vault.read("copy.txt")).toEqual(memo);
+  await device.reconnect();
+  expect(device.server.get("moved.txt")).toEqual(memo);
+  expect(device.server.get("copy.txt")).toEqual(memo);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
+test("stores the edited text for a copy of a text upload edited offline", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadMemo(device.api);
+  const replica = await database.get("replica", "memo.txt");
+  await device.engine.enqueue({
+    path: "memo.txt",
+    baseRevision: replica?.revision ?? "",
+    content: "edit\n",
+  });
+
+  await copyMemo(device.api);
+
+  expect(await database.count("byteSnapshots")).toBe(2);
+  expect(await device.vault.read("copy.txt")).toEqual(
+    new Uint8Array([101, 100, 105, 116, 10]),
+  );
+});
+
+test("queues a text copy with its own bytes when the upload it follows is sent meanwhile", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadMemo(device.api);
+  const enqueue = device.engine.enqueue.bind(device.engine);
+  let sentMeanwhile = false;
+  vi.spyOn(device.engine, "enqueue").mockImplementation((async (
+    input: EnqueueOperation,
+  ) => {
+    if (!sentMeanwhile && "upload" in input && input.upload?.copy) {
+      sentMeanwhile = true;
+      // The upload is sent, and its bytes released, after the copy read its record.
+      await device.reconnect();
+      device.network.online = false;
+    }
+    return enqueue(input);
+  }) as SyncEngine["enqueue"]);
+
+  expect(await copyMemo(device.api)).toMatchObject({ queued: true });
+
+  expect(sentMeanwhile).toBe(true);
+  expect(await device.vault.read("copy.txt")).toEqual(memo);
+  await device.reconnect();
+  expect(sentFiles(device.sent)).toEqual([
+    { operationId: "upload", files: [[109, 101, 109, 111, 10]] },
+    { operationId: "copy", files: [[109, 101, 109, 111, 10]] },
+  ]);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
 test("stores an upload once when it is moved offline and then moved to Trash", async () => {
   database = await openSlateDatabase(databaseName);
   await database.put("settings", { key: "autoUpdateLinks", value: false });

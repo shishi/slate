@@ -76,6 +76,7 @@ import {
   isByteSnapshotRef,
   readByteSnapshot,
   readByteSnapshots,
+  textCopyBytes,
 } from "../storage/byte-snapshots";
 import { equalBytes } from "../storage/bytes";
 import {
@@ -3063,7 +3064,7 @@ export function createOfflineApi(
           )
             throw new Error("offline_copy_unavailable");
           let frontmatterSource = replica.frontmatterSource;
-          // Text is copied as it was last saved; only other files reuse a snapshot.
+          // Text is copied as it was last saved.
           if (editable && !isByteSnapshotRef(content)) {
             if (!replica.textFormat)
               throw new Error("offline_copy_unavailable");
@@ -3117,7 +3118,17 @@ export function createOfflineApi(
               } else value = duplicated.content;
               if (duplicated.warning) warnings.add(duplicated.warning);
             }
-            content = encodeEditableText(value, replica.textFormat);
+            const encoded = encodeEditableText(value, replica.textFormat);
+            content =
+              reuseStoredBytes && replica.uploadOperationId
+                ? await textCopyBytes(
+                    database,
+                    pending,
+                    intents,
+                    replica.path,
+                    encoded,
+                  )
+                : encoded;
           }
           files.push({
             path: destinationPath,
