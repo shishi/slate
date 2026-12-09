@@ -409,6 +409,30 @@ test("uploads a large Explorer file offline and preserves every byte through bro
       )
       .toBe(0);
     measurements.reconnectMs = performance.now() - reconnectStarted;
+    // The sent upload releases its stored bytes once nothing refers to them.
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const database = await new Promise<IDBDatabase>((resolve, reject) => {
+            const opening = indexedDB.open("slate");
+            opening.onsuccess = () => resolve(opening.result);
+            opening.onerror = () => reject(opening.error);
+          });
+          try {
+            return await new Promise<number>((resolve, reject) => {
+              const reading = database
+                .transaction("byteSnapshots")
+                .objectStore("byteSnapshots")
+                .count();
+              reading.onsuccess = () => resolve(reading.result);
+              reading.onerror = () => reject(reading.error);
+            });
+          } finally {
+            database.close();
+          }
+        }),
+      )
+      .toBe(0);
     const saved = await readFile(join(process.cwd(), "data/e2e-vault", path));
     measurements.saved = { size: saved.length, sha256: digest(saved) };
     expect(measurements.saved).toEqual(expected);
