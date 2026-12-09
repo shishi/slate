@@ -2372,6 +2372,118 @@ describe("SyncProvider", () => {
     view.unmount();
   });
 
+  /** Session locks as the browser grants them while another tab's session lasts. */
+  function sessionLocksWithAnotherTab() {
+    const session = { held: true };
+    const ended = Promise.withResolvers<void>();
+    const exclusiveRequests: Array<"if available" | "waits"> = [];
+    vi.stubGlobal("navigator", {
+      onLine: false,
+      storage: { persist: async () => true },
+      locks: {
+        request: (
+          lockName: string,
+          options: LockOptions,
+          operation: (lock: object | null) => unknown,
+        ) => {
+          if (
+            lockName !== "slate-local-data-session" ||
+            options.mode !== "exclusive"
+          )
+            return Promise.resolve(operation({}));
+          exclusiveRequests.push(options.signal ? "waits" : "if available");
+          if (!session.held) return Promise.resolve(operation({}));
+          if (options.ifAvailable) return Promise.resolve(operation(null));
+          return new Promise((resolve, reject) => {
+            options.signal?.addEventListener("abort", () =>
+              reject(options.signal?.reason),
+            );
+            void ended.promise.then(() => resolve(operation({})));
+          });
+        },
+      },
+    });
+    return {
+      exclusiveRequests,
+      endOtherSession: () => {
+        session.held = false;
+        ended.resolve();
+      },
+    };
+  }
+
+  test("opens after a retry pressed just before the tab that blocked the start ends its session", async () => {
+    const databaseName = `slate-provider-closing-tab-${crypto.randomUUID()}`;
+    const locks = sessionLocksWithAnotherTab();
+    let prepared = false;
+    const view = render(
+      <SyncProvider
+        api={transportApi(async () => Promise.reject())}
+        openDatabase={async () => {
+          if (!prepared) throw new DatabaseUpgradeBlockedError();
+          return openSlateDatabase(databaseName);
+        }}
+        prepareDatabase={async () => {
+          prepared = true;
+        }}
+      >
+        <p>opened after retry</p>
+      </SyncProvider>,
+    );
+    try {
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "別の Slate タブを閉じてから再試行してください。",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+      await waitFor(() =>
+        expect(locks.exclusiveRequests).toEqual(["if available", "waits"]),
+      );
+      locks.endOtherSession();
+
+      expect(await screen.findByText("opened after retry")).toBeVisible();
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
+  test("retries a start that failed for another reason without waiting for the other open tab", async () => {
+    const databaseName = `slate-provider-open-tab-${crypto.randomUUID()}`;
+    const locks = sessionLocksWithAnotherTab();
+    let attempts = 0;
+    const view = render(
+      <SyncProvider
+        api={transportApi(async () => Promise.reject())}
+        openDatabase={async () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("storage unavailable");
+          return openSlateDatabase(databaseName);
+        }}
+        prepareDatabase={async () => {}}
+      >
+        <p>opened after retry</p>
+      </SyncProvider>,
+    );
+    try {
+      await screen.findByRole("alert");
+
+      fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+
+      expect(
+        await screen.findByText("opened after retry", undefined, {
+          timeout: 3000,
+        }),
+      ).toBeVisible();
+      expect(locks.exclusiveRequests).toEqual(["if available", "if available"]);
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
   test("allows updating with durable stale-path claims when synchronization cannot complete", async () => {
     const databaseName = `slate-provider-stale-${crypto.randomUUID()}`;
     const database = await openSlateDatabase(databaseName);

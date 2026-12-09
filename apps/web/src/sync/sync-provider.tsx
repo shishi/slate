@@ -5329,7 +5329,9 @@ export function SyncProvider({
   const [initializationError, setInitializationError] = useState<
     "blocked" | "storage_full" | "other" | null
   >(null);
-  const [initializationAttempt, setInitializationAttempt] = useState(0);
+  // A new object starts initialization again. `afterBlocked` marks a retry of a
+  // start that another tab blocked.
+  const [initialization, setInitialization] = useState({ afterBlocked: false });
   const [erasureState, setErasureState] = useState<
     "stopping" | "pending" | "erased" | "blocked" | "failed" | null
   >(null);
@@ -5401,7 +5403,7 @@ export function SyncProvider({
       setDraftStatus(null);
       setStaleRecoveries([]);
       setErasureState(null);
-      setInitializationAttempt((attempt) => attempt + 1);
+      setInitialization({ afterBlocked: false });
     } catch {
       setResumeError(ja.sync.resumeFailed);
     }
@@ -5447,15 +5449,15 @@ export function SyncProvider({
     };
     closeSession.current = close;
     setInitializationError(null);
-    const initializing = (async (attempt: number) => {
+    const initializing = (async () => {
       // Only a tab holding the exclusive session converts stored data; a tab of
       // an earlier version still writing it keeps the others from opening it.
       if (navigator.locks && prepareDatabase) {
-        // A retry follows closing the other tabs, so it waits for their sessions to end.
-        const waited =
-          attempt > 0
-            ? AbortSignal.timeout(CLOSED_TAB_SESSION_WAIT_MS)
-            : undefined;
+        // That retry follows closing the other tabs, so it waits for their
+        // sessions to end. Any other start would only wait on tabs left open.
+        const waited = initialization.afterBlocked
+          ? AbortSignal.timeout(CLOSED_TAB_SESSION_WAIT_MS)
+          : undefined;
         let granted = false;
         try {
           await navigator.locks.request(
@@ -6026,7 +6028,7 @@ export function SyncProvider({
         online && (await staleMutationRecoveries(database)).length === 0,
         online,
       ).catch(() => undefined);
-    })(initializationAttempt);
+    })();
     void initializing.catch((error) => {
       if (active) {
         setInitializationError(
@@ -6044,13 +6046,7 @@ export function SyncProvider({
     return () => {
       void close();
     };
-  }, [
-    api,
-    openDatabase,
-    prepareDatabase,
-    initializationAttempt,
-    eraseLocalData,
-  ]);
+  }, [api, openDatabase, prepareDatabase, initialization, eraseLocalData]);
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
@@ -6290,7 +6286,11 @@ export function SyncProvider({
               : ja.sync.initializationFailed}
         </p>
         <button
-          onClick={() => setInitializationAttempt((attempt) => attempt + 1)}
+          onClick={() =>
+            setInitialization({
+              afterBlocked: initializationError === "blocked",
+            })
+          }
           type="button"
         >
           {ja.sync.retry}
