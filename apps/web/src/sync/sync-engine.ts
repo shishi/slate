@@ -2488,10 +2488,10 @@ export class SyncEngine {
         const hydration = await this.#hydrateStored(currentOperation);
         if (!hydration) continue;
         // Cancelling a Trash or copy stays possible until its request is about to start.
-        if (
+        const marksStart =
           (currentOperation.trash && !currentOperation.trash.started) ||
-          (currentOperation.upload?.copy && !currentOperation.upload.started)
-        ) {
+          (currentOperation.upload?.copy && !currentOperation.upload.started);
+        if (marksStart) {
           const started = await this.#mutationGate.runExclusive(async () => {
             if (signal.aborted) return false;
             const current = await this.#database.get(
@@ -2506,11 +2506,29 @@ export class SyncEngine {
             return true;
           });
           if (!started) continue;
-          if (currentOperation.upload?.copy)
-            this.#update({ pendingCopy: undefined });
         }
         // Stopping cancels requests already sent; one started after it would still go out.
-        if (signal.aborted) return;
+        if (signal.aborted) {
+          // The request this run marked as started is never sent, so it can still be cancelled.
+          if (marksStart)
+            await this.#mutationGate.runExclusive(async () => {
+              const current = await this.#database.get(
+                "pendingOperations",
+                operation.operationId,
+              );
+              if (
+                !current ||
+                !isSameOperationIdentity(currentOperation, current)
+              )
+                return;
+              if (current.trash) delete current.trash.started;
+              else if (current.upload) delete current.upload.started;
+              await this.#database.put("pendingOperations", current);
+            });
+          return;
+        }
+        if (marksStart && currentOperation.upload?.copy)
+          this.#update({ pendingCopy: undefined });
         ({ operation: sending, bytes: sentBytes } = hydration);
         result = await this.#transport.save(
           sending.serverRequest

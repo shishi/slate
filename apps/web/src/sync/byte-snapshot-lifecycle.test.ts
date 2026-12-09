@@ -652,22 +652,82 @@ test("sends nothing when sync stops while a queued upload's bytes are read", asy
   expect(await database.count("pendingOperations")).toBe(1);
 });
 
+/** Queues work that can be cancelled until its request starts: Trash of kept.bin, or a copy of it. */
+async function queueCancellable(
+  engine: SyncEngine,
+  kind: "Trash" | "copy",
+): Promise<void> {
+  const bytes = new Uint8Array([4, 5, 6]);
+  const replica = {
+    path: "kept.bin",
+    kind: "binary" as const,
+    revision: "server-1",
+    size: bytes.byteLength,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+    entryType: "file" as const,
+  };
+  await database?.put("replica", replica);
+  await engine.enqueue(
+    kind === "Trash"
+      ? {
+          operationId: "queued",
+          path: "kept.bin",
+          baseRevision: "server-1",
+          content: "",
+          trash: {
+            actor: "user",
+            client: "slate-web",
+            items: [
+              {
+                path: "kept.bin",
+                baseRevision: "server-1",
+                content: bytes,
+                replica,
+              },
+            ],
+          },
+        }
+      : {
+          operationId: "queued",
+          path: "kept copy.bin",
+          baseRevision: "local-upload:queued",
+          content: "",
+          upload: {
+            actor: "user",
+            client: "slate-web",
+            copy: "single",
+            copyItems: [
+              { sourcePath: "kept.bin", destinationPath: "kept copy.bin" },
+            ],
+            content: bytes,
+            mediaType: "application/octet-stream",
+            files: [
+              {
+                path: "kept copy.bin",
+                content: bytes,
+                mediaType: "application/octet-stream",
+              },
+            ],
+          },
+        },
+  );
+}
+
+function cancelQueued(
+  engine: SyncEngine,
+  kind: "Trash" | "copy",
+): Promise<boolean> {
+  return kind === "Trash"
+    ? engine.cancelTrash("queued")
+    : engine.cancelCopy("queued");
+}
+
 test.each(["Trash", "copy"] as const)(
   "keeps a %s cancellable when the server did not answer before sending",
   async (kind) => {
     database = await openSlateDatabase(databaseName);
-    const bytes = new Uint8Array([4, 5, 6]);
-    const replica = {
-      path: "kept.bin",
-      kind: "binary" as const,
-      revision: "server-1",
-      size: bytes.byteLength,
-      synced: true,
-      onlineOnly: false,
-      lastAccessed: 1,
-      entryType: "file" as const,
-    };
-    await database.put("replica", replica);
     const sent: string[] = [];
     const engine = new SyncEngine({
       database,
@@ -683,59 +743,47 @@ test.each(["Trash", "copy"] as const)(
       },
       readPersistence: async () => true,
     });
-    await engine.enqueue(
-      kind === "Trash"
-        ? {
-            operationId: "queued",
-            path: "kept.bin",
-            baseRevision: "server-1",
-            content: "",
-            trash: {
-              actor: "user",
-              client: "slate-web",
-              items: [
-                {
-                  path: "kept.bin",
-                  baseRevision: "server-1",
-                  content: bytes,
-                  replica,
-                },
-              ],
-            },
-          }
-        : {
-            operationId: "queued",
-            path: "kept copy.bin",
-            baseRevision: "local-upload:queued",
-            content: "",
-            upload: {
-              actor: "user",
-              client: "slate-web",
-              copy: "single",
-              copyItems: [
-                { sourcePath: "kept.bin", destinationPath: "kept copy.bin" },
-              ],
-              content: bytes,
-              mediaType: "application/octet-stream",
-              files: [
-                {
-                  path: "kept copy.bin",
-                  content: bytes,
-                  mediaType: "application/octet-stream",
-                },
-              ],
-            },
-          },
-    );
+    await queueCancellable(engine, kind);
 
     await engine.synchronize();
 
     expect(sent).toEqual([]);
-    expect(
-      kind === "Trash"
-        ? await engine.cancelTrash("queued")
-        : await engine.cancelCopy("queued"),
-    ).toBe(true);
+    expect(await cancelQueued(engine, kind)).toBe(true);
+  },
+);
+
+test.each(["Trash", "copy"] as const)(
+  "keeps a %s cancellable when sync is interrupted as its request is about to start",
+  async (kind) => {
+    database = await openSlateDatabase(databaseName);
+    const sent: string[] = [];
+    const engine = engineFor(new MemoryVault(), async (sending) => {
+      sent.push(sending.operationId);
+      return { status: "saved", revision: "server-2" };
+    });
+    await queueCancellable(engine, kind);
+    let interrupting: Promise<void> | undefined;
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["put"]>
+    ) {
+      // The one record a run writes before this request notes that it starts.
+      if (this.name === "pendingOperations")
+        interrupting ??= engine.interruptSynchronization();
+      return put.apply(this, args);
+    });
+
+    await engine.synchronize();
+    await interrupting;
+    vi.restoreAllMocks();
+
+    expect(interrupting).toBeDefined();
+    expect(sent).toEqual([]);
+    expect(engine.state.pendingCopy?.operationId).toBe(
+      kind === "copy" ? "queued" : undefined,
+    );
+    expect(await cancelQueued(engine, kind)).toBe(true);
   },
 );
 
