@@ -458,9 +458,13 @@ test("moves an earlier version's pending upload after its tab closes and retries
     );
     await expect(blocked).toBeVisible();
     observations.blockedMs = performance.now() - started;
-    await holder.close();
     const retried = performance.now();
     await page.getByRole("button", { name: "再試行", exact: true }).click();
+    // The browser ends a closed tab's session a moment after the tab is gone
+    // (up to 112 ms measured), so a press right after closing it still finds
+    // the session held; 300 ms leaves margin.
+    await page.waitForTimeout(300);
+    await holder.close();
     await expect(
       page.getByRole("treeitem", { name, exact: true }),
     ).toBeVisible();

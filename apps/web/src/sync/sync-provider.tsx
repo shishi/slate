@@ -208,6 +208,9 @@ const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const MAX_AUTOMATIC_SYNCHRONIZATION_PASSES = 2;
 const LOCAL_SESSION_LOCK = "slate-local-data-session";
+// Chromium ended a closed tab's session 12–112 ms after the tab closed, so a
+// retry pressed right after closing the other tabs waits this long for it.
+const CLOSED_TAB_SESSION_WAIT_MS = 1_000;
 const LOCAL_ERASURE_KEY = "slate.local-data-erasure";
 const prepareDefaultDatabase = (signal: AbortSignal) =>
   upgradeSlateDatabase("slate", signal);
@@ -5433,19 +5436,33 @@ export function SyncProvider({
     };
     closeSession.current = close;
     setInitializationError(null);
-    const initializing = (async (_attempt: number) => {
+    const initializing = (async (attempt: number) => {
       // Only a tab holding the exclusive session converts stored data; a tab of
       // an earlier version still writing it keeps the others from opening it.
       if (navigator.locks && prepareDatabase) {
-        await navigator.locks.request(
-          LOCAL_SESSION_LOCK,
-          { mode: "exclusive", ifAvailable: true },
-          async (lock) => {
-            if (!lock || !active || localStorage.getItem(LOCAL_ERASURE_KEY))
-              return;
-            await prepareDatabase(recoveryController.signal);
-          },
-        );
+        // A retry follows closing the other tabs, so it waits for their sessions to end.
+        const waited =
+          attempt > 0
+            ? AbortSignal.timeout(CLOSED_TAB_SESSION_WAIT_MS)
+            : undefined;
+        let granted = false;
+        try {
+          await navigator.locks.request(
+            LOCAL_SESSION_LOCK,
+            waited
+              ? { mode: "exclusive", signal: waited }
+              : { mode: "exclusive", ifAvailable: true },
+            async (lock) => {
+              granted = true;
+              if (!lock || !active || localStorage.getItem(LOCAL_ERASURE_KEY))
+                return;
+              await prepareDatabase(recoveryController.signal);
+            },
+          );
+        } catch (error) {
+          // Still held when the wait ended: another tab is open.
+          if (granted || !waited?.aborted) throw error;
+        }
       } else if (prepareDatabase && !localStorage.getItem(LOCAL_ERASURE_KEY))
         await prepareDatabase(recoveryController.signal);
       if (!active) return;
