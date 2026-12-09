@@ -2266,6 +2266,113 @@ export class SyncEngine {
     });
   }
 
+  /**
+   * The stored operation as this pass will send it; undefined when it has to wait
+   * or is gone. A folder's Trash gets the revision of its confirmed contents here.
+   */
+  async #prepareToSend(
+    operation: PendingOperationRecord,
+  ): Promise<PendingOperationRecord | undefined> {
+    return operation.serverRequest
+      ? operation
+      : operation.trash
+        ? await this.#mutationGate.runExclusive(async () => {
+            const current = await this.#database.get(
+              "pendingOperations",
+              operation.operationId,
+            );
+            if (!current?.trash || !isSameOperationIdentity(operation, current))
+              return undefined;
+            if (
+              current.trash.items.some(
+                (item) => item.pendingOperationId && !item.confirmed,
+              )
+            )
+              return undefined;
+            if (!current.trash.started) {
+              const capture = new ByteSnapshotCapture();
+              for (const root of current.trash.roots ?? current.trash.items) {
+                const item = current.trash.items.find(
+                  (item) => item.path === root.path,
+                );
+                if (item?.replica.entryType !== "directory") continue;
+                const descendants = current.trash.items.filter((entry) =>
+                  entry.path.startsWith(`${root.path}/`),
+                );
+                if (
+                  ![item, ...descendants].some(
+                    (entry) => entry.pendingOperationId,
+                  )
+                )
+                  continue;
+                const snapshot = descendants.map(
+                  (entry): DirectoryContentEntry =>
+                    entry.replica.entryType === "directory"
+                      ? [entry.path.slice(root.path.length + 1), "directory"]
+                      : [
+                          entry.path.slice(root.path.length + 1),
+                          entry.replica.entryType === "symlink"
+                            ? "symlink"
+                            : "file",
+                          entry.confirmed?.revision ?? entry.baseRevision,
+                        ],
+                );
+                const revision = `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`;
+                // A pass that stops before sending leaves this for the next one.
+                if (item.confirmed?.revision !== revision)
+                  item.confirmed = {
+                    revision,
+                    content: capture.ref(new Uint8Array()),
+                  };
+              }
+              if (capture.hasAdditions)
+                await putPendingOperation(this.#database, current, capture);
+            }
+            return current;
+          })
+        : operation.baseRevision.startsWith("local-create:")
+          ? await this.#mutationGate.runExclusive(async () => {
+              const current = await this.#database.get(
+                "pendingOperations",
+                operation.operationId,
+              );
+              if (!isSameOperationIdentity(operation, current))
+                return undefined;
+              if (!current || current.serverRequest) return undefined;
+              if (
+                !current.createFile &&
+                current.baseRevision.startsWith("local-create:")
+              ) {
+                if (!current.resolvedBaseRevision) {
+                  const revision = await this.#database.get(
+                    "settings",
+                    `createdRevision:${current.baseRevision}`,
+                  );
+                  if (typeof revision?.value !== "string") return undefined;
+                  current.resolvedBaseRevision = revision.value;
+                  await this.#database.put("pendingOperations", current);
+                }
+              }
+              return current;
+            })
+          : operation;
+  }
+
+  /** Ends a pass at an operation that could not be prepared or sent; its row stays queued. */
+  #reportUnsent(operation: PendingOperationRecord, error: unknown): void {
+    this.#operationOutcomes.set(operation.operationId, {
+      operation,
+      outcome: {
+        status: "retryable",
+        operationId: operation.operationId,
+        kind: "transport",
+      },
+    });
+    this.#update({
+      status: isQuotaExceeded(error) ? "quota_error" : "save_error",
+    });
+  }
+
   async #synchronizeOnce(): Promise<void> {
     const signal = this.#synchronizationController.signal;
     try {
@@ -2345,92 +2452,13 @@ export class SyncEngine {
 
     for (const operation of pending) {
       if (this.#stopped || this.#interrupting) return;
-      const currentOperation = operation.serverRequest
-        ? operation
-        : operation.trash
-          ? await this.#mutationGate.runExclusive(async () => {
-              const current = await this.#database.get(
-                "pendingOperations",
-                operation.operationId,
-              );
-              if (
-                !current?.trash ||
-                !isSameOperationIdentity(operation, current)
-              )
-                return undefined;
-              if (
-                current.trash.items.some(
-                  (item) => item.pendingOperationId && !item.confirmed,
-                )
-              )
-                return undefined;
-              if (!current.trash.started) {
-                const capture = new ByteSnapshotCapture();
-                for (const root of current.trash.roots ?? current.trash.items) {
-                  const item = current.trash.items.find(
-                    (item) => item.path === root.path,
-                  );
-                  if (item?.replica.entryType !== "directory") continue;
-                  const descendants = current.trash.items.filter((entry) =>
-                    entry.path.startsWith(`${root.path}/`),
-                  );
-                  if (
-                    ![item, ...descendants].some(
-                      (entry) => entry.pendingOperationId,
-                    )
-                  )
-                    continue;
-                  const snapshot = descendants.map(
-                    (entry): DirectoryContentEntry =>
-                      entry.replica.entryType === "directory"
-                        ? [entry.path.slice(root.path.length + 1), "directory"]
-                        : [
-                            entry.path.slice(root.path.length + 1),
-                            entry.replica.entryType === "symlink"
-                              ? "symlink"
-                              : "file",
-                            entry.confirmed?.revision ?? entry.baseRevision,
-                          ],
-                  );
-                  const revision = `${descendants.length ? DIRECTORY_CONTENT_REVISION_PREFIX : ""}${await sha256Digest(encoder.encode(serializeDirectoryContent(snapshot)))}`;
-                  // A pass that stops before sending leaves this for the next one.
-                  if (item.confirmed?.revision !== revision)
-                    item.confirmed = {
-                      revision,
-                      content: capture.ref(new Uint8Array()),
-                    };
-                }
-                if (capture.hasAdditions)
-                  await putPendingOperation(this.#database, current, capture);
-              }
-              return current;
-            })
-          : operation.baseRevision.startsWith("local-create:")
-            ? await this.#mutationGate.runExclusive(async () => {
-                const current = await this.#database.get(
-                  "pendingOperations",
-                  operation.operationId,
-                );
-                if (!isSameOperationIdentity(operation, current))
-                  return undefined;
-                if (!current || current.serverRequest) return undefined;
-                if (
-                  !current.createFile &&
-                  current.baseRevision.startsWith("local-create:")
-                ) {
-                  if (!current.resolvedBaseRevision) {
-                    const revision = await this.#database.get(
-                      "settings",
-                      `createdRevision:${current.baseRevision}`,
-                    );
-                    if (typeof revision?.value !== "string") return undefined;
-                    current.resolvedBaseRevision = revision.value;
-                    await this.#database.put("pendingOperations", current);
-                  }
-                }
-                return current;
-              })
-            : operation;
+      let currentOperation: PendingOperationRecord | undefined;
+      try {
+        currentOperation = await this.#prepareToSend(operation);
+      } catch (error) {
+        this.#reportUnsent(operation, error);
+        return;
+      }
       if (!currentOperation) continue;
       if (
         this.#serverAnswered !== true &&
@@ -2494,16 +2522,8 @@ export class SyncEngine {
                   sending.resolvedBaseRevision ?? sending.baseRevision,
               },
         );
-      } catch {
-        this.#operationOutcomes.set(operation.operationId, {
-          operation,
-          outcome: {
-            status: "retryable",
-            operationId: operation.operationId,
-            kind: "transport",
-          },
-        });
-        this.#update({ status: "save_error" });
+      } catch (error) {
+        this.#reportUnsent(operation, error);
         return;
       }
       this.#serverAnswered =

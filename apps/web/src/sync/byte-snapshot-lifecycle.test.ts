@@ -517,6 +517,112 @@ test("reports a save error on start when a queued upload's bytes cannot be read"
   expect(engine.state).toMatchObject({ status: "save_error", pendingCount: 1 });
 });
 
+/** A folder's Trash, queued behind an edit inside the folder that the server has since confirmed. */
+function folderTrashAfterConfirmedEdit(): LocalPendingOperationRecord<Uint8Array> {
+  const synced = { synced: true, onlineOnly: false, lastAccessed: 1 } as const;
+  const edited = new TextEncoder().encode("edited\n");
+  return {
+    operationId: "trash",
+    path: "folder",
+    baseRevision: "server:folder",
+    content: "",
+    createdAt: 1,
+    trash: {
+      actor: "user",
+      client: "slate-web",
+      roots: [{ path: "folder", baseRevision: "server:folder" }],
+      items: [
+        {
+          path: "folder",
+          baseRevision: "server:folder",
+          content: new Uint8Array(),
+          replica: {
+            path: "folder",
+            kind: "other",
+            revision: "server:folder",
+            size: 0,
+            entryType: "directory",
+            ...synced,
+          },
+        },
+        {
+          path: "folder/note.md",
+          baseRevision: "server-1",
+          pendingOperationId: "edit",
+          confirmed: { revision: "server-2", content: edited },
+          content: edited,
+          replica: {
+            path: "folder/note.md",
+            kind: "text",
+            revision: "server-1",
+            size: 4,
+            entryType: "file",
+            ...synced,
+          },
+        },
+      ],
+    },
+  };
+}
+
+test("reports a save error for a queued folder Trash whose bytes cannot be read", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put(
+    "pendingOperations",
+    mapOperationBytes(folderTrashAfterConfirmedEdit(), () => ({
+      byteSnapshotId: "never-stored" as ByteSnapshotId,
+      byteLength: 1,
+    })),
+  );
+  const sent: string[] = [];
+  const engine = engineFor(new MemoryVault(), async (sending) => {
+    sent.push(sending.operationId);
+    return { status: "saved", revision: "" };
+  });
+
+  await engine.synchronize();
+
+  expect(sent).toEqual([]);
+  expect(engine.state).toMatchObject({
+    status: "save_error",
+    pendingCount: 1,
+    failedOperations: [{ operationId: "trash", path: "folder" }],
+  });
+  expect(await database.count("pendingOperations")).toBe(1);
+});
+
+test("reports full storage for a queued folder Trash and sends it once there is room", async () => {
+  database = await openSlateDatabase(databaseName);
+  await putPendingOperation(database, folderTrashAfterConfirmedEdit());
+  const sent: string[] = [];
+  const engine = engineFor(new MemoryVault(), async (sending) => {
+    sent.push(sending.operationId);
+    return { status: "saved", revision: "" };
+  });
+  const add = IDBObjectStore.prototype.add;
+  vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
+    this: IDBObjectStore,
+    ...args: Parameters<IDBObjectStore["add"]>
+  ) {
+    if (this.name === "byteSnapshots")
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    return add.apply(this, args);
+  });
+
+  await engine.synchronize();
+
+  expect(sent).toEqual([]);
+  expect(engine.state).toMatchObject({
+    status: "quota_error",
+    pendingCount: 1,
+  });
+  expect(await database.count("pendingOperations")).toBe(1);
+  vi.restoreAllMocks();
+  await engine.synchronize();
+  expect(sent).toEqual(["trash"]);
+  expect(await database.count("pendingOperations")).toBe(0);
+});
+
 test("sends nothing when sync stops while a queued upload's bytes are read", async () => {
   database = await openSlateDatabase(databaseName);
   await putPendingOperation(
