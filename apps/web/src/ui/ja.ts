@@ -549,6 +549,8 @@ export const ja = {
     unsynced: "未同期",
     serverSaveErrorHelp:
       "端末の下書きは保持していますが、サーバーへの保存に失敗しました。接続やサーバーの状態を確認し、保存・同期を再試行してください。",
+    savingUnsynced: "保存中・未同期",
+    savedUnsynced: "保存済み・未同期",
     savedOnDevice: "この端末に保存済み・未同期",
     unsyncedHelp:
       "サーバーへの保存は未確認です。接続を確認して保存・同期を再試行してください。",

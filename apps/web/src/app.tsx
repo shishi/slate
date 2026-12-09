@@ -2214,9 +2214,18 @@ export function App({
   const flushDocument = useCallback(async () => {
     if (historyBusyRef.current)
       return { status: "disabled" as const, revision: autosave.revision };
-    await sync?.flushDrafts();
-    return autosave.flush();
+    return autosave.flush(sync?.flushDrafts);
   }, [autosave, sync]);
+
+  const [explicitSaveSession, setExplicitSaveSession] = useState<string | null>(
+    null,
+  );
+  const saveExplicitly = useCallback(() => {
+    if (autosaveEnabled && currentDocumentRef.current) {
+      setExplicitSaveSession(currentDocumentRef.current.sessionId);
+    }
+    void flushDocument().catch(() => setError(ja.workspace.saveError));
+  }, [autosaveEnabled, flushDocument]);
 
   const immediateDocumentSaveRef = useRef<string | null>(null);
   useEffect(() => {
@@ -2595,6 +2604,7 @@ export function App({
         current.value === value
       )
         return;
+      setExplicitSaveSession(null);
       const { authoredAt: preparedAuthoredAt, preserveTimestamps = false } =
         options;
       let frontmatterSource = options.frontmatterSource;
@@ -2658,7 +2668,7 @@ export function App({
       )
         return;
       event.preventDefault();
-      if (!event.isComposing && !event.repeat) flush();
+      if (!event.isComposing && !event.repeat) saveExplicitly();
     };
     globalThis.document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("pagehide", flush);
@@ -2671,7 +2681,7 @@ export function App({
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [flushDocument]);
+  }, [flushDocument, saveExplicitly]);
 
   const openFile = useCallback(
     async (path: string) => {
@@ -5938,7 +5948,7 @@ export function App({
         return;
       case "save":
         closeSwitcher();
-        void flushDocument();
+        saveExplicitly();
         return;
       case "delete-current":
         {
@@ -6168,6 +6178,13 @@ export function App({
       </fieldset>
     ) : null;
 
+  const filePaths = useMemo(
+    () =>
+      tree.entries
+        .filter((entry) => entry.type === "file")
+        .map((entry) => entry.path),
+    [tree.entries],
+  );
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
@@ -6180,9 +6197,7 @@ export function App({
       frontmatterSource={document.frontmatterSource}
       showLineNumbers={layoutState.editorLineNumbers}
       lineWrapping={layoutState.editorLineWrapping}
-      linkTargets={tree.entries
-        .filter((entry) => entry.type === "file")
-        .map((entry) => entry.path)}
+      linkTargets={filePaths}
       onReadTagCandidates={api.listTags}
       onReadLinkMetadata={api.readLinkMetadata}
       onCommandsChange={setEditorCommands}
@@ -7426,6 +7441,7 @@ export function App({
             <SaveState
               key={document?.sessionId ?? "empty"}
               status={syncConflict ? "conflict" : documentSaveState.status}
+              explicit={explicitSaveSession === document?.sessionId}
               draftStatus={sync?.draftStatus}
               pendingConfirmation={documentSaveState.pendingConfirmation}
               confirmedRevision={documentSaveState.revision}
@@ -7464,7 +7480,7 @@ export function App({
               <button
                 className="mobile-save-button"
                 disabled={!document || document.readOnly || !documentEditable}
-                onClick={() => void flushDocument()}
+                onClick={saveExplicitly}
                 type="button"
               >
                 {ja.common.save}
@@ -7812,9 +7828,7 @@ export function App({
                   {documentLanguage === "markdown" ? (
                     <MarkdownPreview
                       readText={readPreviewText}
-                      availablePaths={tree.entries
-                        .filter((entry) => entry.type === "file")
-                        .map((entry) => entry.path)}
+                      availablePaths={filePaths}
                       onChangeSource={
                         documentEditable
                           ? (value) => updateDocumentValue(value, true)

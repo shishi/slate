@@ -4551,6 +4551,8 @@ export function createOfflineApi(
       let effectivePath = request.path;
       let effectiveBaseRevision = request.baseRevision;
       if (!outcome) {
+        const offline =
+          typeof navigator !== "undefined" && navigator.onLine === false;
         const operation = await engine.enqueue({
           operationId: request.operationId,
           path: request.path,
@@ -4565,12 +4567,25 @@ export function createOfflineApi(
           ...(request.autoMerge !== undefined
             ? { autoMerge: request.autoMerge }
             : {}),
-          confirmationRequired: true,
+          confirmationRequired: offline ? undefined : true,
           precedingOperationId: request.precedingOperationId,
           submittedDraftId: request.submittedDraftId,
         });
         effectivePath = operation.path;
         effectiveBaseRevision = operation.baseRevision;
+        if (offline && operation.content === request.content) {
+          engine.observeEditingOperation(
+            operation,
+            await database.count("pendingOperations"),
+          );
+          return {
+            ...operationResult(
+              { ...request, path: effectivePath },
+              effectiveBaseRevision,
+            ),
+            queued: true,
+          };
+        }
         outcome = { status: "pending", operationId: operation.operationId };
       } else if (outcome.status === "pending") {
         const pending = await database.get(

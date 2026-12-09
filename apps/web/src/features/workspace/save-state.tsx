@@ -16,6 +16,7 @@ const labels: Record<AutosaveStatus, string> = {
 export function SaveState({
   status,
   draftStatus,
+  explicit = false,
   pendingConfirmation = false,
   confirmedRevision,
   online = true,
@@ -26,6 +27,7 @@ export function SaveState({
 }: {
   status: AutosaveStatus;
   draftStatus?: DraftStatus | null;
+  explicit?: boolean;
   pendingConfirmation?: boolean;
   confirmedRevision?: string;
   online?: boolean;
@@ -87,9 +89,19 @@ export function SaveState({
     (!online || (delayed !== null && delayed.revision === confirmedRevision))
       ? ja.app.unsynced
       : null);
+  let summary = warning;
+  if (explicit && !failure && !syncFailed) {
+    if (status === "pending" || status === "saving") {
+      summary = warning ? ja.app.savingUnsynced : ja.workspace.saving;
+    } else if (status === "synced") {
+      summary = pendingConfirmation
+        ? ja.app.savedUnsynced
+        : ja.workspace.synced;
+    }
+  }
   const label =
     failure ??
-    (draftStatus === "draft_saving"
+    (draftStatus === "draft_saving" && status !== "saving"
       ? ja.app.draftSaving
       : pendingConfirmation && status === "synced"
         ? ja.app.savedOnDevice
@@ -124,12 +136,12 @@ export function SaveState({
     >
       <summary
         aria-label={
-          warning ? `${ja.app.saveStatus}: ${warning}` : ja.app.saveStatus
+          summary ? `${ja.app.saveStatus}: ${summary}` : ja.app.saveStatus
         }
         title={ja.app.saveStatus}
       >
         <span className="save-state-notice">
-          <output aria-live="polite">{warning ?? ""}</output>
+          <output aria-live="polite">{summary ?? ""}</output>
         </span>
         <Icon name="more" />
       </summary>

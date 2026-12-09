@@ -57,7 +57,9 @@ export type LogicalAutosave = {
   };
   status: AutosaveStatus;
   revision: string;
-  flush: () => Promise<{ status: AutosaveStatus; revision: string }>;
+  flush: (
+    flushDrafts?: () => Promise<void>,
+  ) => Promise<{ status: AutosaveStatus; revision: string }>;
   /** Resolves true when it waited for a save that was in flight. */
   waitForSave: () => Promise<boolean>;
   resolveConflict: (
@@ -459,22 +461,35 @@ export function useLogicalAutosave({
     updateStatus,
   ]);
 
-  const flush = useCallback(async () => {
-    if (!enabledRef.current) {
-      return { status: "disabled" as const, revision: revisionRef.current };
-    }
-    if (conflictRef.current) {
-      return { status: "conflict" as const, revision: revisionRef.current };
-    }
-    errorRef.current = false;
-    clearTimers();
-    if (valueRef.current !== baselineValueRef.current) {
-      pendingValueRef.current = valueRef.current;
-      if (!inFlightRef.current) updateStatus("pending");
-    }
-    const nextStatus = await drain();
-    return { status: nextStatus, revision: revisionRef.current };
-  }, [clearTimers, drain, updateStatus]);
+  const flush = useCallback(
+    async (flushDrafts?: () => Promise<void>) => {
+      if (flushDrafts) {
+        if (statusRef.current === "pending") updateStatus("saving");
+        try {
+          await flushDrafts();
+        } catch (error) {
+          if (statusRef.current === "saving" && !inFlightRef.current)
+            updateStatus("pending");
+          throw error;
+        }
+      }
+      if (!enabledRef.current) {
+        return { status: "disabled" as const, revision: revisionRef.current };
+      }
+      if (conflictRef.current) {
+        return { status: "conflict" as const, revision: revisionRef.current };
+      }
+      errorRef.current = false;
+      clearTimers();
+      if (valueRef.current !== baselineValueRef.current) {
+        pendingValueRef.current = valueRef.current;
+        if (!inFlightRef.current) updateStatus("pending");
+      }
+      const nextStatus = await drain();
+      return { status: nextStatus, revision: revisionRef.current };
+    },
+    [clearTimers, drain, updateStatus],
+  );
 
   return {
     // State switches in an effect, so its owner can lag the input path.

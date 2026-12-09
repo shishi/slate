@@ -4312,6 +4312,71 @@ describe("App", () => {
     expect(screen.getByText("notes/day.md")).toBeVisible();
   });
 
+  test.each(["shortcut", "toolbar", "palette"])(
+    "shows the explicit %s save in the closed status summary until the next edit",
+    async (entry) => {
+      const release = Promise.withResolvers<void>();
+      const api = createApi({
+        saveText: async (request) => {
+          await release.promise;
+          return {
+            ...operationResult(
+              request.operationId,
+              "save",
+              request.path,
+              "revision-1",
+            ),
+            queued: true,
+          };
+        },
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await settleEffects();
+      fireEvent(window, new Event("offline"));
+      const editor = screen.getByRole("textbox", { name: "本文エディター" });
+      const view = EditorView.findFromDOM(editor);
+      if (!view) throw new Error("CodeMirror EditorView was not created");
+      const edit = () =>
+        act(() =>
+          view.dispatch({
+            changes: { from: view.state.doc.length, insert: "!" },
+          }),
+        );
+      edit();
+      const summary = screen.getByLabelText(/現在の文書の保存状態/);
+      const notice = within(summary).getByRole("status");
+      expect(notice).toHaveTextContent(/^未同期$/);
+      if (entry === "shortcut")
+        fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+      else if (entry === "toolbar")
+        fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      else {
+        fireEvent.click(
+          screen.getByRole("button", { name: "コマンドパレット" }),
+        );
+        const palette = screen.getByRole("dialog", {
+          name: "コマンドパレット",
+        });
+        fireEvent.change(within(palette).getByRole("combobox"), {
+          target: { value: "save file" },
+        });
+        fireEvent.click(
+          within(palette).getByRole("option", { name: /Ctrl\/Cmd\+S/ }),
+        );
+      }
+      await waitFor(() => expect(notice).toHaveTextContent(/^保存中・未同期$/));
+      expect(summary.closest("details")).not.toHaveAttribute("open");
+      release.resolve();
+      await waitFor(() =>
+        expect(notice).toHaveTextContent(/^保存済み・未同期$/),
+      );
+      edit();
+      expect(notice).toHaveTextContent(/^未同期$/);
+    },
+  );
+
   test("queues recovery drafts and flushes them at every lifecycle boundary", async () => {
     vi.useFakeTimers();
     const api = createApi();

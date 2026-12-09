@@ -7,6 +7,7 @@ import {
   isValidElement,
   type KeyboardEvent,
   type MouseEvent,
+  memo,
   type PointerEvent,
   type ReactNode,
   useContext,
@@ -796,6 +797,80 @@ const positionedPreviewComponents = {
   ...previewComponents,
 };
 
+const ParsedMarkdown = memo(
+  function ParsedMarkdown({
+    source,
+    path,
+    availablePaths,
+    embedded,
+  }: Pick<MarkdownPreviewProps, "source" | "path" | "availablePaths"> & {
+    embedded: boolean;
+  }) {
+    const assignHeadingIds = assignMarkdownHeadingIds(
+      markdownHeadingIdsByOffset(source),
+    );
+    const isolateFootnoteIds = isolateGeneratedFootnoteIds(source);
+    const labelMath = labelRenderedMath();
+    return (
+      <ReactMarkdown
+        components={embedded ? previewComponents : positionedPreviewComponents}
+        rehypePlugins={[
+          rehypeRaw,
+          isolateFootnoteIds,
+          [rehypeSanitize, markdownSanitizeSchema],
+          [
+            rehypeKatex,
+            {
+              maxExpand: 1_000,
+              maxSize: 20,
+              strict: "warn",
+              throwOnError: false,
+              trust: false,
+            },
+          ],
+          labelMath,
+          assignHeadingIds,
+        ]}
+        remarkPlugins={[
+          remarkGfm,
+          remarkFrontmatter,
+          remarkMath,
+          [remarkObsidian, { availablePaths, documentPath: path }],
+        ]}
+        urlTransform={(url, key, node) =>
+          key === "src"
+            ? Array.isArray(node.properties.className) &&
+              node.properties.className.includes("slate-link-card-image") &&
+              /^https?:\/\//iu.test(url)
+              ? (safeLink(url)?.href ?? null)
+              : vaultContentUrl(path, url)
+            : key === "href"
+              ? markdownLinkHref(path, url)
+              : null
+        }
+      >
+        {source}
+      </ReactMarkdown>
+    );
+  },
+  (previous, next) => {
+    if (
+      previous.source !== next.source ||
+      previous.path !== next.path ||
+      previous.embedded !== next.embedded
+    )
+      return false;
+    if (previous.availablePaths === next.availablePaths) return true;
+    if (!previous.availablePaths || !next.availablePaths) return false;
+    const paths = new Set(previous.availablePaths);
+    const nextPaths = new Set(next.availablePaths);
+    return (
+      paths.size === nextPaths.size &&
+      [...nextPaths].every((path) => paths.has(path))
+    );
+  },
+);
+
 export function MarkdownPreview({
   source,
   path,
@@ -806,11 +881,6 @@ export function MarkdownPreview({
   readText,
   embedAncestors = [],
 }: MarkdownPreviewProps) {
-  const assignHeadingIds = assignMarkdownHeadingIds(
-    markdownHeadingIdsByOffset(source),
-  );
-  const isolateFootnoteIds = isolateGeneratedFootnoteIds(source);
-  const labelMath = labelRenderedMath();
   const editSource = (event: MouseEvent<HTMLElement>) => {
     if (!onEditSource || !(event.target instanceof Element)) return;
     if (
@@ -844,49 +914,12 @@ export function MarkdownPreview({
           embedAncestors,
         }}
       >
-        <ReactMarkdown
-          components={
-            embedAncestors.length
-              ? previewComponents
-              : positionedPreviewComponents
-          }
-          rehypePlugins={[
-            rehypeRaw,
-            isolateFootnoteIds,
-            [rehypeSanitize, markdownSanitizeSchema],
-            [
-              rehypeKatex,
-              {
-                maxExpand: 1_000,
-                maxSize: 20,
-                strict: "warn",
-                throwOnError: false,
-                trust: false,
-              },
-            ],
-            labelMath,
-            assignHeadingIds,
-          ]}
-          remarkPlugins={[
-            remarkGfm,
-            remarkFrontmatter,
-            remarkMath,
-            [remarkObsidian, { availablePaths, documentPath: path }],
-          ]}
-          urlTransform={(url, key, node) =>
-            key === "src"
-              ? Array.isArray(node.properties.className) &&
-                node.properties.className.includes("slate-link-card-image") &&
-                /^https?:\/\//iu.test(url)
-                ? (safeLink(url)?.href ?? null)
-                : vaultContentUrl(path, url)
-              : key === "href"
-                ? markdownLinkHref(path, url)
-                : null
-          }
-        >
-          {source}
-        </ReactMarkdown>
+        <ParsedMarkdown
+          availablePaths={availablePaths}
+          embedded={embedAncestors.length > 0}
+          path={path}
+          source={source}
+        />
       </MarkdownPreviewContext.Provider>
     </section>
   );

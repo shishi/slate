@@ -35,6 +35,8 @@ export class DocumentOwnership {
   #release: (() => void) | null = null;
   #closed = false;
   #handoffRequested = false;
+  #peers: "unknown" | "alone" | "shared" = "unknown";
+  #lastPublished: SharedDocument | null = null;
 
   constructor(
     readonly path: string,
@@ -51,7 +53,8 @@ export class DocumentOwnership {
       if (this.#closed) return;
       const message = event.data;
       if (message.sender === this.#id) return;
-      if (message.type === "hello") this.publish();
+      this.#peers = "shared";
+      if (message.type === "hello") this.publish(true);
       if (message.type === "snapshot" && this.state === "following")
         callbacks.follow(message.snapshot);
       if (message.type === "denied" && this.state === "following")
@@ -109,8 +112,24 @@ export class DocumentOwnership {
               this.#enqueue();
               return;
             }
+            if (this.#peers === "unknown") {
+              // Existing followers wait on this lock. A later hello takes precedence over the query.
+              void navigator.locks.query?.().then(
+                ({ pending }) => {
+                  if (this.#peers === "unknown" && pending)
+                    this.#peers = pending.some(
+                      (lock) =>
+                        lock.name ===
+                        `${DOCUMENT_EDIT_LOCK_PREFIX}${this.path}`,
+                    )
+                      ? "shared"
+                      : "alone";
+                },
+                () => undefined,
+              );
+            }
             this.#change("editing");
-            this.publish();
+            this.publish(true);
             await held;
           } catch {
             this.#change("error", ja.workspace.ownershipContentFailed);
@@ -130,15 +149,26 @@ export class DocumentOwnership {
     this.#channel.postMessage({ type: "request", sender: this.#id });
   }
 
-  publish() {
-    if (!this.canSave || this.#closed) return;
+  publish(force = false) {
+    if (!this.canSave || this.#closed || (!force && this.#peers === "alone"))
+      return;
     const snapshot = this.callbacks.snapshot();
-    if (snapshot)
-      this.#channel.postMessage({
-        type: "snapshot",
-        sender: this.#id,
-        snapshot,
-      });
+    if (!snapshot) return;
+    const previous = this.#lastPublished;
+    if (
+      !force &&
+      previous?.value === snapshot.value &&
+      previous.revision === snapshot.revision &&
+      previous.baselineValue === snapshot.baselineValue &&
+      previous.queuedOperationId === snapshot.queuedOperationId
+    )
+      return;
+    this.#channel.postMessage({
+      type: "snapshot",
+      sender: this.#id,
+      snapshot,
+    });
+    this.#lastPublished = snapshot;
   }
 
   async #handoff() {

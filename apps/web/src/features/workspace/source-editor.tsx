@@ -402,6 +402,10 @@ export function SourceEditor({
     () => undefined,
   );
   const viewRef = useRef<EditorView | null>(null);
+  const lastEditorValue = useRef<{
+    doc: EditorState["doc"];
+    value: string;
+  } | null>(null);
   const initialValueRef = useRef(value);
   const lastFrontmatterRef = useRef(
     frontmatterSource ?? timestampFrontmatterSource(value),
@@ -958,6 +962,7 @@ export function SourceEditor({
           }
           if (update.docChanged && !applyingExternalRef.current) {
             const value = update.state.doc.toString();
+            lastEditorValue.current = { doc: update.state.doc, value };
             const saveImmediately = update.transactions.some((transaction) =>
               transaction.isUserEvent("attach"),
             );
@@ -1370,11 +1375,18 @@ export function SourceEditor({
     const documentChanged = documentKeyRef.current !== documentKey;
     documentKeyRef.current = documentKey;
     if (!view) return;
-    const editorValue = view.state.toText(value).toString();
     lastFrontmatterRef.current =
       frontmatterSource ?? timestampFrontmatterSource(value);
     const previousContext = incompleteFrontmatterRef.current;
     incompleteFrontmatterRef.current = frontmatterSource;
+    if (
+      !documentChanged &&
+      lastEditorValue.current?.doc === view.state.doc &&
+      lastEditorValue.current.value === value
+    )
+      return;
+    lastEditorValue.current = null;
+    const editorValue = view.state.toText(value).toString();
     if (view.state.doc.toString() === editorValue) {
       if (documentChanged) view.dispatch({ selection: { anchor: 0 } });
       return;

@@ -51,6 +51,33 @@ test("preserves media playback and image controls across parent rerenders and te
   }
 });
 
+test("updates permissions and Vault links on an unchanged document", () => {
+  const note = { path: "note.md", source: "- [ ] Task\n\n[[linked]]" };
+  const change = vi.fn();
+  const opened = vi.fn();
+  const view = render(
+    <MarkdownPreview {...note} availablePaths={["linked.md"]} />,
+  );
+  expect(screen.getByRole("checkbox")).toBeDisabled();
+
+  view.rerender(
+    <MarkdownPreview
+      {...note}
+      availablePaths={["linked.md"]}
+      onChangeSource={change}
+      onOpenVaultFile={opened}
+    />,
+  );
+  fireEvent.click(screen.getByRole("checkbox"));
+  expect(change).toHaveBeenCalledWith("- [x] Task\n\n[[linked]]");
+  fireEvent.click(screen.getByRole("link"));
+  expect(opened).toHaveBeenCalledWith("linked.md");
+
+  view.rerender(<MarkdownPreview {...note} availablePaths={["other.md"]} />);
+  expect(screen.getByRole("checkbox")).toBeDisabled();
+  expect(screen.queryByRole("link")).toBeNull();
+});
+
 test("keeps empty table cells in their columns while hiding comments", () => {
   const source = [
     "| | 素の Windows 11 で保証されるか | |",

@@ -36,6 +36,7 @@ type Deferred = {
 type UnregisteredDraft = {
   snapshot: DraftSnapshot;
   error?: unknown;
+  waiters?: Deferred[];
 };
 
 type PendingWrite = {
@@ -75,27 +76,35 @@ export class DraftQueue {
 
   enqueue(snapshot: DraftSnapshot): Promise<void> {
     this.#lastError = null;
-    const unregistered = { snapshot };
-    this.#unregistered.set(snapshot.path, unregistered);
     const promise = new Promise<void>((resolve, reject) => {
       const waiter = { resolve, reject };
+      const waiting = this.#unregistered.get(snapshot.path);
+      if (waiting?.waiters) {
+        waiting.snapshot = snapshot;
+        waiting.waiters.push(waiter);
+        return;
+      }
+      const waiters = [waiter];
+      const unregistered: UnregisteredDraft = { snapshot, waiters };
+      this.#unregistered.set(snapshot.path, unregistered);
       const registration = this.#registrationTail.then(async () => {
+        delete unregistered.waiters;
         const claim = await this.#register(unregistered);
         const pending = this.#pending.find(
           (write) => write.snapshot.path === snapshot.path,
         );
         if (pending) {
           pending.snapshot = claim.payload;
-          pending.waiters.push(waiter);
+          pending.waiters.push(...waiters);
         } else {
-          this.#pending.push({ snapshot: claim.payload, waiters: [waiter] });
+          this.#pending.push({ snapshot: claim.payload, waiters });
         }
         this.#startWriter();
       });
       this.#registrationTail = registration.catch((error) => {
         this.#lastError = error;
         this.#reportError(error);
-        waiter.reject(error);
+        for (const waiter of waiters) waiter.reject(error);
       });
     });
     return promise;
