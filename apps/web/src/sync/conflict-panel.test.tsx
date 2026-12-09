@@ -2858,6 +2858,44 @@ describe("SyncProvider", () => {
     await cleanup();
   });
 
+  test("lists a recovered upload on the device once the server holds it", async () => {
+    const { services, cleanup } = await renderStaleUpload(
+      [{ path: "photo.bin", bytes: [255, 0, 8, 17] }],
+      {
+        uploadFile: async (request) => ({
+          operationId: request.operationId,
+          kind: "upload",
+          path: request.path,
+          revision: "uploaded-revision",
+          replayed: false,
+          warnings: [],
+        }),
+        readFile: async () => ({
+          kind: "binary",
+          revision: "uploaded-revision",
+          size: 4,
+          mediaType: "application/octet-stream",
+        }),
+      },
+    );
+
+    await act(async () => {
+      await services.recoverStaleMutation({
+        claimId: "stale-upload",
+        kind: "pending",
+        mode: "copy",
+        destinationPath: "restored.bin",
+      });
+    });
+
+    expect(
+      (await services.api.getCachedTree?.())?.entries.map(
+        (entry) => entry.path,
+      ),
+    ).toEqual(["restored.bin"]);
+    await cleanup();
+  });
+
   test("copies every file of a stale batch upload next to the destination", async () => {
     const uploaded: Array<{ parentPath: string; files: unknown[] }> = [];
     const { services, remaining, cleanup } = await renderStaleUpload(

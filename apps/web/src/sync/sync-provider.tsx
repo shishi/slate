@@ -5854,6 +5854,13 @@ export function SyncProvider({
                     retirePendingOperation: true,
                   }),
                 );
+                // The upload went past the device copy, so the file list would
+                // lack the recovered files until the next refresh.
+                await Promise.all(
+                  (uploaded.uploadedEntries ?? [uploaded]).map((entry) =>
+                    offlineApi.readFile(entry.path).catch(() => undefined),
+                  ),
+                );
                 if (active) setCacheVersion((version) => version + 1);
                 await refreshStaleRecoveries();
                 return {
