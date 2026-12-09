@@ -3,6 +3,8 @@
 import "fake-indexeddb/auto";
 import { createHash, randomBytes } from "node:crypto";
 import { afterEach, expect, test, vi } from "vitest";
+import { NetworkError } from "../api/client";
+import type { BrowserApi } from "../app";
 import {
   consumeMutationClaim,
   readMutationClaim,
@@ -22,8 +24,14 @@ import {
   openSlateDatabase,
   type SlateDatabase,
 } from "../storage/database";
+import { DraftQueue } from "../storage/draft-queue";
 import type { LocalVault } from "../storage/local-vault";
-import { type SaveResult, SyncEngine } from "./sync-engine";
+import {
+  type EnqueueOperation,
+  type SaveResult,
+  SyncEngine,
+} from "./sync-engine";
+import { createOfflineApi } from "./sync-provider";
 
 const databaseName = "slate-byte-snapshot-lifecycle";
 let database: SlateDatabase | undefined;
@@ -50,6 +58,7 @@ class MemoryVault implements LocalVault {
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   database?.close();
   database = undefined;
   await deleteSlateDatabase(databaseName);
@@ -668,5 +677,366 @@ test("reports an upload another tab sent as saved after its bytes are released",
     revision: "server-1",
   });
   expect(sent).toEqual(["shared"]);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
+const audit = { actor: "user", client: "slate-web" };
+const photo = new Uint8Array([255, 0, 8, 17]);
+
+/** A device with the network off, and the server it reaches once `online` is set. */
+function offlineDevice() {
+  if (!database) throw new Error("database unavailable");
+  vi.stubGlobal("navigator", { onLine: false });
+  const server = new Map<string, Uint8Array>();
+  const sent: HydratedPendingOperation[] = [];
+  const network = { online: false };
+  const unreachable = () => new NetworkError(new TypeError("offline"));
+  const vault = new MemoryVault();
+  const engine = new SyncEngine({
+    database,
+    vault,
+    transport: {
+      listEntries: async () => {
+        if (!network.online) throw unreachable();
+        return [...server].map(([path, bytes]) => ({
+          path,
+          kind: "binary" as const,
+          revision: `server:${path}`,
+          size: bytes.byteLength,
+          entryType: "file" as const,
+          mediaType: "application/octet-stream",
+        }));
+      },
+      readEntry: async (entry) => server.get(entry.path) ?? new Uint8Array(),
+      save: async (operation) => {
+        if (!network.online) return { status: "failed", kind: "network" };
+        sent.push(operation);
+        if (operation.serverRequest) throw new Error("unexpected request");
+        if (operation.trash) {
+          for (const item of operation.trash.items) server.delete(item.path);
+          return { status: "saved", revision: "" };
+        }
+        const files = operation.upload?.files ?? [];
+        for (const file of files) server.set(file.path, file.content);
+        return {
+          status: "saved",
+          revision: `server:${operation.path}`,
+          uploadedEntries: files.map((file) => ({
+            path: file.path,
+            revision: `server:${file.path}`,
+          })),
+        };
+      },
+    },
+    readPersistence: async () => true,
+  });
+  const remote = {
+    uploadFiles: async () => {
+      throw unreachable();
+    },
+    previewMove: async (request: Parameters<BrowserApi["previewMove"]>[0]) => {
+      if (!network.online) throw unreachable();
+      return {
+        confirmationId: "server-move",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        sourcePath: request.sourcePath,
+        destinationPath: request.destinationPath,
+        files: [],
+        totalOccurrences: 0,
+      };
+    },
+    moveEntry: async (request: Parameters<BrowserApi["moveEntry"]>[0]) => {
+      if (!network.online) throw unreachable();
+      const bytes = server.get(request.sourcePath);
+      if (bytes) server.set(request.destinationPath, bytes);
+      server.delete(request.sourcePath);
+      return {
+        operationId: request.operationId,
+        kind: "move",
+        path: request.destinationPath,
+        revision: `server:${request.destinationPath}`,
+        replayed: false,
+        warnings: [],
+      };
+    },
+  } as unknown as BrowserApi;
+  const api = createOfflineApi(
+    remote,
+    database,
+    vault,
+    engine,
+    new DraftQueue({ database }),
+  );
+  const reconnect = async () => {
+    network.online = true;
+    await engine.synchronize();
+  };
+  return { api, engine, vault, server, sent, network, reconnect };
+}
+
+/** The bytes each sent operation carried, file by file. */
+function sentFiles(sent: HydratedPendingOperation[]) {
+  return sent.map((operation) => ({
+    operationId: operation.operationId,
+    files: operation.serverRequest
+      ? []
+      : operation.trash
+        ? operation.trash.items.map((item) => [...item.content])
+        : (operation.upload?.files ?? []).map((file) => [...file.content]),
+  }));
+}
+
+async function uploadPhoto(api: BrowserApi): Promise<void> {
+  await api.uploadFiles?.({
+    ...audit,
+    operationId: "upload",
+    parentPath: "",
+    files: [new File([photo], "photo.bin")],
+  });
+}
+
+async function movePhoto(api: BrowserApi): Promise<void> {
+  const move = {
+    ...audit,
+    sourcePath: "photo.bin",
+    destinationPath: "moved.bin",
+  };
+  const preview = await api.previewMove(move);
+  await api.moveEntry({
+    ...move,
+    operationId: "move",
+    confirmationId: preview.confirmationId,
+  });
+}
+
+test("stores an unedited upload once when it is moved to Trash offline", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+
+  await device.api.trashEntry({
+    ...audit,
+    operationId: "trash",
+    path: "photo.bin",
+  });
+
+  expect(await database.count("byteSnapshots")).toBe(1);
+  await device.reconnect();
+  expect(sentFiles(device.sent)).toEqual([
+    { operationId: "upload", files: [[255, 0, 8, 17]] },
+    { operationId: "trash", files: [[255, 0, 8, 17]] },
+  ]);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
+test("stores an unedited upload once when it is moved offline", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+
+  await movePhoto(device.api);
+
+  expect(await database.count("byteSnapshots")).toBe(1);
+  expect(await device.vault.read("moved.bin")).toEqual(photo);
+  await device.reconnect();
+  expect(sentFiles(device.sent)).toEqual([
+    { operationId: "upload", files: [[255, 0, 8, 17]] },
+  ]);
+  expect(device.server.get("moved.bin")).toEqual(photo);
+  expect(device.server.has("photo.bin")).toBe(false);
+  expect(await device.vault.read("moved.bin")).toEqual(photo);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
+/** Files whose device copy no longer matches the bytes their upload stored. */
+const changedOnDevice = [
+  [
+    "edited after the upload",
+    async (device: ReturnType<typeof offlineDevice>) => {
+      await device.engine.enqueue({
+        ...offlineUpload("upload", photo),
+        path: "photo.bin",
+        upload: {
+          ...audit,
+          content: photo,
+          mediaType: "application/octet-stream",
+          files: [
+            {
+              path: "photo.bin",
+              content: photo,
+              mediaType: "application/octet-stream",
+            },
+          ],
+        },
+      });
+      await device.engine.enqueue({
+        operationId: "edit",
+        path: "photo.bin",
+        baseRevision:
+          (await database?.get("replica", "photo.bin"))?.revision ?? "",
+        content: "edited\n",
+      });
+    },
+    [...new TextEncoder().encode("edited\n")],
+  ],
+  [
+    "converted to UTF-8 when uploaded",
+    async (device: ReturnType<typeof offlineDevice>) => {
+      await device.api.uploadFiles?.({
+        ...audit,
+        operationId: "upload",
+        parentPath: "",
+        files: [
+          new File(
+            [new Uint8Array([0xef, 0xbb, 0xbf, 104, 105, 10])],
+            "photo.bin",
+          ),
+        ],
+      });
+    },
+    [104, 105, 10],
+  ],
+] as const;
+
+test.each(changedOnDevice)(
+  "moves a file %s to Trash with the bytes the device holds",
+  async (_case, prepare, held) => {
+    database = await openSlateDatabase(databaseName);
+    const device = offlineDevice();
+    await prepare(device);
+
+    await device.api.trashEntry({
+      ...audit,
+      operationId: "trash",
+      path: "photo.bin",
+    });
+
+    await device.reconnect();
+    expect(
+      sentFiles(device.sent).find(
+        (operation) => operation.operationId === "trash",
+      ),
+    ).toEqual({ operationId: "trash", files: [held] });
+    expect(await database.count("byteSnapshots")).toBe(0);
+  },
+);
+
+test.each(changedOnDevice)(
+  "moves a file %s offline with the bytes the device holds",
+  async (_case, prepare, held) => {
+    database = await openSlateDatabase(databaseName);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    const device = offlineDevice();
+    await prepare(device);
+
+    await movePhoto(device.api);
+
+    expect([...((await device.vault.read("moved.bin")) ?? [])]).toEqual(held);
+  },
+);
+
+test("moves a file offline with the bytes an earlier offline move put at its path", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const other = new Uint8Array([1, 2, 3]);
+  await database.put("replica", {
+    path: "other.bin",
+    kind: "binary",
+    revision: "server:other.bin",
+    size: other.byteLength,
+    mediaType: "application/octet-stream",
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+    entryType: "file",
+  });
+  const device = offlineDevice();
+  await device.vault.write("other.bin", other);
+  await uploadPhoto(device.api);
+  await movePhoto(device.api);
+  const moveOffline = async (sourcePath: string, destinationPath: string) => {
+    const move = { ...audit, sourcePath, destinationPath };
+    const preview = await device.api.previewMove(move);
+    await device.api.moveEntry({
+      ...move,
+      operationId: `move:${destinationPath}`,
+      confirmationId: preview.confirmationId,
+    });
+  };
+  await moveOffline("other.bin", "photo.bin");
+
+  await moveOffline("photo.bin", "final.bin");
+
+  expect(await device.vault.read("final.bin")).toEqual(other);
+});
+
+test("queues Trash with the device's bytes when the upload it follows is sent meanwhile", async () => {
+  database = await openSlateDatabase(databaseName);
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+  const enqueue = device.engine.enqueue.bind(device.engine);
+  let sentMeanwhile = false;
+  vi.spyOn(device.engine, "enqueue").mockImplementation((async (
+    input: EnqueueOperation,
+  ) => {
+    if (!sentMeanwhile && "trash" in input && input.trash) {
+      sentMeanwhile = true;
+      // The upload is sent, and its bytes released, after Trash read its record.
+      await device.reconnect();
+      device.network.online = false;
+    }
+    return enqueue(input);
+  }) as SyncEngine["enqueue"]);
+
+  expect(
+    await device.api.trashEntry({
+      ...audit,
+      operationId: "trash",
+      path: "photo.bin",
+    }),
+  ).toMatchObject({ queued: true });
+
+  expect(sentMeanwhile).toBe(true);
+  expect(await database.count("byteSnapshots")).toBe(1);
+  await device.reconnect();
+  expect(sentFiles(device.sent)).toEqual([
+    { operationId: "upload", files: [[255, 0, 8, 17]] },
+    { operationId: "trash", files: [[255, 0, 8, 17]] },
+  ]);
+  expect(await database.count("byteSnapshots")).toBe(0);
+});
+
+test("moves an upload sent after the move preview once the move is previewed again", async () => {
+  database = await openSlateDatabase(databaseName);
+  await database.put("settings", { key: "autoUpdateLinks", value: false });
+  const device = offlineDevice();
+  await uploadPhoto(device.api);
+  const move = {
+    ...audit,
+    sourcePath: "photo.bin",
+    destinationPath: "moved.bin",
+  };
+  const stale = await device.api.previewMove(move);
+  await device.reconnect();
+  device.network.online = false;
+
+  await expect(
+    device.api.moveEntry({
+      ...move,
+      operationId: "move",
+      confirmationId: stale.confirmationId,
+    }),
+  ).rejects.toThrow("revision_conflict");
+  const preview = await device.api.previewMove(move);
+  await device.api.moveEntry({
+    ...move,
+    operationId: "move",
+    confirmationId: preview.confirmationId,
+  });
+
+  expect(await device.vault.read("moved.bin")).toEqual(photo);
+  await device.reconnect();
+  expect(device.server.get("moved.bin")).toEqual(photo);
   expect(await database.count("byteSnapshots")).toBe(0);
 });

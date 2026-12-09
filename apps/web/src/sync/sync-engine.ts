@@ -96,8 +96,14 @@ export type RemoteEntry = {
 export type SyncOperation = PendingOperationRecord;
 type LocalEnqueueOperation = Omit<
   LocalPendingOperationRecord<Uint8Array>,
-  "operationId" | "createdAt"
-> & { operationId?: string; createdAt?: number; precedingOperationId?: string };
+  "operationId" | "createdAt" | "trash"
+> & {
+  operationId?: string;
+  createdAt?: number;
+  precedingOperationId?: string;
+  /** A file still as its preceding upload stored it passes that upload's reference instead of its bytes. */
+  trash?: LocalPendingOperationRecord<Uint8Array | ByteSnapshotRef>["trash"];
+};
 type ServerEnqueueOperation = Omit<
   ServerPendingOperationRecord,
   "operationId" | "createdAt"
@@ -1568,8 +1574,10 @@ export class SyncEngine {
         const acceptedAt =
           receipt?.retainedUpload?.createdAt ??
           (receipt && "createdAt" in receipt ? receipt.createdAt : undefined);
+        // A request the server carries out holds no Trash, whose items may be references.
+        const { trash: _trash, ...request } = input;
         const operation: HydratedPendingOperation = {
-          ...input,
+          ...request,
           operationId,
           createdAt: current?.createdAt ?? acceptedAt ?? createdAt,
         };

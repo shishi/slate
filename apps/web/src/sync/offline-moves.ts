@@ -21,6 +21,7 @@ import {
   ByteSnapshotCapture,
   type ByteSnapshotId,
   type ByteSnapshotRef,
+  deviceCopySnapshot,
   isByteSnapshotRef,
   putMoveIntent,
   readByteSnapshot,
@@ -164,7 +165,8 @@ export class OfflineMoves {
     client: string,
     moves: MoveIntentMove[],
   ): Promise<PreparedMoveIntent> {
-    const activeMoves = (await this.database.getAll("moveIntents")).filter(
+    const intents = await this.database.getAll("moveIntents");
+    const activeMoves = intents.filter(
       (intent) => intent.status !== "completed",
     );
     if (
@@ -318,6 +320,15 @@ export class OfflineMoves {
       existingPaths,
       sources,
     });
+    const latestWrites = new Map<string, LocalPendingOperationRecord>();
+    for (const operation of [...pending].sort(
+      (left, right) => left.createdAt - right.createdAt,
+    ))
+      if (!operation.trash)
+        for (const path of operation.upload?.files?.map(
+          (file) => file.path,
+        ) ?? [operation.path])
+          latestWrites.set(path, operation);
     const entries: NonNullable<PreparedMoveIntent["offline"]>["entries"] = [];
     for (const replica of replicas) {
       const destinationPath = mappedPath(replica.path, canonicalMoves);
@@ -334,7 +345,11 @@ export class OfflineMoves {
         continue;
       const content =
         replica.entryType === "file"
-          ? await this.vault.read(replica.path)
+          ? (deviceCopySnapshot(
+              latestWrites.get(replica.path),
+              intents,
+              replica.path,
+            ) ?? (await this.vault.read(replica.path)))
           : undefined;
       if (
         (!replica.synced && !dependentPath(replica.path)) ||
@@ -462,11 +477,13 @@ export class OfflineMoves {
             entries: await Promise.all(
               offline.entries.map(async (entry) => ({
                 ...entry,
-                content: entry.content
-                  ? await sha256Digest(
-                      await entryBytes(this.database, entry.content),
-                    )
-                  : undefined,
+                // A snapshot is never rewritten, so its ID stands for its bytes.
+                content:
+                  entry.content === undefined
+                    ? undefined
+                    : isByteSnapshotRef(entry.content)
+                      ? entry.content.byteSnapshotId
+                      : await sha256Digest(entry.content),
               })),
             ),
           },

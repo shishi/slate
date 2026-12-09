@@ -70,6 +70,7 @@ import {
 } from "../storage/browser-mutation";
 import {
   ByteSnapshotMissingError,
+  deviceCopySnapshot,
   hydrateBytes,
   readByteSnapshot,
   readByteSnapshots,
@@ -3151,7 +3152,8 @@ export function createOfflineApi(
     request: { operationId: string; actor: string; client: string },
     requested: Array<{ path: string; baseRevision?: string }>,
     batch: boolean,
-  ) => {
+    reuseStoredBytes = true,
+  ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
     const items: NonNullable<
@@ -3241,7 +3243,9 @@ export function createOfflineApi(
           ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
           : metadata
             ? new Uint8Array()
-            : await vault.read(entry.path);
+            : ((reuseStoredBytes
+                ? deviceCopySnapshot(dependency, moves, entry.path)
+                : undefined) ?? (await vault.read(entry.path)));
         if (!content) throw new Error("offline_file_unavailable");
         items.push({
           path: entry.path,
@@ -3254,21 +3258,29 @@ export function createOfflineApi(
     }
     const first = items[0];
     if (!first) throw new Error("trash_requires_entries");
-    const operation = await engine.enqueue({
-      operationId: request.operationId,
-      path: first.path,
-      baseRevision: first.baseRevision,
-      content: "",
-      trash: {
-        actor: request.actor,
-        client: request.client,
-        ...(batch ? { batch: true } : {}),
-        ...(items.some((item) => item.replica.entryType === "directory")
-          ? { roots }
-          : {}),
-        items,
-      },
-    });
+    let operation: LocalPendingOperationRecord;
+    try {
+      operation = await engine.enqueue({
+        operationId: request.operationId,
+        path: first.path,
+        baseRevision: first.baseRevision,
+        content: "",
+        trash: {
+          actor: request.actor,
+          client: request.client,
+          ...(batch ? { batch: true } : {}),
+          ...(items.some((item) => item.replica.entryType === "directory")
+            ? { roots }
+            : {}),
+          items,
+        },
+      });
+    } catch (error) {
+      // The write these bytes came from was sent and released meanwhile.
+      if (!reuseStoredBytes || !(error instanceof ByteSnapshotMissingError))
+        throw error;
+      return queueOfflineTrash(request, requested, batch, false);
+    }
     return {
       operationId: operation.operationId,
       path: first.path,

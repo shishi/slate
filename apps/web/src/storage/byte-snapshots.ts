@@ -203,6 +203,42 @@ export function mapMoveIntentBytes<From, To>(
   };
 }
 
+/**
+ * The snapshot holding the device copy at `path` byte for byte, when `latest`, the
+ * newest pending write there, wrote that copy from it unconverted and no offline
+ * move has since put other bytes at the path. A record that follows `latest` can
+ * reuse it instead of reading and storing the same bytes again.
+ */
+export function deviceCopySnapshot(
+  latest: LocalPendingOperationRecord | undefined,
+  moveIntents: readonly MoveIntentRecord[],
+  path: string,
+): ByteSnapshotRef | undefined {
+  const upload = latest?.upload;
+  if (
+    !upload ||
+    upload.request ||
+    latest.createDirectory ||
+    moveIntents.some((intent) =>
+      intent.offline?.entries.some(
+        (entry) =>
+          entry.replica.path === path || entry.destinationPath === path,
+      ),
+    )
+  )
+    return undefined;
+  // Mirrors what enqueue writes: each listed file, or else the upload itself.
+  const file = upload.files
+    ? upload.files.find(
+        (file) =>
+          file.path === path && (!file.entryType || file.entryType === "file"),
+      )
+    : latest.path === path
+      ? upload
+      : undefined;
+  return file && !file.textFormat ? file.content : undefined;
+}
+
 function refsOf(
   visit: (collect: (ref: ByteSnapshotRef) => ByteSnapshotRef) => void,
 ): ByteSnapshotRef[] {
@@ -277,6 +313,7 @@ export class ByteSnapshotCapture {
   readonly #refs = new Map<Uint8Array, ByteSnapshotRef>();
   readonly #bytes = new Map<ByteSnapshotId, Uint8Array>();
   readonly #added: ByteSnapshotId[] = [];
+  readonly #copied = new Set<ByteSnapshotId>();
 
   /** `stored` are snapshots already written; capturing their arrays reuses them instead of adding copies. */
   constructor(stored: ReadonlyMap<ByteSnapshotId, Uint8Array> = new Map()) {
@@ -287,7 +324,11 @@ export class ByteSnapshotCapture {
   }
 
   readonly ref = (bytes: Uint8Array | ByteSnapshotRef): ByteSnapshotRef => {
-    if (isByteSnapshotRef(bytes)) return bytes;
+    if (isByteSnapshotRef(bytes)) {
+      if (!this.#bytes.has(bytes.byteSnapshotId))
+        this.#copied.add(bytes.byteSnapshotId);
+      return bytes;
+    }
     const known = this.#refs.get(bytes);
     if (known) return known;
     const ref = {
@@ -309,9 +350,22 @@ export class ByteSnapshotCapture {
     return this.#added.length > 0;
   }
 
-  /** Adds the new snapshots; call inside the transaction that writes their first owner. */
+  /** Whether the write needs `byteSnapshots`: to add bytes, or to check that copied references still have theirs. */
+  get touchesSnapshots(): boolean {
+    return this.#added.length > 0 || this.#copied.size > 0;
+  }
+
+  /**
+   * Adds the new snapshots; call inside the transaction that writes their first owner.
+   * A reference copied from another row must still have its snapshot here, since
+   * collection may have released it after that row was read.
+   */
   async addTo(transaction: AtomicWriteTransaction): Promise<void> {
     const store = transaction.objectStore("byteSnapshots");
+    const copied = [...this.#copied];
+    this.#copied.clear();
+    const stored = await Promise.all(copied.map((id) => store.getKey(id)));
+    if (stored.includes(undefined)) throw new ByteSnapshotMissingError();
     // Taken first, so a capture shared by several writes adds each snapshot once.
     for (const id of this.#added.splice(0)) {
       const bytes = this.#bytes.get(id);

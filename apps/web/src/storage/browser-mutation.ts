@@ -403,8 +403,8 @@ export async function registerPendingMutationClaim(
   capture?: ByteSnapshotCapture,
 ): Promise<PendingMutationClaim> {
   const claimId = operation.operationId;
-  // Only a claim with new bytes takes the snapshot store, so a text save never
-  // waits behind a large snapshot being read elsewhere.
+  // Only a claim that stores bytes or reuses a stored reference takes the
+  // snapshot store, so a text save never waits behind a large snapshot read.
   const stores: StoreNames<SlateDatabaseSchema>[] = [
     "settings",
     "moveIntents",
@@ -412,7 +412,7 @@ export async function registerPendingMutationClaim(
     "pendingOperations",
     "conflicts",
     "undoIntents",
-    ...(capture?.hasAdditions ? (["byteSnapshots"] as const) : []),
+    ...(capture?.touchesSnapshots ? (["byteSnapshots"] as const) : []),
   ];
   return writeAtomically(database, stores, async (transaction) => {
     const settings = transaction.objectStore("settings");
@@ -502,7 +502,7 @@ export async function registerPendingMutationClaim(
           ? { ...operation, autoMerge: false }
           : operation,
     };
-    if (capture?.hasAdditions) await capture.addTo(transaction);
+    if (capture?.touchesSnapshots) await capture.addTo(transaction);
     await settings.put({ key, value: claim });
     return claim;
   });
