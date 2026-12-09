@@ -2858,7 +2858,11 @@ describe("SyncProvider", () => {
     await cleanup();
   });
 
-  test("lists a recovered upload on the device once the server holds it", async () => {
+  test("lists a recovered upload on the device without holding back the recovery", async () => {
+    let listRecovered!: () => void;
+    const listed = new Promise<void>((resolve) => {
+      listRecovered = resolve;
+    });
     const { services, cleanup } = await renderStaleUpload(
       [{ path: "photo.bin", bytes: [255, 0, 8, 17] }],
       {
@@ -2870,17 +2874,27 @@ describe("SyncProvider", () => {
           replayed: false,
           warnings: [],
         }),
-        readFile: async () => ({
-          kind: "binary",
-          revision: "uploaded-revision",
-          size: 4,
-          mediaType: "application/octet-stream",
-        }),
+        readFile: async () => {
+          await listed;
+          return {
+            kind: "binary",
+            revision: "uploaded-revision",
+            size: 4,
+            mediaType: "application/octet-stream",
+          };
+        },
       },
     );
+    const listedPaths = async () =>
+      (await services.api.getCachedTree?.())?.entries.map(
+        (entry) => entry.path,
+      );
 
+    let recovered:
+      | Awaited<ReturnType<SyncServices["recoverStaleMutation"]>>
+      | undefined;
     await act(async () => {
-      await services.recoverStaleMutation({
+      recovered = await services.recoverStaleMutation({
         claimId: "stale-upload",
         kind: "pending",
         mode: "copy",
@@ -2888,11 +2902,16 @@ describe("SyncProvider", () => {
       });
     });
 
-    expect(
-      (await services.api.getCachedTree?.())?.entries.map(
-        (entry) => entry.path,
-      ),
-    ).toEqual(["restored.bin"]);
+    // The server's answer about the new file is still outstanding.
+    expect(recovered).toEqual({
+      path: "restored.bin",
+      revision: "uploaded-revision",
+    });
+    expect(await listedPaths()).toEqual([]);
+    await act(async () => listRecovered());
+    await waitFor(async () =>
+      expect(await listedPaths()).toEqual(["restored.bin"]),
+    );
     await cleanup();
   });
 
