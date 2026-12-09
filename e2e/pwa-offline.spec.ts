@@ -55,16 +55,21 @@ test("recovers a genuinely blocked database upgrade after bounded retries withou
           opening.onerror = () => reject(opening.error);
         });
         const stores = await Promise.all(
-          Array.from(database.objectStoreNames).map(async (name) => {
-            const tx = database.transaction(name);
-            const store = tx.objectStore(name);
-            const records = await new Promise<unknown[]>((resolve, reject) => {
-              const reading = store.getAll();
-              reading.onsuccess = () => resolve(reading.result);
-              reading.onerror = () => reject(reading.error);
-            });
-            return { name, keyPath: store.keyPath, records };
-          }),
+          Array.from(database.objectStoreNames)
+            // Version 4 predates the store that keeps upload bytes once.
+            .filter((name) => name !== "byteSnapshots")
+            .map(async (name) => {
+              const tx = database.transaction(name);
+              const store = tx.objectStore(name);
+              const records = await new Promise<unknown[]>(
+                (resolve, reject) => {
+                  const reading = store.getAll();
+                  reading.onsuccess = () => resolve(reading.result);
+                  reading.onerror = () => reject(reading.error);
+                },
+              );
+              return { name, keyPath: store.keyPath, records };
+            }),
         );
         const replica = stores.find((store) => store.name === "replica")
           ?.records as { path: string; revision: string }[];

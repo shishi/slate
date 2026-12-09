@@ -26,10 +26,29 @@ async function cachedVaultContent(path, request) {
   let bytes;
   let normalizedText = false;
   try {
+    // Until the page converts the database, records still hold bytes inline.
+    const snapshotStore = database.objectStoreNames.contains("byteSnapshots");
     const transaction = database.transaction(
-      ["replica", "pendingOperations", "conflicts", "drafts", "moveIntents"],
+      [
+        "replica",
+        "pendingOperations",
+        "conflicts",
+        "drafts",
+        "moveIntents",
+        ...(snapshotStore ? ["byteSnapshots"] : []),
+      ],
       "readonly",
     );
+    const storedBytes = async (value) => {
+      if (ArrayBuffer.isView(value)) return value;
+      if (!snapshotStore || typeof value?.byteSnapshotId !== "string")
+        return undefined;
+      return (
+        await idbResult(
+          transaction.objectStore("byteSnapshots").get(value.byteSnapshotId),
+        )
+      )?.bytes;
+    };
     replica = await idbResult(transaction.objectStore("replica").get(path));
     const moves = await idbResult(
       transaction.objectStore("moveIntents").getAll(),
@@ -40,7 +59,7 @@ async function cachedVaultContent(path, request) {
       .find((entry) => entry.replica.path === path);
     if (original) {
       replica = original.replica;
-      bytes = original.content;
+      bytes = await storedBytes(original.content);
       normalizedText = replica.kind === "text" || replica.kind === "html";
     }
     if (!bytes && replica?.uploadOperationId) {
@@ -55,9 +74,11 @@ async function cachedVaultContent(path, request) {
         ),
       ]);
       const upload = pending?.upload ?? conflict?.upload;
-      bytes = upload?.files
-        ? upload.files.find((file) => file.path === path)?.content
-        : upload?.content;
+      bytes = await storedBytes(
+        upload?.files
+          ? upload.files.find((file) => file.path === path)?.content
+          : upload?.content,
+      );
     }
     if (replica?.kind === "text" || replica?.kind === "html") {
       const [draft, operations, conflicts] = await Promise.all([

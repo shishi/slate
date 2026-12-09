@@ -3,7 +3,14 @@
 import "fake-indexeddb/auto";
 import { openDB } from "idb";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { isSamePendingOperation } from "./browser-mutation";
 import {
+  hydrateConflict,
+  hydratePendingOperation,
+  putPendingOperation,
+} from "./byte-snapshots";
+import {
+  DatabaseMigrationRequiredError,
   DatabaseUpgradeBlockedError,
   deleteSlateDatabase,
   openSlateDatabase,
@@ -13,19 +20,44 @@ import {
 
 const databaseNames = new Set<string>();
 
-async function openLegacyVersion2(name: string) {
+/** Creates the stores an earlier Slate version had and fills them with its records. */
+async function createLegacyDatabase(
+  name: string,
+  version: number,
+  records: Record<string, unknown[]> = {},
+) {
   databaseNames.add(name);
-  return openDB(name, 2, {
-    upgrade(database) {
+  const legacy = await openDB(name, version, {
+    upgrade(database, _oldVersion, _newVersion, transaction) {
       database.createObjectStore("drafts", { keyPath: "path" });
-      database.createObjectStore("replica", { keyPath: "path" });
-      database.createObjectStore("pendingOperations", {
-        keyPath: "operationId",
-      });
-      database.createObjectStore("conflicts", { keyPath: "operationId" });
-      database.createObjectStore("settings", { keyPath: "key" });
+      if (version >= 2) {
+        database.createObjectStore("replica", { keyPath: "path" });
+        database.createObjectStore("pendingOperations", {
+          keyPath: "operationId",
+        });
+        database.createObjectStore("conflicts", { keyPath: "operationId" });
+        database.createObjectStore("settings", { keyPath: "key" });
+      }
+      if (version >= 3)
+        database.createObjectStore("moveIntents", { keyPath: "operationId" });
+      if (version >= 4)
+        database.createObjectStore("undoIntents", { keyPath: "operationId" });
+      if (version >= 6)
+        transaction
+          .objectStore("pendingOperations")
+          .createIndex("trashActor", "trash.actor", { unique: false });
     },
   });
+  for (const [store, values] of Object.entries(records))
+    for (const value of values) await legacy.put(store, value);
+  return legacy;
+}
+
+async function storedVersion(name: string): Promise<number> {
+  const database = await openDB(name);
+  const { version } = database;
+  database.close();
+  return version;
 }
 
 afterEach(async () => {
@@ -35,7 +67,286 @@ afterEach(async () => {
   databaseNames.clear();
 });
 
-describe("trash index migration", () => {
+const actor = { actor: "user", client: "slate-web" };
+const binary = "application/octet-stream";
+
+function inlineByteCount(value: unknown): number {
+  if (ArrayBuffer.isView(value)) return 1;
+  if (!value || typeof value !== "object") return 0;
+  return Object.values(value).reduce<number>(
+    (count, entry) => count + inlineByteCount(entry),
+    0,
+  );
+}
+
+/** Records an earlier version wrote with their bytes inline. */
+function legacyUploads() {
+  const single = new Uint8Array([1, 2, 3]);
+  const batchFirst = new Uint8Array([4, 5]);
+  const batchSecond = new Uint8Array([6]);
+  const singleOperation = {
+    operationId: "single",
+    path: "single.bin",
+    baseRevision: "local-create:single",
+    content: "",
+    createdAt: 1,
+    upload: { ...actor, content: single, mediaType: binary },
+  };
+  const batchOperation = {
+    operationId: "batch",
+    path: "a.bin",
+    baseRevision: "local-create:batch",
+    content: "",
+    createdAt: 2,
+    upload: {
+      ...actor,
+      content: batchFirst,
+      mediaType: binary,
+      files: [
+        { path: "a.bin", content: batchFirst, mediaType: binary },
+        { path: "b.bin", content: batchSecond, mediaType: binary },
+      ],
+    },
+  };
+  const conflictUpload = {
+    operationId: "conflicted:upload:0",
+    path: "conflict.bin",
+    baseRevision: "local-create:conflicted",
+    createdAt: 3,
+    localValue: "",
+    serverValue: "",
+    serverRevision: "server-1",
+    upload: { ...actor, content: new Uint8Array([7, 7, 7]), mediaType: binary },
+  };
+  const retained = {
+    operationId: "rejected",
+    path: "rejected.bin",
+    baseRevision: "local-upload:rejected",
+    content: "",
+    createdAt: 4,
+    upload: {
+      ...actor,
+      content: new Uint8Array([8]),
+      mediaType: binary,
+      request: { kind: "upload" as const, path: "rejected.bin" },
+    },
+  };
+  const recoveryConflict = {
+    ...conflictUpload,
+    operationId: "moved:upload:0",
+    upload: { ...actor, content: new Uint8Array([9, 9]), mediaType: binary },
+  };
+  const claim = (
+    operation: typeof singleOperation | typeof batchOperation,
+  ) => ({
+    claimId: operation.operationId,
+    kind: "pending",
+    requestedPath: operation.path,
+    effectivePath: operation.path,
+    baseRevision: operation.baseRevision,
+    // A claim and its pending operation were stored as separate copies.
+    payload: structuredClone(operation),
+  });
+  return {
+    singleOperation,
+    batchOperation,
+    conflictUpload,
+    retained,
+    recoveryConflict,
+    distinctBytes: 6,
+    records: {
+      pendingOperations: [singleOperation, batchOperation],
+      conflicts: [conflictUpload],
+      settings: [
+        { key: "mutationClaim:pending:single", value: claim(singleOperation) },
+        { key: "mutationClaim:batch", value: claim(batchOperation) },
+        {
+          key: "syncOperationOutcome:rejected",
+          value: {
+            operationId: "rejected",
+            operationFingerprint: "f".repeat(64),
+            retainedUpload: retained,
+            rejection: { status: 413, code: "upload_too_large" },
+          },
+        },
+        { key: "persistentStorage", value: true },
+      ],
+      moveIntents: [
+        {
+          operationId: "moved",
+          ...actor,
+          sourcePath: "folder",
+          destinationPath: "renamed",
+          status: "conflict",
+          createdAt: 5,
+          mappings: [],
+          offline: {
+            autoUpdateLinks: false,
+            referenceRevisions: {},
+            previewFiles: [],
+            entries: [],
+            recovery: {
+              operationId: "recovery",
+              destinationPath: "recovered",
+              entries: [],
+              moveOperationIds: ["moved"],
+              pendingOperationIds: [],
+              drafts: [],
+              conflicts: [recoveryConflict],
+              replicaPaths: [],
+              generation: 1,
+            },
+          },
+        },
+      ],
+    },
+  };
+}
+
+describe("byte snapshot migration", () => {
+  test.each([5, 6])(
+    "moves every inline upload of v%s into one snapshot per distinct byte sequence",
+    async (version) => {
+      const name = `slate-byte-migration-${version}`;
+      const fixture = legacyUploads();
+      (await createLegacyDatabase(name, version, fixture.records)).close();
+
+      await upgradeSlateDatabase(name);
+
+      const database = await openSlateDatabase(name);
+      try {
+        expect(database.version).toBe(7);
+        const transaction = database.transaction(
+          [
+            "pendingOperations",
+            "conflicts",
+            "settings",
+            "moveIntents",
+            "byteSnapshots",
+          ],
+          "readonly",
+        );
+        const snapshots = transaction.objectStore("byteSnapshots");
+        const single = await transaction
+          .objectStore("pendingOperations")
+          .get("single");
+        const batch = await transaction
+          .objectStore("pendingOperations")
+          .get("batch");
+        const conflict = await transaction
+          .objectStore("conflicts")
+          .get("conflicted:upload:0");
+        const settings = transaction.objectStore("settings");
+        const singleClaim = (await settings.get("mutationClaim:pending:single"))
+          ?.value;
+        const batchClaim = (await settings.get("mutationClaim:batch"))?.value;
+        const receipt = (await settings.get("syncOperationOutcome:rejected"))
+          ?.value;
+        const move = await transaction.objectStore("moveIntents").get("moved");
+        if (!single || !batch || !conflict || !move?.offline?.recovery)
+          throw new Error("migrated records missing");
+        if (
+          typeof singleClaim !== "object" ||
+          !("kind" in singleClaim) ||
+          singleClaim.kind !== "pending" ||
+          typeof batchClaim !== "object" ||
+          !("kind" in batchClaim) ||
+          batchClaim.kind !== "pending" ||
+          typeof receipt !== "object" ||
+          !("retainedUpload" in receipt) ||
+          !receipt.retainedUpload
+        )
+          throw new Error("migrated settings missing");
+
+        expect(await hydratePendingOperation(snapshots, single)).toEqual(
+          fixture.singleOperation,
+        );
+        expect(await hydratePendingOperation(snapshots, batch)).toEqual(
+          fixture.batchOperation,
+        );
+        expect(await hydrateConflict(snapshots, conflict)).toEqual(
+          fixture.conflictUpload,
+        );
+        expect(
+          await hydratePendingOperation(snapshots, receipt.retainedUpload),
+        ).toEqual(fixture.retained);
+        const [recoveryConflict] = move.offline.recovery.conflicts;
+        if (!recoveryConflict) throw new Error("recovery conflict missing");
+        expect(await hydrateConflict(snapshots, recoveryConflict)).toEqual(
+          fixture.recoveryConflict,
+        );
+        // Claims written beside their pending operation still identify it.
+        expect(isSamePendingOperation(singleClaim.payload, single)).toBe(true);
+        expect(isSamePendingOperation(batchClaim.payload, batch)).toBe(true);
+        expect(
+          inlineByteCount([
+            await transaction.objectStore("pendingOperations").getAll(),
+            await transaction.objectStore("conflicts").getAll(),
+            await settings.getAll(),
+            await transaction.objectStore("moveIntents").getAll(),
+          ]),
+        ).toBe(0);
+        expect(await snapshots.count()).toBe(fixture.distinctBytes);
+      } finally {
+        database.close();
+      }
+    },
+  );
+
+  test.each(["QuotaExceededError", "UnknownError"])(
+    "keeps the earlier layout unchanged when the migration fails with %s",
+    async (nameOfError) => {
+      const name = `slate-byte-migration-failed-${nameOfError}`;
+      const fixture = legacyUploads();
+      (await createLegacyDatabase(name, 6, fixture.records)).close();
+      const failure = new DOMException("no space", nameOfError);
+      vi.spyOn(IDBObjectStore.prototype, "add").mockImplementationOnce(() => {
+        throw failure;
+      });
+
+      await expect(upgradeSlateDatabase(name)).rejects.toBe(failure);
+
+      expect(await storedVersion(name)).toBe(6);
+      const legacy = await openDB(name);
+      try {
+        expect(await legacy.get("pendingOperations", "single")).toEqual(
+          fixture.singleOperation,
+        );
+      } finally {
+        legacy.close();
+      }
+      await expect(openSlateDatabase(name)).rejects.toBeInstanceOf(
+        DatabaseMigrationRequiredError,
+      );
+      await upgradeSlateDatabase(name);
+      const database = await openSlateDatabase(name);
+      expect(database.version).toBe(7);
+      database.close();
+    },
+  );
+
+  test("refuses to open an earlier layout without migrating it", async () => {
+    const name = "slate-migration-required";
+    const fixture = legacyUploads();
+    (await createLegacyDatabase(name, 6, fixture.records)).close();
+
+    await expect(openSlateDatabase(name)).rejects.toBeInstanceOf(
+      DatabaseMigrationRequiredError,
+    );
+
+    expect(await storedVersion(name)).toBe(6);
+    const legacy = await openDB(name);
+    try {
+      expect(await legacy.get("pendingOperations", "batch")).toEqual(
+        fixture.batchOperation,
+      );
+    } finally {
+      legacy.close();
+    }
+  });
+});
+
+describe("database migration", () => {
   test("does not retain a settled opening when abort arrives before public cleanup", async () => {
     const name = "slate-abort-after-open-success";
     databaseNames.add(name);
@@ -44,7 +355,7 @@ describe("trash index migration", () => {
     const open = indexedDB.open.bind(indexedDB);
     vi.spyOn(indexedDB, "open").mockImplementation((databaseName, version) => {
       const request = open(databaseName, version);
-      if (databaseName === name && version === 6)
+      if (databaseName === name && version === 7)
         request.addEventListener(
           "success",
           () => {
@@ -59,36 +370,14 @@ describe("trash index migration", () => {
     });
     expect(controller.signal.aborted).toBe(true);
     const reopened = await openSlateDatabase(name);
-    expect(reopened.version).toBe(6);
+    expect(reopened.version).toBe(7);
     reopened.close();
   });
 
-  test.each([1, 2, 3, 4, 5])(
+  test.each([1, 2, 3, 4, 5, 6])(
     "preserves stores and payloads while upgrading v%s",
     async (version) => {
-      const name = `slate-trash-upgrade-${version}`;
-      databaseNames.add(name);
-      const legacy = await openDB(name, version, {
-        upgrade(database) {
-          database.createObjectStore("drafts", { keyPath: "path" });
-          if (version >= 2) {
-            database.createObjectStore("replica", { keyPath: "path" });
-            database.createObjectStore("pendingOperations", {
-              keyPath: "operationId",
-            });
-            database.createObjectStore("conflicts", { keyPath: "operationId" });
-            database.createObjectStore("settings", { keyPath: "key" });
-          }
-          if (version >= 3)
-            database.createObjectStore("moveIntents", {
-              keyPath: "operationId",
-            });
-          if (version >= 4)
-            database.createObjectStore("undoIntents", {
-              keyPath: "operationId",
-            });
-        },
-      });
+      const name = `slate-upgrade-${version}`;
       const fixtures = {
         drafts: {
           path: "kept.md",
@@ -113,10 +402,9 @@ describe("trash index migration", () => {
           content: "",
           createdAt: 4,
           upload: {
-            actor: "user",
-            client: "slate-web",
+            ...actor,
             content: new Uint8Array([0, 128, 255]),
-            mediaType: "application/octet-stream",
+            mediaType: binary,
           },
         },
         conflicts: {
@@ -131,8 +419,7 @@ describe("trash index migration", () => {
         settings: { key: "persistentStorage", value: true },
         moveIntents: {
           operationId: "kept-move",
-          actor: "user",
-          client: "slate-web",
+          ...actor,
           sourcePath: "source.md",
           destinationPath: "destination.md",
           status: "queued",
@@ -141,12 +428,12 @@ describe("trash index migration", () => {
         },
         undoIntents: {
           operationId: "kept-undo",
-          actor: "user",
-          client: "slate-web",
+          ...actor,
           targetOperationId: "kept-move",
           createdAt: 5,
         },
       };
+      const legacy = await createLegacyDatabase(name, version);
       const records = [...legacy.objectStoreNames].map((store) => ({
         store: store as keyof typeof fixtures,
         value: fixtures[store as keyof typeof fixtures],
@@ -156,8 +443,9 @@ describe("trash index migration", () => {
       await upgradeSlateDatabase(name);
       const current = await openSlateDatabase(name);
       try {
-        expect(current.version).toBe(6);
+        expect(current.version).toBe(7);
         expect([...current.objectStoreNames]).toEqual([
+          "byteSnapshots",
           "conflicts",
           "drafts",
           "moveIntents",
@@ -171,44 +459,59 @@ describe("trash index migration", () => {
             .transaction("pendingOperations")
             .store.indexNames.contains("trashActor"),
         ).toBe(true);
-        for (const { store, value } of records)
-          expect(await current.getAll(store)).toEqual([value]);
+        for (const { store, value } of records) {
+          if (store !== "pendingOperations") {
+            expect(await current.getAll(store)).toEqual([value]);
+            continue;
+          }
+          const transaction = current.transaction(
+            ["pendingOperations", "byteSnapshots"],
+            "readonly",
+          );
+          const [stored] = await transaction
+            .objectStore("pendingOperations")
+            .getAll();
+          if (!stored) throw new Error("pending operation missing");
+          expect(
+            await hydratePendingOperation(
+              transaction.objectStore("byteSnapshots"),
+              stored,
+            ),
+          ).toEqual(value);
+        }
       } finally {
         current.close();
       }
     },
   );
 
-  test.each([5, 6])(
-    "finds every pending trash after same-ID replacement in v%s",
-    async (version) => {
-      const name = `slate-trash-query-${version}`;
-      databaseNames.add(name);
-      if (version === 6) await upgradeSlateDatabase(name);
-      const database = await openSlateDatabase(name);
-      try {
-        const base = {
-          operationId: "same-id",
-          path: "file.bin",
-          baseRevision: "base",
-          content: "",
-          createdAt: 7,
-        };
-        await database.put("pendingOperations", {
-          ...base,
-          upload: {
-            actor: "user",
-            client: "slate-web",
-            content: new Uint8Array([0, 255]),
-            mediaType: "application/octet-stream",
-          },
-        });
-        expect(await readPendingTrashOperations(database)).toEqual([]);
-        const records = ["", "user", "user", "other"].map((actor, index) => ({
+  test("finds every pending trash after same-ID replacement", async () => {
+    const name = "slate-trash-query";
+    databaseNames.add(name);
+    const database = await openSlateDatabase(name);
+    try {
+      const base = {
+        operationId: "same-id",
+        path: "file.bin",
+        baseRevision: "base",
+        content: "",
+        createdAt: 7,
+      };
+      await putPendingOperation(database, {
+        ...base,
+        upload: {
+          ...actor,
+          content: new Uint8Array([0, 255]),
+          mediaType: binary,
+        },
+      });
+      expect(await readPendingTrashOperations(database)).toEqual([]);
+      const records = ["", "user", "user", "other"].map(
+        (trashActor, index) => ({
           ...base,
           operationId: index ? `trash-${index}` : base.operationId,
           trash: {
-            actor,
+            actor: trashActor,
             client: "slate-web",
             items: [
               {
@@ -227,31 +530,29 @@ describe("trash index migration", () => {
               },
             ],
           },
-        }));
-        for (const record of records)
-          await database.put("pendingOperations", record);
-        expect(
-          (await readPendingTrashOperations(database)).sort((a, b) =>
-            a.operationId.localeCompare(b.operationId),
-          ),
-        ).toEqual(records);
-        await database.delete("pendingOperations", base.operationId);
-        expect(
-          (await readPendingTrashOperations(database)).sort((a, b) =>
-            a.operationId.localeCompare(b.operationId),
-          ),
-        ).toEqual(records.slice(1));
-      } finally {
-        database.close();
-      }
-    },
-  );
+        }),
+      );
+      for (const record of records)
+        await database.put("pendingOperations", record);
+      expect(
+        (await readPendingTrashOperations(database)).sort((a, b) =>
+          a.operationId.localeCompare(b.operationId),
+        ),
+      ).toEqual(records);
+      await database.delete("pendingOperations", base.operationId);
+      expect(
+        (await readPendingTrashOperations(database)).sort((a, b) =>
+          a.operationId.localeCompare(b.operationId),
+        ),
+      ).toEqual(records.slice(1));
+    } finally {
+      database.close();
+    }
+  });
 
-  test("rejects retries until a blocked raw migration settles without altering v5", async () => {
-    const name = "slate-trash-blocked";
-    databaseNames.add(name);
-    (await openSlateDatabase(name)).close();
-    const legacy = await openDB(name, 5);
+  test("rejects retries until a blocked raw migration settles without altering v6", async () => {
+    const name = "slate-migration-blocked";
+    const legacy = await createLegacyDatabase(name, 6);
     let retry: Promise<void> | undefined;
     try {
       await expect(upgradeSlateDatabase(name)).rejects.toBeInstanceOf(
@@ -272,18 +573,10 @@ describe("trash index migration", () => {
       vi.useRealTimers();
       await retry?.catch(() => undefined);
     }
-    (await openDB(name)).close();
-    const current = await openSlateDatabase(name);
-    expect(current.version).toBe(5);
-    expect(
-      current
-        .transaction("pendingOperations")
-        .store.indexNames.contains("trashActor"),
-    ).toBe(false);
-    current.close();
+    expect(await storedVersion(name)).toBe(6);
     await upgradeSlateDatabase(name);
     const retried = await openSlateDatabase(name);
-    expect(retried.version).toBe(6);
+    expect(retried.version).toBe(7);
     retried.close();
   });
 
@@ -291,9 +584,7 @@ describe("trash index migration", () => {
     "rejects an unstarted open from another module after %s and keeps retries finite",
     async (mode) => {
       const name = `slate-queued-other-module-${mode}`;
-      databaseNames.add(name);
-      (await openSlateDatabase(name)).close();
-      const legacy = await openDB(name, 5);
+      const legacy = await createLegacyDatabase(name, 6);
       let opening: Promise<void> | undefined;
       let retry: Promise<unknown> | undefined;
       try {
@@ -334,17 +625,13 @@ describe("trash index migration", () => {
         vi.useRealTimers();
         await Promise.allSettled([opening, retry]);
       }
-      (await openDB(name)).close();
-      const current = await openSlateDatabase(name);
-      expect(current.version).toBe(5);
-      current.close();
+      expect(await storedVersion(name)).toBe(6);
     },
   );
 
   test("does not apply the open-start deadline after migration begins", async () => {
     const name = "slate-started-upgrade";
-    databaseNames.add(name);
-    (await openSlateDatabase(name)).close();
+    (await createLegacyDatabase(name, 5)).close();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const createIndex = IDBObjectStore.prototype.createIndex;
     vi.spyOn(IDBObjectStore.prototype, "createIndex").mockImplementationOnce(
@@ -355,7 +642,7 @@ describe("trash index migration", () => {
     );
     await upgradeSlateDatabase(name);
     const current = await openSlateDatabase(name);
-    expect(current.version).toBe(6);
+    expect(current.version).toBe(7);
     current.close();
     await vi.advanceTimersByTimeAsync(2001);
     (await openSlateDatabase(name)).close();
@@ -364,9 +651,8 @@ describe("trash index migration", () => {
   test.each(["QuotaExceededError", "UnknownError", "NotAllowedError"])(
     "waits for aborted migration and preserves its %s cause",
     async (nameOfError) => {
-      const name = `slate-trash-failed-${nameOfError}`;
-      databaseNames.add(name);
-      (await openSlateDatabase(name)).close();
+      const name = `slate-index-failed-${nameOfError}`;
+      (await createLegacyDatabase(name, 5)).close();
       let aborted = false;
       const failure = new DOMException("index unavailable", nameOfError);
       vi.spyOn(IDBObjectStore.prototype, "createIndex").mockImplementationOnce(
@@ -379,16 +665,13 @@ describe("trash index migration", () => {
       );
       await expect(upgradeSlateDatabase(name)).rejects.toBe(failure);
       expect(aborted).toBe(true);
-      const current = await openSlateDatabase(name);
-      expect(current.version).toBe(5);
-      current.close();
+      expect(await storedVersion(name)).toBe(5);
     },
   );
 
   test("waits for transaction abort when cancelled during index creation", async () => {
-    const name = "slate-trash-aborted";
-    databaseNames.add(name);
-    (await openSlateDatabase(name)).close();
+    const name = "slate-index-aborted";
+    (await createLegacyDatabase(name, 5)).close();
     const controller = new AbortController();
     let aborted = false;
     const createIndex = IDBObjectStore.prototype.createIndex;
@@ -406,164 +689,145 @@ describe("trash index migration", () => {
       upgradeSlateDatabase(name, controller.signal),
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(aborted).toBe(true);
-    const current = await openSlateDatabase(name);
-    expect(current.version).toBe(5);
-    current.close();
+    expect(await storedVersion(name)).toBe(5);
   });
 });
 
 describe("openSlateDatabase", () => {
-  test("does not recreate v6 during a compatible version attempt after erasure", async () => {
-    const name = "slate-compatible-erasure-race";
+  test("creates the current layout for a new device", async () => {
+    const name = "slate-new-device";
     databaseNames.add(name);
-    (await openDB(name, 6)).close();
-    const open = indexedDB.open.bind(indexedDB);
-    let eraseQueued = false;
-    vi.spyOn(indexedDB, "open").mockImplementation((databaseName, version) => {
-      const request = open(databaseName, version);
-      if (databaseName === name && version === 5 && !eraseQueued) {
-        eraseQueued = true;
-        request.addEventListener(
-          "error",
-          () => {
-            indexedDB.deleteDatabase(name);
-          },
-          { once: true },
-        );
-      }
-      return request;
-    });
-    await expect(openSlateDatabase(name)).rejects.toMatchObject({
-      name: "AbortError",
-    });
-    const current = await openSlateDatabase(name);
-    expect(current.version).toBe(5);
-    current.close();
+    const database = await openSlateDatabase(name);
+    try {
+      expect(database.version).toBe(7);
+      expect(database.objectStoreNames).toContain("byteSnapshots");
+    } finally {
+      database.close();
+    }
   });
 
-  test.each([5, 6])(
-    "reopens v%s without changing its version or durable payloads",
-    async (version) => {
-      const name = `slate-compatible-version-${version}`;
-      databaseNames.add(name);
-      const initial = await openSlateDatabase(name);
-      const draft = {
-        path: "kept.md",
-        revision: 2,
-        baseRevision: "base",
-        content: "draft",
-        updatedAt: 3,
-      };
-      const pending = {
-        operationId: "kept-upload",
-        path: "kept.bin",
-        baseRevision: "base",
-        content: "",
-        createdAt: 4,
-        confirmationRequired: true,
-        upload: {
-          actor: "user",
-          client: "slate-web",
-          content: new Uint8Array([0, 128, 255]),
-          mediaType: "application/octet-stream",
-        },
-      };
-      await initial.put("drafts", draft);
-      await initial.put("pendingOperations", pending);
-      initial.close();
-      const fixture = await openDB(name, version);
-      fixture.close();
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const reopened = await openSlateDatabase(name);
-        try {
-          expect(reopened.version).toBe(version);
-          expect(await reopened.get("drafts", draft.path)).toEqual(draft);
-          expect(
-            await reopened.get("pendingOperations", pending.operationId),
-          ).toEqual(pending);
-        } finally {
-          reopened.close();
-        }
+  test("reopens v7 without changing its version or durable payloads", async () => {
+    const name = "slate-reopen-current";
+    databaseNames.add(name);
+    const initial = await openSlateDatabase(name);
+    const draft = {
+      path: "kept.md",
+      revision: 2,
+      baseRevision: "base",
+      content: "draft",
+      updatedAt: 3,
+    };
+    const pending = await putPendingOperation(initial, {
+      operationId: "kept-upload",
+      path: "kept.bin",
+      baseRevision: "base",
+      content: "",
+      createdAt: 4,
+      confirmationRequired: true,
+      upload: {
+        ...actor,
+        content: new Uint8Array([0, 128, 255]),
+        mediaType: binary,
+      },
+    });
+    await initial.put("drafts", draft);
+    initial.close();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const reopened = await openSlateDatabase(name);
+      try {
+        expect(reopened.version).toBe(7);
+        expect(await reopened.get("drafts", draft.path)).toEqual(draft);
+        expect(
+          await reopened.get("pendingOperations", pending.operationId),
+        ).toEqual(pending);
+        const upload = pending.serverRequest ? undefined : pending.upload;
+        expect(
+          upload &&
+            (await reopened.get("byteSnapshots", upload.content.byteSnapshotId))
+              ?.bytes,
+        ).toEqual(new Uint8Array([0, 128, 255]));
+      } finally {
+        reopened.close();
       }
-    },
-  );
+    }
+  });
 
-  test("refuses a database version newer than v6", async () => {
+  test("refuses a database version newer than v7", async () => {
     const name = "slate-future-version";
     databaseNames.add(name);
-    const future = await openDB(name, 7);
+    const future = await openDB(name, 8);
     future.close();
     await expect(openSlateDatabase(name)).rejects.toMatchObject({
       name: "VersionError",
     });
   });
 
-  test.each([4])(
-    "keeps legacy work and closes v%s readers before new pending requests are enabled",
-    async (version) => {
-      const name = `slate-canonical-upload-version-test-${version}`;
-      const initial = await openLegacyVersion2(name);
-      initial.close();
-      let closed = false;
-      const legacy = await openDB(name, version, {
-        upgrade(database) {
-          database.createObjectStore("moveIntents", { keyPath: "operationId" });
-          database.createObjectStore("undoIntents", { keyPath: "operationId" });
-        },
-        blocking() {
-          closed = true;
-          legacy.close();
-        },
-      });
-      await legacy.put("drafts", {
-        path: "kept.md",
-        revision: 1,
-        content: "local draft",
-        updatedAt: 1,
-      });
-      await legacy.put("pendingOperations", {
-        operationId: "kept-operation",
-        path: "kept.md",
-        baseRevision: "base-1",
-        content: "local pending",
-        createdAt: 1,
-      });
-      const current = await openSlateDatabase(name);
-      try {
-        expect(closed).toBe(true);
-        expect(await current.get("drafts", "kept.md")).toMatchObject({
-          content: "local draft",
-        });
-        expect(
-          await current.get("pendingOperations", "kept-operation"),
-        ).toMatchObject({ content: "local pending" });
-        await expect(openDB(name, version)).rejects.toMatchObject({
-          name: "VersionError",
-        });
-      } finally {
+  test("keeps legacy work and closes v4 readers before new pending requests are enabled", async () => {
+    const name = "slate-canonical-upload-version-test-4";
+    const initial = await createLegacyDatabase(name, 2);
+    initial.close();
+    let closed = false;
+    const legacy = await openDB(name, 4, {
+      upgrade(database) {
+        database.createObjectStore("moveIntents", { keyPath: "operationId" });
+        database.createObjectStore("undoIntents", { keyPath: "operationId" });
+      },
+      blocking() {
+        closed = true;
         legacy.close();
-        current.close();
-      }
-    },
-  );
+      },
+    });
+    await legacy.put("drafts", {
+      path: "kept.md",
+      revision: 1,
+      content: "local draft",
+      updatedAt: 1,
+    });
+    await legacy.put("pendingOperations", {
+      operationId: "kept-operation",
+      path: "kept.md",
+      baseRevision: "base-1",
+      content: "local pending",
+      createdAt: 1,
+    });
+    await upgradeSlateDatabase(name);
+    const current = await openSlateDatabase(name);
+    try {
+      expect(closed).toBe(true);
+      expect(await current.get("drafts", "kept.md")).toMatchObject({
+        content: "local draft",
+      });
+      expect(
+        await current.get("pendingOperations", "kept-operation"),
+      ).toMatchObject({ content: "local pending" });
+      await expect(openDB(name, 4)).rejects.toMatchObject({
+        name: "VersionError",
+      });
+    } finally {
+      legacy.close();
+      current.close();
+    }
+  });
 
   test("rejects a blocked v2 upgrade promptly and succeeds after the old connection closes", async () => {
     const name = "slate-database-blocked-test";
-    const legacy = await openLegacyVersion2(name);
-    const opening = openSlateDatabase(name);
+    const legacy = await createLegacyDatabase(name, 2);
+    const opening = upgradeSlateDatabase(name);
     const outcome = await Promise.race([
       opening.catch((error) => error),
       new Promise((resolve) => setTimeout(() => resolve("timed_out"), 25)),
     ]);
     legacy.close();
-    if (outcome === "timed_out") (await opening).close();
+    if (outcome === "timed_out") await opening;
 
     expect(outcome).toBeInstanceOf(DatabaseUpgradeBlockedError);
 
     (await openDB(name)).close();
+    await upgradeSlateDatabase(name);
     const retry = await openSlateDatabase(name);
     expect(retry.objectStoreNames).toContain("moveIntents");
     expect(retry.objectStoreNames).toContain("undoIntents");
+    expect(retry.objectStoreNames).toContain("byteSnapshots");
     retry.close();
   });
 

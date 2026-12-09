@@ -696,6 +696,8 @@ export const ja = {
     initializationBlocked: "別の Slate タブを閉じてから再試行してください。",
     initializationFailed:
       "ローカルデータを準備できませんでした。再試行してください。",
+    initializationStorageFull:
+      "端末の空き容量が足りないため、ローカルデータを新しい形式に移せませんでした。データは元の形式のまま残っています。空き容量を増やしてから再試行してください。",
     retry: "再試行",
     initializing: "ローカルデータを準備中",
   },

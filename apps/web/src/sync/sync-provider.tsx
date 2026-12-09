@@ -69,6 +69,13 @@ import {
   readMutationClaim,
 } from "../storage/browser-mutation";
 import {
+  ByteSnapshotMissingError,
+  readByteSnapshot,
+} from "../storage/byte-snapshots";
+import { equalBytes } from "../storage/bytes";
+import {
+  type ConflictRecord,
+  DatabaseMigrationRequiredError,
   DatabaseUpgradeBlockedError,
   type DraftMutationClaim,
   deleteSlateDatabase,
@@ -135,6 +142,10 @@ export type SyncServices = {
   readRetainedUploadFiles: (
     operationId: string,
   ) => Promise<Array<{ path: string; content: Uint8Array }>>;
+  /** The conflict with the bytes it refers to; rejects once the conflict is resolved. */
+  readConflictBytes: (
+    operationId: string,
+  ) => Promise<ConflictRecord<Uint8Array>>;
   eraseLocalData?: () => Promise<void>;
   staleRecoveries: StaleMutationRecovery[];
   recoverStaleMutation: (
@@ -2591,12 +2602,19 @@ export function createOfflineApi(
       );
     }
     if (draft || pending || textConflict) {
-      const decodedUpload =
+      const uploadBytes =
         uploadFormat && pending?.upload
-          ? decodeTextToUtf8(
+          ? await readByteSnapshot(
+              database,
               uploadFile?.content ?? pending.upload.content,
-              uploadFormat.encoding,
             )
+          : undefined;
+      // The pending upload was removed after it was listed, so its text is gone with it.
+      if (uploadFormat && pending?.upload && !uploadBytes)
+        throw new ByteSnapshotMissingError();
+      const decodedUpload =
+        uploadFormat && uploadBytes
+          ? decodeTextToUtf8(uploadBytes, uploadFormat.encoding)
           : undefined;
       const latestDraft =
         draft && (!pending || draft.updatedAt >= pending.createdAt)
@@ -2953,15 +2971,22 @@ export function createOfflineApi(
             const conflict = conflicts.find(
               (entry) => entry.path === replica.path,
             );
-            let value =
-              draft && (!save || draft.updatedAt >= save.createdAt)
-                ? draft.content
-                : (save?.content ??
-                  (conflict?.upload
-                    ? new TextDecoder(replica.textFormat.encoding).decode(
-                        conflict.upload.content,
-                      )
-                    : (conflict?.localValue ?? decoder.decode(content))));
+            const useDraft =
+              draft && (!save || draft.updatedAt >= save.createdAt);
+            const conflictUpload =
+              !useDraft && !save && conflict?.upload
+                ? await readByteSnapshot(database, conflict.upload.content)
+                : undefined;
+            if (!useDraft && !save && conflict?.upload && !conflictUpload)
+              throw new Error("offline_copy_unavailable");
+            let value = useDraft
+              ? draft.content
+              : (save?.content ??
+                (conflictUpload
+                  ? new TextDecoder(replica.textFormat.encoding).decode(
+                      conflictUpload,
+                    )
+                  : (conflict?.localValue ?? decoder.decode(content))));
             frontmatterSource =
               draft && (!save || draft.updatedAt >= save.createdAt)
                 ? draft.frontmatterSource
@@ -3196,7 +3221,7 @@ export function createOfflineApi(
     };
   };
   const sendCanonicalOperation = async (
-    input: Omit<LocalPendingOperationRecord, "createdAt">,
+    input: Omit<LocalPendingOperationRecord<Uint8Array>, "createdAt">,
   ) => {
     const operation = await engine.enqueue(input);
     const completion = new Promise<OperationResult>((resolve, reject) => {
@@ -3396,18 +3421,21 @@ export function createOfflineApi(
           operation?.upload?.files?.find((file) => file.path === path) ??
           operation?.upload;
         if (localOnly && !draft && !operation && !conflict) continue;
-        let content =
-          draft && (!operation || draft.updatedAt >= operation.createdAt)
-            ? draft.content
-            : operation?.upload
-              ? upload?.textFormat
-                ? new TextDecoder(upload.textFormat.encoding).decode(
-                    upload.content,
-                  )
-                : undefined
-              : (operation?.resolvedContent ??
-                operation?.content ??
-                conflict?.localValue);
+        const useDraft =
+          draft && (!operation || draft.updatedAt >= operation.createdAt);
+        const uploadText =
+          !useDraft && upload?.textFormat
+            ? await readByteSnapshot(database, upload.content)
+            : undefined;
+        let content = useDraft
+          ? draft.content
+          : operation?.upload
+            ? upload?.textFormat && uploadText
+              ? new TextDecoder(upload.textFormat.encoding).decode(uploadText)
+              : undefined
+            : (operation?.resolvedContent ??
+              operation?.content ??
+              conflict?.localValue);
         if (
           content === undefined &&
           entry &&
@@ -3850,12 +3878,34 @@ export function createOfflineApi(
     },
     uploadFile: uploadFile
       ? async (request) => {
-          const [pending, outcome, conflict, buffer] = await Promise.all([
-            database.get("pendingOperations", request.operationId),
-            engine.operationOutcome(request.operationId),
-            database.get("conflicts", request.operationId),
-            request.content.arrayBuffer(),
-          ]);
+          // The stored bytes are read with the row that owns them.
+          const readStoredUpload = async () => {
+            const transaction = database.transaction(
+              ["pendingOperations", "conflicts", "byteSnapshots"],
+              "readonly",
+            );
+            const [pending, conflict] = await Promise.all([
+              transaction
+                .objectStore("pendingOperations")
+                .get(request.operationId),
+              transaction.objectStore("conflicts").get(request.operationId),
+            ]);
+            const stored = pending?.upload ?? conflict?.upload;
+            const storedBytes = stored?.offlineRequest
+              ? (
+                  await transaction
+                    .objectStore("byteSnapshots")
+                    .get(stored.content.byteSnapshotId)
+                )?.bytes
+              : undefined;
+            return { pending, conflict, storedBytes };
+          };
+          const [{ pending, conflict, storedBytes }, outcome, buffer] =
+            await Promise.all([
+              readStoredUpload(),
+              engine.operationOutcome(request.operationId),
+              request.content.arrayBuffer(),
+            ]);
           const content = new Uint8Array(buffer);
           const offlineRequest =
             pending?.upload?.offlineRequest ??
@@ -3881,10 +3931,8 @@ export function createOfflineApi(
               normalized(params) !== normalized(offlineRequest) ||
               (upload
                 ? mediaType !== upload.mediaType ||
-                  content.length !== upload.content.length ||
-                  !content.every(
-                    (byte, index) => byte === upload.content[index],
-                  )
+                  !storedBytes ||
+                  !equalBytes(content, storedBytes)
                 : outcome?.status !== "saved" ||
                   mediaType !== outcome.offlineUpload?.mediaType ||
                   (await sha256Digest(content)) !== outcome.contentDigest)
@@ -5162,7 +5210,7 @@ export function SyncProvider({
   const [registration, setRegistration] =
     useState<ServiceWorkerRegistration | null>(null);
   const [initializationError, setInitializationError] = useState<
-    "blocked" | "other" | null
+    "blocked" | "storage_full" | "other" | null
   >(null);
   const [initializationAttempt, setInitializationAttempt] = useState(0);
   const [erasureState, setErasureState] = useState<
@@ -5283,6 +5331,8 @@ export function SyncProvider({
     closeSession.current = close;
     setInitializationError(null);
     const initializing = (async (_attempt: number) => {
+      // Only a tab holding the exclusive session converts stored data; a tab of
+      // an earlier version still writing it keeps the others from opening it.
       if (navigator.locks && prepareDatabase) {
         await navigator.locks.request(
           LOCAL_SESSION_LOCK,
@@ -5290,18 +5340,11 @@ export function SyncProvider({
           async (lock) => {
             if (!lock || !active || localStorage.getItem(LOCAL_ERASURE_KEY))
               return;
-            try {
-              await prepareDatabase(recoveryController.signal);
-            } catch (error) {
-              if (
-                !(error instanceof DOMException) ||
-                error.name !== "QuotaExceededError"
-              )
-                throw error;
-            }
+            await prepareDatabase(recoveryController.signal);
           },
         );
-      }
+      } else if (prepareDatabase && !localStorage.getItem(LOCAL_ERASURE_KEY))
+        await prepareDatabase(recoveryController.signal);
       if (!active) return;
       releaseSession = await acquireLocalSession();
       if (!active) return;
@@ -5601,6 +5644,8 @@ export function SyncProvider({
         },
         readRetainedUploadFiles: (operationId) =>
           engine.readRetainedUploadFiles(operationId),
+        readConflictBytes: (operationId) =>
+          engine.readConflictBytes(operationId),
         readStorageOverview: () => engine.getStorageOverview(),
         eraseLocalData: navigator.locks ? eraseLocalData : undefined,
         discardStaleMutation: retireStaleClaim,
@@ -5810,7 +5855,13 @@ export function SyncProvider({
     void initializing.catch((error) => {
       if (active) {
         setInitializationError(
-          error instanceof DatabaseUpgradeBlockedError ? "blocked" : "other",
+          error instanceof DatabaseUpgradeBlockedError ||
+            error instanceof DatabaseMigrationRequiredError
+            ? "blocked"
+            : error instanceof DOMException &&
+                error.name === "QuotaExceededError"
+              ? "storage_full"
+              : "other",
         );
       }
       void close();
@@ -6059,7 +6110,9 @@ export function SyncProvider({
         <p>
           {initializationError === "blocked"
             ? ja.sync.initializationBlocked
-            : ja.sync.initializationFailed}
+            : initializationError === "storage_full"
+              ? ja.sync.initializationStorageFull
+              : ja.sync.initializationFailed}
         </p>
         <button
           onClick={() => setInitializationAttempt((attempt) => attempt + 1)}

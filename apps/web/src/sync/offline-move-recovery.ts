@@ -3,6 +3,10 @@ import { encodeEditableText } from "../../../../shared/text-codec";
 import type { BrowserApi } from "../app";
 import type { BrowserMutationGate } from "../storage/browser-mutation";
 import {
+  type ByteSnapshotRef,
+  readByteSnapshot,
+} from "../storage/byte-snapshots";
+import {
   type LocalPendingOperationRecord,
   moveIntentMoves,
   type ReplicaRecord,
@@ -109,6 +113,11 @@ export async function recoverOfflineMoves(
             format,
           )
         : content;
+    };
+    const storedBytes = async (ref: ByteSnapshotRef) => {
+      const content = await readByteSnapshot(database, ref);
+      if (!content) throw new Error("offline_file_unavailable");
+      return content;
     };
     const addReplica = (
       prefix: string,
@@ -238,7 +247,7 @@ export async function recoverOfflineMoves(
           add(
             `${prefix}/${file.path}`,
             "entryType" in file ? (file.entryType ?? "file") : "file",
-            file.content,
+            await storedBytes(file.content),
             "linkTarget" in file ? file.linkTarget : undefined,
           );
       else if (operation.createDirectory)
@@ -270,8 +279,9 @@ export async function recoverOfflineMoves(
           `${prefix}/${conflict.path}`,
           "file",
           conflict.localBytes ??
-            conflict.upload?.content ??
-            bytes(conflict.path, encoder.encode(conflict.localValue)),
+            (conflict.upload
+              ? await storedBytes(conflict.upload.content)
+              : bytes(conflict.path, encoder.encode(conflict.localValue))),
         );
     }
     if (newPending.length || newDrafts.length || newConflicts.length)

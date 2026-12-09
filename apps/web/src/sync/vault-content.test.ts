@@ -3,8 +3,10 @@
 import "fake-indexeddb/auto";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
+import { openDB } from "idb";
 import { afterEach, expect, test } from "vitest";
 import { encodeEditableText } from "../../../../shared/text-codec";
+import { putPendingOperation } from "../storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "../storage/database";
 
 afterEach(async () => {
@@ -203,3 +205,109 @@ test("sends API requests other than content reads straight to the network", asyn
     { condition: { urlPattern: { pathname: "/api/*" } }, source: "network" },
   ]);
 });
+
+async function serveOffline(path: string): Promise<Response> {
+  let handleFetch!: (event: {
+    request: Request;
+    respondWith: (response: Promise<Response>) => void;
+  }) => void;
+  runInNewContext(
+    await readFile(
+      new URL("../../public/vault-content.js", import.meta.url),
+      "utf8",
+    ),
+    {
+      indexedDB,
+      URL,
+      Request,
+      Response,
+      Uint8Array,
+      TextEncoder,
+      TextDecoder,
+      navigator: {
+        storage: {
+          getDirectory: async () => {
+            throw new Error("device copy unavailable");
+          },
+        },
+      },
+      fetch: async () => {
+        throw new TypeError("server stopped");
+      },
+      self: {
+        location: { origin: "http://slate.test" },
+        addEventListener: (type: string, listener: typeof handleFetch) => {
+          if (type === "fetch") handleFetch = listener;
+        },
+      },
+    },
+  );
+  let response!: Promise<Response>;
+  handleFetch({
+    request: new Request(`http://slate.test/api/v1/content?path=${path}`),
+    respondWith: (result) => {
+      response = result;
+    },
+  });
+  return response;
+}
+
+test.each(["stored once by reference", "inline from an earlier version"])(
+  "serves a pending upload %s while the server is stopped",
+  async (layout) => {
+    const bytes = new Uint8Array([0, 1, 254, 255]);
+    const replica = {
+      path: "upload.bin",
+      kind: "binary",
+      entryType: "file",
+      revision: "local-create:queued-upload",
+      size: bytes.byteLength,
+      synced: false,
+      onlineOnly: false,
+      lastAccessed: 1,
+      uploadOperationId: "queued-upload",
+    } as const;
+    const operation = {
+      operationId: "queued-upload",
+      path: "upload.bin",
+      baseRevision: "local-create:queued-upload",
+      content: "",
+      createdAt: 1,
+      upload: {
+        actor: "user",
+        client: "web",
+        content: bytes,
+        mediaType: "application/octet-stream",
+      },
+    };
+    if (layout === "stored once by reference") {
+      const database = await openSlateDatabase("slate");
+      await database.put("replica", replica);
+      await putPendingOperation(database, operation);
+      database.close();
+    } else {
+      const legacy = await openDB("slate", 6, {
+        upgrade(database) {
+          for (const store of ["drafts", "replica"])
+            database.createObjectStore(store, { keyPath: "path" });
+          for (const store of [
+            "pendingOperations",
+            "conflicts",
+            "moveIntents",
+            "undoIntents",
+          ])
+            database.createObjectStore(store, { keyPath: "operationId" });
+          database.createObjectStore("settings", { keyPath: "key" });
+        },
+      });
+      await legacy.put("replica", replica);
+      await legacy.put("pendingOperations", operation);
+      legacy.close();
+    }
+
+    const downloaded = await serveOffline("upload.bin");
+
+    expect(downloaded.status).toBe(200);
+    expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(bytes);
+  },
+);

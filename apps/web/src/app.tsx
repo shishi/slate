@@ -795,6 +795,7 @@ export function App({
             | "recoverStaleMutation"
             | "readStorageOverview"
             | "readRetainedUploadFiles"
+            | "readConflictBytes"
             | "registerReloadCheck"
             | "eraseLocalData"
             | "resolveConflict"
@@ -7339,10 +7340,17 @@ export function App({
                         return;
                       }
                       if (syncConflict?.upload) {
-                        downloadFile(
-                          document.path,
-                          syncConflict.upload.content,
-                        );
+                        void sync
+                          ?.readConflictBytes?.(syncConflict.operationId)
+                          .then((conflict) =>
+                            conflict.upload
+                              ? downloadFile(
+                                  document.path,
+                                  conflict.upload.content,
+                                )
+                              : undefined,
+                          )
+                          .catch(() => setError(ja.common.downloadFailed));
                         return;
                       }
                       if (

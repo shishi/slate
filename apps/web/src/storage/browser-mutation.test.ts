@@ -1,7 +1,8 @@
 // @vitest-environment node
 
 import { expect, test } from "vitest";
-import { isSameUpload } from "./browser-mutation";
+import { isSameUpload, isSameUploadContent } from "./browser-mutation";
+import type { ByteSnapshotId } from "./byte-snapshots";
 
 test.each([
   [0, 0, 0, false],
@@ -32,15 +33,18 @@ test.each([
       content: rightBuffer.subarray(rightOffset, rightOffset + length),
     };
     right.content.set(left.content);
-    expect(isSameUpload(left, right)).toBe(true);
+    expect(isSameUploadContent(left, right)).toBe(true);
     for (let index = 0; index < length; index += 1) {
       right.content[index] = 99;
-      expect(isSameUpload(left, right)).toBe(false);
+      expect(isSameUploadContent(left, right)).toBe(false);
       right.content[index] = 11;
     }
     if (length)
       expect(
-        isSameUpload(left, { ...right, content: right.content.subarray(1) }),
+        isSameUploadContent(left, {
+          ...right,
+          content: right.content.subarray(1),
+        }),
       ).toBe(false);
   },
 );
@@ -66,15 +70,36 @@ test("requires matching file metadata and bytes when only one upload aliases its
     content: rightBytes,
     files: [{ ...left.files[0], content: rightBytes }],
   };
-  expect(isSameUpload(left, right)).toBe(true);
+  expect(isSameUploadContent(left, right)).toBe(true);
   right.files[0].path = "different.bin";
-  expect(isSameUpload(left, right)).toBe(false);
+  expect(isSameUploadContent(left, right)).toBe(false);
   right.files[0].path = "file.bin";
   right.files[0].content = rightBytes.slice();
   right.files[0].content[6] = 99;
-  expect(isSameUpload(left, right)).toBe(false);
+  expect(isSameUploadContent(left, right)).toBe(false);
   right.files[0].content = rightBytes;
   left.files[0].content = leftBytes.slice();
   left.files[0].content[6] = 99;
-  expect(isSameUpload(left, right)).toBe(false);
+  expect(isSameUploadContent(left, right)).toBe(false);
+});
+
+test("treats stored uploads as the same only when they refer to the same snapshot", () => {
+  const upload = {
+    actor: "user",
+    client: "slate-web",
+    mediaType: "application/octet-stream",
+    content: { byteSnapshotId: "first" as ByteSnapshotId, byteLength: 3 },
+  };
+  expect(
+    isSameUpload(upload, {
+      ...upload,
+      content: { byteSnapshotId: "first" as ByteSnapshotId, byteLength: 3 },
+    }),
+  ).toBe(true);
+  expect(
+    isSameUpload(upload, {
+      ...upload,
+      content: { byteSnapshotId: "second" as ByteSnapshotId, byteLength: 3 },
+    }),
+  ).toBe(false);
 });

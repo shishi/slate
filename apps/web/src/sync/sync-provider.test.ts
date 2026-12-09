@@ -21,6 +21,12 @@ import {
   registerPendingMutationClaim,
 } from "../storage/browser-mutation";
 import {
+  hydrateConflict,
+  hydratePendingOperation,
+  putPendingOperation,
+  readByteSnapshot,
+} from "../storage/byte-snapshots";
+import {
   deleteSlateDatabase,
   openSlateDatabase,
   type SlateDatabase,
@@ -130,6 +136,34 @@ afterEach(async () => {
   secondDatabase = undefined;
   await deleteSlateDatabase(databaseName);
 });
+
+/** A stored pending operation with the bytes its references point at. */
+async function storedPending(source: SlateDatabase, operationId: string) {
+  const transaction = source.transaction(
+    ["pendingOperations", "byteSnapshots"],
+    "readonly",
+  );
+  const pending = await transaction
+    .objectStore("pendingOperations")
+    .get(operationId);
+  return (
+    pending &&
+    hydratePendingOperation(transaction.objectStore("byteSnapshots"), pending)
+  );
+}
+
+/** A stored conflict with the bytes its references point at. */
+async function storedConflict(source: SlateDatabase, operationId: string) {
+  const transaction = source.transaction(
+    ["conflicts", "byteSnapshots"],
+    "readonly",
+  );
+  const conflict = await transaction.objectStore("conflicts").get(operationId);
+  return (
+    conflict &&
+    hydrateConflict(transaction.objectStore("byteSnapshots"), conflict)
+  );
+}
 
 describe("createOfflineApi", () => {
   test.each(["ArrayBuffer", "SharedArrayBuffer", "ResizableArrayBuffer"])(
@@ -1445,7 +1479,7 @@ describe("createOfflineApi", () => {
         if (external) {
           server.set(effectivePath, existing);
           await engine.synchronize();
-          const conflict = await database.get("conflicts", request.operationId);
+          const conflict = await storedConflict(database, request.operationId);
           expect(conflict).toMatchObject({
             upload: {
               offlineRequest: {
@@ -1466,7 +1500,7 @@ describe("createOfflineApi", () => {
           await expect(
             api.uploadFile?.({ ...request, content: new Blob(["changed"]) }),
           ).rejects.toThrow("operation_id_reused");
-          expect(await database.get("conflicts", request.operationId)).toEqual(
+          expect(await storedConflict(database, request.operationId)).toEqual(
             conflict,
           );
           expect(await database.count("pendingOperations")).toBe(0);
@@ -1488,7 +1522,7 @@ describe("createOfflineApi", () => {
             status: 409,
             code: "upload_conflict",
           });
-          expect(await database.get("conflicts", request.operationId)).toEqual(
+          expect(await storedConflict(database, request.operationId)).toEqual(
             conflict,
           );
           expect(upload).toHaveBeenCalledOnce();
@@ -1576,9 +1610,7 @@ describe("createOfflineApi", () => {
     });
     expect(result).toMatchObject({ queued: true, canonicalPending: true });
     expect(await vault.read("image.png")).toEqual(original);
-    expect(
-      await database.get("pendingOperations", "stalled-upload"),
-    ).toMatchObject({
+    expect(await storedPending(database, "stalled-upload")).toMatchObject({
       upload: {
         content: incoming,
         request: { path: "image.png", deduplicate: "true" },
@@ -2706,7 +2738,7 @@ describe("createOfflineApi", () => {
         files,
       },
     };
-    await database.put("pendingOperations", operation);
+    await putPendingOperation(database, operation);
     await engine.initializeLocal();
     for (const [index, item] of cases.entries()) {
       const path = files[index].path;
@@ -2732,9 +2764,9 @@ describe("createOfflineApi", () => {
         size: new TextEncoder().encode("newer 日本語\r\n").byteLength,
       });
     }
-    expect(
-      await database.get("pendingOperations", operation.operationId),
-    ).toEqual(operation);
+    expect(await storedPending(database, operation.operationId)).toEqual(
+      operation,
+    );
     await engine.stop();
   });
 
@@ -2887,9 +2919,9 @@ describe("createOfflineApi", () => {
           destinationPath: "copy.txt",
         }),
       ).resolves.toMatchObject({ queued: true });
+      const copied = await storedPending(database, "format-copy");
       expect(
-        (await database.get("pendingOperations", "format-copy"))?.upload
-          ?.content,
+        copied?.serverRequest ? undefined : copied?.upload?.content,
       ).toEqual(encodeEditableText(content, format));
       await engine.stop();
     },
@@ -5699,9 +5731,11 @@ describe("createOfflineApi", () => {
           saves.mock.calls.filter(([request]) => request.path !== "source.md"),
         ).toHaveLength(0);
         for (const file of files) {
-          const conflict = (await database.getAll("conflicts")).find(
+          const stored = (await database.getAll("conflicts")).find(
             (entry) => entry.path === file.destination,
           );
+          const conflict =
+            stored && (await storedConflict(database, stored.operationId));
           expect(conflict?.upload?.content).toEqual(
             encodeEditableText(edits.get(file.destination) as string, file),
           );
@@ -6321,13 +6355,16 @@ describe("createOfflineApi", () => {
     database = await openSlateDatabase(databaseName);
     const single = await database.get("pendingOperations", "large-single");
     const batch = await database.get("pendingOperations", "large-batch");
-    expect(single?.upload?.content.byteLength).toBe(bytes.byteLength);
-    expect(single?.upload?.content.at(-1)).toBe(255);
+    const singleRef = single?.upload?.content;
+    const batchRef = batch?.upload?.files?.[0]?.content;
+    if (!singleRef || !batchRef) throw new Error("queued uploads missing");
+    const singleBytes = await readByteSnapshot(database, singleRef);
+    const batchBytes = await readByteSnapshot(database, batchRef);
+    expect(singleBytes?.byteLength).toBe(bytes.byteLength);
+    expect(singleBytes?.at(-1)).toBe(255);
     expect(batch?.upload?.files?.[0]?.path).toBe("cafe\u0301-2.bin");
-    expect(batch?.upload?.files?.[0]?.content.byteLength).toBe(
-      bytes.byteLength,
-    );
-    expect(batch?.upload?.files?.[0]?.content.at(-1)).toBe(255);
+    expect(batchBytes?.byteLength).toBe(bytes.byteLength);
+    expect(batchBytes?.at(-1)).toBe(255);
     expect(vault.files.get("cafe\u0301-2.bin")?.at(-1)).toBe(255);
     vi.stubGlobal(
       "fetch",
@@ -6434,7 +6471,11 @@ describe("createOfflineApi", () => {
       expect(await database.getAll("pendingOperations")).toEqual([]);
       if (collision) {
         expect(engine.state.conflicts).toHaveLength(1);
-        expect(engine.state.conflicts[0].upload?.content).toEqual(localBytes);
+        const conflict = await storedConflict(
+          database,
+          engine.state.conflicts[0].operationId,
+        );
+        expect(conflict?.upload?.content).toEqual(localBytes);
         expect(engine.state.conflicts[0].serverBytes).toEqual(serverBytes);
         await expect(
           engine.resolveConflict("offline-upload", "local"),
@@ -6581,11 +6622,15 @@ describe("createOfflineApi", () => {
         const existing = engine.state.conflicts.find(
           (conflict) => conflict.path === "batch-second.bin",
         );
-        expect(missing).toMatchObject({
+        expect(
+          missing && (await storedConflict(database, missing.operationId)),
+        ).toMatchObject({
           serverDeleted: true,
           upload: { content: first },
         });
-        expect(existing).toMatchObject({
+        expect(
+          existing && (await storedConflict(database, existing.operationId)),
+        ).toMatchObject({
           serverBytes: server,
           upload: { content: second },
         });

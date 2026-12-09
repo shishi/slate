@@ -190,29 +190,45 @@ test("uploads a large Explorer file offline and preserves every byte through bro
         opening.onsuccess = () => resolve(opening.result);
         opening.onerror = () => reject(opening.error);
       });
-      try {
-        const records = await new Promise<
-          {
-            upload?: {
-              files?: { path: string; content: Uint8Array<ArrayBuffer> }[];
-            };
-          }[]
-        >((resolve, reject) => {
-          const reading = database
-            .transaction("pendingOperations")
-            .objectStore("pendingOperations")
-            .getAll();
+      const request = <T>(reading: IDBRequest<T>) =>
+        new Promise<T>((resolve, reject) => {
           reading.onsuccess = () => resolve(reading.result);
           reading.onerror = () => reject(reading.error);
         });
-        const stored = records
+      try {
+        // The pending upload refers to bytes stored once in byteSnapshots.
+        const transaction = database.transaction(
+          ["pendingOperations", "byteSnapshots"],
+          "readonly",
+        );
+        const records = await request<
+          {
+            upload?: {
+              files?: {
+                path: string;
+                content: { byteSnapshotId: string; byteLength: number };
+              }[];
+            };
+          }[]
+        >(transaction.objectStore("pendingOperations").getAll());
+        const reference = records
           .flatMap((record) => record.upload?.files ?? [])
           .find((file) => file.path === path)?.content;
-        if (!stored) return null;
+        if (!reference) return null;
+        const snapshot = await request<
+          { bytes: Uint8Array<ArrayBuffer> } | undefined
+        >(
+          transaction
+            .objectStore("byteSnapshots")
+            .get(reference.byteSnapshotId),
+        );
+        if (!snapshot) return null;
         return {
-          size: stored.byteLength,
+          size: snapshot.bytes.byteLength,
           sha256: Array.from(
-            new Uint8Array(await crypto.subtle.digest("SHA-256", stored)),
+            new Uint8Array(
+              await crypto.subtle.digest("SHA-256", snapshot.bytes),
+            ),
           )
             .map((byte) => byte.toString(16).padStart(2, "0"))
             .join(""),

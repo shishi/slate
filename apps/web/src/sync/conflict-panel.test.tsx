@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import "fake-indexeddb/auto";
+import { openDB } from "idb";
 import { useEffect, useState } from "react";
 import { describe, expect, test, vi } from "vitest";
 import "../test/setup";
@@ -20,6 +21,10 @@ import {
   openWorkspacePath,
   saveWorkspaceState,
 } from "../features/workspace/workspace-state";
+import {
+  hydratePendingOperation,
+  putPendingOperation,
+} from "../storage/byte-snapshots";
 import {
   DatabaseUpgradeBlockedError,
   type DraftMutationClaim,
@@ -985,14 +990,42 @@ describe("UpdateBanner", () => {
 });
 
 describe("SyncProvider", () => {
-  test.each(["exclusive", "active-tab", "no-locks"])(
-    "prepares storage without interrupting existing work with %s",
+  test.each(["exclusive", "no-locks"])(
+    "moves stored uploads into the current layout before opening with %s",
     async (mode) => {
-      const name = `provider-index-${mode}`;
-      const initial = await openSlateDatabase(name);
-      initial.close();
-      const legacy =
-        mode === "active-tab" ? await openSlateDatabase(name) : undefined;
+      const name = `provider-migration-${mode}`;
+      const bytes = new Uint8Array([3, 1, 4, 1, 5]);
+      const legacy = await openDB(name, 6, {
+        upgrade(database, _oldVersion, _newVersion, transaction) {
+          for (const store of ["drafts", "replica"])
+            database.createObjectStore(store, { keyPath: "path" });
+          for (const store of [
+            "pendingOperations",
+            "conflicts",
+            "moveIntents",
+            "undoIntents",
+          ])
+            database.createObjectStore(store, { keyPath: "operationId" });
+          database.createObjectStore("settings", { keyPath: "key" });
+          transaction
+            .objectStore("pendingOperations")
+            .createIndex("trashActor", "trash.actor", { unique: false });
+        },
+      });
+      await legacy.put("pendingOperations", {
+        operationId: "kept-upload",
+        path: "kept.bin",
+        baseRevision: "local-upload:kept-upload",
+        content: "",
+        createdAt: 1,
+        upload: {
+          actor: "user",
+          client: "slate-web",
+          content: bytes,
+          mediaType: "application/octet-stream",
+        },
+      });
+      legacy.close();
       const prepareDatabase = vi.fn((signal: AbortSignal) =>
         upgradeSlateDatabase(name, signal),
       );
@@ -1005,19 +1038,10 @@ describe("SyncProvider", () => {
           : {
               locks: {
                 request: (
-                  lockName: string,
-                  options: LockOptions,
+                  _lockName: string,
+                  _options: LockOptions,
                   operation: (lock: object | null) => unknown,
-                ) =>
-                  Promise.resolve(
-                    operation(
-                      lockName === "slate-local-data-session" &&
-                        options.mode === "exclusive" &&
-                        mode === "active-tab"
-                        ? null
-                        : {},
-                    ),
-                  ),
+                ) => Promise.resolve(operation({})),
               },
             }),
       });
@@ -1027,37 +1051,127 @@ describe("SyncProvider", () => {
           openDatabase={openDatabase}
           prepareDatabase={prepareDatabase}
         >
-          <p>index storage ready</p>
+          <p>migrated storage ready</p>
         </SyncProvider>,
       );
       try {
-        await screen.findByText("index storage ready");
-        expect(prepareDatabase).toHaveBeenCalledTimes(
-          mode === "exclusive" ? 1 : 0,
-        );
-        const draft = {
-          path: "kept.md",
-          revision: 1,
-          content: "older tab still saves",
-          updatedAt: 2,
-        };
-        if (legacy) await legacy.put("drafts", draft);
+        await screen.findByText("migrated storage ready");
+        expect(prepareDatabase).toHaveBeenCalledOnce();
         const current = await openSlateDatabase(name);
         try {
-          expect(current.version).toBe(mode === "exclusive" ? 6 : 5);
-          if (legacy)
-            expect(await current.get("drafts", draft.path)).toEqual(draft);
+          expect(current.version).toBe(7);
+          const transaction = current.transaction(
+            ["pendingOperations", "byteSnapshots"],
+            "readonly",
+          );
+          const pending = await transaction
+            .objectStore("pendingOperations")
+            .get("kept-upload");
+          if (!pending) throw new Error("pending upload missing");
+          const hydrated = await hydratePendingOperation(
+            transaction.objectStore("byteSnapshots"),
+            pending,
+          );
+          const content = hydrated.serverRequest
+            ? undefined
+            : hydrated.upload?.content;
+          expect(content && Array.from(content)).toEqual(Array.from(bytes));
         } finally {
           current.close();
         }
       } finally {
         view.unmount();
-        legacy?.close();
         vi.unstubAllGlobals();
         await deleteSlateDatabase(name);
       }
     },
   );
+
+  test("asks to close an earlier version's tab and opens after a retry", async () => {
+    const name = "provider-migration-active-tab";
+    const legacy = await openDB(name, 6, {
+      upgrade(database) {
+        for (const store of ["drafts", "replica"])
+          database.createObjectStore(store, { keyPath: "path" });
+        for (const store of [
+          "pendingOperations",
+          "conflicts",
+          "moveIntents",
+          "undoIntents",
+        ])
+          database.createObjectStore(store, { keyPath: "operationId" });
+        database.createObjectStore("settings", { keyPath: "key" });
+      },
+      blocking() {
+        legacy.close();
+      },
+    });
+    let earlierTabOpen = true;
+    const prepareDatabase = vi.fn((signal: AbortSignal) =>
+      upgradeSlateDatabase(name, signal),
+    );
+    vi.stubGlobal("navigator", {
+      onLine: false,
+      storage: { persist: async () => true },
+      locks: {
+        request: (
+          lockName: string,
+          options: LockOptions,
+          operation: (lock: object | null) => unknown,
+        ) =>
+          Promise.resolve(
+            operation(
+              lockName === "slate-local-data-session" &&
+                options.mode === "exclusive" &&
+                earlierTabOpen
+                ? null
+                : {},
+            ),
+          ),
+      },
+    });
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={() => openSlateDatabase(name)}
+        prepareDatabase={prepareDatabase}
+      >
+        <p>opened after retry</p>
+      </SyncProvider>,
+    );
+    try {
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "別の Slate タブを閉じてから再試行してください。",
+      );
+      expect(prepareDatabase).not.toHaveBeenCalled();
+      // The earlier version keeps saving in its own format meanwhile.
+      const draft = {
+        path: "kept.md",
+        revision: 1,
+        content: "older tab still saves",
+        updatedAt: 2,
+      };
+      await legacy.put("drafts", draft);
+      legacy.close();
+      earlierTabOpen = false;
+
+      fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+
+      await screen.findByText("opened after retry");
+      const current = await openSlateDatabase(name);
+      try {
+        expect(current.version).toBe(7);
+        expect(await current.get("drafts", draft.path)).toEqual(draft);
+      } finally {
+        current.close();
+      }
+    } finally {
+      view.unmount();
+      legacy.close();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase(name);
+    }
+  });
 
   test.each(["before-exclusive", "before-shared"])(
     "keeps erasure paused when its marker appears %s",
@@ -1114,55 +1228,53 @@ describe("SyncProvider", () => {
   );
 
   test.each([
-    "QuotaExceededError",
-    "UnknownError",
-    "NotAllowedError",
-    "blocked",
-  ])("falls back only for an aborted quota migration, not %s", async (kind) => {
-    const name = `provider-index-failure-${kind}`;
-    (await openSlateDatabase(name)).close();
-    const failure =
-      kind === "blocked"
-        ? new DatabaseUpgradeBlockedError()
-        : new DOMException("migration failed", kind);
-    const prepareDatabase = vi.fn(async () => {
-      throw failure;
-    });
-    const openDatabase = vi.fn(() => openSlateDatabase(name));
-    vi.stubGlobal("navigator", {
-      onLine: false,
-      storage: { persist: async () => true },
-      locks: {
-        request: (
-          _name: string,
-          _options: unknown,
-          operation: (lock: object) => unknown,
-        ) => Promise.resolve(operation({})),
-      },
-    });
-    const view = render(
-      <SyncProvider
-        api={transportApi(vi.fn())}
-        openDatabase={openDatabase}
-        prepareDatabase={prepareDatabase}
-      >
-        <p>quota fallback ready</p>
-      </SyncProvider>,
-    );
-    try {
-      if (kind === "QuotaExceededError") {
-        await screen.findByText("quota fallback ready");
-        expect(openDatabase).toHaveBeenCalledOnce();
-      } else {
-        await screen.findByRole("alert");
+    ["QuotaExceededError", "空き容量を増やしてから再試行してください。"],
+    ["UnknownError", "ローカルデータを準備できませんでした。"],
+    ["NotAllowedError", "ローカルデータを準備できませんでした。"],
+    ["blocked", "別の Slate タブを閉じてから再試行してください。"],
+  ])(
+    "shows the retry screen when the migration fails with %s",
+    async (kind, message) => {
+      const name = `provider-index-failure-${kind}`;
+      const failure =
+        kind === "blocked"
+          ? new DatabaseUpgradeBlockedError()
+          : new DOMException("migration failed", kind);
+      const prepareDatabase = vi.fn(async () => {
+        throw failure;
+      });
+      const openDatabase = vi.fn(() => openSlateDatabase(name));
+      vi.stubGlobal("navigator", {
+        onLine: false,
+        storage: { persist: async () => true },
+        locks: {
+          request: (
+            _name: string,
+            _options: unknown,
+            operation: (lock: object) => unknown,
+          ) => Promise.resolve(operation({})),
+        },
+      });
+      const view = render(
+        <SyncProvider
+          api={transportApi(vi.fn())}
+          openDatabase={openDatabase}
+          prepareDatabase={prepareDatabase}
+        >
+          <p>must not open</p>
+        </SyncProvider>,
+      );
+      try {
+        expect(await screen.findByRole("alert")).toHaveTextContent(message);
+        expect(screen.getByRole("button", { name: "再試行" })).toBeEnabled();
         expect(openDatabase).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+        vi.unstubAllGlobals();
+        await deleteSlateDatabase(name);
       }
-    } finally {
-      view.unmount();
-      vi.unstubAllGlobals();
-      await deleteSlateDatabase(name);
-    }
-  });
+    },
+  );
 
   test("holds the migration lease until an unmount cancellation has settled", async () => {
     const started = Promise.withResolvers<AbortSignal>();
@@ -1588,7 +1700,7 @@ describe("SyncProvider", () => {
             expect(capturedSyncServices?.synchronizing).toBe(false),
           );
         if (hiddenStartup !== "reconnect")
-          await database.put("pendingOperations", {
+          await putPendingOperation(database, {
             operationId: "other-tab-upload",
             path: "_assets/shared.bin",
             baseRevision: "local-upload:other-tab-upload",

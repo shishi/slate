@@ -25,6 +25,17 @@ import type {
   TimestampRepairRequest,
   TrashEntryRequest,
 } from "../api/generated";
+import {
+  type ByteSnapshotId,
+  type ByteSnapshotRecord,
+  type ByteSnapshotRef,
+  mapConflictBytes,
+  mapMoveIntentBytes,
+  mapOperationBytes,
+  mapPendingBytes,
+  newByteSnapshotId,
+} from "./byte-snapshots";
+import { equalBytes } from "./bytes";
 import type { DraftSnapshot } from "./draft-queue";
 
 export type ReplicaRecord = {
@@ -81,7 +92,43 @@ export type OfflineUploadConfirmation = {
   mediaType: string;
 };
 
-export type LocalPendingOperationRecord = {
+export type PendingUploadFile<Bytes = ByteSnapshotRef> = {
+  frontmatterSource?: string;
+  path: string;
+  content: Bytes;
+  mediaType: string;
+  textFormat?: TextFormat;
+  entryType?: "directory" | "file" | "symlink";
+  linkTarget?: string;
+};
+
+export type PendingUpload<Bytes = ByteSnapshotRef> = {
+  actor: string;
+  client: string;
+  attachment?: true;
+  offlineRequest?: OfflineUploadRequest;
+  request?:
+    | ({ kind: "upload" } & Omit<
+        PostApiV1OperationsUploadParams,
+        "operationId" | "actor" | "client"
+      >)
+    | {
+        kind: "batch_upload";
+        parentPath: string;
+        names: string[];
+        exactPath?: boolean;
+      };
+  copy?: "single" | "batch";
+  copyItems?: Array<{ sourcePath: string; destinationPath: string }>;
+  started?: true;
+  content: Bytes;
+  mediaType: string;
+  textFormat?: TextFormat;
+  files?: PendingUploadFile<Bytes>[];
+};
+
+/** Byte fields hold a reference into `byteSnapshots`; `<Uint8Array>` is the same record with its bytes read. */
+export type LocalPendingOperationRecord<Bytes = ByteSnapshotRef> = {
   authoredAt?: string;
   frontmatterSource?: string;
   operationId: string;
@@ -94,38 +141,7 @@ export type LocalPendingOperationRecord = {
   serverRequest?: never;
   createFile?: { actor: string; client: string; contentOmitted?: true };
   createDirectory?: { actor: string; client: string };
-  upload?: {
-    actor: string;
-    client: string;
-    attachment?: true;
-    offlineRequest?: OfflineUploadRequest;
-    request?:
-      | ({ kind: "upload" } & Omit<
-          PostApiV1OperationsUploadParams,
-          "operationId" | "actor" | "client"
-        >)
-      | {
-          kind: "batch_upload";
-          parentPath: string;
-          names: string[];
-          exactPath?: boolean;
-        };
-    copy?: "single" | "batch";
-    copyItems?: Array<{ sourcePath: string; destinationPath: string }>;
-    started?: true;
-    content: Uint8Array;
-    mediaType: string;
-    textFormat?: TextFormat;
-    files?: Array<{
-      frontmatterSource?: string;
-      path: string;
-      content: Uint8Array;
-      mediaType: string;
-      textFormat?: TextFormat;
-      entryType?: "directory" | "file" | "symlink";
-      linkTarget?: string;
-    }>;
-  };
+  upload?: PendingUpload<Bytes>;
   trash?: {
     actor: string;
     client: string;
@@ -162,9 +178,11 @@ export type ServerPendingOperationRecord = {
   >
 >;
 
-export type PendingOperationRecord =
-  | LocalPendingOperationRecord
+export type PendingOperationRecord<Bytes = ByteSnapshotRef> =
+  | LocalPendingOperationRecord<Bytes>
   | ServerPendingOperationRecord;
+
+export type HydratedPendingOperation = PendingOperationRecord<Uint8Array>;
 
 type MutationReceiptResult =
   | { result: OperationResult; rejection?: never; partial?: never }
@@ -214,7 +232,10 @@ export type SyncOperationReceipt = {
     })
 );
 
-export type ConflictRecord = Omit<LocalPendingOperationRecord, "content"> & {
+export type ConflictRecord<Bytes = ByteSnapshotRef> = Omit<
+  LocalPendingOperationRecord<Bytes>,
+  "content"
+> & {
   localValue: string;
   serverValue: string;
   serverRevision: string;
@@ -306,7 +327,7 @@ export type MoveIntentMove = {
   baseRevision?: string;
 };
 
-export type MoveIntentRecord = {
+export type MoveIntentRecord<Bytes = ByteSnapshotRef> = {
   operationId: string;
   actor: string;
   client: string;
@@ -338,7 +359,7 @@ export type MoveIntentRecord = {
       moveOperationIds: string[];
       pendingOperationIds: string[];
       drafts: DraftSnapshot[];
-      conflicts: ConflictRecord[];
+      conflicts: ConflictRecord<Bytes>[];
       replicaPaths: string[];
       generation: number;
     };
@@ -404,6 +425,10 @@ export interface SlateDatabaseSchema extends DBSchema {
     key: string;
     value: UndoIntentRecord;
   };
+  byteSnapshots: {
+    key: ByteSnapshotId;
+    value: ByteSnapshotRecord;
+  };
 }
 
 export type SlateDatabase = IDBPDatabase<SlateDatabaseSchema>;
@@ -414,13 +439,140 @@ export class DatabaseUpgradeBlockedError extends Error {
   }
 }
 
+/** The stored data predates the current layout and needs the exclusive local-data session to convert. */
+export class DatabaseMigrationRequiredError extends Error {
+  constructor() {
+    super("database_migration_required");
+  }
+}
+
+const DATABASE_VERSION = 7;
 const DATABASE_OPEN_START_TIMEOUT_MS = 2_000;
 // Rejected open promises can still leave uncancellable requests in IndexedDB's queue.
 const pendingRawOpenings = new Map<string, Set<Promise<SlateDatabase>>>();
 
+type UpgradeTransaction = IDBPTransaction<
+  SlateDatabaseSchema,
+  StoreNames<SlateDatabaseSchema>[],
+  "versionchange"
+>;
+
+type StoredBytes = Uint8Array | ByteSnapshotRef;
+
+/**
+ * Moves byte arrays that earlier versions embedded in records into `byteSnapshots`.
+ * Equal bytes get one snapshot, so records that earlier compared equal by content
+ * (a claim and the pending operation it became) still compare equal by reference.
+ */
+async function migrateInlineBytes(
+  transaction: UpgradeTransaction,
+): Promise<void> {
+  const snapshots = transaction.objectStore("byteSnapshots");
+  const idsByLength = new Map<number, ByteSnapshotId[]>();
+  const snapshotFor = async (bytes: Uint8Array): Promise<ByteSnapshotRef> => {
+    const sameLength = idsByLength.get(bytes.byteLength) ?? [];
+    for (const byteSnapshotId of sameLength) {
+      const candidate = await snapshots.get(byteSnapshotId);
+      if (candidate && equalBytes(candidate.bytes, bytes))
+        return { byteSnapshotId, byteLength: bytes.byteLength };
+    }
+    const byteSnapshotId = newByteSnapshotId();
+    await snapshots.add({ id: byteSnapshotId, bytes });
+    idsByLength.set(bytes.byteLength, [...sameLength, byteSnapshotId]);
+    return { byteSnapshotId, byteLength: bytes.byteLength };
+  };
+  const referenceInline = async <Row>(
+    row: Row,
+    mapBytes: (row: Row, map: (bytes: StoredBytes) => StoredBytes) => unknown,
+  ): Promise<unknown> => {
+    const inline: Uint8Array[] = [];
+    mapBytes(row, (bytes) => {
+      if (ArrayBuffer.isView(bytes)) inline.push(bytes);
+      return bytes;
+    });
+    if (inline.length === 0) return undefined;
+    const refs = new Map<Uint8Array, ByteSnapshotRef>();
+    for (const bytes of inline)
+      if (!refs.has(bytes)) refs.set(bytes, await snapshotFor(bytes));
+    return mapBytes(row, (bytes) =>
+      ArrayBuffer.isView(bytes) ? (refs.get(bytes) ?? bytes) : bytes,
+    );
+  };
+  const rewrite = async (
+    store: Exclude<StoreNames<SlateDatabaseSchema>, "byteSnapshots">,
+    convert: (value: unknown) => Promise<unknown>,
+    range?: IDBKeyRange,
+  ) => {
+    let cursor = await transaction.objectStore(store).openCursor(range);
+    while (cursor) {
+      const converted = await convert(cursor.value);
+      if (converted !== undefined)
+        await cursor.update(converted as typeof cursor.value);
+      cursor = await cursor.continue();
+    }
+  };
+  await rewrite("pendingOperations", (value) =>
+    referenceInline(
+      value as PendingOperationRecord<StoredBytes>,
+      mapPendingBytes,
+    ),
+  );
+  await rewrite("conflicts", (value) =>
+    referenceInline(value as ConflictRecord<StoredBytes>, mapConflictBytes),
+  );
+  await rewrite("moveIntents", (value) =>
+    referenceInline(value as MoveIntentRecord<StoredBytes>, mapMoveIntentBytes),
+  );
+  await rewrite(
+    "settings",
+    async (value) => {
+      const record = value as {
+        key: string;
+        value: { kind?: unknown; payload?: unknown };
+      };
+      if (
+        typeof record.value !== "object" ||
+        record.value === null ||
+        record.value.kind !== "pending"
+      )
+        return undefined;
+      const payload = await referenceInline(
+        record.value.payload as LocalPendingOperationRecord<StoredBytes>,
+        mapOperationBytes,
+      );
+      return payload === undefined
+        ? undefined
+        : { ...record, value: { ...record.value, payload } };
+    },
+    IDBKeyRange.bound("mutationClaim:", "mutationClaim:\uffff"),
+  );
+  await rewrite(
+    "settings",
+    async (value) => {
+      const record = value as {
+        key: string;
+        value: { retainedUpload?: unknown };
+      };
+      if (
+        typeof record.value !== "object" ||
+        record.value === null ||
+        !record.value.retainedUpload
+      )
+        return undefined;
+      const retainedUpload = await referenceInline(
+        record.value.retainedUpload as LocalPendingOperationRecord<StoredBytes>,
+        mapOperationBytes,
+      );
+      return retainedUpload === undefined
+        ? undefined
+        : { ...record, value: { ...record.value, retainedUpload } };
+    },
+    IDBKeyRange.bound("syncOperationOutcome:", "syncOperationOutcome:\uffff"),
+  );
+}
+
 function openSlateDatabaseVersion(
   name: string,
-  version: 5 | 6,
   options: { signal?: AbortSignal; migrate?: boolean } = {},
 ): Promise<SlateDatabase> {
   const { signal } = options;
@@ -431,13 +583,7 @@ function openSlateDatabaseVersion(
   let rawSettled = false;
   let cancellation: unknown;
   let upgradeFailure: unknown;
-  let upgradeTransaction:
-    | IDBPTransaction<
-        SlateDatabaseSchema,
-        StoreNames<SlateDatabaseSchema>[],
-        "versionchange"
-      >
-    | undefined;
+  let upgradeTransaction: UpgradeTransaction | undefined;
   let rejectInterrupted!: (error: unknown) => void;
   const interrupted = new Promise<never>((_resolve, reject) => {
     rejectInterrupted = reject;
@@ -448,6 +594,17 @@ function openSlateDatabaseVersion(
     pending.add(opening);
     pendingRawOpenings.set(name, pending);
   };
+  const abortUpgrade = () => {
+    try {
+      upgradeTransaction?.abort();
+    } catch (error) {
+      if (
+        !(error instanceof DOMException) ||
+        error.name !== "InvalidStateError"
+      )
+        upgradeFailure ??= error;
+    }
+  };
   const interrupt = (reason: unknown) => {
     if (rawSettled) return;
     clearTimeout(startTimer);
@@ -455,20 +612,10 @@ function openSlateDatabaseVersion(
     cancellation = reason;
     rememberOpening();
     if (!upgradeTransaction) rejectInterrupted(cancellation);
-    else {
-      try {
-        upgradeTransaction.abort();
-      } catch (error) {
-        if (
-          !(error instanceof DOMException) ||
-          error.name !== "InvalidStateError"
-        )
-          upgradeFailure = error;
-      }
-    }
+    else abortUpgrade();
   };
   const cancel = () => interrupt(signal?.reason);
-  const opening = openDB<SlateDatabaseSchema>(name, version, {
+  const opening = openDB<SlateDatabaseSchema>(name, DATABASE_VERSION, {
     upgrade(database, oldVersion, _newVersion, transaction) {
       clearTimeout(startTimer);
       upgradeTransaction = transaction;
@@ -477,8 +624,8 @@ function openSlateDatabaseVersion(
         transaction.abort();
         return;
       }
-      if (version === 6 && !options.migrate) {
-        // A compatible open must not upgrade storage recreated after the v5 attempt.
+      if (oldVersion > 0 && !options.migrate) {
+        upgradeFailure = new DatabaseMigrationRequiredError();
         transaction.abort();
         return;
       }
@@ -500,15 +647,22 @@ function openSlateDatabaseVersion(
         if (oldVersion < 4) {
           database.createObjectStore("undoIntents", { keyPath: "operationId" });
         }
-        if (version === 6 && oldVersion < 6) {
+        if (oldVersion < 6) {
           transaction
             .objectStore("pendingOperations")
             .createIndex("trashActor", "trash.actor", { unique: false });
         }
+        database.createObjectStore("byteSnapshots", { keyPath: "id" });
       } catch (error) {
         upgradeFailure = error;
         transaction.abort();
+        return;
       }
+      if (oldVersion > 0)
+        migrateInlineBytes(transaction).catch((error: unknown) => {
+          upgradeFailure ??= error;
+          abortUpgrade();
+        });
     },
     blocked() {
       interrupt(new DatabaseUpgradeBlockedError());
@@ -557,16 +711,53 @@ function openSlateDatabaseVersion(
   });
 }
 
+/** The stored version without requesting a newer one; 0 when nothing is stored. */
+function storedDatabaseVersion(name: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(name);
+    request.onupgradeneeded = () => {
+      request.transaction?.abort();
+    };
+    request.onsuccess = () => {
+      const { version } = request.result;
+      request.result.close();
+      resolve(version);
+    };
+    request.onerror = (event) => {
+      if (request.error?.name !== "AbortError") {
+        reject(request.error);
+        return;
+      }
+      event.preventDefault();
+      resolve(0);
+    };
+  });
+}
+
+/**
+ * Opens the current layout. Data written by an earlier layout needs
+ * `upgradeSlateDatabase` first; this does not request the new version then,
+ * because that would close the connection of a tab still running it.
+ */
 export async function openSlateDatabase(
   name = "slate",
 ): Promise<SlateDatabase> {
-  try {
-    return await openSlateDatabaseVersion(name, 5);
-  } catch (error) {
-    if (!(error instanceof DOMException) || error.name !== "VersionError")
-      throw error;
-    return openSlateDatabaseVersion(name, 6);
-  }
+  if (pendingRawOpenings.get(name)?.size)
+    throw new DatabaseUpgradeBlockedError();
+  let startTimer: ReturnType<typeof setTimeout> | undefined;
+  // The probe waits behind a version change another connection blocks.
+  const stored = await Promise.race([
+    storedDatabaseVersion(name),
+    new Promise<never>((_resolve, reject) => {
+      startTimer = setTimeout(
+        () => reject(new DatabaseUpgradeBlockedError()),
+        DATABASE_OPEN_START_TIMEOUT_MS,
+      );
+    }),
+  ]).finally(() => clearTimeout(startTimer));
+  if (stored > 0 && stored < DATABASE_VERSION)
+    throw new DatabaseMigrationRequiredError();
+  return openSlateDatabaseVersion(name);
 }
 
 // The caller holds the exclusive local-data session lock until this settles.
@@ -574,7 +765,7 @@ export async function upgradeSlateDatabase(
   name = "slate",
   signal?: AbortSignal,
 ): Promise<void> {
-  const database = await openSlateDatabaseVersion(name, 6, {
+  const database = await openSlateDatabaseVersion(name, {
     migrate: true,
     signal,
   });

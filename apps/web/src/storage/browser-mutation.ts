@@ -1,3 +1,10 @@
+import {
+  type ByteSnapshotCapture,
+  type ByteSnapshotRef,
+  byteSnapshotOwnerStores,
+  collectUnreferencedByteSnapshots,
+  pendingByteSnapshotRefs,
+} from "./byte-snapshots";
 import { equalBytes } from "./bytes";
 import type {
   DraftMutationClaim,
@@ -6,6 +13,7 @@ import type {
   MutationClaim,
   PendingMutationClaim,
   PendingOperationRecord,
+  PendingUpload,
   ReplicaRecord,
   SlateDatabase,
 } from "./database";
@@ -385,9 +393,11 @@ export async function registerDraftMutationClaim(
   return claim;
 }
 
+/** Writes the claim together with the snapshots `capture` added, or neither; an existing claim is kept as is. */
 export async function registerPendingMutationClaim(
   database: SlateDatabase,
   operation: LocalPendingOperationRecord,
+  capture?: ByteSnapshotCapture,
 ): Promise<PendingMutationClaim> {
   const claimId = operation.operationId;
   const transaction = database.transaction(
@@ -398,13 +408,22 @@ export async function registerPendingMutationClaim(
       "pendingOperations",
       "conflicts",
       "undoIntents",
+      "byteSnapshots",
     ],
     "readwrite",
   );
-  const settings = transaction.objectStore("settings");
-  const key = pendingClaimKey(claimId);
-  const [existing, legacy, intents, replicas, epochRecord, pending, conflicts] =
-    await Promise.all([
+  try {
+    const settings = transaction.objectStore("settings");
+    const key = pendingClaimKey(claimId);
+    const [
+      existing,
+      legacy,
+      intents,
+      replicas,
+      epochRecord,
+      pending,
+      conflicts,
+    ] = await Promise.all([
       settings.get(key),
       settings.get(legacyClaimKey(claimId)),
       transaction.objectStore("moveIntents").getAll(),
@@ -413,79 +432,97 @@ export async function registerPendingMutationClaim(
       transaction.objectStore("pendingOperations").getAll(),
       transaction.objectStore("conflicts").getAll(),
     ]);
-  if (
-    existing &&
-    typeof existing.value === "object" &&
-    "kind" in existing.value
-  ) {
-    await transaction.done;
-    if (existing.value.kind !== "pending") {
-      throw new Error("mutation_claim_kind_mismatch");
+    if (
+      existing &&
+      typeof existing.value === "object" &&
+      "kind" in existing.value
+    ) {
+      await transaction.done;
+      if (existing.value.kind !== "pending") {
+        throw new Error("mutation_claim_kind_mismatch");
+      }
+      return existing.value;
     }
-    return existing.value;
-  }
-  if (
-    legacy &&
-    typeof legacy.value === "object" &&
-    "kind" in legacy.value &&
-    legacy.value.kind === "pending"
-  ) {
-    await settings.put({ key, value: legacy.value });
-    await settings.delete(legacy.key);
+    if (
+      legacy &&
+      typeof legacy.value === "object" &&
+      "kind" in legacy.value &&
+      legacy.value.kind === "pending"
+    ) {
+      await settings.put({ key, value: legacy.value });
+      await settings.delete(legacy.key);
+      await transaction.done;
+      return legacy.value;
+    }
+    const activeIntents = await retireRecreatedCompletedMappings(
+      intents,
+      replicas,
+      transaction.objectStore("moveIntents"),
+    );
+    const resolution = resolveFromRecords(
+      activeIntents,
+      replicas,
+      operation.path,
+      operation.baseRevision,
+    );
+    const undoIntents = await transaction.objectStore("undoIntents").getAll();
+    const blockedUndo = undoIntents.some(
+      (intent) =>
+        !intent.paths ||
+        intent.paths.some((root) => isPathAtOrBelow(operation.path, root)),
+    );
+    const error = blockedUndo
+      ? new MutationPathError("stale_mutation_path")
+      : stalePathError(
+          typeof epochRecord?.value === "number" ? epochRecord.value : 0,
+          replicas,
+          resolution,
+          operation.path,
+          operation.createFile || operation.createDirectory || operation.upload
+            ? undefined
+            : operation.baseRevision,
+        );
+    const hasPriorLocalSave = [...pending, ...conflicts].some(
+      (record) =>
+        !record.upload?.request &&
+        !record.serverRequest &&
+        record.operationId !== operation.operationId &&
+        record.path === resolution.path,
+    );
+    const claim: PendingMutationClaim = {
+      claimId,
+      kind: "pending",
+      requestedPath: operation.path,
+      effectivePath: resolution.path,
+      baseRevision: operation.baseRevision,
+      moveIntentId: resolution.moveIntentId,
+      errorCode: error?.code,
+      payload:
+        operation.autoMerge === true && hasPriorLocalSave
+          ? { ...operation, autoMerge: false }
+          : operation,
+    };
+    await capture?.addTo(transaction.objectStore("byteSnapshots"));
+    await settings.put({ key, value: claim });
     await transaction.done;
-    return legacy.value;
+    return claim;
+  } catch (error) {
+    // Requests already issued would otherwise commit without the claim that owns them.
+    abortQuietly(transaction);
+    throw error;
   }
-  const activeIntents = await retireRecreatedCompletedMappings(
-    intents,
-    replicas,
-    transaction.objectStore("moveIntents"),
-  );
-  const resolution = resolveFromRecords(
-    activeIntents,
-    replicas,
-    operation.path,
-    operation.baseRevision,
-  );
-  const undoIntents = await transaction.objectStore("undoIntents").getAll();
-  const blockedUndo = undoIntents.some(
-    (intent) =>
-      !intent.paths ||
-      intent.paths.some((root) => isPathAtOrBelow(operation.path, root)),
-  );
-  const error = blockedUndo
-    ? new MutationPathError("stale_mutation_path")
-    : stalePathError(
-        typeof epochRecord?.value === "number" ? epochRecord.value : 0,
-        replicas,
-        resolution,
-        operation.path,
-        operation.createFile || operation.createDirectory || operation.upload
-          ? undefined
-          : operation.baseRevision,
-      );
-  const hasPriorLocalSave = [...pending, ...conflicts].some(
-    (record) =>
-      !record.upload?.request &&
-      !record.serverRequest &&
-      record.operationId !== operation.operationId &&
-      record.path === resolution.path,
-  );
-  const claim: PendingMutationClaim = {
-    claimId,
-    kind: "pending",
-    requestedPath: operation.path,
-    effectivePath: resolution.path,
-    baseRevision: operation.baseRevision,
-    moveIntentId: resolution.moveIntentId,
-    errorCode: error?.code,
-    payload:
-      operation.autoMerge === true && hasPriorLocalSave
-        ? { ...operation, autoMerge: false }
-        : operation,
-  };
-  await settings.put({ key, value: claim });
-  await transaction.done;
-  return claim;
+}
+
+function abortQuietly(transaction: {
+  abort(): void;
+  done: Promise<void>;
+}): void {
+  void transaction.done.catch(() => undefined);
+  try {
+    transaction.abort();
+  } catch {
+    // The transaction already finished or aborted.
+  }
 }
 
 export async function readMutationClaim(
@@ -533,9 +570,10 @@ export async function listStaleMutationClaims(
   );
 }
 
-export function isSameUpload(
-  left: PendingOperationRecord["upload"],
-  right: PendingOperationRecord["upload"],
+function isSameUploadWith<Bytes>(
+  left: PendingUpload<Bytes> | undefined,
+  right: PendingUpload<Bytes> | undefined,
+  sameBytes: (left: Bytes, right: Bytes) => boolean,
 ): boolean {
   if (!left || !right) return left === right;
   return (
@@ -556,7 +594,7 @@ export function isSameUpload(
     left.textFormat?.encoding === right.textFormat?.encoding &&
     left.textFormat?.bom === right.textFormat?.bom &&
     left.textFormat?.newline === right.textFormat?.newline &&
-    equalBytes(left.content, right.content) &&
+    sameBytes(left.content, right.content) &&
     (left.files?.length ?? 0) === (right.files?.length ?? 0) &&
     (left.files ?? []).every((file, index) => {
       const other = right.files?.[index];
@@ -571,10 +609,30 @@ export function isSameUpload(
         file.textFormat?.bom === other.textFormat?.bom &&
         file.textFormat?.newline === other.textFormat?.newline &&
         ((file.content === left.content && other.content === right.content) ||
-          equalBytes(file.content, other.content))
+          sameBytes(file.content, other.content))
       );
     })
   );
+}
+
+function sameSnapshot(left: ByteSnapshotRef, right: ByteSnapshotRef): boolean {
+  return left.byteSnapshotId === right.byteSnapshotId;
+}
+
+/** Stored uploads are the same when they refer to the same snapshots; snapshots are never rewritten. */
+export function isSameUpload(
+  left: PendingUpload | undefined,
+  right: PendingUpload | undefined,
+): boolean {
+  return isSameUploadWith(left, right, sameSnapshot);
+}
+
+/** Compares uploads by content, for input that has not been stored yet. */
+export function isSameUploadContent(
+  left: PendingUpload<Uint8Array> | undefined,
+  right: PendingUpload<Uint8Array> | undefined,
+): boolean {
+  return isSameUploadWith(left, right, equalBytes);
 }
 
 export function isSameTrash(
@@ -662,7 +720,7 @@ export async function consumeMutationClaim(
   } = {},
 ): Promise<void> {
   const transaction = database.transaction(
-    ["settings", "moveIntents", "pendingOperations"],
+    [...byteSnapshotOwnerStores],
     "readwrite",
   );
   const settings = transaction.objectStore("settings");
@@ -725,6 +783,15 @@ export async function consumeMutationClaim(
         await moveIntents.put({ ...intent, mappings });
       }
     }
+  }
+  // Every path that drops a pending claim ends here, so its bytes go with the
+  // last owner whether the claim became a pending operation or was abandoned.
+  if (claim.kind === "pending") {
+    const released = pendingByteSnapshotRefs(claim.payload).map(
+      (ref) => ref.byteSnapshotId,
+    );
+    if (released.length > 0)
+      await collectUnreferencedByteSnapshots(transaction, released);
   }
   await transaction.done;
 }

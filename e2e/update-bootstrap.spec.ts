@@ -282,20 +282,33 @@ test("freezes late link and attachment completions while retaining pending uploa
             opening.onsuccess = () => resolve(opening.result);
             opening.onerror = () => reject(opening.error);
           });
-          try {
-            const entries = await new Promise<
-              Array<{ path: string; upload?: { content: Uint8Array } }>
-            >((resolve, reject) => {
-              const reading = database
-                .transaction("pendingOperations")
-                .objectStore("pendingOperations")
-                .getAll();
+          const request = <T>(reading: IDBRequest<T>) =>
+            new Promise<T>((resolve, reject) => {
               reading.onsuccess = () => resolve(reading.result);
               reading.onerror = () => reject(reading.error);
             });
-            const bytes = entries.find((entry) => entry.path === path)?.upload
-              ?.content;
-            return bytes ? [...bytes] : null;
+          try {
+            const transaction = database.transaction(
+              ["pendingOperations", "byteSnapshots"],
+              "readonly",
+            );
+            const entries = await request<
+              Array<{
+                path: string;
+                upload?: { content: { byteSnapshotId: string } };
+              }>
+            >(transaction.objectStore("pendingOperations").getAll());
+            const reference = entries.find((entry) => entry.path === path)
+              ?.upload?.content;
+            // The pending upload refers to bytes stored once in byteSnapshots.
+            const snapshot = reference
+              ? await request<{ bytes: Uint8Array } | undefined>(
+                  transaction
+                    .objectStore("byteSnapshots")
+                    .get(reference.byteSnapshotId),
+                )
+              : undefined;
+            return snapshot ? [...snapshot.bytes] : null;
           } finally {
             database.close();
           }
@@ -368,7 +381,10 @@ test("freezes late link and attachment completions while retaining pending uploa
         const entries = await new Promise<
           Array<{
             path: string;
-            upload?: { content: Uint8Array; request?: unknown };
+            upload?: {
+              content: { byteSnapshotId: string };
+              request?: unknown;
+            };
           }>
         >((resolve, reject) => {
           const reading = database
@@ -379,6 +395,20 @@ test("freezes late link and attachment completions while retaining pending uploa
           reading.onerror = () => reject(reading.error);
         });
         const record = entries.find((entry) => entry.path === path);
+        // The pending upload refers to bytes stored once in byteSnapshots.
+        const reference = record?.upload?.content;
+        const snapshot = reference
+          ? await new Promise<{ bytes: Uint8Array } | undefined>(
+              (resolve, reject) => {
+                const reading = database
+                  .transaction("byteSnapshots")
+                  .objectStore("byteSnapshots")
+                  .get(reference.byteSnapshotId);
+                reading.onsuccess = () => resolve(reading.result);
+                reading.onerror = () => reject(reading.error);
+              },
+            )
+          : undefined;
         const replica = await new Promise<unknown>((resolve, reject) => {
           const reading = database
             .transaction("replica")
@@ -388,7 +418,7 @@ test("freezes late link and attachment completions while retaining pending uploa
           reading.onerror = () => reject(reading.error);
         });
         return {
-          bytes: record?.upload?.content ? [...record.upload.content] : null,
+          bytes: snapshot ? [...snapshot.bytes] : null,
           canonicalPending: Boolean(record?.upload?.request),
           replica,
         };

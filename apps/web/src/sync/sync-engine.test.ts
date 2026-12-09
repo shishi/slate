@@ -7,6 +7,7 @@ import { NetworkError } from "../api/client";
 import { createBrowserMutationGate } from "../storage/browser-mutation";
 import {
   deleteSlateDatabase,
+  type HydratedPendingOperation,
   openSlateDatabase,
   type SlateDatabase,
 } from "../storage/database";
@@ -1068,7 +1069,7 @@ describe("SyncEngine", () => {
         : content;
       const restoredPath = authored ? "restored.md" : "restored.txt";
       const save = vi.fn(
-        async (_operation: SyncOperation): Promise<SaveResult> => ({
+        async (_operation: HydratedPendingOperation): Promise<SaveResult> => ({
           status: "failed",
           kind: "network",
         }),
@@ -1257,10 +1258,11 @@ describe("SyncEngine", () => {
     const { engine, vault } = await createEngine({
       remote: transport({
         save: async (pending) => {
-          if (pending.serverRequest)
+          if (pending.serverRequest || pending.upload)
             throw new Error("expected_local_operation");
+          const { upload: _upload, ...text } = pending;
           await database?.put("pendingOperations", {
-            ...pending,
+            ...text,
             confirmationRequired: true,
           });
           return {
@@ -1515,7 +1517,7 @@ describe("SyncEngine", () => {
   );
 
   test("does not accept an exact fingerprint when the receipt path differs", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const { engine } = await createEngine({
       remote: transport({
         save: async (operation) => {
@@ -1692,7 +1694,7 @@ describe("SyncEngine", () => {
   ])(
     "does not let a stale $name receipt suppress a different same-ID pending operation",
     async ({ receiptIdentity }) => {
-      const attempts: SyncOperation[] = [];
+      const attempts: HydratedPendingOperation[] = [];
       const { engine } = await createEngine({
         remote: transport({
           save: async (operation) => {
@@ -1786,7 +1788,7 @@ describe("SyncEngine", () => {
   ] as const)(
     "does not match a persisted receipt when only operation %s differs",
     async (_field, change) => {
-      const attempts: SyncOperation[] = [];
+      const attempts: HydratedPendingOperation[] = [];
       const { engine } = await createEngine({
         remote: transport({
           save: async (operation) => {
@@ -1824,7 +1826,7 @@ describe("SyncEngine", () => {
   );
 
   test("does not let a stale conflict suppress a different same-ID pending operation", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const { engine } = await createEngine({
       remote: transport({
         save: async (operation) => {
@@ -1882,7 +1884,7 @@ describe("SyncEngine", () => {
   ] as const)(
     "does not match a persisted conflict when only operation %s differs",
     async (_field, change) => {
-      const attempts: SyncOperation[] = [];
+      const attempts: HydratedPendingOperation[] = [];
       const { engine } = await createEngine({
         remote: transport({
           save: async (operation) => {
@@ -2495,7 +2497,7 @@ describe("SyncEngine", () => {
   );
 
   test("keeps a remotely saved operation retryable when fingerprinting fails", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const digest = vi
       .spyOn(crypto.subtle, "digest")
       .mockRejectedValueOnce(new Error("digest unavailable"));
@@ -2848,7 +2850,7 @@ describe("SyncEngine", () => {
 
   test("uses one durable claim and one remote save for a repeated operation ID", async () => {
     database = await openSlateDatabase(databaseName);
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const engine = new SyncEngine({
       database,
       vault: new MemoryVault(),
@@ -3155,7 +3157,7 @@ describe("SyncEngine", () => {
   });
 
   test("survives engine recreation and reuses one operation ID across retries", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const remote = transport({
       save: async (operation) => {
         attempts.push({ ...operation });
@@ -3212,7 +3214,7 @@ describe("SyncEngine", () => {
   });
 
   test("retains one operation ID across a typed network failure and retry", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const { engine } = await createEngine({
       remote: transport({
         save: async (operation) => {
@@ -3357,7 +3359,7 @@ describe("SyncEngine", () => {
   });
 
   test("keeps a draft's original base revision when the server advanced", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     let remoteReads = 0;
     const vault = new MemoryVault();
     database = await openSlateDatabase(databaseName);
@@ -3436,7 +3438,7 @@ describe("SyncEngine", () => {
   });
 
   test("reconciles a cached-R1-equal draft against remote R2 instead of deleting it", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const vault = new MemoryVault();
     database = await openSlateDatabase(databaseName);
     await vault.write("note.md", encoder.encode("server R1 literal"));
@@ -3506,7 +3508,7 @@ describe("SyncEngine", () => {
   });
 
   test("resolves a cached-R1-equal draft normally when remote remains R1", async () => {
-    const attempts: SyncOperation[] = [];
+    const attempts: HydratedPendingOperation[] = [];
     const vault = new MemoryVault();
     database = await openSlateDatabase(databaseName);
     await vault.write("note.md", encoder.encode("server R1 literal"));
@@ -4088,10 +4090,6 @@ describe("SyncEngine", () => {
       pendingCount: 1,
     });
     expect(
-      (await database?.get("pendingOperations", "quota-upload"))?.upload
-        ?.content,
-    ).toEqual(attachment);
-    expect(
       (await database?.get("replica", "_assets/upload.bin"))?.uploadOperationId,
     ).toBe("quota-upload");
 
@@ -4141,7 +4139,7 @@ test.each(["md", "txt", "html"])(
       "\ufeff---\r\ncreated_at: original\r\nupdated_at: original\r\n---\r\n";
     const content = `\ufeff${frontmatterSource.slice(6)}Body 🐈\r\n`;
     const save = vi.fn(
-      async (operation: SyncOperation): Promise<SaveResult> => ({
+      async (operation: HydratedPendingOperation): Promise<SaveResult> => ({
         status: "saved",
         revision: "restored",
         content: operation.content,

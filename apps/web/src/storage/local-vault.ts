@@ -92,7 +92,12 @@ export class OpfsLocalVault implements LocalVault {
     });
     const writable = await handle.createWritable();
     try {
-      await writable.write(content.slice().buffer);
+      // A view over a plain ArrayBuffer is written as is; copying 100 MiB costs about 0.1 s.
+      await writable.write(
+        content.buffer instanceof ArrayBuffer
+          ? (content as Uint8Array<ArrayBuffer>)
+          : content.slice(),
+      );
       await writable.close();
     } catch (error) {
       await writable.abort(error);
