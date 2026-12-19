@@ -733,7 +733,8 @@ export function MarkdownProperties({
         </section>
       ) : null}
       {repairMessage ? <p role="status">{repairMessage}</p> : null}
-      {typeMessage?.key === null ? (
+      {typeMessage &&
+      !editableProperties.some(({ key }) => key === typeMessage.key) ? (
         <p role="status">{typeMessage.text}</p>
       ) : null}
       {editableProperties.length === 0 ? (
