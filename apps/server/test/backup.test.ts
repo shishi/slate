@@ -299,15 +299,12 @@ test("prints backup command errors in the language of the locale", async () => {
     await mkdir(join(root, "vault"));
     await mkdir(join(root, "state"));
     await mkdir(join(root, "existing"));
-    const run = async (env: Record<string, string>) => {
+    const run = async (
+      env: Record<string, string>,
+      args = ["backup", "--output", join(root, "existing")],
+    ) => {
       const command = Bun.spawn(
-        [
-          "bun",
-          join(import.meta.dir, "../src/backup-cli.ts"),
-          "backup",
-          "--output",
-          join(root, "existing"),
-        ],
+        ["bun", join(import.meta.dir, "../src/backup-cli.ts"), ...args],
         {
           env: {
             PATH: process.env.PATH ?? "",
@@ -342,6 +339,20 @@ test("prints backup command errors in the language of the locale", async () => {
       expect(result.exitCode).toBe(1);
       expect(result.stdout).toBe("");
     }
+    const syntax =
+      "backup --output PATH | restore --input PATH --vault-root PATH --state-root PATH [--dry-run]";
+    const missing = ["restore", "--input", join(root, "existing")];
+    expect((await run({ LANG: "ja_JP.UTF-8" }, missing)).stderr).toBe(
+      `使い方: ${syntax}`,
+    );
+    expect((await run({}, missing)).stderr).toBe(`usage: ${syntax}`);
+    const overlapping = ["backup", "--output", join(root, "vault/backup")];
+    expect((await run({ LANG: "ja_JP.UTF-8" }, overlapping)).stderr).toBe(
+      "Vault、状態ディレクトリー、バックアップは、互いに含まない場所を指定してください。",
+    );
+    expect((await run({}, overlapping)).stderr).toBe(
+      "Specify separate locations for the vault, the state directory and the backup. None may contain another.",
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

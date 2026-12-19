@@ -4,6 +4,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -8086,6 +8087,32 @@ test.skipIf(process.platform !== "linux")(
       ).rejects.toBeInstanceOf(AtomicPathChangedError);
       expect(await openDescriptorCount(root)).toBe(0);
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "closes a folder whose status cannot be read",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-unreadable-folder-"));
+    const probe = await open(root);
+    const status = spyOn(Object.getPrototypeOf(probe), "stat");
+    await probe.close();
+    try {
+      await writeFile(join(root, "note.txt"), "note");
+      status.mockRejectedValue(
+        Object.assign(new Error("i/o error"), { code: "EIO" }),
+      );
+      await expect(
+        renameNoReplaceAndSync(
+          join(root, "note.txt"),
+          join(root, "renamed.txt"),
+        ),
+      ).rejects.toThrow("i/o error");
+      expect(await openDescriptorCount(root)).toBe(0);
+    } finally {
+      status.mockRestore();
       await rm(root, { recursive: true, force: true });
     }
   },

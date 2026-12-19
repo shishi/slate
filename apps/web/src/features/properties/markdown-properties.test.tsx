@@ -78,6 +78,44 @@ describe("MarkdownProperties", () => {
     expect(setPropertyType).toHaveBeenCalledWith("title", "text");
   });
 
+  test("reports an unconfirmed shared type after its property is renamed", async () => {
+    let fail: (cause: Error) => void = () => {};
+    const setPropertyType = vi.fn(
+      () =>
+        new Promise<never>((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    function Harness() {
+      const [source, setSource] = useState("---\ntitle: Old\n---\n");
+      return (
+        <MarkdownProperties
+          api={{ getPropertyTypes: async () => ({}), setPropertyType }}
+          onChange={setSource}
+          source={source}
+        />
+      );
+    }
+    render(<Harness />);
+    const title = propertyRegion("title");
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Vault共通型" }),
+      { target: { value: "text" } },
+    );
+    expect(setPropertyType).toHaveBeenCalled();
+    fireEvent.change(within(title).getByLabelText("属性名"), {
+      target: { value: "subject" },
+    });
+    fireEvent.click(
+      within(title).getByRole("button", { name: "属性名を変更" }),
+    );
+    expect(propertyRegion("subject")).toBeVisible();
+    fail(new NetworkError(new TypeError("offline")));
+    expect(
+      await screen.findByText(/共通型の保存結果を確認できませんでした。/),
+    ).toBeVisible();
+  });
+
   test("keeps focus while typing successive characters into a list item", async () => {
     render(<StatefulProperties initialSource={"---\ntags: [one]\n---\n"} />);
     const input = screen.getByRole("textbox", { name: "項目 1" });
