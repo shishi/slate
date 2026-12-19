@@ -284,7 +284,11 @@ export function RevisionHistoryPane({
                   {" · "}
                   {row.actor} / {row.client}
                   {" · "}
-                  {row.kind}
+                  {Object.hasOwn(messages.history.kinds, row.kind)
+                    ? messages.history.kinds[
+                        row.kind as keyof typeof messages.history.kinds
+                      ]
+                    : row.kind}
                   {" · "}
                   {row.revision.slice(0, 8)}
                 </button>

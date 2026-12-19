@@ -5,7 +5,7 @@ import { expect, type Locator, type Page } from "@playwright/test";
 // server has not answered yet, it shows confirmationPending and keeps the
 // request queued. Both finish in the background.
 export const refreshPending =
-  "操作はサーバーで完了しています。最新の表示を取得中です。ほかの作業を続けられます。";
+  "操作はサーバーで完了しました。最新の表示には自動で切り替わります。ほかの作業を続けられます。";
 export const confirmationPending =
   "操作の結果を確認できていません。要求は端末に保持しています。同期の詳細から送信を再試行して確認できます。";
 

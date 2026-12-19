@@ -119,7 +119,7 @@ export function SaveState({
       : pending
         ? messages.app.unsyncedHelp
         : status === "disabled"
-          ? messages.workspace.readOnly
+          ? null
           : messages.app.serverSavedHelp;
 
   return (
@@ -154,7 +154,7 @@ export function SaveState({
         <p className="save-state-current">
           {warning === label ? `${messages.app.saveStatus}: ${label}` : label}
         </p>
-        <p>{help}</p>
+        {help ? <p>{help}</p> : null}
         {status === "conflict" && onResolveConflict ? (
           <button type="button" onClick={onResolveConflict}>
             {messages.commands.conflict}

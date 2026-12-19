@@ -9959,9 +9959,11 @@ describe("App", () => {
       />,
     );
 
+    expect(screen.getByText("復旧が必要")).toBeVisible();
+    fireEvent.click(screen.getByLabelText(/現在の文書の保存状態/));
     expect(
       screen.getByText(
-        "移動前の編集を復旧用に保持しました。ファイルを開き直してください。",
+        "移動前の編集を復旧用に保持しました。ファイルを開き直して、復旧先を選んでください。",
       ),
     ).toBeVisible();
   });

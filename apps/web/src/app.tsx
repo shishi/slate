@@ -689,13 +689,12 @@ function operationTitle(operation: FileTreeOperation): string {
     case "copy_internal_link":
       return messages.explorer.copyLink;
     case "download":
+    case "batch_download":
       return messages.common.download;
     case "batch_move":
       return messages.app.moveItems(operation.sourcePaths.length);
     case "batch_trash":
       return messages.app.confirmTrashItems(operation.paths.length);
-    case "batch_download":
-      return messages.app.downloadItems(operation.paths.length);
   }
 }
 
@@ -1009,9 +1008,10 @@ export function App({
       ? messages.app.fileCreatedLocally(pendingCreation.path)
       : null;
   const notice =
+    noticeState.text &&
     noticeState.undo &&
     undoableOperation?.operationId === noticeState.undo.operationId
-      ? noticeState.text + noticeState.undo.undoHint
+      ? messages.common.sentences([noticeState.text, noticeState.undo.undoHint])
       : (noticeState.text ?? queuedCreationNotice);
   const isFileCreationConfirmed = sync?.isFileCreationConfirmed;
   useEffect(() => {
@@ -4384,6 +4384,7 @@ export function App({
                 }
               } catch {
                 setScanError(messages.app.orphanScanFailed);
+                setError(messages.app.orphanScanFailed);
                 return;
               } finally {
                 setOrphanRefreshPath(null);
@@ -8281,6 +8282,7 @@ export function App({
                     : null
                 }
                 assets={scan?.orphanAssets ?? []}
+                error={scanError}
                 refreshing={scanRefreshing}
                 refreshingPath={orphanRefreshPath}
                 onRefresh={rescanVault}
@@ -8386,7 +8388,6 @@ export function App({
               <StatusPage
                 scan={scan}
                 offline={!online}
-                unavailable={Boolean(scanError)}
                 errorDetails={
                   scanError ? (
                     <>

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { locale } from "../../ui/language";
 import { messages } from "../../ui/messages";
 import { useTouchLongPress } from "../../ui/use-touch-long-press";
 import type { WorkspaceCommand } from "../workspace/command-switcher";
@@ -129,7 +130,7 @@ function canDrop(sourcePath: string | null, directoryPath: string): boolean {
 
 function topLevelPaths(paths: Iterable<string>): string[] {
   const sorted = [...new Set(paths)].sort((left, right) =>
-    left.localeCompare(right, "ja", { numeric: true }),
+    left.localeCompare(right, locale, { numeric: true }),
   );
   return sorted.filter(
     (path) =>
@@ -205,7 +206,7 @@ function entryName(entry: FileTreeEntry): string {
 }
 
 function compareNames(left: FileTreeEntry, right: FileTreeEntry): number {
-  return entryName(left).localeCompare(entryName(right), "ja", {
+  return entryName(left).localeCompare(entryName(right), locale, {
     numeric: true,
     sensitivity: "base",
   });
@@ -414,7 +415,7 @@ export function FileTree({
         .map(({ node }) => node.entry)
         .filter(({ path }) => selectedPaths.has(path))
         .sort((left, right) =>
-          left.path.localeCompare(right.path, "ja", { numeric: true }),
+          left.path.localeCompare(right.path, locale, { numeric: true }),
         ),
     [selectedPaths, visibleNodes],
   );
@@ -738,7 +739,7 @@ export function FileTree({
       .map(({ node }) => node.entry)
       .filter((candidate) => paths.has(candidate.path))
       .sort((left, right) =>
-        left.path.localeCompare(right.path, "ja", { numeric: true }),
+        left.path.localeCompare(right.path, locale, { numeric: true }),
       );
   };
 

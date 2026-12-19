@@ -433,13 +433,19 @@ export function VaultSearch({
                               :{" "}
                             </span>
                           ) : null}
-                          <code>
-                            {candidate.before.slice(0, 120) ||
-                              messages.search.emptyText}{" "}
-                            →{" "}
-                            {candidate.after.slice(0, 120) ||
-                              messages.search.deletion}
-                          </code>
+                          <span>
+                            {candidate.before ? (
+                              <code>{candidate.before.slice(0, 120)}</code>
+                            ) : (
+                              <em>{messages.search.emptyText}</em>
+                            )}
+                            {" → "}
+                            {candidate.after ? (
+                              <code>{candidate.after.slice(0, 120)}</code>
+                            ) : (
+                              <em>{messages.search.deletion}</em>
+                            )}
+                          </span>
                         </label>
                       </li>
                     );
@@ -526,11 +532,14 @@ export function VaultSearch({
             >
               <strong>{match.path}</strong>
               {match.local ? (
-                <span>
-                  {match.local === "conflict"
-                    ? messages.search.localConflict
-                    : messages.search.unsyncedContent}
-                </span>
+                <>
+                  {" · "}
+                  <span>
+                    {match.local === "conflict"
+                      ? messages.search.localConflict
+                      : messages.search.unsyncedContent}
+                  </span>
+                </>
               ) : null}
               <p>
                 {match.snippet.slice(0, match.highlightStart)}

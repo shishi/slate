@@ -50,6 +50,7 @@ export const en: Messages = {
     closeLabel: (label) => `Close ${label}`,
     list,
     parenthesized: (text) => ` (${text})`,
+    sentences: (sentences) => sentences.join(" "),
   },
   shortcuts: {
     title: "Shortcut list",
@@ -233,7 +234,6 @@ export const en: Messages = {
     moveItems: (total) => `Move ${count(total, "item")}`,
     confirmTrashItems: (total) =>
       `Confirm moving ${count(total, "item")} to the trash`,
-    downloadItems: (total) => `Download ${count(total, "item")}`,
     rejectedTrash: (paths, conflict) =>
       `The move to the trash was stopped because the server no longer matches the versions you confirmed: ${list(paths)}. ${
         conflict
@@ -447,7 +447,7 @@ export const en: Messages = {
     operationPartiallyCompleted:
       "Some changes are complete. Check the sync details and the list.",
     operationRefreshPending:
-      "The server completed the operation. Slate is loading the latest view. You can keep working.",
+      "The server completed the operation. The latest view appears automatically. You can keep working.",
     operationUnconfirmed:
       "Slate could not confirm the result of the operation. The request is kept on this device. Retry sending it from the sync details to check.",
     scanUnconfirmed:
@@ -546,7 +546,6 @@ export const en: Messages = {
     scrollSync: "Sync scrolling",
     scrollSyncHelp:
       "Sync scrolling between the editor and preview in split view",
-    mobileEditing: "Mobile editing",
     ownershipHandingOver: "Saving and handing over editing.",
     ownershipRefreshing: "Retrieving the latest edits.",
     ownershipOtherTab:
@@ -603,8 +602,7 @@ export const en: Messages = {
     discard: "Discard",
     loadingTree: "Loading the file list",
     capacityError: "Storage error",
-    staleRecovery:
-      "Edits from before the move are kept for recovery. Reopen the file.",
+    staleRecovery: "Recover edits",
     draftError: "Draft save error",
     draftSaving: "Saving draft",
     saveStatus: "Save status of the current document",
@@ -620,13 +618,12 @@ export const en: Messages = {
     saveFailureHelp:
       "Copy the text to keep it safe. Check the connection and the free space on this device, then retry saving.",
     staleRecoveryHelp:
-      "Reopen the file, then choose where to recover the edits that were kept.",
+      "Edits from before the move are kept. Reopen the file, then choose where to recover them.",
     saveConflictHelp:
       "Open conflict resolution, check the versions that were kept, and choose which one to use.",
     retrySave: "Retry saving and syncing",
     localPending: "Pending locally",
     offline: "Offline",
-    command: "Command",
     loadingFile: "Loading the file",
     editHere: "Edit in this tab",
     ownershipUnsupported:
@@ -648,8 +645,6 @@ export const en: Messages = {
       "Diagnostics need a connection to the server to update. Slate checks again when the connection returns.",
     running: "A scan is running. Items are updated as it goes.",
     idle: "No scan has run yet. Select “Check again” to start one.",
-    unavailable:
-      "The latest diagnostics could not be retrieved. Check the connection, then select “Check again”.",
     previousResults: "These are the results from the last time.",
     noIssues: "No problems were found.",
     refresh: "Check again",
@@ -832,11 +827,11 @@ export const en: Messages = {
     saveTypeUnconfirmed:
       "Slate could not confirm that the vault-wide type was saved. When the connection returns, check the current type and set it again if needed.",
     repairPreviewFailed: (error) =>
-      `The repair preview could not be retrieved: ${error}`,
+      `The repair preview could not be retrieved. Check the connection, then preview again. (Code: ${error})`,
     repaired:
       "The managed timestamps were repaired. You can undo this from the history.",
     repairFailed: (error) =>
-      `The managed timestamps could not be repaired. Start again from the preview: ${error}`,
+      `The managed timestamps could not be repaired. Start again from the preview. (Code: ${error})`,
     finiteNumber: "Enter a finite number.",
     missingManaged: (keys) =>
       `${keys.join(" and ")} ${keys.length === 1 ? "is" : "are"} not set. Slate records the updated time when you edit, and estimates a missing created time when it saves online.`,
@@ -924,7 +919,8 @@ export const en: Messages = {
     missing: "The item was not found in the trash. Refresh the list.",
     changed:
       "The trash has changed since the list was shown. Refresh the list.",
-    failed: (code) => `The operation failed: ${code}`,
+    failed: (code) =>
+      `The operation could not be completed. Check the connection and the server, refresh the list, then try again. (Code: ${code})`,
     count: (total) => count(total, "item"),
     deletedAt: "Deleted",
     refresh: "Refresh",
@@ -961,6 +957,26 @@ export const en: Messages = {
     undo: "Undo last save or restore",
     empty: "No history is kept.",
     contentUnavailable: "Content not kept (cannot be restored)",
+    kinds: {
+      save: "Save",
+      batch_save: "Save several files",
+      restore_revision: "Restore an earlier revision",
+      create_file: "Create file",
+      upload: "Upload",
+      batch_upload: "Upload several files",
+      batch_duplicate: "Duplicate several items",
+      create_directory: "Create folder",
+      move: "Move or rename",
+      batch_move: "Move or rename several items",
+      batch_trash: "Move several items to trash",
+      undo: "Undo an operation",
+      duplicate: "Duplicate",
+      trash: "Move to trash",
+      restore: "Restore from trash",
+      purge: "Delete permanently from trash",
+      external: "Change made outside Slate",
+      discard_conflict: "Discard conflict records",
+    },
     binary: "Binary",
     binaryInfo: (type, size) =>
       `This revision: ${type} / ${size} bytes (cannot be compared as text)`,
@@ -1263,8 +1279,7 @@ export const en: Messages = {
     title: "Full-text search",
     query: "Search terms",
     path: "Search path",
-    pathPlaceholder:
-      "Leave empty for the whole vault. Example: context or context/ruby.md",
+    pathPlaceholder: "Empty: whole vault. E.g. context",
     regex: "Regular expression (RE2)",
     currentFileOnly: "Current file only",
     regexHelp:
@@ -1272,7 +1287,7 @@ export const en: Messages = {
     textHelp:
       "Searches file names, titles, paths, tags, properties, headings, and text. Words separated by spaces must all match. Use quotation marks to search for a phrase. Shows up to 100 results.",
     filtersHelp:
-      "Filters: ext:md, tags:work, property:status=done. Put values with spaces in quotation marks. Set the location with the search path. A folder includes everything under it, and a trailing / is ignored.",
+      "Filters: ext:md, tags:work, property:status=done. Put values with spaces in quotation marks. Set the location with the search path, such as context or context/ruby.md. A folder includes everything under it, and a trailing / is ignored.",
     currentReplacement: "Replace in the current file",
     vaultReplacement: "Replace in the search range",
     replacement: "Replace with",

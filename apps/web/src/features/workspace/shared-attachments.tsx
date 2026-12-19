@@ -225,8 +225,12 @@ export function SharedAttachments({
         ))}
       </ul>
       <p>
-        {messages.workspace.sharesOpenDocument}
-        {!online ? messages.workspace.sharesOffline : ""}
+        {online
+          ? messages.workspace.sharesOpenDocument
+          : messages.common.sentences([
+              messages.workspace.sharesOpenDocument,
+              messages.workspace.sharesOffline,
+            ])}
       </p>
       <button
         type="button"

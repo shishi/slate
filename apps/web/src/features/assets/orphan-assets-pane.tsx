@@ -10,7 +10,6 @@ function formatSize(size: number): string {
 
 function formatLastSeen(value: string): string {
   return new Intl.DateTimeFormat(locale, {
-    timeZone: "Asia/Tokyo",
     year: "numeric",
     month: "numeric",
     day: "numeric",
@@ -29,6 +28,7 @@ const kindLabel = {
 export function OrphanAssetsPane({
   analysisComplete,
   assets,
+  error,
   refreshing,
   refreshingPath,
   onRefresh,
@@ -37,6 +37,7 @@ export function OrphanAssetsPane({
 }: {
   analysisComplete: boolean | null;
   assets: readonly OrphanAsset[];
+  error: string | null;
   refreshing: boolean;
   refreshingPath: string | null;
   onRefresh: () => void;
@@ -52,6 +53,7 @@ export function OrphanAssetsPane({
         </button>
       </div>
       <p className="pane-description">{messages.orphans.help}</p>
+      {error ? <p role="alert">{error}</p> : null}
       {analysisComplete === null ? (
         <p>{messages.orphans.analyzing}</p>
       ) : !analysisComplete ? (

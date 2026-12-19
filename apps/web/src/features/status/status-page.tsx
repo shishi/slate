@@ -5,7 +5,6 @@ import { messages } from "../../ui/messages";
 export function StatusPage({
   scan,
   offline = false,
-  unavailable = false,
   errorDetails,
   refreshing = false,
   onRefresh,
@@ -13,7 +12,6 @@ export function StatusPage({
 }: {
   scan: ScanStatusResponse | null;
   offline?: boolean;
-  unavailable?: boolean;
   errorDetails?: ReactNode;
   refreshing?: boolean;
   onRefresh?: () => void;
@@ -35,12 +33,16 @@ export function StatusPage({
       ) : null}
       {offline ? (
         <p>
-          {messages.status.offline}{" "}
-          {scan ? messages.status.previousResults : null}
+          {scan
+            ? messages.common.sentences([
+                messages.status.offline,
+                messages.status.previousResults,
+              ])
+            : messages.status.offline}
         </p>
-      ) : unavailable ? (
+      ) : errorDetails ? (
         <div role="alert">
-          {errorDetails ?? messages.status.unavailable}
+          {errorDetails}
           {scan ? <p>{messages.status.previousResults}</p> : null}
         </div>
       ) : null}
@@ -101,7 +103,7 @@ export function StatusPage({
             })}
           </ul>
         </>
-      ) : !unavailable && !offline ? (
+      ) : !errorDetails && !offline ? (
         <p>{messages.status.checking}</p>
       ) : null}
     </section>
