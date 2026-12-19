@@ -259,10 +259,11 @@ describe("server asset directory settings", () => {
     expect(
       await readFile(join(root, "attachments/old/image.png"), "utf8"),
     ).toBe("attachments/old");
-    expect(
-      (await app.request("/api/v1/content?path=attachments/old/image.png"))
-        .status,
-    ).toBe(200);
+    const attachment = await app.request(
+      "/api/v1/content?path=attachments/old/image.png",
+    );
+    await attachment.arrayBuffer();
+    expect(attachment.status).toBe(200);
     await writeFile(note, "references removed\n");
     await scanner.start();
     expect(scanner.state.orphanAnalysisComplete).toBe(true);

@@ -276,22 +276,28 @@ describe("VaultReader", () => {
         const response = await app.request(
           `/api/v1/content?path=${encodeURIComponent(path)}`,
         );
-        expect(response.headers.get("content-type")).toBe(mediaType);
-        if (mediaType === "image/svg+xml") {
-          expect(response.headers.get("content-security-policy")).toBe(
-            "sandbox; default-src 'none'",
-          );
-          const ranged = await app.request(
-            `/api/v1/content?path=${encodeURIComponent(path)}`,
-            { headers: { Range: "bytes=0-0" } },
-          );
-          expect(ranged.status).toBe(206);
-          expect(ranged.headers.get("content-security-policy")).toBe(
-            "sandbox; default-src 'none'",
-          );
-          await ranged.body?.cancel();
+        try {
+          expect(response.headers.get("content-type")).toBe(mediaType);
+          if (mediaType === "image/svg+xml") {
+            expect(response.headers.get("content-security-policy")).toBe(
+              "sandbox; default-src 'none'",
+            );
+            const ranged = await app.request(
+              `/api/v1/content?path=${encodeURIComponent(path)}`,
+              { headers: { Range: "bytes=0-0" } },
+            );
+            try {
+              expect(ranged.status).toBe(206);
+              expect(ranged.headers.get("content-security-policy")).toBe(
+                "sandbox; default-src 'none'",
+              );
+            } finally {
+              await ranged.body?.cancel();
+            }
+          }
+        } finally {
+          await response.body?.cancel();
         }
-        await response.body?.cancel();
       }
     });
   });
@@ -413,16 +419,14 @@ describe("VaultReader", () => {
       expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(
         new Uint8Array([0x00, 0x41]),
       );
-      expect(
-        (await app.request("/api/v1/content?path=image.png")).headers.get(
-          "content-type",
-        ),
-      ).toBe("image/png");
-      expect(
-        (await app.request("/api/v1/content?path=document.pdf")).headers.get(
-          "content-type",
-        ),
-      ).toBe("application/pdf");
+      for (const [path, mediaType] of [
+        ["image.png", "image/png"],
+        ["document.pdf", "application/pdf"],
+      ]) {
+        const response = await app.request(`/api/v1/content?path=${path}`);
+        await response.arrayBuffer();
+        expect(response.headers.get("content-type")).toBe(mediaType);
+      }
     });
   });
 
