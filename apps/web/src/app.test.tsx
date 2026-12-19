@@ -11861,7 +11861,7 @@ describe("App", () => {
                 {
                   sourcePath: "notes/removed.md",
                   kind: "markdown",
-                  lastSeenAt: "2026-08-31T01:00:00.000Z",
+                  lastSeenAt: new Date(2026, 7, 31, 10).toISOString(),
                 },
               ],
             },
@@ -11880,7 +11880,7 @@ describe("App", () => {
                 {
                   sourcePath: "notes/removed.md",
                   kind: "markdown",
-                  lastSeenAt: "2026-08-31T01:00:00.000Z",
+                  lastSeenAt: new Date(2026, 7, 31, 10).toISOString(),
                 },
               ],
             },
