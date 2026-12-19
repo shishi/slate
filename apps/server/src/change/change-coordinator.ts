@@ -859,6 +859,27 @@ function validateTrashId(trashId: string): string {
   return trashId;
 }
 
+/**
+ * Whether a requested revision still describes the folder. Clients build the
+ * content revision from the file list, which leaves out excluded names, so a
+ * change to those alone is not a conflict.
+ */
+function matchesDirectoryRevision(
+  requested: string,
+  snapshot: { revision: string; entries: DirectoryTreeSnapshotEntry[] },
+): boolean {
+  if (requested === snapshot.revision) return true;
+  const listed = snapshot.entries.filter(
+    ([path]) => !path.split("/").some(isExplorerExcludedName),
+  );
+  const content = hashBytes(Buffer.from(serializeDirectoryContent(listed)));
+  return (
+    requested === `${DIRECTORY_CONTENT_REVISION_PREFIX}${content}` ||
+    // A folder that looks empty is sent without the prefix.
+    (listed.length === 0 && requested === content)
+  );
+}
+
 function isStrictDescendant(path: string, ancestor: string): boolean {
   return path.startsWith(`${ancestor}/`);
 }
@@ -4888,12 +4909,10 @@ export class ChangeCoordinator {
         const snapshot = await directoryTreeSnapshot(source, true);
         sourceRevision = snapshot.revision;
         sourceTreeEntries.push(snapshot.entries);
-        const requestRevision = move.baseRevision?.startsWith(
-          DIRECTORY_CONTENT_REVISION_PREFIX,
+        if (
+          move.baseRevision &&
+          !matchesDirectoryRevision(move.baseRevision, snapshot)
         )
-          ? `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`
-          : sourceRevision;
-        if (move.baseRevision && move.baseRevision !== requestRevision)
           throw new ChangeError("revision_conflict");
       } else {
         throw new ChangeError("unsupported_entry_type");
@@ -5000,12 +5019,10 @@ export class ChangeCoordinator {
       try {
         const snapshot = await directoryTreeSnapshot(source, true);
         sourceRevision = snapshot.revision;
-        const requestRevision = input.baseRevision?.startsWith(
-          DIRECTORY_CONTENT_REVISION_PREFIX,
+        if (
+          input.baseRevision &&
+          !matchesDirectoryRevision(input.baseRevision, snapshot)
         )
-          ? `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`
-          : sourceRevision;
-        if (input.baseRevision && input.baseRevision !== requestRevision)
           throw new ChangeError("revision_conflict");
       } catch (error) {
         return toChangeError(error);
@@ -5892,10 +5909,12 @@ export class ChangeCoordinator {
     const sourceStatus = await lstat(source);
     let fileRevision: string | undefined;
     let treeRevision: string | undefined;
-    let requestRevision: string | undefined;
+    let matchesRequest: boolean;
     const sourceFiles: Array<{ path: string; revision: string }> = [];
     if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
       fileRevision = await hashFileOrSymlink(source);
+      matchesRequest =
+        !input.baseRevision || input.baseRevision === fileRevision;
       if (sourceStatus.isFile())
         sourceFiles.push({ path, revision: fileRevision });
     } else if (sourceStatus.isDirectory()) {
@@ -5904,19 +5923,15 @@ export class ChangeCoordinator {
       for (const [relativePath, kind, revision] of snapshot.entries)
         if (kind === "file" && revision)
           sourceFiles.push({ path: `${path}/${relativePath}`, revision });
-      if (input.baseRevision?.startsWith(DIRECTORY_CONTENT_REVISION_PREFIX))
-        requestRevision = `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`;
-    } else if (!sourceStatus.isDirectory()) {
+      matchesRequest =
+        !input.baseRevision ||
+        matchesDirectoryRevision(input.baseRevision, snapshot);
+    } else {
       throw new ChangeError("unsupported_entry_type");
     }
     const sourceRevision = fileRevision ?? treeRevision;
-    if (!sourceRevision) throw new ChangeError("revision_conflict");
-    if (
-      input.baseRevision &&
-      input.baseRevision !== (requestRevision ?? sourceRevision)
-    ) {
+    if (!sourceRevision || !matchesRequest)
       throw new ChangeError("revision_conflict");
-    }
     const trashId = `${operationToken(input.operationId)}-${basename(path)}`;
     const trashRoot = await this.resolveTrashRoot();
     const destination = join(trashRoot, trashId);
@@ -6026,22 +6041,21 @@ export class ChangeCoordinator {
       const source = await this.resolveExistingEntry(item.path);
       const sourceStatus = await lstat(source);
       let sourceRevision: string | undefined;
-      let requestRevision: string | undefined;
-      if (sourceStatus.isFile() || sourceStatus.isSymbolicLink())
+      let matchesRequest = !item.baseRevision;
+      if (sourceStatus.isFile() || sourceStatus.isSymbolicLink()) {
         sourceRevision = await hashFileOrSymlink(source);
-      else if (sourceStatus.isDirectory()) {
+        matchesRequest ||= item.baseRevision === sourceRevision;
+      } else if (sourceStatus.isDirectory()) {
         const snapshot = await directoryTreeSnapshot(source, true);
         sourceRevision = snapshot.revision;
-        if (item.baseRevision?.startsWith(DIRECTORY_CONTENT_REVISION_PREFIX))
-          requestRevision = `${DIRECTORY_CONTENT_REVISION_PREFIX}${createHash("sha256").update(serializeDirectoryContent(snapshot.entries)).digest("hex")}`;
+        if (item.baseRevision)
+          matchesRequest = matchesDirectoryRevision(
+            item.baseRevision,
+            snapshot,
+          );
       }
-      if (
-        !sourceRevision ||
-        (item.baseRevision &&
-          item.baseRevision !== (requestRevision ?? sourceRevision))
-      ) {
+      if (!sourceRevision || !matchesRequest)
         throw new ChangeError("revision_conflict");
-      }
       item.baseRevision = sourceRevision;
     }
     return items;

@@ -141,9 +141,14 @@ for (const [kind, files] of [
     } finally {
       await context.setOffline(false);
     }
+    // The server lists the Vault again only after it has recorded the move.
     await expect
-      .poll(() => names(join(root, `${name}-new`)))
-      .toEqual([...files].sort());
+      .poll(async () => {
+        const response = await page.request.get("/api/v1/tree");
+        return response.ok() ? await response.text() : "";
+      })
+      .toContain(`"trash-folders/${name}-new"`);
+    expect(await names(join(root, `${name}-new`))).toEqual([...files].sort());
     expect(await names(join(root, name))).toBe("ENOENT");
     await expect(page.getByText(/移動の競合/)).toHaveCount(0);
   });
