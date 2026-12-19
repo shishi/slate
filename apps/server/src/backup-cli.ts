@@ -69,17 +69,25 @@ const messages: Record<string, { ja: string; en: string }> = {
   },
 };
 
+function parseOptions() {
+  try {
+    return parseArgs({
+      args: process.argv.slice(3),
+      options: {
+        output: { type: "string" },
+        input: { type: "string" },
+        "vault-root": { type: "string" },
+        "state-root": { type: "string" },
+        "dry-run": { type: "boolean", default: false },
+      },
+    }).values;
+  } catch {
+    throw new Error("usage");
+  }
+}
+
 try {
-  const { values } = parseArgs({
-    args: process.argv.slice(3),
-    options: {
-      output: { type: "string" },
-      input: { type: "string" },
-      "vault-root": { type: "string" },
-      "state-root": { type: "string" },
-      "dry-run": { type: "boolean", default: false },
-    },
-  });
+  const values = parseOptions();
   const command = process.argv[2];
   if (command === "backup" && values.output) {
     await createBackup(loadConfig(), values.output);

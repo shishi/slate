@@ -346,6 +346,10 @@ test("prints backup command errors in the language of the locale", async () => {
       `使い方: ${syntax}`,
     );
     expect((await run({}, missing)).stderr).toBe(`usage: ${syntax}`);
+    const unfinished = [...missing, "--vault-root"];
+    expect((await run({ LANG: "ja_JP.UTF-8" }, unfinished)).stderr).toBe(
+      `使い方: ${syntax}`,
+    );
     const overlapping = ["backup", "--output", join(root, "vault/backup")];
     expect((await run({ LANG: "ja_JP.UTF-8" }, overlapping)).stderr).toBe(
       "Vault、状態ディレクトリー、バックアップは、互いに含まない場所を指定してください。",
