@@ -280,7 +280,7 @@ export type SyncState = {
     batch: boolean;
     alreadyRemoved?: true;
   };
-  rejectedTrash?: { operationId: string; paths: string[] };
+  rejectedTrash?: { operationId: string; paths: string[]; batch: boolean };
   confirmedUploadBatch?: {
     reused?: true;
     operationId: string;
@@ -3146,6 +3146,7 @@ export class SyncEngine {
             paths: (operation.trash?.roots ?? operation.trash?.items)?.map(
               (item) => item.path,
             ) ?? [operation.path],
+            batch: operation.trash?.batch === true,
           },
         });
         return;

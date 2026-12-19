@@ -2077,13 +2077,30 @@ export function App({
   }, [rejectedCopy]);
   const confirmedTrash = sync?.state?.confirmedTrash;
   const rejectedTrash = sync?.state?.rejectedTrash;
+  // Sync can settle a Trash before the request that started it returns.
+  const settledTrash = useRef<{
+    operationId: string;
+    undo: FileUndoTarget;
+  } | null>(null);
   useEffect(() => {
-    if (rejectedTrash)
-      setNotice({
-        text: messages.app.rejectedTrash(rejectedTrash.paths),
-        operationId: rejectedTrash.operationId,
-        undoHint: messages.app.rejectedTrashUndo,
-      });
+    if (!rejectedTrash) return;
+    const { operationId, paths, batch } = rejectedTrash;
+    settledTrash.current = {
+      operationId,
+      undo: {
+        kind: "file",
+        operationId,
+        action: batch ? messages.app.trashBatch : messages.app.trashAction,
+        path: messages.common.list(paths),
+        paths,
+        queued: true,
+      },
+    };
+    setNotice({
+      text: messages.app.rejectedTrash(paths),
+      operationId,
+      undoHint: messages.app.rejectedTrashUndo,
+    });
   }, [rejectedTrash]);
   const trashConflictIds = sync?.state?.conflicts
     .filter((conflict) => conflict.trash)
@@ -2106,24 +2123,24 @@ export function App({
   }, [api, trashConflictIds]);
   useEffect(() => {
     if (!confirmedTrash) return;
-    if (confirmedTrash.alreadyRemoved) {
-      publishUndo(confirmedTrash.operationId, null);
-      setNotice(messages.app.trashAlreadyRemoved);
-      return;
-    }
-    publishUndo(confirmedTrash.operationId, {
-      kind: "file",
-      operationId: confirmedTrash.operationId,
-      action: confirmedTrash.batch
-        ? messages.app.trashBatch
-        : messages.app.trashAction,
-      path: messages.common.list(confirmedTrash.paths),
-      paths: confirmedTrash.paths,
-    });
+    const { operationId, paths, batch, alreadyRemoved } = confirmedTrash;
+    const undo: FileUndoTarget = alreadyRemoved
+      ? null
+      : {
+          kind: "file",
+          operationId,
+          action: batch ? messages.app.trashBatch : messages.app.trashAction,
+          path: messages.common.list(paths),
+          paths,
+        };
+    settledTrash.current = { operationId, undo };
+    publishUndo(operationId, undo);
     setNotice(
-      confirmedTrash.batch
-        ? messages.app.trashedItems(confirmedTrash.paths.length)
-        : messages.app.trashed,
+      alreadyRemoved
+        ? messages.app.trashAlreadyRemoved
+        : batch
+          ? messages.app.trashedItems(paths.length)
+          : messages.app.trashed,
     );
   }, [confirmedTrash, publishUndo]);
   const previouslyPendingFiles = useRef<(string | undefined)[]>([]);
@@ -4397,14 +4414,18 @@ export function App({
                     selectedPath === operation.path ? savedRevision : undefined,
                 }),
               );
-              publishUndo(result.operationId, {
-                kind: "file",
-                operationId: result.operationId,
-                action: messages.app.trashAction,
-                path: result.path,
-                queued: result.queued,
-              });
-              if (result.queued) setNotice(messages.app.trashQueued);
+              if (settledTrash.current?.operationId === result.operationId)
+                publishUndo(result.operationId, settledTrash.current.undo);
+              else {
+                publishUndo(result.operationId, {
+                  kind: "file",
+                  operationId: result.operationId,
+                  action: messages.app.trashAction,
+                  path: result.path,
+                  queued: result.queued,
+                });
+                if (result.queued) setNotice(messages.app.trashQueued);
+              }
               forgetTrashedPaths([operation.path]);
             } finally {
               fileMutationBusyRef.current -= 1;
@@ -4461,20 +4482,24 @@ export function App({
                   })),
                 }),
               );
-              publishUndo(result.operationId, {
-                kind: "file",
-                operationId: result.operationId,
-                action: messages.app.trashBatch,
-                path: messages.common.list(operation.paths),
-                paths: operation.paths,
-                queued: result.queued,
-              });
+              if (settledTrash.current?.operationId === result.operationId)
+                publishUndo(result.operationId, settledTrash.current.undo);
+              else {
+                publishUndo(result.operationId, {
+                  kind: "file",
+                  operationId: result.operationId,
+                  action: messages.app.trashBatch,
+                  path: messages.common.list(operation.paths),
+                  paths: operation.paths,
+                  queued: result.queued,
+                });
+                setNotice(
+                  result.queued
+                    ? messages.app.trashItemsQueued(operation.paths.length)
+                    : messages.app.trashedItems(operation.paths.length),
+                );
+              }
               forgetTrashedPaths(operation.paths);
-              setNotice(
-                result.queued
-                  ? messages.app.trashItemsQueued(operation.paths.length)
-                  : messages.app.trashedItems(operation.paths.length),
-              );
             } finally {
               fileMutationBusyRef.current -= 1;
             }
