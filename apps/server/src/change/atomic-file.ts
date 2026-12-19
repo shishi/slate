@@ -410,7 +410,12 @@ export async function renameNoReplaceAndSync(
     return;
   }
   const sourceParent = await openStableDirectory(dirname(source));
-  const destinationParent = await openStableDirectory(dirname(destination));
+  const destinationParent = await openStableDirectory(
+    dirname(destination),
+  ).catch(async (error) => {
+    await sourceParent.handle?.close().catch(() => {});
+    throw error;
+  });
   try {
     if (!sourceParent.handle || !destinationParent.handle) {
       throw new AtomicPathChangedError();
