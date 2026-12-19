@@ -123,6 +123,7 @@ import {
   type WorkspaceCommand,
 } from "./features/workspace/command-switcher";
 import {
+  claimDocument,
   DocumentOwnership,
   editingProtectionAvailable,
   type OwnershipState,
@@ -152,6 +153,7 @@ import {
 } from "./features/workspace/shared-attachments";
 import { ShortcutHelp } from "./features/workspace/shortcut-help";
 import {
+  type ClickedPoint,
   SourceEditor,
   type SourceNavigation,
 } from "./features/workspace/source-editor";
@@ -386,6 +388,10 @@ type OpenDocument = {
   frontmatterSource?: string;
   path: string;
   sessionId: string;
+  /** Outlives the session while the same document is read again, so the editor keeps its focus and selection. */
+  editorId: string;
+  /** Where the user clicked in the previous document's editor while this one was loading. */
+  clickedPoint?: ClickedPoint;
   value: string;
   revision: string;
   readOnly: boolean;
@@ -748,12 +754,14 @@ function toOpenDocument(
   file: Awaited<ReturnType<BrowserApi["readFile"]>> & {
     baselineValue?: string;
   },
+  editorId: string = operationId(),
 ): OpenDocument {
   const sessionId = operationId();
   if (file.kind === "text" && file.content !== undefined) {
     return {
       path,
       sessionId,
+      editorId,
       value: file.content,
       revision: file.revision,
       readOnly: false,
@@ -769,6 +777,7 @@ function toOpenDocument(
   return {
     path,
     sessionId,
+    editorId,
     value: "",
     revision: file.revision,
     readOnly: true,
@@ -1194,6 +1203,32 @@ export function App({
     setConfirmedLargeTextPath(null);
   }, [document?.path]);
   const ownershipRef = useRef<DocumentOwnership | null>(null);
+  const documentClaimRef = useRef<{
+    path: string;
+    release: () => void;
+  } | null>(null);
+  const releaseDocumentClaim = useCallback(() => {
+    documentClaimRef.current?.release();
+    documentClaimRef.current = null;
+  }, []);
+  useEffect(
+    () => () => {
+      selectionRequestRef.current += 1;
+      releaseDocumentClaim();
+    },
+    [releaseDocumentClaim],
+  );
+  const clickedPointRef = useRef<ClickedPoint | undefined>(undefined);
+  useEffect(() => {
+    const remember = (event: PointerEvent) => {
+      clickedPointRef.current =
+        event.target instanceof Element && event.target.closest(".cm-content")
+          ? { x: event.clientX, y: event.clientY }
+          : undefined;
+    };
+    window.addEventListener("pointerdown", remember, true);
+    return () => window.removeEventListener("pointerdown", remember, true);
+  }, []);
   const protectionAvailable = editingProtectionAvailable();
   const [ownershipState, setOwnershipState] = useState<{
     state: OwnershipState;
@@ -1413,7 +1448,11 @@ export function App({
     )
       return false;
     let adopted = true;
-    let next = { ...refreshed, sessionId: selected.sessionId };
+    let next = {
+      ...refreshed,
+      sessionId: selected.sessionId,
+      editorId: selected.editorId,
+    };
     if (current.revision !== selected.revision) {
       adopted = false;
       next = { ...current, path: refreshed.path };
@@ -2303,7 +2342,10 @@ export function App({
         api.releaseEditingFile?.(current.path);
         throw new Error("document_selection_changed");
       }
-      const next = toOpenDocument(current.path, file);
+      const next = {
+        ...toOpenDocument(current.path, file, current.editorId),
+        addExternalChangesToHistory: false,
+      };
       currentDocumentRef.current = next;
       effectiveSavePathRef.current = current.path;
       setDocument(next);
@@ -2355,18 +2397,26 @@ export function App({
     },
   };
   useLayoutEffect(() => {
+    const claim = documentClaimRef.current;
+    documentClaimRef.current = null;
+    const claimed = claim?.path === document?.path && !document?.readOnly;
+    if (!claimed) claim?.release();
     if (!protectionAvailable || !document?.path || document.readOnly) return;
-    const owner = new DocumentOwnership(document.path, {
-      acquire: () => ownershipCallbacksRef.current.acquire(),
-      snapshot: () => ownershipCallbacksRef.current.snapshot(),
-      follow: (snapshot) => ownershipCallbacksRef.current.follow(snapshot),
-      flush: () => ownershipCallbacksRef.current.flush(),
-      changed: (state, reason) => {
-        if (state === "following" || state === "error")
-          api.releaseEditingFile?.(document.path);
-        setOwnershipState({ state, reason });
+    const owner = new DocumentOwnership(
+      document.path,
+      {
+        acquire: () => ownershipCallbacksRef.current.acquire(),
+        snapshot: () => ownershipCallbacksRef.current.snapshot(),
+        follow: (snapshot) => ownershipCallbacksRef.current.follow(snapshot),
+        flush: () => ownershipCallbacksRef.current.flush(),
+        changed: (state, reason) => {
+          if (state === "following" || state === "error")
+            api.releaseEditingFile?.(document.path);
+          setOwnershipState({ state, reason });
+        },
       },
-    });
+      claimed ? claim?.release : undefined,
+    );
     ownershipRef.current = owner;
     setOwnershipState({ state: owner.state });
     return () => {
@@ -2488,7 +2538,7 @@ export function App({
       } catch {
         return messages.app.operationRefreshFailed;
       }
-      const next = toOpenDocument(result.path, file);
+      const next = toOpenDocument(result.path, file, current.editorId);
       const latest = currentDocumentRef.current;
       if (
         generation !== documentGenerationRef.current ||
@@ -2553,7 +2603,7 @@ export function App({
           const file = await readServerFile(api, current.path);
           if (file.revision !== updated.revision)
             throw new Error("history_current_revision_changed");
-          const next = toOpenDocument(current.path, file);
+          const next = toOpenDocument(current.path, file, current.editorId);
           const latest = currentDocumentRef.current;
           if (latest?.sessionId !== current.sessionId)
             return messages.app.batchEditsRetained(action);
@@ -2746,6 +2796,8 @@ export function App({
       }
       const request = selectionRequestRef.current + 1;
       selectionRequestRef.current = request;
+      releaseDocumentClaim();
+      clickedPointRef.current = undefined;
       if (path === document?.path) {
         setWorkspace((current) => openWorkspacePath(current, path));
         setFileLoading(false);
@@ -2755,6 +2807,19 @@ export function App({
       documentGenerationRef.current = generation;
       setRecoveryBusy({});
       setNotice(null);
+      let claim: typeof documentClaimRef.current = null;
+      let opened = false;
+      const dropClaim = () => {
+        if (!claim) return;
+        if (documentClaimRef.current === claim) releaseDocumentClaim();
+        claim = null;
+        // A newer choice may have opened the same document meanwhile.
+        if (
+          documentClaimRef.current?.path !== path &&
+          currentDocumentRef.current?.path !== path
+        )
+          api.releaseEditingFile?.(path);
+      };
       try {
         if (document) {
           if (autosave.status === "conflict" || autosave.status === "error") {
@@ -2781,13 +2846,38 @@ export function App({
           return false;
         }
         setFileLoading(true);
-        const file = await (api.readCachedFile ?? api.readFile)(path);
-        if (
+        // A document shown before its tab may edit it would ignore the first
+        // keys, so take the lock first and read once under it. Reading again
+        // after showing it would double the wait for a large file.
+        const release = protectionAvailable ? await claimDocument(path) : null;
+        const superseded = () =>
           request !== selectionRequestRef.current ||
-          generation !== documentGenerationRef.current
-        ) {
+          generation !== documentGenerationRef.current;
+        if (superseded()) {
+          release?.();
           return false;
         }
+        claim = release && { path, release };
+        documentClaimRef.current = claim;
+        const readCached = api.readCachedFile ?? api.readFile;
+        let file: Awaited<ReturnType<BrowserApi["readFile"]>>;
+        try {
+          file = await (claim
+            ? (api.readEditingFile ?? readCached)
+            : readCached)(path);
+        } catch (cause) {
+          if (
+            !claim ||
+            !api.readCachedFile ||
+            (cause instanceof Error &&
+              cause.message === "offline_file_unavailable")
+          )
+            throw cause;
+          // Show it read-only; acquiring ownership reports the failure.
+          dropClaim();
+          file = await api.readCachedFile(path);
+        }
+        if (superseded()) return false;
         if (
           attachmentBusyRef.current > 0 &&
           path !== currentDocumentRef.current?.path
@@ -2796,6 +2886,9 @@ export function App({
           return false;
         }
         const nextDocument = toOpenDocument(path, file);
+        opened = true;
+        if (globalThis.document.activeElement?.closest(".cm-content"))
+          nextDocument.clickedPoint = clickedPointRef.current;
         currentDocumentRef.current = nextDocument;
         setDocument(nextDocument);
         setWorkspace((current) => openWorkspacePath(current, path));
@@ -2816,6 +2909,7 @@ export function App({
         }
         return false;
       } finally {
+        if (!opened) dropClaim();
         if (
           request === selectionRequestRef.current &&
           generation === documentGenerationRef.current
@@ -2831,6 +2925,8 @@ export function App({
       document,
       layoutState.htmlViewMode,
       layoutState.markdownViewMode,
+      protectionAvailable,
+      releaseDocumentClaim,
       sync,
     ],
   );
@@ -2923,7 +3019,11 @@ export function App({
     }
     setDocument((current) =>
       current?.path === conflictServer.path
-        ? { ...adopted, sessionId: current.sessionId }
+        ? {
+            ...adopted,
+            sessionId: current.sessionId,
+            editorId: current.editorId,
+          }
         : current,
     );
     setConflictServer(null);
@@ -4655,6 +4755,7 @@ export function App({
     const nextDocument = {
       path: recovered.path,
       sessionId: operationId(),
+      editorId: operationId(),
       value: recovered.content,
       frontmatterSource: recovered.frontmatterSource,
       revision: recovered.revision,
@@ -5563,7 +5664,8 @@ export function App({
     setManualSyncError(null);
     try {
       const saved = await flushDocument();
-      const identity = documentIdentity(currentDocumentRef.current);
+      const selected = currentDocumentRef.current;
+      const identity = documentIdentity(selected);
       const generation = documentGenerationRef.current;
       // The explicit command rereads every file, beyond what size and
       // modification time reveal.
@@ -5581,7 +5683,7 @@ export function App({
           generation === documentGenerationRef.current &&
           isSameDocumentIdentity(currentDocumentRef.current, identity)
         ) {
-          const next = toOpenDocument(identity.path, file);
+          const next = toOpenDocument(identity.path, file, selected?.editorId);
           currentDocumentRef.current = next;
           setDocument(next);
         }
@@ -6255,7 +6357,7 @@ export function App({
               ? (key, kind) => setPropertyConversion({ key, kind })
               : undefined
           }
-          key={`properties:${document.sessionId}`}
+          key={`properties:${document.editorId}`}
           onChange={(value) => updateDocumentValue(value, true)}
           repairBlockedReason={
             historyBlockedReason ??
@@ -6312,10 +6414,11 @@ export function App({
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
-      documentKey={document.sessionId}
+      clickedPoint={document.clickedPoint}
+      documentKey={document.editorId}
       documentPath={document.path}
       initialScrollTop={activeWorkspaceTab?.sourceScrollTop ?? 0}
-      key={document.sessionId}
+      key={document.editorId}
       language={documentLanguage}
       manageTimestamps={documentLanguage === "markdown"}
       frontmatterSource={document.frontmatterSource}

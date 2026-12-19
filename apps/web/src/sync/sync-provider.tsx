@@ -4518,6 +4518,8 @@ export function createOfflineApi(
         if (cached) return cached;
         throw new Error("offline_file_unavailable");
       }
+      // Only text is edited, so only text needs the server's latest version.
+      if (cached && cached.kind !== "text") return cached;
       const reading = (async () => {
         let latest: Awaited<ReturnType<typeof readDurableEditingFile>>;
         try {
@@ -5559,9 +5561,7 @@ export function SyncProvider({
   >(null);
   // A new object starts initialization again. `afterBlocked` marks a retry of a
   // start that another tab blocked.
-  const [readerChange, setReaderChange] = useState<
-    "checking" | "incompatible" | null
-  >(null);
+  const [readerIncompatible, setReaderIncompatible] = useState(false);
   const [initialization, setInitialization] = useState({ afterBlocked: false });
   const [erasureState, setErasureState] = useState<
     "stopping" | "pending" | "erased" | "blocked" | "failed" | null
@@ -6356,10 +6356,11 @@ export function SyncProvider({
       }
       previousController = controller;
       if (controller) {
-        setReaderChange("checking");
+        // The worker only reads device data, so editing goes on during the
+        // check. Freezing it would drop keys and the caret on a first visit.
         void hasCompatibleContentReader(serviceWorker).then((compatible) => {
           if (active && controller === serviceWorker.controller)
-            setReaderChange(compatible ? null : "incompatible");
+            setReaderIncompatible(!compatible);
         });
       }
     };
@@ -6472,12 +6473,12 @@ export function SyncProvider({
       draftStatus,
       staleRecoveries,
       synchronizing,
-      updating: applyingUpdate || readerChange !== null,
+      updating: applyingUpdate || readerIncompatible,
       reloadPage,
     };
   }, [
     reloadPage,
-    readerChange,
+    readerIncompatible,
     services,
     syncState,
     cacheVersion,
@@ -6498,7 +6499,7 @@ export function SyncProvider({
   );
   const applyUpdate = async () => {
     const repairingReader =
-      initializationError === "reader" || readerChange === "incompatible";
+      initializationError === "reader" || readerIncompatible;
     if (updateBusy.current || (!services && !repairingReader)) return;
     cancelUpdate.current();
     let cancelled = false;
@@ -6537,7 +6538,7 @@ export function SyncProvider({
       if (cancelled) return;
       try {
         if (!(await hasCompatibleContentReader(navigator.serviceWorker))) {
-          if (!cancelled) setReaderChange("incompatible");
+          if (!cancelled) setReaderIncompatible(true);
           fail(messages.sync.updateFailed);
           return;
         }
@@ -6654,8 +6655,7 @@ export function SyncProvider({
       </main>
     );
   }
-  const issue =
-    readerChange === "incompatible" ? "reader" : initializationError;
+  const issue = readerIncompatible ? "reader" : initializationError;
   const retryView = issue && (
     <div className="startup-message" role="alert">
       <p>
@@ -6700,7 +6700,7 @@ export function SyncProvider({
         />
       )}
       <div
-        inert={applyingUpdate || readerChange !== null || undefined}
+        inert={applyingUpdate || readerIncompatible || undefined}
         style={{ display: "contents" }}
       >
         {children}
