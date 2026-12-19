@@ -346,10 +346,29 @@ test("prints backup command errors in the language of the locale", async () => {
       `使い方: ${syntax}`,
     );
     expect((await run({}, missing)).stderr).toBe(`usage: ${syntax}`);
-    const unfinished = [...missing, "--vault-root"];
-    expect((await run({ LANG: "ja_JP.UTF-8" }, unfinished)).stderr).toBe(
-      `使い方: ${syntax}`,
-    );
+    for (const [extra, ja, en] of [
+      [
+        "--bogus",
+        "使えない引数です: --bogus",
+        "This argument is not supported: --bogus",
+      ],
+      [
+        "extra",
+        "使えない引数です: extra",
+        "This argument is not supported: extra",
+      ],
+      [
+        "--vault-root",
+        "値の指定が正しくありません: --vault-root",
+        "The value of this option is missing or not valid: --vault-root",
+      ],
+    ] as const) {
+      const wrong = [...missing, extra];
+      expect((await run({ LANG: "ja_JP.UTF-8" }, wrong)).stderr).toBe(
+        `${ja}\n使い方: ${syntax}`,
+      );
+      expect((await run({}, wrong)).stderr).toBe(`${en}\nusage: ${syntax}`);
+    }
     const overlapping = ["backup", "--output", join(root, "vault/backup")];
     expect((await run({ LANG: "ja_JP.UTF-8" }, overlapping)).stderr).toBe(
       "Vault、状態ディレクトリー、バックアップは、互いに含まない場所を指定してください。",

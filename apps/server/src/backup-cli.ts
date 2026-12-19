@@ -5,8 +5,19 @@ import { loadConfig } from "./config";
 
 const syntax =
   "backup --output PATH | restore --input PATH --vault-root PATH --state-root PATH [--dry-run]";
+const unsupported = {
+  ja: "使えない引数です",
+  en: "This argument is not supported",
+};
+const language = pickEnvironmentLanguage(process.env);
 const messages: Record<string, { ja: string; en: string }> = {
   usage: { ja: `使い方: ${syntax}`, en: `usage: ${syntax}` },
+  ERR_PARSE_ARGS_UNKNOWN_OPTION: unsupported,
+  ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL: unsupported,
+  ERR_PARSE_ARGS_INVALID_OPTION_VALUE: {
+    ja: "値の指定が正しくありません",
+    en: "The value of this option is missing or not valid",
+  },
   backup_root_overlap: {
     ja: "Vault、状態ディレクトリー、バックアップは、互いに含まない場所を指定してください。",
     en: "Specify separate locations for the vault, the state directory and the backup. None may contain another.",
@@ -81,7 +92,13 @@ function parseOptions() {
         "dry-run": { type: "boolean", default: false },
       },
     }).values;
-  } catch {
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    const reason = messages[code ?? ""];
+    if (!reason) throw error;
+    // The runtime quotes the argument, with a placeholder for a missing value.
+    const argument = /'(.*?)(?: <value>)?'/.exec(message)?.[1];
+    console.error(`${reason[language]}: ${argument}`);
     throw new Error("usage");
   }
 }
@@ -113,6 +130,6 @@ try {
   } else throw new Error("usage");
 } catch (error) {
   const code = error instanceof Error ? error.message : "backup_failed";
-  console.error(messages[code]?.[pickEnvironmentLanguage(process.env)] ?? code);
+  console.error(messages[code]?.[language] ?? code);
   process.exitCode = 1;
 }
