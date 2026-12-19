@@ -5,8 +5,6 @@ import {
   mkdir,
   mkdtemp,
   open,
-  readdir,
-  readlink,
   rename,
   rm,
   symlink,
@@ -16,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
 import { VaultReader } from "../src/vault/vault-reader";
+import { openDescriptorCount } from "./descriptors";
 
 test("lists symlink entries and reads their own targets without following or downloading them", async () => {
   await withVault(async (root) => {
@@ -69,27 +68,6 @@ async function withVault(run: (root: string) => Promise<void>): Promise<void> {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-}
-
-async function openDescriptorCount(
-  target: string,
-): Promise<number | undefined> {
-  let descriptors: string[];
-  try {
-    descriptors = await readdir("/proc/self/fd");
-  } catch {
-    return undefined;
-  }
-  const targets = await Promise.all(
-    descriptors.map(async (descriptor) => {
-      try {
-        return await readlink(`/proc/self/fd/${descriptor}`);
-      } catch {
-        return undefined;
-      }
-    }),
-  );
-  return targets.filter((openTarget) => openTarget === target).length;
 }
 
 describe("VaultReader", () => {
@@ -507,6 +485,24 @@ describe("VaultReader", () => {
         ).status,
       ).toBe(416);
       expect(await openDescriptorCount(binaryTarget)).toBe(0);
+
+      for (const range of [undefined, "bytes=1-2"]) {
+        const headers = range ? { Range: range } : undefined;
+        const get = await app.request("/api/v1/content?path=large.txt", {
+          headers,
+        });
+        await get.body?.cancel();
+        const head = await app.request("/api/v1/content?path=large.txt", {
+          method: "HEAD",
+          headers,
+        });
+        expect(head.status).toBe(get.status);
+        expect(Object.fromEntries(head.headers)).toEqual(
+          Object.fromEntries(get.headers),
+        );
+        expect(await head.arrayBuffer()).toHaveLength(0);
+        expect(await openDescriptorCount(target)).toBe(0);
+      }
     });
   });
 });
