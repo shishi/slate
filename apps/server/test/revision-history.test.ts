@@ -390,6 +390,7 @@ test("history routes bind content to path, expose unavailable legacy metadata an
     );
     expect(download.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(await download.text()).toContain("<script>alert(1)</script>");
+    if (!html.revision) throw new Error("missing revision");
     const historyFile = join(f.stateRoot, "history", html.revision);
     if ((await openDescriptorCount(historyFile)) !== undefined) {
       const head = await app.request(

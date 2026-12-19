@@ -8,6 +8,7 @@ import {
   ChangeError,
 } from "../change/change-coordinator";
 import { VaultError } from "../domain/errors";
+import { contentResponse } from "./content-response";
 
 const pathQuery = z.object({ path: z.string().min(1) });
 const contentQuery = pathQuery.extend({
@@ -176,15 +177,13 @@ export function registerRevisionRoutes(
     const { path, revision } = context.req.valid("query");
     try {
       const content = await coordinator.openRevisionContent(path, revision);
-      return new Response(content.stream(), {
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(basename(path))}`,
-          "Content-Length": String(content.size),
-          "X-Content-Type-Options": "nosniff",
-          "Content-Security-Policy": "sandbox; default-src 'none'",
-          "Cache-Control": "no-store",
-        },
+      return await contentResponse(context, content, 200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(basename(path))}`,
+        "Content-Length": String(content.size),
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Cache-Control": "no-store",
       });
     } catch (error) {
       return failure(context, error);
