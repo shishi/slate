@@ -126,24 +126,12 @@ By default, the tunnel is limited to 600 requests per minute. Requests and respo
 
 HTTP PUT for attachments does not go through the tunnel, so check it separately from an environment that can reach the issued private URL. [Transfer attachments](mcp-reference.md#transfer-attachments)
 
-## Local package with the operation skill
-
-On web and mobile, ChatGPT receives operating instructions from the MCP server when it connects. To also use the vault operation skill in a local client, have the registered connection ID `plugin_asdk_app_…` ready. The connection ID is different from the Tunnel ID. Generate the package from the repository root.
-
-```sh
-export SLATE_PLUGIN_APP_ID=plugin_asdk_app_your_actual_connection_id
-bun run plugin:build "$SLATE_PLUGIN_APP_ID"
-codex plugin marketplace add ./dist
-```
-
-The sources are `plugins/slate/` and `scripts/build-chatgpt-plugin.ts`. The output is `dist/chatgpt-plugin/` and `dist/.agents/plugins/marketplace.json`. In a supported client, install Slate from `slate-local` and start a new conversation. Check the connection ID in `.app.json`. To update, generate the package again and update the installed copy. Use this package in the local client where you installed it. See the [official package format](https://developers.openai.com/plugins/build/plugins).
-
 ## What you can check locally
 
 To test the Slate side before you register the tunnel, run the following in the repository's devShell.
 
 ```sh
-bun test apps/server/test/mcp.test.ts tests/chatgpt-plugin.test.ts
+bun test apps/server/test/mcp.test.ts
 ```
 
-These tests use a temporary vault to check MCP initialization, reads, writes, conflicts, Host and Origin validation, and the plugin's connection ID. To check access through ChatGPT, use the [web and mobile steps](#check-reading-and-writing-on-web-and-mobile).
+These tests use a temporary vault to check MCP initialization, reads, writes, conflicts, and Host and Origin validation. To check access through ChatGPT, use the [web and mobile steps](#check-reading-and-writing-on-web-and-mobile).

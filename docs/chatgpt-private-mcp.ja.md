@@ -126,24 +126,12 @@ loginctl show-user "$USER" -p Linger
 
 添付の HTTP PUT はトンネルを通らないため、発行された私設 URL に届く実行元で別に確認してください。[添付の転送](mcp-reference.ja.md#添付の転送)
 
-## 操作スキル付きローカルパッケージ
-
-Web とモバイルの ChatGPT は、接続時に MCP サーバーから操作指示を受け取ります。ローカルクライアントで Vault の操作スキルも使う場合は、登録済みの接続 ID `plugin_asdk_app_…` を用意します。接続 ID は Tunnel ID とは別の値です。パッケージはリポジトリールートで生成します。
-
-```sh
-export SLATE_PLUGIN_APP_ID=plugin_asdk_app_実際の接続ID
-bun run plugin:build "$SLATE_PLUGIN_APP_ID"
-codex plugin marketplace add ./dist
-```
-
-生成元は `plugins/slate/` と `scripts/build-chatgpt-plugin.ts` です。出力は `dist/chatgpt-plugin/` と `dist/.agents/plugins/marketplace.json` です。対応クライアントで `slate-local` の Slate をインストールし、新規会話を始めます。`.app.json` の接続 ID を照合します。更新するときは、パッケージを再生成してから、インストール済みのものも更新します。このパッケージはインストールしたローカルクライアントで使います。[公式パッケージ形式](https://developers.openai.com/plugins/build/plugins)を参照してください。
-
 ## ローカルで確認できる範囲
 
 トンネル登録前に Slate 側を検査するには、リポジトリーの devShell で次を実行します。
 
 ```sh
-bun test apps/server/test/mcp.test.ts tests/chatgpt-plugin.test.ts
+bun test apps/server/test/mcp.test.ts
 ```
 
-一時 Vault で MCP の初期化・読み書き・競合・Host／Origin の検査と、プラグインの接続 ID を確かめます。ChatGPT 経由の確認は [Web とモバイルの手順](#web-とモバイルで読み書きを確認する)を使います。
+一時 Vault を使い、MCP の初期化・読み書き・競合の扱いと、Host／Origin の検証を確かめます。ChatGPT 経由の確認は [Web とモバイルの手順](#web-とモバイルで読み書きを確認する)を使います。

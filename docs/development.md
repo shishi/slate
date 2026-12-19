@@ -47,7 +47,7 @@ bun run test
 bun run build
 ```
 
-`test` uses Bun to check the server, shared code, E2E setup, and plugin generation, and runs the web unit tests with Vitest. Only Vitest runs with `JSC_useFTLJIT=false`, which avoids hangs and memory growth with jsdom.
+`test` uses Bun to check the server, shared code, and E2E setup, and runs the web unit tests with Vitest. Only Vitest runs with `JSC_useFTLJIT=false`, which avoids hangs and memory growth with jsdom.
 `build` regenerates the OpenAPI 3.1 document and the Orval client, then builds Main, Run, and Web. When you change the API, update `openapi/openapi.json` and `apps/web/src/api/generated.ts` together.
 
 ### Checks by browser

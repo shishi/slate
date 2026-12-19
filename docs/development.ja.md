@@ -47,7 +47,7 @@ bun run test
 bun run build
 ```
 
-`test` は、サーバー・共有処理・E2E の準備処理・プラグイン生成を Bun で検査します。Web の単体テストは Vitest で実行します。jsdom 使用時の停止とメモリー増大を避けるため、Vitest のみ `JSC_useFTLJIT=false` で実行します。
+`test` は、サーバー・共有処理・E2E の準備処理を Bun で検査します。Web の単体テストは Vitest で実行します。jsdom 使用時の停止とメモリー増大を避けるため、Vitest のみ `JSC_useFTLJIT=false` で実行します。
 `build` は OpenAPI 3.1 文書と Orval クライアントを再生成してから Main、Run、Web をビルドします。API を変更したら `openapi/openapi.json` と `apps/web/src/api/generated.ts` を一緒に更新してください。
 
 ### ブラウザー別の検査

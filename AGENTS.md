@@ -36,7 +36,6 @@ TypeScript と Bun のワークスペースです。サーバーは Hono、画�
 | `openapi/openapi.json`、`apps/web/src/api/generated.ts` | API 定義から生成する OpenAPI 文書とクライアント |
 | `apps/server/test/`、`apps/web/src/**/*.test.*`、`shared/*.test.ts` | サーバー・画面・共有処理のテスト |
 | `e2e/` | Playwright によるブラウザー操作の検証 |
-| `plugins/slate/` | ChatGPT 向けプラグイン |
 
 ## 変更時に守ること
 
