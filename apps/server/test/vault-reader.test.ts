@@ -447,6 +447,20 @@ describe("VaultReader", () => {
     },
   );
 
+  test("closes a small file's descriptor when its stream is cancelled after the source finished reading", async () => {
+    await withVault(async (root) => {
+      const target = join(root, "binary.bin");
+      if ((await openDescriptorCount(target)) === undefined) return;
+      const content = await new VaultReader(root).openContent("binary.bin");
+      const stream = content.stream();
+      await Bun.sleep(50);
+
+      await stream.cancel();
+
+      expect(await openDescriptorCount(target)).toBe(0);
+    });
+  });
+
   test("closes opened content descriptors on cancellation, EOF, and invalid Range", async () => {
     await withVault(async (root) => {
       const target = join(root, "large.txt");
