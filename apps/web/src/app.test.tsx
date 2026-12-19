@@ -8685,6 +8685,138 @@ describe("App", () => {
     expect(screen.getByRole("alert")).not.toHaveTextContent("一括移動");
   });
 
+  describe.each([false, true])("Trash result notice, batch=%s", (batch) => {
+    const queuedText = batch
+      ? "2項目のごみ箱への移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。"
+      : "ごみ箱への移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。";
+    const settledText = {
+      confirmed: batch
+        ? "2項目をごみ箱へ移動しました。"
+        : "ごみ箱へ移動しました。",
+      rejected: `${batch ? "note.md、notes/day.md" : "note.md"} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
+    };
+
+    async function startTrash() {
+      const started = Promise.withResolvers<string>();
+      const answer = Promise.withResolvers<void>();
+      const trash = async (operationId: string) => {
+        started.resolve(operationId);
+        await answer.promise;
+        return {
+          ...operationResult(
+            operationId,
+            batch ? "batch_trash" : "trash",
+            "note.md",
+          ),
+          queued: true,
+        };
+      };
+      const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+        async (request) =>
+          operationResult(request.operationId, "undo", "note.md"),
+      );
+      const api = createApi({
+        trashEntry: ({ operationId }) => trash(operationId),
+        trashEntries: ({ operationId }) => trash(operationId),
+        undoOperation,
+      });
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        state: {
+          status: "synced" as const,
+          persistentStorage: true,
+          pendingCount: 0,
+          conflicts: [],
+        },
+      };
+      const view = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      const note = screen.getByRole("treeitem", { name: "note.md" });
+      if (batch) {
+        fireEvent.click(note, { ctrlKey: true });
+        fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+          ctrlKey: true,
+        });
+      }
+      fireEvent.contextMenu(note);
+      fireEvent.click(
+        screen.getByRole("menuitem", {
+          name: batch ? "選択項目をごみ箱へ移動" : "ごみ箱へ移動",
+        }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: batch ? "2項目をごみ箱へ移動する" : "ごみ箱へ移動する",
+        }),
+      );
+      const operationId = await started.promise;
+      const settle = async (outcome: "confirmed" | "rejected") => {
+        const trash = {
+          operationId,
+          paths: batch ? ["note.md", "notes/day.md"] : ["note.md"],
+          batch,
+        };
+        view.rerender(
+          <App
+            api={api}
+            sync={{
+              ...sync,
+              state: {
+                ...sync.state,
+                ...(outcome === "confirmed"
+                  ? { confirmedTrash: trash }
+                  : { rejectedTrash: trash, pendingTrash: trash }),
+              },
+            }}
+          />,
+        );
+        await settleEffects();
+      };
+      const finish = async () => {
+        await act(async () => answer.resolve());
+        await waitFor(() =>
+          expect(
+            screen.queryByRole("dialog", { name: /ごみ箱/ }),
+          ).not.toBeInTheDocument(),
+        );
+        await settleEffects();
+      };
+      return { operationId, settle, finish, undoOperation };
+    }
+
+    test.each(["confirmed", "rejected"] as const)(
+      "keeps the %s result that sync reported first",
+      async (outcome) => {
+        const { settle, finish, operationId, undoOperation } =
+          await startTrash();
+        await settle(outcome);
+        await finish();
+        expect(screen.getByText(settledText[outcome])).toBeVisible();
+        expect(screen.queryByText(queuedText)).toBeNull();
+        fireEvent.click(
+          screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+        );
+        await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+        expect(undoOperation.mock.calls[0]?.[0].targetOperationId).toBe(
+          operationId,
+        );
+      },
+    );
+
+    test.each(["confirmed", "rejected"] as const)(
+      "replaces the pending notice once sync reports the %s result",
+      async (outcome) => {
+        const { settle, finish } = await startTrash();
+        await finish();
+        expect(screen.getByText(queuedText)).toBeVisible();
+        await settle(outcome);
+        expect(screen.getByText(settledText[outcome])).toBeVisible();
+        expect(screen.queryByText(queuedText)).toBeNull();
+      },
+    );
+  });
+
   test("leaves failed batch Trash compensation to the server", async () => {
     const trashEntry = vi.fn(createApi().trashEntry);
     const restoreTrash = vi.fn(createApi().restoreTrash);
