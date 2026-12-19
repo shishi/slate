@@ -39,7 +39,7 @@ async function readDeviceSnapshot(path, signal, identify) {
   let bytes;
   let normalizedText = false;
   let cachedBlob;
-  let replacesOpfs = false;
+  let skipsOpfs = false;
   let sharedVault = false;
   let legacyVaultPending = false;
   try {
@@ -122,7 +122,15 @@ async function readDeviceSnapshot(path, signal, identify) {
       const file = await idbResult(
         transaction.objectStore("localFiles").get(path),
       );
-      replacesOpfs = file?.replacesOpfs === true;
+      skipsOpfs = Boolean(
+        file &&
+          (file.replacesOpfs ||
+            (
+              await idbResult(
+                transaction.objectStore("settings").get("fileStorage"),
+              )
+            )?.value === "indexeddb"),
+      );
       if (file)
         cachedBlob = (
           await idbResult(
@@ -147,7 +155,7 @@ async function readDeviceSnapshot(path, signal, identify) {
     cachedBlob,
     normalizedText,
     sharedVault,
-    replacesOpfs,
+    skipsOpfs,
     legacyVaultPending,
     localOriginal,
   };
@@ -159,7 +167,7 @@ async function deviceResponse(snapshot, segments, request, signal, download) {
     replica,
     cachedBlob,
     sharedVault,
-    replacesOpfs,
+    skipsOpfs,
     legacyVaultPending,
     localOriginal,
   } = snapshot;
@@ -174,10 +182,7 @@ async function deviceResponse(snapshot, segments, request, signal, download) {
   signal.throwIfAborted();
   if (!bytes) {
     if (download && localOriginal) return null;
-    if (
-      !replacesOpfs &&
-      typeof navigator.storage?.getDirectory === "function"
-    ) {
+    if (!skipsOpfs && typeof navigator.storage?.getDirectory === "function") {
       const file = await readOpfsFile(
         await navigator.storage.getDirectory(),
         segments,
@@ -186,7 +191,7 @@ async function deviceResponse(snapshot, segments, request, signal, download) {
       if (file) bytes = new Uint8Array(await file.arrayBuffer());
     }
     bytes ??= cachedBlob;
-    if (!bytes && !replacesOpfs && (!sharedVault || legacyVaultPending)) {
+    if (!bytes && !skipsOpfs && (!sharedVault || legacyVaultPending)) {
       const fallback = await existingDatabase("slate-local-vault");
       if (!fallback) return null;
       try {
@@ -316,7 +321,7 @@ async function readDeviceResponse(path, request, signal, identify) {
         !navigator.locks ||
         snapshot.localOriginal ||
         snapshot.bytes ||
-        snapshot.replacesOpfs
+        snapshot.skipsOpfs
       )
         return deviceResponse(snapshot, segments, request, signal, true);
     }

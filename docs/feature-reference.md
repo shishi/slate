@@ -428,6 +428,8 @@ At startup, Slate first restores the edits on the device. It then downloads from
 
 Slate stores content in OPFS, or in a dedicated IndexedDB database where OPFS is not supported. It uses IndexedDB for drafts, operations, conflicts, and metadata.
 
+Private windows in Safari and Firefox do not allow OPFS, so Slate stores content in IndexedDB there too. When you close a private window, the browser deletes its device data, including edits and uploads that have not reached the server. Wait until syncing finishes before you close it.
+
 For file content kept for uploads, the trash, moves, and conflicts, Slate stores identical bytes only once in IndexedDB. The record of each operation refers to that content. For a move of a symbolic link, the bytes that represent the link target also stay in the move's record. Slate removes file content that no record refers to any longer at the next sync or startup.
 
 On the first startup after an update, Slate migrates the device data saved by the old version to the new format. The editing screen does not open until the migration finishes. While a tab with the old version is open, Slate does not migrate and shows a retry screen. Even if the migration stops partway because of insufficient space or because the browser closes, the device's data is not lost. Migration continues from where it stopped when you choose **Retry** or at the next startup.

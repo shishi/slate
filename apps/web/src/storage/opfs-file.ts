@@ -1,5 +1,13 @@
+let opfsInUse = true;
+
+/** Records for this session whether the device keeps its files in OPFS. */
+export function setOpfsInUse(inUse: boolean): void {
+  opfsInUse = inUse;
+}
+
 export function supportsOpfsWrites(): boolean {
   return (
+    opfsInUse &&
     typeof globalThis.navigator?.storage?.getDirectory === "function" &&
     typeof globalThis.FileSystemFileHandle?.prototype.createWritable ===
       "function"

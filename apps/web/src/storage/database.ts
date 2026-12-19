@@ -347,6 +347,11 @@ export type SettingRecord =
       /** Present while records of an earlier layout may still embed their bytes. */
       key: "embeddedBytesPending" | "localFilesMigrationPending";
       value: true;
+    }
+  | {
+      /** Where this device keeps file contents. Fixed at the first start. */
+      key: "fileStorage";
+      value: "opfs" | "indexeddb";
     };
 
 export type MoveRedirectMapping = {
