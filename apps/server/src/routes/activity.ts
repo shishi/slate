@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
-import { html } from "hono/html";
+import { html, raw } from "hono/html";
 import { z } from "zod";
 import {
+  LANGUAGE_KEY,
   type Language,
   pickRequestLanguage,
 } from "../../../../shared/language";
@@ -272,6 +274,20 @@ const pageText = {
   },
 } as const;
 
+/**
+ * A page opened directly has no way to receive the language chosen in Slate,
+ * which lives only in this origin's localStorage. The script sends the visitor
+ * to the same URL with the stored language, or drops a stale lang parameter
+ * when the setting follows the browser. Without it the page uses the browser's
+ * language, as before.
+ */
+const languageScript = `try{var u=new URL(location.href),s=localStorage.getItem(${JSON.stringify(LANGUAGE_KEY)});if(s==="ja"||s==="en"){if(s!==document.documentElement.lang){u.searchParams.set("lang",s);location.replace(u.href)}}else if(u.searchParams.has("lang")){u.searchParams.delete("lang");location.replace(u.href)}}catch(e){}`;
+const languageScriptHash = createHash("sha256")
+  .update(languageScript)
+  .digest("base64");
+const pageSecurityPolicy =
+  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'";
+
 const activityRoute = createRoute({
   method: "get",
   path: "/api/v1/activity",
@@ -327,11 +343,15 @@ export function registerActivityRoutes(
 ): void {
   app.get("/activity", (context) => {
     context.header("Cache-Control", "no-store");
+    const embedded = context.req.query("embedded") === "1";
     context.header(
       "Content-Security-Policy",
-      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'",
+      embedded
+        ? pageSecurityPolicy
+        : `${pageSecurityPolicy}; script-src 'sha256-${languageScriptHash}'`,
     );
-    // The app passes its own language. A direct visit uses the browser's.
+    // The app passes its own language. A direct visit uses the browser's;
+    // the page script then applies the setting stored in Slate.
     const requested = context.req.query("lang");
     const language =
       requested === "ja" || requested === "en"
@@ -378,7 +398,6 @@ export function registerActivityRoutes(
       )
       .slice(0, 101);
     const entries = records.slice(0, 100);
-    const embedded = query.data.embedded === "1";
     const params = new URLSearchParams();
     if (embedded) params.set("embedded", "1");
     if (requested === language) params.set("lang", language);
@@ -390,6 +409,7 @@ export function registerActivityRoutes(
     const olderUrl = `/activity?${params}`;
     return context.html(html`<!doctype html>
 <html lang="${language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+${embedded ? "" : html`<script>${raw(languageScript)}</script>`}
 <title>${text.title} — Slate</title>
 <style>
 :root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif}body{max-width:70rem;margin:0 auto;padding:1rem}header,nav{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}h1{font-size:1.4rem;margin:0}a{color:light-dark(#174ea6,#a8c7fa)}ol{list-style:none;padding:0}li{border:1px solid light-dark(#ccc,#555);border-radius:.5rem;padding:.75rem;margin:.75rem 0;overflow-wrap:anywhere}h2{font-size:1rem;margin:0 0 .25rem}.summary{display:flex;gap:.75rem;flex-wrap:wrap}time,.client,details{font-size:.875rem}details{margin-top:.5rem}dt{font-weight:600}dd{margin:0 0 .5rem}nav a{padding:.5rem 0}.scope{font-size:.875rem}

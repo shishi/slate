@@ -48,6 +48,8 @@ for (const failure of [false, true])
         legacy.close(false);
       }
       if (failure) {
+        const locale = process.env.LC_ALL;
+        process.env.LC_ALL = "en_US.UTF-8";
         await expect(
           openRuntimeLedger(vaultRoot, stateRoot)
             .then((value) => {
@@ -57,12 +59,16 @@ for (const failure of [false, true])
               recoveryCommand = error.message
                 .split("\n")
                 .find((line: string) =>
-                  line.startsWith("既存データを上書きしない復元: "),
+                  line.startsWith(
+                    "Restore without overwriting existing data: ",
+                  ),
                 )
-                ?.replace("既存データを上書きしない復元: ", "");
+                ?.replace("Restore without overwriting existing data: ", "");
               throw error;
             }),
         ).rejects.toThrow("migration_failed");
+        if (locale === undefined) delete process.env.LC_ALL;
+        else process.env.LC_ALL = locale;
       } else {
         ledger = await openRuntimeLedger(vaultRoot, stateRoot);
         expect(ledger.getAssetDirectory()).toBe("media");
@@ -157,3 +163,50 @@ for (const failure of [false, true])
       await rm(root, { recursive: true, force: true });
     }
   });
+
+test("explains a failed migration in the language of the locale", async () => {
+  const saved = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG };
+  const messageFor = async (locale: string) => {
+    const root = await mkdtemp(join(tmpdir(), "slate-migration-language-"));
+    try {
+      await mkdir(join(root, "vault"));
+      await mkdir(join(root, "state"));
+      const legacy = new Database(join(root, "state/ledger.sqlite"), {
+        create: true,
+      });
+      try {
+        legacy.exec(LEDGER_SCHEMA.replace("  request_fingerprint TEXT,", ""));
+        legacy.exec(
+          "CREATE TRIGGER fail_migration BEFORE INSERT ON asset_settings BEGIN SELECT RAISE(ABORT, 'migration_fixture_failure'); END; DROP INDEX revisions_path_id;",
+        );
+      } finally {
+        legacy.close(false);
+      }
+      process.env.LC_ALL = locale;
+      return await openRuntimeLedger(
+        join(root, "vault"),
+        join(root, "state"),
+      ).then(
+        () => "",
+        (error: Error) => error.message,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  };
+  try {
+    const japanese = await messageFor("ja_JP.UTF-8");
+    const english = await messageFor("en_US.UTF-8");
+    expect(japanese).toContain("migration_failed");
+    expect(japanese).toContain("移行前バックアップ: ");
+    expect(japanese).toContain("既存データを上書きしない復元: ");
+    expect(english).toContain("migration_failed");
+    expect(english).toContain("Backup before the migration: ");
+    expect(english).toContain("Restore without overwriting existing data: ");
+    expect(english).not.toMatch(/[\u3040-\u30ff\u3400-\u9fff]/);
+  } finally {
+    for (const [key, value] of Object.entries(saved))
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+  }
+});

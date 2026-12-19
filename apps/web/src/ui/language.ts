@@ -1,12 +1,10 @@
-import { type Language, pickLanguage } from "../../../../shared/language";
+import {
+  LANGUAGE_KEY,
+  type Language,
+  pickLanguage,
+} from "../../../../shared/language";
 
 export type LanguageSetting = "browser" | Language;
-
-/**
- * Kept apart from the layout state. Every open tab writes the whole layout
- * state, so a tab that still uses the old language would undo the change.
- */
-export const LANGUAGE_KEY = "slate.language.v1";
 
 export function loadLanguageSetting(): LanguageSetting {
   try {

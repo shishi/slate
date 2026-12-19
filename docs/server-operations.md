@@ -224,6 +224,8 @@ bun run restore --input /backups/slate-copy --vault-root /data/restored-vault --
 
 The dry run does not create the destinations. The actual restore does not overwrite existing data either. After it succeeds, change the startup settings to the restored locations. Slate does not apply the settings in the manifest automatically. Start Slate from the restored locations and check the file contents, history, trash, and shared settings. Inside a container, pass the same arguments to `bun /app/apps/server/dist/backup-cli.js backup` or `restore`.
 
+The messages of `backup` and `restore` are in Japanese or English. The language comes from the first non-empty value of `LC_ALL`, `LC_MESSAGES`, and `LANG`, such as `ja_JP.UTF-8`. Any other value, including `C` and `POSIX`, or no value at all, gives English. The JSON output, the exit codes, and the error codes do not change. The migration failure message in the next section follows the same rule.
+
 If the restore is interrupted, you can run the same restore command again. The server refuses to start until both the vault and the state folder are in place. If an incomplete destination was changed externally, the restore stops without overwriting it.
 
 ### Backup before a database format update

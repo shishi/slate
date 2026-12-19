@@ -122,7 +122,7 @@ CI と同じ環境で個別のコマンドを実行するには `nix develop .#c
 
 ## 日本語と英語の画面の文言
 
-`apps/web/src/ui/ja.ts` が画面の文言のキーを定義し、`en.ts` にも同じキーが必要です。不足していると型検査が失敗します。コードでは `messages.ts` の `messages` から文言を読み、日時と数値の書式には `language.ts` の `locale` を使います。アクティビティの画面の文言は、両言語とも `apps/server/src/routes/activity.ts` にあります。
+`apps/web/src/ui/ja.ts` が画面の文言のキーを定義し、`en.ts` にも同じキーが必要です。不足していると型検査が失敗します。コードでは `messages.ts` の `messages` から文言を読み、日時と数値の書式には `language.ts` の `locale` を使います。アクティビティの画面の文言は、両言語とも `apps/server/src/routes/activity.ts` にあります。直接開いたページは、`shared/language.ts` の `LANGUAGE_KEY` に保存された言語を、CSP がハッシュで許可したスクリプトで読みます。サーバーのコマンド（`backup-cli.ts` と移行失敗のメッセージ）は、同じファイルの `pickEnvironmentLanguage` でロケール環境変数から言語を選びます。どのメッセージにも両言語の文言が必要です。
 
 単体テストとブラウザーのテストは日本語で実行します。英語の画面を試すテストでは、`e2e/language.spec.ts` のようにブラウザーの言語を指定します。
 

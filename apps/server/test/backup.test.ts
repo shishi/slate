@@ -292,3 +292,57 @@ test("rejects damaged backup bytes before dry-run or restore can change destinat
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("prints backup command errors in the language of the locale", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-language-"));
+  try {
+    await mkdir(join(root, "vault"));
+    await mkdir(join(root, "state"));
+    await mkdir(join(root, "existing"));
+    const run = async (env: Record<string, string>) => {
+      const command = Bun.spawn(
+        [
+          "bun",
+          join(import.meta.dir, "../src/backup-cli.ts"),
+          "backup",
+          "--output",
+          join(root, "existing"),
+        ],
+        {
+          env: {
+            PATH: process.env.PATH ?? "",
+            SLATE_VAULT_ROOT: join(root, "vault"),
+            SLATE_STATE_ROOT: join(root, "state"),
+            ...env,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const exitCode = await command.exited;
+      return {
+        exitCode,
+        stdout: await new Response(command.stdout).text(),
+        stderr: (await new Response(command.stderr).text()).trim(),
+      };
+    };
+    const japanese = await run({ LANG: "ja_JP.UTF-8" });
+    const english = await run({ LANG: "en_US.UTF-8" });
+    const unset = await run({});
+    const overridden = await run({ LANG: "ja_JP.UTF-8", LC_ALL: "C" });
+    expect(japanese.stderr).toBe(
+      "バックアップ先は未作成のディレクトリーを指定してください。",
+    );
+    expect(english.stderr).toBe(
+      "Specify a backup destination that does not exist yet.",
+    );
+    expect(unset.stderr).toBe(english.stderr);
+    expect(overridden.stderr).toBe(english.stderr);
+    for (const result of [japanese, english, unset, overridden]) {
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

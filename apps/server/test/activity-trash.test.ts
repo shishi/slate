@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LANGUAGE_KEY } from "../../../shared/language";
 import { createApp } from "../src/app";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { Ledger } from "../src/storage/ledger";
@@ -257,7 +258,8 @@ test("renders real empty state, escaped audit values and cursor pages without sc
   expect(latest).toContain("file-100.md");
   expect(latest).not.toContain("file-0.md");
   expect(latest).toContain("&lt;script&gt;");
-  expect(latest).not.toContain("<script>");
+  // Only the page's own language script may exist; the audit value is text.
+  expect(latest.match(/<script>/g)).toHaveLength(1);
   expect(latest).not.toContain('http-equiv="refresh"');
   const embedded = await (
     await app.request("/activity?embedded=1&lang=ja")
@@ -366,4 +368,63 @@ test("shows the activity page in the requested or the browser's language", async
   expect(chosen).toContain('href="/activity?embedded=1&amp;lang=en"');
 
   expect(await open("/activity?lang=xx", "ja")).toContain('<html lang="ja">');
+});
+
+test("redirects a standalone activity page to the stored language with a script the CSP allows", async () => {
+  const open = async (path: string) => app.request(path);
+  const standalone = await open("/activity");
+  const page = await standalone.text();
+  const script = /<script>([\s\S]*?)<\/script>/.exec(page)?.[1];
+  expect(script).toBeDefined();
+  const digest = new Bun.CryptoHasher("sha256")
+    .update(script ?? "")
+    .digest("base64");
+  const policy = standalone.headers.get("Content-Security-Policy") ?? "";
+  expect(policy).toContain(`script-src 'sha256-${digest}'`);
+  expect(policy).not.toMatch(/script-src[^;]*unsafe-inline/);
+  // The script must run before the body so the page does not flash.
+  expect(page.indexOf("<script>")).toBeLessThan(page.indexOf("<body"));
+
+  const embedded = await open("/activity?embedded=1&lang=en");
+  expect(await embedded.text()).not.toContain("<script");
+  expect(embedded.headers.get("Content-Security-Policy")).not.toContain(
+    "script-src",
+  );
+
+  // Run the page's script against a stand-in for the browser.
+  const run = (stored: string | "throws" | null, lang: string, url: string) => {
+    const replaced: string[] = [];
+    const location = {
+      href: url,
+      replace: (value: string | URL) => replaced.push(String(value)),
+    };
+    const storage = {
+      getItem: (key: string) => {
+        if (key !== LANGUAGE_KEY) throw new Error("unexpected key");
+        if (stored === "throws") throw new Error("blocked");
+        return stored;
+      },
+    };
+    new Function("location", "localStorage", "document", script ?? "")(
+      location,
+      storage,
+      { documentElement: { lang } },
+    );
+    return replaced;
+  };
+  const base = "http://slate.test/activity";
+  expect(run("en", "ja", `${base}?source=mcp`)).toEqual([
+    `${base}?source=mcp&lang=en`,
+  ]);
+  expect(run("ja", "en", `${base}?lang=en&kind=save#top`)).toEqual([
+    `${base}?lang=ja&kind=save#top`,
+  ]);
+  expect(run("ja", "ja", `${base}?lang=ja`)).toEqual([]);
+  expect(run("ja", "ja", base)).toEqual([]);
+  expect(run(null, "ja", `${base}?lang=ja&source=web`)).toEqual([
+    `${base}?source=web`,
+  ]);
+  expect(run("fr", "en", `${base}?lang=en`)).toEqual([`${base}`]);
+  expect(run(null, "en", base)).toEqual([]);
+  expect(run("throws", "en", `${base}?lang=en`)).toEqual([]);
 });

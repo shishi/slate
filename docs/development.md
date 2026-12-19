@@ -122,7 +122,7 @@ Check that commands act on the selection made before the palette opened and that
 
 ## Interface text in English and Japanese
 
-`apps/web/src/ui/ja.ts` defines the keys for the interface text, and `en.ts` needs the same keys. The type check fails if one is missing. In the code, read the text from `messages` in `messages.ts`, and use `locale` in `language.ts` to format dates and numbers. The activity page has its own text for both languages in `apps/server/src/routes/activity.ts`.
+`apps/web/src/ui/ja.ts` defines the keys for the interface text, and `en.ts` needs the same keys. The type check fails if one is missing. In the code, read the text from `messages` in `messages.ts`, and use `locale` in `language.ts` to format dates and numbers. The activity page has its own text for both languages in `apps/server/src/routes/activity.ts`. A page opened directly reads the language stored by `LANGUAGE_KEY` (`shared/language.ts`) in a script that the page's CSP allows by hash. The server commands (`backup-cli.ts` and the migration failure message) choose the language from the locale environment with `pickEnvironmentLanguage` in the same file, and every message needs both texts.
 
 The unit tests and the browser tests run in Japanese. To test the English interface, set the browser language as in `e2e/language.spec.ts`.
 
