@@ -1802,7 +1802,7 @@ describe("recoverPendingChanges", () => {
 
       expect(report.conflicts).toEqual(["missing-save"]);
       // Operations recorded in the same millisecond are listed by ID.
-      expect(report.retried.toSorted()).toEqual([
+      expect([...report.retried].sort()).toEqual([
         "missing-create",
         "missing-duplicate",
         "missing-upload",
