@@ -353,9 +353,9 @@ test("prints backup command errors in the language of the locale", async () => {
         "This argument is not supported: --bogus",
       ],
       [
-        "extra",
-        "使えない引数です: extra",
-        "This argument is not supported: extra",
+        "/tmp/O'Brien's\nnotes",
+        "使えない引数です: /tmp/O'Brien's\nnotes",
+        "This argument is not supported: /tmp/O'Brien's\nnotes",
       ],
       [
         "--vault-root",

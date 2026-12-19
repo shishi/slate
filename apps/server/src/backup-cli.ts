@@ -96,8 +96,11 @@ function parseOptions() {
     const { code, message } = error as NodeJS.ErrnoException;
     const reason = messages[code ?? ""];
     if (!reason) throw error;
-    // The runtime quotes the argument, with a placeholder for a missing value.
-    const argument = /'(.*?)(?: <value>)?'/.exec(message)?.[1];
+    // A rejected argument can itself contain quotes, so take all of it.
+    const argument =
+      code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE"
+        ? /--[\w-]+/.exec(message)?.[0]
+        : message.slice(message.indexOf("'") + 1, message.lastIndexOf("'"));
     console.error(`${reason[language]}: ${argument}`);
     throw new Error("usage");
   }
