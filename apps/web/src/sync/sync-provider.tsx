@@ -2950,6 +2950,7 @@ export function createOfflineApi(
         revision: replica.revision,
         size: replica.size,
         mediaType: replica.mediaType ?? "application/octet-stream",
+        updatedAt: replica.updatedAt,
       };
     const value = decoder.decode(content);
     return {

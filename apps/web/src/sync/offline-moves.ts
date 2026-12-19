@@ -1066,6 +1066,7 @@ export class OfflineMoves {
         revision: replica.revision,
         linkTarget: replica.linkTarget ?? "",
         size: replica.size,
+        updatedAt: replica.updatedAt,
       };
     if (replica.kind === "binary" || replica.kind === "other")
       return {
@@ -1073,6 +1074,7 @@ export class OfflineMoves {
         revision: replica.revision,
         size: replica.size,
         mediaType: replica.mediaType ?? "application/octet-stream",
+        updatedAt: replica.updatedAt,
       };
     const content = original?.content
       ? await entryBytes(this.database, original.content)
