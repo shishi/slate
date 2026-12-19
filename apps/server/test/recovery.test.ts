@@ -6,6 +6,7 @@ import {
   open,
   readdir,
   readlink,
+  rename,
   rm,
   stat,
   symlink,
@@ -1800,10 +1801,11 @@ describe("recoverPendingChanges", () => {
       const report = await recoverPendingChanges(coordinator);
 
       expect(report.conflicts).toEqual(["missing-save"]);
-      expect(report.retried).toEqual([
+      // Operations recorded in the same millisecond are listed by ID.
+      expect([...report.retried].sort()).toEqual([
         "missing-create",
-        "missing-upload",
         "missing-duplicate",
+        "missing-upload",
       ]);
       expect(await Bun.file(join(vaultRoot, "missing-save.md")).exists()).toBe(
         false,
@@ -4244,8 +4246,11 @@ describe("recoverPendingChanges", () => {
     const tombstonePath = join(vaultRoot, tombstoneName);
     await writeFile(tombstonePath, content);
     const identity = await stat(tombstonePath);
-    await rm(tombstonePath);
-    await writeFile(tombstonePath, "external replacement\n");
+    // Create the replacement before the original goes away. Some file systems
+    // give a new file the inode number of a file that was just deleted.
+    const replacement = join(root, "replacement.md");
+    await writeFile(replacement, "external replacement\n");
+    await rename(replacement, tombstonePath);
     await writeFile(join(trashRoot, "copied.md"), content);
     const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
     const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
@@ -4637,8 +4642,10 @@ describe("recoverPendingChanges", () => {
     await mkdir(trashRoot, { recursive: true });
     await writeFile(removed, "explicitly removed\n");
     const identity = await stat(removed);
-    await rm(removed);
+    // Create the replacement first. Some file systems give a new file the inode
+    // number of a file that was just deleted.
     await writeFile(join(trashRoot, trashId), "external replacement\n");
+    await rm(removed);
     const ledger = Ledger.open(join(stateRoot, "ledger.sqlite"));
     const coordinator = new ChangeCoordinator({ vaultRoot, stateRoot, ledger });
     try {
