@@ -1,22 +1,22 @@
-# 履歴のバイト列を Vault 外に保存する
+# Store the bytes of history outside the vault
 
-Slate メンテナーが 2026-10-02 に採用しました。
+Adopted by the Slate maintainers on 2026-10-02.
 
-## 決定と理由
+## Decision and rationale
 
-外部エディターもファイルを直接書き換えるため、履歴を復元するには各版の内容を別に保存する必要があります。[実ファイルと SQLite の役割](20260828-000001-use-real-file-vault-with-sqlite-ledger.md)に従い、状態フォルダーの `history/` に SHA-256 を名前とした不変ファイルを置きます。文字コード、BOM、改行、バイナリーをそのまま保持し、同一内容を共有する各操作は SQLite の記録で区別します。
+External editors also rewrite files directly, so restoring history requires the content of each revision to be stored separately. In line with the [roles of real files and SQLite](20260828-000001-use-real-file-vault-with-sqlite-ledger.md), Slate puts immutable files named by their SHA-256 in `history/` in the state folder. It keeps the character encoding, BOM, line endings, and binary content unchanged. SQLite records distinguish operations that share the same content.
 
-履歴用の一時ファイルをディスクに同期してから、既存の履歴を上書きせずに配置します。保存前後の内容がそろってから台帳を更新して本文を置き換えます。起動時には既存ファイルを取り込み、観測した外部変更はストリームで複製します。ハッシュが観測版と一致した内容だけを登録し、取得失敗は報告して定期走査で再試行します。
+Slate syncs a temporary history file to disk and then puts it in place without overwriting existing history. Only after it has the content from both before and after the save does it update the ledger and replace the text. At startup it takes in existing files, and it copies observed external changes as a stream. It registers only content whose hash matches the observed revision. It reports failures and retries them during periodic scans.
 
-履歴 API は指定した Vault 相対パスに記録した版だけを返します。復元と保存の取り消しは新しい操作として記録し、現在版が変わっていれば拒否します。
+The history API returns only revisions recorded for the specified path relative to the vault. Restoring and undoing a save are recorded as new operations, and Slate rejects them if the current revision has changed.
 
-## 他案と影響
+## Alternatives and consequences
 
-Vault へのハードリンクでは外部からの直接書き込みで履歴まで変わります。操作ごとに複製すると同じ内容が重複します。SQLite の BLOB は台帳と一括で確定できますが、大きなバイナリーも同じ DB に入ります。
-履歴は自動削除しないため、状態フォルダーには異なる内容を保持する容量が必要です。バックアップには Vault と状態フォルダーを含めます。初回取り込み前に失われた内容、監視・走査の間に上書きされた版、識別子しかない版は復元できません。
+With hard links to the vault, direct external writes would also change history. Copying for every operation would duplicate identical content. SQLite BLOBs could be committed together with the ledger, but large binary files would end up in the same database.
+Slate does not delete history automatically, so the state folder needs space for every distinct content. Backups must include the vault and the state folder. Slate cannot restore content lost before the first import, revisions overwritten before watching or scanning could capture them, or revisions for which only an identifier exists.
 
-## 検証
+## Verification
 
-保存前後と外部変更のバイト列、再送・再起動後の結果、現在版が変わった場合の復元拒否を実ファイルと台帳で確認します。画面で履歴を比較・復元し、取り消し後に再読み込みして内容を確かめます。
+Use real files and the ledger to check the bytes before and after saves and external changes, results after resending and restarting, and rejection of a restore when the current revision has changed. In the interface, compare and restore history, undo the restore, reload, and check the content.
 
-現在の仕様・手順は[履歴の比較と復元](../feature-reference.md#履歴の比較と復元)を参照してください。
+For current behavior and procedures, see [Comparing and restoring history](../feature-reference.md#comparing-and-restoring-history).

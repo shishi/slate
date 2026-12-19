@@ -1,32 +1,32 @@
-# 共通の旧版を基にテキストの独立した変更を統合する
+# Merge independent text changes using a common earlier revision
 
-Slate メンテナーが 2026-10-03 に採用しました。
+Adopted by the Slate maintainers on 2026-10-03.
 
-## 決定と理由
+## Decision and rationale
 
-複数端末で同じファイルの別々の箇所を編集した場合は、[履歴に残した版](20261002-000006-store-immutable-revision-content-outside-vault.md)を使って両方の変更を保存します。通常のブラウザー保存は要求作成時に `autoMerge: true` を指定します。サーバーは同じパスの共通旧版、要求本文、現在版を比較します。未指定・`false` の要求、明示的な競合解決、基準を識別できない復旧下書きには版の一致が必要です。送信済み要求の引数は変えません。
+When several devices edit different parts of the same file, Slate uses the [revisions kept in history](20261002-000006-store-immutable-revision-content-outside-vault.md) to save both changes. A normal browser save specifies `autoMerge: true` when it creates the request. The server compares the common earlier revision of the same path, the requested text, and the current revision. The revision must match for requests that omit the option or set it to `false`, for explicit conflict resolution, and for recovery drafts whose base cannot be identified. Slate does not change the arguments of a request already sent.
 
-### 統合と競合の境界
+### The boundary between merging and conflict
 
-サーバーとブラウザーは CodeMirror の差分処理を共有します。別々の範囲の変更と、同じ範囲への同じ変更を統合します。異なる変更が重なるとき、同じ位置への挿入が異なるとき、挿入が置換・削除の境界にあるときは両版を残します。詳細探索は `scanLimit: 500` に制限します。独立性を判定できなければ手動解決に進み、本文に競合マーカーを入れません。
+The server and browser share CodeMirror's diff processing. Slate merges changes to separate ranges and identical changes to the same range. It keeps both revisions when different changes overlap, when insertions at the same position differ, or when an insertion falls on the boundary of a replacement or deletion. Detailed search is limited to `scanLimit: 500`. If Slate cannot determine that changes are independent, it asks for manual resolution and does not put conflict markers in the text.
 
-比較前に改行を現在版の形式へそろえます。Markdown の管理日時には現在版の作成日時と要求の編集日時を使い、編集日時の指定がなければサーバー保存時刻を使います。通常属性と本文は比較し、管理日時を安全にそろえられない場合も競合とします。
+Before comparing, Slate converts line endings to the format of the current revision. For managed timestamps in Markdown, it uses the creation date of the current revision and the edit date of the request. If the request has no edit date, it uses the time of the save on the server. It compares ordinary properties and text. If it cannot align the managed timestamps safely, it also treats that as a conflict.
 
-### 保存・再送・追加入力
+### Saving, resending, and further input
 
-要求を識別するのは元の引数です。サーバーは統合結果を台帳に記録し、応答喪失や再起動後の再送にも同じ結果を返します。ファイル置換の基準と保存の取り消し先は、どちらも保存直前のサーバー版です。
+The original arguments identify a request. The server records the merged result in the ledger and returns the same result for requests resent after a lost response or a restart. The base for replacing the file and the state that undoing the save returns to are both the server revision from immediately before the save.
 
-応答待ちの追加入力は、送信本文を共通旧版としてサーバーの統合結果と比較します。統合できればエディターの該当範囲だけを更新し、無関係な箇所の入力 Undo を保ちます。できなければ最新入力を保持して競合にします。
+For input added while waiting for a response, Slate uses the sent text as the common earlier revision and compares the input with the server's merged result. If they can be merged, it updates only the relevant range in the editor and preserves input undo for unrelated parts. If not, it keeps the latest input and reports a conflict.
 
-端末は保留した保存の操作 ID を記録し、完了した ID の版と本文を次の編集の基準にします。基準が未確定のまま続く保存には版の一致を求めます。再読み込み後や手動解決後も保留中の要求を変えず、同期後の Undo を新しい編集として扱います。
+The device records the operation IDs of pending saves and uses the revision and text of completed IDs as the base for the next edit. Saves that continue while the base is still undetermined require a matching revision. Pending requests do not change after a reload or manual resolution, and undo after syncing counts as a new edit.
 
-## 他案と影響
+## Alternatives and consequences
 
-ブラウザーが現在版を取得して統合・再送する案では、再送の前に別の更新が入り得ます。すべて手動解決する案では、別々の箇所を編集しただけでも利用者が調整する必要があります。
-採用した方式でも、共通旧版がない場合や変更の独立性を判定できない場合は手動解決が必要です。バイナリー競合や削除された文書の復元には別の処理を使います。
+If the browser fetched the current revision, merged, and resent, another update could arrive before the resend. If every case were resolved manually, users would have to reconcile changes even when they only edited separate parts.
+Even in the chosen design, manual resolution is required when there is no common earlier revision or when Slate cannot determine that the changes are independent. Binary conflicts and restoring deleted documents use separate processing.
 
-## 検証
+## Verification
 
-独立した変更、重なる変更、管理日時と文字形式、厳密な版照合、再送、再起動、取り消し先を実ファイルと台帳で確認します。二端末で応答待ちに追加入力し、競合時に本文が残ること、入力 Undo が他端末の変更を保つことを確かめます。
+Use real files and the ledger to check independent changes, overlapping changes, managed timestamps and text formats, strict revision checks, resending, restarts, and the state that undo returns to. On two devices, add input while waiting for a response. Check that the text remains after a conflict and that input undo preserves the other device's changes.
 
-現在の仕様・手順は[複数端末のテキスト編集](../feature-reference.md#複数端末のテキスト編集)を参照してください。
+For current behavior and procedures, see [Editing text from multiple devices](../feature-reference.md#editing-text-from-multiple-devices).

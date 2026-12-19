@@ -1,24 +1,24 @@
-# 一括ごみ箱移動の進行と復元をサーバーに記録する
+# Record the progress and restoration of bulk trash moves on the server
 
-Slate メンテナーが 2026-08-31 に採用しました。
+Adopted by the Slate maintainers on 2026-08-31.
 
-## 決定と理由
+## Decision and rationale
 
-複数項目をごみ箱へ移す途中で画面を閉じたりサーバーが停止したりしても、移動済みの項目を特定できるようにします。
+If the user closes the screen or the server stops while several items are moving to the trash, Slate must still be able to tell which items have moved.
 
-一括移動は 1 回のリクエストと操作 ID で受け付けます。サーバーは各パスの版、重複、親子の包含関係を先に調べます。Vault 外の SQLite に親操作、対象の順序、子操作と復元操作の ID、進行段階を記録し、確認済みの版だけを移します。
+A bulk move is accepted as one request with one operation ID. The server first checks the revision of each path, duplicates, and parent-child containment. SQLite, outside the vault, records the parent operation, the order of the targets, the IDs of the child and restore operations, and the stage reached. Slate moves only the confirmed revisions.
 
-途中で失敗したら、完了した子を逆順に復元します。すべて戻れば親を取り消し済みにします。復元先に別の項目があれば上書きせず、親に `batch_trash_partial` を記録します。画面はサーバーの一覧を読み直して残った項目を表示します。
+If a step fails, Slate restores the completed children in reverse order. If all of them are restored, it marks the parent as canceled. If another item exists at a restore destination, Slate does not overwrite it and records `batch_trash_partial` on the parent. The interface reloads the server's list and shows the remaining items.
 
-再起動時は子を先に復旧し、全件が完了していれば親も完了にします。一部だけなら復元を再開します。同じ ID の再送は同じ操作として扱います。オフラインの要求は端末に残し、再接続後に送ります。
+On restart, Slate recovers the children first. If all are complete, it also completes the parent. If only some are complete, it resumes restoration. Resending the same ID counts as the same operation. Offline requests stay on the device and are sent after reconnecting.
 
-## 他案と影響
+## Alternatives and consequences
 
-ブラウザーから項目ごとに移すと、画面を閉じた後に復元できません。独自ストアに取り込めば一括で確定できますが、外部エディターとの直接共用を失います。
-サーバーで親・子・復元の各段階を管理すれば、応答を失っても結果を確認できます。復元先が外部変更と衝突した場合は手動で解決する必要があります。
+If the browser moved items one by one, it could not restore them after the screen closed. Importing everything into a custom store would allow a single commit, but would lose direct sharing with external editors.
+Because the server manages the parent, child, and restore stages, users can check the result even if the response is lost. If a restore destination collides with an external change, the user must resolve it manually.
 
-## 検証
+## Verification
 
-一括移動、同じ ID の再送、子操作間の外部変更、子の完了後・親の確定前の停止を試します。復元先の内容、再起動後の台帳、画面の取り消しと部分完了時の一覧を照合します。
+Try a bulk move, resending the same ID, external changes between child operations, and a shutdown after the children finish but before the parent is committed. Compare the content at the restore destinations and the ledger after a restart. In the interface, check undo and the list shown after partial completion.
 
-現在の仕様・手順は[機能契約と対応範囲](../implementation-status.md)を参照してください。
+For current behavior and procedures, see [Feature scope](../implementation-status.md).

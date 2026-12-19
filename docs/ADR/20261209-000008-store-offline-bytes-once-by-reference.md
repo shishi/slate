@@ -1,51 +1,55 @@
-# 端末内の原データは一度だけ保存し、記録は参照で持つ
+# Store original data on the device once and refer to it from records
 
-Slate メンテナーが 2026-12-09 に採用しました。
+Adopted by the Slate maintainers on 2026-12-09.
 
-## 決定と理由
+## Decision and rationale
 
-[OPFS と IndexedDB の役割](20260828-000003-use-opfs-and-indexeddb-for-offline-state.md)では、未同期操作・競合・移動の記録を IndexedDB に置きます。これまでは、各記録がアップロードやごみ箱の原データを自分の中に持っていました。同じ 129 MiB を claim と保留操作に 2 回書き、保留操作の一覧を読むたびに全バイト列も読み込んでいました。その結果、大きなファイルのオフラインアップロードは約 2 秒かかり、保留中の大きなファイルがあると以後の保存も遅くなっていました。
+Under the [roles of OPFS and IndexedDB](20260828-000003-use-opfs-and-indexeddb-for-offline-state.md), IndexedDB holds the records of unsynced operations, conflicts, and moves. Previously, each record contained the original data for its upload or trash operation. Slate wrote the same 129 MiB twice, to the claim and to the pending operation, and loaded all the bytes each time it read the list of pending operations. As a result, uploading a large file offline took about 2 seconds, and a large pending file slowed down later saves as well.
 
-原データは IndexedDB のストア `fileContents` に、SHA-256 が同じバイト列を一つだけ保存します。claim や保留操作は、ファイルの内容を `{ byteSnapshotId, byteLength }` で参照します。`byteSnapshots` には、これらの操作の送信や復旧に必要な内容の ID を記録します。競合・拒否されたアップロード・オフライン移動とその復旧でも同じ参照を使います。シンボリックリンクの移動記録は、リンク先を表す元のバイト列をメタデータとして保持します。
+The IndexedDB store `fileContents` now holds original data, with only one copy of bytes that share a SHA-256. Claims and pending operations refer to file content with `{ byteSnapshotId, byteLength }`. `byteSnapshots` records the IDs of content needed to send or recover these operations. Conflicts, rejected uploads, and offline moves and their recovery use the same references. The move record of a symbolic link keeps the original bytes that represent the link target as metadata.
 
-- バイト列の行は、最初に参照する記録と同じトランザクションで追加します。途中で失敗したら全体を取り消し、参照のないバイト列を残しません。
-- 参照を別の記録へ移すときは、移動元を消すのと同じトランザクションで書きます。
-- ID には、保存するバイト列の SHA-256 を使います。たとえば、テキストの複製で改行や文字コードを変換する場合は、変換後のバイト列から ID を求めます。フォルダーを移動した後に同じパスに別のファイルを置いても、パスや操作の時刻から内容を推定する必要はありません。
-- 同じバイト列を使う複数の記録は、同じ行を参照します。送信前にファイルを複製してから元の操作を取り消しても、複製先の送信に必要な原データは残ります。
-- ごみ箱への移動は、直前の変更がサーバーで確定した版を対象にします。同じ内容を続けて保存しても、待つべき操作は別です。端末内の書き込みと移動に共通の通し番号を付け、先行操作を特定します。中断した書き込みを初めて端末に反映するときも、この順序に加えます。番号のない旧版の記録では、編集の基準版や移動の依存先が指す操作 ID から順序をたどります。最後の操作を特定できなければ、ごみ箱への移動を保留する前に利用者へ知らせます。
-- 参照する記録がなくなったバイト列は、起動時と同期パスの終わりに消します。claim を消すときは、その claim の参照だけを同じトランザクションで調べて消します。どれも端末内の変更を直列化するロックの中で行います。
-- 送信や Vault への復元に必要なバイト列は、端末の変更ロックを取る前に読みます。別の操作が同じバイト列を使っていれば、取り消した操作の内容もまだ読めます。送信を始める直前と端末に復元する直前にロックを取り、保留中の操作と照合します。起動時はそのパスに残すべき内容を確かめてから復元します。これにより、別のタブで取り消した複製が復活するのを防ぎます。記録が残っているのにバイト列が見つからなければ、その操作を保留のまま残し、保存エラーを表示します。直前の要求にサーバーが応答しなかったときや、起動後にまだ要求していないときは、先にサーバーが応答するかを確かめます。届かない送信のためにバイト列を読まないためです。ダウンロードでは記録とバイト列を同じトランザクションで読みます。テキストの保存は、バイト列を追加しない限り保管場所に触れないため、大きなバイト列の読み取りを待ちません。
-- 操作を再送したときは、操作 ID と内容から同じ操作かを確かめます。別のタブが送信を終えて原データを解放していても、保存済みの受領記録と照合できます。
+- Slate adds the row of bytes in the same transaction as the first record that refers to it. A failure partway cancels the whole transaction and leaves no unreferenced bytes.
+- When a reference moves to another record, Slate writes it in the same transaction that deletes the source.
+- The ID is the SHA-256 of the stored bytes. For example, when duplicating text converts its line endings or character encoding, Slate computes the ID from the converted bytes. Even if another file takes the same path after a folder moves, Slate does not need to infer content from paths or operation times.
+- Records that use the same bytes refer to the same row. If a user duplicates a file before it is sent and then cancels the original operation, the original data needed to send the duplicate remains.
+- A move to the trash targets the revision that the server confirmed for the preceding change. Even when the same content is saved twice in a row, the operations to wait for are different. Slate gives device writes and moves a common sequence number to identify the preceding operation. It also includes an interrupted write in this order when it first applies it to the device. For records from older versions without a number, it follows the order from the base revision of an edit or the operation IDs that a move depends on. If it cannot identify the last operation, it informs the user before holding the move to the trash.
+- At startup and at the end of a sync pass, Slate deletes bytes that no record refers to. When it deletes a claim, it checks and deletes only that claim's references in the same transaction. All of this happens inside the lock that serializes changes on the device.
+- Slate reads the bytes needed for sending or restoring to the vault before it takes the device's change lock. If another operation uses the same bytes, the content of a canceled operation can still be read. Immediately before it starts sending or restores content to the device, Slate takes the lock and checks the pending operations. At startup, it confirms which content should remain at the path before restoring it. This prevents a duplicate canceled in another tab from coming back. If a record remains but its bytes cannot be found, Slate keeps the operation pending and shows a save error. If the server did not respond to the previous request, or if Slate has made no request since startup, it first checks whether the server responds. This avoids reading bytes for a request that cannot be delivered. Downloads read the record and bytes in the same transaction. Saving text does not touch this store unless it adds bytes, so it does not wait for large reads.
+- When an operation is resent, Slate uses the operation ID and content to confirm that it is the same operation. Even if another tab has finished sending and released the original data, Slate can compare the operation with the saved receipt.
 
-データベースは版 9 です。版 8 で保存した原データは同じ ID で読み出せます。版 1〜6 の記録には原データが直接入っており、版 7 の記録は原データを UUID で参照します。旧版のタブからの書き込みを止めてから、版 1〜7 の記録を内容に基づく参照に移します。版の更新時には移行が必要であることを記録し、その後のトランザクションで原データを一つずつ保存します。一つの記録に必要な原データがすべて揃ってから、その記録の参照を書き換えます。
+The database is at version 9. Original data saved by version 8 can be read with the same IDs. Records from versions 1 to 6 contain the original data directly, and records from version 7 refer to it by UUID. Slate first stops writes from tabs with old versions, then moves records from versions 1 to 7 to content-based references. The version upgrade records that migration is needed, and later transactions save the original data one item at a time. Slate rewrites the references in a record only after all the original data it needs is in place.
 
-OPFS を使えない端末では、`localFiles` にファイルのパスと内容の ID を記録します。未送信の操作が確定すると、その操作のために保持した ID を解放します。端末のファイルがその ID を使っていれば、内容は引き続き `fileContents` に残ります。IndexedDB に `Blob` を保存して読み戻せる環境ではバイト列を `Blob` として保存し、それ以外の環境ではバイト配列を保存します。
+On devices where OPFS is unavailable, `localFiles` records the file path and content ID. When an unsent operation is confirmed, Slate releases the ID held for that operation. If a file on the device uses that ID, the content remains in `fileContents`. Where IndexedDB can store a `Blob` and read it back, Slate stores the bytes as a `Blob`. Elsewhere, it stores a byte array.
 
-ブラウザーが OPFS 内のファイル移動に対応する場合、単独の大きなアップロードでは、サーバーへの到達確認と並行して一時ファイルに内容を用意します。端末で操作と原データが確定してから、同じ内容の一時ファイルを決まったパスへ移します。途中で中断した場合に備えて、送信や復旧に必要な原本は IndexedDB に保持します。
+If the browser supports moving files within OPFS, then for a single large upload Slate prepares the content in a temporary file while it checks whether the server is reachable. After the operation and original data are committed on the device, Slate moves the temporary file with the same content to its final path. In case of interruption, IndexedDB keeps the original needed for sending or recovery.
 
-以前の端末が別の IndexedDB に保存したファイルは、新しい保存先への書き込みが確定してから旧版の行を削除します。移行が途中で止まっても、次の起動時に残りのファイルから再開できます。
+For files that a device previously stored in a separate IndexedDB, Slate deletes the old row only after the write to the new location is committed. If migration stops partway, the next start resumes with the remaining files.
 
-移行を小さく分けるのは、Chromium の制限のためです。Chromium は、トランザクションが確定するまで、その中で書いた大きな値をすべてメモリー上の Blob として保持します。ブラウザーの起動処理が終わるまでは、その合計が 500 MiB を超えると Blob を作れません。起動処理は、表示中のタブが読み込みを終えて静かになるか、読み込み後 1 分たつまで終わりません。版を上げるトランザクションの中で 516 MiB を移していたときは、ブラウザーを起動した直後の移行が約 60 秒のあいだ失敗し続けました。一つのバイト列が 500 MiB を超える場合は、分けてもこの制限に当たります。その端末は、起動処理が終わるまで再試行の画面になります。
+Migration is split into small steps because of a Chromium limit. Until a transaction commits, Chromium holds all the large values written in it as Blobs in memory. Until the browser finishes its startup work, it cannot create Blobs once their total exceeds 500 MiB. Startup work does not finish until the visible tab has loaded and become idle, or until 1 minute after loading. When the version upgrade transaction moved 516 MiB, migration right after browser startup kept failing for about 60 seconds. If a single item exceeds 500 MiB, it hits this limit even when the work is split. That device shows the retry screen until startup work finishes.
 
-ブラウザーが対応していれば、移行の各トランザクションはディスクへの書き込みを待って確定します。待たない場合、停電のときに、書き換えた記録だけが残って新しいバイト列が失われることがあります。
+If the browser supports it, each migration transaction waits for the write to reach the disk before it commits. Without this wait, a power failure could leave only the rewritten records and lose the new bytes.
 
-移行が途中で止まっても、書き換え前の記録からは以前の形式で、書き換え済みの記録からは新しい参照で原データを読み出せます。移行が完了するまで通常の編集画面は開きません。次の移行では、同じ内容の行がすでにあればその行を使います。
+If migration stops partway, Slate can still read original data in the old format from records not yet rewritten, and through the new references from rewritten records. The normal editing screen does not open until migration finishes. If a row with the same content already exists, the next migration uses it.
 
-Web Locks を利用できる環境では、端末データの排他ロックを取得したタブが移行します。旧版のタブが開いている間は移行せず、再試行の画面を出します。空き容量が足りなくなった場合も再試行の画面を出します。旧版のタブが原因で出た画面の「再試行」は、排他ロックを最長 1 秒待ちます。ブラウザーは、タブが閉じた少し後にそのタブのロックを手放すためです。ほかの原因で出た画面の「再試行」は待ちません。開いたままのタブがロックを手放すことはないためです。
+Where Web Locks are available, the tab that obtains an exclusive lock on the device data performs the migration. While a tab with an old version is open, Slate does not migrate and shows a retry screen. It also shows a retry screen if free space runs out. When the screen appeared because of an old tab, **再試行** (Retry) waits up to 1 second for the exclusive lock, because the browser releases a tab's locks shortly after the tab closes. When the screen appeared for another reason, **再試行** (Retry) does not wait, because a tab that stays open does not release its lock.
 
-## 他案と影響
+## Alternatives and consequences
 
-原データを OPFS の退避フォルダーに置く案は、書き込みが約 0.2 秒遅いと測定しました。IndexedDB の記録と一緒に確定できないため、所有者のないファイルの掃除と他タブとの競合を防ぐ待ち時間が必要です。退避フォルダーは Vault と同じ OPFS のルートに入ります。各操作の記録に直接 `Blob` を埋め込むと、内容の同一性を別途判定する必要があります。OPFS を使えない WebKit では、129 MiB の配列を IndexedDB に書くと約 1.85 秒かかりました。不変の `Blob` を作る時間は約 0.13 秒で、書き込みは約 0.14 秒で確定しました。同じ IndexedDB でも、保存済みの `Blob` を読み戻して別のストアに保存すると、129 MiB の内容が 258 MiB を占めました。パスと未送信操作が同じ内容 ID を参照する方式なら、再起動後もバイト列を保存し直さずに済みます。内容から ID を求める方式では、端末のファイルを読み、ハッシュを計算する時間がかかります。大きなファイルは読み出しだけでも次の描画を遅らせるため、ファイルの読み出しとハッシュ計算には Web Worker を使います。画面側でバイト列を複写するときは処理を小分けにし、メッセージで次の処理を再開します。非表示タブではブラウザーがタイマーの実行を遅らせるためです。パスと書き込み履歴から以前の参照を再利用する方式では、編集・移動・文字コードの変換が重なるたびに、以前のバイト列が現在も一致するかを判定する必要があります。移行の途中であることを別の版番号で表す案は、版を上げる要求がもう一度必要になり、ほかの接続に止められる機会が増えます。
+Placing original data in an OPFS staging folder was measured to be about 0.2 seconds slower to write. It cannot be committed together with the IndexedDB records, so it would need cleanup of files without an owner and waiting time to prevent races with other tabs. The staging folder would also sit in the same OPFS root as the vault.
 
-古い操作記録は起動時に移行します。新しい操作を古い形式で書き続けると、約 30 か所で二つの記録形式を維持する必要があるためです。版 8 の原データも SHA-256 を ID にしているため、そのバイト列と ID を引き継ぎます。
+Embedding a `Blob` directly in each operation record would require a separate way to determine whether content is identical. In WebKit without OPFS, writing a 129 MiB array to IndexedDB took about 1.85 seconds. Creating an immutable `Blob` took about 0.13 seconds, and the write committed in about 0.14 seconds. Even within the same IndexedDB, reading back a stored `Blob` and saving it to another store made 129 MiB of content occupy 258 MiB. When paths and unsent operations refer to the same content ID, the bytes do not need to be saved again after a restart.
 
-版 9 に移行した端末は、移行途中でも版 8 以前の Slate では開けません。移行中は旧形式と新形式のデータを保持するため、端末に空き容量が必要です。切り戻す前に各端末で必要なファイルを保全する手順は[運用ガイド](../server-operations.md#端末データのバージョン-9-を扱えない版へ切り戻す)にあります。
+Deriving IDs from content takes time to read files on the device and compute hashes. For large files, reading alone delays the next paint, so a Web Worker reads the files and computes the hashes. When the interface copies bytes, it splits the work and uses messages to resume the next part, because browsers delay timers in hidden tabs. Reusing earlier references based on paths and write history would require checking, each time edits, moves, and encoding conversions are combined, whether the earlier bytes still match. Using a separate version number to represent a migration in progress would require another upgrade request and create more opportunities for other connections to block it.
 
-## 検証
+Slate migrates old operation records at startup. If it kept writing new operations in the old format, about 30 places would have to support two record formats. Version 8 also uses SHA-256 as the ID of original data, so Slate carries over those bytes and IDs.
 
-- アップロードの保存中・送信中に停止した後、端末でダウンロードした内容と、再接続後にサーバーへ届く内容を元のファイルと照合します。すべての操作が終わると送信用の ID は解放され、端末のファイルとして必要な内容だけが残ります。
-- 未送信ファイルを複製・移動・ごみ箱へ移します。未編集なら同じ原データを一度だけ保存すること、編集・文字コード変換・リンク更新を伴う場合は実際に操作した内容を保持することを確かめます。
-- 旧版で複数の大きなファイルを保留し、更新の適用中にブラウザーを終了します。再起動して移行が終わったら、すべてのファイルの内容を照合します。旧版タブを閉じて再試行した場合と、容量不足を解消して再試行した場合も同じように照合します。
-- 単独の 129 MiB のオフラインアップロードでは、最初の反応と、保存されて一覧から使えるまでの時間を別々に測ります。複数の大きなファイルが送信を待つ間にも、テキストの明示保存が遅くならないことを確かめます。
+Once a device has migrated to database version 9, even partway, a Slate release that supports only database version 8 or earlier cannot open its data. The device needs free space during migration because it holds data in both formats. [Server operations](../server-operations.md#roll-back-to-a-version-that-cannot-read-device-data-version-9) explains how to preserve the files you need on each device before rolling back.
 
-現在の仕様・手順は[保存・同期と端末内データ](../feature-reference.md#保存同期と端末内データ)と[作業ツリーから起動するサーバーの更新](../server-operations.md#作業ツリーから起動するサーバーの更新)を参照してください。
+## Verification
+
+- Stop the process while an upload is being saved and while it is being sent. Compare the content downloaded on the device, and the content that reaches the server after reconnecting, with the original file. When all operations finish, the IDs held for sending are released, and only the content needed as files on the device remains.
+- Duplicate, move, and trash an unsent file. Check that unedited content is stored only once. With editing, encoding conversion, or link updates, check that Slate keeps the content that was actually used in the operation.
+- Hold several large files in an old version, and quit the browser while the update is being applied. After restarting and finishing migration, compare the content of every file. Do the same after closing a tab with an old version and retrying, and after resolving a lack of space and retrying.
+- For a single 129 MiB offline upload, measure the first response separately from the time until the file is saved and usable from the list. Check that explicitly saving text does not become slower while several large files wait to be sent.
+
+For current behavior and procedures, see [Saving, syncing, and device data](../feature-reference.md#saving-syncing-and-device-data) and [Update a server that runs from a working tree](../server-operations.md#update-a-server-that-runs-from-a-working-tree).

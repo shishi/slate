@@ -41,7 +41,8 @@ TypeScript と Bun のワークスペースです。サーバーは Hono、画�
 - ブラウザーのファイル内容は OPFS、非対応環境では IndexedDB に置きます。下書き・未同期操作・競合状態は IndexedDB に保持します。[端末内保存の ADR](docs/ADR/20260828-000003-use-opfs-and-indexeddb-for-offline-state.md)
 - Main と HTML 実行用の Run は異なるオリジンで動かします。
 - API を変えたらルート定義から OpenAPI 文書と Orval クライアントを再生成し、両方を変更に含めます。[API の ADR](docs/ADR/20260828-000002-use-bun-hono-react-and-openapi.md)
-- 操作名から呼び出す機能は[コマンドパレットの登録方針](docs/development.md#機能とコマンドパレット)に従います。
+- 操作名から呼び出す機能は[コマンドパレットの登録方針](docs/development.md#features-and-the-command-palette)に従います。
+- 文書は英語版（`*.md`）を正とし、変えたら日本語版（`*.ja.md`）も一緒に更新します。ADR は英語だけ、この `AGENTS.md` は日本語だけで書きます。
 
 ## 検証と反映
 
@@ -60,4 +61,4 @@ nix develop -c bun run build
 操作直後の反応と結果が使えるまでの時間を分けて測ります。モバイルではタッチで操作します。
 
 利用者がサービス更新を明示的に除外した場合を除き、検証・コミット後に稼働元へ反映します。
-[作業ツリーから起動するサーバーの更新](docs/server-operations.md#作業ツリーから起動するサーバーの更新)と配備先の手順に従い、サービスを更新して稼働版で変更を確かめます。
+[作業ツリーから起動するサーバーの更新](docs/server-operations.md#update-a-server-that-runs-from-a-working-tree)と配備先の手順に従い、サービスを更新して稼働版で変更を確かめます。

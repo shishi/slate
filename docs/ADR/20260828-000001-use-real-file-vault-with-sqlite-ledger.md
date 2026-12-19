@@ -1,21 +1,21 @@
-# Vault の実ファイルに本文を保存し、SQLite に操作を記録する
+# Store text in real vault files and record operations in SQLite
 
-Slate メンテナーが 2026-08-28 に採用しました。
+Adopted by the Slate maintainers on 2026-08-28.
 
-## 決定と理由
+## Decision and rationale
 
-Slate と外部エディターは同じファイルを直接読み書きします。SQLite とごみ箱は Vault 外の状態フォルダーに置きます。
-ファイルの更新日時だけでは、古い版を基にした編集や完了済みの保存要求を判別できません。Slate は内容のハッシュで版を識別し、操作 ID ごとに進行状況・結果・監査情報を SQLite に記録します。
+Slate and external editors read and write the same files directly. SQLite and the trash live in a state folder outside the vault.
+File modification times alone cannot identify edits based on an old revision or save requests that already finished. Slate identifies revisions by a content hash and records the progress, result, and audit information of each operation ID in SQLite.
 
-保存時は基準版を照合し、同じ要求の再送には記録済みの結果を返します。再起動時は台帳とファイルを照合して未完了の処理を再開します。監視や走査で見つけた外部変更も版として記録します。
+When saving, Slate checks the base revision and returns the recorded result if the same request is resent. On restart, it compares the ledger with the files and resumes unfinished work. It also records external changes found by watching or scanning as revisions.
 
-## 他案と影響
+## Alternatives and consequences
 
-本文も DB に入れれば一括で確定できますが、外部エディターとの間でインポート・エクスポートが必要になります。操作記録をメモリーだけに置けば構成は小さくなりますが、停止後に処理結果を判定できません。
-採用した方式では、復旧処理が実ファイルと台帳の整合を担います。バックアップ時は両方を同じ時点で保存します。
+Storing the text in the database would allow everything to be committed together, but sharing with external editors would then require import and export. Keeping operation records only in memory would make the design smaller, but Slate could not determine the result of an operation after a shutdown.
+In the chosen design, recovery is responsible for keeping the real files and the ledger consistent. Backups must capture both at the same point in time.
 
-## 検証
+## Verification
 
-別々の保存先に実ファイルと SQLite を用意し、通常保存、古い版からの保存拒否、同じ要求の再送、停止後の復旧を確かめます。[運用ガイド](../server-operations.md)
+Use real files and SQLite in separate locations, and check normal saves, rejection of saves from an old revision, resending the same request, and recovery after a shutdown. [Server operations](../server-operations.md)
 
-現在の仕様・手順は[機能契約と対応範囲](../implementation-status.md#製品と保存先)を参照してください。
+For current behavior and procedures, see [Feature scope](../implementation-status.md#product-and-storage).

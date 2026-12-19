@@ -1,22 +1,22 @@
-# ファイル内容は OPFS、下書きと未同期操作は IndexedDB に保存する
+# Store file content in OPFS, and drafts and unsynced operations in IndexedDB
 
-Slate メンテナーが 2026-08-28 に採用しました。
+Adopted by the Slate maintainers on 2026-08-28.
 
-## 決定と理由
+## Decision and rationale
 
-初回のオンライン準備後は、通信が切れても取得済みファイルを開き、再読み込み後も編集を続けられるようにします。
+After the initial online setup, users can open downloaded files without a connection and continue editing after a reload.
 
-- ファイル内容は OPFS に置きます。OPFS を使えない環境では内容専用の IndexedDB に置きます。
-- メタデータ、下書き、未同期操作、競合の両版と保存状態は IndexedDB で管理します。本文の編集ごとに下書きの書き込みを順番に処理します。同期キューと競合状態はトランザクションで更新します。
-- Service Worker はオフライン起動用のアプリを保持します。端末の容量が足りない場合、Slate が除外するのは同期済みのバイナリー複製だけです。
+- File content goes to OPFS. Where OPFS is unavailable, it goes to an IndexedDB dedicated to content.
+- IndexedDB manages metadata, drafts, unsynced operations, both revisions of conflicts, and save state. Slate processes the draft writes for each text edit in order. Transactions update the sync queue and conflict state.
+- The Service Worker holds the app for offline startup. If the device runs short of space, Slate evicts only copies of synced binary files.
 
-## 他案と影響
+## Alternatives and consequences
 
-すべてを IndexedDB に入れると、大きなバイナリーや階層をファイル単位で扱いにくくなります。Cache Storage とメモリー内のキューでは、再起動で未同期操作と競合状態を失います。
-保存先を分けるため、両方への書き込み順序と途中失敗からの復旧を管理します。ブラウザー自身によるデータの削除や処理の停止は防げません。
+Putting everything in IndexedDB would make large binary files and hierarchies difficult to handle file by file. With Cache Storage and an in-memory queue, a restart would lose unsynced operations and conflict state.
+Because storage is split, Slate must manage the order of writes to both places and recover from failures partway through. It cannot prevent the browser itself from deleting data or stopping work.
 
-## 検証
+## Verification
 
-Chromium と WebKit でオフライン編集し、再読み込み後の下書き・キュー・競合、再接続後のサーバー本文を確かめます。容量不足時は、除外した複製と保持した未同期内容を照合します。
+Edit offline in Chromium and WebKit, then check the drafts, queue, and conflicts after a reload, and the server text after reconnecting. When space runs out, compare the evicted copies with the unsynced content that was kept.
 
-現在の仕様・手順は[保存・同期と端末内データ](../feature-reference.md#保存同期と端末内データ)を参照してください。
+For current behavior and procedures, see [Saving, syncing, and device data](../feature-reference.md#saving-syncing-and-device-data).

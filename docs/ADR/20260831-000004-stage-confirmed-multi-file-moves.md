@@ -1,24 +1,24 @@
-# 移動前後の内容を保管し、参照元と一緒に移動を確定する
+# Keep the content from before and after a move, and commit it together with referencing files
 
-Slate メンテナーが 2026-08-31 に採用しました。
+Adopted by the Slate maintainers on 2026-08-31.
 
-## 決定と理由
+## Decision and rationale
 
-名前変更や移動は対象パスと複数の参照元を変えます。ファイルシステムだけではまとめて確定できないため、確認・実行・復旧・取り消しに同じ版とバイト列を使います。
+Renaming or moving changes the target path and several referencing files. The file system alone cannot commit these together, so confirmation, execution, recovery, and undo all use the same revisions and bytes.
 
-1. 移動元、移動先、書き換える Markdown・Wiki リンクを確認します。必要な走査を完了できなければ移動しません。確認 ID は利用者、クライアント、対象の順序と版に結び付け、1 回の使用または 5 分の経過で失効します。
-2. 確定前に更新前後のバイト列と SHA-256 を Vault 外に保管します。SQLite に移動、リンク更新、更新完了、巻き戻しの各段階を記録します。停止後はファイルと記録を照合し、残りの変更を再開します。
-3. 一括移動は親操作と順序付きの子操作として記録します。全体の走査と参照更新の計画は親で 1 回作ります。途中で失敗したら完了した子を逆順に戻します。外部変更で戻せなければ上書きせず、部分完了の競合を記録します。
+1. Slate checks the source, the destination, and the Markdown and wiki links to rewrite. If it cannot complete the required scan, it does not move anything. The confirmation ID is bound to the user, the client, and the order and revisions of the targets. It expires after one use or 5 minutes.
+2. Before committing, Slate stores the bytes from before and after the update, and their SHA-256, outside the vault. SQLite records each stage: move, link update, update complete, and rollback. After a shutdown, Slate compares the files with the records and resumes the remaining changes.
+3. A bulk move is recorded as a parent operation with ordered child operations. The parent performs the full scan and plans reference updates once. If a step fails, Slate reverts the completed children in reverse order. If an external change prevents this, Slate does not overwrite it and records a partial-completion conflict.
 
-直前の移動を取り消せるのは、対象と参照元が移動直後の版と一致する場合です。逆順に移動して更新前のバイト列を戻すので、文字コード・BOM・改行も元に戻ります。一括取り消しの途中で失敗したら、取り消せた子を元の順に移動後の状態へ戻します。この処理も停止後に再開し、戻せない項目を競合として残します。
+Users can undo the most recent move if the targets and referencing files still match the revisions from right after the move. Slate moves them in reverse order and restores the bytes from before the update, so the character encoding, BOM, and line endings also return to their original state. If a bulk undo fails partway, Slate returns the undone children, in their original order, to the state after the move. This process also resumes after a shutdown, and items that cannot be returned remain as conflicts.
 
-## 他案と影響
+## Alternatives and consequences
 
-直接書き換えるだけでは、停止後に更新前の内容や外部変更を識別できません。独自ストアへ取り込めば一括で確定できますが、外部エディターとの直接共用ができなくなります。
-採用した方式では台帳と更新前後の内容を一緒に保全する容量が必要です。対応するリンク構文を増やす場合は解析と書き換えの両方を変更します。
+With direct rewriting alone, Slate could not identify the earlier content or external changes after a shutdown. Importing everything into a custom store would allow a single commit, but would end direct sharing with external editors.
+The chosen design needs space to preserve the ledger and the content from before and after each update. Supporting more link syntax requires changes to both parsing and rewriting.
 
-## 検証
+## Verification
 
-確認 ID の期限と再利用、外部変更時の拒否、参照更新、取り消し後のバイト列を検査します。子の移動、リンク復元、一括取り消し、巻き戻しの途中で停止させ、再起動後の台帳と実ファイルを照合します。画面ではプレビューから移動し、再読み込み後のパスと本文を確認します。
+Test the expiry and reuse of confirmation IDs, rejection on external changes, reference updates, and the bytes after undo. Stop the process during a child move, link restoration, bulk undo, and rollback, and compare the ledger with the real files after a restart. In the interface, move from the preview and check the path and text after a reload.
 
-現在の仕様・手順は[機能契約と対応範囲](../implementation-status.md)を参照してください。
+For current behavior and procedures, see [Feature scope](../implementation-status.md).

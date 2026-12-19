@@ -1,19 +1,19 @@
-# Bun で実行し、OpenAPI からブラウザークライアントを生成する
+# Run on Bun and generate the browser client from OpenAPI
 
-Slate メンテナーが 2026-08-28 に採用しました。
+Adopted by the Slate maintainers on 2026-08-28.
 
-## 決定と理由
+## Decision and rationale
 
-TypeScript ワークスペースのパッケージ管理、サーバー、開発ツール、テストには Bun を使います。Hono のルートが入力を検証し、同じ定義から OpenAPI 3.1 文書を生成します。Orval はこの文書からブラウザークライアントを生成します。画面は React と Vite でビルドし、オフラインで起動できる SPA として配信します。
+Bun handles package management for the TypeScript workspaces, the server, development tools, and tests. Hono routes validate input and generate an OpenAPI 3.1 document from the same definitions. Orval generates the browser client from that document. React and Vite build the interface, which is served as an SPA that can start offline.
 
-## 他案と影響
+## Alternatives and consequences
 
-Node.js・Fastify と手書きのクライアントを組み合わせる案では、別のランタイムが必要になり、API とクライアントの変更も別々に管理することになります。TypeScript の型だけを共有する案では実行時の入力を検証できず、ほかの言語から参照する API 仕様も残りません。
+Combining Node.js and Fastify with a handwritten client would require another runtime, and changes to the API and client would have to be managed separately. Sharing only TypeScript types would not validate input at run time and would leave no API specification for other languages.
 
-Bun 固有の API を使うため、サーバーの実行には Bun が必要です。依存を更新するときは Bun と生成ツールの互換性を確認します。
+The server uses Bun-specific APIs, so it requires Bun to run. When updating dependencies, check that Bun and the code generators remain compatible.
 
-## 検証
+## Verification
 
-API 変更時はビルドで仕様とクライアントを再生成し、両方をルート定義と一緒に更新します。型検査、API テスト、ブラウザーから実サーバーへの操作で確かめます。
+When the API changes, regenerate the specification and client in the build and update both together with the route definitions. Verify with type checks, API tests, and browser operations against a real server.
 
-現在の仕様・手順は[開発と検証](../development.md)を参照してください。
+For current behavior and procedures, see [Development and checks](../development.md).
