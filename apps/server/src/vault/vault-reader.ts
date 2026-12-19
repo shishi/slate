@@ -444,7 +444,7 @@ export class VaultReader {
         });
         const stream = Readable.toWeb(source) as unknown as ReadableStream;
         const hash = range ? undefined : createHash("sha256");
-        return stream.pipeThrough(
+        const transformed = stream.pipeThrough(
           new TransformStream({
             transform(chunk, controller) {
               hash?.update(chunk);
@@ -461,6 +461,25 @@ export class VaultReader {
               }
             },
           }),
+        );
+        const reader = transformed.getReader();
+        return new ReadableStream(
+          {
+            async pull(controller) {
+              const { done, value } = await reader.read();
+              if (done) controller.close();
+              else controller.enqueue(value);
+            },
+            async cancel(reason) {
+              try {
+                await reader.cancel(reason);
+              } finally {
+                source.destroy();
+                await close();
+              }
+            },
+          },
+          { highWaterMark: 0 },
         );
       },
       close,
