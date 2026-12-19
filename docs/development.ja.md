@@ -18,6 +18,12 @@ cp -n .env.example .env
 
 `default` と `ci` は同じシェルです。OS 側の依存は [flake.lock](../flake.lock)、JavaScript の依存は [bun.lock](../bun.lock) で固定します。Vitest、Playwright、生成ツールも Bun で起動します。
 
+### Docker イメージの依存を更新する
+
+Bun や依存パッケージを更新したら、Linux で `nix build --no-link .#docker` を実行します。Nix は Bun のバージョンと依存の設定が同じなら、インストール済みの依存を再利用します。判定には `bun.lock`、`bunfig.toml`、各 `package.json` を使います。
+
+`slate-deps` のハッシュが一致しない場合は、依存の変更が意図どおりか確かめます。[docker.nix](../docker.nix) の `outputHash` を Nix が `got` に示した値に更新し、もう一度ビルドします。[Docker での起動手順](server-operations.ja.md#nix-で-docker-イメージを作る)に従って動作を確認します。
+
 ## 開発サーバーの起動
 
 devShell から Main と Vite を起動します。各ワークスペースからルートの設定を読み込めるよう、`.env` は絶対パスで指定します。

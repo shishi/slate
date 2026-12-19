@@ -142,7 +142,30 @@ docker compose up
 
 既存データでは、配下も UID/GID `10001` から読み書きできる権限が必要です。この二つの保存先は Git とコンテナービルドから除外します。
 
-Main は `http://127.0.0.1:8787`、Run は `http://127.0.0.1:8789` です。Run は `Containerfile` の `html-run` ターゲットを使い、静的な実行ホストだけを含みます。Vault・SQLite・環境ファイル・認証情報はマウントしません。ファイルシステムは読み取り専用です。
+Main は `http://127.0.0.1:8787`、Run は `http://127.0.0.1:8789` です。`Containerfile` では `html-run` ターゲットで Run を作ります。Run は静的な実行ホストだけを含みます。Vault・SQLite・環境ファイル・認証情報はマウントしません。ファイルシステムは読み取り専用です。
+
+### Nix で Docker イメージを作る
+
+Linux で開発環境と同じ Bun と GNU coreutils を使うには、上の Docker Compose の手順を次の手順に置き換えます。Docker Compose は `!reset` に対応した版を使います。初回に空の保存先を用意するときだけ、`mkdir` と `chown` を実行します。
+
+```sh
+nix run .#docker-load
+mkdir -p data/compose-vault data/compose-state
+docker compose -f compose.yaml -f compose.nix.yaml run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
+docker compose -f compose.yaml -f compose.nix.yaml up
+```
+
+更新時は次のコマンドを実行します。Nix は Main と Run を別々にビルドし、Docker に同じ入力のイメージがあれば読み込みを省きます。たとえば `html-run-server.ts` だけを変更すると、Run だけを更新します。
+
+```sh
+nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml up -d
+```
+
+`compose.nix.yaml` はローカルの `slate:nix` と `slate-run:nix` を使います。この 2 つのタグは Compose のプロジェクト名を変えても同じ Docker デーモン内で共有されます。別の作業ツリーで異なる版を並行して使う場合は、Docker デーモンも分けてください。
+
+アーカイブだけが必要な場合は、Main には `nix build --no-link --print-out-paths .#docker`、Run には `nix build --no-link --print-out-paths .#docker-run` を使います。
+
+### Podman で Main を起動する
 
 次は、Rootless Podman で Main だけを起動する例です。この構成でも HTML の通常プレビューは使えます。スクリプトの実行には、別途 Run が必要です。
 
@@ -168,6 +191,12 @@ docker compose -f compose.yaml -f compose.tailscale.yaml up --build -d
 tailscale serve --service=svc:slate --https=443 http://127.0.0.1:8787
 tailscale serve --service=svc:slate-run --https=443 http://127.0.0.1:8789
 tailscale serve status
+```
+
+Nix で作ったイメージを使う場合は、上の 2 つの環境変数を設定し、`docker compose` の行だけを次のコマンドに置き換えます。
+
+```sh
+nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml -f compose.tailscale.yaml up -d
 ```
 
 ホストの承認が必要な場合は、承認を済ませてから、表示された Main の HTTPS URL を開きます。Main の Origin はその URL に合わせます。Run の通信制限ヘッダーは、プロキシで除去しないでください。localhost 以外では、PWA のインストールとオフライン動作に HTTPS が必要です。

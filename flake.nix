@@ -1,5 +1,5 @@
 {
-  description = "Slate development environment";
+  description = "Slate development environment and Docker images";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   inputs.nixpkgs-browser.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -13,6 +13,10 @@
       ];
     in
     {
+      packages = nixpkgs.lib.genAttrs (builtins.filter (nixpkgs.lib.hasSuffix "-linux") systems) (
+        system: import ./docker.nix { pkgs = nixpkgs.legacyPackages.${system}; }
+      );
+
       devShells = builtins.listToAttrs (
         map (
           system:

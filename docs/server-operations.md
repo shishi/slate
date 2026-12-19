@@ -142,7 +142,30 @@ docker compose up
 
 For existing data, UID/GID `10001` must also be able to read and write everything inside. Both folders are excluded from Git and the container build.
 
-Main is at `http://127.0.0.1:8787`, and Run is at `http://127.0.0.1:8789`. Run uses the `html-run` target in `Containerfile` and contains only a static execution host. It mounts no vault, SQLite, environment files, or credentials, and its file system is read-only.
+Main is at `http://127.0.0.1:8787`, and Run is at `http://127.0.0.1:8789`. The `html-run` target in `Containerfile` builds Run. Run contains only a static execution host. It mounts no vault, SQLite, environment files, or credentials, and its file system is read-only.
+
+### Build Docker images with Nix
+
+On Linux, use these commands in place of the Docker Compose steps above to match the development shell's Bun and GNU coreutils. Use a version of Docker Compose that supports `!reset`. Run `mkdir` and `chown` only when setting up empty storage for the first time.
+
+```sh
+nix run .#docker-load
+mkdir -p data/compose-vault data/compose-state
+docker compose -f compose.yaml -f compose.nix.yaml run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
+docker compose -f compose.yaml -f compose.nix.yaml up
+```
+
+To update Slate, run the following command. Nix builds Main and Run separately and skips loading an image if Docker already has it with the same inputs. For example, changing only `html-run-server.ts` updates only Run.
+
+```sh
+nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml up -d
+```
+
+`compose.nix.yaml` uses the local images `slate:nix` and `slate-run:nix`. These tags are shared across Compose projects on the same Docker daemon. Use separate Docker daemons to run different builds from multiple working trees in parallel.
+
+To build archives without loading them, run `nix build --no-link --print-out-paths .#docker` for Main and `nix build --no-link --print-out-paths .#docker-run` for Run.
+
+### Start Main with Podman
 
 The following example starts only Main with rootless Podman. The normal HTML preview still works in this setup. Running scripts requires a separate Run.
 
@@ -168,6 +191,12 @@ docker compose -f compose.yaml -f compose.tailscale.yaml up --build -d
 tailscale serve --service=svc:slate --https=443 http://127.0.0.1:8787
 tailscale serve --service=svc:slate-run --https=443 http://127.0.0.1:8789
 tailscale serve status
+```
+
+For Nix images, set both origin variables above and replace only the `docker compose` line with the following command.
+
+```sh
+nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml -f compose.tailscale.yaml up -d
 ```
 
 If the host needs approval, complete it first, and then open the HTTPS URL shown for Main. Set the origin of Main to that URL. Do not let the proxy remove Run's network restriction headers. Outside localhost, installing the PWA and working offline require HTTPS.

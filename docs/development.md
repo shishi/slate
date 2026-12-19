@@ -18,6 +18,12 @@ In `.env`, set `SLATE_VAULT_ROOT` to the absolute path of a writable vault. Set 
 
 `default` and `ci` are the same shell. [flake.lock](../flake.lock) pins the OS-level dependencies, and [bun.lock](../bun.lock) pins the JavaScript dependencies. Vitest, Playwright, and the code generators also run on Bun.
 
+### Update dependencies for Docker images
+
+After changing Bun or a dependency, run `nix build --no-link .#docker` on Linux. Nix reuses installed dependencies when the Bun version, `bun.lock`, `bunfig.toml`, and all workspace and root `package.json` files stay the same.
+
+If Nix reports a hash mismatch for `slate-deps`, verify that you intended the dependency changes. Set `outputHash` in [docker.nix](../docker.nix) to the value Nix reports under `got`. Build again and [run the images with Docker](server-operations.md#build-docker-images-with-nix).
+
 ## Start the development servers
 
 Start Main and Vite from the devShell. Give `.env` as an absolute path so that each workspace can load the root settings.
