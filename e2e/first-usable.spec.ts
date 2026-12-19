@@ -413,7 +413,13 @@ for (const pendingEdit of [false, true]) {
           offlinePage.getByRole("button", { name: "編集", exact: true }),
         );
       if (pendingEdit) {
-        await editor.fill("Retained during server outage\n日本語\n");
+        // fill() selects only in the DOM, which a redraw right after opening undoes.
+        await editor.press(
+          testInfo.project.name.includes("safari") ? "Meta+a" : "Control+a",
+        );
+        await offlinePage.keyboard.type(
+          "Retained during server outage\n日本語\n",
+        );
         await expect
           .poll(() =>
             hasRetainedText(
