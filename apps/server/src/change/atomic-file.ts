@@ -76,7 +76,10 @@ async function openStableDirectory(path: string): Promise<{
     }
     throw error;
   }
-  const status = await handle.stat();
+  const status = await handle.stat().catch(async (error) => {
+    await handle.close().catch(() => {});
+    throw error;
+  });
   return {
     handle,
     identity: { dev: status.dev, ino: status.ino },
