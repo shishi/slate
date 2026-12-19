@@ -151,3 +151,31 @@ test("dirty/offline changes invalidate confirmation and a failed restore never c
   );
   expect(screen.getByRole("button", { name: "この版を復元" })).toBeDisabled();
 });
+
+test("names each kind of change and keeps an unknown kind readable", async () => {
+  const remote = {
+    ...api(),
+    listRevisions: vi.fn().mockResolvedValue({
+      revisions: ["create_file", "future_kind"].map((kind) => ({
+        ...row(),
+        kind,
+        operationId: kind,
+      })),
+    }),
+  };
+  render(
+    <RevisionHistoryPane
+      api={remote}
+      blockedReason={null}
+      current={current}
+      onRestore={vi.fn()}
+      onUndo={vi.fn()}
+      refreshToken={0}
+      visible
+    />,
+  );
+  expect(
+    await screen.findByRole("button", { name: /future_kind/ }),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: /create_file/ })).toBeNull();
+});

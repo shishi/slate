@@ -361,7 +361,7 @@ Body
     fireEvent.click(
       within(title).getByRole("button", { name: "属性名を変更" }),
     );
-    expect(screen.getByRole("alert")).toHaveTextContent(
+    expect(within(title).getByRole("alert")).toHaveTextContent(
       "同じ名前の属性がすでにあります。",
     );
 

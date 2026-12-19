@@ -57,7 +57,8 @@ describe("MediaViewer", () => {
 });
 
 describe("FileInfoViewer", () => {
-  test("shows binary metadata and offers a download", () => {
+  test("shows binary metadata in the device time zone and offers a download", () => {
+    vi.stubEnv("TZ", "America/New_York");
     const contentUrl = "/api/v1/content?path=archive.bin";
     render(
       <FileInfoViewer
@@ -73,11 +74,12 @@ describe("FileInfoViewer", () => {
     expect(screen.getByText("archive.bin")).toBeVisible();
     expect(screen.getByText("application/octet-stream")).toBeVisible();
     expect(screen.getByText("2,048 バイト (2 KiB)")).toBeVisible();
-    expect(screen.getByText("2026/08/31 09:00:00")).toBeVisible();
+    expect(screen.getByText("2026/08/30 20:00:00")).toBeVisible();
     expect(screen.getByRole("link", { name: "ダウンロード" })).toHaveAttribute(
       "href",
       contentUrl,
     );
+    vi.unstubAllEnvs();
   });
 });
 

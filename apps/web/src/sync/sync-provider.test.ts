@@ -2889,6 +2889,7 @@ describe("createOfflineApi", () => {
         synced: true,
         onlineOnly: false,
         lastAccessed: 1,
+        updatedAt: "2026-08-31T00:00:00.000Z",
         mediaType: "audio/wav",
       });
       let online = true;
@@ -2900,6 +2901,7 @@ describe("createOfflineApi", () => {
             revision: changed ? "new-revision" : revision,
             size: content.length,
             mediaType: "audio/wav",
+            updatedAt: "2026-08-31T00:00:00.000Z",
           };
         },
       } as unknown as BrowserApi;
@@ -2930,6 +2932,7 @@ describe("createOfflineApi", () => {
         await expect(api.readFile("audio.wav")).resolves.toMatchObject({
           kind: "binary",
           revision,
+          updatedAt: "2026-08-31T00:00:00.000Z",
         });
       await engine.stop();
     },

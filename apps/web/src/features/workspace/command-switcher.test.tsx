@@ -40,6 +40,26 @@ test("ranks prefix matches before fuzzy path matches", () => {
   ]);
 });
 
+test("ranks a command's own words above the document name shown beside another command", () => {
+  const commands: SwitcherItem[] = [
+    {
+      id: "close-all",
+      label: "Close all tabs",
+      detail: "font-settings.md",
+      searchText: "close all tabs",
+    },
+    {
+      id: "settings",
+      label: "Open settings",
+      searchText: "settings preferences font",
+    },
+  ];
+  expect(rankSwitcherItems(commands, "font").map(({ id }) => id)).toEqual([
+    "settings",
+    "close-all",
+  ]);
+});
+
 test("limits an unfiltered result set to 100 items", () => {
   const manyItems = Array.from({ length: 101 }, (_, index) => ({
     id: String(index),

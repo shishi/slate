@@ -12233,6 +12233,66 @@ describe("App", () => {
     expect(scanStarts).toBe(2);
   });
 
+  test.each(["before", "after"] as const)(
+    "reports a failed orphan recheck %s the trash confirmation where the user is looking",
+    async (stage) => {
+      const candidate = {
+        path: "_assets/orphan.png",
+        size: 12,
+        updatedAt: "2026-08-31T00:00:00.000Z",
+        reason: "no_current_reference" as const,
+        knownReferences: [],
+      };
+      const complete = {
+        ...scan,
+        status: "complete" as const,
+        orphanAssets: [candidate],
+      };
+      const successfulScans = stage === "before" ? 1 : 2;
+      let scanStarts = 0;
+      const api = createApi({
+        getTree: async () => ({
+          entries: [
+            { path: "_assets", type: "directory", hidden: false },
+            {
+              path: candidate.path,
+              type: "file",
+              hidden: false,
+              size: candidate.size,
+            },
+          ],
+        }),
+        getScanStatus: async () => complete,
+        startScan: async () => {
+          scanStarts += 1;
+          if (scanStarts > successfulScans) throw new Error("scan_failed");
+          return complete;
+        },
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(
+        await screen.findByRole("tab", { name: "未参照ファイル 1" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "_assets/orphan.png をごみ箱へ移動",
+        }),
+      );
+      if (stage === "after")
+        fireEvent.click(
+          within(await screen.findByRole("dialog")).getByRole("button", {
+            name: "ごみ箱へ移動する",
+          }),
+        );
+      const shown =
+        stage === "before"
+          ? screen.getByRole("region", { name: "未参照ファイル" })
+          : screen.getByRole("dialog");
+      expect(await within(shown).findByRole("alert")).toBeVisible();
+    },
+  );
+
   test("distinguishes an incomplete orphan analysis from a confirmed empty result", async () => {
     const api = createApi({
       getScanStatus: async () => ({
