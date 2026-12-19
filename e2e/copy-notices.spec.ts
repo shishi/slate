@@ -39,17 +39,24 @@ async function openMenuItem(
   await page.getByRole("menuitem", { name: item, exact: true }).click();
 }
 
-/** Stops the copy on its way to the server until the returned call. */
-async function holdCopy(page: Page): Promise<() => void> {
-  const { promise, resolve: release } = Promise.withResolvers<void>();
+/**
+ * Stops the copy on its way to the server until it is released.
+ * Chromium can miss requests if this starts after the page has loaded.
+ */
+async function holdCopy(
+  page: Page,
+): Promise<{ sent: Promise<void>; release: () => void }> {
+  const sent = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
   await page.route(
     /\/api\/v1\/operations\/duplicate(-batch)?$/,
     async (route) => {
-      await promise;
+      sent.resolve();
+      await held.promise;
       await route.continue();
     },
   );
-  return release;
+  return { sent: sent.promise, release: held.resolve };
 }
 
 async function expectNotice(page: Page, text: string): Promise<void> {
@@ -124,9 +131,8 @@ for (const [kind, { start, destination, done }] of Object.entries(copies)) {
 
   for (const slow of [false, true])
     test(`explains why ${kind} was refused, slow=${slow}`, async ({ page }) => {
+      const { sent, release } = await holdCopy(page);
       await openVault(page);
-      const release = await holdCopy(page);
-      const sent = page.waitForRequest(/\/api\/v1\/operations\/duplicate/);
       await start(page);
       await sent;
       await writeFile(join(root, destination), "outside");

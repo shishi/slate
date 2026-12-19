@@ -181,10 +181,12 @@ const checkList =
 const chooseVersion =
   "競合しているファイルを開いて版を選んでから、もう一度ごみ箱へ移動してください。";
 
-/** Changes the folder while its Trash is on the way to the server. */
-async function trashDuring(
+/**
+ * Changes the folder while its first Trash is on the way to the server.
+ * Chromium can miss requests if this starts after the page has loaded.
+ */
+async function changeDuringTrash(
   page: Page,
-  name: string,
   change: () => Promise<void>,
 ): Promise<void> {
   await page.route(
@@ -195,7 +197,6 @@ async function trashDuring(
     },
     { times: 1 },
   );
-  await moveToTrash(page, name);
 }
 
 for (const [kind, files, change, remaining] of [
@@ -232,6 +233,7 @@ for (const [kind, files, change, remaining] of [
       const name = "refused";
       const folder = join(root, name);
       await createFolder(name, [...files]);
+      if (!offline) await changeDuringTrash(page, () => change(folder));
       await openVault(page, name);
       if (offline) {
         await context.setOffline(true);
@@ -242,7 +244,7 @@ for (const [kind, files, change, remaining] of [
         } finally {
           await context.setOffline(false);
         }
-      } else await trashDuring(page, name, () => change(folder));
+      } else await moveToTrash(page, name);
       await expectSettledNotice(
         page,
         stopped(`trash-folders/${name}`, checkList),
@@ -268,10 +270,11 @@ test("keeps both versions of only the changed file when a Trash is refused", asy
   const name = "changed";
   const folder = join(root, name);
   await createFolder(name, ["a.txt", "b.txt"]);
-  await openVault(page, name);
-  await trashDuring(page, name, () =>
+  await changeDuringTrash(page, () =>
     writeFile(join(folder, "a.txt"), "outside"),
   );
+  await openVault(page, name);
+  await moveToTrash(page, name);
   await expectSettledNotice(
     page,
     stopped(`trash-folders/${name}`, chooseVersion),

@@ -596,6 +596,11 @@ function workspacePathLabel(path: string, paths: readonly string[]): string {
     : basename;
 }
 
+/** Whether the device holds this move until it can reach the server. */
+function isOfflineMove(preview: { confirmationId: string }): boolean {
+  return preview.confirmationId.startsWith("offline-move:");
+}
+
 function inDirectory(parentPath: string, name: string): string {
   return parentPath ? `${parentPath}/${name}` : name;
 }
@@ -2066,26 +2071,38 @@ export function App({
   useEffect(() => {
     if (rejectedMove) setNotice(messages.app.moveRejected);
   }, [rejectedMove]);
+  // Sync can settle a file operation before the request that started it returns.
+  const settledFile = useRef<{
+    operationId: string;
+    undo?: FileUndoTarget;
+  } | null>(null);
+  /** Whether sync has already reported this operation, so its notice stands. */
+  const keepSettledFile = useCallback(
+    (operationId: string) => {
+      const settled = settledFile.current;
+      if (settled?.operationId !== operationId) return false;
+      if (settled.undo !== undefined) publishUndo(operationId, settled.undo);
+      return true;
+    },
+    [publishUndo],
+  );
   const rejectedCopy = sync?.state?.rejectedCopy;
   useEffect(() => {
-    if (rejectedCopy)
-      setNotice({
-        text: messages.app.copyRejected,
-        operationId: rejectedCopy.operationId,
-        undoHint: messages.app.copyRejectedUndo,
-      });
+    if (!rejectedCopy) return;
+    const { operationId } = rejectedCopy;
+    settledFile.current = { operationId };
+    setNotice({
+      text: messages.app.copyRejected,
+      operationId,
+      undoHint: messages.app.copyRejectedUndo,
+    });
   }, [rejectedCopy]);
   const confirmedTrash = sync?.state?.confirmedTrash;
   const rejectedTrash = sync?.state?.rejectedTrash;
-  // Sync can settle a Trash before the request that started it returns.
-  const settledTrash = useRef<{
-    operationId: string;
-    undo: FileUndoTarget;
-  } | null>(null);
   useEffect(() => {
     if (!rejectedTrash) return;
     const { operationId, paths, conflict } = rejectedTrash;
-    settledTrash.current = { operationId, undo: null };
+    settledFile.current = { operationId, undo: null };
     publishUndo(operationId, null);
     setNotice(messages.app.rejectedTrash(paths, conflict));
   }, [rejectedTrash, publishUndo]);
@@ -2120,7 +2137,7 @@ export function App({
           path: messages.common.list(paths),
           paths,
         };
-    settledTrash.current = { operationId, undo };
+    settledFile.current = { operationId, undo };
     publishUndo(operationId, undo);
     setNotice(
       alreadyRemoved
@@ -2192,28 +2209,28 @@ export function App({
     if (!confirmedUploadBatch) return;
     const parentPath =
       confirmedUploadBatch.paths[0]?.split("/").slice(0, -1).join("/") ?? "";
-    publishUndo(
-      confirmedUploadBatch.operationId,
-      confirmedUploadBatch.reused
-        ? null
-        : {
-            kind: "file",
-            operationId: confirmedUploadBatch.operationId,
-            action:
-              confirmedUploadBatch.copy === "single"
-                ? messages.explorer.duplicate
-                : confirmedUploadBatch.copy === "batch"
-                  ? messages.app.copyBatch
-                  : messages.app.upload,
-            path: confirmedUploadBatch.copy
-              ? messages.common.list(confirmedUploadBatch.paths)
-              : messages.app.uploadTarget(
-                  parentPath,
-                  confirmedUploadBatch.paths.length,
-                ),
-            paths: confirmedUploadBatch.paths,
-          },
-    );
+    const { operationId } = confirmedUploadBatch;
+    const undo: FileUndoTarget = confirmedUploadBatch.reused
+      ? null
+      : {
+          kind: "file",
+          operationId,
+          action:
+            confirmedUploadBatch.copy === "single"
+              ? messages.explorer.duplicate
+              : confirmedUploadBatch.copy === "batch"
+                ? messages.app.copyBatch
+                : messages.app.upload,
+          path: confirmedUploadBatch.copy
+            ? messages.common.list(confirmedUploadBatch.paths)
+            : messages.app.uploadTarget(
+                parentPath,
+                confirmedUploadBatch.paths.length,
+              ),
+          paths: confirmedUploadBatch.paths,
+        };
+    settledFile.current = { operationId, undo };
+    publishUndo(operationId, undo);
     setNotice(
       confirmedUploadBatch.copy
         ? messages.app.copiedItems(confirmedUploadBatch.paths.length)
@@ -3718,6 +3735,20 @@ export function App({
     }
   }
 
+  function reportCopy(
+    result: OperationResult & { queued?: boolean },
+    undo: FileUndoTarget,
+    done?: string,
+  ) {
+    if (result.queued) {
+      if (!keepSettledFile(result.operationId))
+        setNotice(messages.app.copyQueued);
+      return;
+    }
+    publishUndo(result.operationId, undo);
+    if (done) setNotice(done);
+  }
+
   async function performDuplicate(
     sourcePath: string,
     destinationPath: string,
@@ -3725,6 +3756,7 @@ export function App({
       DuplicateEntryRequest,
       "actor" | "client" | "operationId"
     >,
+    done?: string,
   ): Promise<boolean> {
     const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
@@ -3760,14 +3792,16 @@ export function App({
           authoredAt,
         }),
       );
-      if (result.queued) setNotice(messages.app.copyQueued);
-      else
-        publishUndo(result.operationId, {
+      reportCopy(
+        result,
+        {
           kind: "file",
           operationId: result.operationId,
           action: messages.explorer.duplicate,
           path: result.path,
-        });
+        },
+        done,
+      );
       return true;
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -3780,6 +3814,7 @@ export function App({
       BatchDuplicateRequest,
       "actor" | "client" | "operationId"
     >,
+    done?: string,
   ): Promise<boolean> {
     const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
@@ -3817,15 +3852,17 @@ export function App({
           authoredAt,
         }),
       );
-      if (result.queued) setNotice(messages.app.copyQueued);
-      else
-        publishUndo(result.operationId, {
+      reportCopy(
+        result,
+        {
           kind: "file",
           operationId: result.operationId,
           action: messages.app.copyBatch,
           path: messages.explorer.selectedItems(items.length),
           paths: items.map((item) => item.destinationPath),
-        });
+        },
+        done,
+      );
       return true;
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -3901,6 +3938,12 @@ export function App({
     }
     try {
       let completed: boolean;
+      let heldOnDevice = false;
+      const done = messages.app.pasted(
+        clipboard.sourcePaths,
+        parentPath,
+        clipboard.kind === "copy" ? messages.explorer.copy : messages.app.move,
+      );
       setNotice(
         clipboard.kind === "copy" ? messages.app.copying : messages.app.moving,
       );
@@ -3911,8 +3954,9 @@ export function App({
                 items[0]?.sourcePath ?? "",
                 items[0]?.destinationPath ?? "",
                 requestAudit,
+                done,
               )
-            : await performBatchDuplicate(items, requestAudit);
+            : await performBatchDuplicate(items, requestAudit, done);
       } else {
         if (items.length === 1) {
           const [item] = items;
@@ -3932,6 +3976,7 @@ export function App({
             setMovePreview(preview);
             return;
           }
+          heldOnDevice = isOfflineMove(preview);
           completed = await performMove(
             item.sourcePath,
             item.destinationPath,
@@ -3951,6 +3996,7 @@ export function App({
             setBatchMovePreview(preview);
             return;
           }
+          heldOnDevice = isOfflineMove(preview);
           completed = await performBatchMove(items, requestAudit, preview);
         }
       }
@@ -3969,17 +4015,7 @@ export function App({
             : current,
         );
       }
-      setNotice(
-        clipboard.kind === "copy" && !navigator.onLine
-          ? messages.app.copyQueued
-          : messages.app.pasted(
-              clipboard.sourcePaths,
-              parentPath,
-              clipboard.kind === "copy"
-                ? messages.explorer.copy
-                : messages.app.move,
-            ),
-      );
+      if (clipboard.kind === "cut" && !heldOnDevice) setNotice(done);
       try {
         await refreshTree(true);
       } catch {
@@ -4066,11 +4102,8 @@ export function App({
         preview,
       );
       if (moved) {
-        setNotice(
-          preview.confirmationId.startsWith("offline-move:")
-            ? messages.app.moveQueued
-            : messages.app.moved(sourcePath, destinationPath),
-        );
+        if (!isOfflineMove(preview))
+          setNotice(messages.app.moved(sourcePath, destinationPath));
         await refreshTree();
       }
     } catch (operationError) {
@@ -4238,11 +4271,10 @@ export function App({
             ) {
               setExplorerClipboard(null);
             }
-            setNotice(
-              preview.confirmationId.startsWith("offline-move:")
-                ? messages.app.moveQueued
-                : messages.app.moved(operation.sourcePath, operationPath),
-            );
+            if (!isOfflineMove(preview))
+              setNotice(
+                messages.app.moved(operation.sourcePath, operationPath),
+              );
           }
           break;
         case "duplicate":
@@ -4323,11 +4355,10 @@ export function App({
             }
             if (!(await performBatchMove(destinations, requestAudit, preview)))
               return;
-            setNotice(
-              preview.confirmationId.startsWith("offline-move:")
-                ? messages.app.moveQueued
-                : messages.app.movedItems(destinations.length, operationPath),
-            );
+            if (!isOfflineMove(preview))
+              setNotice(
+                messages.app.movedItems(destinations.length, operationPath),
+              );
             if (
               explorerClipboard?.kind === "cut" &&
               JSON.stringify(explorerClipboard.sourcePaths) ===
@@ -4401,9 +4432,7 @@ export function App({
                     selectedPath === operation.path ? savedRevision : undefined,
                 }),
               );
-              if (settledTrash.current?.operationId === result.operationId)
-                publishUndo(result.operationId, settledTrash.current.undo);
-              else {
+              if (!keepSettledFile(result.operationId)) {
                 publishUndo(result.operationId, {
                   kind: "file",
                   operationId: result.operationId,
@@ -4469,9 +4498,7 @@ export function App({
                   })),
                 }),
               );
-              if (settledTrash.current?.operationId === result.operationId)
-                publishUndo(result.operationId, settledTrash.current.undo);
-              else {
+              if (!keepSettledFile(result.operationId)) {
                 publishUndo(result.operationId, {
                   kind: "file",
                   operationId: result.operationId,
@@ -5076,15 +5103,14 @@ export function App({
           setError(messages.app.uploadFailed);
           return;
         }
+        if (result.queued && !keepSettledFile(result.operationId))
+          setNotice(messages.app.uploadsQueued(portableFiles.length));
         try {
           await refreshTree(true);
         } catch {
           setError(messages.app.refreshExplorerFailed);
         }
-        if (result.queued) {
-          setNotice(messages.app.uploadsQueued(portableFiles.length));
-          return;
-        }
+        if (result.queued) return;
         publishUndo(
           result.operationId,
           result.warnings.includes("asset_reused")
@@ -5108,7 +5134,13 @@ export function App({
         );
       }
     },
-    [api.uploadFiles, refreshTree, trackFileAction, publishUndo],
+    [
+      api.uploadFiles,
+      refreshTree,
+      trackFileAction,
+      publishUndo,
+      keepSettledFile,
+    ],
   );
   const documentContentUrl = document ? contentUrl(document.path) : "";
   const workspacePaths = workspace.tabs.map((tab) => tab.path);
