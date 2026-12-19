@@ -8825,6 +8825,211 @@ describe("App", () => {
     );
   });
 
+  describe.each(["paste", "paste several", "duplicate"] as const)(
+    "copy result notice, %s",
+    (kind) => {
+      const queuedText = "複製を端末に保持しました。再接続後に同期します。";
+      const paths =
+        kind === "paste several"
+          ? ["archive/note.md", "archive/day.md"]
+          : [kind === "paste" ? "archive/note.md" : "copied.md"];
+      const settledText = {
+        confirmed: `${paths.length}項目を複製しました。`,
+        rejected:
+          "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しています。複製後に編集していなければ保留を取り消せます。",
+      };
+
+      async function startCopy() {
+        const started = Promise.withResolvers<string>();
+        const answer = Promise.withResolvers<void>();
+        const copy = async (operationId: string) => {
+          started.resolve(operationId);
+          await answer.promise;
+          return {
+            ...operationResult(operationId, "duplicate", paths[0] ?? ""),
+            queued: true,
+          };
+        };
+        const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+          async (request) =>
+            operationResult(request.operationId, "undo", paths[0] ?? ""),
+        );
+        const tree = await createApi().getTree();
+        const api = createApi({
+          getTree: async () => ({
+            ...tree,
+            entries: [
+              ...tree.entries,
+              { path: "archive", type: "directory" as const, hidden: false },
+            ],
+          }),
+          duplicateEntry: ({ operationId }) => copy(operationId),
+          duplicateEntries: ({ operationId }) => copy(operationId),
+          undoOperation,
+        });
+        const sync = {
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "synced" as const,
+            persistentStorage: true,
+            pendingCount: 0,
+            conflicts: [],
+          },
+        };
+        const view = render(<App api={api} sync={sync} />);
+        await settleEffects();
+        const note = screen.getByRole("treeitem", { name: "note.md" });
+        if (kind === "duplicate") {
+          fireEvent.contextMenu(note);
+          fireEvent.click(screen.getByRole("menuitem", { name: "複製" }));
+          const dialog = within(screen.getByRole("dialog"));
+          fireEvent.change(dialog.getByRole("textbox"), {
+            target: { value: "copied.md" },
+          });
+          fireEvent.click(dialog.getByRole("button", { name: "複製" }));
+        } else {
+          if (kind === "paste several") {
+            fireEvent.click(note, { ctrlKey: true });
+            fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+              ctrlKey: true,
+            });
+          }
+          fireEvent.contextMenu(note);
+          fireEvent.click(
+            screen.getByRole("menuitem", {
+              name: kind === "paste" ? "コピー" : "選択項目をコピー",
+            }),
+          );
+          fireEvent.click(
+            openEntryActions("archive").getByRole("menuitem", {
+              name: "貼り付け",
+            }),
+          );
+        }
+        const operationId = await started.promise;
+        const copyKind =
+          kind === "paste several" ? ("batch" as const) : ("single" as const);
+        const settle = async (outcome: keyof typeof settledText) => {
+          const copied = { operationId, paths, copy: copyKind };
+          view.rerender(
+            <App
+              api={api}
+              sync={{
+                ...sync,
+                state: {
+                  ...sync.state,
+                  ...(outcome === "confirmed"
+                    ? { confirmedUploadBatch: copied }
+                    : { rejectedCopy: copied, pendingCopy: copied }),
+                },
+              }}
+            />,
+          );
+          await settleEffects();
+        };
+        const finish = async () => {
+          await act(async () => answer.resolve());
+          await settleEffects();
+        };
+        return { operationId, settle, finish, undoOperation };
+      }
+
+      test.each(["confirmed", "rejected"] as const)(
+        "keeps the %s result that sync reported first",
+        async (outcome) => {
+          const { settle, finish, operationId, undoOperation } =
+            await startCopy();
+          await settle(outcome);
+          await finish();
+          expect(screen.getByText(settledText[outcome])).toBeVisible();
+          expect(screen.queryByText(queuedText)).toBeNull();
+          fireEvent.click(
+            screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+          );
+          await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+          expect(undoOperation.mock.calls[0]?.[0].targetOperationId).toBe(
+            operationId,
+          );
+        },
+      );
+
+      test.each(["confirmed", "rejected"] as const)(
+        "replaces the pending notice once sync reports the %s result",
+        async (outcome) => {
+          const { settle, finish } = await startCopy();
+          await finish();
+          expect(screen.getByText(queuedText)).toBeVisible();
+          await settle(outcome);
+          expect(screen.getByText(settledText[outcome])).toBeVisible();
+          expect(screen.queryByText(queuedText)).toBeNull();
+        },
+      );
+    },
+  );
+
+  test("keeps the result of an upload that sync confirmed while the list refreshed", async () => {
+    const started = Promise.withResolvers<string>();
+    const listed = Promise.withResolvers<void>();
+    let uploading = false;
+    const base = createApi();
+    const api = createApi({
+      getCachedTree: async () => {
+        if (uploading) await listed.promise;
+        return base.getTree();
+      },
+      uploadFiles: async ({ operationId }) => {
+        uploading = true;
+        started.resolve(operationId);
+        return {
+          ...operationResult(operationId, "batch_upload", "notes/up.txt"),
+          queued: true,
+        };
+      },
+    });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      state: {
+        status: "synced" as const,
+        persistentStorage: true,
+        pendingCount: 0,
+        conflicts: [],
+      },
+    };
+    const view = render(<App api={api} sync={sync} />);
+    await settleEffects();
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルをアップロード",
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText("ファイル一覧へファイルをアップロード"),
+      { target: { files: [new File(["up"], "up.txt")] } },
+    );
+    const operationId = await started.promise;
+    await settleEffects();
+    view.rerender(
+      <App
+        api={api}
+        sync={{
+          ...sync,
+          state: {
+            ...sync.state,
+            confirmedUploadBatch: { operationId, paths: ["notes/up.txt"] },
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    await act(async () => listed.resolve());
+    await settleEffects();
+    expect(
+      screen.getByText("notes に1件のファイルをアップロードしました。"),
+    ).toBeVisible();
+  });
+
   test("leaves failed batch Trash compensation to the server", async () => {
     const trashEntry = vi.fn(createApi().trashEntry);
     const restoreTrash = vi.fn(createApi().restoreTrash);
