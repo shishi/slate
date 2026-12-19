@@ -356,6 +356,26 @@ describe("when the browser refuses to open OPFS", () => {
     });
   });
 
+  test("starts with the files of an earlier version when the device is full", async () => {
+    const root = memoryOpfs([["day.md", bytes]]);
+    stubOpfs(async () => root);
+    await withDatabase(async (database) => {
+      await database.put("replica", replica);
+      const full = vi
+        .spyOn(IDBObjectStore.prototype, "put")
+        .mockImplementation(() => {
+          throw new DOMException("full", "QuotaExceededError");
+        });
+      try {
+        const vault = await createLocalVault(database);
+        expect(await vault.read("day.md")).toEqual(bytes);
+        await vault.close();
+      } finally {
+        full.mockRestore();
+      }
+    });
+  });
+
   test("does not start without a file written to OPFS before any other record", async () => {
     const root = memoryOpfs();
     stubOpfs(async () => root);
