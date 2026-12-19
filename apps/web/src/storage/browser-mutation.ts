@@ -420,7 +420,9 @@ export async function registerPendingMutationClaim(
     "conflicts",
     "undoIntents",
     ...(checkLegacyDraft ? (["drafts"] as const) : []),
-    ...(capture?.touchesSnapshots ? (["byteSnapshots"] as const) : []),
+    ...(capture?.touchesSnapshots
+      ? (["byteSnapshots", "fileContents"] as const)
+      : []),
   ];
   return writeAtomically(database, stores, async (transaction) => {
     const settings = transaction.objectStore("settings");
@@ -588,6 +590,7 @@ export function isSameUploadWith<Bytes>(
     left.client === right.client &&
     left.attachment === right.attachment &&
     JSON.stringify(left.request) === JSON.stringify(right.request) &&
+    left.offlineRequestDigest === right.offlineRequestDigest &&
     JSON.stringify(left.offlineRequest) ===
       JSON.stringify(right.offlineRequest) &&
     left.copy === right.copy &&

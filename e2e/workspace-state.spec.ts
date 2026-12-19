@@ -10,6 +10,8 @@ for (const scenario of touchTabCloseCases) {
     browserName,
   }) => {
     test.skip(!hasTouch, "Requires touch input");
+    // WebKit disconnects from the server and recovers five edited notes per case.
+    if (browserName === "webkit") test.setTimeout(45_000);
     await exerciseTouchTabClose(
       page,
       scenario,

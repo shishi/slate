@@ -3,7 +3,8 @@ import {
   decodeTextToUtf8,
   type TextFormat,
 } from "../../../../shared/text-codec";
-import { hashByteCopy } from "../ui/browser-crypto";
+import { hashByteCopy, readHashedUpload } from "../ui/browser-crypto";
+import { readStoredBytes, rememberSnapshotBlob, snapshotBlob } from "./bytes";
 import type {
   ConflictRecord,
   LocalPendingOperationRecord,
@@ -13,20 +14,20 @@ import type {
   SlateDatabase,
   SlateDatabaseSchema,
 } from "./database";
+import {
+  ByteSnapshotMissingError,
+  deleteUnownedFileContent,
+  ensureFileContent,
+  type FileContentId,
+} from "./file-contents";
+import type { LocalVault } from "./local-vault";
 
-declare const byteSnapshotIdBrand: unique symbol;
-export type ByteSnapshotId = string & { readonly [byteSnapshotIdBrand]: true };
+export type ByteSnapshotId = FileContentId;
 
-/** Points at one immutable byte sequence in `byteSnapshots`. */
+/** Identifies the immutable file content held for a pending operation or recovery. */
 export type ByteSnapshotRef = {
   readonly byteSnapshotId: ByteSnapshotId;
   readonly byteLength: number;
-};
-
-/** The bytes a device-local record keeps for later sending or recovery; written once, never replaced. */
-export type ByteSnapshotRecord = {
-  readonly id: ByteSnapshotId;
-  readonly bytes: Uint8Array;
 };
 
 /** Stores whose rows may hold a `ByteSnapshotRef`; collection reads exactly these. */
@@ -38,7 +39,7 @@ export type ByteSnapshotOwnerStore =
 
 type HoldsByteSnapshotRef<T> = T extends ByteSnapshotRef
   ? true
-  : T extends Uint8Array | string | number | boolean | null | undefined
+  : T extends Uint8Array | Blob | string | number | boolean | null | undefined
     ? false
     : T extends ReadonlyArray<infer Item>
       ? HoldsByteSnapshotRef<Item>
@@ -68,11 +69,7 @@ const everyReferencingStoreIsCollected: [
   : StoresHoldingRefsOutsideOwners = true;
 void everyReferencingStoreIsCollected;
 
-export class ByteSnapshotMissingError extends Error {
-  constructor() {
-    super("byte_snapshot_missing");
-  }
-}
+export { ByteSnapshotMissingError };
 
 export function isByteSnapshotRef(value: unknown): value is ByteSnapshotRef {
   return (
@@ -260,10 +257,17 @@ export async function writeAtomically<
   stores: Stores,
   write: (transaction: AtomicWriteTransaction<Stores>) => Promise<T>,
 ): Promise<T> {
-  const transaction = database.transaction(
-    stores,
-    "readwrite",
-  ) as AtomicWriteTransaction<Stores>;
+  return commitAtomically(database.transaction(stores, "readwrite"), write);
+}
+
+export async function commitAtomically<
+  Stores extends ArrayLike<StoreNames<SlateDatabaseSchema>>,
+  T,
+>(
+  tx: IDBPTransaction<SlateDatabaseSchema, Stores, "readwrite">,
+  write: (transaction: AtomicWriteTransaction<Stores>) => Promise<T>,
+): Promise<T> {
+  const transaction = tx as AtomicWriteTransaction<Stores>;
   try {
     const result = await write(transaction);
     await transaction.done;
@@ -294,6 +298,38 @@ export class ByteSnapshotCapture {
     }
   }
 
+  async readFiles(
+    files: readonly Blob[],
+    prepareBody?: boolean,
+  ): Promise<Uint8Array[]> {
+    const upload = await readHashedUpload(files, prepareBody);
+    return upload.map(({ bytes, digest, body }) => {
+      const byteSnapshotId = digest as ByteSnapshotId;
+      if (body) rememberSnapshotBlob(bytes, body, digest);
+      this.#refs.set(bytes, { byteSnapshotId, byteLength: bytes.byteLength });
+      this.#bytes.set(byteSnapshotId, bytes);
+      return bytes;
+    });
+  }
+
+  async readVaultFile(
+    vault: LocalVault,
+    path: string,
+  ): Promise<Uint8Array | undefined> {
+    if (!vault.readContent) return vault.read(path);
+    const file = await vault.readContent(path);
+    if (!file) return undefined;
+    const bytes = await readStoredBytes(file.bytes);
+    this.#refs.set(bytes, {
+      byteSnapshotId: file.id,
+      byteLength: bytes.byteLength,
+    });
+    this.#bytes.set(file.id, bytes);
+    if (file.bytes instanceof Blob)
+      rememberSnapshotBlob(bytes, file.bytes, file.id);
+    return bytes;
+  }
+
   async capture(value: SnapshotSource): Promise<ByteSnapshotRef> {
     if (isByteSnapshotRef(value)) {
       this.#needed.add(value.byteSnapshotId);
@@ -307,6 +343,7 @@ export class ByteSnapshotCapture {
         byteLength: bytes.byteLength,
       };
       this.#refs.set(value, ref);
+      this.#refs.set(bytes, ref);
       this.#bytes.set(ref.byteSnapshotId, bytes);
     }
     this.#needed.add(ref.byteSnapshotId);
@@ -346,14 +383,20 @@ export class ByteSnapshotCapture {
     return this.#needed.size > 0;
   }
 
+  contentIdFor(bytes: Uint8Array): ByteSnapshotId | undefined {
+    return this.#refs.get(bytes)?.byteSnapshotId;
+  }
+
   async addTo(transaction: AtomicWriteTransaction): Promise<void> {
-    if (!this.#needed.size) return;
-    const store = transaction.objectStore("byteSnapshots");
     for (const id of this.#needed) {
-      if ((await store.getKey(id)) !== undefined) continue;
       const bytes = this.#bytes.get(id);
-      if (!bytes) throw new ByteSnapshotMissingError();
-      await store.add({ id, bytes });
+      await ensureFileContent(
+        transaction,
+        id,
+        bytes,
+        bytes && snapshotBlob(bytes, id),
+      );
+      await transaction.objectStore("byteSnapshots").put({ id });
     }
   }
 }
@@ -362,7 +405,7 @@ type SnapshotReader = Pick<
   IDBPObjectStore<
     SlateDatabaseSchema,
     ArrayLike<StoreNames<SlateDatabaseSchema>>,
-    "byteSnapshots",
+    "fileContents",
     "readonly" | "readwrite"
   >,
   "get"
@@ -374,15 +417,15 @@ export async function readByteSnapshots(
   refs: Iterable<ByteSnapshotRef>,
   known: ReadonlyMap<ByteSnapshotId, Uint8Array> = new Map(),
 ): Promise<Map<ByteSnapshotId, Uint8Array>> {
-  const bytes = new Map<ByteSnapshotId, Uint8Array>();
-  for (const { byteSnapshotId } of refs) {
-    if (bytes.has(byteSnapshotId)) continue;
-    const value =
-      known.get(byteSnapshotId) ?? (await store.get(byteSnapshotId))?.bytes;
-    if (!value) throw new ByteSnapshotMissingError();
-    bytes.set(byteSnapshotId, value);
-  }
-  return bytes;
+  const ids = [...new Set(Array.from(refs, (ref) => ref.byteSnapshotId))];
+  const results = await Promise.all(
+    ids.map(async (id) => {
+      const value = known.get(id) ?? (await store.get(id))?.bytes;
+      if (!value) throw new ByteSnapshotMissingError();
+      return [id, await readStoredBytes(value)] as const;
+    }),
+  );
+  return new Map(results);
 }
 
 export function hydrateBytes(
@@ -429,7 +472,7 @@ export async function putPendingOperation(
     : await capture.operation(operation);
   await writeAtomically(
     database,
-    ["pendingOperations", "byteSnapshots"],
+    ["pendingOperations", "byteSnapshots", "fileContents"],
     async (transaction) => {
       await capture.addTo(transaction);
       await transaction.objectStore("pendingOperations").put(stored);
@@ -446,7 +489,7 @@ export async function putConflict(
   const stored = await capture.conflict(conflict);
   await writeAtomically(
     database,
-    ["conflicts", "byteSnapshots"],
+    ["conflicts", "byteSnapshots", "fileContents"],
     async (transaction) => {
       await capture.addTo(transaction);
       await transaction.objectStore("conflicts").put(stored);
@@ -464,7 +507,7 @@ export async function putMoveIntent(
   const stored = mapMoveIntentBytes(intent, capture.ref);
   await writeAtomically(
     database,
-    ["moveIntents", "byteSnapshots"],
+    ["moveIntents", "byteSnapshots", "fileContents"],
     async (transaction) => {
       await capture.addTo(transaction);
       await transaction.objectStore("moveIntents").put(stored);
@@ -477,7 +520,14 @@ export async function readByteSnapshot(
   database: SlateDatabase,
   ref: ByteSnapshotRef,
 ): Promise<Uint8Array | undefined> {
-  return (await database.get("byteSnapshots", ref.byteSnapshotId))?.bytes;
+  const tx = database.transaction(["byteSnapshots", "fileContents"]);
+  if (
+    (await tx.objectStore("byteSnapshots").getKey(ref.byteSnapshotId)) ===
+    undefined
+  )
+    return undefined;
+  const content = await tx.objectStore("fileContents").get(ref.byteSnapshotId);
+  return content && readStoredBytes(content.bytes);
 }
 
 type OwnerTransaction = IDBPTransaction<
@@ -539,16 +589,24 @@ export async function collectUnreferencedByteSnapshots(
   const keys = candidates ? [...candidates] : await snapshots.getAllKeys();
   if (keys.length === 0) return;
   const referenced = await referencedByteSnapshots(transaction);
-  for (const key of keys) if (!referenced.has(key)) await snapshots.delete(key);
+  for (const key of keys) {
+    if (referenced.has(key)) continue;
+    await snapshots.delete(key);
+    await deleteUnownedFileContent(transaction, key);
+  }
 }
 
 export const byteSnapshotOwnerStores = [
   "byteSnapshots",
+  "fileContents",
+  "localFiles",
   "pendingOperations",
   "conflicts",
   "settings",
   "moveIntents",
-] as const satisfies ReadonlyArray<ByteSnapshotOwnerStore | "byteSnapshots">;
+] as const satisfies ReadonlyArray<
+  ByteSnapshotOwnerStore | "byteSnapshots" | "fileContents" | "localFiles"
+>;
 
 export async function collectUnreferencedByteSnapshotsIn(
   database: SlateDatabase,

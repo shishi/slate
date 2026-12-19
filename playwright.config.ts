@@ -62,6 +62,7 @@ export default defineConfig({
       testMatch: [
         "first-usable.spec.ts",
         "ui-controls.spec.ts",
+        "snapshot-worker-update.spec.ts",
         "explorer-preferences.spec.ts",
         "viewers.spec.ts",
         "workspace-toc.spec.ts",
@@ -85,6 +86,7 @@ export default defineConfig({
       testMatch: [
         "first-usable.spec.ts",
         "ui-controls.spec.ts",
+        "snapshot-worker-update.spec.ts",
         "explorer-preferences.spec.ts",
         "viewers.spec.ts",
         "workspace-toc.spec.ts",

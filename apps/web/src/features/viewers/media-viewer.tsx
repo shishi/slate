@@ -1,4 +1,5 @@
 import { type ReactNode, useState } from "react";
+import { readDownloadBlob } from "../../../worker/vault-content";
 import { ja } from "../../ui/ja";
 
 function filename(path: string): string {
@@ -8,13 +9,11 @@ function filename(path: string): string {
 export async function downloadFile(
   path: string,
   content?: string | Uint8Array | Blob,
-  url = `/api/v1/content?path=${encodeURIComponent(path)}`,
+  url?: string,
 ): Promise<void> {
   let blob: Blob;
   if (content === undefined) {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error("download_failed");
-    blob = await response.blob();
+    blob = await readDownloadBlob(path, url);
   } else if (content instanceof Blob) {
     blob = content;
   } else {

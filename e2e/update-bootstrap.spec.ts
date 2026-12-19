@@ -9,6 +9,58 @@ import {
 
 const webRoot = resolve(process.env.SLATE_UPDATE_WEB_ROOT ?? "apps/web/dist");
 
+async function readPendingAttachment(page: Page, path: string) {
+  return page.evaluate(async (path) => {
+    const request = <T>(reading: IDBRequest<T>) =>
+      new Promise<T>((resolve, reject) => {
+        reading.onsuccess = () => resolve(reading.result);
+        reading.onerror = () => reject(reading.error);
+      });
+    const database = await request(indexedDB.open("slate"));
+    try {
+      const store = database.version === 8 ? "byteSnapshots" : "fileContents";
+      const tx = database.transaction([
+        ...new Set(["pendingOperations", "byteSnapshots", store, "replica"]),
+      ]);
+      const entries = await request<
+        Array<{
+          path: string;
+          upload?: { content: { byteSnapshotId: string }; request?: unknown };
+        }>
+      >(tx.objectStore("pendingOperations").getAll());
+      const upload = entries.find((entry) => entry.path === path)?.upload;
+      const id = upload?.content.byteSnapshotId;
+      if (!id) return null;
+      const [owner, content, replica] = await Promise.all([
+        database.version === 8
+          ? undefined
+          : request(tx.objectStore("byteSnapshots").get(id)),
+        request<{ bytes: Uint8Array | Blob } | undefined>(
+          tx.objectStore(store).get(id),
+        ),
+        request(tx.objectStore("replica").get(path)),
+      ]);
+      if (
+        !content ||
+        (database.version !== 8 &&
+          (!owner || owner.id !== id || Object.keys(owner).length !== 1))
+      )
+        return null;
+      const bytes =
+        content.bytes instanceof Blob
+          ? new Uint8Array(await content.bytes.arrayBuffer())
+          : content.bytes;
+      return {
+        bytes: Array.from(bytes),
+        canonicalPending: !!upload?.request,
+        replica: replica ?? null,
+      };
+    } finally {
+      database.close();
+    }
+  }, path);
+}
+
 async function waitForUpdate(page: Page): Promise<void> {
   await findWorkerUpdate(page);
   await expect(page.getByRole("status", { name: "アプリ更新" })).toBeVisible({
@@ -275,45 +327,7 @@ test("freezes late link and attachment completions while retaining pending uploa
       buffer: pendingBytes,
     });
     await expect
-      .poll(() =>
-        page.evaluate(async (path) => {
-          const database = await new Promise<IDBDatabase>((resolve, reject) => {
-            const opening = indexedDB.open("slate");
-            opening.onsuccess = () => resolve(opening.result);
-            opening.onerror = () => reject(opening.error);
-          });
-          const request = <T>(reading: IDBRequest<T>) =>
-            new Promise<T>((resolve, reject) => {
-              reading.onsuccess = () => resolve(reading.result);
-              reading.onerror = () => reject(reading.error);
-            });
-          try {
-            const transaction = database.transaction(
-              ["pendingOperations", "byteSnapshots"],
-              "readonly",
-            );
-            const entries = await request<
-              Array<{
-                path: string;
-                upload?: { content: { byteSnapshotId: string } };
-              }>
-            >(transaction.objectStore("pendingOperations").getAll());
-            const reference = entries.find((entry) => entry.path === path)
-              ?.upload?.content;
-            // The pending upload refers to bytes stored once in byteSnapshots.
-            const snapshot = reference
-              ? await request<{ bytes: Uint8Array } | undefined>(
-                  transaction
-                    .objectStore("byteSnapshots")
-                    .get(reference.byteSnapshotId),
-                )
-              : undefined;
-            return snapshot ? [...snapshot.bytes] : null;
-          } finally {
-            database.close();
-          }
-        }, pendingPath),
-      )
+      .poll(async () => (await readPendingAttachment(page, pendingPath))?.bytes)
       .toEqual([...pendingBytes]);
     await editor.press("Control+End");
     await editor.press("Enter");
@@ -371,64 +385,10 @@ test("freezes late link and attachment completions while retaining pending uploa
       JSON.stringify({ elapsed, injectedWorkerDelay: 1000 }),
     );
     expect(elapsed).toBeLessThanOrEqual(3000);
-    const retained = await page.evaluate(async (path) => {
-      const database = await new Promise<IDBDatabase>((resolve, reject) => {
-        const opening = indexedDB.open("slate");
-        opening.onsuccess = () => resolve(opening.result);
-        opening.onerror = () => reject(opening.error);
-      });
-      try {
-        const entries = await new Promise<
-          Array<{
-            path: string;
-            upload?: {
-              content: { byteSnapshotId: string };
-              request?: unknown;
-            };
-          }>
-        >((resolve, reject) => {
-          const reading = database
-            .transaction("pendingOperations")
-            .objectStore("pendingOperations")
-            .getAll();
-          reading.onsuccess = () => resolve(reading.result);
-          reading.onerror = () => reject(reading.error);
-        });
-        const record = entries.find((entry) => entry.path === path);
-        // The pending upload refers to bytes stored once in byteSnapshots.
-        const reference = record?.upload?.content;
-        const snapshot = reference
-          ? await new Promise<{ bytes: Uint8Array } | undefined>(
-              (resolve, reject) => {
-                const reading = database
-                  .transaction("byteSnapshots")
-                  .objectStore("byteSnapshots")
-                  .get(reference.byteSnapshotId);
-                reading.onsuccess = () => resolve(reading.result);
-                reading.onerror = () => reject(reading.error);
-              },
-            )
-          : undefined;
-        const replica = await new Promise<unknown>((resolve, reject) => {
-          const reading = database
-            .transaction("replica")
-            .objectStore("replica")
-            .get(path);
-          reading.onsuccess = () => resolve(reading.result ?? null);
-          reading.onerror = () => reject(reading.error);
-        });
-        return {
-          bytes: snapshot ? [...snapshot.bytes] : null,
-          canonicalPending: Boolean(record?.upload?.request),
-          replica,
-        };
-      } finally {
-        database.close();
-      }
-    }, pendingPath);
+    const retained = await readPendingAttachment(page, pendingPath);
     console.log("pending-upload-after-update", JSON.stringify(retained));
-    expect(retained.bytes).toEqual([...pendingBytes]);
-    expect(retained.canonicalPending).toBe(true);
+    expect(retained?.bytes).toEqual([...pendingBytes]);
+    expect(retained?.canonicalPending).toBe(true);
     await page
       .getByRole("button", { name: "Vault 全体を同期", exact: true })
       .click();
@@ -770,7 +730,7 @@ test("retains edits after update delivery fails and permits a retry", async ({
       ServiceWorker.prototype.postMessage = function (...args) {
         if (args[0]?.type === "SKIP_WAITING")
           throw new Error("acceptance update channel failed");
-        return original.apply(this, args);
+        return Reflect.apply(original, this, args);
       };
     });
     const before = await page.evaluate(() => performance.timeOrigin);

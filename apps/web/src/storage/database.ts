@@ -5,6 +5,7 @@ import {
   type IDBPTransaction,
   openDB,
   type StoreNames,
+  unwrap,
 } from "idb";
 import type { TextFormat } from "../../../../shared/text-codec";
 import type {
@@ -29,16 +30,19 @@ import { sha256Digest } from "../ui/browser-crypto";
 import {
   type ByteSnapshotId,
   ByteSnapshotMissingError,
-  type ByteSnapshotRecord,
   type ByteSnapshotRef,
+  commitAtomically,
   isByteSnapshotRef,
   mapConflictBytes,
   mapMoveIntentBytes,
   mapOperationBytes,
   mapPendingBytes,
 } from "./byte-snapshots";
+import { readStoredBytes } from "./bytes";
 import type { PositionedDeviceWrite } from "./device-write-order";
 import type { DraftSnapshot } from "./draft-queue";
+import { prepareFileContentFormat } from "./file-content-format";
+import { ensureFileContent, type FileContentRecord } from "./file-contents";
 
 export type ReplicaRecord = {
   frontmatterSource?: string;
@@ -109,6 +113,7 @@ export type PendingUpload<Bytes = ByteSnapshotRef> = {
   client: string;
   attachment?: true;
   offlineRequest?: OfflineUploadRequest;
+  offlineRequestDigest?: string;
   request?:
     | ({ kind: "upload" } & Omit<
         PostApiV1OperationsUploadParams,
@@ -218,6 +223,8 @@ export type SyncOperationReceipt = {
       merged?: boolean;
       createdAt?: number;
       offlineUpload?: OfflineUploadConfirmation;
+      offlineRequestDigest?: string;
+      offlineConflict?: true;
       result?: OperationResult;
       attachment?: true;
       serverRequest?: never;
@@ -338,7 +345,7 @@ export type SettingRecord =
     }
   | {
       /** Present while records of an earlier layout may still embed their bytes. */
-      key: "embeddedBytesPending";
+      key: "embeddedBytesPending" | "localFilesMigrationPending";
       value: true;
     };
 
@@ -464,9 +471,15 @@ export interface SlateDatabaseSchema extends DBSchema {
     key: string;
     value: UndoIntentRecord;
   };
+  localFiles: {
+    key: string;
+    value: { path: string; contentId: ByteSnapshotId; replacesOpfs?: true };
+    indexes: { contentId: ByteSnapshotId };
+  };
+  fileContents: { key: ByteSnapshotId; value: FileContentRecord };
   byteSnapshots: {
     key: ByteSnapshotId;
-    value: ByteSnapshotRecord;
+    value: { id: ByteSnapshotId };
   };
 }
 
@@ -485,7 +498,7 @@ export class DatabaseMigrationRequiredError extends Error {
   }
 }
 
-const DATABASE_VERSION = 8;
+const DATABASE_VERSION = 9;
 const EMBEDDED_BYTES_PENDING = "embeddedBytesPending";
 const DATABASE_OPEN_START_TIMEOUT_MS = 2_000;
 // Rejected open promises can still leave uncancellable requests in IndexedDB's queue.
@@ -500,19 +513,21 @@ type UpgradeTransaction = IDBPTransaction<
 type StoredBytes = Uint8Array | ByteSnapshotRef;
 
 /** A readwrite transaction that reaches the disk before it completes, where the browser can promise that. */
-function durableTransaction<Store extends StoreNames<SlateDatabaseSchema>>(
+export function durableTransaction<
+  Stores extends ArrayLike<StoreNames<SlateDatabaseSchema>>,
+>(
   database: SlateDatabase,
-  store: Store,
-): IDBPTransaction<SlateDatabaseSchema, [Store], "readwrite"> {
+  stores: Stores,
+): IDBPTransaction<SlateDatabaseSchema, Stores, "readwrite"> {
   try {
-    return database.transaction(store, "readwrite", { durability: "strict" });
+    return database.transaction(stores, "readwrite", { durability: "strict" });
   } catch {
-    return database.transaction(store, "readwrite");
+    return database.transaction(stores, "readwrite");
   }
 }
 
 /**
- * Moves byte arrays that earlier versions embedded in records into `byteSnapshots`.
+ * Moves byte arrays that earlier versions embedded in records into `fileContents`.
  * Equal bytes get one snapshot, so records that earlier compared equal by content
  * (a claim and the pending operation it became) still compare equal by reference.
  * Version 7 UUID snapshots stay readable until all of their owners have moved.
@@ -537,9 +552,9 @@ async function moveEmbeddedBytes(
     value: unknown,
   ) => {
     signal?.throwIfAborted();
-    const transaction = durableTransaction(database, store);
+    const transaction = durableTransaction(database, [store]);
     void transaction.done.catch(() => undefined);
-    await transaction.store[method](value as never);
+    await transaction.objectStore(store)[method](value as never);
     await transaction.done;
   };
   const snapshotFor = async (value: StoredBytes): Promise<ByteSnapshotRef> => {
@@ -548,19 +563,25 @@ async function moveEmbeddedBytes(
       if (/^[0-9a-f]{64}$/.test(value.byteSnapshotId)) return value;
       const converted = convertedIds.get(value.byteSnapshotId);
       if (converted) return converted;
-      const snapshot = await database.get(
-        "byteSnapshots",
-        value.byteSnapshotId,
-      );
+      const snapshot = await database.get("fileContents", value.byteSnapshotId);
       if (!snapshot) throw new ByteSnapshotMissingError();
-      bytes = snapshot.bytes;
+      bytes = await readStoredBytes(snapshot.bytes);
     } else bytes = value;
     const byteSnapshotId = (await sha256Digest(bytes)) as ByteSnapshotId;
-    if ((await database.getKey("byteSnapshots", byteSnapshotId)) === undefined)
-      await write("byteSnapshots", "add", {
-        id: byteSnapshotId,
-        bytes,
-      } satisfies ByteSnapshotRecord);
+    signal?.throwIfAborted();
+    await commitAtomically(
+      durableTransaction(database, ["byteSnapshots", "fileContents"]),
+      async (tx) => {
+        if (
+          (await tx.objectStore("fileContents").getKey(byteSnapshotId)) ===
+          undefined
+        )
+          await tx
+            .objectStore("fileContents")
+            .add({ id: byteSnapshotId, bytes });
+        await tx.objectStore("byteSnapshots").put({ id: byteSnapshotId });
+      },
+    );
     const ref = { byteSnapshotId, byteLength: bytes.byteLength };
     if (isByteSnapshotRef(value)) convertedIds.set(value.byteSnapshotId, ref);
     return ref;
@@ -652,8 +673,11 @@ async function moveEmbeddedBytes(
     IDBKeyRange.bound("syncOperationOutcome:", "syncOperationOutcome:\uffff"),
   );
   signal?.throwIfAborted();
-  const gc = durableTransaction(database, "byteSnapshots");
-  await Promise.all(legacyIds.map((id) => gc.store.delete(id)));
+  const gc = durableTransaction(database, ["byteSnapshots", "fileContents"]);
+  for (const id of legacyIds) {
+    await gc.objectStore("byteSnapshots").delete(id);
+    await gc.objectStore("fileContents").delete(id);
+  }
   await gc.done;
 }
 
@@ -738,15 +762,44 @@ function openSlateDatabaseVersion(
             .objectStore("pendingOperations")
             .createIndex("trashActor", "trash.actor", { unique: false });
         }
-        if (oldVersion < 7)
-          database.createObjectStore("byteSnapshots", { keyPath: "id" });
+        if (oldVersion < 9) {
+          database
+            .createObjectStore("localFiles", { keyPath: "path" })
+            .createIndex("contentId", "contentId");
+          if (oldVersion >= 7)
+            unwrap(transaction.objectStore("byteSnapshots")).name =
+              "fileContents";
+          else database.createObjectStore("fileContents", { keyPath: "id" });
+          const snapshots = database.createObjectStore("byteSnapshots", {
+            keyPath: "id",
+          });
+          if (oldVersion >= 7)
+            transaction
+              .objectStore("fileContents")
+              .getAllKeys()
+              .then((ids) =>
+                Promise.all(ids.map((id) => snapshots.add({ id }))),
+              )
+              .catch((error: unknown) => {
+                upgradeFailure ??= error;
+                abortUpgrade();
+              });
+          if (oldVersion > 0)
+            transaction
+              .objectStore("settings")
+              .put({ key: "localFilesMigrationPending", value: true })
+              .catch((error: unknown) => {
+                upgradeFailure ??= error;
+                abortUpgrade();
+              });
+        }
       } catch (error) {
         upgradeFailure = error;
         transaction.abort();
         return;
       }
       // Records of an earlier layout embed their bytes until `upgradeSlateDatabase` moves them.
-      if (oldVersion > 0)
+      if (oldVersion > 0 && oldVersion < 8)
         transaction
           .objectStore("settings")
           .put({ key: EMBEDDED_BYTES_PENDING, value: true })
@@ -851,17 +904,66 @@ export async function openSlateDatabase(
   const database = await openSlateDatabaseVersion(name);
   // An interrupted conversion leaves records that embed their bytes, which only
   // `upgradeSlateDatabase` reads.
-  const unconverted = await database
-    .get("settings", EMBEDDED_BYTES_PENDING)
-    .catch((error: unknown) => {
-      database.close();
-      throw error;
-    });
-  if (unconverted) {
+  try {
+    const [embedded, legacyFiles] = await Promise.all([
+      database.get("settings", EMBEDDED_BYTES_PENDING),
+      database.get("settings", "localFilesMigrationPending"),
+    ]);
+    if (embedded || legacyFiles) throw new DatabaseMigrationRequiredError();
+    await prepareFileContentFormat(unwrap(database));
+  } catch (error) {
     database.close();
-    throw new DatabaseMigrationRequiredError();
+    throw error;
   }
   return database;
+}
+
+interface LegacyVaultSchema extends DBSchema {
+  files: { key: string; value: { path: string; content: Uint8Array } };
+}
+
+async function moveLegacyVaultFiles(
+  database: SlateDatabase,
+  signal?: AbortSignal,
+) {
+  const name = "slate-local-vault";
+  if (!(await storedDatabaseVersion(name))) return;
+  const legacy = await openDB<LegacyVaultSchema>(name, 1);
+  try {
+    for (const path of await legacy.getAllKeys("files")) {
+      signal?.throwIfAborted();
+      if ((await database.getKey("localFiles", path)) === undefined) {
+        const row = await legacy.get("files", path);
+        if (!row) continue;
+        const id = (await sha256Digest(row.content)) as ByteSnapshotId;
+        signal?.throwIfAborted();
+        const tx = durableTransaction(database, [
+          "localFiles",
+          "fileContents",
+          "settings",
+        ]);
+        const migrated = await commitAtomically(tx, async (tx) => {
+          if (
+            !(await tx
+              .objectStore("settings")
+              .get("localFilesMigrationPending"))
+          )
+            return false;
+          const files = tx.objectStore("localFiles");
+          if ((await files.getKey(path)) === undefined) {
+            await ensureFileContent(tx, id, row.content);
+            await files.add({ path, contentId: id });
+          }
+          return true;
+        });
+        if (!migrated) return;
+      }
+      signal?.throwIfAborted();
+      await legacy.delete("files", path);
+    }
+  } finally {
+    legacy.close();
+  }
 }
 
 // The caller holds the exclusive local-data session lock until this settles.
@@ -874,9 +976,14 @@ export async function upgradeSlateDatabase(
     signal,
   });
   try {
+    await prepareFileContentFormat(unwrap(database));
     if (await database.get("settings", EMBEDDED_BYTES_PENDING)) {
       await moveEmbeddedBytes(database, signal);
       await database.delete("settings", EMBEDDED_BYTES_PENDING);
+    }
+    if (await database.get("settings", "localFilesMigrationPending")) {
+      await moveLegacyVaultFiles(database, signal);
+      await database.delete("settings", "localFilesMigrationPending");
     }
   } finally {
     database.close();
@@ -912,7 +1019,7 @@ export async function writeDraft(
   database: SlateDatabase,
   snapshot: DraftSnapshot,
 ): Promise<void> {
-  const transaction = durableTransaction(database, "drafts");
+  const transaction = durableTransaction(database, ["drafts"] as const);
   await transaction.store.put(snapshot);
   await transaction.done;
 }

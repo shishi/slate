@@ -1,5 +1,6 @@
 import { FOREGROUND_REQUEST_TIMEOUT_MS } from "../src/api/foreground-budget";
 import { localFileView } from "../src/storage/local-file-view";
+import { readOpfsFile } from "../src/storage/opfs-file";
 
 function idbResult(request) {
   return new Promise((resolve, reject) => {
@@ -9,29 +10,43 @@ function idbResult(request) {
 }
 
 async function existingDatabase(name) {
-  if (typeof indexedDB.databases !== "function") return null;
+  if (typeof indexedDB === "undefined") return null;
+  if (typeof indexedDB.databases !== "function") {
+    const opening = indexedDB.open(name);
+    let missing = false;
+    opening.onupgradeneeded = () => {
+      missing = true;
+      opening.transaction.abort();
+    };
+    try {
+      return await idbResult(opening);
+    } catch (error) {
+      if (missing) return null;
+      throw error;
+    }
+  }
   if (!(await indexedDB.databases()).some((database) => database.name === name))
     return null;
   return idbResult(indexedDB.open(name));
 }
 
-async function cachedVaultContent(path, request, signal) {
+async function readDeviceSnapshot(path, signal, identify) {
   signal.throwIfAborted();
-  const segments = path.split("/");
-  if (
-    path.includes("\\") ||
-    path.includes("\0") ||
-    segments.some((segment) => !segment || segment === "." || segment === "..")
-  )
-    return null;
   const database = await existingDatabase("slate");
   if (!database) return null;
   let replica;
+  let localOriginal;
   let bytes;
   let normalizedText = false;
+  let cachedBlob;
+  let replacesOpfs = false;
+  let sharedVault = false;
+  let legacyVaultPending = false;
   try {
     // Until the page converts the database, records still hold bytes inline.
     const snapshotStore = database.objectStoreNames.contains("byteSnapshots");
+    sharedVault = database.objectStoreNames.contains("fileContents");
+    const contentStore = sharedVault ? "fileContents" : "byteSnapshots";
     const transaction = database.transaction(
       [
         "replica",
@@ -39,7 +54,8 @@ async function cachedVaultContent(path, request, signal) {
         "conflicts",
         "drafts",
         "moveIntents",
-        ...(snapshotStore ? ["byteSnapshots"] : []),
+        ...(sharedVault ? ["localFiles", "settings"] : []),
+        ...(snapshotStore ? [contentStore] : []),
       ],
       "readonly",
     );
@@ -49,7 +65,7 @@ async function cachedVaultContent(path, request, signal) {
         return undefined;
       return (
         await idbResult(
-          transaction.objectStore("byteSnapshots").get(value.byteSnapshotId),
+          transaction.objectStore(contentStore).get(value.byteSnapshotId),
         )
       )?.bytes;
     };
@@ -65,6 +81,19 @@ async function cachedVaultContent(path, request, signal) {
     const view = localFileView(operations, moves, conflicts).at(path, draft);
     const original = view.original;
     replica = original?.replica ?? storedReplica;
+    const owner = replica?.uploadOperationId;
+    const recovery =
+      owner && conflicts.find((item) => item.operationId === owner)?.upload;
+    const uploadOwner =
+      view.pending?.upload ??
+      (owner &&
+        operations.find((operation) => operation.operationId === owner)
+          ?.upload) ??
+      recovery;
+    localOriginal = Boolean(
+      replica && !replica.synced && uploadOwner && !uploadOwner.request,
+    );
+    identify?.(localOriginal);
     const editable = replica?.kind === "text" || replica?.kind === "html";
     if (editable && view.text !== undefined) {
       bytes = new TextEncoder().encode(view.text);
@@ -73,21 +102,68 @@ async function cachedVaultContent(path, request, signal) {
       bytes = await storedBytes(original.content);
       normalizedText = editable;
     } else {
-      const recovery =
-        !view.write && replica?.uploadOperationId
-          ? conflicts.find(
-              (item) => item.operationId === replica.uploadOperationId,
-            )?.upload
-          : undefined;
+      const moved = view.write?.offline?.entries.find(
+        (entry) => entry.destinationPath === path,
+      );
       const upload =
         view.upload ??
-        recovery?.files?.find((file) => file.path === path) ??
-        recovery;
+        (!view.write &&
+          (recovery?.files?.find((file) => file.path === path) ?? recovery));
+      if (moved && localOriginal) {
+        bytes =
+          moved.rewrittenContent === undefined
+            ? await storedBytes(moved.content)
+            : new TextEncoder().encode(moved.rewrittenContent);
+        normalizedText = editable;
+      }
       if (upload) bytes = await storedBytes(upload.content);
+    }
+    if (!bytes && sharedVault && !(identify && localOriginal)) {
+      const file = await idbResult(
+        transaction.objectStore("localFiles").get(path),
+      );
+      replacesOpfs = file?.replacesOpfs === true;
+      if (file)
+        cachedBlob = (
+          await idbResult(
+            transaction.objectStore(contentStore).get(file.contentId),
+          )
+        )?.bytes;
+      if (!cachedBlob)
+        legacyVaultPending = Boolean(
+          await idbResult(
+            transaction
+              .objectStore("settings")
+              .get("localFilesMigrationPending"),
+          ),
+        );
     }
   } finally {
     database.close();
   }
+  return {
+    replica,
+    bytes,
+    cachedBlob,
+    normalizedText,
+    sharedVault,
+    replacesOpfs,
+    legacyVaultPending,
+    localOriginal,
+  };
+}
+
+async function deviceResponse(snapshot, segments, request, signal, download) {
+  if (!snapshot) return null;
+  const {
+    replica,
+    cachedBlob,
+    sharedVault,
+    replacesOpfs,
+    legacyVaultPending,
+    localOriginal,
+  } = snapshot;
+  let { bytes, normalizedText } = snapshot;
   if (
     !replica ||
     replica.onlineOnly ||
@@ -97,15 +173,20 @@ async function cachedVaultContent(path, request, signal) {
     return null;
   signal.throwIfAborted();
   if (!bytes) {
-    if (typeof navigator.storage?.getDirectory === "function") {
-      let directory = await navigator.storage.getDirectory();
-      for (const segment of segments.slice(0, -1))
-        directory = await directory.getDirectoryHandle(segment);
-      const handle = await directory.getFileHandle(segments.at(-1));
-      const file = await handle.getFile();
+    if (download && localOriginal) return null;
+    if (
+      !replacesOpfs &&
+      typeof navigator.storage?.getDirectory === "function"
+    ) {
+      const file = await readOpfsFile(
+        await navigator.storage.getDirectory(),
+        segments,
+      );
       signal.throwIfAborted();
-      bytes = new Uint8Array(await file.arrayBuffer());
-    } else {
+      if (file) bytes = new Uint8Array(await file.arrayBuffer());
+    }
+    bytes ??= cachedBlob;
+    if (!bytes && !replacesOpfs && (!sharedVault || legacyVaultPending)) {
       const fallback = await existingDatabase("slate-local-vault");
       if (!fallback) return null;
       try {
@@ -114,7 +195,7 @@ async function cachedVaultContent(path, request, signal) {
             fallback
               .transaction("files", "readonly")
               .objectStore("files")
-              .get(path),
+              .get(replica.path),
           )
         )?.content;
       } finally {
@@ -123,7 +204,14 @@ async function cachedVaultContent(path, request, signal) {
     }
     normalizedText = replica.kind === "text" || replica.kind === "html";
   }
-  if (bytes && normalizedText) {
+  if (
+    bytes &&
+    normalizedText &&
+    (replica.textFormat?.bom ||
+      replica.textFormat?.encoding?.startsWith("utf-16"))
+  ) {
+    if (!ArrayBuffer.isView(bytes))
+      bytes = new Uint8Array(await bytes.arrayBuffer());
     const format = replica.textFormat;
     if (format?.encoding === "utf-16le" || format?.encoding === "utf-16be") {
       const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
@@ -149,6 +237,11 @@ async function cachedVaultContent(path, request, signal) {
   )
     ? replica.mediaType
     : "application/octet-stream";
+  if (download) {
+    return ArrayBuffer.isView(bytes)
+      ? new Blob([bytes], { type: mediaType })
+      : bytes.slice(0, bytes.size, mediaType);
+  }
   const headers = {
     "Content-Type": mediaType,
     "X-Content-Type-Options": "nosniff",
@@ -158,14 +251,14 @@ async function cachedVaultContent(path, request, signal) {
       ? { "Content-Security-Policy": "sandbox; default-src 'none'" }
       : {}),
   };
+  const size = ArrayBuffer.isView(bytes) ? bytes.byteLength : bytes.size;
   const range = request.headers.get("Range");
   if (range) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(range);
     const suffix = match && !match[1] ? Number(match[2]) : null;
     const start =
-      suffix !== null ? Math.max(0, bytes.length - suffix) : Number(match?.[1]);
-    const end =
-      suffix !== null || !match?.[2] ? bytes.length - 1 : Number(match[2]);
+      suffix !== null ? Math.max(0, size - suffix) : Number(match?.[1]);
+    const end = suffix !== null || !match?.[2] ? size - 1 : Number(match[2]);
     if (
       !match ||
       (!match[1] && !match[2]) ||
@@ -174,13 +267,13 @@ async function cachedVaultContent(path, request, signal) {
       !Number.isSafeInteger(end) ||
       start < 0 ||
       start > end ||
-      start >= bytes.length
+      start >= size
     )
       return new Response(null, {
         status: 416,
-        headers: { ...headers, "Content-Range": `bytes */${bytes.length}` },
+        headers: { ...headers, "Content-Range": `bytes */${size}` },
       });
-    const lastByte = Math.min(end, bytes.length - 1);
+    const lastByte = Math.min(end, size - 1);
     return new Response(
       request.method === "HEAD" ? null : bytes.slice(start, lastByte + 1),
       {
@@ -188,34 +281,69 @@ async function cachedVaultContent(path, request, signal) {
         headers: {
           ...headers,
           "Content-Length": String(lastByte - start + 1),
-          "Content-Range": `bytes ${start}-${lastByte}/${bytes.length}`,
+          "Content-Range": `bytes ${start}-${lastByte}/${size}`,
         },
       },
     );
   }
   return new Response(request.method === "HEAD" ? null : bytes, {
-    headers: { ...headers, "Content-Length": String(bytes.length) },
+    headers: { ...headers, "Content-Length": String(size) },
   });
 }
 
-async function readDeviceResponse(path, request, signal) {
-  const read = () => cachedVaultContent(path, request, signal);
+async function readDeviceResponse(path, request, signal, identify) {
+  const segments = path.split("/");
+  if (
+    path.includes("\\") ||
+    path.includes("\0") ||
+    segments.some((segment) => !segment || segment === "." || segment === "..")
+  )
+    return null;
+  const download = Boolean(identify);
+  const readLocked = async () =>
+    deviceResponse(
+      await readDeviceSnapshot(path, signal),
+      segments,
+      request,
+      signal,
+      download,
+    );
+  const read = async () => {
+    if (download) {
+      const snapshot = await readDeviceSnapshot(path, signal, identify);
+      if (!snapshot?.replica || snapshot.replica.onlineOnly) return null;
+      if (
+        !navigator.locks ||
+        snapshot.localOriginal ||
+        snapshot.bytes ||
+        snapshot.replacesOpfs
+      )
+        return deviceResponse(snapshot, segments, request, signal, true);
+    }
+    return navigator.locks
+      ? navigator.locks.request(
+          "slate-browser-mutation",
+          { signal },
+          readLocked,
+        )
+      : readLocked();
+  };
   return navigator.locks
     ? navigator.locks.request(
         "slate-local-data-session",
         { mode: "shared", signal },
-        () =>
-          navigator.locks.request("slate-browser-mutation", { signal }, read),
+        read,
       )
     : read();
 }
 
 function requireContent(response) {
-  if (!response?.ok) throw new Error("content_unavailable");
+  if (!(response instanceof Blob) && !response?.ok)
+    throw new Error("content_unavailable");
   return response;
 }
 
-async function serveVaultContent(request, path) {
+export async function serveVaultContent(request, path, download = false) {
   request.signal.throwIfAborted();
   const network = new AbortController();
   const server = fetch(request, {
@@ -224,29 +352,53 @@ async function serveVaultContent(request, path) {
     signal: AbortSignal.any([request.signal, network.signal]),
   }).then(requireContent);
 
-  let timer;
-  try {
-    const early = await Promise.race([
-      server.catch(() => undefined),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, FOREGROUND_REQUEST_TIMEOUT_MS);
-      }),
-    ]);
-    if (early) return early;
-  } finally {
-    clearTimeout(timer);
-  }
-
-  request.signal.throwIfAborted();
   const device = new AbortController();
   const signal = AbortSignal.any([request.signal, device.signal]);
-  const aborted = new Promise((_, reject) => {
-    signal.addEventListener("abort", () => reject(signal.reason), {
-      once: true,
-    });
-  });
-  const local = readDeviceResponse(path, request, signal).catch(() => null);
+  const origin = download ? Promise.withResolvers() : undefined;
+  const prepareLocal = () =>
+    readDeviceResponse(path, request, signal, origin?.resolve).then(
+      (result) => {
+        origin?.resolve(false);
+        return result;
+      },
+      (error) => {
+        origin?.reject(error);
+        return null;
+      },
+    );
+  let local = download ? prepareLocal() : undefined;
+  let timer;
   try {
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(resolve, FOREGROUND_REQUEST_TIMEOUT_MS);
+    });
+    const preferred = Promise.race([server.catch(() => undefined), deadline]);
+    if (
+      origin &&
+      (await Promise.race([
+        origin.promise,
+        new Promise((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          }),
+        ),
+      ]).catch((error) => {
+        network.abort();
+        throw error;
+      }))
+    ) {
+      network.abort();
+      return requireContent(await local);
+    }
+    const early = await preferred;
+    if (early) return early;
+    request.signal.throwIfAborted();
+    const aborted = new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+    });
+    local ??= prepareLocal();
     const available = Promise.any([
       server.then((response) => ({ response, local: false })),
       local.then(requireContent).then((response) => ({
@@ -261,42 +413,29 @@ async function serveVaultContent(request, path) {
     request.signal.throwIfAborted();
     return (await local) ?? new Response(null, { status: 503 });
   } finally {
+    clearTimeout(timer);
     device.abort();
   }
 }
 
-self.addEventListener("fetch", (event) => {
-  const url = new URL(event.request.url);
+export async function readDownloadBlob(
+  path,
+  source = `/api/v1/content?path=${encodeURIComponent(path)}`,
+) {
+  const url = new URL(source, document.baseURI);
   if (
-    url.origin !== self.location.origin ||
+    url.origin !== location.origin ||
     url.pathname !== "/api/v1/content" ||
-    event.request.headers.get("X-Slate-Server-Content") === "true" ||
-    !["GET", "HEAD"].includes(event.request.method)
-  )
-    return;
-  event.respondWith(
-    serveVaultContent(event.request, url.searchParams.get("path") ?? ""),
-  );
-});
-
-// Only content reads need this worker among API requests. Sending the rest
-// straight to the network keeps the frequent status checks of open pages
-// from holding the outgoing worker busy, which in Chromium stalls
-// skipWaiting() and leaves an applied update waiting.
-self.addEventListener("install", (event) => {
-  if (typeof event.addRoutes !== "function") return;
-  event.waitUntil(
-    event
-      .addRoutes([
-        {
-          condition: { urlPattern: { pathname: "/api/v1/content" } },
-          source: "fetch-event",
-        },
-        {
-          condition: { urlPattern: { pathname: "/api/*" } },
-          source: "network",
-        },
-      ])
-      .catch(() => undefined),
-  );
-});
+    url.searchParams.size !== 1 ||
+    url.searchParams.get("path") !== path
+  ) {
+    const response = await fetch(source);
+    if (!response.ok) throw new Error("download_failed");
+    return response.blob();
+  }
+  const request = new Request(url, {
+    headers: { "X-Slate-Server-Content": "true" },
+  });
+  const selected = await serveVaultContent(request, path, true);
+  return selected instanceof Blob ? selected : requireContent(selected).blob();
+}

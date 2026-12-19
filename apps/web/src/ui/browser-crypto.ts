@@ -1,4 +1,5 @@
-import { digestBytes } from "./sha256";
+import { supportsOpfsWrites } from "../storage/opfs-file";
+import { digestBytes, readHashedBlobs, type UploadRead } from "./sha256";
 
 export function operationId(): string {
   if (typeof globalThis.crypto.randomUUID === "function") {
@@ -44,25 +45,29 @@ export async function hashByteCopy(content: Uint8Array): Promise<HashedBytes> {
   return runByteWorker(bytes);
 }
 
-type UploadBytes = Uint8Array<ArrayBuffer>[];
+type UploadBytes = Array<HashedBytes & { body?: Blob }>;
 
-export async function readUploadBytes(
+export async function readHashedUpload(
   files: readonly Blob[],
+  prepareBody?: boolean,
 ): Promise<UploadBytes> {
-  if (
-    typeof Worker === "undefined" ||
-    files.reduce((total, file) => total + file.size, 0) <= chunkSize
-  )
-    return Promise.all(
-      files.map(async (file) => new Uint8Array(await file.arrayBuffer())),
-    );
-  return runByteWorker(files);
+  const useWorker =
+    typeof Worker !== "undefined" &&
+    files.reduce((total, file) => total + file.size, 0) > chunkSize;
+  const request = {
+    files,
+    prepareBody:
+      prepareBody ??
+      (!supportsOpfsWrites() ||
+        (useWorker && files.length === 1 && navigator.onLine !== false)),
+  };
+  return useWorker ? runByteWorker(request) : readHashedBlobs(request);
 }
 
-function runByteWorker(input: readonly Blob[]): Promise<UploadBytes>;
+function runByteWorker(input: UploadRead): Promise<UploadBytes>;
 function runByteWorker(input: Uint8Array<ArrayBuffer>): Promise<HashedBytes>;
 async function runByteWorker(
-  input: readonly Blob[] | Uint8Array<ArrayBuffer>,
+  input: UploadRead | Uint8Array<ArrayBuffer>,
 ): Promise<UploadBytes | HashedBytes> {
   const worker = new Worker(new URL("./sha256.worker.ts", import.meta.url), {
     type: "module",

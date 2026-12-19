@@ -282,54 +282,61 @@ test("deleted edits can be discarded offline after confirmation without changing
     page.getByText("サーバーでは削除されています", { exact: true }),
   ).toBeVisible();
   await page.context().setOffline(true);
-  await page.evaluate(async () => {
-    await new Promise<void>((acquired) => {
-      void navigator.locks.request("slate-browser-sync", async () => {
-        acquired();
-        await new Promise<void>((release) => {
-          Object.assign(window, { releaseDiscardLock: release });
-        });
-      });
-    });
-  });
+  const saving = await page.evaluateHandle(
+    ({ path, latest }) => {
+      const held = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const put = IDBObjectStore.prototype.put;
+      // The claim is written before the offline save takes the file mutation lock.
+      IDBObjectStore.prototype.put = function (...args) {
+        const request = put.apply(this, args);
+        const claim = args[0]?.value;
+        if (
+          this.name === "settings" &&
+          claim?.kind === "pending" &&
+          claim.requestedPath === path &&
+          claim.payload.content === latest
+        ) {
+          IDBObjectStore.prototype.put = put;
+          void navigator.locks.request("slate-browser-mutation", async () => {
+            held.resolve();
+            await resume.promise;
+          });
+        }
+        return request;
+      };
+      return { held: held.promise, release: () => resume.resolve() };
+    },
+    { path, latest },
+  );
   await editor.fill(latest);
   await expect(
     page
       .getByRole("region", { name: "ローカル版", exact: true })
       .locator("pre"),
   ).toHaveText(latest);
-  await expect
-    .poll(async () =>
-      page.evaluate(
-        async () =>
-          (await navigator.locks.query()).pending?.some(
-            (lock) => lock.name === "slate-browser-sync",
-          ) ?? false,
-      ),
-    )
-    .toBe(true);
-  expect((await create(server)).ok()).toBe(true);
-  page.once("dialog", (dialog) => dialog.dismiss());
-  const discard = page.getByRole("button", {
-    name: "編集内容を破棄",
-    exact: true,
-  });
-  await discard.click();
-  await expect(editor).toHaveText(latest);
-  await expect(
-    page.getByText("サーバーでは削除されています", { exact: true }),
-  ).toBeVisible();
-  page.once("dialog", (dialog) => dialog.accept());
-  await discard.click();
-  await expect(editor).toHaveAttribute("contenteditable", "false");
-  await page
-    .getByRole("treeitem", { name: otherPath, exact: true })
-    .press("Enter");
-  await page.evaluate(() => {
-    (
-      window as Window & { releaseDiscardLock: () => void }
-    ).releaseDiscardLock();
-  });
+  await saving.evaluate((save) => save.held);
+  try {
+    expect((await create(server)).ok()).toBe(true);
+    page.once("dialog", (dialog) => dialog.dismiss());
+    const discard = page.getByRole("button", {
+      name: "編集内容を破棄",
+      exact: true,
+    });
+    await discard.click();
+    await expect(editor).toHaveText(latest);
+    await expect(
+      page.getByText("サーバーでは削除されています", { exact: true }),
+    ).toBeVisible();
+    page.once("dialog", (dialog) => dialog.accept());
+    await discard.click();
+    await expect(editor).toHaveAttribute("contenteditable", "false");
+    await page
+      .getByRole("treeitem", { name: otherPath, exact: true })
+      .press("Enter");
+  } finally {
+    await saving.evaluate((save) => save.release());
+  }
   await expect(page.getByRole("tab", { name: path, exact: true })).toHaveCount(
     0,
   );
@@ -411,23 +418,25 @@ test("independent device edits merge through newer typing and local Undo while o
     await secondEditor.fill(remote);
     await expect.poll(async () => (await read()).content).toBe(remote);
     // Type in the unchanged middle so Undo must remain mapped between both remote changes.
-    await editor.focus();
-    // Use the selection API on the real contenteditable only to position input.
-    await editor.evaluate((element) => {
-      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-      let node = walker.nextNode();
-      while (node && !node.textContent?.includes("middle"))
-        node = walker.nextNode();
-      if (!node) throw new Error("middle editor text missing");
-      const offset =
-        (node.textContent ?? "").indexOf("middle") + "middle".length;
-      const range = document.createRange();
-      range.setStart(node, offset);
-      range.collapse(true);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-    });
+    const placeAtMiddle = async (side: "before" | "after") => {
+      await editor.focus();
+      await editor.evaluate((element, side) => {
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const start = node.textContent?.indexOf("middle") ?? -1;
+          if (start < 0) continue;
+          const selection = window.getSelection();
+          if (!selection) throw new Error("editor selection missing");
+          selection.collapse(
+            node,
+            side === "after" ? start + "middle".length : start,
+          );
+          return;
+        }
+        throw new Error("middle editor text missing");
+      }, side);
+    };
+    await placeAtMiddle("after");
     let release = () => {};
     let notify = () => {};
     const held = new Promise<void>((resolve) => {
@@ -454,13 +463,15 @@ test("independent device edits merge through newer typing and local Undo while o
     await page.keyboard.insertText(" local");
     await expect(editor.locator(".cm-line")).toHaveText(local.split("\n"));
     await committed;
-    // Move to a separate middle range: these two input events never join in history.
-    await editor.press("Home");
-    for (let index = 0; index < "<main>".length; index += 1) {
-      await editor.press("ArrowRight");
+    try {
+      await placeAtMiddle("before");
+      await page.keyboard.insertText("newer ");
+      await expect(editor.locator(".cm-line")).toHaveText(
+        local.replace("middle", "newer middle").split("\n"),
+      );
+    } finally {
+      release();
     }
-    await page.keyboard.insertText("newer ");
-    release();
     await expect(editor.locator(".cm-line")).toHaveText(combined.split("\n"));
     await expect.poll(async () => (await read()).content).toBe(combined);
     const file = await read();

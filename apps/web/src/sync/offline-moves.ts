@@ -337,7 +337,7 @@ export class OfflineMoves {
         continue;
       const content =
         replica.entryType === "file"
-          ? await this.vault.read(replica.path)
+          ? await capture.readVaultFile(this.vault, replica.path)
           : undefined;
       if (
         (!replica.synced && !dependentPath(replica.path)) ||
@@ -473,7 +473,7 @@ export class OfflineMoves {
       };
 
       const stored = await putMoveIntent(this.database, move, capture);
-      await this.#apply(stored, capture.bytes);
+      await this.#apply(stored, capture);
       this.observe(stored);
       return {
         operationId: move.operationId,
@@ -490,7 +490,7 @@ export class OfflineMoves {
 
   async #apply(
     intent: MoveIntentRecord,
-    known?: ReadonlyMap<ByteSnapshotId, Uint8Array>,
+    capture?: ByteSnapshotCapture,
   ): Promise<void> {
     const offline = intent.offline;
     if (!offline) return;
@@ -515,11 +515,16 @@ export class OfflineMoves {
         )
           continue;
       }
+      const bytes =
+        entry.rewrittenContent === undefined
+          ? await entryBytes(this.database, entry.content, capture?.bytes)
+          : encoder.encode(entry.rewrittenContent);
       await this.vault.write(
         entry.destinationPath,
+        bytes,
         entry.rewrittenContent === undefined
-          ? await entryBytes(this.database, entry.content, known)
-          : encoder.encode(entry.rewrittenContent),
+          ? entry.content.byteSnapshotId
+          : undefined,
       );
     }
     if (!offline.applied) {
@@ -804,6 +809,7 @@ export class OfflineMoves {
           rewritten
             ? encoder.encode(rewritten.rewrittenSource)
             : await entryBytes(this.database, entry.content),
+          rewritten ? undefined : entry.content.byteSnapshotId,
         );
     }
     offline.dependenciesReady = true;
@@ -915,6 +921,7 @@ export class OfflineMoves {
         "moveIntents",
         "pendingOperations",
         "byteSnapshots",
+        "fileContents",
       ],
       async (transaction) => {
         for (const queued of changedTrash)
@@ -1002,6 +1009,7 @@ export class OfflineMoves {
           await this.vault.write(
             entry.replica.path,
             await entryBytes(this.database, entry.content),
+            entry.content.byteSnapshotId,
           );
       const transaction = this.database.transaction(
         ["replica", "settings", "moveIntents"],

@@ -3,6 +3,7 @@ import { encodeEditableText } from "../../../../shared/text-codec";
 import type { BrowserApi } from "../app";
 import type { BrowserMutationGate } from "../storage/browser-mutation";
 import {
+  ByteSnapshotCapture,
   type ByteSnapshotRef,
   isByteSnapshotRef,
   putMoveIntent,
@@ -52,6 +53,7 @@ export async function recoverOfflineMoves(
   signal?: AbortSignal,
 ): Promise<{ path: string }> {
   const snapshot = await gate.runExclusive(async () => {
+    const capture = new ByteSnapshotCapture();
     const intents = (await database.getAll("moveIntents"))
       .filter((intent) => intent.offline?.applied)
       .sort((left, right) => left.createdAt - right.createdAt);
@@ -192,7 +194,7 @@ export async function recoverOfflineMoves(
           `${destinationPath}/local`,
           replica,
           replica.entryType === "file"
-            ? await vault.read(replica.path)
+            ? await capture.readVaultFile(vault, replica.path)
             : undefined,
         );
         recovery.replicaPaths.push(replica.path);
@@ -310,13 +312,17 @@ export async function recoverOfflineMoves(
           .map((replica) => replica.path),
       ]),
     ];
-    const stored = await putMoveIntent(database, {
-      ...owner,
-      offline: {
-        ...owner.offline,
-        recovery: { ...recovery, entries: [...entries.values()] },
+    const stored = await putMoveIntent(
+      database,
+      {
+        ...owner,
+        offline: {
+          ...owner.offline,
+          recovery: { ...recovery, entries: [...entries.values()] },
+        },
       },
-    });
+      capture,
+    );
     if (!stored.offline?.recovery) throw new Error("move_recovery_unavailable");
     return {
       owner: stored,

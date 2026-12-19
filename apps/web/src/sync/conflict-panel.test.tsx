@@ -8,9 +8,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import "fake-indexeddb/auto";
+import { Blob as NativeBlob, File as NativeFile } from "node:buffer";
 import { openDB } from "idb";
 import { useEffect, useState } from "react";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import "../test/setup";
 import { ApiError, NetworkError } from "../api/client";
 import type { BrowserApi } from "../app";
@@ -49,6 +50,13 @@ import {
   useSyncServices,
 } from "./sync-provider";
 
+// fake-indexeddb uses the host structuredClone, which can serialize the native Blob.
+beforeEach(() => {
+  vi.stubGlobal("Blob", NativeBlob);
+  vi.stubGlobal("File", NativeFile);
+});
+afterEach(() => vi.unstubAllGlobals());
+
 const conflict = {
   operationId: "operation-1",
   path: "note.md",
@@ -75,6 +83,14 @@ function RecoveryProbe() {
         .join("|") ?? "none"}
     </output>
   );
+}
+
+function compatibleContentReader() {
+  return {
+    postMessage(message: { type: string }, [reply]: MessagePort[]) {
+      if (message.type === "SLATE_CONTENT_READER") reply.postMessage(9);
+    },
+  };
 }
 
 function transportApi(saveText: BrowserApi["saveText"]): BrowserApi {
@@ -301,7 +317,7 @@ async function expectSupersededRecoveryArtifactsRetained(
     onLine: true,
     storage: { persist: async () => true },
     serviceWorker: {
-      controller: {},
+      controller: compatibleContentReader(),
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
       register: async () => Object.assign(new EventTarget(), { waiting: null }),
@@ -582,6 +598,104 @@ describe("ConflictPanel", () => {
 });
 
 describe("UpdateBanner", () => {
+  test("keeps old device data unopened until retry activates a compatible offline reader", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { reload });
+    const old = {
+      postMessage: (_message: { type: string }, [reply]: MessagePort[]) =>
+        reply.postMessage(8),
+    };
+    const workers = Object.assign(new EventTarget(), {
+      controller: old,
+      register: vi.fn(),
+    });
+    const candidate = Object.assign(new EventTarget(), {
+      state: "installed",
+      postMessage(message: { type: string }, ports: MessagePort[]) {
+        if (message.type === "SLATE_CONTENT_READER") ports[0].postMessage(9);
+        if (message.type === "SKIP_WAITING") {
+          workers.controller = candidate;
+          workers.dispatchEvent(new Event("controllerchange"));
+        }
+      },
+    });
+    workers.register.mockResolvedValue(
+      Object.assign(new EventTarget(), { active: old, waiting: candidate }),
+    );
+    vi.stubGlobal("navigator", { onLine: false, serviceWorker: workers });
+    const prepare = vi.fn(async () => {});
+    const view = render(
+      <SyncProvider api={transportApi(vi.fn())} prepareDatabase={prepare}>
+        <p>Vault open</p>
+      </SyncProvider>,
+    );
+    try {
+      const retry = await screen.findByRole("button", { name: "再試行" });
+      expect(prepare).not.toHaveBeenCalled();
+      expect(screen.queryByText("Vault open")).toBeNull();
+      fireEvent.click(retry);
+      await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each(["waiting", "installing"] as const)(
+    "keeps the update banner hidden when the first worker is %s",
+    async (stage) => {
+      const databaseName = `first-worker-${crypto.randomUUID()}`;
+      const worker = Object.assign(
+        new EventTarget(),
+        compatibleContentReader(),
+        {
+          state: stage === "waiting" ? "installed" : "installing",
+        },
+      );
+      const registration = Object.assign(new EventTarget(), {
+        active: null as typeof worker | null,
+        waiting: stage === "waiting" ? worker : null,
+        installing: stage === "installing" ? worker : null,
+      });
+      const serviceWorker = Object.assign(new EventTarget(), {
+        controller: null as typeof worker | null,
+        getRegistration: async () => registration,
+        register: async () => registration,
+      });
+      vi.stubGlobal("navigator", {
+        onLine: true,
+        storage: { persist: async () => true },
+        serviceWorker,
+      });
+      const view = render(
+        <SyncProvider
+          api={transportApi(vi.fn())}
+          openDatabase={() => openSlateDatabase(databaseName)}
+        >
+          <p>Vault open</p>
+        </SyncProvider>,
+      );
+      try {
+        await screen.findByText("Vault open");
+        if (stage === "installing") {
+          act(() => {
+            registration.installing = null;
+            registration.active = worker;
+            serviceWorker.controller = worker;
+            worker.state = "installed";
+            worker.dispatchEvent(new Event("statechange"));
+          });
+        }
+        expect(screen.queryByRole("status", { name: "アプリ更新" })).toBeNull();
+      } finally {
+        view.unmount();
+        vi.unstubAllGlobals();
+        await deleteSlateDatabase(databaseName);
+      }
+    },
+  );
+
   async function mountUpdate() {
     const databaseName = `slate-safe-update-${crypto.randomUUID()}`;
     const worker = Object.assign(new EventTarget(), {
@@ -594,7 +708,7 @@ describe("UpdateBanner", () => {
       update: vi.fn(async () => {}),
     });
     const serviceWorker = Object.assign(new EventTarget(), {
-      controller: {},
+      controller: compatibleContentReader(),
       register: async () => registration,
     });
     vi.stubGlobal("navigator", {
@@ -689,7 +803,7 @@ describe("UpdateBanner", () => {
         target: { value: "unsynchronized in the old page" },
       });
       fixture.registration.waiting = null;
-      fixture.serviceWorker.controller = {};
+      fixture.serviceWorker.controller = compatibleContentReader();
       act(() =>
         fixture.serviceWorker.dispatchEvent(new Event("controllerchange")),
       );
@@ -834,7 +948,7 @@ describe("UpdateBanner", () => {
       update,
     });
     const serviceWorker = Object.assign(new EventTarget(), {
-      controller: {},
+      controller: compatibleContentReader(),
       register: vi.fn(async () => registration),
     });
     vi.stubGlobal("navigator", {
@@ -934,7 +1048,7 @@ describe("UpdateBanner", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: Object.assign(new EventTarget(), {
-        controller: {},
+        controller: compatibleContentReader(),
         register: async () => registration,
       }),
     });
@@ -1060,9 +1174,9 @@ describe("SyncProvider", () => {
         expect(prepareDatabase).toHaveBeenCalledOnce();
         const current = await openSlateDatabase(name);
         try {
-          expect(current.version).toBe(8);
+          expect(current.version).toBe(9);
           const transaction = current.transaction(
-            ["pendingOperations", "byteSnapshots"],
+            ["pendingOperations", "fileContents"],
             "readonly",
           );
           const pending = await transaction
@@ -1070,7 +1184,7 @@ describe("SyncProvider", () => {
             .get("kept-upload");
           if (!pending) throw new Error("pending upload missing");
           const hydrated = await hydratePendingOperation(
-            transaction.objectStore("byteSnapshots"),
+            transaction.objectStore("fileContents"),
             pending,
           );
           const content = hydrated.serverRequest
@@ -1161,7 +1275,7 @@ describe("SyncProvider", () => {
       await screen.findByText("opened after retry");
       const current = await openSlateDatabase(name);
       try {
-        expect(current.version).toBe(8);
+        expect(current.version).toBe(9);
         expect(await current.get("drafts", draft.path)).toEqual(draft);
       } finally {
         current.close();
@@ -1383,7 +1497,7 @@ describe("SyncProvider", () => {
       const synchronizeOperation = SyncEngine.prototype.synchronizeOperation;
       const peerVault =
         mode === "peer-first"
-          ? await localVaultStorage.createLocalVault()
+          ? await localVaultStorage.createLocalVault(database)
           : undefined;
       const peer = peerVault
         ? new SyncEngine({
@@ -2183,7 +2297,7 @@ describe("SyncProvider", () => {
         await act(async () => {
           await capturedSyncServices?.synchronize();
         });
-        const vault = await localVaultStorage.createLocalVault();
+        const vault = await localVaultStorage.createLocalVault(database);
         expect(new TextDecoder().decode(await vault.read("note.md"))).toBe(
           "second",
         );
@@ -2614,7 +2728,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () => ({
@@ -2717,7 +2831,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -2821,11 +2935,13 @@ describe("SyncProvider", () => {
       byteSnapshotId: `stale-upload-${index}` as ByteSnapshotId,
       byteLength: file.bytes.length,
     }));
-    for (const [index, file] of files.entries())
-      await database.put("byteSnapshots", {
+    for (const [index, file] of files.entries()) {
+      await database.put("byteSnapshots", { id: refs[index].byteSnapshotId });
+      await database.put("fileContents", {
         id: refs[index].byteSnapshotId,
         bytes: new Uint8Array(file.bytes),
       });
+    }
     const first = files[0];
     await database.put("settings", {
       key: "mutationClaim:pending:stale-upload",
@@ -2865,7 +2981,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -3160,7 +3276,7 @@ describe("SyncProvider", () => {
         onLine: true,
         storage: { persist: async () => true },
         serviceWorker: {
-          controller: {},
+          controller: compatibleContentReader(),
           addEventListener: vi.fn(),
           removeEventListener: vi.fn(),
           register: async () =>
@@ -3248,7 +3364,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -3369,7 +3485,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -3575,7 +3691,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -3753,7 +3869,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -3941,7 +4057,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -4059,7 +4175,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -4174,7 +4290,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -4285,7 +4401,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -4428,7 +4544,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>
@@ -4541,7 +4657,7 @@ describe("SyncProvider", () => {
       onLine: true,
       storage: { persist: async () => true },
       serviceWorker: {
-        controller: {},
+        controller: compatibleContentReader(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
         register: async () =>

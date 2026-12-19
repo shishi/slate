@@ -196,9 +196,9 @@ test("uploads a large Explorer file offline and preserves every byte through bro
           reading.onerror = () => reject(reading.error);
         });
       try {
-        // The pending upload refers to bytes stored once in byteSnapshots.
+        const store = database.version === 8 ? "byteSnapshots" : "fileContents";
         const transaction = database.transaction(
-          ["pendingOperations", "byteSnapshots"],
+          [...new Set(["pendingOperations", "byteSnapshots", store])],
           "readonly",
         );
         const records = await request<
@@ -215,20 +215,31 @@ test("uploads a large Explorer file offline and preserves every byte through bro
           .flatMap((record) => record.upload?.files ?? [])
           .find((file) => file.path === path)?.content;
         if (!reference) return null;
+        if (database.version !== 8) {
+          const owner = await request(
+            transaction
+              .objectStore("byteSnapshots")
+              .get(reference.byteSnapshotId),
+          );
+          if (
+            !owner ||
+            Object.keys(owner).length !== 1 ||
+            owner.id !== reference.byteSnapshotId
+          )
+            return null;
+        }
         const snapshot = await request<
-          { bytes: Uint8Array<ArrayBuffer> } | undefined
-        >(
-          transaction
-            .objectStore("byteSnapshots")
-            .get(reference.byteSnapshotId),
-        );
+          { bytes: Uint8Array<ArrayBuffer> | Blob } | undefined
+        >(transaction.objectStore(store).get(reference.byteSnapshotId));
         if (!snapshot) return null;
+        const bytes =
+          snapshot.bytes instanceof Blob
+            ? await snapshot.bytes.arrayBuffer()
+            : snapshot.bytes;
         return {
-          size: snapshot.bytes.byteLength,
+          size: bytes.byteLength,
           sha256: Array.from(
-            new Uint8Array(
-              await crypto.subtle.digest("SHA-256", snapshot.bytes),
-            ),
+            new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
           )
             .map((byte) => byte.toString(16).padStart(2, "0"))
             .join(""),
@@ -409,7 +420,6 @@ test("uploads a large Explorer file offline and preserves every byte through bro
       )
       .toBe(0);
     measurements.reconnectMs = performance.now() - reconnectStarted;
-    // The sent upload releases its stored bytes once nothing refers to them.
     await expect
       .poll(() =>
         page.evaluate(async () => {

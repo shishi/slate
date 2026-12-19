@@ -302,6 +302,16 @@ export type BrowserApi = {
       completion?: Promise<OperationResult>;
     }
   >;
+  attachmentBatch?: () => {
+    createDirectory: BrowserApi["createDirectory"];
+    upload: (
+      request: Omit<PostApiV1OperationsUploadParams, "path"> & {
+        content: File;
+        attachment: true;
+      },
+      destination: () => Promise<string>,
+    ) => ReturnType<NonNullable<BrowserApi["uploadFile"]>>;
+  };
   uploadFiles?: (
     request: {
       operationId: string;
@@ -1219,6 +1229,7 @@ export function App({
   const markdownPreviewRef = useRef<HTMLDivElement>(null);
   const operationTriggerRef = useRef<HTMLElement | null>(null);
   const unconfirmedOperationRef = useRef<string | null>(null);
+  const [unconfirmedTrash, setUnconfirmedTrash] = useState<string[]>([]);
   const switcherTriggerRef = useRef<HTMLElement | null>(null);
   const shortcutHelpTriggerRef = useRef<HTMLElement | null>(null);
   const attachmentBusyRef = useRef(0);
@@ -1591,7 +1602,7 @@ export function App({
   }, [document?.path, loadDocumentReferences, rightPaneView, scan]);
 
   const ensureAssetDirectory = useCallback(
-    async (directory: string) => {
+    async (directory: string, createDirectory = api.createDirectory) => {
       let entries = tree.entries;
       const segments = directory.split("/");
       for (let depth = 1; depth <= segments.length; depth += 1) {
@@ -1602,7 +1613,7 @@ export function App({
           )
         ) {
           try {
-            await api.createDirectory({
+            await createDirectory({
               ...audit,
               operationId: operationId(),
               path,
@@ -3152,6 +3163,19 @@ export function App({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: acts once per settled request, with the helpers of the render that saw it
   useEffect(() => {
+    const singleEntryWasMissing = (
+      request: NonNullable<typeof serverRequests>[number],
+    ) =>
+      request.kind === "trashEntry" && request.code === "vault_path_not_found";
+    for (const id of unconfirmedTrash) {
+      const receipt = serverRequests?.find(
+        (request) => request.operationId === id && request.status !== "pending",
+      );
+      if (!receipt) continue;
+      if (receipt.status === "saved" || singleEntryWasMissing(receipt))
+        forgetTrashedPaths(receipt.paths);
+      setUnconfirmedTrash((ids) => ids.filter((pending) => pending !== id));
+    }
     // The dialog that reported an unconfirmed result settles with the request.
     const unconfirmed = serverRequests?.find(
       (request) =>
@@ -3164,12 +3188,8 @@ export function App({
       setError(null);
       closeOperation();
       setNotice(ja.app.unconfirmedOperationCompleted);
-    } else if (
-      unconfirmed.kind === "trashEntry" &&
-      unconfirmed.code === "vault_path_not_found"
-    ) {
+    } else if (singleEntryWasMissing(unconfirmed)) {
       setError(null);
-      forgetTrashedPaths(unconfirmed.paths);
       closeOperation();
       void refreshTree(true);
       setNotice(ja.app.trashAlreadyRemoved);
@@ -3189,7 +3209,7 @@ export function App({
         );
       });
     } else setError(ja.app.operationFailed);
-  }, [serverRequests, closeOperation]);
+  }, [serverRequests, closeOperation, unconfirmedTrash]);
 
   /** Closes what showed entries that just left the Vault, such as their tabs and orphan attachment hints. */
   const forgetTrashedPaths = (paths: string[]) => {
@@ -4534,8 +4554,11 @@ export function App({
         );
         return;
       }
-      if (operationError instanceof PendingMutationError)
+      if (operationError instanceof PendingMutationError) {
         unconfirmedOperationRef.current = operationError.operationId;
+        if (operation.kind === "trash" || operation.kind === "batch_trash")
+          setUnconfirmedTrash((ids) => [...ids, operationError.operationId]);
+      }
       setError(
         operationError instanceof PendingMutationError
           ? ja.app.operationUnconfirmed
@@ -5085,6 +5108,7 @@ export function App({
         throw new Error("attachment_unavailable");
       }
       attachmentBusyRef.current += 1;
+      setNotice(ja.app.uploading);
       let holdsBusy = true;
       const releaseBusy = () => {
         if (holdsBusy) {
@@ -5093,39 +5117,50 @@ export function App({
         }
       };
       try {
-        const { assetDirectory } = shared?.request
-          ? {
-              assetDirectory: shared.request.path
-                .split("/")
-                .slice(0, -1)
-                .join("/"),
-            }
-          : api.getSettings
+        const batch = api.attachmentBatch?.();
+        const directory = (async () => {
+          if (shared?.request)
+            return shared.request.path.split("/").slice(0, -1).join("/");
+          const { assetDirectory } = api.getSettings
             ? await api.getSettings()
             : { assetDirectory: "_assets" };
-        if (!shared?.request) await ensureAssetDirectory(assetDirectory);
+          await ensureAssetDirectory(assetDirectory, batch?.createDirectory);
+          return assetDirectory;
+        })();
         const upload = api.uploadFile;
-        const started = await Promise.all(
-          files.map(async (file) => {
-            try {
-              const request = shared?.request ?? {
-                ...audit,
-                operationId: operationId(),
-                path: `${assetDirectory}/${safeAttachmentName(file.name)}`,
-              };
-              await shared?.rememberRequest(request);
-              const result = await upload({
-                ...request,
-                content: file,
-                attachment: true,
-              });
-              return { file, result };
-            } catch (error) {
-              if (shared) throw error;
-              return { file, result: null };
-            }
-          }),
-        );
+        const [, started] = await Promise.all([
+          directory,
+          Promise.all(
+            files.map(async (file) => {
+              try {
+                const { path: savedPath, ...params } = shared?.request ?? {
+                  ...audit,
+                  operationId: operationId(),
+                  path: undefined,
+                };
+                const request = {
+                  ...params,
+                  content: file,
+                  attachment: true as const,
+                };
+                const destination = async () => {
+                  const path =
+                    savedPath ??
+                    `${await directory}/${safeAttachmentName(file.name)}`;
+                  await shared?.rememberRequest({ ...params, path });
+                  return path;
+                };
+                const result = batch
+                  ? await batch.upload(request, destination)
+                  : await upload({ ...request, path: await destination() });
+                return { file, result };
+              } catch (error) {
+                if (shared) throw error;
+                return { file, result: null };
+              }
+            }),
+          ),
+        ]);
         if (started.some(({ result }) => result?.canonicalPending)) {
           releaseBusy();
           shared?.onPending();
@@ -5186,6 +5221,7 @@ export function App({
         );
       } finally {
         releaseBusy();
+        setNotice((current) => (current === ja.app.uploading ? null : current));
       }
     },
     [api, ensureAssetDirectory, refreshTree],

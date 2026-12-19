@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 
+import "fake-indexeddb/auto";
+import { Blob as NativeBlob } from "node:buffer";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import { putPendingOperation } from "../../storage/byte-snapshots";
 import "../../test/setup";
-import { FileInfoViewer, MediaViewer } from "./media-viewer";
+import { deleteSlateDatabase, openSlateDatabase } from "../../storage/database";
+import { downloadFile, FileInfoViewer, MediaViewer } from "./media-viewer";
 
 describe("MediaViewer", () => {
   test.each([
@@ -75,4 +79,121 @@ describe("FileInfoViewer", () => {
       contentUrl,
     );
   });
+});
+
+test.each([
+  "pending upload",
+  "confirmed cache",
+  "external server edit",
+] as const)("downloads the original with %s", async (source) => {
+  vi.stubGlobal("Blob", NativeBlob);
+  const path = "folder/stored file.bin";
+  const db = await openSlateDatabase("slate");
+  await db.put("replica", {
+    path,
+    kind: "binary",
+    entryType: "file",
+    revision: "local",
+    size: 4,
+    synced: source !== "pending upload",
+    onlineOnly: false,
+    lastAccessed: 1,
+  });
+  if (source === "pending upload") {
+    await putPendingOperation(db, {
+      path,
+      operationId: "new",
+      createdAt: 1,
+      content: "",
+      baseRevision: "local",
+      upload: {
+        actor: "user",
+        client: "web",
+        content: new TextEncoder().encode("test"),
+        mediaType: "application/octet-stream",
+      },
+    });
+  }
+  db.close();
+  const original = new Blob(["disk"]);
+  const getFile = vi.fn(async () => original);
+  vi.stubGlobal("navigator", {
+    storage: {
+      getDirectory: async () => ({
+        getDirectoryHandle: async () => ({
+          getFileHandle: async () => ({ getFile }),
+        }),
+      }),
+    },
+  });
+  const server = Promise.withResolvers<Response>();
+  const fetched = vi.spyOn(globalThis, "fetch").mockReturnValue(server.promise);
+  const reread = vi.spyOn(Response.prototype, "blob");
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  let selected: Blob | undefined;
+  URL.createObjectURL = (blob) => {
+    selected = blob as Blob;
+    return "blob:captured";
+  };
+  URL.revokeObjectURL = () => {};
+  const click = vi
+    .spyOn(HTMLAnchorElement.prototype, "click")
+    .mockImplementation(() => {});
+  try {
+    const downloading =
+      source === "pending upload"
+        ? downloadFile(path)
+        : downloadFile(
+            path,
+            undefined,
+            `/api/v1/content?path=${encodeURIComponent(path)}`,
+          );
+    if (source !== "pending upload") {
+      await vi.waitFor(() => expect(getFile).toHaveBeenCalledOnce());
+      expect(click).not.toHaveBeenCalled();
+    }
+    if (source === "pending upload") {
+      await vi.waitFor(() => expect(click).toHaveBeenCalledOnce());
+    }
+    const externalEdit = source === "external server edit";
+    server.resolve(
+      externalEdit
+        ? new Response("external")
+        : new Response(null, { status: 503 }),
+    );
+    await downloading;
+    expect(await selected?.text()).toBe(
+      externalEdit ? "external" : source === "pending upload" ? "test" : "disk",
+    );
+    expect(click).toHaveBeenCalledOnce();
+    expect(reread).toHaveBeenCalledTimes(externalEdit ? 1 : 0);
+  } finally {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+    click.mockRestore();
+    reread.mockRestore();
+    fetched.mockRestore();
+    vi.unstubAllGlobals();
+    await deleteSlateDatabase("slate");
+  }
+});
+
+test.each([
+  "/api/v1/trash/content?path=archive/item.bin",
+  "/api/v1/revisions/content?path=item.bin&revision=earlier",
+  "/api/v1/content?path=item.bin&revision=earlier",
+  "/api/v1/content?path=another.bin",
+  "https://elsewhere.invalid/api/v1/content?path=item.bin",
+  "blob:https://slate.invalid/reference",
+])("downloads the explicit source %s", async (url) => {
+  const fetchFile = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(new Response(null, { status: 404 }));
+  try {
+    await expect(downloadFile("item.bin", undefined, url)).rejects.toThrow();
+    expect(fetchFile).toHaveBeenCalledExactlyOnceWith(url);
+  } finally {
+    fetchFile.mockRestore();
+  }
 });

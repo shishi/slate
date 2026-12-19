@@ -10,3 +10,19 @@ export async function digestBytes(
     "",
   );
 }
+
+export type UploadRead = {
+  files: readonly Blob[];
+  prepareBody: boolean;
+};
+
+export async function readHashedBlobs({ files, prepareBody }: UploadRead) {
+  const snapshots = [];
+  for (const file of files) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const hashing = digestBytes(bytes);
+    const body = prepareBody ? new Blob([bytes]) : undefined;
+    snapshots.push({ bytes, digest: await hashing, body });
+  }
+  return snapshots;
+}

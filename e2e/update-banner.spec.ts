@@ -25,6 +25,7 @@ test("prepares an available update while initial replication has a quota error",
   );
   await page.addInitScript(() => {
     const registration = Object.assign(new EventTarget(), {
+      active: { state: "activated" },
       waiting: Object.assign(new EventTarget(), {
         state: "installed",
         postMessage: (message: { type: string }) => {
@@ -41,7 +42,7 @@ test("prepares an available update while initial replication has a quota error",
     });
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args) {
-      if (this.name === "files")
+      if (this.transaction.db.name === "slate" && this.name === "localFiles")
         throw new DOMException(
           "initial replication is full",
           "QuotaExceededError",
@@ -103,7 +104,13 @@ test("detects a deployment in an open page and applies it with one click", async
         worker.dispatchEvent(new Event("statechange"));
       },
     });
-    Object.defineProperty(navigator.serviceWorker, "controller", { value: {} });
+    Object.defineProperty(navigator.serviceWorker, "controller", {
+      value: {
+        postMessage(message: { type: string }, ports: MessagePort[]) {
+          if (message.type === "SLATE_CONTENT_READER") ports[0].postMessage(9);
+        },
+      },
+    });
     Object.defineProperty(navigator.serviceWorker, "register", {
       value: async () => registration,
     });
@@ -140,6 +147,7 @@ test("keeps an available update clear of desktop and mobile controls", async ({
 }) => {
   await page.addInitScript(() => {
     const registration = Object.assign(new EventTarget(), {
+      active: { state: "activated" },
       waiting: { postMessage: () => undefined },
     });
     Object.defineProperty(navigator.serviceWorker, "register", {

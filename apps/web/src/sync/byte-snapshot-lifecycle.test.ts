@@ -13,6 +13,7 @@ import {
 import {
   ByteSnapshotCapture,
   type ByteSnapshotId,
+  collectUnreferencedByteSnapshotsIn,
   hydratePendingOperation,
   mapOperationBytes,
   putPendingOperation,
@@ -26,7 +27,7 @@ import {
   type SlateDatabase,
 } from "../storage/database";
 import { DraftQueue } from "../storage/draft-queue";
-import type { LocalVault } from "../storage/local-vault";
+import { createLocalVault, type LocalVault } from "../storage/local-vault";
 import {
   type EnqueueOperation,
   type SaveResult,
@@ -249,7 +250,7 @@ test.each(["move", "trash"])(
       const queued = await database.get("pendingOperations", "trash");
       if (!queued?.trash) throw new Error("missing trash");
       const hydrated = await hydratePendingOperation(
-        database.transaction("byteSnapshots").store,
+        database.transaction("fileContents").store,
         queued,
       );
       expect(
@@ -616,7 +617,7 @@ test("sends a queued edit and the Trash after it once storing the edit's result 
     this: IDBObjectStore,
     ...args: Parameters<IDBObjectStore["add"]>
   ) {
-    if (this.name === "byteSnapshots")
+    if (this.name === "fileContents")
       throw new DOMException("quota exceeded", "QuotaExceededError");
     return add.apply(this, args);
   });
@@ -835,7 +836,7 @@ test("sends nothing when sync stops while a queued upload's bytes are read", asy
     this: IDBObjectStore,
     ...args: Parameters<IDBObjectStore["get"]>
   ) {
-    if (this.name === "byteSnapshots") stopping ??= engine.stop();
+    if (this.name === "fileContents") stopping ??= engine.stop();
     return get.apply(this, args);
   });
 
@@ -1033,7 +1034,7 @@ const audit = { actor: "user", client: "slate-web" };
 const photo = new Uint8Array([255, 0, 8, 17]);
 
 /** A device with the network off, and the server it reaches once `online` is set. */
-function offlineDevice() {
+function offlineDevice(vault: LocalVault = new MemoryVault()) {
   if (!database) throw new Error("database unavailable");
   vi.stubGlobal("navigator", { onLine: false });
   const server = new Map<string, Uint8Array>();
@@ -1043,7 +1044,6 @@ function offlineDevice() {
   const answers = new Map<string, SaveResult>();
   const network = { online: false };
   const unreachable = () => new NetworkError(new TypeError("offline"));
-  const vault = new MemoryVault();
   const engine = new SyncEngine({
     database,
     vault,
@@ -1579,7 +1579,7 @@ async function queuedTrashFiles(operationId: string) {
   if (!database || !stored || stored.serverRequest)
     throw new Error("expected a queued Trash");
   const queued = await hydratePendingOperation(
-    database.transaction("byteSnapshots").store,
+    database.transaction("fileContents").store,
     stored,
   );
   return Object.fromEntries(
@@ -2661,4 +2661,146 @@ test("a pending move keeps the copy it depends on until it can synchronize", asy
   );
   expect(await database.get("pendingOperations", "copy")).toBeDefined();
   expect(await device.vault.read("moved-copy.bin")).toEqual(photo);
+});
+
+test.each([true, false])(
+  "shares one payload between a pending upload and ordinary device files across restart (Blob storage: %s)",
+  async (supportsBlob) => {
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      value,
+      key,
+    ) {
+      if (!supportsBlob && value.value instanceof Blob)
+        throw new DOMException("Blob storage unavailable", "UnknownError");
+      return put.call(this, value, key);
+    });
+    database = await openSlateDatabase(databaseName);
+    const vault = await createLocalVault(database);
+    const bytes = new Uint8Array([0xff, 0x11, 0x8e]);
+    const engine = engineFor(vault, async () => ({
+      status: "failed",
+      kind: "network",
+    }));
+    const capture = new ByteSnapshotCapture();
+    const [content] = await capture.readFiles([new Blob([bytes])]);
+    const uploaded = await engine.enqueue(
+      offlineUpload("immutable", content),
+      capture,
+    );
+    if (!uploaded.upload) throw new Error("missing queued upload");
+    expect(database.objectStoreNames.contains("localFiles")).toBe(true);
+    const row = await database.get("localFiles", "immutable.bin");
+    expect(row).toEqual({
+      path: "immutable.bin",
+      contentId: uploaded.upload.content.byteSnapshotId,
+    });
+    const snapshot = await database.get(
+      "byteSnapshots",
+      uploaded.upload.content.byteSnapshotId,
+    );
+    expect(snapshot).toEqual({ id: uploaded.upload.content.byteSnapshotId });
+    const stored = await database.get(
+      "fileContents",
+      uploaded.upload.content.byteSnapshotId,
+    );
+    expect(stored?.bytes).toBeInstanceOf(supportsBlob ? Blob : Uint8Array);
+    expect(await database.count("fileContents")).toBe(1);
+    await vault.close();
+    database.close();
+    database = await openSlateDatabase(databaseName);
+    const reopened = await createLocalVault(database);
+    expect(await reopened.read("immutable.bin")).toEqual(bytes);
+    expect(await readByteSnapshot(database, uploaded.upload.content)).toEqual(
+      bytes,
+    );
+    await reopened.write("second.bin", bytes.slice());
+    expect(await database.count("fileContents")).toBe(1);
+    await database.delete("pendingOperations", "immutable");
+    await collectUnreferencedByteSnapshotsIn(database);
+    expect(await database.count("byteSnapshots")).toBe(0);
+    expect(
+      await readByteSnapshot(database, uploaded.upload.content),
+    ).toBeUndefined();
+    await reopened.write("immutable.bin", new Uint8Array([0]));
+    expect(await database.count("fileContents")).toBe(2);
+    expect(await reopened.read("second.bin")).toEqual(bytes);
+    await reopened.remove("second.bin");
+    expect(await database.count("fileContents")).toBe(1);
+    await reopened.remove("immutable.bin");
+    expect(await database.count("fileContents")).toBe(0);
+    await reopened.close();
+  },
+);
+
+test.each(["copy", "move", "trash"] as const)(
+  "links the existing payload without writing its bytes again when preparing an offline %s after its upload settled",
+  async (kind) => {
+    database = await openSlateDatabase(databaseName);
+    vi.stubGlobal("navigator", { onLine: false });
+    const vault = await createLocalVault(database);
+    const device = offlineDevice(vault);
+    await database.put("settings", { key: "autoUpdateLinks", value: false });
+    await uploadPhoto(device.api);
+    await device.reconnect();
+    expect(await database.count("byteSnapshots")).toBe(0);
+    device.network.online = false;
+    const payloadWrites: IDBValidKey[] = [];
+    for (const method of ["add", "put"] as const) {
+      const write = IDBObjectStore.prototype[method];
+      vi.spyOn(IDBObjectStore.prototype, method).mockImplementation(function (
+        this: IDBObjectStore,
+        value,
+        key,
+      ) {
+        if (this.name === "fileContents") payloadWrites.push(value.id);
+        return write.call(this, value, key);
+      });
+    }
+    if (kind === "copy") await copyPhoto(device.api);
+    else if (kind === "move") await movePhoto(device.api);
+    else
+      await device.api.trashEntry({
+        ...audit,
+        operationId: "trash",
+        path: "photo.bin",
+      });
+    expect(await database.count("byteSnapshots")).toBe(1);
+    expect(await database.count("fileContents")).toBe(1);
+    expect(payloadWrites).toEqual([]);
+    expect(
+      await vault.read(
+        kind === "copy"
+          ? "copy.bin"
+          : kind === "move"
+            ? "moved.bin"
+            : "photo.bin",
+      ),
+    ).toEqual(photo);
+    await vault.close();
+  },
+);
+
+test("prepares the immutable fallback Blob before opening the snapshot write transaction", async () => {
+  vi.stubGlobal("navigator", {});
+  const file = new File([new Uint8Array([0x55, 0xff])], "picked.bin");
+  const capture = new ByteSnapshotCapture();
+  const [bytes] = await capture.readFiles([file]);
+  database = await openSlateDatabase(databaseName);
+  bytes.fill(0);
+  await putPendingOperation(
+    database,
+    offlineUpload("immutable", bytes),
+    capture,
+  );
+  const held = await database.get(
+    "fileContents",
+    capture.ref(bytes).byteSnapshotId,
+  );
+  expect(held?.bytes).toBeInstanceOf(Blob);
+  if (!(held?.bytes instanceof Blob)) throw new Error("missing prepared Blob");
+  expect(new Uint8Array(await held.bytes.arrayBuffer())).toEqual(
+    new Uint8Array([0x55, 0xff]),
+  );
 });

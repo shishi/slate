@@ -13,7 +13,7 @@ import {
 } from "@testing-library/react";
 import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { ApiError, NetworkError } from "./api/client";
+import { ApiError, NetworkError, PendingMutationError } from "./api/client";
 import { putPendingOperation } from "./storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "./storage/database";
 import { DraftQueue } from "./storage/draft-queue";
@@ -3659,6 +3659,57 @@ describe("App", () => {
     );
   });
 
+  test("prepares selected note attachments while waiting for their current directory", async () => {
+    const settings = Promise.withResolvers<{ assetDirectory: string }>();
+    const names: string[] = [];
+    const attachmentBatch: NonNullable<BrowserApi["attachmentBatch"]> = () => ({
+      createDirectory: vi.fn(),
+      upload: async (request, destination) => {
+        names.push(request.content.name);
+        return operationResult(
+          request.operationId,
+          "upload",
+          await destination(),
+        );
+      },
+    });
+    render(
+      <App
+        api={createApi({
+          getSettings: () => settings.promise,
+          getTree: async () => ({
+            entries: [
+              ...tree.entries,
+              { path: "inbox", type: "directory", hidden: false },
+            ],
+          }),
+          uploadFile: vi.fn(),
+          attachmentBatch,
+        })}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    await settleEffects();
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("editor missing");
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
+      target: {
+        files: [new File(["one"], "one.txt"), new File(["two"], "two.txt")],
+      },
+    });
+    await waitFor(() => expect(names).toEqual(["one.txt", "two.txt"]));
+    expect(view.state.doc.toString()).toBe("text");
+    await act(async () => settings.resolve({ assetDirectory: "inbox" }));
+    await waitFor(() => {
+      expect(view.state.doc.toString()).toContain("../inbox/one.txt");
+      expect(view.state.doc.toString()).toContain("../inbox/two.txt");
+    });
+  });
+
   test("keeps successful attachment markup when a later upload fails", async () => {
     let uploadCount = 0;
     const api = createApi({
@@ -3798,6 +3849,7 @@ describe("App", () => {
     fireEvent.change(screen.getByLabelText("添付ファイルを選択"), {
       target: { files: [new File(["pending"], "pending.txt")] },
     });
+    expect(screen.getByText("アップロードしています…")).toBeVisible();
     noteRead.resolve({
       kind: "text",
       content: "note",
@@ -8541,6 +8593,67 @@ describe("App", () => {
     expect(restoreTrash).not.toHaveBeenCalled();
   });
 
+  test("keeps the open document when another path in a delayed batch Trash is missing", async () => {
+    const trashEntries = vi.fn<BrowserApi["trashEntries"]>(async (request) => {
+      throw new PendingMutationError(request.operationId);
+    });
+    const api = createApi({ trashEntries });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      state: {
+        status: "synced" as const,
+        persistentStorage: true,
+        pendingCount: 0,
+        conflicts: [],
+      },
+    };
+    const rendered = render(<App api={api} sync={sync} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+    await screen.findByRole("textbox", { name: "本文エディター" });
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+      ctrlKey: true,
+    });
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "day.md" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "選択項目をごみ箱へ移動" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "2項目をごみ箱へ移動する" }),
+    );
+    await screen.findByText(ja.app.operationUnconfirmed);
+    const { operationId, items } = trashEntries.mock.calls[0][0];
+    rendered.rerender(
+      <App
+        api={api}
+        sync={{
+          ...sync,
+          state: {
+            ...sync.state,
+            serverRequests: [
+              {
+                operationId,
+                kind: "trashEntries",
+                status: "rejected",
+                createdAt: 1,
+                paths: items.map((item) => item.path),
+                code: "vault_path_not_found",
+              },
+            ],
+          },
+        }}
+      />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      ja.app.operationFailed,
+    );
+    expect(screen.getByRole("tab", { name: "note.md" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    ).toBeInTheDocument();
+  });
+
   test("refreshes authoritative state after a partial batch Trash", async () => {
     const trashEntries = vi.fn(async () => {
       throw { code: "batch_trash_partial" };
@@ -10274,6 +10387,8 @@ describe("App", () => {
   });
 
   test("shows the capacity error after a whole-Vault sync that could not prepare a queued folder Trash", async () => {
+    const { Blob: NativeBlob } = await import("node:buffer");
+    vi.stubGlobal("Blob", NativeBlob);
     const databaseName = "slate-app-full-sync-capacity";
     await deleteSlateDatabase(databaseName);
     const database = await openSlateDatabase(databaseName);
@@ -10389,6 +10504,7 @@ describe("App", () => {
       rendered.unmount();
       quotaMock.mockRestore();
       vaultMock.mockRestore();
+      vi.unstubAllGlobals();
       await deleteSlateDatabase(databaseName);
     }
   });
@@ -11071,104 +11187,154 @@ describe("App", () => {
     ).toHaveAttribute("aria-expanded", "false");
   });
 
-  test("reviews orphan assets and sends an explicitly confirmed candidate to Trash", async () => {
-    const trashEntry = vi.fn(async (request) =>
-      operationResult(request.operationId, "trash", request.path),
-    );
-    const api = createApi({
-      getTree: async () => ({
-        entries: [
-          { path: "_assets", type: "directory", hidden: false },
-          {
-            path: "_assets/old.png",
-            type: "file",
-            hidden: false,
-            size: 12,
-          },
-        ],
-      }),
-      getScanStatus: async () => ({
-        ...scan,
-        status: "complete",
-        orphanAssets: [
-          {
-            path: "_assets/old.png",
-            size: 12,
-            updatedAt: "2026-08-31T00:00:00.000Z",
-            reason: "no_current_reference",
-            knownReferences: [
-              {
-                sourcePath: "notes/removed.md",
-                kind: "markdown",
-                lastSeenAt: "2026-08-31T01:00:00.000Z",
-              },
-            ],
-          },
-        ],
-      }),
-      startScan: async () => ({
-        ...scan,
-        status: "complete",
-        orphanAssets: [
-          {
-            path: "_assets/old.png",
-            size: 12,
-            updatedAt: "2026-08-31T00:00:00.000Z",
-            reason: "no_current_reference",
-            knownReferences: [
-              {
-                sourcePath: "notes/removed.md",
-                kind: "markdown",
-                lastSeenAt: "2026-08-31T01:00:00.000Z",
-              },
-            ],
-          },
-        ],
-      }),
-      readFile: async (path) => ({
-        kind: "binary",
-        revision: `revision-${path}`,
-        size: 12,
-        mediaType: "image/png",
-      }),
-      trashEntry,
-    });
-    render(<App api={api} />);
-    await settleEffects();
-
-    fireEvent.click(screen.getByRole("tab", { name: "未参照ファイル 1" }));
-    const pane = screen.getByRole("region", { name: "未参照ファイル" });
-    expect(within(pane).getByText(/現在の参照なし/)).toBeVisible();
-    expect(within(pane).getByText("notes/removed.md")).toBeVisible();
-    expect(within(pane).getByText("Markdown・2026/8/31 10:00")).toBeVisible();
-
-    fireEvent.click(
-      within(pane).getByRole("button", { name: "_assets/old.png を開く" }),
-    );
-    await settleEffects();
-    expect(screen.getByRole("img", { name: "_assets/old.png" })).toBeVisible();
-
-    fireEvent.click(
-      within(pane).getByRole("button", {
-        name: "_assets/old.png をごみ箱へ移動",
-      }),
-    );
-    expect(trashEntry).not.toHaveBeenCalled();
-    await waitFor(() =>
-      expect(
-        within(screen.getByRole("dialog")).getByText("_assets/old.png", {
-          exact: true,
+  const trashTiming = ["immediate", "late", "late after closing"] as const;
+  test.each(trashTiming)(
+    "updates orphan assets on %s Trash",
+    async (timing) => {
+      const trashEntry = vi.fn<BrowserApi["trashEntry"]>(async (request) => {
+        if (timing !== "immediate")
+          throw new PendingMutationError(request.operationId);
+        return operationResult(request.operationId, "trash", request.path);
+      });
+      const api = createApi({
+        getTree: async () => ({
+          entries: [
+            { path: "_assets", type: "directory", hidden: false },
+            {
+              path: "_assets/old.png",
+              type: "file",
+              hidden: false,
+              size: 12,
+            },
+          ],
         }),
-      ).toBeVisible(),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
-    await waitFor(() => expect(trashEntry).toHaveBeenCalledOnce());
-    expect(trashEntry.mock.calls[0]?.[0]).toMatchObject({
-      path: "_assets/old.png",
-      baseRevision: "revision-_assets/old.png",
-    });
-    expect(within(pane).getByText("候補はありません")).toBeVisible();
-  });
+        getScanStatus: async () => ({
+          ...scan,
+          status: "complete",
+          orphanAssets: [
+            {
+              path: "_assets/old.png",
+              size: 12,
+              updatedAt: "2026-08-31T00:00:00.000Z",
+              reason: "no_current_reference",
+              knownReferences: [
+                {
+                  sourcePath: "notes/removed.md",
+                  kind: "markdown",
+                  lastSeenAt: "2026-08-31T01:00:00.000Z",
+                },
+              ],
+            },
+          ],
+        }),
+        startScan: async () => ({
+          ...scan,
+          status: "complete",
+          orphanAssets: [
+            {
+              path: "_assets/old.png",
+              size: 12,
+              updatedAt: "2026-08-31T00:00:00.000Z",
+              reason: "no_current_reference",
+              knownReferences: [
+                {
+                  sourcePath: "notes/removed.md",
+                  kind: "markdown",
+                  lastSeenAt: "2026-08-31T01:00:00.000Z",
+                },
+              ],
+            },
+          ],
+        }),
+        readFile: async (path) => ({
+          kind: "binary",
+          revision: `revision-${path}`,
+          size: 12,
+          mediaType: "image/png",
+        }),
+        trashEntry,
+      });
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        state: {
+          status: "synced" as const,
+          persistentStorage: true,
+          pendingCount: 0,
+          conflicts: [],
+        },
+      };
+      const rendered = render(<App api={api} sync={sync} />);
+      await settleEffects();
+
+      fireEvent.click(screen.getByRole("tab", { name: "未参照ファイル 1" }));
+      const pane = screen.getByRole("region", { name: "未参照ファイル" });
+      expect(within(pane).getByText(/現在の参照なし/)).toBeVisible();
+      expect(within(pane).getByText("notes/removed.md")).toBeVisible();
+      expect(within(pane).getByText("Markdown・2026/8/31 10:00")).toBeVisible();
+
+      fireEvent.click(
+        within(pane).getByRole("button", { name: "_assets/old.png を開く" }),
+      );
+      await settleEffects();
+      expect(
+        screen.getByRole("img", { name: "_assets/old.png" }),
+      ).toBeVisible();
+
+      fireEvent.click(
+        within(pane).getByRole("button", {
+          name: "_assets/old.png をごみ箱へ移動",
+        }),
+      );
+      expect(trashEntry).not.toHaveBeenCalled();
+      await waitFor(() =>
+        expect(
+          within(screen.getByRole("dialog")).getByText("_assets/old.png", {
+            exact: true,
+          }),
+        ).toBeVisible(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "ごみ箱へ移動する" }));
+      await waitFor(() => expect(trashEntry).toHaveBeenCalledOnce());
+      expect(trashEntry.mock.calls[0]?.[0]).toMatchObject({
+        path: "_assets/old.png",
+        baseRevision: "revision-_assets/old.png",
+      });
+      if (timing !== "immediate") {
+        await screen.findByText(ja.app.operationUnconfirmed);
+        if (timing === "late after closing") {
+          fireEvent.click(
+            within(screen.getByRole("dialog")).getByRole("button", {
+              name: "キャンセル",
+            }),
+          );
+        }
+        const { path, operationId } = trashEntry.mock.calls[0][0];
+        rendered.rerender(
+          <App
+            api={api}
+            sync={{
+              ...sync,
+              state: {
+                ...sync.state,
+                serverRequests: [
+                  {
+                    operationId,
+                    kind: "trashEntry",
+                    createdAt: 1,
+                    paths: [path],
+                    status: "saved",
+                    result: operationResult(operationId, "trash", path),
+                  },
+                ],
+              },
+            }}
+          />,
+        );
+      }
+      expect(await within(pane).findByText("候補はありません")).toBeVisible();
+    },
+  );
 
   test("rechecks a stale orphan candidate and refuses Trash after a new reference", async () => {
     const candidate = {

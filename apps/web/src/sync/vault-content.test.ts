@@ -6,8 +6,13 @@ import { openDB } from "idb";
 import { afterEach, expect, test, vi } from "vitest";
 import { encodeEditableText } from "../../../../shared/text-codec";
 import { buildVaultContent } from "../../build-vault-content";
+import { readDownloadBlob } from "../../worker/vault-content";
 import type { BrowserApi } from "../app";
-import { putMoveIntent, putPendingOperation } from "../storage/byte-snapshots";
+import {
+  putConflict,
+  putMoveIntent,
+  putPendingOperation,
+} from "../storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "../storage/database";
 import { DraftQueue } from "../storage/draft-queue";
 import { createLocalVault } from "../storage/local-vault";
@@ -170,6 +175,31 @@ test.each(
   },
 );
 
+test("identifies the snapshot format supported by the installed content worker", () => {
+  const postMessage = vi.fn();
+  let message!: (event: {
+    data: { type: string; format: number };
+    ports: { postMessage: typeof postMessage }[];
+  }) => void;
+  runInNewContext(worker, {
+    self: {
+      addEventListener(type: string, listener: typeof message) {
+        if (type === "message") message = listener;
+      },
+    },
+  });
+  message({
+    data: { type: "SLATE_CONTENT_READER", format: 10 },
+    ports: [{ postMessage }],
+  });
+  expect(postMessage).not.toHaveBeenCalled();
+  message({
+    data: { type: "SLATE_CONTENT_READER", format: 9 },
+    ports: [{ postMessage }],
+  });
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith(9);
+});
+
 test("sends API requests other than content reads straight to the network", async () => {
   let handleInstall!: (event: {
     addRoutes: (rules: unknown) => Promise<void>;
@@ -203,7 +233,14 @@ test("sends API requests other than content reads straight to the network", asyn
 });
 
 function workerGlobals() {
-  return { AbortController, AbortSignal, clearTimeout, setTimeout };
+  return {
+    AbortController,
+    AbortSignal,
+    Blob,
+    DOMException,
+    clearTimeout,
+    setTimeout,
+  };
 }
 
 function dispatchContent(
@@ -490,7 +527,7 @@ test.each([
   async (order) => {
     vi.stubGlobal("navigator", { onLine: false });
     const database = await openSlateDatabase("slate");
-    const vault = await createLocalVault();
+    const vault = await createLocalVault(database);
     const remote = {} as BrowserApi;
     const engine = new SyncEngine({
       database,
@@ -553,6 +590,469 @@ test.each([
       database.close();
       await vault.close();
       await deleteSlateDatabase("slate-local-vault");
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+test("serves a migrated fallback file when OPFS exists but lacks that path", async () => {
+  const database = await openSlateDatabase("slate");
+  const path = "earlier.bin";
+  await database.put("replica", {
+    path,
+    kind: "binary",
+    entryType: "file",
+    revision: "kept",
+    size: 3,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+  });
+  const vault = await createLocalVault(database);
+  await vault.write(path, new Uint8Array([44, 55, 66]));
+  await vault.close();
+  database.close();
+  const response = await dispatchContent(
+    new Request("http://slate.test/api/v1/content?path=earlier.bin", {
+      headers: { Range: "bytes=1-2" },
+    }),
+    {
+      navigator: {
+        storage: {
+          getDirectory: async () => ({
+            getFileHandle: async () => {
+              throw new DOMException("missing", "NotFoundError");
+            },
+          }),
+        },
+      },
+    },
+  );
+  if (!response) throw new Error("content request was not handled");
+  expect(response.status).toBe(206);
+  expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+    new Uint8Array([55, 66]),
+  );
+});
+
+test("takes the OPFS bytes while the service worker still has its read lock", async () => {
+  const database = await openSlateDatabase("slate");
+  await database.put("replica", {
+    path: "mutable.bin",
+    kind: "binary",
+    entryType: "file",
+    revision: "held",
+    size: 2,
+    synced: true,
+    onlineOnly: false,
+    lastAccessed: 1,
+  });
+  database.close();
+  const file = new Blob([new Uint8Array([14, 15])]);
+  const read = vi.spyOn(file, "arrayBuffer");
+  const response = await dispatchContent(
+    new Request("http://slate.test/api/v1/content?path=mutable.bin"),
+    {
+      navigator: {
+        storage: {
+          getDirectory: async () => ({
+            getFileHandle: async () => ({ getFile: async () => file }),
+          }),
+        },
+      },
+    },
+  );
+  expect(read).toHaveBeenCalledOnce();
+  if (!response) throw new Error("content request was not handled");
+  expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+    new Uint8Array([14, 15]),
+  );
+});
+
+function readableOpfs(initial: Record<string, string> = {}) {
+  const files = new Map(
+    Object.entries(initial).map(([path, text]) => [path, new Blob([text])]),
+  );
+  const missing = () => new DOMException("missing", "NotFoundError");
+  class ReadHandle {
+    constructor(readonly path: string) {}
+    async getFile() {
+      return files.get(this.path);
+    }
+  }
+  class WritableHandle extends ReadHandle {
+    async createWritable() {
+      let next = new Blob();
+      return {
+        write: async (body: BlobPart) => {
+          next = new Blob([body]);
+        },
+        close: async () => {
+          files.set(this.path, next);
+        },
+        abort: async () => {},
+      };
+    }
+  }
+  let Handle = ReadHandle;
+  vi.stubGlobal("FileSystemFileHandle", Handle);
+  const root = {
+    getFileHandle: async (path: string, options?: { create: boolean }) => {
+      if (!files.has(path)) {
+        if (!options?.create) throw missing();
+        files.set(path, new Blob());
+      }
+      return new Handle(path);
+    },
+    removeEntry: async (path: string) => {
+      if (!files.delete(path)) throw missing();
+    },
+  };
+  const storage = { getDirectory: async () => root };
+  return {
+    files,
+    root,
+    storage,
+    allowWrites() {
+      Handle = WritableHandle;
+      vi.stubGlobal("FileSystemFileHandle", Handle);
+    },
+  };
+}
+
+test.each(["remote note", "upload"] as const)(
+  "caches the %s when OPFS handles can read but cannot write",
+  async (operation) => {
+    const { files, storage } = readableOpfs();
+    vi.stubGlobal("navigator", {
+      onLine: operation === "remote note",
+      storage,
+    });
+    const database = await openSlateDatabase("slate");
+    const vault = await createLocalVault(database);
+    const text = "# cached";
+    const remote = {
+      readFile: async () => ({
+        kind: "text",
+        content: text,
+        revision: "v1",
+        size: text.length,
+        textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+      }),
+      uploadFiles: async () => {
+        throw new TypeError("offline");
+      },
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    try {
+      const path = operation === "remote note" ? "cache.md" : "chosen.bin";
+      const payload =
+        operation === "remote note"
+          ? new TextEncoder().encode(text)
+          : new Uint8Array([255, 18, 11]);
+      if (operation === "remote note")
+        expect((await api.readFile(path)).content).toBe(text);
+      else
+        await api.uploadFiles?.({
+          actor: "user",
+          client: "web",
+          operationId: "picked",
+          parentPath: "",
+          files: [new File([payload], path)],
+        });
+      expect(await vault.read(path)).toEqual(payload);
+      expect(await database.count("fileContents")).toBe(1);
+      expect(files.has(path)).toBe(false);
+    } finally {
+      await engine.stop();
+      await vault.close();
+      database.close();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+test("reads a committed replacement after interrupted OPFS cleanup, then removes obsolete bytes and resumes OPFS writes", async () => {
+  const path = "cache.md";
+  const { files, root, storage, allowWrites } = readableOpfs({
+    [path]: "old",
+    "kept.md": "untouched",
+    "deleted.md": "removed",
+  });
+  vi.stubGlobal("navigator", { storage });
+  const db = await openSlateDatabase("slate");
+  const encoder = new TextEncoder();
+  let vault = await createLocalVault(db);
+  const server = {
+    readFile: async () => ({
+      kind: "text",
+      content: "new",
+      revision: "updated",
+      size: 3,
+      textFormat: { encoding: "utf-8", bom: false, newline: "lf" },
+    }),
+  } as unknown as BrowserApi;
+  const engine = new SyncEngine({
+    database: db,
+    vault,
+    transport: new BrowserSyncTransport(server),
+  });
+  const api = createOfflineApi(
+    server,
+    db,
+    vault,
+    engine,
+    new DraftQueue({ database: db }),
+  );
+  try {
+    await db.put("replica", {
+      path,
+      kind: "text",
+      entryType: "file",
+      revision: "previous",
+      size: 3,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    expect(await vault.read(path)).toEqual(encoder.encode("old"));
+    await vault.remove("deleted.md");
+    expect(files.has("deleted.md")).toBe(false);
+    const interrupted = vi
+      .spyOn(root, "removeEntry")
+      .mockRejectedValue(new DOMException("interrupted", "AbortError"));
+    expect(await api.readFile(path)).toMatchObject({
+      content: "new",
+      revision: "updated",
+    });
+    expect((await db.get("replica", path))?.revision).toBe("updated");
+    expect(await files.get(path)?.text()).toBe("old");
+    await vault.close();
+    vault = await createLocalVault(db);
+    expect(await vault.read(path)).toEqual(encoder.encode("new"));
+    const response = await dispatchContent(
+      new Request("http://slate.test/api/v1/content?path=cache.md"),
+      { navigator: { storage } },
+    );
+    expect(await response?.text()).toBe("new");
+    await expect(vault.remove(path)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(await vault.read(path)).toEqual(encoder.encode("new"));
+    await vault.close();
+    interrupted.mockRestore();
+    allowWrites();
+    vault = await createLocalVault(db);
+    expect(files.has(path)).toBe(false);
+    expect(await vault.read(path)).toEqual(encoder.encode("new"));
+    expect(await vault.read("kept.md")).toEqual(encoder.encode("untouched"));
+    expect(await vault.read("deleted.md")).toBeUndefined();
+    expect((await db.get("localFiles", path))?.replacesOpfs).toBeUndefined();
+    await vault.write(path, encoder.encode("on OPFS"));
+    expect(await files.get(path)?.text()).toBe("on OPFS");
+    expect(await db.get("localFiles", path)).toBeUndefined();
+    expect(await db.count("fileContents")).toBe(0);
+    await vault.remove(path);
+    expect(await vault.read(path)).toBeUndefined();
+  } finally {
+    await engine.stop();
+    await vault.close();
+    db.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+test.each([
+  "local upload",
+  "slow ownership",
+  "unreadable ownership",
+  "removed while waiting",
+  "missing original",
+  "upload conflict",
+  "moved upload",
+  "edited upload",
+  "confirmed path",
+  "server-assigned name",
+] as const)(
+  "selects the original with a different tab holding the file mutation lock (%s)",
+  async (source) => {
+    const path = "same.bin";
+    const db = await openSlateDatabase("slate");
+    const held = Promise.withResolvers<void>();
+    const mutationWait = Promise.withResolvers<void>();
+    const identifying = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    try {
+      const originalPath = source === "moved upload" ? "before.bin" : path;
+      const upload = await putPendingOperation(db, {
+        path: originalPath,
+        deviceWriteOrder: 1,
+        operationId: "new",
+        content: "",
+        baseRevision: "local",
+        createdAt: 1,
+        upload: {
+          actor: "user",
+          client: "web",
+          mediaType: "application/octet-stream",
+          content: new Uint8Array([97]),
+          ...(source === "server-assigned name"
+            ? { request: { kind: "upload" as const, path } }
+            : {}),
+        },
+      });
+      const replica = {
+        path,
+        kind: source === "edited upload" ? "text" : "binary",
+        entryType: "file",
+        revision: "local",
+        size: 1,
+        synced:
+          source === "confirmed path" || source === "removed while waiting",
+        onlineOnly: false,
+        lastAccessed: 1,
+        uploadOperationId: upload.operationId,
+      } as const;
+      await db.put("replica", replica);
+      if (source === "removed while waiting" || source === "confirmed path")
+        await db.delete("pendingOperations", upload.operationId);
+      if (source === "edited upload")
+        await putPendingOperation(db, {
+          operationId: "edit",
+          path,
+          content: "edited",
+          deviceWriteOrder: 2,
+          baseRevision: "local",
+          createdAt: 2,
+        });
+      if (source === "moved upload") {
+        await putMoveIntent(db, {
+          operationId: "move",
+          actor: "user",
+          client: "web",
+          sourcePath: originalPath,
+          destinationPath: path,
+          status: "queued",
+          deviceWriteOrder: 2,
+          createdAt: 2,
+          mappings: [],
+          offline: {
+            applied: true,
+            autoUpdateLinks: true,
+            referenceRevisions: {},
+            previewFiles: [],
+            entries: [
+              {
+                replica: { ...replica, path: originalPath },
+                destinationPath: path,
+                content: new TextEncoder().encode("moved"),
+              },
+            ],
+          },
+        });
+      }
+      if (source === "upload conflict") {
+        await putConflict(db, {
+          operationId: upload.operationId,
+          path,
+          localValue: "",
+          serverValue: "",
+          baseRevision: "local",
+          serverRevision: "server",
+          createdAt: 1,
+          upload: {
+            actor: "user",
+            client: "web",
+            content: new TextEncoder().encode("conflict"),
+            mediaType: "application/octet-stream",
+          },
+        });
+        await db.delete("pendingOperations", upload.operationId);
+      }
+      if (source === "missing original" && upload.upload)
+        await db.delete("fileContents", upload.upload.content.byteSnapshotId);
+      vi.stubGlobal("document", { baseURI: "http://slate.test/" });
+      vi.stubGlobal("location", new URL("http://slate.test/"));
+      vi.stubGlobal("fetch", async () =>
+        source === "removed while waiting"
+          ? new Response(null, { status: 503 })
+          : new Response("b"),
+      );
+      if (source === "slow ownership" || source === "unreadable ownership") {
+        const list = indexedDB.databases.bind(indexedDB);
+        vi.spyOn(indexedDB, "databases").mockImplementation(async () => {
+          identifying.resolve();
+          if (source === "unreadable ownership")
+            throw new Error("database unavailable");
+          await checked.promise;
+          return list();
+        });
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      }
+      vi.stubGlobal("navigator", {
+        locks: {
+          request: async (
+            name: string,
+            ...rest: Array<() => Promise<unknown>>
+          ) => {
+            if (name === "slate-browser-mutation") {
+              mutationWait.resolve();
+              await held.promise;
+            }
+            return rest.at(-1)?.();
+          },
+        },
+      });
+      const downloading = readDownloadBlob(path);
+      if (source === "slow ownership") {
+        await identifying.promise;
+        const completed = vi.fn();
+        void downloading.then(completed, completed);
+        await vi.advanceTimersByTimeAsync(1650);
+        expect(completed).not.toHaveBeenCalled();
+        checked.resolve();
+      }
+      if (source === "removed while waiting") {
+        await mutationWait.promise;
+        await db.delete("replica", path);
+        held.resolve();
+      }
+      if (
+        source === "missing original" ||
+        source === "unreadable ownership" ||
+        source === "removed while waiting"
+      ) {
+        await expect(downloading).rejects.toThrow();
+      } else {
+        expect(await (await downloading).text()).toBe(
+          {
+            "local upload": "a",
+            "slow ownership": "a",
+            "moved upload": "moved",
+            "edited upload": "edited",
+            "upload conflict": "conflict",
+            "confirmed path": "b",
+            "server-assigned name": "b",
+          }[source],
+        );
+      }
+    } finally {
+      held.resolve();
+      checked.resolve();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      db.close();
       vi.unstubAllGlobals();
     }
   },

@@ -21,3 +21,37 @@ export function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   }
   return true;
 }
+
+export function localBytesBlob(bytes: Uint8Array): Blob {
+  return new Blob([
+    bytes.buffer instanceof ArrayBuffer
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : Uint8Array.from(bytes),
+  ]);
+}
+
+const snapshotBlobs = new WeakMap<Uint8Array, { blob: Blob; digest: string }>();
+
+export function rememberSnapshotBlob(
+  bytes: Uint8Array,
+  blob: Blob,
+  digest: string,
+) {
+  snapshotBlobs.set(bytes, { blob, digest });
+}
+
+export function snapshotBlob(
+  bytes: Uint8Array,
+  expectedDigest: string | undefined,
+) {
+  const saved = snapshotBlobs.get(bytes);
+  return saved && saved.digest === expectedDigest ? saved.blob : undefined;
+}
+
+export async function readStoredBytes(
+  value: Blob | Uint8Array,
+): Promise<Uint8Array> {
+  return ArrayBuffer.isView(value)
+    ? value
+    : new Uint8Array(await value.arrayBuffer());
+}

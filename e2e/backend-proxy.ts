@@ -16,7 +16,7 @@ export function startBackendProxy(options: {
     hostname: "127.0.0.1",
     port: options.port,
     maxRequestBodySize: Infinity,
-    async fetch(request) {
+    async fetch(request, server) {
       let outageMode: string | undefined;
       try {
         outageMode = (await Bun.file(options.outageMarker).text()).trim();
@@ -29,15 +29,28 @@ export function startBackendProxy(options: {
         )
           throw error;
       }
-      if (outageMode !== undefined) {
-        return outageMode === "network"
-          ? Response.error()
-          : new Response("E2E backend unavailable", {
-              status: 503,
-              headers: closing,
-            });
-      }
       const url = new URL(request.url);
+      if (
+        outageMode === "network" ||
+        (outageMode === "network-api" && url.pathname.startsWith("/api/"))
+      ) {
+        // Bun sends Response.error() as an HTTP reply with status zero.
+        // Leave the connection unanswered until the client or the server closes it.
+        server.timeout(request, 1);
+        if (!request.signal.aborted)
+          await new Promise<void>((resolve) =>
+            request.signal.addEventListener("abort", () => resolve(), {
+              once: true,
+            }),
+          );
+        return new Response(null);
+      }
+      if (outageMode !== undefined && outageMode !== "network-api") {
+        return new Response("E2E backend unavailable", {
+          status: 503,
+          headers: closing,
+        });
+      }
       url.port = String(options.backendPort);
       let response: Response;
       try {

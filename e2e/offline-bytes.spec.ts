@@ -10,6 +10,8 @@ import {
   test,
 } from "@playwright/test";
 
+import { copyFilesToLegacyVault } from "./legacy-local-vault";
+
 const vaultPath = (path: string) => join(process.cwd(), "data/e2e-vault", path);
 const digest = (value: Uint8Array) =>
   createHash("sha256").update(value).digest("hex");
@@ -360,6 +362,7 @@ test("sends an offline text upload before the edit made to it before reconnectin
  * and connection open, like an earlier version that is still running.
  */
 async function holdEarlierVersion(holder: Page): Promise<void> {
+  await copyFilesToLegacyVault(holder);
   await holder.evaluate(async () => {
     const request = <T>(reading: IDBRequest<T>) =>
       new Promise<T>((resolve, reject) => {
@@ -369,37 +372,64 @@ async function holdEarlierVersion(holder: Page): Promise<void> {
     const current = await request(indexedDB.open("slate"));
     const names = Array.from(current.objectStoreNames);
     const transaction = current.transaction(names, "readonly");
+    const contents = transaction.objectStore(
+      current.version === 8 ? "byteSnapshots" : "fileContents",
+    );
+    const ids = await request(
+      transaction.objectStore("byteSnapshots").getAllKeys(),
+    );
+    const snapshotRows = await Promise.all(
+      ids.map(async (id) => {
+        const row = await request<
+          { id: string; bytes: Uint8Array | Blob } | undefined
+        >(contents.get(id));
+        if (!row) throw new Error(`Missing fixture content ${id}`);
+        return row;
+      }),
+    );
+    const stores = await Promise.all(
+      names
+        .filter(
+          (name) =>
+            !["byteSnapshots", "localFiles", "fileContents"].includes(name),
+        )
+        .map(async (name) => ({
+          name,
+          keyPath: transaction.objectStore(name).keyPath,
+          records: await request<unknown[]>(
+            transaction.objectStore(name).getAll(),
+          ),
+        })),
+    );
+    current.close();
     const snapshots = new Map(
-      (
-        (await request(transaction.objectStore("byteSnapshots").getAll())) as {
-          id: string;
-          bytes: Uint8Array;
-        }[]
-      ).map((snapshot) => [snapshot.id, snapshot.bytes]),
+      await Promise.all(
+        snapshotRows.map(
+          async ({ id, bytes }) =>
+            [
+              id,
+              bytes instanceof Blob
+                ? new Uint8Array(await bytes.arrayBuffer())
+                : bytes,
+            ] as const,
+        ),
+      ),
     );
     const inline = (value: unknown): unknown => {
       if (ArrayBuffer.isView(value) || !value || typeof value !== "object")
         return value;
       if (Array.isArray(value)) return value.map(inline);
       const record = value as Record<string, unknown>;
-      if (typeof record.byteSnapshotId === "string")
-        return snapshots.get(record.byteSnapshotId);
+      if (typeof record.byteSnapshotId === "string") {
+        const bytes = snapshots.get(record.byteSnapshotId);
+        if (!bytes)
+          throw new Error(`Missing fixture content ${record.byteSnapshotId}`);
+        return bytes;
+      }
       return Object.fromEntries(
         Object.entries(record).map(([key, entry]) => [key, inline(entry)]),
       );
     };
-    const stores = await Promise.all(
-      names
-        .filter((name) => name !== "byteSnapshots")
-        .map(async (name) => ({
-          name,
-          keyPath: transaction.objectStore(name).keyPath,
-          records: (
-            (await request(transaction.objectStore(name).getAll())) as unknown[]
-          ).map(inline),
-        })),
-    );
-    current.close();
     await request(indexedDB.deleteDatabase("slate"));
     const opening = indexedDB.open("slate", 6);
     opening.onupgradeneeded = () => {
@@ -409,7 +439,7 @@ async function holdEarlierVersion(holder: Page): Promise<void> {
         });
         if (store.name === "pendingOperations")
           target.createIndex("trashActor", "trash.actor", { unique: false });
-        for (const record of store.records) target.put(record);
+        for (const record of store.records) target.put(inline(record));
       }
     };
     const legacy = await request(opening);
@@ -526,7 +556,7 @@ test("recovers an upload stored only as a claim when the browser stopped", async
   try {
     const page = await openReady(context);
     await page.evaluate(
-      async ({ name, bytes }) => {
+      async ({ name, bytes, byteSnapshotId }) => {
         const request = <T>(reading: IDBRequest<T>) =>
           new Promise<T>((resolve, reject) => {
             reading.onsuccess = () => resolve(reading.result);
@@ -534,16 +564,24 @@ test("recovers an upload stored only as a claim when the browser stopped", async
           });
         const database = await request(indexedDB.open("slate"));
         const operationId = crypto.randomUUID();
-        const byteSnapshotId = crypto.randomUUID();
         const content = Uint8Array.from(bytes);
         const transaction = database.transaction(
-          ["settings", "byteSnapshots"],
+          database.version === 8
+            ? ["settings", "byteSnapshots"]
+            : ["settings", "byteSnapshots", "fileContents"],
           "readwrite",
         );
         // The state right after the claim and its bytes were written together.
-        transaction
-          .objectStore("byteSnapshots")
-          .add({ id: byteSnapshotId, bytes: content });
+        if (database.version === 8)
+          transaction
+            .objectStore("byteSnapshots")
+            .add({ id: byteSnapshotId, bytes: content });
+        else {
+          transaction
+            .objectStore("fileContents")
+            .add({ id: byteSnapshotId, bytes: content });
+          transaction.objectStore("byteSnapshots").add({ id: byteSnapshotId });
+        }
         transaction.objectStore("settings").put({
           key: `mutationClaim:pending:${encodeURIComponent(operationId)}`,
           value: {
@@ -579,7 +617,7 @@ test("recovers an upload stored only as a claim when the browser stopped", async
         });
         database.close();
       },
-      { name, bytes: [...bytes] },
+      { name, bytes: [...bytes], byteSnapshotId: digest(bytes) },
     );
     await context.close();
     context = await persistentContext(
@@ -651,7 +689,10 @@ test("asks for free space when moving earlier data runs out of room, and keeps i
         this: IDBObjectStore,
         ...args: Parameters<IDBObjectStore["add"]>
       ) {
-        if (this.name === "byteSnapshots") {
+        if (
+          this.name ===
+          (this.transaction.db.version === 8 ? "byteSnapshots" : "fileContents")
+        ) {
           if (snapshotsWritten > 0 && !Reflect.get(window, "spaceFreed"))
             throw new DOMException("no space left", "QuotaExceededError");
           snapshotsWritten++;

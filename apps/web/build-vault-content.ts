@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 export function buildVaultContent(): string {
   const source = fileURLToPath(
-    new URL("./worker/vault-content.js", import.meta.url),
+    new URL("./worker/register-vault-content.js", import.meta.url),
   );
   return execFileSync(
     "bun",

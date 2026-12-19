@@ -701,6 +701,8 @@ export const ja = {
     eraseFailed:
       "端末内データの消去は完了していません。消去を再試行してください。",
     retryErase: "消去を再試行",
+    contentReaderUpdate:
+      "端末のファイルを読み取るにはアプリの更新が必要です。「再試行」を選んで更新を適用してください。",
     initializationBlocked: "別の Slate タブを閉じてから再試行してください。",
     initializationFailed:
       "ローカルデータを準備できませんでした。再試行してください。",

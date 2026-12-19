@@ -2,6 +2,8 @@ import { readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 
+import { copyFilesToLegacyVault } from "./legacy-local-vault";
+
 test("recovers a genuinely blocked database upgrade after bounded retries without losing drafts or pending edits", async ({
   page,
   context,
@@ -47,6 +49,7 @@ test("recovers a genuinely blocked database upgrade after bounded retries withou
     );
     await holder.goto("/activity?database-holder");
     await page.goto("about:blank");
+    await copyFilesToLegacyVault(holder);
     const before = await holder.evaluate(
       async ({ path, draftPath, draftContent }) => {
         const opening = indexedDB.open("slate");
@@ -56,8 +59,10 @@ test("recovers a genuinely blocked database upgrade after bounded retries withou
         });
         const stores = await Promise.all(
           Array.from(database.objectStoreNames)
-            // Version 4 predates the store that keeps upload bytes once.
-            .filter((name) => name !== "byteSnapshots")
+            .filter(
+              (name) =>
+                !["byteSnapshots", "fileContents", "localFiles"].includes(name),
+            )
             .map(async (name) => {
               const tx = database.transaction(name);
               const store = tx.objectStore(name);
@@ -1173,9 +1178,10 @@ test("erases device Vault data offline and only replicates after explicit resume
         request.onerror = () => reject(request.error);
       });
       const transaction = database.transaction("files", "readwrite");
-      transaction
-        .objectStore("files")
-        .put({ path: "old-private.md", content: "stale fallback copy" });
+      transaction.objectStore("files").put({
+        path: "old-private.md",
+        content: new TextEncoder().encode("stale fallback copy"),
+      });
       await new Promise<void>((resolve, reject) => {
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(transaction.error);

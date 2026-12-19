@@ -39,7 +39,11 @@ import type { LocalVault } from "../storage/local-vault";
 import { sha256Digest } from "../ui/browser-crypto";
 import { OfflineMoves } from "./offline-moves";
 import { SyncEngine } from "./sync-engine";
-import { BrowserSyncTransport, createOfflineApi } from "./sync-provider";
+import {
+  BrowserSyncTransport,
+  createOfflineApi,
+  ServerReachability,
+} from "./sync-provider";
 
 const databaseName = "slate-sync-provider-test";
 let database: SlateDatabase | undefined;
@@ -142,7 +146,7 @@ afterEach(async () => {
 /** A stored pending operation with the bytes its references point at. */
 async function storedPending(source: SlateDatabase, operationId: string) {
   const transaction = source.transaction(
-    ["pendingOperations", "byteSnapshots"],
+    ["pendingOperations", "fileContents"],
     "readonly",
   );
   const pending = await transaction
@@ -150,20 +154,20 @@ async function storedPending(source: SlateDatabase, operationId: string) {
     .get(operationId);
   return (
     pending &&
-    hydratePendingOperation(transaction.objectStore("byteSnapshots"), pending)
+    hydratePendingOperation(transaction.objectStore("fileContents"), pending)
   );
 }
 
 /** A stored conflict with the bytes its references point at. */
 async function storedConflict(source: SlateDatabase, operationId: string) {
   const transaction = source.transaction(
-    ["conflicts", "byteSnapshots"],
+    ["conflicts", "fileContents"],
     "readonly",
   );
   const conflict = await transaction.objectStore("conflicts").get(operationId);
   return (
     conflict &&
-    hydrateConflict(transaction.objectStore("byteSnapshots"), conflict)
+    hydrateConflict(transaction.objectStore("fileContents"), conflict)
   );
 }
 
@@ -302,6 +306,64 @@ async function legacyOperationFingerprint(
   ]);
   return sha256Digest(encoder.encode(serialized));
 }
+
+describe("upload reachability", () => {
+  test("shares one pending check across uploads and treats an HTTP error response as an answer", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    const response = deferred<{ answered: boolean; ready: boolean }>();
+    const probe = vi.fn(() => response.promise);
+    const status = new ServerReachability(probe);
+    const periodic = status.check();
+    const uploads = [
+      status.offlineForNewUpload(),
+      status.offlineForNewUpload(),
+    ];
+    response.resolve({ answered: true, ready: false });
+    expect(await periodic).toEqual({ answered: true, ready: false });
+    expect(await Promise.all(uploads)).toEqual([false, false]);
+    expect(await status.offlineForNewUpload()).toBe(false);
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+  test("keeps an upload on the device if the offline event interrupts its check", async () => {
+    const connectivity = { onLine: true };
+    vi.stubGlobal("navigator", connectivity);
+    const response = deferred<{ answered: boolean; ready: boolean }>();
+    const reachability = new ServerReachability(() => response.promise);
+    const choosing = reachability.offlineForNewUpload();
+    connectivity.onLine = false;
+    reachability.reset();
+    response.reject(new TypeError("disconnected"));
+    expect(await choosing).toBe(true);
+  });
+  test("a new upload checks again when the network disappears just after a successful poll", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    const probe = vi
+      .fn()
+      .mockResolvedValueOnce({ answered: true, ready: true })
+      .mockRejectedValueOnce(new TypeError("lost"));
+    const state = new ServerReachability(probe);
+    expect(await state.check()).toEqual({ answered: true, ready: true });
+    expect(await state.offlineForNewUpload()).toBe(true);
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  test("an invalidated check cannot mark a resumed session offline", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    const previous = deferred<{ answered: boolean; ready: boolean }>();
+    const status = new ServerReachability(
+      vi
+        .fn()
+        .mockReturnValueOnce(previous.promise)
+        .mockResolvedValue({ answered: true, ready: true }),
+    );
+    const stopped = status.check();
+    status.reset();
+    expect(await status.offlineForNewUpload()).toBe(false);
+    previous.reject(new TypeError("aborted"));
+    expect(await stopped).toBeUndefined();
+    expect(await status.offlineForNewUpload()).toBe(false);
+  });
+});
 
 describe("createOfflineApi", () => {
   test.each(["ArrayBuffer", "SharedArrayBuffer", "ResizableArrayBuffer"])(
@@ -6537,6 +6599,449 @@ describe("createOfflineApi", () => {
     expect(vault.files.get("moved.bin")?.at(-1)).toBe(255);
     await engine.stop();
   }, 20_000);
+
+  test("reads attachments and checks once while their destination settings are pending", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {
+      serverAnswers: vi.fn(async () => false),
+      uploadFile: vi.fn(),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const batch = api.attachmentBatch?.();
+    if (!batch) throw new Error("attachment uploader unavailable");
+    const settings = Promise.withResolvers<string>();
+    const files = ["first.bin", "second.bin"].map(
+      (name) => new File([name], name),
+    );
+    const reads = files.map((file) => vi.spyOn(file, "arrayBuffer"));
+    const started = files.map((file) =>
+      batch.upload(
+        {
+          operationId: file.name,
+          actor: "user",
+          client: "slate-web",
+          content: file,
+          attachment: true,
+        },
+        async () => (await settings.promise) + file.name,
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(remote.serverAnswers).toHaveBeenCalledOnce();
+      for (const read of reads) expect(read).toHaveBeenCalledOnce();
+    });
+    expect(await database.count("pendingOperations")).toBe(0);
+    const synchronize = vi.spyOn(engine, "synchronizeOperation");
+    const directory = await batch.createDirectory({
+      actor: "user",
+      client: "slate-web",
+      operationId: "mkdir",
+      path: "assets",
+    });
+    expect(directory.queued).toBe(true);
+    expect(synchronize).not.toHaveBeenCalled();
+    settings.resolve("assets/");
+    expect((await Promise.all(started)).map((result) => result.path)).toEqual([
+      "assets/first.bin",
+      "assets/second.bin",
+    ]);
+    expect(remote.serverAnswers).toHaveBeenCalledOnce();
+    for (const read of reads) expect(read).toHaveBeenCalledOnce();
+    await engine.stop();
+  });
+
+  test("prepares Explorer bytes before a held server answers and only publishes the owned file", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    database = await openSlateDatabase(databaseName);
+    const db = database;
+    const status = Promise.withResolvers<boolean>();
+    const vault = new MemoryVault();
+    const ownersAtPublication = vi.fn();
+    const publish = vi.fn(async (path: string) => {
+      ownersAtPublication(
+        await db.get("pendingOperations", "held"),
+        await db.get("replica", path),
+      );
+    });
+    const discard = vi.fn(async () => {});
+    const storage = Object.assign(vault, {
+      prepareWrite: vi.fn(async (_content: Uint8Array | Blob) => {
+        return { publish, discard };
+      }),
+    });
+    const remote = {
+      serverAnswers: () => status.promise,
+      uploadFiles: vi.fn(),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault: storage,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      storage,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const request = api.uploadFiles?.({
+      operationId: "held",
+      actor: "user",
+      client: "web",
+      parentPath: "",
+      files: [new File([new Uint8Array([255, 0, 1])], "held.bin")],
+    });
+    try {
+      await vi.waitFor(() =>
+        expect(storage.prepareWrite).toHaveBeenCalledOnce(),
+      );
+      expect(await db.count("pendingOperations")).toBe(0);
+      expect(publish).not.toHaveBeenCalled();
+    } finally {
+      status.resolve(false);
+      await request;
+      await engine.stop();
+    }
+    expect(publish).toHaveBeenCalledExactlyOnceWith("held.bin");
+    expect(ownersAtPublication).toHaveBeenCalledWith(
+      expect.objectContaining({ operationId: "held" }),
+      expect.objectContaining({ path: "held.bin" }),
+    );
+    expect(discard).not.toHaveBeenCalled();
+    expect(storage.prepareWrite).toHaveBeenCalledOnce();
+  });
+
+  test.each([
+    "UTF-16 note",
+    "rejected path",
+    "failed move",
+    "capacity for one copy",
+  ])("releases the staged bytes for a %s", async (scenario) => {
+    vi.stubGlobal("navigator", { onLine: true });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const status = Promise.withResolvers<boolean>();
+    const started = Promise.withResolvers<void>();
+    const discard = vi.fn(async () => {});
+    const publish = vi.fn(async () => {
+      throw new Error("move unavailable");
+    });
+    const storage = Object.assign(vault, {
+      prepareWrite: async () => {
+        started.resolve();
+        return { publish, discard };
+      },
+    });
+    const add = IDBObjectStore.prototype.add;
+    const limit = vi
+      .spyOn(IDBObjectStore.prototype, "add")
+      .mockImplementation(function (
+        this: IDBObjectStore,
+        ...args: Parameters<typeof add>
+      ) {
+        if (
+          scenario === "capacity for one copy" &&
+          this.name === "fileContents" &&
+          !discard.mock.calls.length
+        )
+          throw new DOMException(
+            "temporary copy occupies available space",
+            "QuotaExceededError",
+          );
+        return add.apply(this, args);
+      });
+    const remote = {
+      serverAnswers: () => status.promise,
+      uploadFile: vi.fn(),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault: storage,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      storage,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const path =
+      scenario === "UTF-16 note"
+        ? "note.txt"
+        : scenario === "rejected path"
+          ? "missing/bad.bin"
+          : "sample.bin";
+    const source =
+      scenario === "UTF-16 note"
+        ? new Uint8Array([255, 254, 97, 0])
+        : new Uint8Array([255, 0, 1]);
+    const upload = api.uploadFile?.({
+      actor: "user",
+      client: "web",
+      operationId: "staged",
+      path,
+      content: new File([source], "sample"),
+    });
+    await started.promise;
+    status.resolve(false);
+    try {
+      if (scenario === "rejected path") {
+        await expect(upload).rejects.toThrow("offline_parent_unavailable");
+        expect(await database.count("pendingOperations")).toBe(0);
+      } else {
+        await upload;
+        expect(await vault.read(path)).toEqual(
+          scenario === "UTF-16 note" ? new Uint8Array([97]) : source,
+        );
+      }
+      expect(publish).toHaveBeenCalledTimes(scenario === "failed move" ? 1 : 0);
+      expect(discard).toHaveBeenCalledOnce();
+    } finally {
+      limit.mockRestore();
+      await engine.stop();
+    }
+  });
+
+  test("keeps attachments and Explorer uploads locally visible when the device reports online but Slate does not answer", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    database = await openSlateDatabase(databaseName);
+    const vault = new MemoryVault();
+    const remote = {
+      serverAnswers: vi.fn(async () => false),
+      uploadFile: vi.fn(),
+      uploadFiles: vi.fn(),
+    } as unknown as BrowserApi;
+    const engine = new SyncEngine({
+      database,
+      vault,
+      transport: new BrowserSyncTransport(remote),
+    });
+    const api = createOfflineApi(
+      remote,
+      database,
+      vault,
+      engine,
+      new DraftQueue({ database }),
+    );
+    const file = new File([new Uint8Array([0, 255])], "photo.bin");
+    await api.uploadFile?.({
+      operationId: "unreachable-attachment",
+      actor: "user",
+      client: "slate-web",
+      path: "photo.bin",
+      content: file,
+      attachment: true,
+    });
+    await api.uploadFiles?.({
+      operationId: "unreachable-batch",
+      actor: "user",
+      client: "slate-web",
+      parentPath: "",
+      files: [file],
+    });
+    expect(
+      (await database.getAll("replica")).map((row) => row.path).sort(),
+    ).toEqual(["photo-2.bin", "photo.bin"]);
+    expect(await vault.read("photo-2.bin")).toEqual(new Uint8Array([0, 255]));
+    expect(remote.uploadFiles).not.toHaveBeenCalled();
+    expect(remote.uploadFile).not.toHaveBeenCalled();
+    await engine.stop();
+  });
+
+  test.each(["single", "batch"] as const)(
+    "keeps an unconfirmed %s upload on its original naming contract after loss of reachability",
+    async (kind) => {
+      vi.stubGlobal("navigator", { onLine: true });
+      const db = await openSlateDatabase(databaseName);
+      database = db;
+      const vault = new MemoryVault();
+      let connected = true;
+      const lostResponse = vi.fn(async () => {
+        throw new NetworkError(new TypeError("response lost"));
+      });
+      const remote = {
+        serverAnswers: async () => connected,
+        uploadFile: lostResponse,
+        uploadFiles: lostResponse,
+      } as unknown as BrowserApi;
+      const start = () => {
+        const engine = new SyncEngine({
+          database: db,
+          vault,
+          transport: new BrowserSyncTransport(remote),
+        });
+        return {
+          engine,
+          api: createOfflineApi(
+            remote,
+            db,
+            vault,
+            engine,
+            new DraftQueue({ database: db }),
+          ),
+        };
+      };
+      const audit = {
+        operationId: "uncertain",
+        actor: "user",
+        client: "slate-web",
+      };
+      const file = new File([new Uint8Array([3, 6])], "old.bin", {
+        type: "application/octet-stream",
+      });
+      const submit = (api: BrowserApi) =>
+        kind === "single"
+          ? api.uploadFile?.({ ...audit, path: file.name, content: file })
+          : api.uploadFiles?.({ ...audit, parentPath: "", files: [file] });
+      const first = start();
+      await submit(first.api);
+      const stored = await db.get("pendingOperations", audit.operationId);
+      expect(lostResponse).toHaveBeenCalledOnce();
+      expect(stored?.upload?.request?.kind).toBe(
+        kind === "single" ? "upload" : "batch_upload",
+      );
+      await first.engine.stop();
+      connected = false;
+      const restarted = start();
+      expect(await submit(restarted.api)).toMatchObject({
+        operationId: audit.operationId,
+        canonicalPending: true,
+      });
+      expect(await db.get("pendingOperations", audit.operationId)).toEqual(
+        stored,
+      );
+      expect(await db.count("replica")).toBe(0);
+      expect(lostResponse).toHaveBeenCalledOnce();
+      await restarted.engine.stop();
+    },
+  );
+
+  test("replays the first offline batch after collision renaming, reload, and synchronization", async () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    const db = await openSlateDatabase(databaseName);
+    database = db;
+    const vault = new MemoryVault();
+    const remote = {
+      uploadFile: vi.fn(
+        async (
+          request: Parameters<NonNullable<BrowserApi["uploadFile"]>>[0],
+        ) => ({
+          operationId: request.operationId,
+          kind: "upload",
+          path: request.path,
+          revision: await sha256Digest(
+            new Uint8Array(await request.content.arrayBuffer()),
+          ),
+          replayed: false,
+          warnings: [],
+        }),
+      ),
+      uploadFiles: vi.fn(
+        async (
+          request: Parameters<NonNullable<BrowserApi["uploadFiles"]>>[0],
+        ) => ({
+          operationId: request.operationId,
+          kind: "batch_upload",
+          path: request.files[0].name,
+          replayed: false,
+          warnings: [],
+          uploadedEntries: await Promise.all(
+            request.files.map(async (file) => ({
+              path: file.name,
+              revision: await sha256Digest(
+                new Uint8Array(await file.arrayBuffer()),
+              ),
+            })),
+          ),
+        }),
+      ),
+    } as unknown as BrowserApi;
+    const start = () => {
+      const engine = new SyncEngine({
+        database: db,
+        vault,
+        transport: new BrowserSyncTransport(remote),
+      });
+      return {
+        engine,
+        api: createOfflineApi(
+          remote,
+          db,
+          vault,
+          engine,
+          new DraftQueue({ database: db }),
+        ),
+      };
+    };
+    const first = start();
+    const data = new Uint8Array([0, 255, 1]),
+      file = new File([data], "photo.bin", {
+        type: "application/octet-stream",
+      });
+    const audit = { actor: "user", client: "browser" };
+    await first.api.uploadFile?.({
+      ...audit,
+      operationId: "first",
+      path: "photo.bin",
+      content: file,
+    });
+    const request = {
+      ...audit,
+      operationId: "same-batch",
+      parentPath: "",
+      files: [file],
+    };
+    const results = await Promise.all([
+      first.api.uploadFiles?.(request),
+      first.api.uploadFiles?.(request),
+    ]);
+    expect(results.map((r) => r?.path)).toEqual(["photo-2.bin", "photo-2.bin"]);
+    expect(await db.getAllKeys("replica")).toEqual([
+      "photo-2.bin",
+      "photo.bin",
+    ]);
+    await first.engine.stop();
+    const second = start();
+    await expect(
+      second.api.uploadFiles?.({
+        ...request,
+        files: [new File([data], "photo-2.bin", { type: file.type })],
+      }),
+    ).rejects.toThrow("operation_id_reused");
+    await expect(
+      second.api.uploadFiles?.({
+        ...request,
+        files: [new File(["changed"], file.name, { type: file.type })],
+      }),
+    ).rejects.toThrow("operation_id_reused");
+
+    vi.stubGlobal("navigator", { onLine: true });
+    await second.engine.synchronizeOperation("same-batch");
+    expect(remote.uploadFiles).toHaveBeenCalledOnce();
+    expect(await second.api.uploadFiles?.(request)).toMatchObject({
+      path: "photo-2.bin",
+      queued: false,
+      replayed: true,
+      uploadedEntries: [{ path: "photo-2.bin" }],
+    });
+    expect(remote.uploadFiles).toHaveBeenCalledOnce();
+    await second.engine.stop();
+  });
 
   test("infers media types for offline attachments without a browser MIME type", async () => {
     vi.stubGlobal("navigator", { onLine: false });

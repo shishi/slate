@@ -1,7 +1,13 @@
 // @vitest-environment node
 
 import "fake-indexeddb/auto";
+import { openDB } from "idb";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  deleteSlateDatabase,
+  openSlateDatabase,
+  upgradeSlateDatabase,
+} from "./database";
 import { createLocalVault, OpfsLocalVault } from "./local-vault";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -48,19 +54,201 @@ describe("createLocalVault", () => {
     expect(root.getFileHandle).toHaveBeenCalledTimes(1);
     expect(root.removeEntry).not.toHaveBeenCalled();
   });
+  test("closing discards a prepared upload before it can replace a local file", async () => {
+    const move = vi.fn();
+    const writable = { write: vi.fn(), close: vi.fn() };
+    const removeEntry = vi.fn(async () => {});
+    vi.stubGlobal(
+      "FileSystemFileHandle",
+      class {
+        move() {}
+      },
+    );
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: async (
+          _name: string,
+          _options: unknown,
+          callback: (lock: object) => Promise<void>,
+        ) => callback({}),
+      },
+    });
+    const vault = new OpfsLocalVault({
+      getFileHandle: async () => ({
+        createWritable: async () => writable,
+        move,
+      }),
+      removeEntry,
+    } as unknown as FileSystemDirectoryHandle);
+    const prepared = await vault.prepareWrite(new Uint8Array([1, 2, 3]));
+    if (!prepared) throw Error("upload did not stage");
+    const closing = vault.close();
+    await expect(prepared.publish("existing.bin")).rejects.toThrow(
+      "local_vault_closed",
+    );
+    await closing;
+    expect(move).not.toHaveBeenCalled();
+    expect(removeEntry).toHaveBeenCalledOnce();
+  });
+
   test("persists files in IndexedDB when OPFS is unavailable", async () => {
     vi.stubGlobal("navigator", {});
     const databaseName = "slate-local-vault-fallback-test";
-    const first = await createLocalVault(databaseName);
+    const db = await openSlateDatabase(databaseName);
+    const first = await createLocalVault(db);
 
     await first.write("notes/day.md", new TextEncoder().encode("draft"));
 
-    const reopened = await createLocalVault(databaseName);
+    await first.close();
+    db.close();
+    const next = await openSlateDatabase(databaseName);
+    const reopened = await createLocalVault(next);
     expect(new TextDecoder().decode(await reopened.read("notes/day.md"))).toBe(
       "draft",
     );
     expect(await reopened.list()).toEqual(["notes/day.md"]);
     await reopened.remove("notes/day.md");
     expect(await reopened.read("notes/day.md")).toBeUndefined();
+    await reopened.close();
+    next.close();
+    await deleteSlateDatabase(databaseName);
   });
+});
+
+test("carries fallback files across the schema upgrade and never restores a removed path on retry", async () => {
+  vi.stubGlobal("navigator", {});
+  const mainName = "slate-old-vault-upgrade";
+  const oldVaultName = "slate-local-vault";
+  const previousDatabase = await openDB(mainName, 8, {
+    upgrade(db) {
+      db.createObjectStore("settings", { keyPath: "key" });
+      db.createObjectStore("byteSnapshots", { keyPath: "id" });
+    },
+  });
+  previousDatabase.close();
+  const previousVault = await openDB(oldVaultName, 1, {
+    upgrade(db) {
+      db.createObjectStore("files", { keyPath: "path" });
+    },
+  });
+  await previousVault.put("files", {
+    path: "original.bin",
+    content: new Uint8Array([0, 254, 53]),
+  });
+  previousVault.close();
+  try {
+    await upgradeSlateDatabase(mainName);
+    const database = await openSlateDatabase(mainName);
+    try {
+      const vault = await createLocalVault(database);
+      expect(await vault.read("original.bin")).toEqual(
+        new Uint8Array([0, 254, 53]),
+      );
+      await vault.remove("original.bin");
+      await vault.close();
+    } finally {
+      database.close();
+    }
+    await upgradeSlateDatabase(mainName);
+    const reopened = await openSlateDatabase(mainName);
+    try {
+      const vault = await createLocalVault(reopened);
+      expect(await vault.read("original.bin")).toBeUndefined();
+      await vault.close();
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    await deleteSlateDatabase(oldVaultName);
+    await deleteSlateDatabase(mainName);
+  }
+});
+
+test("keeps files from the IDB vault readable when OPFS becomes available and removes both copies on deletion", async () => {
+  const name = "slate-vault-gained-opfs";
+  const db = await openSlateDatabase(name);
+  try {
+    vi.stubGlobal("navigator", {});
+    const fallback = await createLocalVault(db);
+    await fallback.write("old.bin", new Uint8Array([21]));
+    await fallback.write("both.bin", new Uint8Array([33]));
+    await fallback.close();
+    const physical = new Map([["both.bin", new Uint8Array([88])]]);
+    const missing = () => new DOMException("missing", "NotFoundError");
+    const root = {
+      getFileHandle: async (path: string, options?: { create: boolean }) => {
+        if (!physical.has(path) && !options?.create) throw missing();
+        return {
+          getFile: async () => {
+            const bytes = physical.get(path);
+            if (!bytes) throw missing();
+            return new Blob([bytes]);
+          },
+          createWritable: async () => ({
+            write: async (bytes: Uint8Array) =>
+              physical.set(path, bytes.slice()),
+            close: async () => {},
+            abort: async () => {},
+          }),
+        };
+      },
+      removeEntry: async (path: string) => {
+        if (!physical.delete(path)) throw missing();
+      },
+      async *entries() {
+        for (const path of physical.keys()) yield [path, { kind: "file" }];
+      },
+    };
+    vi.stubGlobal(
+      "FileSystemFileHandle",
+      class {
+        createWritable() {}
+      },
+    );
+    vi.stubGlobal("navigator", { storage: { getDirectory: async () => root } });
+    const vault = await createLocalVault(db);
+    expect(await vault.read("old.bin")).toEqual(new Uint8Array([21]));
+    expect(await vault.read("both.bin")).toEqual(new Uint8Array([88]));
+    expect(await vault.list()).toEqual(["both.bin", "old.bin"]);
+    const interrupted = vi
+      .spyOn(IDBObjectStore.prototype, "delete")
+      .mockImplementationOnce(() => {
+        throw new DOMException("interrupted deleting fallback", "AbortError");
+      });
+    await expect(vault.remove("both.bin")).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    interrupted.mockRestore();
+    expect(await vault.read("both.bin")).toEqual(new Uint8Array([88]));
+    await vault.remove("both.bin");
+    await vault.write("old.bin", new Uint8Array([77]));
+    expect(await vault.read("old.bin")).toEqual(new Uint8Array([77]));
+    expect(await db.getAllKeys("localFiles")).toEqual([]);
+    await vault.close();
+    const reopened = await createLocalVault(db);
+    expect(await reopened.read("both.bin")).toBeUndefined();
+    expect(await reopened.read("old.bin")).toEqual(new Uint8Array([77]));
+    await reopened.close();
+  } finally {
+    db.close();
+    await deleteSlateDatabase(name);
+  }
+});
+
+test("a removal issued while hashing a fallback write leaves the path deleted", async () => {
+  vi.stubGlobal("navigator", {});
+  const name = "slate-vault-ordered-delete";
+  const db = await openSlateDatabase(name);
+  const vault = await createLocalVault(db);
+  try {
+    const write = vault.write("removed.bin", new Uint8Array([13, 25]));
+    const remove = vault.remove("removed.bin");
+    await Promise.all([write, remove]);
+    expect(await vault.read("removed.bin")).toBeUndefined();
+    expect(await db.count("fileContents")).toBe(0);
+  } finally {
+    await vault.close();
+    db.close();
+    await deleteSlateDatabase(name);
+  }
 });

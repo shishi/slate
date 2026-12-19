@@ -319,6 +319,9 @@ for (const mobile of [false, true]) {
       await expect(page.locator(".app-header .operation-notice")).toHaveCount(
         1,
       );
+      await expect(
+        page.getByRole("status", { name: "アプリ更新" }),
+      ).toHaveCount(0);
       const workspaceAfter = await page
         .locator(".workspace-layout")
         .boundingBox();

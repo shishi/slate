@@ -70,12 +70,13 @@ import {
   readMutationClaim,
 } from "../storage/browser-mutation";
 import {
+  ByteSnapshotCapture,
   ByteSnapshotMissingError,
   hydrateBytes,
   readByteSnapshot,
   readByteSnapshots,
 } from "../storage/byte-snapshots";
-import { equalBytes } from "../storage/bytes";
+import { equalBytes, snapshotBlob } from "../storage/bytes";
 import {
   type ConflictRecord,
   DatabaseMigrationRequiredError,
@@ -108,7 +109,7 @@ import {
   eraseLocalVault,
   type LocalVault,
 } from "../storage/local-vault";
-import { readUploadBytes, sha256Digest } from "../ui/browser-crypto";
+import { sha256Digest } from "../ui/browser-crypto";
 import { ja } from "../ui/ja";
 import { recoverOfflineMoves } from "./offline-move-recovery";
 import { OfflineMoves } from "./offline-moves";
@@ -127,6 +128,11 @@ import {
   type SyncState,
   type SyncTransport,
 } from "./sync-engine";
+
+import {
+  compatibleWaitingWorker,
+  hasCompatibleContentReader,
+} from "./vault-content-worker";
 
 export type SyncServices = {
   api: BrowserApi;
@@ -215,6 +221,7 @@ const LOCAL_SESSION_LOCK = "slate-local-data-session";
 // retry pressed right after closing the other tabs waits this long for it.
 const CLOSED_TAB_SESSION_WAIT_MS = 1_000;
 const LOCAL_ERASURE_KEY = "slate.local-data-erasure";
+class ContentReaderUpdateRequired extends Error {}
 const prepareDefaultDatabase = (signal: AbortSignal) =>
   upgradeSlateDatabase("slate", signal);
 
@@ -615,7 +622,7 @@ async function uploadStaleClaimBytes(
   ];
   const bytes = hydrateBytes(
     await readByteSnapshots(
-      database.transaction("byteSnapshots", "readonly").store,
+      database.transaction("fileContents", "readonly").store,
       files.map((file) => file.content),
     ),
   );
@@ -730,6 +737,74 @@ function transportFailure(error: unknown): SaveResult {
 /** How long a check for a server answer waits before counting it as none. */
 const SERVER_CHECK_TIMEOUT_MS = 1_500;
 
+type ServerStatus = { answered: boolean; ready: boolean };
+
+export class ServerReachability {
+  #last?: ServerStatus;
+  #pending?: {
+    controller: AbortController;
+    result: Promise<ServerStatus | undefined>;
+  };
+
+  constructor(
+    private readonly probe: (signal: AbortSignal) => Promise<ServerStatus>,
+  ) {}
+
+  reset() {
+    this.#last = undefined;
+    this.#pending?.controller.abort();
+    this.#pending = undefined;
+  }
+
+  check(signal?: AbortSignal): Promise<ServerStatus | undefined> {
+    if (this.#pending) return this.#pending.result;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = signal
+      ? undefined
+      : setTimeout(abort, SERVER_CHECK_TIMEOUT_MS);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+    const result = this.probe(controller.signal)
+      .catch((error: unknown) =>
+        controller.signal.aborted ||
+        error instanceof NetworkError ||
+        error instanceof TypeError
+          ? { answered: false, ready: false }
+          : undefined,
+      )
+      .then((status) => {
+        if (this.#pending?.controller !== controller) return undefined;
+        this.#last = status;
+        this.#pending = undefined;
+        return status;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      });
+    this.#pending = { controller, result };
+    return result;
+  }
+
+  get lastAnswer() {
+    return this.#last?.answered;
+  }
+
+  async offlineForNewUpload(): Promise<boolean> {
+    const disconnected = () =>
+      typeof navigator !== "undefined" && navigator.onLine === false;
+    if (disconnected()) return true;
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden"
+    )
+      return false;
+    const status = await this.check();
+    return disconnected() || status?.answered === false;
+  }
+}
+
 export class BrowserSyncTransport implements SyncTransport {
   readonly #files = new Map<string, VaultFileResponse>();
   readonly #requests = new Set<AbortController>();
@@ -741,7 +816,10 @@ export class BrowserSyncTransport implements SyncTransport {
   #backgroundReadPause: Promise<void> | undefined;
   #resumeBackground: (() => void) | undefined;
 
-  constructor(private readonly api: BrowserApi) {}
+  constructor(
+    private readonly api: BrowserApi,
+    private readonly reachability?: ServerReachability,
+  ) {}
 
   async withForegroundDownload<T>(operation: () => Promise<T>): Promise<T> {
     if (this.#foregroundDownloads++ === 0) {
@@ -940,6 +1018,9 @@ export class BrowserSyncTransport implements SyncTransport {
   }
 
   async serverAnswers(): Promise<boolean> {
+    if (this.reachability?.lastAnswer === true) return true;
+    if (this.reachability)
+      return (await this.reachability.check())?.answered === true;
     if (!this.api.serverAnswers) return true;
     const controller = new AbortController();
     this.#requests.add(controller);
@@ -1611,6 +1692,7 @@ export class BrowserSyncTransport implements SyncTransport {
         status: "saved",
         revision: first.revision,
         uploadedEntries: result.uploadedEntries,
+        ...(operation.upload.offlineRequestDigest ? { result } : {}),
       };
     }
     if (
@@ -1634,6 +1716,7 @@ export class BrowserSyncTransport implements SyncTransport {
     }
     return {
       status: "saved",
+      ...(operation.upload?.offlineRequestDigest ? { result } : {}),
       revision: result.revision,
       content: result.content,
       frontmatterSource: result.frontmatterSource,
@@ -2529,6 +2612,26 @@ function operationResult(
   };
 }
 
+const uploadRegistrations = new Map<string, Promise<unknown>>();
+
+function withUploadId<T>(
+  database: SlateDatabase,
+  id: string,
+  submit: () => Promise<T>,
+): Promise<T> {
+  const key = JSON.stringify(["slate-upload", database.name, id]);
+  if (typeof navigator !== "undefined" && navigator.locks)
+    return navigator.locks.request(key, submit);
+  const previous = uploadRegistrations.get(key);
+  const work = previous
+    ? previous.catch(() => undefined).then(submit)
+    : submit();
+  uploadRegistrations.set(key, work);
+  return work.finally(() => {
+    if (uploadRegistrations.get(key) === work) uploadRegistrations.delete(key);
+  });
+}
+
 export function createOfflineApi(
   source: BrowserApi,
   database: SlateDatabase,
@@ -2539,6 +2642,10 @@ export function createOfflineApi(
   isActive: () => boolean = () => true,
   onCacheUpdated?: () => void,
   getRecoverySignal: () => AbortSignal | undefined = () => undefined,
+  reachability = new ServerReachability(async (signal) => {
+    const answered = (await source.serverAnswers?.(signal)) ?? true;
+    return { answered, ready: answered };
+  }),
 ): BrowserApi {
   // Check again at the network boundary: an existing action can resume after
   // awaiting drafts or a mutation lock, after this session has been stopped.
@@ -2828,10 +2935,110 @@ export function createOfflineApi(
   };
   const uploadFile = remote.uploadFile;
   const uploadFiles = remote.uploadFiles;
+  const readUpload = async (
+    operationId: string,
+    blobs: readonly Blob[],
+    checkOffline = () => reachability.offlineForNewUpload(),
+  ) => {
+    const capture = new ByteSnapshotCapture();
+    const identity = Promise.all([
+      database.get("pendingOperations", operationId),
+      database.get("conflicts", operationId),
+      engine.operationOutcome(operationId),
+    ]);
+    const prepare =
+      blobs.length === 1
+        ? engine.prepareSelectedUpload(operationId)
+        : undefined;
+    let online = false;
+    const decision = identity.then(async ([pending, conflict, outcome]) => {
+      if (pending || conflict || outcome) return false;
+      const offline = await checkOffline();
+      online = !offline;
+      return offline;
+    });
+    const reading = capture.readFiles(blobs);
+    const [[pending, conflict, outcome], offline, contents] = await Promise.all(
+      [
+        identity,
+        decision,
+        reading,
+        prepare &&
+          Promise.all([identity, reading]).then(
+            ([[pending, conflict, outcome], [bytes]]) => {
+              if (!online && !pending && !conflict && !outcome && bytes) {
+                const digest = capture.ref(bytes).byteSnapshotId;
+                const blob = snapshotBlob(bytes, digest);
+                if (blob) prepare(digest, blob);
+              }
+            },
+          ),
+      ],
+    );
+    return { pending, conflict, outcome, offline, contents, capture };
+  };
+  const prepareUpload = async (
+    operationId: string,
+    read: Awaited<ReturnType<typeof readUpload>>,
+    fields: ReadonlyArray<unknown>,
+    mediaTypes: readonly string[],
+    kind: "upload" | "batch_upload",
+  ) => {
+    const { pending, conflict, outcome, offline, contents, capture } = read;
+    const prior =
+      pending?.upload?.offlineRequestDigest ??
+      conflict?.upload?.offlineRequestDigest ??
+      (outcome?.status === "saved" || outcome?.status === "conflict"
+        ? outcome.offlineRequestDigest
+        : undefined);
+    const requestDigest =
+      offline || prior
+        ? await sha256Fingerprint(
+            JSON.stringify([
+              kind,
+              fields,
+              contents.map((bytes, index) => [
+                mediaTypes[index],
+                capture.ref(bytes).byteSnapshotId,
+              ]),
+            ]),
+          )
+        : undefined;
+    let replay: (OperationResult & { queued: boolean }) | undefined;
+    if (prior) {
+      if (prior !== requestDigest) throw new Error("operation_id_reused");
+      if (conflict || outcome?.status === "conflict")
+        throw new ApiError(409, "upload_conflict");
+      if (outcome?.status === "saved" && outcome.result)
+        replay = { ...outcome.result, replayed: true, queued: false };
+      else if (pending && !pending.serverRequest)
+        replay = {
+          operationId,
+          kind,
+          path: pending.path,
+          revision: pending.baseRevision,
+          replayed: true,
+          queued: true,
+          warnings: [],
+        };
+      else throw new Error("offline_upload_unavailable");
+    }
+    return {
+      pending,
+      conflict,
+      outcome,
+      offline,
+      contents,
+      capture,
+      requestDigest,
+      replay,
+    };
+  };
   const queueOfflineCreation = async (
     request: CreateFileRequest,
     directory: boolean,
     upload?: NonNullable<Parameters<SyncEngine["enqueue"]>[0]["upload"]>,
+    capture?: ByteSnapshotCapture,
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     if (upload) {
@@ -2882,30 +3089,33 @@ export function createOfflineApi(
         throw new Error("offline_parent_unavailable");
     }
     const audit = { actor: request.actor, client: request.client };
-    const operation = await engine.enqueue({
-      operationId: request.operationId,
-      path: request.path,
-      baseRevision: `${directory ? "local-directory" : upload ? "local-upload" : "local-create"}:${request.operationId}`,
-      content: directory ? "" : (request.content ?? ""),
-      ...(request.frontmatterSource !== undefined
-        ? { frontmatterSource: request.frontmatterSource }
-        : {}),
-      ...(request.authoredAt !== undefined
-        ? { authoredAt: request.authoredAt }
-        : {}),
-      ...(upload
-        ? { upload }
-        : directory
-          ? { createDirectory: audit }
-          : {
-              createFile: {
-                ...audit,
-                ...(request.content === undefined
-                  ? { contentOmitted: true as const }
-                  : {}),
-              },
-            }),
-    });
+    const operation = await engine.enqueue(
+      {
+        operationId: request.operationId,
+        path: request.path,
+        baseRevision: `${directory ? "local-directory" : upload ? "local-upload" : "local-create"}:${request.operationId}`,
+        content: directory ? "" : (request.content ?? ""),
+        ...(request.frontmatterSource !== undefined
+          ? { frontmatterSource: request.frontmatterSource }
+          : {}),
+        ...(request.authoredAt !== undefined
+          ? { authoredAt: request.authoredAt }
+          : {}),
+        ...(upload
+          ? { upload }
+          : directory
+            ? { createDirectory: audit }
+            : {
+                createFile: {
+                  ...audit,
+                  ...(request.content === undefined
+                    ? { contentOmitted: true as const }
+                    : {}),
+                },
+              }),
+      },
+      capture,
+    );
     return {
       operationId: operation.operationId,
       kind: upload?.files
@@ -2941,6 +3151,7 @@ export function createOfflineApi(
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
+    const capture = new ByteSnapshotCapture();
     const snapshot = await mutationGate.runExclusive(async () => {
       const replicas = await database.getAll("replica");
       const intents = await database.getAll("moveIntents");
@@ -3011,7 +3222,7 @@ export function createOfflineApi(
             ? new Uint8Array()
             : symlink
               ? (replica.linkTargetBytes ?? encoder.encode(replica.linkTarget))
-              : await vault.read(replica.path);
+              : await capture.readVaultFile(vault, replica.path);
           if (!content) throw new Error("offline_file_unavailable");
           if (
             symlink &&
@@ -3096,6 +3307,7 @@ export function createOfflineApi(
         mediaType: first.mediaType,
         files,
       },
+      capture,
     );
     return {
       ...result,
@@ -3113,7 +3325,7 @@ export function createOfflineApi(
   ): Promise<OperationResult & { queued: true }> => {
     if (!isActive()) throw new Error("sync_stopped");
     await queue.flush();
-    const operation = await engine.enqueuePreparedTrash(async () => {
+    const operation = await engine.enqueuePreparedTrash(async (capture) => {
       const items: NonNullable<
         Parameters<SyncEngine["enqueue"]>[0]["trash"]
       >["items"] = [];
@@ -3180,7 +3392,7 @@ export function createOfflineApi(
             ? (entry.linkTargetBytes ?? encoder.encode(entry.linkTarget))
             : metadata
               ? new Uint8Array()
-              : await vault.read(entry.path);
+              : await capture.readVaultFile(vault, entry.path);
           if (!content) throw new Error("offline_file_unavailable");
           items.push({
             path: entry.path,
@@ -3238,6 +3450,8 @@ export function createOfflineApi(
     if (settled.status === "already_removed")
       throw new Error("trash_already_removed");
     if (settled.status === "server_saved") return settled.result;
+    if (settled.result)
+      return { ...settled.result, replayed: result.replayed, queued: false };
     return {
       ...result,
       queued: false,
@@ -3248,8 +3462,9 @@ export function createOfflineApi(
   };
   const sendCanonicalOperation = async (
     input: Omit<LocalPendingOperationRecord<Uint8Array>, "createdAt">,
+    capture: ByteSnapshotCapture,
   ) => {
-    const operation = await engine.enqueue(input);
+    const operation = await engine.enqueue(input, capture);
     const completion = new Promise<OperationResult>((resolve, reject) => {
       let unsubscribe: (() => void) | undefined;
       const inspect = async () => {
@@ -3873,154 +4088,60 @@ export function createOfflineApi(
       }
     },
     uploadFile: uploadFile
-      ? async (request) => {
-          // The stored bytes are read with the row that owns them.
-          const readStoredUpload = async () => {
-            const transaction = database.transaction(
-              ["pendingOperations", "conflicts", "byteSnapshots"],
-              "readonly",
-            );
-            const [pending, conflict] = await Promise.all([
-              transaction
-                .objectStore("pendingOperations")
-                .get(request.operationId),
-              transaction.objectStore("conflicts").get(request.operationId),
-            ]);
-            const stored = pending?.upload ?? conflict?.upload;
-            const storedBytes = stored?.offlineRequest
-              ? (
-                  await transaction
-                    .objectStore("byteSnapshots")
-                    .get(stored.content.byteSnapshotId)
-                )?.bytes
-              : undefined;
-            return { pending, conflict, storedBytes };
-          };
-          const [{ pending, conflict, storedBytes }, outcome, buffer] =
-            await Promise.all([
-              readStoredUpload(),
-              engine.operationOutcome(request.operationId),
-              request.content.arrayBuffer(),
-            ]);
-          const content = new Uint8Array(buffer);
-          const offlineRequest =
-            pending?.upload?.offlineRequest ??
-            conflict?.upload?.offlineRequest ??
-            (outcome?.status === "saved"
-              ? outcome.offlineUpload?.request
-              : undefined);
-          if (offlineRequest) {
-            const { content: blob, ...params } = request;
-            const normalized = (value: typeof params) =>
-              JSON.stringify(
-                Object.entries(value)
-                  .filter(([, entry]) => entry !== undefined)
-                  .sort(([left], [right]) => left.localeCompare(right)),
-              );
-            const upload = pending?.upload ?? conflict?.upload;
-            const path =
-              pending?.path ??
-              conflict?.path ??
-              (outcome?.status === "saved" ? outcome.path : request.path);
-            const mediaType = mediaTypeForPath(path, blob.type);
-            if (
-              normalized(params) !== normalized(offlineRequest) ||
-              (upload
-                ? mediaType !== upload.mediaType ||
-                  !storedBytes ||
-                  !equalBytes(content, storedBytes)
-                : outcome?.status !== "saved" ||
-                  mediaType !== outcome.offlineUpload?.mediaType ||
-                  (await sha256Digest(content)) !== outcome.contentDigest)
-            )
-              throw new Error("operation_id_reused");
-            if (conflict?.upload?.offlineRequest)
-              throw new ApiError(409, "upload_conflict");
-            if (outcome?.status === "saved")
-              return {
-                operationId: request.operationId,
-                kind: "upload" as const,
-                path: outcome.path,
-                revision: outcome.revision,
-                replayed: true,
-                warnings: [],
-                queued: false,
-              };
-            if (!pending || pending.serverRequest)
-              throw new Error("offline_upload_unavailable");
-            return sendQueuedMutation({
-              operationId: pending.operationId,
-              kind: "upload" as const,
-              path: pending.path,
-              revision: pending.baseRevision,
-              replayed: false,
-              warnings: [],
-              queued: true,
-            });
-          }
-          const originalCanonical =
-            Boolean(pending?.upload?.request) ||
-            outcome?.status === "saved" ||
-            (outcome?.status === "retryable" && Boolean(outcome.rejection));
-          if (!originalCanonical) await reconcileMutationIntents();
-          if (
-            !originalCanonical &&
-            typeof navigator !== "undefined" &&
-            navigator.onLine === false
-          ) {
-            const occupied = new Set(
-              (await database.getAll("replica")).map((entry) =>
-                entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
+      ? (request) => submitFile(request, async () => request.path)
+      : undefined,
+    attachmentBatch: uploadFile
+      ? () => {
+          let status: Promise<boolean> | undefined;
+          const checkOffline = () =>
+            (status ??= reachability.offlineForNewUpload());
+          return {
+            createDirectory: async (request) =>
+              createDirectory(request, await checkOffline()),
+            upload: (request, destination) =>
+              withLocalUpload(request.operationId, () =>
+                submitFile(request, destination, checkOffline),
               ),
-            );
-            const path = availableFilePath(request.path, occupied);
-            const { content: _, ...offlineRequest } = request;
-            return queueOfflineCreation(
-              {
-                operationId: request.operationId,
-                actor: request.actor,
-                client: request.client,
-                path,
-              },
-              false,
-              {
-                actor: request.actor,
-                client: request.client,
-                content,
-                mediaType: mediaTypeForPath(path, request.content.type),
-                offlineRequest,
-              },
-            );
-          }
-          const {
-            content: blob,
-            operationId,
-            actor,
-            client,
-            attachment,
-            ...params
-          } = request;
-          return sendCanonicalOperation({
-            operationId,
-            path: request.path,
-            baseRevision: `local-upload:${operationId}`,
-            content: "",
-            upload: {
-              actor,
-              client,
-              content,
-              mediaType: mediaTypeForPath(request.path, blob.type),
-              ...(attachment ? { attachment: true } : {}),
-              request: { kind: "upload", ...params },
-            },
-          });
+          };
         }
       : undefined,
     uploadFiles: uploadFiles
       ? async (request) => {
-          await reconcileMutationIntents();
-          const offline =
-            typeof navigator !== "undefined" && navigator.onLine === false;
+          const [
+            {
+              capture,
+              contents,
+              offline,
+              requestDigest,
+              replay,
+              pending,
+              conflict,
+              outcome,
+            },
+          ] = await Promise.all([
+            readUpload(request.operationId, request.files).then((read) =>
+              prepareUpload(
+                request.operationId,
+                read,
+                [
+                  request.actor,
+                  request.client,
+                  request.parentPath,
+                  request.exactPath ?? null,
+                  request.files.map((f) => f.name),
+                ],
+                request.files.map((f) => mediaTypeForPath(f.name, f.type)),
+                "batch_upload",
+              ),
+            ),
+            reconcileMutationIntents(),
+          ]);
+          if (replay)
+            return replay.queued ? sendQueuedMutation(replay) : replay;
+          if (conflict || outcome?.status === "conflict")
+            throw new ApiError(409, "upload_conflict");
+          if (pending && !pending.upload?.request)
+            throw new Error("operation_id_reused");
           const occupied = offline
             ? new Set(
                 (await database.getAll("replica")).map((entry) =>
@@ -4028,7 +4149,6 @@ export function createOfflineApi(
                 ),
               )
             : undefined;
-          const contents = await readUploadBytes(request.files);
           const files = request.files.map((file, index) => {
             const path = request.parentPath
               ? `${request.parentPath}/${file.name}`
@@ -4046,55 +4166,42 @@ export function createOfflineApi(
               { ...request, path: first.path },
               false,
               {
+                offlineRequestDigest: requestDigest,
                 actor: request.actor,
                 client: request.client,
                 content: first.content,
                 mediaType: first.mediaType,
                 files,
               },
+              capture,
             );
-          return sendCanonicalOperation({
-            operationId: request.operationId,
-            path: first.path,
-            baseRevision: `local-upload:${request.operationId}`,
-            content: "",
-            upload: {
-              actor: request.actor,
-              client: request.client,
-              content: first.content,
-              mediaType: first.mediaType,
-              files,
-              request: {
-                kind: "batch_upload",
-                parentPath: request.parentPath,
-                names: request.files.map((file) => file.name),
-                ...(request.exactPath !== undefined
-                  ? { exactPath: request.exactPath }
-                  : {}),
+          return sendCanonicalOperation(
+            {
+              operationId: request.operationId,
+              path: first.path,
+              baseRevision: `local-upload:${request.operationId}`,
+              content: "",
+              upload: {
+                actor: request.actor,
+                client: request.client,
+                content: first.content,
+                mediaType: first.mediaType,
+                files,
+                request: {
+                  kind: "batch_upload",
+                  parentPath: request.parentPath,
+                  names: request.files.map((file) => file.name),
+                  ...(request.exactPath !== undefined
+                    ? { exactPath: request.exactPath }
+                    : {}),
+                },
               },
             },
-          });
+            capture,
+          );
         }
       : undefined,
-    createDirectory: async (request) => {
-      await reconcileMutationIntents();
-      try {
-        return await sendQueuedMutation(
-          await queueOfflineCreation(request, true),
-        );
-      } catch (error) {
-        if (
-          !(error instanceof Error) ||
-          error.message !== "offline_parent_unavailable"
-        )
-          throw error;
-        return sendServerOperation({
-          kind: "createDirectory",
-          request,
-          paths: [request.path],
-        });
-      }
-    },
+    createDirectory: (request) => createDirectory(request, false),
     duplicateEntry: async (request) => {
       request = {
         ...request,
@@ -5000,6 +5107,197 @@ export function createOfflineApi(
       throw new PendingMutationError(request.operationId);
     },
   };
+  async function createDirectory(
+    request: Parameters<BrowserApi["createDirectory"]>[0],
+    offline: boolean,
+  ) {
+    await reconcileMutationIntents();
+    try {
+      const queued = await queueOfflineCreation(request, true);
+      return offline ? queued : await sendQueuedMutation(queued);
+    } catch (error) {
+      if (
+        offline ||
+        !(error instanceof Error) ||
+        error.message !== "offline_parent_unavailable"
+      )
+        throw error;
+      return sendServerOperation({
+        kind: "createDirectory",
+        request,
+        paths: [request.path],
+      });
+    }
+  }
+  async function submitFile(
+    input: Omit<Parameters<NonNullable<BrowserApi["uploadFile"]>>[0], "path">,
+    destination: () => Promise<string>,
+    checkOffline?: () => Promise<boolean>,
+  ): ReturnType<NonNullable<BrowserApi["uploadFile"]>> {
+    const blob = input.content;
+    const [read, path] = await Promise.all([
+      readUpload(input.operationId, [blob], checkOffline),
+      destination(),
+    ]);
+    const request = { ...input, path };
+    const {
+      capture,
+      contents: [content],
+      pending,
+      conflict,
+      outcome,
+      offline,
+      requestDigest,
+      replay,
+    } = await prepareUpload(
+      request.operationId,
+      read,
+      [
+        request.actor,
+        request.client,
+        request.path,
+        request.deduplicate ?? null,
+        request.exactPath ?? null,
+        request.attachment ?? null,
+      ],
+      [mediaTypeForPath(request.path, blob.type)],
+      "upload",
+    );
+    if (replay) return replay.queued ? sendQueuedMutation(replay) : replay;
+    if (!content) throw new Error("upload_requires_files");
+    const offlineRequest =
+      pending?.upload?.offlineRequest ??
+      conflict?.upload?.offlineRequest ??
+      (outcome?.status === "saved"
+        ? outcome.offlineUpload?.request
+        : undefined);
+    if (offlineRequest) {
+      const { content: blob, ...params } = request;
+      const normalized = (value: typeof params) =>
+        JSON.stringify(
+          Object.entries(value)
+            .filter(([, entry]) => entry !== undefined)
+            .sort(([left], [right]) => left.localeCompare(right)),
+        );
+      const upload = pending?.upload ?? conflict?.upload;
+      const path =
+        pending?.path ??
+        conflict?.path ??
+        (outcome?.status === "saved" ? outcome.path : request.path);
+      const mediaType = mediaTypeForPath(path, blob.type);
+      const storedBytes = upload
+        ? await readByteSnapshot(database, upload.content)
+        : undefined;
+      if (
+        normalized(params) !== normalized(offlineRequest) ||
+        (upload
+          ? mediaType !== upload.mediaType ||
+            !storedBytes ||
+            !equalBytes(content, storedBytes)
+          : outcome?.status !== "saved" ||
+            mediaType !== outcome.offlineUpload?.mediaType ||
+            capture.ref(content).byteSnapshotId !== outcome.contentDigest)
+      )
+        throw new Error("operation_id_reused");
+      if (conflict?.upload?.offlineRequest)
+        throw new ApiError(409, "upload_conflict");
+      if (outcome?.status === "saved")
+        return {
+          operationId: request.operationId,
+          kind: "upload" as const,
+          path: outcome.path,
+          revision: outcome.revision,
+          replayed: true,
+          warnings: [],
+          queued: false,
+        };
+      if (!pending || pending.serverRequest)
+        throw new Error("offline_upload_unavailable");
+      return sendQueuedMutation({
+        operationId: pending.operationId,
+        kind: "upload" as const,
+        path: pending.path,
+        revision: pending.baseRevision,
+        replayed: false,
+        warnings: [],
+        queued: true,
+      });
+    }
+    if (conflict || outcome?.status === "conflict")
+      throw new ApiError(409, "upload_conflict");
+    const originalCanonical =
+      Boolean(pending?.upload?.request) ||
+      outcome?.status === "saved" ||
+      (outcome?.status === "retryable" && Boolean(outcome.rejection));
+    if (!originalCanonical) await reconcileMutationIntents();
+    if (offline) {
+      const occupied = new Set(
+        (await database.getAll("replica")).map((entry) =>
+          entry.path.normalize("NFC").toLocaleLowerCase("en-US"),
+        ),
+      );
+      const path = availableFilePath(request.path, occupied);
+      const { content: _, ...offlineRequest } = request;
+      return queueOfflineCreation(
+        {
+          operationId: request.operationId,
+          actor: request.actor,
+          client: request.client,
+          path,
+        },
+        false,
+        {
+          actor: request.actor,
+          client: request.client,
+          content,
+          mediaType: mediaTypeForPath(path, request.content.type),
+          offlineRequest,
+          offlineRequestDigest: requestDigest,
+        },
+        capture,
+      );
+    }
+    const {
+      content: originalBlob,
+      operationId,
+      actor,
+      client,
+      attachment,
+      ...canonicalParams
+    } = request;
+    return sendCanonicalOperation(
+      {
+        operationId,
+        path: request.path,
+        baseRevision: `local-upload:${operationId}`,
+        content: "",
+        upload: {
+          actor,
+          client,
+          content,
+          mediaType: mediaTypeForPath(request.path, originalBlob.type),
+          ...(attachment ? { attachment: true } : {}),
+          request: { kind: "upload", ...canonicalParams },
+        },
+      },
+      capture,
+    );
+  }
+  function withLocalUpload<T>(operationId: string, submit: () => Promise<T>) {
+    return withUploadId(database, operationId, () =>
+      engine.withUploadPreparation(operationId, submit),
+    );
+  }
+  function registerUpload<Request extends { operationId: string }, Result>(
+    submit: (request: Request) => Promise<Result>,
+  ) {
+    return (request: Request) =>
+      withLocalUpload(request.operationId, () => submit(request));
+  }
+  if (offlineApi.uploadFile)
+    offlineApi.uploadFile = registerUpload(offlineApi.uploadFile);
+  if (offlineApi.uploadFiles)
+    offlineApi.uploadFiles = registerUpload(offlineApi.uploadFiles);
   return offlineApi;
 }
 
@@ -5046,6 +5344,7 @@ export function startAutomaticSync(
   reconnect?: () => Promise<void>,
   resume?: () => void,
   checkConnection?: (signal: AbortSignal) => Promise<boolean>,
+  invalidateConnection?: () => void,
 ): () => void {
   let synchronizing: Promise<void> | null = null;
   let rerunRequested = false;
@@ -5091,6 +5390,7 @@ export function startAutomaticSync(
     void running.then(clear, clear);
   };
   const handleOffline = () => {
+    invalidateConnection?.();
     wasOnline = false;
     serverOnline = false;
     checkingConnection?.abort();
@@ -5138,6 +5438,7 @@ export function startAutomaticSync(
   const handleOnline = () => {
     if (isHidden()) return;
     const reconnected = !wasOnline;
+    if (reconnected) invalidateConnection?.();
     wasOnline = isOnline();
     if (!wasOnline) return;
     if (checkConnection) {
@@ -5156,6 +5457,7 @@ export function startAutomaticSync(
   };
   const handleVisibility = () => {
     if (isHidden()) {
+      invalidateConnection?.();
       serverOnline = false;
       checkingConnection?.abort();
       return;
@@ -5175,6 +5477,7 @@ export function startAutomaticSync(
 
   return () => {
     stopped = true;
+    invalidateConnection?.();
     checkingConnection?.abort();
     browserWindow.clearInterval(retryTimer);
     browserWindow.removeEventListener("online", handleOnline);
@@ -5219,10 +5522,13 @@ export function SyncProvider({
   const [registration, setRegistration] =
     useState<ServiceWorkerRegistration | null>(null);
   const [initializationError, setInitializationError] = useState<
-    "blocked" | "storage_full" | "other" | null
+    "blocked" | "storage_full" | "reader" | "other" | null
   >(null);
   // A new object starts initialization again. `afterBlocked` marks a retry of a
   // start that another tab blocked.
+  const [readerChange, setReaderChange] = useState<
+    "checking" | "incompatible" | null
+  >(null);
   const [initialization, setInitialization] = useState({ afterBlocked: false });
   const [erasureState, setErasureState] = useState<
     "stopping" | "pending" | "erased" | "blocked" | "failed" | null
@@ -5307,6 +5613,7 @@ export function SyncProvider({
     let ownedVault: Awaited<ReturnType<typeof createLocalVault>> | undefined;
     let ownedEngine: SyncEngine | undefined;
     let ownedTransport: BrowserSyncTransport | undefined;
+    let ownedReachability: ServerReachability | undefined;
     let ownedQueue: DraftQueue | undefined;
     let recoveryController = new AbortController();
     let synchronizationController = new AbortController();
@@ -5321,6 +5628,7 @@ export function SyncProvider({
     let closing: Promise<void> | undefined;
     const close = (): Promise<void> => {
       active = false;
+      ownedReachability?.reset();
       recoveryController.abort();
       synchronizationController.abort();
       detachAutomaticSync?.();
@@ -5344,6 +5652,14 @@ export function SyncProvider({
     closeSession.current = close;
     setInitializationError(null);
     const initializing = (async () => {
+      const workers = navigator.serviceWorker;
+      const initialController = workers?.controller;
+      const checkReader = async () => {
+        if (workers && !(await hasCompatibleContentReader(workers)))
+          throw new ContentReaderUpdateRequired();
+      };
+      await checkReader();
+      if (!active) return;
       // Only a tab holding the exclusive session converts stored data; a tab of
       // an earlier version still writing it keeps the others from opening it.
       if (navigator.locks && prepareDatabase) {
@@ -5363,6 +5679,8 @@ export function SyncProvider({
               granted = true;
               if (!lock || !active || localStorage.getItem(LOCAL_ERASURE_KEY))
                 return;
+              if (workers?.controller !== initialController)
+                await checkReader();
               await prepareDatabase(recoveryController.signal);
             },
           );
@@ -5382,17 +5700,29 @@ export function SyncProvider({
         releaseSession = undefined;
         return;
       }
+      if (workers?.controller !== initialController) await checkReader();
+      if (!active) return;
       const database = await openDatabase();
       ownedDatabase = database;
       if (!active) return;
-      const vault = await createLocalVault();
+      const vault = await createLocalVault(database);
       ownedVault = vault;
       if (!active) return;
       const refreshStaleRecoveries = async () => {
         const recoveries = await staleMutationRecoveries(database);
         if (active) setStaleRecoveries(recoveries);
       };
-      const transport = new BrowserSyncTransport(api);
+      const reachability = new ServerReachability(async (signal) => {
+        if (!active) throw new Error("sync_stopped");
+        const response = await networkFetch("/api/v1/status", {
+          cache: "no-store",
+          priority: "low",
+          signal,
+        });
+        return { answered: true, ready: response.ok };
+      });
+      ownedReachability = reachability;
+      const transport = new BrowserSyncTransport(api, reachability);
       ownedTransport = transport;
       const engine = new SyncEngine({
         database,
@@ -5438,6 +5768,7 @@ export function SyncProvider({
           if (active) setCacheVersion((version) => version + 1);
         },
         () => recoveryController.signal,
+        reachability,
       );
       await engine.initializeLocal();
       if (!active) {
@@ -5609,14 +5940,8 @@ export function SyncProvider({
         window,
         reconnect,
         refreshResults,
-        async (signal) =>
-          (
-            await fetch("/api/v1/status", {
-              cache: "no-store",
-              priority: "low",
-              signal,
-            })
-          ).ok,
+        async (signal) => (await reachability.check(signal))?.ready === true,
+        () => reachability.reset(),
       );
       // Picks up changes made elsewhere while the page stays open; returning
       // to the page already refreshes through the reconnection above. An
@@ -5962,13 +6287,15 @@ export function SyncProvider({
     void initializing.catch((error) => {
       if (active) {
         setInitializationError(
-          error instanceof DatabaseUpgradeBlockedError ||
-            error instanceof DatabaseMigrationRequiredError
-            ? "blocked"
-            : error instanceof DOMException &&
-                error.name === "QuotaExceededError"
-              ? "storage_full"
-              : "other",
+          error instanceof ContentReaderUpdateRequired
+            ? "reader"
+            : error instanceof DatabaseUpgradeBlockedError ||
+                error instanceof DatabaseMigrationRequiredError
+              ? "blocked"
+              : error instanceof DOMException &&
+                  error.name === "QuotaExceededError"
+                ? "storage_full"
+                : "other",
         );
       }
       void close();
@@ -5994,6 +6321,13 @@ export function SyncProvider({
         setUpdateAvailable(true);
       }
       previousController = controller;
+      if (controller) {
+        setReaderChange("checking");
+        void hasCompatibleContentReader(serviceWorker).then((compatible) => {
+          if (active && controller === serviceWorker.controller)
+            setReaderChange(compatible ? null : "incompatible");
+        });
+      }
     };
     serviceWorker.addEventListener("controllerchange", observeController);
     let cleanup: (() => void) | undefined;
@@ -6002,15 +6336,15 @@ export function SyncProvider({
       .then((next) => {
         if (!active) return;
         setRegistration(next);
-        if (next.waiting) setUpdateAvailable(true);
+        const offerInstalledUpdate = (candidate: ServiceWorker | null) => {
+          const current = serviceWorker.controller ?? next.active;
+          if (candidate && current && candidate !== current)
+            setUpdateAvailable(true);
+        };
+        offerInstalledUpdate(next.waiting);
         let worker: ServiceWorker | null = null;
         const onStateChange = () => {
-          if (
-            worker?.state === "installed" &&
-            navigator.serviceWorker.controller
-          ) {
-            setUpdateAvailable(true);
-          }
+          if (worker?.state === "installed") offerInstalledUpdate(worker);
         };
         const observeInstalling = () => {
           worker?.removeEventListener("statechange", onStateChange);
@@ -6073,9 +6407,10 @@ export function SyncProvider({
       draftStatus,
       staleRecoveries,
       synchronizing,
-      updating: applyingUpdate,
+      updating: applyingUpdate || readerChange !== null,
     };
   }, [
+    readerChange,
     services,
     syncState,
     cacheVersion,
@@ -6095,7 +6430,9 @@ export function SyncProvider({
         value.staleRecoveries.length > 0),
   );
   const applyUpdate = async () => {
-    if (updateBusy.current || !services) return;
+    const repairingReader =
+      initializationError === "reader" || readerChange === "incompatible";
+    if (updateBusy.current || (!services && !repairingReader)) return;
     cancelUpdate.current();
     let cancelled = false;
     cancelUpdate.current = () => {
@@ -6122,27 +6459,69 @@ export function SyncProvider({
             return false;
           }
         }
-        await services.prepareForReload();
+        await services?.prepareForReload();
       } catch {
         fail(ja.sync.updateSaveFailed);
         return false;
       }
       return !cancelled;
     };
-    const reload = () => {
+    const reload = async (prepareAgain = false) => {
       if (cancelled) return;
       try {
+        if (!(await hasCompatibleContentReader(navigator.serviceWorker))) {
+          if (!cancelled) setReaderChange("incompatible");
+          fail(ja.sync.updateFailed);
+          return;
+        }
+        if (cancelled || (prepareAgain && !(await prepare()))) return;
         globalThis.location.reload();
       } catch {
         fail(ja.sync.updateFailed);
       }
     };
     if (!(await prepare())) return;
-    if (activatedUpdate.current) {
+    let worker = registration?.waiting;
+    if (repairingReader) {
+      const selectionTimer = window.setTimeout(
+        () => fail(ja.sync.updateFailed),
+        30_000,
+      );
+      cancelUpdate.current = () => {
+        cancelled = true;
+        window.clearTimeout(selectionTimer);
+      };
+      try {
+        const container = navigator.serviceWorker;
+        const initialController = container.controller;
+        if (await hasCompatibleContentReader(container)) {
+          reload();
+          return;
+        }
+        const installed =
+          registration ??
+          (await container.getRegistration()) ??
+          (await container.register("/sw.js"));
+        worker = await compatibleWaitingWorker(installed);
+        if (cancelled) return;
+        if (
+          container.controller !== initialController &&
+          (await hasCompatibleContentReader(container))
+        ) {
+          reload();
+          return;
+        }
+      } catch {
+        fail(ja.sync.updateFailed);
+        return;
+      } finally {
+        window.clearTimeout(selectionTimer);
+      }
+    } else if (activatedUpdate.current) {
       reload();
       return;
     }
-    const worker = registration?.waiting;
+    if (cancelled) return;
     if (!worker) {
       fail(ja.sync.updateUnavailable);
       return;
@@ -6150,7 +6529,7 @@ export function SyncProvider({
     const changed = async () => {
       clearActivation();
       activatedUpdate.current = true;
-      if (await prepare()) reload();
+      await reload(true);
     };
     const stateChanged = () => {
       if (worker.state === "redundant") fail(ja.sync.updateFailed);
@@ -6205,40 +6584,50 @@ export function SyncProvider({
       </main>
     );
   }
-  if (initializationError) {
-    return (
-      <div role="alert">
-        <p>
-          {initializationError === "blocked"
-            ? ja.sync.initializationBlocked
-            : initializationError === "storage_full"
-              ? ja.sync.initializationStorageFull
-              : ja.sync.initializationFailed}
-        </p>
-        <button
-          onClick={() =>
-            setInitialization({
-              afterBlocked: initializationError === "blocked",
-            })
-          }
-          type="button"
-        >
-          {ja.sync.retry}
-        </button>
-      </div>
-    );
-  }
+  const issue =
+    readerChange === "incompatible" ? "reader" : initializationError;
+  const retryView = issue && (
+    <div role="alert">
+      <p>
+        {
+          {
+            reader: ja.sync.contentReaderUpdate,
+            blocked: ja.sync.initializationBlocked,
+            storage_full: ja.sync.initializationStorageFull,
+            other: ja.sync.initializationFailed,
+          }[issue]
+        }
+      </p>
+      {issue === "reader" && updateError ? <p>{updateError}</p> : null}
+      <button
+        type="button"
+        disabled={applyingUpdate}
+        onClick={() => {
+          if (issue === "reader") void applyUpdate();
+          else setInitialization({ afterBlocked: issue === "blocked" });
+        }}
+      >
+        {ja.sync.retry}
+      </button>
+    </div>
+  );
+  if (initializationError) return retryView;
   if (!value) return <p role="status">{ja.sync.initializing}</p>;
   return (
     <SyncContext.Provider value={value}>
-      <UpdateBanner
-        applying={applyingUpdate}
-        error={updateError}
-        hasPendingWork={hasPendingWork}
-        onApply={() => void applyUpdate()}
-        updateAvailable={updateAvailable}
-      />
-      <div inert={applyingUpdate || undefined} style={{ display: "contents" }}>
+      {retryView || (
+        <UpdateBanner
+          applying={applyingUpdate}
+          error={updateError}
+          hasPendingWork={hasPendingWork}
+          onApply={() => void applyUpdate()}
+          updateAvailable={updateAvailable}
+        />
+      )}
+      <div
+        inert={applyingUpdate || readerChange !== null || undefined}
+        style={{ display: "contents" }}
+      >
         {children}
       </div>
     </SyncContext.Provider>

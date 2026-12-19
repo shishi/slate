@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import "fake-indexeddb/auto";
+import { createHash } from "node:crypto";
 import { openDB } from "idb";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { isSamePendingOperation } from "./browser-mutation";
@@ -12,8 +13,10 @@ import {
   mapMoveIntentBytes,
   mapPendingBytes,
   putPendingOperation,
+  readByteSnapshot,
   readByteSnapshots,
 } from "./byte-snapshots";
+import { readStoredBytes } from "./bytes";
 import {
   DatabaseMigrationRequiredError,
   DatabaseUpgradeBlockedError,
@@ -315,7 +318,7 @@ describe("byte snapshot migration", () => {
       expect(
         (
           await hydratePendingOperation(
-            db.transaction("byteSnapshots").store,
+            db.transaction("fileContents").store,
             kept,
           )
         ).upload?.content,
@@ -336,18 +339,18 @@ describe("byte snapshot migration", () => {
 
       const database = await openSlateDatabase(name);
       try {
-        expect(database.version).toBe(8);
+        expect(database.version).toBe(9);
         const transaction = database.transaction(
           [
             "pendingOperations",
             "conflicts",
             "settings",
             "moveIntents",
-            "byteSnapshots",
+            "fileContents",
           ],
           "readonly",
         );
-        const snapshots = transaction.objectStore("byteSnapshots");
+        const snapshots = transaction.objectStore("fileContents");
         const single = await transaction
           .objectStore("pendingOperations")
           .get("single");
@@ -483,7 +486,7 @@ describe("byte snapshot migration", () => {
       this: IDBObjectStore,
       ...args
     ) {
-      if (this.name === "byteSnapshots") snapshotReads += 1;
+      if (this.name === "fileContents") snapshotReads += 1;
       return get.apply(this, args);
     });
 
@@ -536,10 +539,10 @@ describe("byte snapshot migration", () => {
     const database = await openSlateDatabase(name);
     try {
       const transaction = database.transaction(
-        ["pendingOperations", "byteSnapshots"],
+        ["pendingOperations", "fileContents"],
         "readonly",
       );
-      const snapshots = transaction.objectStore("byteSnapshots");
+      const snapshots = transaction.objectStore("fileContents");
       const operations = transaction.objectStore("pendingOperations");
       expect(await snapshots.count()).toBe(2);
       for (const [operationId, content] of [
@@ -629,7 +632,7 @@ describe("byte snapshot migration", () => {
       const interrupted = await openDB(name);
       try {
         const stored = new Map<string, Uint8Array>(
-          (await interrupted.getAll("byteSnapshots")).map((snapshot) => [
+          (await interrupted.getAll("fileContents")).map((snapshot) => [
             snapshot.id,
             snapshot.bytes,
           ]),
@@ -659,7 +662,7 @@ describe("byte snapshot migration", () => {
             await database.getAll("moveIntents"),
           ]),
         ).toBe(0);
-        const snapshots = database.transaction("byteSnapshots").store;
+        const snapshots = database.transaction("fileContents").store;
         expect(
           await Promise.all(
             operations.map((operation) =>
@@ -756,7 +759,7 @@ describe("database migration", () => {
     const open = indexedDB.open.bind(indexedDB);
     vi.spyOn(indexedDB, "open").mockImplementation((databaseName, version) => {
       const request = open(databaseName, version);
-      if (databaseName === name && version === 8)
+      if (databaseName === name && version === 9)
         request.addEventListener(
           "success",
           () => {
@@ -771,7 +774,7 @@ describe("database migration", () => {
     });
     expect(controller.signal.aborted).toBe(true);
     const reopened = await openSlateDatabase(name);
-    expect(reopened.version).toBe(8);
+    expect(reopened.version).toBe(9);
     reopened.close();
   });
 
@@ -844,11 +847,13 @@ describe("database migration", () => {
       await upgradeSlateDatabase(name);
       const current = await openSlateDatabase(name);
       try {
-        expect(current.version).toBe(8);
+        expect(current.version).toBe(9);
         expect([...current.objectStoreNames]).toEqual([
           "byteSnapshots",
           "conflicts",
           "drafts",
+          "fileContents",
+          "localFiles",
           "moveIntents",
           "pendingOperations",
           "replica",
@@ -866,7 +871,7 @@ describe("database migration", () => {
             continue;
           }
           const transaction = current.transaction(
-            ["pendingOperations", "byteSnapshots"],
+            ["pendingOperations", "fileContents"],
             "readonly",
           );
           const [stored] = await transaction
@@ -875,7 +880,7 @@ describe("database migration", () => {
           if (!stored) throw new Error("pending operation missing");
           expect(
             await hydratePendingOperation(
-              transaction.objectStore("byteSnapshots"),
+              transaction.objectStore("fileContents"),
               stored,
             ),
           ).toEqual(value);
@@ -978,7 +983,7 @@ describe("database migration", () => {
     expect(await storedVersion(name)).toBe(6);
     await upgradeSlateDatabase(name);
     const retried = await openSlateDatabase(name);
-    expect(retried.version).toBe(8);
+    expect(retried.version).toBe(9);
     retried.close();
   });
 
@@ -1044,7 +1049,7 @@ describe("database migration", () => {
     );
     await upgradeSlateDatabase(name);
     const current = await openSlateDatabase(name);
-    expect(current.version).toBe(8);
+    expect(current.version).toBe(9);
     current.close();
     await vi.advanceTimersByTimeAsync(2001);
     (await openSlateDatabase(name)).close();
@@ -1101,14 +1106,14 @@ describe("openSlateDatabase", () => {
     databaseNames.add(name);
     const database = await openSlateDatabase(name);
     try {
-      expect(database.version).toBe(8);
+      expect(database.version).toBe(9);
       expect(database.objectStoreNames).toContain("byteSnapshots");
     } finally {
       database.close();
     }
   });
 
-  test("reopens v8 without changing its version or durable payloads", async () => {
+  test("reopens v9 without changing its version or durable payloads", async () => {
     const name = "slate-reopen-current";
     databaseNames.add(name);
     const initial = await openSlateDatabase(name);
@@ -1137,16 +1142,14 @@ describe("openSlateDatabase", () => {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const reopened = await openSlateDatabase(name);
       try {
-        expect(reopened.version).toBe(8);
+        expect(reopened.version).toBe(9);
         expect(await reopened.get("drafts", draft.path)).toEqual(draft);
         expect(
           await reopened.get("pendingOperations", pending.operationId),
         ).toEqual(pending);
         const upload = pending.serverRequest ? undefined : pending.upload;
         expect(
-          upload &&
-            (await reopened.get("byteSnapshots", upload.content.byteSnapshotId))
-              ?.bytes,
+          upload && (await readByteSnapshot(reopened, upload.content)),
         ).toEqual(new Uint8Array([0, 128, 255]));
       } finally {
         reopened.close();
@@ -1154,10 +1157,176 @@ describe("openSlateDatabase", () => {
     }
   });
 
-  test("refuses a database version newer than v8", async () => {
+  test("links an earlier device file to its existing content without rereading any v8 snapshot", async () => {
+    const name = "slate-v8-matching-fallback";
+    const oldName = "slate-local-vault";
+    const first = new Uint8Array([0, 255, 127]);
+    const second = new Uint8Array([128, 0]);
+    const key = (bytes: Uint8Array) =>
+      createHash("sha256").update(bytes).digest("hex");
+    const id = key(first);
+    const held = { byteSnapshotId: id, byteLength: first.byteLength };
+    const pending = {
+      operationId: "waiting",
+      path: "kept.bin",
+      baseRevision: "local-upload:waiting",
+      content: "",
+      createdAt: 1,
+      upload: { ...actor, content: held, mediaType: binary },
+    };
+    (
+      await createLegacyDatabase(name, 8, {
+        pendingOperations: [pending],
+        byteSnapshots: [
+          { id, bytes: first },
+          { id: key(second), bytes: second },
+        ],
+      })
+    ).close();
+    databaseNames.add(oldName);
+    const old = await openDB(oldName, 1, {
+      upgrade(db) {
+        db.createObjectStore("files", { keyPath: "path" });
+      },
+    });
+    await old.put("files", { path: "kept.bin", content: first });
+    old.close();
+    const reads: unknown[] = [];
+    const get = IDBObjectStore.prototype.get;
+    const watching = vi
+      .spyOn(IDBObjectStore.prototype, "get")
+      .mockImplementation(function (this: IDBObjectStore, value) {
+        if (this.name === "fileContents") reads.push(value);
+        return get.call(this, value);
+      });
+    await upgradeSlateDatabase(name);
+    expect(reads).toEqual([]);
+    watching.mockRestore();
+    const db = await openSlateDatabase(name);
+    try {
+      expect(await db.get("pendingOperations", "waiting")).toEqual(pending);
+      expect(
+        (await db.get("fileContents", id as ByteSnapshotRef["byteSnapshotId"]))
+          ?.bytes,
+      ).toEqual(first);
+      expect(
+        (
+          await db.get(
+            "fileContents",
+            key(second) as ByteSnapshotRef["byteSnapshotId"],
+          )
+        )?.bytes,
+      ).toEqual(second);
+      const cached = await db.get("localFiles", "kept.bin");
+      if (!cached) throw new Error("missing local file");
+      expect(cached.contentId).toBe(id);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("resumes a v8 vault after the new file committed but before the old file was removed", async () => {
+    const name = "slate-v8-interrupted-vault";
+    const oldName = "slate-local-vault";
+    const samples = [new Uint8Array([0, 255, 8]), new Uint8Array([23, 18])];
+    (await createLegacyDatabase(name, 8)).close();
+    databaseNames.add(oldName);
+    const old = await openDB(oldName, 1, {
+      upgrade(db) {
+        db.createObjectStore("files", { keyPath: "path" });
+      },
+    });
+    await old.put("files", { path: "a.bin", content: samples[0] });
+    await old.put("files", { path: "b.bin", content: samples[1] });
+    const controller = new AbortController();
+    const add = IDBObjectStore.prototype.add;
+    const interrupt = vi
+      .spyOn(IDBObjectStore.prototype, "add")
+      .mockImplementation(function (this: IDBObjectStore, ...args) {
+        const result = Reflect.apply(add, this, args);
+        if (this.name === "localFiles")
+          result.addEventListener("success", () => controller.abort());
+        return result;
+      });
+    try {
+      await expect(
+        upgradeSlateDatabase(name, controller.signal),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      interrupt.mockRestore();
+      expect(await old.getAllKeys("files")).toEqual(["a.bin", "b.bin"]);
+      await expect(openSlateDatabase(name)).rejects.toBeInstanceOf(
+        DatabaseMigrationRequiredError,
+      );
+      const oldReads: IDBValidKey[] = [];
+      const get = IDBObjectStore.prototype.get;
+      vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (
+        this: IDBObjectStore,
+        key,
+      ) {
+        if (this.name === "files" && typeof key === "string")
+          oldReads.push(key);
+        return get.call(this, key);
+      });
+      await upgradeSlateDatabase(name);
+      expect(oldReads).toEqual(["b.bin"]);
+      expect(await old.count("files")).toBe(0);
+      const db = await openSlateDatabase(name);
+      try {
+        const files = await db.getAll("localFiles");
+        expect(
+          await Promise.all(
+            files.map(async (row) => {
+              const content = await db.get("fileContents", row.contentId);
+              if (!content) throw new Error("missing file content");
+              return readStoredBytes(content.bytes);
+            }),
+          ),
+        ).toEqual(samples);
+      } finally {
+        db.close();
+      }
+    } finally {
+      old.close();
+      interrupt.mockRestore();
+    }
+  });
+
+  test("finishes interrupted v8 embedded-byte migration before opening v9", async () => {
+    const name = "slate-v8-interrupted-inline";
+    const fixture = legacyUploads();
+    const records = {
+      ...fixture.records,
+      settings: [
+        ...fixture.records.settings,
+        { key: "embeddedBytesPending", value: true },
+      ],
+    };
+    (await createLegacyDatabase(name, 8, records)).close();
+    await upgradeSlateDatabase(name);
+    const db = await openSlateDatabase(name);
+    try {
+      const pending = await db.get(
+        "pendingOperations",
+        fixture.batchOperation.operationId,
+      );
+      if (!pending || pending.serverRequest)
+        throw new Error("missing migrated upload");
+      expect(
+        await hydratePendingOperation(
+          db.transaction("fileContents").store,
+          pending,
+        ),
+      ).toEqual(fixture.batchOperation);
+      expect(await db.get("settings", "embeddedBytesPending")).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("refuses a database version newer than v9", async () => {
     const name = "slate-future-version";
     databaseNames.add(name);
-    const future = await openDB(name, 9);
+    const future = await openDB(name, 10);
     future.close();
     await expect(openSlateDatabase(name)).rejects.toMatchObject({
       name: "VersionError",
