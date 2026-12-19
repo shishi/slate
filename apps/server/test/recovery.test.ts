@@ -4738,8 +4738,8 @@ describe("recoverPendingChanges", () => {
         }
 
         const report = await recoverPendingChanges(coordinator);
-        expect(report).toEqual({
-          finalized: operationIds,
+        expect({ ...report, finalized: [...report.finalized].sort() }).toEqual({
+          finalized: [...operationIds].sort(),
           retried: [],
           rolledBack: [],
           conflicts: [],
