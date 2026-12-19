@@ -6627,7 +6627,7 @@ export function SyncProvider({
 
   if (erasureState) {
     return (
-      <main>
+      <main className="startup-message">
         {erasureState === "erased" ? (
           <>
             <h1>{messages.sync.erased}</h1>
@@ -6657,7 +6657,7 @@ export function SyncProvider({
   const issue =
     readerChange === "incompatible" ? "reader" : initializationError;
   const retryView = issue && (
-    <div role="alert">
+    <div className="startup-message" role="alert">
       <p>
         {
           {
@@ -6682,7 +6682,12 @@ export function SyncProvider({
     </div>
   );
   if (initializationError) return retryView;
-  if (!value) return <p role="status">{messages.sync.initializing}</p>;
+  if (!value)
+    return (
+      <p className="startup-message" role="status">
+        {messages.sync.initializing}
+      </p>
+    );
   return (
     <SyncContext.Provider value={value}>
       {retryView || (

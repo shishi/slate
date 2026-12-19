@@ -100,6 +100,21 @@ select:focus-visible,
   overflow: hidden;
 }
 
+/* Messages that sit directly in a full-width area need their own inset. */
+.startup-message,
+.app-shell > p,
+#move-recovery,
+.editor-panel > p,
+.editor-panel > [role="status"],
+.media-viewer > p {
+  padding-inline: 1rem;
+}
+
+.editor-panel > button {
+  align-self: flex-start;
+  margin-inline: 1rem;
+}
+
 .shared-attachments {
   padding: 0.75rem 1rem;
   border-bottom: 1px solid var(--border);
@@ -2574,6 +2589,9 @@ kbd {
   border-radius: 12px;
   box-shadow: 0 24px 80px #0009;
 }
+.vault-search-dialog select {
+  max-inline-size: 100%;
+}
 .vault-search-dialog::backdrop {
   background: #0009;
 }
@@ -2791,6 +2809,17 @@ kbd {
   .pdf-pages {
     padding: 8px;
   }
+}
+/* Show the message at a readable size in place of the scaled page. */
+.pdf-thumbnail:has([role="alert"]) {
+  min-height: 0;
+  background: none;
+  zoom: 1;
+}
+.pdf-thumbnail [role="alert"] {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.2;
 }
 
 .preview-dialog {

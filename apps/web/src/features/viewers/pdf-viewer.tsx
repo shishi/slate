@@ -57,6 +57,7 @@ function PdfPage({
     text.className = "textLayer";
     canvas.setAttribute("aria-label", messages.pdf.pageCanvas(pageNumber));
     target.append(canvas);
+    let drawn = false;
     setError(false);
     void (async () => {
       const [page, library] = await Promise.all([
@@ -84,6 +85,7 @@ function PdfPage({
         transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
       });
       await task.promise;
+      drawn = true;
       if (!active || thumbnail) return;
       target.append(text);
       layer = new library.TextLayer({
@@ -97,7 +99,13 @@ function PdfPage({
       textLayer.current = layer;
       setRendered((value) => value + 1);
     })().catch(() => {
-      if (active) setError(true);
+      if (!active) return;
+      if (!drawn) {
+        // Leave the space of the undrawn page to the message.
+        canvas.remove();
+        target.removeAttribute("style");
+      }
+      setError(true);
     });
     return () => {
       active = false;
