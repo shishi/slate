@@ -12,7 +12,7 @@ Slate は一人の利用者と一つの Vault を扱います。サーバーの�
 | 保存・同期・競合・復旧を含む操作の条件 | [機能仕様](docs/feature-reference.md) |
 | 画面と操作方法 | [操作ガイド](docs/user-guide.md) |
 | 開発環境、生成処理、検証 | [開発ガイド](docs/development.md) |
-| 配備、公開、バックアップ、復元 | [運用ガイド](docs/server-operations.md) |
+| 配備・公開・バックアップ・復元 | [運用ガイド](docs/server-operations.md) |
 | MCP のツールと接続 | [MCP リファレンス](docs/mcp-reference.md)、[ChatGPT 接続ガイド](docs/chatgpt-private-mcp.md) |
 | 設計上の決定と理由 | [ADR](docs/ADR/) |
 
@@ -24,7 +24,10 @@ TypeScript と Bun のワークスペースです。サーバーは Hono、画�
 | --- | --- |
 | `apps/server/src/index.ts`、`app.ts` | サーバーの起動、HTTP API の組み立て |
 | `apps/server/src/routes/` | HTTP API のルートとスキーマ |
-| `apps/server/src/change/`、`domain/`、`vault/`、`storage/` | 変更処理、ドメイン処理、実ファイルへのアクセス、SQLite 台帳・履歴 |
+| `apps/server/src/change/` | 変更処理 |
+| `apps/server/src/domain/` | ドメイン処理 |
+| `apps/server/src/vault/` | 実ファイルへのアクセス |
+| `apps/server/src/storage/` | SQLite 台帳・履歴 |
 | `apps/server/src/mcp.ts` | MCP の接続とツール |
 | `apps/server/src/html-run-server.ts` | HTML 実行用の Run サーバー |
 | `apps/web/src/features/`、`ui/` | 機能ごとの画面と共通 UI |
@@ -57,7 +60,7 @@ nix develop -c bun run build
 ```
 
 検証には専用の Vault と状態フォルダーを使います。E2E は保存先とポートを共有するため、一つずつ実行します。
-画面・同期・保存の変更は、通常の操作で結果、再読み込み後の保持、必要な復旧を確認します。
+画面・同期・保存の変更は、通常の操作で結果を確認します。再読み込み後も残ることと、必要な復旧ができることも確かめます。
 操作直後の反応と結果が使えるまでの時間を分けて測ります。モバイルではタッチで操作します。
 
 利用者がサービス更新を明示的に除外した場合を除き、検証・コミット後に稼働元へ反映します。

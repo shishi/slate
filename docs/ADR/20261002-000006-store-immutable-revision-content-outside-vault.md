@@ -17,6 +17,6 @@ Slate does not delete history automatically, so the state folder needs space for
 
 ## Verification
 
-Use real files and the ledger to check the bytes before and after saves and external changes, results after resending and restarting, and rejection of a restore when the current revision has changed. In the interface, compare and restore history, undo the restore, reload, and check the content.
+Use real files and the ledger for these checks. Compare the bytes before and after saves and external changes, and check the results after resending and restarting. Also check that Slate rejects a restore when the current revision has changed. In the interface, compare and restore history, undo the restore, reload, and check the content.
 
 For current behavior and procedures, see [Comparing and restoring history](../feature-reference.md#comparing-and-restoring-history).

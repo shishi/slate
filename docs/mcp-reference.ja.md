@@ -43,9 +43,9 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 | `list_conflicts` | サーバー上の操作競合一覧 |
 | `list_orphan_assets` | 未参照添付の候補と解析が完了したかどうか |
 
-現在本文、履歴本文、表示用テキストの内容取得は、元ファイル最大 50 MiB です。
+現在の本文・履歴の本文・表示用テキストを取得できるのは、元ファイルが 50 MiB 以下の場合です。
 上限を超える場合はメタデータを返します。
-バイナリーは明示取得時だけ Base64 で返します。
+バイナリーは、明示して要求したときだけ Base64 で返します。
 検索構文と取得できない内容の扱いは[検索と置換](feature-reference.ja.md#検索と置換)に従います。
 
 `{"query":"Ruby","path":"context/"}` はフォルダー配下を検索します。ファイルを一つ指定するには `path` に `context/ruby.md` を渡し、Vault 全体を探すには `path` を省略します。
@@ -58,9 +58,9 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 
 | ツール | 主な入力と結果 |
 | --- | --- |
-| `create_file` | `path`、任意の `content`、`client`、`operationId`。既存パスを上書きしません。 |
+| `create_file` | `path`・`client`・`operationId` と、任意の `content`。既存パスを上書きしません。 |
 | `create_directory` | `path`、`client`、`operationId`。既存の別項目を置き換えません。 |
-| `save_text` | `path`、`content`、読み取った `baseRevision`、`client`、`operationId`。版が一致する場合だけ保存します。 |
+| `save_text` | `path`・`content`・`client`・`operationId` と、読み取った `baseRevision`。版が一致する場合だけ保存します。 |
 
 編集前に `read_file` で最新の本文と版を取得します。
 関係のない本文・属性を保持し、競合したら現在版を読み直して変更を調整します。
@@ -80,21 +80,21 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 | 履歴から復元 | `preview_restore_revision` | `confirm_restore_revision` |
 | 操作競合を一覧から除く | `preview_discard_conflicts` | `confirm_discard_conflicts` |
 
-利用者に対象と差分を示して承認を得たら、同じ `client`、返された `confirmationId`、変更用の `operationId` で確定します。確認 ID は 1 回限り、最長 5 分です。対象・参照元の版が変わった場合、期限切れ、サーバー再起動後はプレビューし直します。
+利用者に対象と差分を示して承認を得てから確定します。確定には、同じ `client` と返された `confirmationId` に加え、変更用の `operationId` を渡します。確認 ID は 1 回だけ使え、最長 5 分で失効します。失効した場合と、対象・参照元の版が変わった場合、サーバーが再起動した場合はプレビューし直します。
 
 - 一括保存の `items` には `path`・`baseRevision`・`content`、複製の `items` には `sourcePath`・`destinationPath` を渡します。移動は確認済みの `moves` を渡します。
 - ごみ箱への移動はプレビューが返した版付きの `items` を使います。ごみ箱・履歴からの復元は確認済みの復元先・対象版・現在版を使います。
-- リンク修復と競合記録の破棄は確認 ID が対象を保持します。破棄対象はプレビュー時に `operationIds` で指定します。破棄しても Vault、ごみ箱、履歴、復旧内容、端末の下書きは残り、判断と再送結果は再起動後も保持します。
+- リンク修復と競合記録の破棄は確認 ID が対象を保持します。破棄対象はプレビュー時に `operationIds` で指定します。破棄しても、Vault・ごみ箱・履歴・復旧内容・端末の下書きは残ります。破棄した判断と、再送した要求への結果は、再起動後も保持します。
 
 一括保存・リンク修復のプレビューでは、変更前後の本文がそれぞれ 50 MiB を超えると、その本文を省いてサイズと版を返します。
 
 ## 添付の転送
 
-1. `create_upload_url` に `path`、`byteLength`、原バイト列の SHA-256（`revision`）、`operationId`、`client` を渡します。
+1. `create_upload_url` に `path`・`byteLength`・`operationId`・`client` と、原バイト列の SHA-256（`revision`）を渡します。
 2. 返された `url` に原バイト列を HTTP PUT します。PUT の実行元から `SLATE_ALLOWED_ORIGIN` の URL に到達できることが必要です。MCP トンネルは添付を中継しません。
 
 URL は 1 回限り、最長 5 分で、再起動でも失効します。Slate は宣言した長さとハッシュを検査し、既存パスを上書きしません。ファイルサイズは保存先の空き容量までです。応答を失ったら同じ ID と内容で URL を取り直して再送できます。
 
 ## 操作記録
 
-`/activity` またはブラウザーの操作バーから、日時、クライアント、操作 ID、ツール、対象、成否、生成版を確認できます。操作バーからは編集中の文書を開いたまま表示できます。記録は最新 10,000 件かつ過去 90 日分までです。本文・引数は記録しません。本文を戻す場合はファイルの変更履歴を使います。
+`/activity` またはブラウザーの操作バーから、操作の記録を確認できます。記録するのは日時・クライアント・操作 ID・ツール・対象・成否・生成した版です。操作バーからは編集中の文書を開いたまま表示できます。記録は最新 10,000 件かつ過去 90 日分までです。本文・引数は記録しません。本文を戻す場合はファイルの変更履歴を使います。

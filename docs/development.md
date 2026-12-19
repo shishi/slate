@@ -85,7 +85,9 @@ During this test `navigator.onLine` stays true, so it does not replace testing a
 
 ### What to check through real use
 
-Use the normal buttons, menus, keys, and touch gestures, and compare the selected target with what actually changed. After saving or syncing finishes, read the list and the text again. Check that changes survive a reload and that you can undo them and recover from conflicts or rejections. For changes to closing tabs, check the tab order, pinned tabs, and reopening from the closed-tab history on screen.
+Use the normal buttons, menus, keys, and touch gestures, and compare the selected target with what actually changed. After saving or syncing finishes, read the list and the text again. Check that changes survive a reload, that you can undo them, and that you can recover from conflicts or rejections.
+
+For changes to closing tabs, check the tab order, pinned tabs, and reopening from the closed-tab history on screen.
 
 Measure the first visible response separately from the time until the result is usable. The tab response test records the DOM update and the second frame callback after it. If the time from the action to that callback is within 100 ms, treat it as an upper bound on the visible response time. If it is longer, check the response with images that match the time of the action. Without images, you cannot determine the rendering time.
 
@@ -106,7 +108,7 @@ It also compares the full text after an offline reload and the server text after
 
 ## CI
 
-On push, on pull requests, and on manual runs, [CI](../.github/workflows/ci.yml) checks the flake, workflows, dependency installation, lint, types, unit tests, and build. After confirming that the generated API has no differences, it runs the E2E tests on Chromium, Android emulation, and WebKit, in that order. Edge, iPhone, and iPad are part of the release checks.
+[CI](../.github/workflows/ci.yml) runs on push, on pull requests, and manually. It first checks the flake, the workflows, and dependency installation, then runs lint, type checks, unit tests, and the build. After confirming that the generated API has no differences, it runs the E2E tests on Chromium, Android emulation, and WebKit, in that order. Edge, iPhone, and iPad are part of the release checks.
 
 To run a command in the same environment as CI, prefix it with `nix develop .#ci -c`. The CI definition shows the job time limits and how long traces are kept after a failure.
 

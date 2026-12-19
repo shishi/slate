@@ -23,7 +23,7 @@ Slate is an app in which one user works on one vault from both browsers and exte
 | Mobile | At widths of 800 px or less, Slate shows one view at a time. It supports side panels, taps, long presses, and multiple selection. |
 | Text editing | CodeMirror edits Markdown, HTML, and supported text files, and preserves UTF-8, UTF-16 with BOM, and line endings. |
 | Markdown input | Formatting, continuation of lists and quotes, indentation, table row and column operations and alignment, links to files and headings, and tag completion. |
-| Markdown preview | GFM, wiki links, embedded notes, sections, and media, callouts, footnotes, comments, KaTeX, and Mermaid. |
+| Markdown preview | Displays GFM, wiki links, callouts, footnotes, KaTeX, and Mermaid. You can embed notes, sections, and media. Obsidian comments are hidden. |
 | Code | Slate highlights code files and fenced code in both the editor and the preview. [Supported languages](feature-reference.md#code-syntax-highlighting) |
 | Moving within a document | An outline with the current heading, two-way scroll sync for Markdown, and jumps from the preview to the source. |
 | HTML | The normal preview shows relative CSS, images, and internal links. Running scripts requires Run on a separate origin, a browser that supports network restrictions, and synced dependencies. |
@@ -99,14 +99,21 @@ The development environment includes checks for desktop, mobile emulation, and r
 
 ## Explicit non-goals
 
-- Using several vaults at once, built-in authentication, LLM providers, and an agent runtime
-- Separate agent integration for clients without MCP support, and MCP exposed to the internet
-- Obsidian community plugins, a general plugin API, Dataview, Canvas, Bases, block references, and graph visualization
-- Obsidian-style Live Preview, arbitrary vertical and horizontal splits, custom shortcuts, and a light theme
+- Using several vaults at once
+- Built-in authentication
+- LLM providers and an agent runtime
+- Separate agent integration for clients without MCP support
+- MCP exposed to the internet
+- Obsidian community plugins and a general plugin API
+- Equivalents of Obsidian's Dataview, Canvas, Bases, block references, graph visualization, and Live Preview
+- Arbitrary vertical and horizontal splits, and custom shortcuts
+- A light theme
 - Scanning, viewing, or editing the targets of symbolic links, and automatic trash cleanup
 - Extracting or exporting PDF text, including it in vault search, and OCR
 - External network access and persistent storage from HTML Run
 
 ## Conditions for updates and completion
 
-An adopted feature is implemented and then checked through normal use: display, results, response time, content after reloading, and any recovery it needs. Changing a feature also means updating its reference and user instructions. Documenting a limitation does not cancel a requirement. Moving a feature out of scope requires a decision by the user.
+After you implement an adopted feature, check it through normal use. Check the display and results, the response time, the content after a reload, and any recovery it needs. When you change a feature, also update its reference and user instructions.
+
+Documenting a limitation does not cancel a requirement. The user decides whether to move a feature out of scope.

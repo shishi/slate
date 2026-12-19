@@ -31,7 +31,7 @@ If the browser supports it, each migration transaction waits for the write to re
 
 If migration stops partway, Slate can still read original data in the old format from records not yet rewritten, and through the new references from rewritten records. The normal editing screen does not open until migration finishes. If a row with the same content already exists, the next migration uses it.
 
-Where Web Locks are available, the tab that obtains an exclusive lock on the device data performs the migration. While a tab with an old version is open, Slate does not migrate and shows a retry screen. It also shows a retry screen if free space runs out. When the screen appeared because of an old tab, **再試行** (Retry) waits up to 1 second for the exclusive lock, because the browser releases a tab's locks shortly after the tab closes. When the screen appeared for another reason, **再試行** (Retry) does not wait, because a tab that stays open does not release its lock.
+Where Web Locks are available, the tab that obtains an exclusive lock on the device data performs the migration. While a tab with an old version is open, Slate does not migrate and shows a retry screen. It also shows a retry screen if free space runs out. When the screen appeared because of an old tab, **再試行** (Retry) waits up to 1 second for the exclusive lock. The browser releases a tab's locks shortly after the tab closes. When the screen appeared for another reason, **再試行** (Retry) does not wait, because a tab that stays open does not release its lock.
 
 ## Alternatives and consequences
 

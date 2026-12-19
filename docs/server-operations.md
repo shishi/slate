@@ -26,16 +26,20 @@ By default, Slate listens on `127.0.0.1`. It has no built-in authentication, so 
 | `PORT` | Optional | `8787` for Main, `8789` for Run | Listening port of each process |
 | `SLATE_VERSION` | Optional | `0.1.0` | Version shown by the Status API |
 
-Origins must match the actual public URL exactly, without a trailing `/`.
-You set the vault and state folder at startup. The browser settings cannot change them.
+Origins must match the actual public URL exactly, without a trailing `/`. You set the vault and state folder at startup. The browser settings cannot change them.
 
 ## Use a NAS as the vault
 
-Mount the share in the server OS and set `SLATE_VAULT_ROOT` to a folder in it. The share must support reading, writing, hard links, moves that do not overwrite, and syncing files and directories to storage. Put `SLATE_STATE_ROOT` on a local disk. [How to test on a share](development.md#test-on-a-real-nas)
+Mount the share in the server OS and set `SLATE_VAULT_ROOT` to a folder in it. Put `SLATE_STATE_ROOT` on a local disk. The share must support the following operations. [How to test on a share](development.md#test-on-a-real-nas)
 
-On storage that cannot exchange files atomically, Slate moves the old revision aside within the same folder and then puts the new one in place. Slate coordinates saving and ordering so that text, lists, search, and scans never read an intermediate state. Reads run in parallel with one another. If a save is unfinished, Slate returns HTTP 503 instead of making the file appear to be missing.
+- Reading and writing
+- Hard links
+- Moves that do not overwrite
+- Syncing files and directories to storage
 
-External apps may temporarily be unable to see the original path. If an external app creates a file with the same name during that time, Slate keeps both and reports a conflict. After a lost connection or a shutdown, reconnect the NAS and start Main to recover from the ledger. Keep `.slate-tmp-*` files, because recovery uses them.
+On storage that cannot exchange files atomically, Slate moves the old revision aside within the same folder and then puts the new one in place. Slate controls the order of saves and reads so that text, lists, search, and scans never read an intermediate state. Reads run in parallel with one another. If a save is unfinished, Slate returns HTTP 503 instead of making the file appear to be missing.
+
+External apps may temporarily be unable to see the original path. If an external app creates a file with the same name during that time, Slate keeps both versions and reports a conflict. After a lost connection or a shutdown, reconnect the NAS and start Main to recover from the ledger. Keep `.slate-tmp-*` files, because recovery uses them.
 
 ## Start a built server
 
@@ -52,8 +56,7 @@ Start Main.
 SLATE_WEB_ROOT="$PWD/apps/web/dist" SLATE_ALLOWED_ORIGIN=http://127.0.0.1:8787 SLATE_RUN_ORIGIN=http://127.0.0.1:8789 nix develop -c bun apps/server/dist/index.js
 ```
 
-The interface is at `http://127.0.0.1:8787`.
-To run scripts in HTML, start Run in another terminal or service.
+The interface is at `http://127.0.0.1:8787`. To run scripts in HTML, start Run in another terminal or service.
 
 ```sh
 HOST=127.0.0.1 PORT=8789 SLATE_MAIN_ORIGIN=http://127.0.0.1:8787 nix develop -c bun apps/server/dist/html-run-server.js
@@ -71,9 +74,9 @@ Request `/readyz` from Main and `/` from Run, then check that you can read and s
    bun run build
    ```
 
-3. After both commands succeed, start Main and Run with the same environment variables as before. Check `/readyz` on Main, `/` on Run, and reading and writing the vault in a browser. If a command fails, keep the services stopped in the process manager too, so that incomplete build output does not start automatically.
+3. After both commands succeed, start Main and Run with the same environment variables as before. Check `/readyz` on Main, `/` on Run, and reading and writing the vault in a browser. If either command fails, keep the services stopped in the process manager too, so that incomplete build output does not start automatically.
 
-To roll back, follow the same steps with the old source and lockfile. Keep the vault and state folder. First check that the version you are returning to can read the data formats on the server and devices.
+Before you roll back, check that the version you are returning to can read the data formats on the server and devices. To roll back, follow the same steps with the old source and lockfile. Keep the vault and state folder.
 
 The IndexedDB on each device is at version 9. Drafts, unsent operations, and conflicts carry over after an update. When uploads, moves, and other operations need the same original data, their records all refer to a single copy.
 
@@ -82,13 +85,19 @@ The IndexedDB on each device is at version 9. Drafts, unsent operations, and con
 
 Where files were stored in IndexedDB instead of OPFS, Slate moves them to the new location one at a time. The file being processed exists in both places during migration, so extra free space is required.
 
-Where Web Locks are available, Slate does not migrate while a tab with an old version is open. It shows **別の Slate タブを閉じてから再試行してください。** (Close other Slate tabs, then try again.) Close the old tabs and select **再試行** (Retry) to migrate and start. If there is not enough free space, free some up and then select **再試行** (Retry). Migration proceeds record by record. If it stops partway, the device holds both records already in the new format and records still in the original format. Neither is lost, and migration continues on retry or at the next start. Slate does not start until migration finishes. Where Web Locks are unavailable, the tab that starts performs the migration immediately. Save what you are editing in the old version and close its tab before you open the new version.
+Where Web Locks are available, Slate does not migrate while a tab with an old version is open. It shows **別の Slate タブを閉じてから再試行してください。** (Close other Slate tabs, then try again.) Close the old tabs and select **再試行** (Retry) to migrate and start.
+
+If there is not enough free space, free some up and then select **再試行** (Retry).
+
+Migration proceeds record by record. If it stops partway, the device holds both records already in the new format and records still in the original format. Neither is lost, and migration continues on retry or at the next start. Slate does not start until migration finishes.
+
+Where Web Locks are unavailable, the tab that starts performs the migration immediately. Save what you are editing in the old version and close its tab before you open the new version.
 
 If the Service Worker that reads files is outdated, Slate shows a screen that asks you to update the app. Select **再試行** (Retry) to apply the downloaded update and reopen the page. If a connection is required, reconnect and retry.
 
 ### Roll back to a version that cannot read device data version 9
 
-A device that has migrated to version 9 cannot open an old version that supports only up to 8. The same applies to a device whose migration stopped partway. Opening the old version there shows **ローカルデータを準備できませんでした。再試行してください。** (Local data could not be prepared. Try again.), and selecting **再試行** (Retry) does not help. The only way to open the old version is to delete the Slate site data for that device in the browser settings.
+A device that has migrated to version 9 cannot open an old version that supports only up to 8. The same applies to a device whose migration stopped partway. Opening the old version there shows **ローカルデータを準備できませんでした。再試行してください。** (Local data could not be prepared. Try again.), and selecting **再試行** (Retry) does not open it either. The only way to open the old version is to delete the Slate site data for that device in the browser settings.
 
 Deleting site data permanently removes everything that exists only on that device. [Server backups](#back-up-and-restore) do not include it either. Even if the sync status is **同期済み** (Synced), the device may still hold data that exists nowhere else. Examples, not a complete list:
 
@@ -120,12 +129,9 @@ Data on devices where you kept the site data can be opened again after the serve
 
 ## OCI containers
 
-Containers are an alternative environment for deployment and running. Use Nix for development and standard checks.
-Provide Docker or Podman on the host.
+Containers are an alternative environment for deployment and running. Use Nix for development and standard checks. Provide Docker or Podman on the host.
 
-`compose.yaml` starts Main and Run in separate containers and publishes them only to localhost on the host.
-They run as UID/GID `10001`.
-The first time, create empty storage folders, and use root only during initialization to set the owner.
+`compose.yaml` starts Main and Run in separate containers and publishes them only to localhost on the host. They run as UID/GID `10001`. The first time, create empty storage folders. Use root only for the initialization that sets the owner.
 
 ```sh
 mkdir -p data/compose-vault data/compose-state
@@ -134,14 +140,11 @@ docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
 docker compose up
 ```
 
-For existing data, UID/GID `10001` must also be able to read and write everything inside.
-Both folders are excluded from Git and the container build.
-Main is at `http://127.0.0.1:8787`, and Run is at `http://127.0.0.1:8789`.
-Run uses the `html-run` target in `Containerfile` and contains only a static execution host.
-It mounts no vault, SQLite, environment files, or credentials, and its file system is read-only.
+For existing data, UID/GID `10001` must also be able to read and write everything inside. Both folders are excluded from Git and the container build.
 
-The following example starts only Main with rootless Podman.
-The normal HTML preview works in this setup, but running scripts requires a separate Run.
+Main is at `http://127.0.0.1:8787`, and Run is at `http://127.0.0.1:8789`. Run uses the `html-run` target in `Containerfile` and contains only a static execution host. It mounts no vault, SQLite, environment files, or credentials, and its file system is read-only.
+
+The following example starts only Main with rootless Podman. The normal HTML preview still works in this setup. Running scripts requires a separate Run.
 
 ```sh
 mkdir -p data/podman-vault data/podman-state
@@ -152,16 +155,11 @@ podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$P
 
 ## Access and host management
 
-Manage TLS, Tailscale Services, and tailnet access policy on the host.
-Inside the container, Main listens on `0.0.0.0`, so keep the host side limited to localhost.
+Manage TLS, Tailscale Services, and tailnet access policy on the host. Inside the container, Main listens on `0.0.0.0`, so keep the host side limited to localhost.
 
-To use two fixed HTTPS hosts, define the Services `slate` and `slate-run` in Tailscale.
-Register `tcp:443` for each, and prepare a tagged host, MagicDNS, and HTTPS.
-Follow the [official Tailscale instructions](https://tailscale.com/docs/features/tailscale-services) for Service approval and access settings.
-Clients on Tailscale 1.94 or later do not need to enable `accept-routes` to connect to Services.
+To use two fixed HTTPS hosts, define the Services `slate` and `slate-run` in Tailscale. Register `tcp:443` for each, and prepare a tagged host. You also need MagicDNS and HTTPS. Follow the [official Tailscale instructions](https://tailscale.com/docs/features/tailscale-services) for Service approval and access settings. Clients on Tailscale 1.94 or later do not need to enable `accept-routes` to connect to Services.
 
-Change the DNS suffix below to the value shown in your admin console.
-The first time, initialize the Compose storage folders before you run these commands.
+Change the DNS suffix below to the value shown in your admin console. The first time, initialize the Compose storage folders before you run these commands.
 
 ```sh
 export SLATE_MAIN_ORIGIN=https://slate.tailnet-name.ts.net
@@ -172,16 +170,13 @@ tailscale serve --service=svc:slate-run --https=443 http://127.0.0.1:8789
 tailscale serve status
 ```
 
-After any required host approval, open the HTTPS URL shown for Main.
-Set the origin to that URL, and do not let the proxy remove Run's network restriction headers.
-Outside localhost, installing the PWA and working offline require HTTPS.
-Use plain HTTP only to check online viewing and basic editing.
-For the conditions on exposing MCP, see the [MCP reference](mcp-reference.md).
+If the host needs approval, complete it first, and then open the HTTPS URL shown for Main. Set the origin of Main to that URL. Do not let the proxy remove Run's network restriction headers. Outside localhost, installing the PWA and working offline require HTTPS.
+
+Use plain HTTP only to check online viewing and basic editing. For the conditions on exposing MCP, see the [MCP reference](mcp-reference.md).
 
 ## Migrate timestamps in existing notes
 
-`scripts/migrate-note-timestamps.ts` converts the old `created` and `updated` values in Markdown to managed timestamps.
-Normal editing does not run this bulk migration automatically.
+`scripts/migrate-note-timestamps.ts` converts the old `created` and `updated` values in Markdown to managed timestamps. Normal editing does not run this bulk migration automatically.
 
 | Input | Conversion |
 | --- | --- |
@@ -191,8 +186,8 @@ Normal editing does not run this bulk migration automatically.
 | Both old and managed keys | The earliest creation date and the latest update date |
 
 The migration removes the old keys. It preserves the text, other properties, character encoding, BOM, and line endings.
-Set the environment variables for the vault and state folder, and review the planned changes first.
-By default, the script writes nothing. It scans hidden directories and does not follow links.
+
+Set the environment variables for the vault and state folder, and check the number of planned changes first. By default, the script writes nothing. It scans hidden directories but does not follow links.
 
 ```sh
 bun scripts/migrate-note-timestamps.ts
@@ -204,55 +199,35 @@ Stop Slate and external editors, and make a backup before you apply the changes.
 bun scripts/migrate-note-timestamps.ts --apply
 ```
 
-The script reads every target first. If a date or YAML is invalid, or a source value is missing, it stops before writing.
-It also does not apply changes while there are pending operations.
-If a file changes externally during saving, the script stops without overwriting it.
-Completed files remain in history and operation undo, and running the script again does not change files already migrated.
-After applying, confirm that no planned changes remain, and then start Slate.
+The script reads every target before it writes. If a date or YAML is invalid, or a file has no source value for the creation or update date, it stops without writing. It also does not apply changes if there are pending operations. If a file changes externally during saving, the script stops without overwriting it. Completed changes remain in history and operation undo. Running the script again does not change files already migrated. After applying, confirm that no planned changes remain, and then start Slate.
 
 ## Back up and restore
 
-Stop Slate and any external tools that write to the vault or state folder.
-Specify a backup destination that does not exist yet, and create its parent folder first.
+Stop Slate. Also stop any external tools that write to the vault or state folder. Specify a backup destination that does not exist yet. Create its parent folder first.
 
 ```sh
 SLATE_VAULT_ROOT=/data/vault SLATE_STATE_ROOT=/data/state bun run backup --output /backups/slate-copy
 ```
 
-The backup contains every vault entry, the committed SQLite content, history, the trash, and shared settings.
-It stores symbolic links themselves and does not follow them.
-It preserves the bytes, permission bits, and modification times of regular files. It does not include owners or extended attributes.
-The backup includes the startup settings and a manifest of every item. Slate verifies the copy with SHA-256 and an SQLite integrity check.
-If it detects an external change during copying, it does not finalize the backup.
-If there are unfinished operations, let Slate complete its startup recovery, then stop it and back up.
+The backup contains every vault entry and the committed SQLite content. It also contains history, the trash, and shared settings. It stores symbolic links themselves and does not follow them. It preserves the bytes, permission bits, and modification times of regular files. It does not include owners or extended attributes.
 
-To restore, specify a vault and a state folder that do not exist yet.
-Create the parents of both, and use a dry run to check the checksums, SQLite, and destinations.
+The included manifest records the startup settings and every item. Slate verifies the copy with SHA-256 and an SQLite integrity check. If it detects an external change during copying, it does not finalize the backup.
+
+If there are unfinished operations, start Slate and let it complete its startup recovery. Then stop Slate and back up.
+
+To restore, specify a vault and a state folder that do not exist yet. Create the parent folders of both, and use a dry run to check the checksums, SQLite, and destinations.
 
 ```sh
 bun run restore --input /backups/slate-copy --vault-root /data/restored-vault --state-root /data/restored-state --dry-run
 bun run restore --input /backups/slate-copy --vault-root /data/restored-vault --state-root /data/restored-state
 ```
 
-The dry run does not create the destinations. The actual restore does not overwrite existing data either.
-After it succeeds, change the startup settings to the restored locations. Slate does not apply the settings in the manifest automatically.
-Start Slate from the restored locations and check the file contents, history, trash, and shared settings.
-Inside a container, pass the same arguments to `bun /app/apps/server/dist/backup-cli.js backup` or `restore`.
+The dry run does not create the destinations. The actual restore does not overwrite existing data either. After it succeeds, change the startup settings to the restored locations. Slate does not apply the settings in the manifest automatically. Start Slate from the restored locations and check the file contents, history, trash, and shared settings. Inside a container, pass the same arguments to `bun /app/apps/server/dist/backup-cli.js backup` or `restore`.
 
-After an interruption, you can run the same restore command again.
-The server refuses to start until both locations are in place.
-If an incomplete destination was changed externally, the restore stops without overwriting it.
+If the restore is interrupted, you can run the same restore command again. The server refuses to start until both the vault and the state folder are in place. If an incomplete destination was changed externally, the restore stops without overwriting it.
 
 ### Backup before a database format update
 
-When a start would migrate an existing database to a new format, Slate first creates a backup in `.slate-migration-backups/` in the state folder.
-Copies exclude this internal folder, which prevents nesting.
-The state disk needs enough free space for a copy of the vault and state.
-Slate does not make this copy when it initializes a new database or restarts with the same format.
-If there are unfinished operations, Slate does not migrate. Complete the startup recovery with the original app.
+If Slate needs to migrate an existing database to a new format at startup, it first creates a backup in `.slate-migration-backups/` in the state folder. Copies exclude this internal folder, which prevents nesting. The state disk needs enough free space for a copy of the vault and state. Slate does not make this copy when it initializes a new database or restarts with the same format. If there are unfinished operations, Slate does not migrate. Complete the startup recovery with the original version of the app.
 
-After the backup, the database migration runs in a single transaction.
-On failure, Slate rolls back, stops starting, and shows the backup location and a dry-run restore command.
-The restored database is in the format from before the migration, so start it with the original app and settings for the restored locations.
-Slate refuses to start with a database newer than the formats it supports.
-Slate does not delete internal backups automatically.
+After the backup, the database migration runs in a single transaction. On failure, Slate rolls back, aborts startup, and shows the backup location and a dry-run restore command. The restored database is in the format from before the migration, so configure the original version of the app with the restored locations and start it. Slate refuses to start if the database format is newer than the formats it supports. Slate does not delete internal backups automatically.

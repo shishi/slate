@@ -14,12 +14,12 @@ The user interface is in Japanese.
 
 ## Features
 
-- **Single user**: One person uses one folder, called the vault. You can open it from several devices, such as a computer and a phone, but there are no user accounts or permissions.
-- **Edits local files directly**: Notes are ordinary files in a folder on the server that runs Slate. Other editors can work on the same files, with no import or export.
-- **No authentication**: There is no login screen. You restrict which devices can connect on the server side, for example with Tailscale.
-- **Works offline anywhere as a PWA**: Install Slate on a computer or phone from a supported browser and open it like an app. After the first online sync, it starts without a connection, so you can read and edit downloaded files and create new notes wherever you are. Changes stay on the device and sync when you reconnect. Installing and working offline on devices other than the server require HTTPS.
-- **Keeps history you can restore**: Each save keeps the earlier content, so you can compare revisions and go back. Slate also records changes made in other editors when it detects them. It does not delete history automatically.
-- **Lets AI tools work with your notes over MCP**: Slate includes a Model Context Protocol (MCP) server, so clients such as ChatGPT can search, read, create, edit, and organize your notes. Moves, trash, restores, and bulk edits go through a preview before they are applied. ChatGPT can connect through a tunnel without exposing Slate to the internet. The content a client reads is sent to that AI service, and edits not yet synced from a device are not visible to it.
+- **Single user**: One person uses one folder, called the vault, from several devices. There are no user accounts or permissions.
+- **Edits local files directly**: Notes are ordinary files in a folder on the server that runs Slate. You can edit the same files in other editors.
+- **No authentication**: There is no login screen. You [restrict which devices can connect](docs/server-operations.md#access-and-host-management) on the server side, for example with Tailscale.
+- **Works offline anywhere as a PWA**: You can install Slate on a computer or phone. After one sync, it starts without a connection, and you can edit downloaded notes and create new ones. Changes sync when you reconnect. Devices other than the server require HTTPS.
+- **Keeps history you can restore**: Each save keeps the earlier content, so you can compare revisions and go back. Slate also records changes made in other editors when it detects them.
+- **Lets AI tools work with your notes over MCP**: [ChatGPT and other clients](docs/chatgpt-private-mcp.md) can search, create, and edit notes. You do not need to expose Slate to the internet. The content a client reads is sent to that AI service.
 
 ## Getting started
 
