@@ -15,7 +15,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       CI: "true"
     steps:
@@ -58,6 +58,8 @@ jobs:
         run: git diff --exit-code -- openapi/openapi.json apps/web/src/api/generated.ts
 
       - name: Chromium tests
+        # Ends before the job does, so that the traces are still uploaded.
+        timeout-minutes: 40
         run: nix develop .#ci -c bun run test:e2e --reporter=line
 
       - name: Android emulation tests
