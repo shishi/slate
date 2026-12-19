@@ -393,3 +393,15 @@ describe("when the browser refuses to open OPFS", () => {
     });
   });
 });
+
+test("deletes a database whose connection is still closing", async () => {
+  const name = "slate-closing";
+  const database = await openDB(name, 1, {
+    blocking() {},
+  });
+  const deleting = deleteSlateDatabase(name);
+  // WebKit can report such a connection as blocking the deletion.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  database.close();
+  await expect(deleting).resolves.toBeUndefined();
+});
