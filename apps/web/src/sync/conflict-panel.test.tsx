@@ -794,6 +794,75 @@ describe("UpdateBanner", () => {
     }
   });
 
+  test("reloads on request only after edits are kept and the setting is saved", async () => {
+    const steps: string[] = [];
+    vi.stubGlobal("location", {
+      href: "http://localhost/",
+      reload: () => steps.push("reload"),
+    });
+    // Without a Service Worker, only the server can return the page.
+    const fetchPage = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValue(new Response());
+    vi.stubGlobal("fetch", fetchPage);
+    const prepare = vi
+      .spyOn(DraftQueue.prototype, "prepareForReload")
+      .mockRejectedValueOnce(new DOMException("full", "QuotaExceededError"))
+      .mockImplementation(async () => {
+        steps.push("keep edits");
+      });
+    const current: { services?: ReturnType<typeof useSyncServices> } = {};
+    function Probe() {
+      current.services = useSyncServices();
+      return null;
+    }
+    const databaseName = `reload-page-${crypto.randomUUID()}`;
+    const view = render(
+      <SyncProvider
+        api={transportApi(vi.fn())}
+        openDatabase={() => openSlateDatabase(databaseName)}
+      >
+        <Probe />
+      </SyncProvider>,
+    );
+    try {
+      await waitFor(() => expect(current.services).toBeTruthy());
+      const reloadPage = (save: () => void) =>
+        act(async () => current.services?.reloadPage?.(save));
+      const save = () => void steps.push("save");
+
+      expect(await reloadPage(save)).toBe("offline");
+      expect(prepare).not.toHaveBeenCalled();
+      expect(await reloadPage(save)).toBe("drafts");
+      let preparing = true;
+      const unregister = current.services?.registerReloadCheck(() =>
+        preparing ? "attachment" : null,
+      );
+      expect(await reloadPage(save)).toBe("busy");
+      preparing = false;
+      expect(
+        await reloadPage(() => {
+          throw new DOMException("denied", "SecurityError");
+        }),
+      ).toBe("setting");
+      expect(steps).toEqual(["keep edits"]);
+      expect(current.services?.updating).toBe(false);
+
+      expect(await reloadPage(save)).toBeNull();
+      expect(steps).toEqual(["keep edits", "keep edits", "save", "reload"]);
+      // The editor stays read-only until the page is gone.
+      expect(current.services?.updating).toBe(true);
+      expect(prepare).toHaveBeenCalledTimes(3);
+      unregister?.();
+    } finally {
+      view.unmount();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      await deleteSlateDatabase(databaseName);
+    }
+  });
+
   test("reloads preserved edits when another tab has already activated the update", async () => {
     const reload = vi.fn();
     vi.stubGlobal("location", { reload });

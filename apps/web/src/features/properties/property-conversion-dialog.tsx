@@ -3,7 +3,7 @@ import type { PropertyType } from "../../../../../shared/property-types";
 import { ApiError, PendingMutationError } from "../../api/client";
 import type { BatchSaveTextRequest } from "../../api/generated";
 import type { BrowserApi } from "../../app";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import { TextComparison } from "../history/revision-history-pane";
 import {
   convertFrontmatterProperty,
@@ -57,7 +57,7 @@ export function PropertyConversionDialog({
         if (!/\.(md|markdown)$/i.test(file.path)) continue;
         const model = parseFrontmatterProperties(file.content);
         if (model.status === "invalid") {
-          failures.push(ja.conversion.invalidYaml(file.path));
+          failures.push(messages.conversion.invalidYaml(file.path));
           continue;
         }
         const property = model.properties.find(
@@ -70,7 +70,7 @@ export function PropertyConversionDialog({
           kind,
         );
         if (!converted.ok) {
-          failures.push(ja.conversion.unsupported(file.path));
+          failures.push(messages.conversion.unsupported(file.path));
           continue;
         }
         if (converted.source !== file.content)
@@ -89,7 +89,7 @@ export function PropertyConversionDialog({
       }
     })()
       .catch(() => {
-        if (active) setError(ja.conversion.loadFailed);
+        if (active) setError(messages.conversion.loadFailed);
       })
       .finally(() => {
         if (active) setBusy(false);
@@ -119,10 +119,10 @@ export function PropertyConversionDialog({
     } catch (error) {
       setError(
         error instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
+          ? messages.app.operationUnconfirmed
           : error instanceof ApiError && error.code.endsWith("_partial")
-            ? ja.app.operationPartiallyCompleted
-            : ja.conversion.failed,
+            ? messages.app.operationPartiallyCompleted
+            : messages.conversion.failed,
       );
       setFiles([]);
       setSelected(new Set());
@@ -141,15 +141,17 @@ export function PropertyConversionDialog({
         else onClose();
       }}
     >
-      <h2 id="property-conversion-title">{ja.conversion.title(propertyKey)}</h2>
-      <p>{ja.conversion.help(ja.properties.types[kind])}</p>
-      {busy ? <p role="status">{ja.conversion.checking}</p> : null}
-      {applying ? <p role="status">{ja.conversion.applying}</p> : null}
+      <h2 id="property-conversion-title">
+        {messages.conversion.title(propertyKey)}
+      </h2>
+      <p>{messages.conversion.help(messages.properties.types[kind])}</p>
+      {busy ? <p role="status">{messages.conversion.checking}</p> : null}
+      {applying ? <p role="status">{messages.conversion.applying}</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
       {blockedReason ? <p role="status">{blockedReason}</p> : null}
       {!busy && files.length === 0 && !error && !notice ? (
-        <p>{ja.conversion.empty}</p>
+        <p>{messages.conversion.empty}</p>
       ) : null}
       <ul>
         {skipped.map((message) => (
@@ -162,7 +164,7 @@ export function PropertyConversionDialog({
             <label>
               <input
                 type="checkbox"
-                aria-label={ja.conversion.selectFile(file.path)}
+                aria-label={messages.conversion.selectFile(file.path)}
                 checked={selected.has(file.path)}
                 disabled={applying}
                 onChange={(event) => {
@@ -178,19 +180,19 @@ export function PropertyConversionDialog({
               {file.path}
             </label>
             <button type="button" onClick={() => setPath(file.path)}>
-              {ja.conversion.showDiff}
+              {messages.conversion.showDiff}
             </button>
           </li>
         ))}
       </ul>
       {file ? (
-        <section aria-label={ja.conversion.fileDiff(file.path)}>
+        <section aria-label={messages.conversion.fileDiff(file.path)}>
           <h3>{file.path}</h3>
           <TextComparison
             before={file.before}
             current={file.after}
-            label={ja.conversion.comparison}
-            caption={ja.conversion.comparisonCaption}
+            label={messages.conversion.comparison}
+            caption={messages.conversion.comparisonCaption}
           />
         </section>
       ) : null}
@@ -199,10 +201,10 @@ export function PropertyConversionDialog({
         disabled={busy || applying || !!blockedReason || selected.size === 0}
         onClick={() => void convert()}
       >
-        {ja.conversion.apply}
+        {messages.conversion.apply}
       </button>
       <button type="button" disabled={applying} onClick={onClose}>
-        {ja.common.close}
+        {messages.common.close}
       </button>
     </dialog>
   );

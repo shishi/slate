@@ -23,7 +23,7 @@ import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { mediaKind, mediaTypeForPath } from "../../../../../shared/media-kind";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import { DownloadLink, MediaViewer } from "../viewers/media-viewer";
 import { PdfViewer } from "../viewers/pdf-viewer";
 import {
@@ -213,7 +213,7 @@ function ResizableMarkdownImage({
     const path = vaultPathFromContentUrl(src);
     return (
       <span>
-        <span role="alert">{ja.image.loadFailed}</span>
+        <span role="alert">{messages.image.loadFailed}</span>
         {path ? <DownloadLink path={path} contentUrl={src} /> : null}
       </span>
     );
@@ -223,7 +223,7 @@ function ResizableMarkdownImage({
     <span className="markdown-resizable-image">
       {image}
       <hr
-        aria-label={ja.preview.resizeImage}
+        aria-label={messages.preview.resizeImage}
         aria-orientation="vertical"
         aria-valuemax={MAX_MARKDOWN_IMAGE_WIDTH}
         aria-valuemin={MIN_MARKDOWN_IMAGE_WIDTH}
@@ -525,9 +525,9 @@ function EmbeddedNote({
       active = false;
     };
   }, [path, readText, localSource]);
-  if (failed) return <p role="alert">{ja.preview.embedFailed}</p>;
+  if (failed) return <p role="alert">{messages.preview.embedFailed}</p>;
   if (!content || content.path !== path)
-    return <p role="status">{ja.preview.embedLoading}</p>;
+    return <p role="status">{messages.preview.embedLoading}</p>;
   let source = content.source;
   if (heading) {
     const ids = markdownHeadingIdsByOffset(source);
@@ -544,7 +544,7 @@ function EmbeddedNote({
         start,
         next === -1 ? undefined : offsets[next]?.[0],
       );
-    } else return <p role="alert">{ja.preview.embedFailed}</p>;
+    } else return <p role="alert">{messages.preview.embedFailed}</p>;
   }
   return (
     <MarkdownPreview
@@ -899,7 +899,7 @@ export function MarkdownPreview({
   };
   return (
     <section
-      aria-label={ja.preview.markdownTitle}
+      aria-label={messages.preview.markdownTitle}
       className="safe-preview"
       onDoubleClick={editSource}
     >

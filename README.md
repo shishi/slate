@@ -4,13 +4,13 @@ English | [日本語](README.ja.md)
 
 Slate is a single-user app for editing the Markdown and HTML files on your own server from a browser. Install it as a PWA to keep working offline.
 
-![Slate showing the file list, a Markdown editor with preview, and the outline](docs/images/user-guide/workspace.png)
+![Slate showing the file list, a Markdown editor with preview, and the outline](docs/images/user-guide/en/workspace.png)
 
 > [!IMPORTANT]
 > Slate has no authentication. Anyone who can connect can read and write your files.
 > It is for people who understand home servers and tools such as Tailscale, and who can restrict which devices connect.
 
-The user interface is in Japanese.
+The user interface is available in English and Japanese. It follows the language of your browser, and you can [change it in the settings](docs/user-guide.md#display-language).
 
 ## Features
 

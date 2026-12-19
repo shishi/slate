@@ -82,6 +82,7 @@ const test = base.extend<
         const context = await androidDevice.launchBrowser({
           baseURL,
           hasTouch: true,
+          locale: workerInfo.project.use.locale,
         });
         try {
           await use(context);

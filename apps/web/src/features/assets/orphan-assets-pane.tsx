@@ -1,5 +1,6 @@
 import type { OrphanAsset } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { locale } from "../../ui/language";
+import { messages } from "../../ui/messages";
 
 function formatSize(size: number): string {
   if (size < 1_024) return `${size} B`;
@@ -8,7 +9,7 @@ function formatSize(size: number): string {
 }
 
 function formatLastSeen(value: string): string {
-  return new Intl.DateTimeFormat("ja-JP", {
+  return new Intl.DateTimeFormat(locale, {
     timeZone: "Asia/Tokyo",
     year: "numeric",
     month: "numeric",
@@ -20,7 +21,7 @@ function formatLastSeen(value: string): string {
 }
 
 const kindLabel = {
-  markdown: ja.editor.markdownStyle,
+  markdown: messages.editor.markdownStyle,
   html: "HTML",
   css: "CSS",
 } as const;
@@ -43,62 +44,66 @@ export function OrphanAssetsPane({
   onTrash: (path: string, trigger: HTMLButtonElement) => void;
 }) {
   return (
-    <section aria-label={ja.orphans.title} className="orphan-assets-pane">
+    <section aria-label={messages.orphans.title} className="orphan-assets-pane">
       <div className="orphan-assets-heading">
-        <h2>{ja.orphans.title}</h2>
+        <h2>{messages.orphans.title}</h2>
         <button disabled={refreshing} onClick={onRefresh} type="button">
-          {refreshing ? ja.orphans.scanning : ja.references.rescan}
+          {refreshing ? messages.orphans.scanning : messages.references.rescan}
         </button>
       </div>
-      <p className="pane-description">{ja.orphans.help}</p>
+      <p className="pane-description">{messages.orphans.help}</p>
       {analysisComplete === null ? (
-        <p>{ja.orphans.analyzing}</p>
+        <p>{messages.orphans.analyzing}</p>
       ) : !analysisComplete ? (
-        <p role="status">{ja.orphans.incomplete}</p>
+        <p role="status">{messages.orphans.incomplete}</p>
       ) : assets.length === 0 ? (
-        <p>{ja.orphans.empty}</p>
+        <p>{messages.orphans.empty}</p>
       ) : (
         <ul className="orphan-asset-list">
           {assets.map((asset) => (
             <li key={asset.path}>
               <button
-                aria-label={ja.orphans.open(asset.path)}
+                aria-label={messages.orphans.open(asset.path)}
                 className="orphan-asset-path"
                 onClick={() => onOpen(asset.path)}
                 type="button"
               >
                 {asset.path}
               </button>
-              <p>{ja.orphans.currentInfo(formatSize(asset.size))}</p>
+              <p>{messages.orphans.currentInfo(formatSize(asset.size))}</p>
               {asset.knownReferences.length > 0 ? (
                 <details open>
                   <summary>
-                    {ja.orphans.pastReferences(asset.knownReferences.length)}
+                    {messages.orphans.pastReferences(
+                      asset.knownReferences.length,
+                    )}
                   </summary>
                   <ul>
                     {asset.knownReferences.map((reference) => (
                       <li key={`${reference.sourcePath}:${reference.kind}`}>
                         <code>{reference.sourcePath}</code>
                         <span>
-                          {kindLabel[reference.kind]}・
-                          {formatLastSeen(reference.lastSeenAt)}
+                          {messages.orphans.pastReference(
+                            kindLabel[reference.kind],
+                            formatLastSeen(reference.lastSeenAt),
+                          )}
                         </span>
                       </li>
                     ))}
                   </ul>
                 </details>
               ) : (
-                <p>{ja.orphans.unknownHistory}</p>
+                <p>{messages.orphans.unknownHistory}</p>
               )}
               <button
-                aria-label={ja.orphans.trash(asset.path)}
+                aria-label={messages.orphans.trash(asset.path)}
                 disabled={refreshingPath !== null}
                 onClick={(event) => onTrash(asset.path, event.currentTarget)}
                 type="button"
               >
                 {refreshingPath === asset.path
-                  ? ja.orphans.rechecking
-                  : ja.explorer.trash}
+                  ? messages.orphans.rechecking
+                  : messages.explorer.trash}
               </button>
             </li>
           ))}

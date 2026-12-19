@@ -34,7 +34,7 @@ If a folder with the same name exists at the destination, Slate merges the conte
 
 ### Attachment folder and uploads
 
-The attachment folder is a vault-relative path shared by all devices, and the default is `_assets/`. Slate creates missing parent folders when you attach a file. If you change the attachment folder online, Slate uses the new folder from the next attachment. Existing files and links stay as they are. **アセットとして扱うフォルダー** (Folders treated as assets) shows the default, current, and past attachment folders. Slate also uses past attachment folders to analyze unreferenced files and to exclude attachments from quick open.
+The attachment folder is a vault-relative path shared by all devices, and the default is `_assets/`. Slate creates missing parent folders when you attach a file. If you change the attachment folder online, Slate uses the new folder from the next attachment. Existing files and links stay as they are. **Folders treated as assets** shows the default, current, and past attachment folders. Slate also uses past attachment folders to analyze unreferenced files and to exclude attachments from quick open.
 
 The free space on the server and the device determines how much you can attach, upload, sync, and serve offline. Slate reports insufficient space as a failed save. An online attachment reuses an existing file whose SHA-256 and extension match. If the name is the same but the content differs, Slate adds a sequence number starting from `-2`. It embeds images in Markdown and HTML, and inserts links for other formats.
 
@@ -52,7 +52,7 @@ When you upload multiple files from the list, Slate stores all items and their o
 
 ### Attaching from the OS share menu
 
-An installed PWA that supports [Web Share Target](https://developer.chrome.com/docs/capabilities/web-apis/web-share-target) saves files received from the OS to an inbox on the device. When you choose **この文書の末尾に添付** (Attach to the end of this document), Slate removes each item from the inbox after it saves the item's original data and the content. If you switch documents, Slate does not automatically insert the remaining items into the other document.
+An installed PWA that supports [Web Share Target](https://developer.chrome.com/docs/capabilities/web-apis/web-share-target) saves files received from the OS to an inbox on the device. When you choose **Attach to the end of this document**, Slate removes each item from the inbox after it saves the item's original data and the content. If you switch documents, Slate does not automatically insert the remaining items into the other document.
 
 The inbox remains after an offline reload and disappears when you erase the device data. For an attachment that is waiting for its result, Slate checks the result with the same destination and ID. If you retry manually after a confirmed rejection, it uses the current attachment folder. If no file arrives from the sharing application, Slate keeps what it has already received and returns to the screen. If sharing fails, you can save the original on the device and add it with the attach button.
 
@@ -293,7 +293,7 @@ The first download requires a connection. Once offline preparation is done and t
 
 ### HTML Run
 
-When you choose **`HTML実行`** (Run HTML), Slate takes a snapshot of the editor content and its synced dependencies at that moment. It runs them in Run on a separate origin.
+When you choose **Run HTML**, Slate takes a snapshot of the editor content and its synced dependencies at that moment. It runs them in Run on a separate origin.
 To run again, close the dialog and start it again.
 It handles the following dependencies.
 
@@ -367,14 +367,14 @@ When a Slate operation or file watching reports a change, the server compares it
 Changes from an external editor appear in results from the first search after file watching detects them. Detection takes about 1 second for a vault on a NAS.
 Even in an online search, Slate gives priority to the device's results for paths with drafts, unsynced edits, or conflicts. If it cannot get the server's results, for example because communication failed, it searches within the device and shows that scope.
 
-You specify the search terms and the location separately. On the screen you use **検索語** (Search terms) and **検索対象パス** (Search path),
+You specify the search terms and the location separately. On the screen you use **Search terms** and **Search path**,
 and in MCP and the HTTP API you use `query` and `path`.
 The path is relative to the vault. If you specify a file, Slate searches that one document. If you specify a folder, it searches everything under it, including subfolders.
 Slate ignores a trailing `/`, so `context` and `context/` have the same scope.
 `context-other` and `other/context` are not in the scope of `context`.
 If you omit the path or leave the path field on the screen empty, Slate searches the whole vault.
 Regular search, regular expressions, on-device search, and replace use the same scope. The display of items that could not be retrieved is also limited to that scope.
-If you select **現在のファイルだけ** (Current file only), the open document takes precedence and Slate disables the path field.
+If you select **Current file only**, the open document takes precedence and Slate disables the path field.
 `path:` within the search terms is not a filter, and Slate searches for it as an ordinary string.
 
 | Syntax | Condition |
@@ -390,7 +390,7 @@ It does not apply the conversion to displayed text, NFKC equivalence, or the fil
 Matching is case-sensitive, and you can use `(?i)` and `(?m)`.
 Slate rejects lookahead, lookbehind, and backreferences before the search starts.
 The device keeps the settings for using a regular expression and for searching only the current document. It restores them after you close and reopen the search or reload offline.
-If no document is open, Slate searches the scope in **検索対象パス** (Search path).
+If no document is open, Slate searches the scope in **Search path**.
 
 To replace, select individual candidates and review the differences for each file before you confirm. Slate shows candidates 100 at a time.
 The limit is 100,000 candidates across all supported text, which is separate from the limit of 100 files for search results.
@@ -429,11 +429,11 @@ Slate stores content in OPFS, or in a dedicated IndexedDB database where OPFS is
 
 For file content kept for uploads, the trash, moves, and conflicts, Slate stores identical bytes only once in IndexedDB. The record of each operation refers to that content. For a move of a symbolic link, the bytes that represent the link target also stay in the move's record. Slate removes file content that no record refers to any longer at the next sync or startup.
 
-On the first startup after an update, Slate migrates the device data saved by the old version to the new format. The editing screen does not open until the migration finishes. While a tab with the old version is open, Slate does not migrate and shows a retry screen. Even if the migration stops partway because of insufficient space or because the browser closes, the device's data is not lost. Migration continues from where it stopped when you choose **再試行** (Retry) or at the next startup.
+On the first startup after an update, Slate migrates the device data saved by the old version to the new format. The editing screen does not open until the migration finishes. While a tab with the old version is open, Slate does not migrate and shows a retry screen. Even if the migration stops partway because of insufficient space or because the browser closes, the device's data is not lost. Migration continues from where it stopped when you choose **Retry** or at the next startup.
 
 If free space is insufficient, Slate removes copies of synced binaries, starting with the least recently used. If it cannot write drafts or pending content back to OPFS, it still starts and keeps the data already saved on the device. It gives priority to that content for display and single-file downloads. After space is freed, it tries to write the content back to OPFS again.
 
-**Vault 全体を同期** (Sync the whole vault) sends pending operations and downloads all the latest files. Use the sync button in the list to check progress and failures and to retry. Slate does not interrupt a large transfer in progress for a periodic sync. Results from other tabs reach a visible tab as a notification. A hidden tab retrieves them when you return to it.
+**Sync the whole vault** sends pending operations and downloads all the latest files. Use the sync button in the list to check progress and failures and to retry. Slate does not interrupt a large transfer in progress for a periodic sync. Results from other tabs reach a visible tab as a notification. A hidden tab retrieves them when you return to it.
 
 ### Waiting for communication and checking results
 
@@ -483,13 +483,13 @@ Slate does not add the setting to a request that has already been sent. Explicit
 
 If the destination becomes a binary, Slate keeps the device's text and the server's original even after a reload.
 You can download both revisions. Slate exports the device's revision in its original character encoding, BOM, and line endings.
-**サーバー版を使用** (Use the server version) switches to viewing and does not overwrite the binary with the device's edits.
+**Use the server version** switches to viewing and does not overwrite the binary with the device's edits.
 
 ### Multiple tabs in the same browser
 
 With Web Locks and BroadcastChannel, Slate limits edit ownership of a file on the same site to one tab.
 Other tabs show the input and the saved content as they change. You can edit different files in their own tabs.
-**このタブで編集** (Edit in this tab) pauses input in the tab that is currently editing. Slate hands over ownership after it saves and protects the draft.
+**Edit in this tab** pauses input in the tab that is currently editing. Slate hands over ownership after it saves and protects the draft.
 Slate does not hand over if there is a failed save, a conflict, or attachment processing that is not yet protected on the device.
 It can hand over once the device holds the attachment as pending, but it does not automatically insert the link into the former editing screen.
 The tab that takes over gives priority to the unsynced content kept on the device.
@@ -510,18 +510,18 @@ Slate pauses input when the restore starts. If the wait for a response continues
 It does not overwrite additional input with the result of the restore.
 If the restore succeeds and you entered nothing new while waiting for the response, it clears the candidate and the pending operation. In that case, if the original document is still open, it opens the restored file.
 If there is additional input, it keeps it together with the candidate.
-After confirmation, **編集内容を破棄** (Discard edits) deletes the candidate, additional input, pending operations, and copies, and closes the tab.
+After confirmation, **Discard edits** deletes the candidate, additional input, pending operations, and copies, and closes the tab.
 You can do this offline, but you cannot undo it. It does not change the server, the trash, or the history.
 
 For orphaned drafts and pending operations, you can view the content, reapply it, copy it to another path, or discard it with a confirmation.
 Reapplying and copying to another path send the text that was kept.
-You can recover a pending upload only while connected and only with **指定先へコピー** (Copy to the specified destination), which sends the original bytes to the path you specify.
+You can recover a pending upload only while connected and only with **Copy to the specified destination**, which sends the original bytes to the path you specify.
 For an upload of multiple files, Slate sends the first file to the path you specify, and the rest to the same folder under their original names.
 It does not overwrite existing files, and keeps the pending operation and the original bytes on the device until the server accepts them.
 Files that the server has accepted appear in the file list without waiting for the next sync.
 If the pending operation is a folder creation, a copy, or a move to the trash, you can neither reapply it nor copy it to another path. It stays among the candidates until you discard it.
 If an offline move partially conflicts while it is being sent, Slate keeps all the original content and edits and stops later sends.
-With **移動の競合から復旧** (Recover from a move conflict), you specify a new folder directly under the vault root, and Slate copies the following content there.
+With **Recover from a move conflict**, you specify a new folder directly under the vault root, and Slate copies the following content there.
 
 | Subfolder | Content kept |
 | --- | --- |
@@ -543,7 +543,7 @@ Slate checks the saved revision and ownership information, and does not delete i
 
 The settings show an estimate of this site's usage and capacity and the state of storage protection. They also show the online-only files with their sizes and reasons. You can refresh this offline too. Slate shows the file list even when it cannot estimate the capacity. It does not show a reason that is missing from an old record.
 
-**保存の保護をリクエスト** (Request storage protection) asks the browser to protect the device's data from automatic deletion when space runs low. How permission is confirmed depends on the browser. Over HTTP, Slate directs you to HTTPS. If protection is unsupported, denied, or fails, it shows the reason. Sync unsynced content before you change the origin. Even with protection allowed, nothing prevents the user from deleting the site data.
+**Request storage protection** asks the browser to protect the device's data from automatic deletion when space runs low. How permission is confirmed depends on the browser. Over HTTP, Slate directs you to HTTPS. If protection is unsupported, denied, or fails, it shows the reason. Sync unsynced content before you change the origin. Even with protection allowed, nothing prevents the user from deleting the site data.
 
 Erasing the device data requires Web Locks and either HTTPS or localhost. It does not start while another tab is using the data. After confirmation, Slate erases the following data.
 
@@ -553,11 +553,11 @@ Erasing the device data requires Web Locks and either HTTPS or localhost. It doe
 - The device settings for the vault
 
 Unsynced content is also lost, and you cannot undo this.
-The server's content and shared settings, other devices, and the app for offline startup remain. You cannot cancel requests sent before the erasure. After the erasure, syncing stops. **同期を再開** (Resume syncing) starts copying again. If the erasure fails partway, you can retry with syncing still stopped. Slate does not support remotely erasing an offline device.
+The server's content and shared settings, other devices, the display language, and the app for offline startup remain. You cannot cancel requests sent before the erasure. After the erasure, syncing stops. **Resume syncing** starts copying again. If the erasure fails partway, you can retry with syncing still stopped. Slate does not support remotely erasing an offline device.
 
 ### Updating the PWA
 
-Slate checks for a new version at startup, when you return to the screen, when the connection returns, and every minute while it is visible. **更新を適用** (Apply update) pauses editing, saves the latest input on the device, and then updates. It does not wait to sync with the server, and it carries over unsynced edits, conflicts, and pending operations. If saving on the device fails, it does not reload and keeps the content. If applying the update fails, you can still edit and retry. To update from an old version, see [Updating from an old version](user-guide.md#activity-diagnostics-and-app-updates).
+Slate checks for a new version at startup, when you return to the screen, when the connection returns, and every minute while it is visible. **Apply update** pauses editing, saves the latest input on the device, and then updates. It does not wait to sync with the server, and it carries over unsynced edits, conflicts, and pending operations. If saving on the device fails, it does not reload and keeps the content. If applying the update fails, you can still edit and retry. To update from an old version, see [Updating from an old version](user-guide.md#activity-diagnostics-and-app-updates).
 
 ## Markdown properties
 
@@ -594,7 +594,7 @@ It does not change files with broken YAML or missing timestamps, and shows the f
 
 ### Repairing missing timestamps
 
-**管理日時の修復プレビュー** (Preview of managed timestamp repair) in the properties shows candidates, grounds, and the repair for the missing items only.
+**Preview of managed timestamp repair** in the properties shows candidates, grounds, and the repair for the missing items only.
 Candidates for the creation time are, in order, the file creation time, the oldest observation time kept, and the file modification time.
 Slate does not use a creation candidate later than the modification time. The candidate for the modification time is the file modification time.
 There is no guarantee that an estimated value matches the original creation time.
@@ -614,7 +614,7 @@ If no type is set, it determines the type from the value in the file.
 Setting a shared type alone does not convert values. If a value does not match the type, Slate shows the mismatch and blocks input.
 You cannot change the shared type of the automatically managed timestamps.
 
-**値の変換をプレビュー** (Preview value conversion) shows candidates with the same property name and the differences for each file.
+**Preview value conversion** shows candidates with the same property name and the differences for each file.
 After you select the targets, Slate saves them together online. This save also uses managed timestamps, history, recovery, and undo.
 Numbers must be finite decimals, and booleans must be `true` or `false`. Dates, date-times, and internal links must be valid strings.
 You can convert between a scalar and a list with one item.
@@ -631,7 +631,7 @@ It makes the old content durable before it proceeds with a save.
 It does not delete history automatically.
 
 Open the list of revisions in the right pane. For text, review the differences from the current revision. For binaries, check the information and the original.
-**この版を復元** (Restore this revision) puts back the original bytes after confirmation.
+**Restore this revision** puts back the original bytes after confirmation.
 It also restores the character encoding, BOM, line endings, and the timestamps recorded in the Markdown.
 Undo for the last content save or restore is in the same pane. You undo input in the editor.
 You can restore a revision and use this undo online, with no unsaved or unsynced edits and no conflicts.

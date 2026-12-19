@@ -12,7 +12,7 @@ Slate is an app in which one user works on one vault from both browsers and exte
 | Server state | SQLite, history, and the trash live on a local disk outside the vault. |
 | Access | Slate listens on localhost by default. It has no built-in authentication. The host handles TLS and device access control. |
 | Runtime | A Bun and Hono server with a React and Vite interface. Orval generates the client from OpenAPI 3.1. Development and checks use Nix, and OCI containers are also available for deployment. |
-| Display | Japanese UI with a dark theme. API and MCP identifiers and logs are in English. |
+| Display | English and Japanese UI with a dark theme. The language follows the browser or the device setting. API and MCP identifiers and logs are in English. |
 
 ## Workspace, editing, and viewing
 
@@ -84,7 +84,7 @@ Reads through Slate never return a partially saved state. What external apps can
 
 | Feature | Scope |
 | --- | --- |
-| Device settings | Display mode, line numbers, wrapping, scroll sync, and separate fonts for the interface, text, and code. Slate bundles six fonts, and you can choose local fonts, enter a font name, or reset. |
+| Device settings | Display language, display mode, line numbers, wrapping, scroll sync, and separate fonts for the interface, text, and code. Slate bundles six fonts, and you can choose local fonts, enter a font name, or reset. |
 | Storage | Estimated capacity, storage protection, and online-only files with reasons. Slate refuses to erase device data while another tab is using it. After erasing, syncing stays stopped until you resume it explicitly. |
 | Updates and diagnostics | Notifies you of new versions, updates while keeping unsynced edits and conflicts, and lets you retry failures. Diagnostics show the target, reason, and remedy, and can be checked again. |
 | Activity | Shows operation records in HTML and filters them by client and type. It does not record text or arguments. |

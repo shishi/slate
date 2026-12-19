@@ -1,26 +1,27 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BrowserApi } from "../../app";
-import { ja } from "../../ui/ja";
+import { language } from "../../ui/language";
+import { messages } from "../../ui/messages";
 import { buildHtmlRunBundle } from "./html-run-bundle";
 
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   const [code, ...path] = message.split(":");
-  const messages: Record<string, string> = {
-    run_unconfigured: ja.run.unconfigured,
-    run_browser_unsupported: ja.run.browserUnsupported,
-    run_secure_context_required: ja.run.secureContextRequired,
-    run_dependency_unavailable: ja.run.dependencyUnavailable,
-    run_dependency_limit: ja.run.dependencyLimit,
-    run_size_limit: ja.run.sizeLimit,
-    run_depth_limit: ja.run.depthLimit,
-    run_css_cycle: ja.run.cssCycle,
-    run_dynamic_import: ja.run.dynamicImport,
-    run_host_unavailable: ja.run.hostUnavailable,
+  const details: Record<string, string> = {
+    run_unconfigured: messages.run.unconfigured,
+    run_browser_unsupported: messages.run.browserUnsupported,
+    run_secure_context_required: messages.run.secureContextRequired,
+    run_dependency_unavailable: messages.run.dependencyUnavailable,
+    run_dependency_limit: messages.run.dependencyLimit,
+    run_size_limit: messages.run.sizeLimit,
+    run_depth_limit: messages.run.depthLimit,
+    run_css_cycle: messages.run.cssCycle,
+    run_dynamic_import: messages.run.dynamicImport,
+    run_host_unavailable: messages.run.hostUnavailable,
   };
   return (
-    (messages[code] ?? ja.run.preparationFailed) +
-    (path.length ? ja.run.errorTarget(path.join(":")) : "")
+    (details[code] ?? messages.run.preparationFailed) +
+    (path.length ? messages.run.errorTarget(path.join(":")) : "")
   );
 }
 
@@ -82,7 +83,12 @@ export function HtmlRunDialog({
       } else if (event.data?.type === "slate-run-ready") {
         window.clearTimeout(timeout);
         frame.current?.contentWindow?.postMessage(
-          { type: "slate-run-start", html: bundle.html },
+          {
+            type: "slate-run-start",
+            html: bundle.html,
+            lang: language,
+            title: messages.run.frameTitle,
+          },
           bundle.origin,
         );
         setRunning(true);
@@ -102,26 +108,26 @@ export function HtmlRunDialog({
       onCancel={onClose}
     >
       <header>
-        <h2 id="html-run-title">{ja.run.title}</h2>
+        <h2 id="html-run-title">{messages.run.title}</h2>
         <button type="button" onClick={onClose}>
-          {ja.common.close}
+          {messages.common.close}
         </button>
       </header>
       <p>
-        {path} — {ja.run.snapshot}
+        {path} — {messages.run.snapshot}
       </p>
-      <p>{ja.run.iosUnverified}</p>
+      <p>{messages.run.iosUnverified}</p>
       {error ? (
         <p role="alert">{error}</p>
       ) : !running ? (
-        <p role="status">{ja.run.preparing}</p>
+        <p role="status">{messages.run.preparing}</p>
       ) : (
-        <p role="status">{ja.run.running(bundle?.dependencies.length)}</p>
+        <p role="status">{messages.run.running(bundle?.dependencies.length)}</p>
       )}
       {bundle && !error ? (
         <iframe
           ref={frame}
-          title={ja.run.hostTitle}
+          title={messages.run.hostTitle}
           src={`${bundle.origin}/`}
           referrerPolicy="no-referrer"
         />

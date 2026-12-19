@@ -606,6 +606,10 @@ select {
   gap: 0.5rem;
 }
 
+.document-references-heading:lang(en) {
+  flex-wrap: wrap;
+}
+
 .document-references-heading h2 {
   margin: 0;
   font-size: 1rem;
@@ -1398,6 +1402,11 @@ select {
   background: transparent;
   color: var(--muted);
   font-size: 0.8rem;
+}
+
+/* English option names are long; keep the buttons after the menus in view. */
+.source-editor-toolbar select:lang(en) {
+  max-width: 8rem;
 }
 
 .source-editor-link-dialog {

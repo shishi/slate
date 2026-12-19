@@ -87,7 +87,7 @@ test("records browser mutations and failures beside MCP activity without storing
     success: true,
   });
   expect(JSON.stringify(page)).not.toContain("private body");
-  const rendered = await app.request("/activity");
+  const rendered = await app.request("/activity?lang=ja");
   expect(rendered.status).toBe(200);
   expect(rendered.headers.get("Content-Type")).toContain("text/html");
   expect(rendered.headers.get("Cache-Control")).toBe("no-store");
@@ -243,7 +243,7 @@ test("reads trashed text, directory children and ranged binary content without r
 });
 
 test("renders real empty state, escaped audit values and cursor pages without scripts", async () => {
-  const empty = await app.request("/activity");
+  const empty = await app.request("/activity?lang=ja");
   expect(empty.status).toBe(200);
   expect(await empty.text()).toContain("記録はまだありません");
   for (let index = 0; index < 101; index++)
@@ -253,21 +253,23 @@ test("renders real empty state, escaped audit values and cursor pages without sc
       target: `file-${index}.md`,
       success: true,
     });
-  const latest = await (await app.request("/activity")).text();
+  const latest = await (await app.request("/activity?lang=ja")).text();
   expect(latest).toContain("file-100.md");
   expect(latest).not.toContain("file-0.md");
   expect(latest).toContain("&lt;script&gt;");
   expect(latest).not.toContain("<script>");
   expect(latest).not.toContain('http-equiv="refresh"');
-  const embedded = await (await app.request("/activity?embedded=1")).text();
+  const embedded = await (
+    await app.request("/activity?embedded=1&lang=ja")
+  ).text();
   expect(embedded).toContain("file-100.md");
   expect(embedded).not.toContain("Slateへ戻る");
   expect(embedded).toContain("embedded=1");
   expect(embedded).not.toContain('http-equiv="refresh"');
   const cursor = ledger.listMcpAudit(100).at(-1)?.id;
-  expect(latest).toContain(`/activity?beforeId=${cursor}`);
+  expect(latest).toContain(`/activity?lang=ja&amp;beforeId=${cursor}`);
   const older = await (
-    await app.request(`/activity?beforeId=${cursor}`)
+    await app.request(`/activity?lang=ja&beforeId=${cursor}`)
   ).text();
   expect(older).toContain("file-0.md");
   expect(older).not.toContain("file-100.md");
@@ -296,7 +298,7 @@ test("filters retained activity by source and operation kind before pagination",
     success: true,
   });
   const response = await app.request(
-    "/activity?embedded=1&source=mcp&kind=read",
+    "/activity?embedded=1&lang=ja&source=mcp&kind=read",
   );
   expect(response.status).toBe(200);
   const body = await response.text();
@@ -315,17 +317,53 @@ test("filters retained activity by source and operation kind before pagination",
   expect(older).toContain("mcp-0.md");
   expect(older).not.toContain("mcp-100.md");
   const web = await (
-    await app.request("/activity?source=web&kind=save")
+    await app.request("/activity?lang=ja&source=web&kind=save")
   ).text();
   expect(web).toContain("web-100.md");
   expect(web).not.toContain("mcp-100.md");
   const unmatched = await (
-    await app.request("/activity?source=web&kind=read")
+    await app.request("/activity?lang=ja&source=web&kind=read")
   ).text();
   expect(unmatched).toContain("条件に一致する記録はありません");
   const other = await (
-    await app.request("/activity?source=other&kind=other")
+    await app.request("/activity?lang=ja&source=other&kind=other")
   ).text();
   expect(other).toContain("unknown-action");
   expect(other).toContain("unknown.md");
+});
+
+test("shows the activity page in the requested or the browser's language", async () => {
+  ledger.recordMcpAudit({
+    client: "agent",
+    tool: "read_file",
+    target: "note.md",
+    success: true,
+  });
+  const open = async (path: string, languages?: string) =>
+    (
+      await app.request(
+        path,
+        languages ? { headers: { "Accept-Language": languages } } : undefined,
+      )
+    ).text();
+
+  const english = await open("/activity", "fr, en-US;q=0.9, ja;q=0.5");
+  expect(english).toContain('<html lang="en">');
+  expect(english).toContain("<h2>note.md</h2>");
+  expect(english).toContain("<span>Read file</span><span>Succeeded</span>");
+  expect(english).not.toMatch(/[\u3040-\u30ff\u3400-\u9fff]/);
+
+  const japanese = await open("/activity", "ja, en;q=0.9");
+  expect(japanese).toContain('<html lang="ja">');
+  expect(japanese).toContain(
+    "<span>ファイルの読み取り</span><span>成功</span>",
+  );
+
+  const chosen = await open("/activity?embedded=1&lang=en", "ja");
+  expect(chosen).toContain('<html lang="en">');
+  // Filters and links must keep the language the app asked for.
+  expect(chosen).toContain('<input type="hidden" name="lang" value="en">');
+  expect(chosen).toContain('href="/activity?embedded=1&amp;lang=en"');
+
+  expect(await open("/activity?lang=xx", "ja")).toContain('<html lang="ja">');
 });

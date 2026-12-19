@@ -29,6 +29,8 @@ export default defineConfig({
   workers: 1,
   use: {
     baseURL: "http://127.0.0.1:8787",
+    // Most tests look for the Japanese text.
+    locale: "ja-JP",
     trace: "retain-on-failure",
   },
   projects: [

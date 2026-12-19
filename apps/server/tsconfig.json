@@ -16,6 +16,7 @@
     "src",
     "../../shared/asset-references.ts",
     "../../shared/document-references.ts",
+    "../../shared/language.ts",
     "../../shared/link-maintenance.ts",
     "../../shared/markdown-path.ts",
     "../../shared/vault-path.ts",

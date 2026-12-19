@@ -9,7 +9,7 @@ import {
 } from "../../../../../shared/vault-search";
 import { ApiError, PendingMutationError } from "../../api/client";
 import { Icon } from "../../ui/icon";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import {
   type HistoryDocument,
   TextComparison,
@@ -143,8 +143,8 @@ export function VaultSearch({
       setPreview(null);
       setError(
         error instanceof Error && error.message === "replacement_match_limit"
-          ? ja.search.candidateLimit
-          : ja.search.previewFailed,
+          ? messages.search.candidateLimit
+          : messages.search.previewFailed,
       );
     } finally {
       setReplacing(false);
@@ -162,7 +162,7 @@ export function VaultSearch({
           live.currentDocument.revision !== first.expected.revision ||
           live.currentDocument.content !== first.expected.content))
     ) {
-      setError(live.replacementBlockedReason ?? ja.search.stalePreview);
+      setError(live.replacementBlockedReason ?? messages.search.stalePreview);
       return;
     }
     setReplacing(true);
@@ -201,10 +201,10 @@ export function VaultSearch({
     } catch (error) {
       setError(
         error instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
+          ? messages.app.operationUnconfirmed
           : error instanceof ApiError && error.code.endsWith("_partial")
-            ? ja.app.operationPartiallyCompleted
-            : ja.search.replacementFailed,
+            ? messages.app.operationPartiallyCompleted
+            : messages.search.replacementFailed,
       );
     } finally {
       setReplacing(false);
@@ -239,8 +239,8 @@ export function VaultSearch({
               error instanceof Error &&
                 (error.message === "search_pattern_invalid" ||
                   ("code" in error && error.code === "search_pattern_invalid"))
-                ? ja.search.invalidPattern
-                : ja.search.failed,
+                ? messages.search.invalidPattern
+                : messages.search.failed,
             );
         } finally {
           if (active) setLoading(false);
@@ -263,11 +263,11 @@ export function VaultSearch({
       }}
     >
       <header className="dialog-heading">
-        <h2 id="vault-search-title">{ja.search.title}</h2>
+        <h2 id="vault-search-title">{messages.search.title}</h2>
         <button
           className="icon-button"
-          aria-label={ja.common.close}
-          title={ja.common.close}
+          aria-label={messages.common.close}
+          title={messages.common.close}
           type="button"
           disabled={replacing}
           onClick={onClose}
@@ -276,7 +276,7 @@ export function VaultSearch({
         </button>
       </header>
       <label>
-        {ja.search.query}
+        {messages.search.query}
         <input
           ref={inputRef}
           value={query}
@@ -288,10 +288,10 @@ export function VaultSearch({
         />
       </label>
       <label>
-        {ja.search.path}
+        {messages.search.path}
         <input
           value={path}
-          placeholder={ja.search.pathPlaceholder}
+          placeholder={messages.search.pathPlaceholder}
           disabled={currentOnly || replacing}
           onChange={(event) => {
             setPath(event.currentTarget.value);
@@ -310,7 +310,7 @@ export function VaultSearch({
               setPreview(null);
             }}
           />
-          {ja.search.regex}
+          {messages.search.regex}
         </label>
         <label>
           <input
@@ -322,17 +322,17 @@ export function VaultSearch({
               setPreview(null);
             }}
           />
-          {ja.search.currentFileOnly}
+          {messages.search.currentFileOnly}
         </label>
       </div>
       <details className="search-help">
-        <summary>{ja.search.help}</summary>
+        <summary>{messages.search.help}</summary>
         {regex ? (
-          <p>{ja.search.regexHelp}</p>
+          <p>{messages.search.regexHelp}</p>
         ) : (
           <>
-            <p>{ja.search.textHelp}</p>
-            <p>{ja.search.filtersHelp}</p>
+            <p>{messages.search.textHelp}</p>
+            <p>{messages.search.filtersHelp}</p>
           </>
         )}
       </details>
@@ -343,12 +343,12 @@ export function VaultSearch({
         <section
           aria-label={
             currentOnly
-              ? ja.search.currentReplacement
-              : ja.search.vaultReplacement
+              ? messages.search.currentReplacement
+              : messages.search.vaultReplacement
           }
         >
           <label>
-            {ja.search.replacement}
+            {messages.search.replacement}
             <input
               value={replacement}
               disabled={replacing}
@@ -358,22 +358,27 @@ export function VaultSearch({
               }}
             />
           </label>
-          <p>{ja.search.replacementHelp}</p>
+          <p>{messages.search.replacementHelp}</p>
           <button
             type="button"
             disabled={!query || replacing}
             onClick={() => void previewReplacements()}
           >
-            {ja.search.preview}
+            {messages.search.preview}
           </button>
-          {replacing ? <p role="status">{ja.app.operationProcessing}</p> : null}
+          {replacing ? (
+            <p role="status">{messages.app.operationProcessing}</p>
+          ) : null}
           {replacementBlockedReason ? (
             <p role="status">{replacementBlockedReason}</p>
           ) : null}
           {preview ? (
             <>
               <p>
-                {ja.search.candidateSummary(candidates.length, selected.size)}
+                {messages.search.candidateSummary(
+                  candidates.length,
+                  selected.size,
+                )}
               </p>
               <button
                 type="button"
@@ -384,14 +389,14 @@ export function VaultSearch({
                   )
                 }
               >
-                {ja.search.selectAll}
+                {messages.search.selectAll}
               </button>
               <button
                 type="button"
                 disabled={replacing}
                 onClick={() => setSelected(new Set())}
               >
-                {ja.search.clearSelection}
+                {messages.search.clearSelection}
               </button>
               <ol start={candidatePage * MAX_SEARCH_RESULTS + 1}>
                 {candidates
@@ -406,7 +411,7 @@ export function VaultSearch({
                         <label>
                           <input
                             type="checkbox"
-                            aria-label={ja.search.candidate(index + 1)}
+                            aria-label={messages.search.candidate(index + 1)}
                             checked={selected.has(index)}
                             disabled={replacing}
                             onChange={(event) => {
@@ -430,10 +435,10 @@ export function VaultSearch({
                           ) : null}
                           <code>
                             {candidate.before.slice(0, 120) ||
-                              ja.search.emptyText}{" "}
+                              messages.search.emptyText}{" "}
                             →{" "}
                             {candidate.after.slice(0, 120) ||
-                              ja.search.deletion}
+                              messages.search.deletion}
                           </code>
                         </label>
                       </li>
@@ -447,7 +452,7 @@ export function VaultSearch({
                     disabled={replacing || candidatePage === 0}
                     onClick={() => setCandidatePage((current) => current - 1)}
                   >
-                    {ja.search.previousCandidates}
+                    {messages.search.previousCandidates}
                   </button>
                   <button
                     type="button"
@@ -458,13 +463,13 @@ export function VaultSearch({
                     }
                     onClick={() => setCandidatePage((current) => current + 1)}
                   >
-                    {ja.search.nextCandidates}
+                    {messages.search.nextCandidates}
                   </button>
                 </>
               ) : null}
               {preview.files.length > 1 ? (
                 <label>
-                  {ja.search.comparisonFile}
+                  {messages.search.comparisonFile}
                   <select
                     value={previewFile}
                     onChange={(event) =>
@@ -483,8 +488,8 @@ export function VaultSearch({
                 <TextComparison
                   before={preview.files[previewFile]?.expected.content ?? ""}
                   current={previewContents[previewFile] ?? ""}
-                  label={ja.search.comparison}
-                  caption={ja.search.comparisonCaption}
+                  label={messages.search.comparison}
+                  caption={messages.search.comparisonCaption}
                 />
               ) : null}
               <button
@@ -494,21 +499,23 @@ export function VaultSearch({
                 }
                 onClick={() => void applyReplacements()}
               >
-                {ja.search.apply}
+                {messages.search.apply}
               </button>
             </>
           ) : null}
         </section>
       ) : null}
-      {loading ? <p role="status">{ja.search.loading}</p> : null}
+      {loading ? <p role="status">{messages.search.loading}</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {result?.scope === "local" ? (
-        <p role="status">{ja.search.localScope}</p>
+        <p role="status">{messages.search.localScope}</p>
       ) : null}
       {result && result.unavailablePaths.length > 0 ? (
-        <p>{ja.search.unavailableFiles(result.unavailablePaths.length)}</p>
+        <p>
+          {messages.search.unavailableFiles(result.unavailablePaths.length)}
+        </p>
       ) : null}
-      {result?.results.length === 0 ? <p>{ja.search.noMatches}</p> : null}
+      {result?.results.length === 0 ? <p>{messages.search.noMatches}</p> : null}
       <ol>
         {result?.results.map((match) => (
           <li key={match.path}>
@@ -521,8 +528,8 @@ export function VaultSearch({
               {match.local ? (
                 <span>
                   {match.local === "conflict"
-                    ? ja.search.localConflict
-                    : ja.search.unsyncedContent}
+                    ? messages.search.localConflict
+                    : messages.search.unsyncedContent}
                 </span>
               ) : null}
               <p>

@@ -1,5 +1,6 @@
 import type { ConflictRecord } from "../storage/database";
-import { ja } from "../ui/ja";
+import { locale } from "../ui/language";
+import { messages } from "../ui/messages";
 
 export type ConflictPanelProps = {
   conflict: ConflictRecord;
@@ -19,20 +20,22 @@ export function ConflictPanel({
   return (
     <section aria-labelledby="sync-conflict-title" className="conflict-panel">
       <header>
-        <h2 id="sync-conflict-title">{ja.sync.conflict(conflict.path)}</h2>
+        <h2 id="sync-conflict-title">
+          {messages.sync.conflict(conflict.path)}
+        </h2>
         <button onClick={onClose} type="button">
-          {ja.common.close}
+          {messages.common.close}
         </button>
       </header>
       <div>
         <section aria-labelledby="local-conflict-title">
-          <h3 id="local-conflict-title">{ja.sync.local}</h3>
+          <h3 id="local-conflict-title">{messages.sync.local}</h3>
           {conflict.upload || conflict.localBytes ? (
             <p>
-              {ja.sync.bytes(
+              {messages.sync.bytes(
                 (
                   conflict.localBytes ?? conflict.upload?.content
-                )?.byteLength.toLocaleString("ja-JP"),
+                )?.byteLength.toLocaleString(locale),
               )}
             </p>
           ) : (
@@ -40,13 +43,13 @@ export function ConflictPanel({
           )}
         </section>
         <section aria-labelledby="server-conflict-title">
-          <h3 id="server-conflict-title">{ja.sync.server}</h3>
+          <h3 id="server-conflict-title">{messages.sync.server}</h3>
           {conflict.serverDeleted ? (
-            <p>{ja.sync.serverDeleted}</p>
+            <p>{messages.sync.serverDeleted}</p>
           ) : conflict.serverBytes ? (
             <p>
-              {ja.sync.bytes(
-                conflict.serverBytes.byteLength.toLocaleString("ja-JP"),
+              {messages.sync.bytes(
+                conflict.serverBytes.byteLength.toLocaleString(locale),
               )}
             </p>
           ) : (
@@ -57,21 +60,21 @@ export function ConflictPanel({
       <div className="conflict-actions">
         <button onClick={() => onKeepLocal(conflict)} type="button">
           {conflict.upload || conflict.trash || conflict.localBytes
-            ? ja.sync.downloadLocal
+            ? messages.sync.downloadLocal
             : conflict.serverDeleted ||
                 conflict.createFile ||
                 conflict.serverBytes
-              ? ja.sync.downloadEdits
-              : ja.sync.keepLocal}
+              ? messages.sync.downloadEdits
+              : messages.sync.keepLocal}
         </button>
         {conflict.serverBytes && onDownloadServer ? (
           <button type="button" onClick={() => onDownloadServer(conflict)}>
-            {ja.sync.downloadServer}
+            {messages.sync.downloadServer}
           </button>
         ) : null}
         {!conflict.serverDeleted && (
           <button onClick={() => onUseServer(conflict)} type="button">
-            {ja.sync.useServer}
+            {messages.sync.useServer}
           </button>
         )}
       </div>

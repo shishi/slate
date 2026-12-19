@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { ja } from "../../ui/ja";
+import { locale } from "../../ui/language";
+import { messages } from "../../ui/messages";
 
 export const MAX_MERMAID_SOURCE_LENGTH = 50_000;
 export const MAX_MERMAID_SYNTAX_SEGMENTS = 500;
@@ -48,13 +49,13 @@ function countMermaidSyntaxSegments(source: string): number {
 
 function mermaidSourceError(source: string): string | null {
   if (source.length > MAX_MERMAID_SOURCE_LENGTH) {
-    return ja.preview.mermaidSourceLimit(
-      MAX_MERMAID_SOURCE_LENGTH.toLocaleString(),
+    return messages.preview.mermaidSourceLimit(
+      MAX_MERMAID_SOURCE_LENGTH.toLocaleString(locale),
     );
   }
   if (countMermaidSyntaxSegments(source) > MAX_MERMAID_SYNTAX_SEGMENTS) {
-    return ja.preview.mermaidSyntaxLimit(
-      MAX_MERMAID_SYNTAX_SEGMENTS.toLocaleString(),
+    return messages.preview.mermaidSyntaxLimit(
+      MAX_MERMAID_SYNTAX_SEGMENTS.toLocaleString(locale),
     );
   }
   const canonical = canonicalCss(source);
@@ -62,7 +63,7 @@ function mermaidSourceError(source: string): string | null {
     /@\{[^}]*?["']?img["']?\s*:/iu.test(canonical) ||
     cssLoadsExternalResource(canonical)
   ) {
-    return ja.preview.mermaidExternalResource;
+    return messages.preview.mermaidExternalResource;
   }
   return null;
 }
@@ -155,8 +156,10 @@ function queueRender(
 
 function safeErrorMessage(error: unknown): string {
   const message =
-    error instanceof Error ? error.message.trim() : ja.preview.renderError;
-  return (message || ja.preview.renderError).slice(0, 300);
+    error instanceof Error
+      ? error.message.trim()
+      : messages.preview.renderError;
+  return (message || messages.preview.renderError).slice(0, 300);
 }
 
 function MermaidSvg({ svg }: { svg: string }) {
@@ -176,7 +179,7 @@ function MermaidSvg({ svg }: { svg: string }) {
   }, [svg]);
   return (
     <div
-      aria-label={ja.preview.mermaidTitle}
+      aria-label={messages.preview.mermaidTitle}
       className="mermaid-svg-host"
       ref={host}
       role="img"
@@ -220,10 +223,10 @@ export function MermaidDiagram({ source }: { source: string }) {
   return (
     <figure className="mermaid-diagram">
       {state.status === "loading" ? (
-        <div role="status">{ja.preview.mermaidLoading}</div>
+        <div role="status">{messages.preview.mermaidLoading}</div>
       ) : state.status === "error" ? (
         <div className="mermaid-error" role="alert">
-          {ja.preview.mermaidFailed(state.message)}
+          {messages.preview.mermaidFailed(state.message)}
         </div>
       ) : (
         <MermaidSvg svg={state.svg} />

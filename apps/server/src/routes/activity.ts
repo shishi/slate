@@ -1,88 +1,201 @@
 import { createRoute, type OpenAPIHono } from "@hono/zod-openapi";
 import { html } from "hono/html";
 import { z } from "zod";
+import {
+  type Language,
+  pickRequestLanguage,
+} from "../../../../shared/language";
 import type { Ledger } from "../storage/ledger";
 
-const sourceNames = { web: "Web・HTTP API", mcp: "MCP", other: "その他・不明" };
+const sourceNames = {
+  web: { ja: "Web・HTTP API", en: "Web or HTTP API" },
+  mcp: { ja: "MCP", en: "MCP" },
+  other: { ja: "その他・不明", en: "Other or unknown" },
+};
 const kindNames = {
-  read: "閲覧・一覧取得",
-  search: "検索",
-  create: "作成",
-  save: "保存",
-  upload: "アップロード",
-  move: "移動・改名",
-  duplicate: "複製",
-  trash: "ごみ箱へ移動",
-  restore: "復元",
-  delete: "完全削除",
-  undo: "取り消し",
-  repair: "修復",
-  preview: "変更前の確認",
-  conflict: "競合の整理",
-  other: "その他",
+  read: { ja: "閲覧・一覧取得", en: "Read or list" },
+  search: { ja: "検索", en: "Search" },
+  create: { ja: "作成", en: "Create" },
+  save: { ja: "保存", en: "Save" },
+  upload: { ja: "アップロード", en: "Upload" },
+  move: { ja: "移動・改名", en: "Move or rename" },
+  duplicate: { ja: "複製", en: "Duplicate" },
+  trash: { ja: "ごみ箱へ移動", en: "Move to trash" },
+  restore: { ja: "復元", en: "Restore" },
+  delete: { ja: "完全削除", en: "Delete permanently" },
+  undo: { ja: "取り消し", en: "Undo" },
+  repair: { ja: "修復", en: "Repair" },
+  preview: { ja: "変更前の確認", en: "Preview" },
+  conflict: { ja: "競合の整理", en: "Conflict cleanup" },
+  other: { ja: "その他", en: "Other" },
 };
 const operationNames = {
   web: {
-    save: ["save", "保存"],
-    "save-batch": ["save", "一括保存"],
-    "create-file": ["create", "ファイル作成"],
-    "create-directory": ["create", "フォルダー作成"],
-    upload: ["upload", "アップロード"],
-    "upload-batch": ["upload", "一括アップロード"],
-    "upload-batch-file": ["upload", "一括アップロード"],
-    move: ["move", "移動・改名"],
-    "move-batch": ["move", "一括移動・改名"],
-    duplicate: ["duplicate", "複製"],
-    "duplicate-batch": ["duplicate", "一括複製"],
-    trash: ["trash", "ごみ箱へ移動"],
-    "trash-batch": ["trash", "ごみ箱へ一括移動"],
-    "restore-trash": ["restore", "ごみ箱から復元"],
-    "restore-revision": ["restore", "以前の版へ復元"],
-    "purge-trash": ["delete", "ごみ箱から完全削除"],
-    undo: ["undo", "操作の取り消し"],
-    "link-repair": ["repair", "リンクの修復"],
-    "timestamp-repair": ["repair", "日時情報の修復"],
+    save: ["save", { ja: "保存", en: "Save" }],
+    "save-batch": ["save", { ja: "一括保存", en: "Save several files" }],
+    "create-file": ["create", { ja: "ファイル作成", en: "Create file" }],
+    "create-directory": [
+      "create",
+      { ja: "フォルダー作成", en: "Create folder" },
+    ],
+    upload: ["upload", { ja: "アップロード", en: "Upload" }],
+    "upload-batch": [
+      "upload",
+      { ja: "一括アップロード", en: "Upload several files" },
+    ],
+    "upload-batch-file": [
+      "upload",
+      { ja: "一括アップロード", en: "Upload several files" },
+    ],
+    move: ["move", { ja: "移動・改名", en: "Move or rename" }],
+    "move-batch": [
+      "move",
+      { ja: "一括移動・改名", en: "Move or rename several items" },
+    ],
+    duplicate: ["duplicate", { ja: "複製", en: "Duplicate" }],
+    "duplicate-batch": [
+      "duplicate",
+      { ja: "一括複製", en: "Duplicate several items" },
+    ],
+    trash: ["trash", { ja: "ごみ箱へ移動", en: "Move to trash" }],
+    "trash-batch": [
+      "trash",
+      { ja: "ごみ箱へ一括移動", en: "Move several items to trash" },
+    ],
+    "restore-trash": [
+      "restore",
+      { ja: "ごみ箱から復元", en: "Restore from trash" },
+    ],
+    "restore-revision": [
+      "restore",
+      { ja: "以前の版へ復元", en: "Restore an earlier revision" },
+    ],
+    "purge-trash": [
+      "delete",
+      { ja: "ごみ箱から完全削除", en: "Delete permanently from trash" },
+    ],
+    undo: ["undo", { ja: "操作の取り消し", en: "Undo an operation" }],
+    "link-repair": ["repair", { ja: "リンクの修復", en: "Repair links" }],
+    "timestamp-repair": [
+      "repair",
+      { ja: "日時情報の修復", en: "Repair timestamps" },
+    ],
   },
   mcp: {
-    list_files: ["read", "ファイル一覧の取得"],
-    read_file: ["read", "ファイルの読み取り"],
-    read_display_text: ["read", "表示テキストの読み取り"],
-    get_html_dependencies: ["read", "HTML依存ファイルの取得"],
-    get_frontmatter: ["read", "文書属性の取得"],
-    get_links: ["read", "リンク情報の取得"],
-    list_revisions: ["read", "保存履歴一覧の取得"],
-    read_revision: ["read", "以前の版の読み取り"],
-    list_trash: ["read", "ごみ箱一覧の取得"],
-    list_conflicts: ["read", "競合一覧の取得"],
-    list_orphan_assets: ["read", "未参照アセット一覧の取得"],
-    "resources/read": ["read", "リソースの読み取り"],
-    search: ["search", "全文検索"],
-    find_link_repairs: ["search", "リンク修復候補の検索"],
-    create_file: ["create", "ファイル作成"],
-    create_directory: ["create", "フォルダー作成"],
-    save_text: ["save", "保存"],
-    confirm_save_batch: ["save", "一括保存の実行"],
-    create_upload_url: ["upload", "アップロードURLの発行"],
-    upload_file: ["upload", "アップロード"],
-    confirm_move: ["move", "移動・改名の実行"],
-    confirm_duplicate: ["duplicate", "複製の実行"],
-    confirm_trash: ["trash", "ごみ箱への移動を実行"],
-    confirm_restore_trash: ["restore", "ごみ箱からの復元を実行"],
-    confirm_restore_revision: ["restore", "以前の版への復元を実行"],
-    confirm_link_repair: ["repair", "リンク修復の実行"],
-    confirm_discard_conflicts: ["conflict", "競合記録の破棄"],
-    preview_save_batch: ["preview", "一括保存の事前確認"],
-    preview_duplicate: ["preview", "複製の事前確認"],
-    preview_move: ["preview", "移動・改名の事前確認"],
-    preview_trash: ["preview", "ごみ箱移動の事前確認"],
-    preview_restore_trash: ["preview", "ごみ箱からの復元の事前確認"],
-    preview_restore_revision: ["preview", "以前の版への復元の事前確認"],
-    preview_link_repair: ["preview", "リンク修復の事前確認"],
-    preview_discard_conflicts: ["preview", "競合記録破棄の事前確認"],
+    list_files: ["read", { ja: "ファイル一覧の取得", en: "List files" }],
+    read_file: ["read", { ja: "ファイルの読み取り", en: "Read file" }],
+    read_display_text: [
+      "read",
+      { ja: "表示テキストの読み取り", en: "Read displayed text" },
+    ],
+    get_html_dependencies: [
+      "read",
+      { ja: "HTML依存ファイルの取得", en: "Get HTML dependencies" },
+    ],
+    get_frontmatter: [
+      "read",
+      { ja: "文書属性の取得", en: "Get document properties" },
+    ],
+    get_links: ["read", { ja: "リンク情報の取得", en: "Get link information" }],
+    list_revisions: [
+      "read",
+      { ja: "保存履歴一覧の取得", en: "List saved revisions" },
+    ],
+    read_revision: [
+      "read",
+      { ja: "以前の版の読み取り", en: "Read an earlier revision" },
+    ],
+    list_trash: ["read", { ja: "ごみ箱一覧の取得", en: "List trash" }],
+    list_conflicts: ["read", { ja: "競合一覧の取得", en: "List conflicts" }],
+    list_orphan_assets: [
+      "read",
+      { ja: "未参照アセット一覧の取得", en: "List unreferenced assets" },
+    ],
+    "resources/read": [
+      "read",
+      { ja: "リソースの読み取り", en: "Read resource" },
+    ],
+    search: ["search", { ja: "全文検索", en: "Full-text search" }],
+    find_link_repairs: [
+      "search",
+      { ja: "リンク修復候補の検索", en: "Find link repair candidates" },
+    ],
+    create_file: ["create", { ja: "ファイル作成", en: "Create file" }],
+    create_directory: ["create", { ja: "フォルダー作成", en: "Create folder" }],
+    save_text: ["save", { ja: "保存", en: "Save" }],
+    confirm_save_batch: [
+      "save",
+      { ja: "一括保存の実行", en: "Save several files" },
+    ],
+    create_upload_url: [
+      "upload",
+      { ja: "アップロードURLの発行", en: "Issue an upload URL" },
+    ],
+    upload_file: ["upload", { ja: "アップロード", en: "Upload" }],
+    confirm_move: ["move", { ja: "移動・改名の実行", en: "Move or rename" }],
+    confirm_duplicate: ["duplicate", { ja: "複製の実行", en: "Duplicate" }],
+    confirm_trash: [
+      "trash",
+      { ja: "ごみ箱への移動を実行", en: "Move to trash" },
+    ],
+    confirm_restore_trash: [
+      "restore",
+      { ja: "ごみ箱からの復元を実行", en: "Restore from trash" },
+    ],
+    confirm_restore_revision: [
+      "restore",
+      { ja: "以前の版への復元を実行", en: "Restore an earlier revision" },
+    ],
+    confirm_link_repair: [
+      "repair",
+      { ja: "リンク修復の実行", en: "Repair links" },
+    ],
+    confirm_discard_conflicts: [
+      "conflict",
+      { ja: "競合記録の破棄", en: "Discard conflict records" },
+    ],
+    preview_save_batch: [
+      "preview",
+      { ja: "一括保存の事前確認", en: "Preview saving several files" },
+    ],
+    preview_duplicate: [
+      "preview",
+      { ja: "複製の事前確認", en: "Preview duplicating" },
+    ],
+    preview_move: [
+      "preview",
+      { ja: "移動・改名の事前確認", en: "Preview moving or renaming" },
+    ],
+    preview_trash: [
+      "preview",
+      { ja: "ごみ箱移動の事前確認", en: "Preview moving to trash" },
+    ],
+    preview_restore_trash: [
+      "preview",
+      { ja: "ごみ箱からの復元の事前確認", en: "Preview restoring from trash" },
+    ],
+    preview_restore_revision: [
+      "preview",
+      {
+        ja: "以前の版への復元の事前確認",
+        en: "Preview restoring an earlier revision",
+      },
+    ],
+    preview_link_repair: [
+      "preview",
+      { ja: "リンク修復の事前確認", en: "Preview repairing links" },
+    ],
+    preview_discard_conflicts: [
+      "preview",
+      {
+        ja: "競合記録破棄の事前確認",
+        en: "Preview discarding conflict records",
+      },
+    ],
   },
 } as const satisfies Record<
   "web" | "mcp",
-  Record<string, readonly [keyof typeof kindNames, string]>
+  Record<string, readonly [keyof typeof kindNames, Record<Language, string>]>
 >;
 const operations = new Map(
   Object.entries(operationNames).flatMap(([source, names]) =>
@@ -95,6 +208,69 @@ const operations = new Map(
     ),
   ),
 );
+
+const pageText = {
+  ja: {
+    unavailable: "操作記録を取得できません。",
+    invalidPage: "記録のページ指定が不正です。",
+    title: "アクティビティ",
+    counts: (matching: number, shown: number) =>
+      `対象 ${matching}件・このページ ${shown}件`,
+    back: "Slateへ戻る",
+    source: "実行元",
+    kind: "操作種別",
+    all: "すべて",
+    filter: "絞り込む",
+    clear: "解除",
+    pages: "記録のページ",
+    latest: "最新の記録を表示",
+    older: "古い記録",
+    scope:
+      "実行元は操作の経路、クライアントは利用したアプリなどの名前です。「変更前の確認」は実行前のプレビューです。本文は記録しません。",
+    noRecords: "記録はまだありません。",
+    noMatches: "条件に一致する記録はありません。",
+    emptyPage: "このページの記録はありません。",
+    records: "操作記録",
+    uncategorized: "未分類の操作",
+    succeeded: "成功",
+    failed: "失敗",
+    client: "クライアント：",
+    details: "記録の詳細",
+    code: "操作コード",
+    operationId: "操作ID",
+    revision: "生成リビジョン",
+  },
+  en: {
+    unavailable: "The operation records could not be retrieved.",
+    invalidPage: "The requested page of records is invalid.",
+    title: "Activity",
+    counts: (matching: number, shown: number) =>
+      `${matching} matching, ${shown} on this page`,
+    back: "Back to Slate",
+    source: "Source",
+    kind: "Operation type",
+    all: "All",
+    filter: "Filter",
+    clear: "Clear",
+    pages: "Pages of records",
+    latest: "Show latest records",
+    older: "Older records",
+    scope:
+      "The source is how the operation reached Slate. The client is the name of the app that was used. “Preview” is a check before the change runs. File content is not recorded.",
+    noRecords: "There are no records yet.",
+    noMatches: "No records match the filters.",
+    emptyPage: "There are no records on this page.",
+    records: "Operation records",
+    uncategorized: "Uncategorized operation",
+    succeeded: "Succeeded",
+    failed: "Failed",
+    client: "Client: ",
+    details: "Record details",
+    code: "Operation code",
+    operationId: "Operation ID",
+    revision: "Created revision",
+  },
+} as const;
 
 const activityRoute = createRoute({
   method: "get",
@@ -155,7 +331,15 @@ export function registerActivityRoutes(
       "Content-Security-Policy",
       "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'",
     );
-    if (!ledger) return context.text("操作記録を取得できません。", 503);
+    // The app passes its own language. A direct visit uses the browser's.
+    const requested = context.req.query("lang");
+    const language =
+      requested === "ja" || requested === "en"
+        ? requested
+        : pickRequestLanguage(context.req.header("Accept-Language"));
+    const text = pageText[language];
+    context.header("Vary", "Accept-Language", { append: true });
+    if (!ledger) return context.text(text.unavailable, 503);
     const query = z
       .object({
         beforeId: z.coerce.number().int().positive().optional(),
@@ -167,8 +351,7 @@ export function registerActivityRoutes(
           .refine((value) => value === "" || Object.hasOwn(kindNames, value)),
       })
       .safeParse(context.req.query());
-    if (!query.success)
-      return context.text("記録のページ指定が不正です。", 400);
+    if (!query.success) return context.text(text.invalidPage, 400);
     // Retention is capped at 10,000 records. Filter before applying the page cursor.
     const retained = ledger.listMcpAudit(10000);
     const filtered = retained
@@ -177,7 +360,10 @@ export function registerActivityRoutes(
         ...(operations.get(entry.tool) ?? {
           source: "other" as const,
           kind: "other" as const,
-          label: "未分類の操作",
+          label: {
+            ja: pageText.ja.uncategorized,
+            en: pageText.en.uncategorized,
+          },
         }),
       }))
       .filter(
@@ -195,29 +381,31 @@ export function registerActivityRoutes(
     const embedded = query.data.embedded === "1";
     const params = new URLSearchParams();
     if (embedded) params.set("embedded", "1");
+    if (requested === language) params.set("lang", language);
+    const clearUrl = `/activity${params.size ? `?${params}` : ""}`;
     if (query.data.source) params.set("source", query.data.source);
     if (query.data.kind) params.set("kind", query.data.kind);
     const latestUrl = `/activity${params.size ? `?${params}` : ""}`;
     params.set("beforeId", String(entries.at(-1)?.id));
     const olderUrl = `/activity?${params}`;
-    const clearUrl = embedded ? "/activity?embedded=1" : "/activity";
     return context.html(html`<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>アクティビティ — Slate</title>
+<html lang="${language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${text.title} — Slate</title>
 <style>
 :root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif}body{max-width:70rem;margin:0 auto;padding:1rem}header,nav{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}h1{font-size:1.4rem;margin:0}a{color:light-dark(#174ea6,#a8c7fa)}ol{list-style:none;padding:0}li{border:1px solid light-dark(#ccc,#555);border-radius:.5rem;padding:.75rem;margin:.75rem 0;overflow-wrap:anywhere}h2{font-size:1rem;margin:0 0 .25rem}.summary{display:flex;gap:.75rem;flex-wrap:wrap}time,.client,details{font-size:.875rem}details{margin-top:.5rem}dt{font-weight:600}dd{margin:0 0 .5rem}nav a{padding:.5rem 0}.scope{font-size:.875rem}
 .embedded{color-scheme:dark;color:#e1e0e6;background:#28282d;padding:.25rem}
-.filters{display:flex;gap:.75rem;align-items:end;flex-wrap:wrap;margin:.75rem 0}.filters label{display:grid;gap:.25rem;flex:1 1 10rem;min-width:0}.filters select,.filters button{font:inherit;padding:.4rem;max-width:100%}.filters button{cursor:pointer}.source{font-weight:600}.client{color:light-dark(#555,#b8b8c2)}
+.filters{display:flex;gap:.75rem;align-items:end;flex-wrap:wrap;margin:.75rem 0}.filters label{display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem;flex:1 1 10rem;min-width:0}.filters select,.filters button{font:inherit;padding:.4rem;max-width:100%}.filters button{cursor:pointer}.source{font-weight:600}.client{color:light-dark(#555,#b8b8c2)}
 </style></head><body class="${embedded ? "embedded" : ""}">
-<header>${embedded ? "" : html`<h1>アクティビティ</h1>`}<span>対象 ${filtered.length}件・このページ ${entries.length}件</span>${embedded ? "" : html`<a href="/">Slateへ戻る</a>`}</header>
+<header>${embedded ? "" : html`<h1>${text.title}</h1>`}<span>${text.counts(filtered.length, entries.length)}</span>${embedded ? "" : html`<a href="/">${text.back}</a>`}</header>
 <form class="filters" action="/activity" method="get">
 ${embedded ? html`<input type="hidden" name="embedded" value="1">` : ""}
-<label>実行元<select name="source"><option value="">すべて</option>${Object.entries(sourceNames).map(([value, label]) => html`<option value="${value}"${value === query.data.source ? html` selected` : ""}>${label}</option>`)}</select></label>
-<label>操作種別<select name="kind"><option value="">すべて</option>${Object.entries(kindNames).map(([value, label]) => html`<option value="${value}"${value === query.data.kind ? html` selected` : ""}>${label}</option>`)}</select></label>
-<button type="submit">絞り込む</button><a href="${clearUrl}">解除</a></form>
-<nav aria-label="記録のページ"><a href="${latestUrl}">最新の記録を表示</a>${records.length > 100 ? html`<a href="${olderUrl}">古い記録</a>` : ""}</nav>
-<p class="scope">実行元は操作の経路、クライアントは利用したアプリなどの名前です。「変更前の確認」は実行前のプレビューです。本文は記録しません。</p>
-${entries.length === 0 ? html`<p>${retained.length === 0 ? "記録はまだありません。" : filtered.length === 0 ? "条件に一致する記録はありません。" : "このページの記録はありません。"}</p>` : html`<ol aria-label="操作記録">${entries.map((entry) => html`<li data-record-id="${entry.id}"><h2>${entry.target}</h2><div class="summary"><span class="source">${sourceNames[entry.source]}</span><span>${entry.label}</span><span>${entry.success ? "成功" : "失敗"}</span><time datetime="${entry.occurredAt}">${new Date(entry.occurredAt).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })} JST</time></div><div class="client">クライアント：${entry.client}</div><details><summary>記録の詳細</summary><dl><dt>操作コード</dt><dd>${entry.tool}</dd><dt>操作ID</dt><dd>${entry.operationId ?? "—"}</dd><dt>生成リビジョン</dt><dd>${entry.revision ?? "—"}</dd></dl></details></li>`)}</ol>`}
+${requested === language ? html`<input type="hidden" name="lang" value="${language}">` : ""}
+<label>${text.source}<select name="source"><option value="">${text.all}</option>${Object.entries(sourceNames).map(([value, label]) => html`<option value="${value}"${value === query.data.source ? html` selected` : ""}>${label[language]}</option>`)}</select></label>
+<label>${text.kind}<select name="kind"><option value="">${text.all}</option>${Object.entries(kindNames).map(([value, label]) => html`<option value="${value}"${value === query.data.kind ? html` selected` : ""}>${label[language]}</option>`)}</select></label>
+<button type="submit">${text.filter}</button><a href="${clearUrl}">${text.clear}</a></form>
+<nav aria-label="${text.pages}"><a href="${latestUrl}">${text.latest}</a>${records.length > 100 ? html`<a href="${olderUrl}">${text.older}</a>` : ""}</nav>
+<p class="scope">${text.scope}</p>
+${entries.length === 0 ? html`<p>${retained.length === 0 ? text.noRecords : filtered.length === 0 ? text.noMatches : text.emptyPage}</p>` : html`<ol aria-label="${text.records}">${entries.map((entry) => html`<li data-record-id="${entry.id}"><h2>${entry.target}</h2><div class="summary"><span class="source">${sourceNames[entry.source][language]}</span><span>${entry.label[language]}</span><span>${entry.success ? text.succeeded : text.failed}</span><time datetime="${entry.occurredAt}">${new Date(entry.occurredAt).toLocaleString(language === "ja" ? "ja-JP" : "en-US", { timeZone: "Asia/Tokyo" })} JST</time></div><div class="client">${text.client}${entry.client}</div><details><summary>${text.details}</summary><dl><dt>${text.code}</dt><dd>${entry.tool}</dd><dt>${text.operationId}</dt><dd>${entry.operationId ?? "—"}</dd><dt>${text.revision}</dt><dd>${entry.revision ?? "—"}</dd></dl></details></li>`)}</ol>`}
 </body></html>`);
   });
   app.openapi(activityRoute, (context) => {

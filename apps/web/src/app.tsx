@@ -181,7 +181,7 @@ import type {
 } from "./sync/sync-provider";
 import { operationId } from "./ui/browser-crypto";
 import { Icon } from "./ui/icon";
-import { ja } from "./ui/ja";
+import { messages } from "./ui/messages";
 import { useTouchLongPress } from "./ui/use-touch-long-press";
 
 export type BrowserApi = {
@@ -435,17 +435,17 @@ type UndoableOperation =
       kind: "file";
       operationId: string;
       action:
-        | typeof ja.app.create
-        | typeof ja.explorer.duplicate
-        | typeof ja.app.copyBatch
-        | typeof ja.app.upload
-        | typeof ja.app.trashAction
-        | typeof ja.app.trashBatch
-        | typeof ja.app.replaceBatch
-        | typeof ja.app.convertBatch
-        | typeof ja.app.repairBatch
-        | typeof ja.app.restore
-        | typeof ja.app.fileOperation;
+        | typeof messages.app.create
+        | typeof messages.explorer.duplicate
+        | typeof messages.app.copyBatch
+        | typeof messages.app.upload
+        | typeof messages.app.trashAction
+        | typeof messages.app.trashBatch
+        | typeof messages.app.replaceBatch
+        | typeof messages.app.convertBatch
+        | typeof messages.app.repairBatch
+        | typeof messages.app.restore
+        | typeof messages.app.fileOperation;
       path: string;
       paths?: string[];
       queued?: boolean;
@@ -458,26 +458,26 @@ function fileUndoForResult(
   let action: Extract<UndoableOperation, { kind: "file" }>["action"];
   switch (result.kind) {
     case "duplicate":
-      action = ja.explorer.duplicate;
+      action = messages.explorer.duplicate;
       break;
     case "batch_duplicate":
-      action = ja.app.copyBatch;
+      action = messages.app.copyBatch;
       break;
     case "trash":
-      action = ja.app.trashAction;
+      action = messages.app.trashAction;
       break;
     case "batch_trash":
-      action = ja.app.trashBatch;
+      action = messages.app.trashBatch;
       break;
     case "create_file":
     case "create_directory":
-      action = ja.app.create;
+      action = messages.app.create;
       break;
     case "restore":
-      action = ja.app.restore;
+      action = messages.app.restore;
       break;
     case "batch_save":
-      action = ja.app.fileOperation;
+      action = messages.app.fileOperation;
       break;
     default:
       return null;
@@ -490,7 +490,7 @@ function fileUndoForResult(
     kind: "file",
     operationId: result.operationId,
     action,
-    path: paths?.join("、") ?? result.path,
+    path: paths ? messages.common.list(paths) : result.path,
     ...(paths ? { paths } : {}),
   };
 }
@@ -662,35 +662,35 @@ async function copyText(text: string): Promise<void> {
 function operationTitle(operation: FileTreeOperation): string {
   switch (operation.kind) {
     case "create_file":
-      return ja.explorer.createFile;
+      return messages.explorer.createFile;
     case "create_directory":
-      return ja.explorer.createDirectory;
+      return messages.explorer.createDirectory;
     case "upload":
-      return ja.explorer.upload;
+      return messages.explorer.upload;
     case "move":
-      return ja.explorer.renameMove;
+      return messages.explorer.renameMove;
     case "duplicate":
-      return ja.explorer.duplicate;
+      return messages.explorer.duplicate;
     case "cut":
-      return ja.explorer.cut;
+      return messages.explorer.cut;
     case "copy":
-      return ja.explorer.copy;
+      return messages.explorer.copy;
     case "paste":
-      return ja.explorer.paste;
+      return messages.explorer.paste;
     case "trash":
-      return ja.app.confirmTrash;
+      return messages.app.confirmTrash;
     case "copy_path":
-      return ja.explorer.copyPath;
+      return messages.explorer.copyPath;
     case "copy_internal_link":
-      return ja.explorer.copyLink;
+      return messages.explorer.copyLink;
     case "download":
-      return ja.common.download;
+      return messages.common.download;
     case "batch_move":
-      return ja.app.moveItems(operation.sourcePaths.length);
+      return messages.app.moveItems(operation.sourcePaths.length);
     case "batch_trash":
-      return ja.app.confirmTrashItems(operation.paths.length);
+      return messages.app.confirmTrashItems(operation.paths.length);
     case "batch_download":
-      return ja.app.downloadItems(operation.paths.length);
+      return messages.app.downloadItems(operation.paths.length);
   }
 }
 
@@ -776,10 +776,10 @@ function toOpenDocument(
       file.kind === "symlink"
         ? undefined
         : file.reason === "file_too_large"
-          ? ja.app.readOnlyLarge
+          ? messages.app.readOnlyLarge
           : viewerFor(file.mediaType)
             ? undefined
-            : ja.app.unsupportedEditing,
+            : messages.app.unsupportedEditing,
   };
 }
 
@@ -833,6 +833,7 @@ export function App({
             | "readRetainedUploadFiles"
             | "readConflictBytes"
             | "registerReloadCheck"
+            | "reloadPage"
             | "eraseLocalData"
             | "resolveConflict"
             | "restoreDeletedConflict"
@@ -1000,7 +1001,7 @@ export function App({
     !syncState?.failedOperations?.some(
       (operation) => operation.operationId === pendingCreation.operationId,
     )
-      ? ja.app.fileCreatedLocally(pendingCreation.path)
+      ? messages.app.fileCreatedLocally(pendingCreation.path)
       : null;
   const notice =
     noticeState.undo &&
@@ -1025,7 +1026,7 @@ export function App({
           publishUndo(pendingCreation.operationId, {
             ...pendingCreation,
             kind: "file",
-            action: ja.app.create,
+            action: messages.app.create,
           });
       },
       () => undefined,
@@ -1036,7 +1037,11 @@ export function App({
   }, [pendingCreation, syncState, isFileCreationConfirmed, publishUndo]);
   const autoCloseOperationNotice = useCallback(
     (details: HTMLDetailsElement | null) => {
-      if (!details || notice === ja.app.copying || notice === ja.app.moving)
+      if (
+        !details ||
+        notice === messages.app.copying ||
+        notice === messages.app.moving
+      )
         return;
       const timer = setTimeout(() => {
         details.open = false;
@@ -1052,7 +1057,7 @@ export function App({
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<
-    "persistence" | "erase" | undefined
+    "language" | "persistence" | "erase" | undefined
   >();
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -1237,7 +1242,9 @@ export function App({
   useEffect(
     () =>
       registerReloadCheck?.(() =>
-        attachmentBusyRef.current > 0 ? ja.sync.updateAttachmentBusy : null,
+        attachmentBusyRef.current > 0
+          ? messages.sync.updateAttachmentBusy
+          : null,
       ),
     [registerReloadCheck],
   );
@@ -1556,8 +1563,8 @@ export function App({
       recordScanFailure(error, "rescan");
       setScanError(
         error instanceof NetworkError
-          ? ja.app.scanUnconfirmed
-          : ja.app.scanFailed,
+          ? messages.app.scanUnconfirmed
+          : messages.app.scanFailed,
       );
     });
   }
@@ -1577,7 +1584,7 @@ export function App({
         setDocumentReferences(next);
       } catch {
         if (request !== referencesRequestRef.current) return;
-        setReferencesError(ja.app.loadReferencesFailed);
+        setReferencesError(messages.app.loadReferencesFailed);
       } finally {
         if (request === referencesRequestRef.current) {
           setReferencesLoading(false);
@@ -1646,7 +1653,7 @@ export function App({
         }
       })
       .catch(() => {
-        if (active) setError(ja.app.loadVaultFailed);
+        if (active) setError(messages.app.loadVaultFailed);
       })
       .finally(() => {
         if (active) setTreeLoading(false);
@@ -1679,7 +1686,7 @@ export function App({
       } catch (error) {
         if (active) {
           recordScanFailure(error, "status");
-          setScanError(ja.app.scanStatusFailed);
+          setScanError(messages.app.scanStatusFailed);
         }
       } finally {
         checking = false;
@@ -1709,7 +1716,7 @@ export function App({
       if (scanStatus !== "running") {
         void refreshScan().catch((error) => {
           recordScanFailure(error, "refresh");
-          setScanError(ja.app.refreshScanFailed);
+          setScanError(messages.app.refreshScanFailed);
         });
         return;
       }
@@ -1730,7 +1737,7 @@ export function App({
           .catch((error) => {
             if (!active) return;
             recordScanFailure(error, "refresh");
-            setScanError(ja.app.refreshScanFailed);
+            setScanError(messages.app.refreshScanFailed);
             schedule();
           });
       }, 1_000);
@@ -1957,15 +1964,15 @@ export function App({
         if (pendingMove) clearUndo(pendingMove.operationId);
         const refreshed = await refreshAuthoritativeWorkspace(true);
         setError((current) =>
-          current === ja.app.recoveryUnconfirmed ? null : current,
+          current === messages.app.recoveryUnconfirmed ? null : current,
         );
-        setNotice(ja.app.moveRecovered(result.path));
-        if (!refreshed) setError(ja.app.moveRecoveryRefreshFailed);
+        setNotice(messages.app.moveRecovered(result.path));
+        if (!refreshed) setError(messages.app.moveRecoveryRefreshFailed);
       } catch (error) {
         setError(
           error instanceof NetworkError
-            ? ja.app.recoveryUnconfirmed
-            : ja.app.moveRecoveryFailed,
+            ? messages.app.recoveryUnconfirmed
+            : messages.app.moveRecoveryFailed,
         );
       }
     })();
@@ -1982,7 +1989,7 @@ export function App({
           timer = setTimeout(() => resolve(false), 500);
         }),
       ]);
-      if (!completed) setError(ja.app.recoveryUnconfirmed);
+      if (!completed) setError(messages.app.recoveryUnconfirmed);
     } finally {
       clearTimeout(timer);
       fileMutationBusyRef.current--;
@@ -2057,15 +2064,15 @@ export function App({
     );
   }, [pendingMove, confirmedMove, ownsUndo, publishUndo, retireQueuedUndo]);
   useEffect(() => {
-    if (rejectedMove) setNotice(ja.app.moveRejected);
+    if (rejectedMove) setNotice(messages.app.moveRejected);
   }, [rejectedMove]);
   const rejectedCopy = sync?.state?.rejectedCopy;
   useEffect(() => {
     if (rejectedCopy)
       setNotice({
-        text: ja.app.copyRejected,
+        text: messages.app.copyRejected,
         operationId: rejectedCopy.operationId,
-        undoHint: ja.app.copyRejectedUndo,
+        undoHint: messages.app.copyRejectedUndo,
       });
   }, [rejectedCopy]);
   const confirmedTrash = sync?.state?.confirmedTrash;
@@ -2073,9 +2080,9 @@ export function App({
   useEffect(() => {
     if (rejectedTrash)
       setNotice({
-        text: ja.app.rejectedTrash(rejectedTrash.paths),
+        text: messages.app.rejectedTrash(rejectedTrash.paths),
         operationId: rejectedTrash.operationId,
-        undoHint: ja.app.rejectedTrashUndo,
+        undoHint: messages.app.rejectedTrashUndo,
       });
   }, [rejectedTrash]);
   const trashConflictIds = sync?.state?.conflicts
@@ -2090,7 +2097,7 @@ export function App({
         if (active) setTree(nextTree);
       },
       () => {
-        if (active) setError(ja.app.trashConflictRefreshFailed);
+        if (active) setError(messages.app.trashConflictRefreshFailed);
       },
     );
     return () => {
@@ -2101,20 +2108,22 @@ export function App({
     if (!confirmedTrash) return;
     if (confirmedTrash.alreadyRemoved) {
       publishUndo(confirmedTrash.operationId, null);
-      setNotice(ja.app.trashAlreadyRemoved);
+      setNotice(messages.app.trashAlreadyRemoved);
       return;
     }
     publishUndo(confirmedTrash.operationId, {
       kind: "file",
       operationId: confirmedTrash.operationId,
-      action: confirmedTrash.batch ? ja.app.trashBatch : ja.app.trashAction,
-      path: confirmedTrash.paths.join("、"),
+      action: confirmedTrash.batch
+        ? messages.app.trashBatch
+        : messages.app.trashAction,
+      path: messages.common.list(confirmedTrash.paths),
       paths: confirmedTrash.paths,
     });
     setNotice(
       confirmedTrash.batch
-        ? ja.app.trashedItems(confirmedTrash.paths.length)
-        : ja.app.trashed,
+        ? messages.app.trashedItems(confirmedTrash.paths.length)
+        : messages.app.trashed,
     );
   }, [confirmedTrash, publishUndo]);
   const previouslyPendingFiles = useRef<(string | undefined)[]>([]);
@@ -2128,8 +2137,10 @@ export function App({
       publishUndo(pendingTrash.operationId, {
         kind: "file",
         operationId: pendingTrash.operationId,
-        action: pendingTrash.batch ? ja.app.trashBatch : ja.app.trashAction,
-        path: pendingTrash.paths.join("、"),
+        action: pendingTrash.batch
+          ? messages.app.trashBatch
+          : messages.app.trashAction,
+        path: messages.common.list(pendingTrash.paths),
         paths: pendingTrash.paths,
         queued: true,
       });
@@ -2139,9 +2150,9 @@ export function App({
         operationId: pendingCopy.operationId,
         action:
           pendingCopy.copy === "single"
-            ? ja.explorer.duplicate
-            : ja.app.copyBatch,
-        path: pendingCopy.paths.join("、"),
+            ? messages.explorer.duplicate
+            : messages.app.copyBatch,
+        path: messages.common.list(pendingCopy.paths),
         paths: pendingCopy.paths,
         queued: true,
       });
@@ -2186,13 +2197,13 @@ export function App({
             operationId: confirmedUploadBatch.operationId,
             action:
               confirmedUploadBatch.copy === "single"
-                ? ja.explorer.duplicate
+                ? messages.explorer.duplicate
                 : confirmedUploadBatch.copy === "batch"
-                  ? ja.app.copyBatch
-                  : ja.app.upload,
+                  ? messages.app.copyBatch
+                  : messages.app.upload,
             path: confirmedUploadBatch.copy
-              ? confirmedUploadBatch.paths.join("、")
-              : ja.app.uploadTarget(
+              ? messages.common.list(confirmedUploadBatch.paths)
+              : messages.app.uploadTarget(
                   parentPath,
                   confirmedUploadBatch.paths.length,
                 ),
@@ -2201,8 +2212,11 @@ export function App({
     );
     setNotice(
       confirmedUploadBatch.copy
-        ? ja.app.copiedItems(confirmedUploadBatch.paths.length)
-        : ja.app.uploadedFiles(parentPath, confirmedUploadBatch.paths.length),
+        ? messages.app.copiedItems(confirmedUploadBatch.paths.length)
+        : messages.app.uploadedFiles(
+            parentPath,
+            confirmedUploadBatch.paths.length,
+          ),
     );
   }, [confirmedUploadBatch, publishUndo]);
   useEffect(() => {
@@ -2235,7 +2249,7 @@ export function App({
     if (autosaveEnabled && currentDocumentRef.current) {
       setExplicitSaveSession(currentDocumentRef.current.sessionId);
     }
-    void flushDocument().catch(() => setError(ja.workspace.saveError));
+    void flushDocument().catch(() => setError(messages.workspace.saveError));
   }, [autosaveEnabled, flushDocument]);
 
   const immediateDocumentSaveRef = useRef<string | null>(null);
@@ -2306,15 +2320,17 @@ export function App({
         Object.keys(recoveryBusy).length > 0 ||
         operationSubmittingRef.current
       )
-        return ja.app.ownershipOperationBusy;
+        return messages.app.ownershipOperationBusy;
       if (
         sync?.state?.conflicts.some(
           (conflict) => conflict.path === currentDocumentRef.current?.path,
         )
       )
-        return ja.app.ownershipConflict;
+        return messages.app.ownershipConflict;
       const result = await flushDocument();
-      return result.status === "synced" ? null : ja.workspace.handoffFailed;
+      return result.status === "synced"
+        ? null
+        : messages.workspace.handoffFailed;
     },
   };
   useLayoutEffect(() => {
@@ -2345,11 +2361,11 @@ export function App({
 
   const historyBlockedReason =
     document && !document.readOnly && !documentEditable
-      ? ja.app.noOwnership
+      ? messages.app.noOwnership
       : fileLoading || historyBusy
-        ? ja.app.operationBusy
+        ? messages.app.operationBusy
         : sync?.state?.status === "offline" || !navigator.onLine
-          ? ja.app.operationOffline
+          ? messages.app.operationOffline
           : (document && !document.readOnly && autosave.status !== "synced") ||
               (sync?.state?.pendingCount ?? 0) > 0 ||
               (sync?.state?.conflicts.length ?? 0) > 0 ||
@@ -2357,7 +2373,7 @@ export function App({
               sync?.draftStatus === "draft_error" ||
               sync?.draftStatus === "stale_path_error" ||
               sync?.draftStatus === "quota_error"
-            ? ja.app.operationPending
+            ? messages.app.operationPending
             : null;
   const historyStateRef = useRef({
     blockedReason: historyBlockedReason,
@@ -2436,20 +2452,20 @@ export function App({
           error.message === "history_refresh_failed"
         ) {
           setHistoryRefresh((value) => value + 1);
-          return ja.app.operationRefreshFailed;
+          return messages.app.operationRefreshFailed;
         }
         throw error;
       }
       setHistoryRefresh((value) => value + 1);
       if (result.warnings.includes("replica_refresh_pending"))
-        return ja.app.operationRefreshPending;
+        return messages.app.operationRefreshPending;
       let file: VaultFileResponse;
       try {
         file = await readServerFile(api, result.path);
         if (file.revision !== result.revision)
           throw new Error("history_current_revision_changed");
       } catch {
-        return ja.app.operationRefreshFailed;
+        return messages.app.operationRefreshFailed;
       }
       const next = toOpenDocument(result.path, file);
       const latest = currentDocumentRef.current;
@@ -2457,10 +2473,10 @@ export function App({
         generation !== documentGenerationRef.current ||
         latest?.sessionId !== current.sessionId
       )
-        return ja.app.operationEditsRetained;
+        return messages.app.operationEditsRetained;
       if (isSameDocumentIdentity(latest, documentIdentity(next))) return;
       if (!isSameDocumentIdentity(latest, identity))
-        return ja.app.operationEditsRetained;
+        return messages.app.operationEditsRetained;
       currentDocumentRef.current = next;
       effectiveSavePathRef.current = result.path;
       setDocument(next);
@@ -2473,9 +2489,9 @@ export function App({
 
   const applyTextBatch = async (
     action:
-      | typeof ja.app.replaceBatch
-      | typeof ja.app.repairBatch
-      | typeof ja.app.convertBatch,
+      | typeof messages.app.replaceBatch
+      | typeof messages.app.repairBatch
+      | typeof messages.app.convertBatch,
     mutate: () => Promise<OperationResult>,
   ): Promise<string | undefined> => {
     if (
@@ -2500,14 +2516,14 @@ export function App({
       });
       setHistoryRefresh((value) => value + 1);
       if (result.warnings.includes("replica_refresh_pending"))
-        return ja.app.operationRefreshPending;
+        return messages.app.operationRefreshPending;
       try {
         await refreshTree();
       } catch {
-        return ja.app.batchExplorerFailed(action);
+        return messages.app.batchExplorerFailed(action);
       }
       if (result.warnings.includes("invalid_frontmatter"))
-        setNotice(ja.app.batchInvalidYaml(action));
+        setNotice(messages.app.batchInvalidYaml(action));
       const updated = result.savedEntries?.find(
         (entry) => entry.path === current?.path,
       );
@@ -2519,14 +2535,14 @@ export function App({
           const next = toOpenDocument(current.path, file);
           const latest = currentDocumentRef.current;
           if (latest?.sessionId !== current.sessionId)
-            return ja.app.batchEditsRetained(action);
+            return messages.app.batchEditsRetained(action);
           if (isSameDocumentIdentity(latest, documentIdentity(next))) return;
           if (!isSameDocumentIdentity(latest, identity))
-            return ja.app.batchEditsRetained(action);
+            return messages.app.batchEditsRetained(action);
           currentDocumentRef.current = next;
           setDocument(next);
         } catch {
-          return ja.app.batchRefreshFailed(action);
+          return messages.app.batchRefreshFailed(action);
         }
       }
     } finally {
@@ -2537,7 +2553,7 @@ export function App({
   };
 
   const replaceVaultTexts = (items: BatchSaveTextRequest["items"]) =>
-    applyTextBatch(ja.app.replaceBatch, () => {
+    applyTextBatch(messages.app.replaceBatch, () => {
       if (!api.replaceTexts) throw new Error("replacement_unavailable");
       return api.replaceTexts({
         ...audit,
@@ -2553,25 +2569,25 @@ export function App({
     setReferencesError(null);
     if (!activeDocument.readOnly) {
       if (autosave.status === "error" || autosave.status === "conflict") {
-        setReferencesError(ja.app.referencesPending);
+        setReferencesError(messages.app.referencesPending);
         return;
       }
       let flushed: Awaited<ReturnType<typeof flushDocument>>;
       try {
         flushed = await flushDocument();
       } catch {
-        setReferencesError(ja.app.referencesSaveFailed);
+        setReferencesError(messages.app.referencesSaveFailed);
         return;
       }
       if (flushed.status !== "synced") {
-        setReferencesError(ja.app.referencesSaveFailed);
+        setReferencesError(messages.app.referencesSaveFailed);
         return;
       }
     }
     try {
       await refreshScan();
     } catch {
-      setReferencesError(ja.app.refreshReferencesFailed);
+      setReferencesError(messages.app.refreshReferencesFailed);
     }
   }, [autosave.status, flushDocument, refreshScan]);
 
@@ -2697,14 +2713,14 @@ export function App({
   const openFile = useCallback(
     async (path: string) => {
       if (deletedRecoveryBusy) {
-        setNotice(ja.app.switchPending);
+        setNotice(messages.app.switchPending);
         return false;
       }
       if (
         attachmentBusyRef.current > 0 &&
         path !== currentDocumentRef.current?.path
       ) {
-        setNotice(ja.app.switchAttachmentsBusy);
+        setNotice(messages.app.switchAttachmentsBusy);
         return false;
       }
       const request = selectionRequestRef.current + 1;
@@ -2721,7 +2737,7 @@ export function App({
       try {
         if (document) {
           if (autosave.status === "conflict" || autosave.status === "error") {
-            setNotice(ja.app.switchPending);
+            setNotice(messages.app.switchPending);
             return false;
           }
           await sync?.flushDrafts();
@@ -2733,7 +2749,7 @@ export function App({
             return false;
           }
           if (flushed.status === "error" || flushed.status === "conflict") {
-            setNotice(ja.app.switchPending);
+            setNotice(messages.app.switchPending);
             return false;
           }
         }
@@ -2755,7 +2771,7 @@ export function App({
           attachmentBusyRef.current > 0 &&
           path !== currentDocumentRef.current?.path
         ) {
-          setNotice(ja.app.switchAttachmentsBusy);
+          setNotice(messages.app.switchAttachmentsBusy);
           return false;
         }
         const nextDocument = toOpenDocument(path, file);
@@ -2775,7 +2791,7 @@ export function App({
           request === selectionRequestRef.current &&
           generation === documentGenerationRef.current
         ) {
-          setError(ja.app.readFileFailed);
+          setError(messages.app.readFileFailed);
         }
         return false;
       } finally {
@@ -2860,7 +2876,7 @@ export function App({
       .catch(() => {
         if (active) {
           setConflictServer(null);
-          setConflictError(ja.app.readServerFailed);
+          setConflictError(messages.app.readServerFailed);
         }
       })
       .finally(() => {
@@ -2879,7 +2895,7 @@ export function App({
       try {
         await api.retireDraft(selected.path, selected.draftId, file);
       } catch {
-        setConflictError(ja.app.conflictAgain);
+        setConflictError(messages.app.conflictAgain);
         return;
       }
       if (currentDocumentRef.current !== selected) return;
@@ -2940,9 +2956,9 @@ export function App({
         resolutionError.status === 409
       ) {
         setConflictReload((reload) => reload + 1);
-        setConflictError(ja.app.conflictAgain);
+        setConflictError(messages.app.conflictAgain);
       } else {
-        setConflictError(ja.app.saveLocalFailed);
+        setConflictError(messages.app.saveLocalFailed);
       }
     } finally {
       setConflictResolving(false);
@@ -2986,7 +3002,7 @@ export function App({
               queuedOperationId: resolved.queuedOperationId,
             };
       if (!adoptRefreshedDocument(selected, nextDocument)) {
-        setConflictError(ja.app.conflictAgain);
+        setConflictError(messages.app.conflictAgain);
         return;
       }
       autosave.resolveConflict({
@@ -2998,8 +3014,8 @@ export function App({
     } catch (error) {
       setConflictError(
         error instanceof Error && error.message === "conflict_selection_changed"
-          ? ja.app.conflictSelectionChanged
-          : ja.app.resolveFailed,
+          ? messages.app.conflictSelectionChanged
+          : messages.app.resolveFailed,
       );
     } finally {
       setConflictResolving(false);
@@ -3033,18 +3049,18 @@ export function App({
     const activeDocument = currentDocumentRef.current;
     if (activeDocument && !activeDocument.readOnly) {
       if (autosave.status === "error" || autosave.status === "conflict") {
-        setNotice(ja.app.orphanPending);
+        setNotice(messages.app.orphanPending);
         return null;
       }
       const flushed = await autosave.flush();
       if (flushed.status === "error" || flushed.status === "conflict") {
-        setNotice(ja.app.orphanSaveFailed);
+        setNotice(messages.app.orphanSaveFailed);
         return null;
       }
     }
     const refreshed = await refreshScan();
     if (!refreshed.orphanAnalysisComplete) {
-      setNotice(ja.app.orphanUnreadable);
+      setNotice(messages.app.orphanUnreadable);
       return null;
     }
     return refreshed.orphanAssets.some((asset) => asset.path === path);
@@ -3057,13 +3073,13 @@ export function App({
       const stillOrphan = await revalidateOrphanCandidate(path);
       if (stillOrphan === null) return;
       if (!stillOrphan) {
-        setNotice(ja.app.orphanReferenced);
+        setNotice(messages.app.orphanReferenced);
         return;
       }
       orphanTrashPathRef.current = path;
       showOperation({ kind: "trash", path }, trigger);
     } catch {
-      setScanError(ja.app.orphanScanFailed);
+      setScanError(messages.app.orphanScanFailed);
     } finally {
       setOrphanRefreshPath(null);
     }
@@ -3087,9 +3103,11 @@ export function App({
       setExplorerClipboard(nextOperation);
       setError(null);
       setNotice(
-        ja.app.clipboardReady(
+        messages.app.clipboardReady(
           nextOperation.sourcePaths,
-          nextOperation.kind === "cut" ? ja.app.cutDone : ja.app.copyDone,
+          nextOperation.kind === "cut"
+            ? messages.app.cutDone
+            : messages.app.copyDone,
         ),
       );
       return;
@@ -3109,16 +3127,16 @@ export function App({
           : internalLink(nextOperation.path);
       setError(null);
       void copyText(text)
-        .then(() => setNotice(ja.app.copiedText(text)))
-        .catch(() => setError(ja.app.clipboardFailed));
+        .then(() => setNotice(messages.app.copiedText(text)))
+        .catch(() => setError(messages.app.clipboardFailed));
       return;
     }
     if (nextOperation.kind === "download") {
       setError(null);
       setNotice(null);
       void downloadFile(nextOperation.path)
-        .then(() => setNotice(ja.app.downloadStarted(nextOperation.path)))
-        .catch(() => setError(ja.common.downloadFailed));
+        .then(() => setNotice(messages.app.downloadStarted(nextOperation.path)))
+        .catch(() => setError(messages.common.downloadFailed));
       return;
     }
     if (nextOperation.kind === "batch_download") {
@@ -3130,8 +3148,8 @@ export function App({
         if (sync?.withForegroundDownload)
           await sync.withForegroundDownload(download);
         else await download();
-        setNotice(ja.app.downloadsStarted(nextOperation.paths.length));
-      })().catch(() => setError(ja.common.downloadFailed));
+        setNotice(messages.app.downloadsStarted(nextOperation.paths.length));
+      })().catch(() => setError(messages.common.downloadFailed));
       return;
     }
     orphanTrashPathRef.current = null;
@@ -3187,28 +3205,28 @@ export function App({
     if (unconfirmed.status === "saved") {
       setError(null);
       closeOperation();
-      setNotice(ja.app.unconfirmedOperationCompleted);
+      setNotice(messages.app.unconfirmedOperationCompleted);
     } else if (singleEntryWasMissing(unconfirmed)) {
       setError(null);
       closeOperation();
       void refreshTree(true);
-      setNotice(ja.app.trashAlreadyRemoved);
+      setNotice(messages.app.trashAlreadyRemoved);
     } else if (unconfirmed.status === "partial") {
       const description =
         unconfirmed.kind === "trashEntries"
-          ? ja.app.batchTrashPartial
+          ? messages.app.batchTrashPartial
           : unconfirmed.kind === "duplicateEntries"
-            ? ja.app.batchCopyPartial
-            : ja.app.batchMovePartial;
+            ? messages.app.batchCopyPartial
+            : messages.app.batchMovePartial;
       void refreshAuthoritativeWorkspace().then((refreshed) => {
         closeOperation();
         setError(
           refreshed
-            ? ja.app.partialRefreshed(description)
-            : ja.app.partialRefreshFailed(description),
+            ? messages.app.partialRefreshed(description)
+            : messages.app.partialRefreshFailed(description),
         );
       });
-    } else setError(ja.app.operationFailed);
+    } else setError(messages.app.operationFailed);
   }, [serverRequests, closeOperation, unconfirmedTrash]);
 
   /** Closes what showed entries that just left the Vault, such as their tabs and orphan attachment hints. */
@@ -3251,7 +3269,7 @@ export function App({
     preview: MovePreviewResponse,
   ): Promise<boolean> {
     if (attachmentBusyRef.current > 0) {
-      setNotice(ja.app.moveAttachmentsBusy);
+      setNotice(messages.app.moveAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -3265,18 +3283,18 @@ export function App({
         : autosave.revision;
       if (affectsDocument && !document?.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(ja.app.movePending);
+          setNotice(messages.app.movePending);
           return false;
         }
         const flushed = await autosave.flush();
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice(ja.app.moveSaveFailed);
+          setNotice(messages.app.moveSaveFailed);
           return false;
         }
         savedRevision = flushed.revision;
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice(ja.app.moveAttachmentsBusy);
+        setNotice(messages.app.moveAttachmentsBusy);
         return false;
       }
       const selected = currentDocumentRef.current;
@@ -3297,7 +3315,7 @@ export function App({
         preview,
         queued: result.queued,
       });
-      if (result.queued) setNotice(ja.app.moveQueued);
+      if (result.queued) setNotice(messages.app.moveQueued);
       setWorkspace((current) =>
         moveWorkspacePaths(current, sourcePath, destinationPath),
       );
@@ -3321,7 +3339,7 @@ export function App({
         (file) => file.path === selectedPath,
       );
       if (result.warnings.includes("replica_refresh_pending")) {
-        setNotice(ja.app.operationRefreshPending);
+        setNotice(messages.app.operationRefreshPending);
         return true;
       }
       if (rewrittenActive && selectedPath) {
@@ -3330,7 +3348,7 @@ export function App({
           const refreshed = toOpenDocument(rewrittenActive.movedPath, file);
           if (selected) adoptRefreshedDocument(selected, refreshed);
         } catch {
-          setError(ja.app.moveRefreshFailed);
+          setError(messages.app.moveRefreshFailed);
         }
       }
       return true;
@@ -3343,9 +3361,9 @@ export function App({
     const undo = undoableOperation;
     if (!undo || undoBusy) return;
     const operationLabel =
-      undo.kind === "file" ? ja.app.fileOperation : ja.app.move;
+      undo.kind === "file" ? messages.app.fileOperation : messages.app.move;
     if (attachmentBusyRef.current > 0 || fileMutationBusyRef.current > 0) {
-      setNotice(ja.app.undoBusy(operationLabel));
+      setNotice(messages.app.undoBusy(operationLabel));
       return;
     }
 
@@ -3356,17 +3374,17 @@ export function App({
       const selected = currentDocumentRef.current;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(ja.app.undoPending(operationLabel));
+          setNotice(messages.app.undoPending(operationLabel));
           return;
         }
         const flushed = await autosave.flush();
         if (flushed.status !== "synced" && !undo.queued) {
-          setNotice(ja.app.undoSaveFailed(operationLabel));
+          setNotice(messages.app.undoSaveFailed(operationLabel));
           return;
         }
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice(ja.app.undoAttachmentsBusy(operationLabel));
+        setNotice(messages.app.undoAttachmentsBusy(operationLabel));
         return;
       }
 
@@ -3400,13 +3418,13 @@ export function App({
       const undone = await api.undoOperation(undoRequest, undoPaths);
       if (undone.warnings.includes("replica_refresh_pending")) {
         clearUndo(undo.operationId);
-        setNotice(ja.app.operationRefreshPending);
+        setNotice(messages.app.operationRefreshPending);
         return;
       }
 
       if (undo.kind === "file") {
         clearUndo(undo.operationId);
-        setNotice(ja.app.undoneFile);
+        setNotice(messages.app.undoneFile);
         try {
           const nextTree = await refreshTree(true);
           const existingFiles = nextTree.entries
@@ -3430,7 +3448,7 @@ export function App({
             clearRefreshedDocument(selected);
           }
         } catch {
-          setError(ja.app.undoFileRefreshFailed);
+          setError(messages.app.undoFileRefreshFailed);
         }
         return;
       }
@@ -3458,7 +3476,7 @@ export function App({
             const refreshed = toOpenDocument(restoredPath, file);
             adoptRefreshedDocument(selected, refreshed);
           } catch {
-            setError(ja.app.undoBatchMoveRefreshFailed);
+            setError(messages.app.undoBatchMoveRefreshFailed);
           }
         }
       } else {
@@ -3482,7 +3500,7 @@ export function App({
               const refreshed = toOpenDocument(rewrittenActive.path, file);
               adoptRefreshedDocument(selected, refreshed);
             } catch {
-              setError(ja.app.undoMoveRefreshFailed);
+              setError(messages.app.undoMoveRefreshFailed);
             }
           } else if (isPathAtOrBelow(selected.path, undo.destinationPath)) {
             setDocument((current) =>
@@ -3501,11 +3519,11 @@ export function App({
         }
       }
       clearUndo(undo.operationId);
-      setNotice(ja.app.undoneMove);
+      setNotice(messages.app.undoneMove);
       try {
         await refreshTree(true);
       } catch {
-        setError(ja.app.refreshExplorerFailed);
+        setError(messages.app.refreshExplorerFailed);
       }
     } catch (operationError) {
       const operationCode =
@@ -3517,29 +3535,29 @@ export function App({
       if (operationCode === "batch_undo_partial") {
         const partialOperation =
           undo.kind === "batch"
-            ? ja.app.moveBatch
+            ? messages.app.moveBatch
             : undo.kind === "single"
-              ? ja.app.move
-              : undo.action === ja.app.trashBatch
-                ? ja.app.trashBatch
-                : undo.action === ja.app.copyBatch
-                  ? ja.app.copyBatch
-                  : undo.action === ja.app.upload
-                    ? ja.app.upload
-                    : ja.app.fileOperation;
+              ? messages.app.move
+              : undo.action === messages.app.trashBatch
+                ? messages.app.trashBatch
+                : undo.action === messages.app.copyBatch
+                  ? messages.app.copyBatch
+                  : undo.action === messages.app.upload
+                    ? messages.app.upload
+                    : messages.app.fileOperation;
         const refreshed = await refreshAuthoritativeWorkspace();
         clearUndo(undo.operationId);
         setError(
           refreshed
-            ? ja.app.undoPartialRefreshed(partialOperation)
-            : ja.app.undoPartialRefreshFailed(partialOperation),
+            ? messages.app.undoPartialRefreshed(partialOperation)
+            : messages.app.undoPartialRefreshFailed(partialOperation),
         );
         return;
       }
       setError(
         operationError instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
-          : ja.app.undoFailed(operationLabel),
+          ? messages.app.operationUnconfirmed
+          : messages.app.undoFailed(operationLabel),
       );
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -3552,7 +3570,7 @@ export function App({
     destinationPath: string,
   ): Promise<MovePreviewResponse | null> {
     if (attachmentBusyRef.current > 0) {
-      setNotice(ja.app.moveAttachmentsBusy);
+      setNotice(messages.app.moveAttachmentsBusy);
       return null;
     }
     fileMutationBusyRef.current += 1;
@@ -3563,18 +3581,18 @@ export function App({
         : autosave.revision;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(ja.app.movePending);
+          setNotice(messages.app.movePending);
           return null;
         }
         const flushed = await autosave.flush();
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice(ja.app.moveSaveFailed);
+          setNotice(messages.app.moveSaveFailed);
           return null;
         }
         savedRevision = flushed.revision;
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice(ja.app.moveAttachmentsBusy);
+        setNotice(messages.app.moveAttachmentsBusy);
         return null;
       }
       return await api.previewMove({
@@ -3592,7 +3610,7 @@ export function App({
     moves: BatchMovePreviewRequest["moves"],
   ): Promise<BatchMovePreviewResponse | null> {
     if (attachmentBusyRef.current > 0) {
-      setNotice(ja.app.batchMoveAttachmentsBusy);
+      setNotice(messages.app.batchMoveAttachmentsBusy);
       return null;
     }
     fileMutationBusyRef.current += 1;
@@ -3603,18 +3621,18 @@ export function App({
         : autosave.revision;
       if (selected && !selected.readOnly) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(ja.app.batchMovePending);
+          setNotice(messages.app.batchMovePending);
           return null;
         }
         const flushed = await autosave.flush();
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice(ja.app.batchMoveSaveFailed);
+          setNotice(messages.app.batchMoveSaveFailed);
           return null;
         }
         savedRevision = flushed.revision;
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice(ja.app.batchMoveAttachmentsBusy);
+        setNotice(messages.app.batchMoveAttachmentsBusy);
         return null;
       }
       return await api.previewMoveEntries({
@@ -3637,7 +3655,7 @@ export function App({
     preview: BatchMovePreviewResponse,
   ): Promise<boolean> {
     if (attachmentBusyRef.current > 0) {
-      setNotice(ja.app.batchMoveAttachmentsBusy);
+      setNotice(messages.app.batchMoveAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -3657,7 +3675,7 @@ export function App({
         preview,
         queued: result.queued,
       });
-      if (result.queued) setNotice(ja.app.moveQueued);
+      if (result.queued) setNotice(messages.app.moveQueued);
       setWorkspace((current) =>
         moves.reduce(
           (next, { sourcePath, destinationPath }) =>
@@ -3679,7 +3697,7 @@ export function App({
               ? { ...current, path: finalPath }
               : current,
           );
-          setNotice(ja.app.operationRefreshPending);
+          setNotice(messages.app.operationRefreshPending);
           return true;
         }
         try {
@@ -3687,7 +3705,7 @@ export function App({
           const refreshed = toOpenDocument(finalPath, file);
           adoptRefreshedDocument(activeDocument, refreshed);
         } catch {
-          setError(ja.app.batchMoveRefreshFailed);
+          setError(messages.app.batchMoveRefreshFailed);
         }
       }
       return true;
@@ -3706,7 +3724,7 @@ export function App({
   ): Promise<boolean> {
     const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
-      setNotice(ja.app.copyAttachmentsBusy);
+      setNotice(messages.app.copyAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -3717,17 +3735,17 @@ export function App({
       );
       if (affectsDocument) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(ja.app.copyPending);
+          setNotice(messages.app.copyPending);
           return false;
         }
         const flushed = await autosave.flush();
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice(ja.app.copySaveFailed);
+          setNotice(messages.app.copySaveFailed);
           return false;
         }
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice(ja.app.copyAttachmentsBusy);
+        setNotice(messages.app.copyAttachmentsBusy);
         return false;
       }
       const result = await trackFileAction(
@@ -3738,12 +3756,12 @@ export function App({
           authoredAt,
         }),
       );
-      if (result.queued) setNotice(ja.app.copyQueued);
+      if (result.queued) setNotice(messages.app.copyQueued);
       else
         publishUndo(result.operationId, {
           kind: "file",
           operationId: result.operationId,
-          action: ja.explorer.duplicate,
+          action: messages.explorer.duplicate,
           path: result.path,
         });
       return true;
@@ -3761,7 +3779,7 @@ export function App({
   ): Promise<boolean> {
     const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
-      setNotice(ja.app.batchCopyAttachmentsBusy);
+      setNotice(messages.app.batchCopyAttachmentsBusy);
       return false;
     }
     fileMutationBusyRef.current += 1;
@@ -3775,17 +3793,17 @@ export function App({
       );
       if (affectsDocument) {
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(ja.app.batchCopyPending);
+          setNotice(messages.app.batchCopyPending);
           return false;
         }
         const flushed = await autosave.flush();
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice(ja.app.batchCopySaveFailed);
+          setNotice(messages.app.batchCopySaveFailed);
           return false;
         }
       }
       if (attachmentBusyRef.current > 0) {
-        setNotice(ja.app.batchCopyAttachmentsBusy);
+        setNotice(messages.app.batchCopyAttachmentsBusy);
         return false;
       }
       const result = await trackFileAction(
@@ -3795,13 +3813,13 @@ export function App({
           authoredAt,
         }),
       );
-      if (result.queued) setNotice(ja.app.copyQueued);
+      if (result.queued) setNotice(messages.app.copyQueued);
       else
         publishUndo(result.operationId, {
           kind: "file",
           operationId: result.operationId,
-          action: ja.app.copyBatch,
-          path: ja.explorer.selectedItems(items.length),
+          action: messages.app.copyBatch,
+          path: messages.explorer.selectedItems(items.length),
           paths: items.map((item) => item.destinationPath),
         });
       return true;
@@ -3818,7 +3836,7 @@ export function App({
       entry: tree.entries.find((entry) => entry.path === sourcePath),
     }));
     if (sources.some(({ entry }) => !entry)) {
-      setError(ja.app.copySourceMissing);
+      setError(messages.app.copySourceMissing);
       return;
     }
     if (
@@ -3829,7 +3847,7 @@ export function App({
             parentPath.startsWith(`${entry.path}/`)),
       )
     ) {
-      setError(ja.app.pasteIntoSelf);
+      setError(messages.app.pasteIntoSelf);
       return;
     }
 
@@ -3854,7 +3872,7 @@ export function App({
           )
         : candidateItems;
     if (items.length === 0) {
-      setNotice(ja.app.pasteSamePath);
+      setNotice(messages.app.pasteSamePath);
       return;
     }
     if (
@@ -3867,7 +3885,7 @@ export function App({
         ),
       )
     ) {
-      setError(ja.app.pasteOccupied);
+      setError(messages.app.pasteOccupied);
       return;
     }
 
@@ -3879,7 +3897,9 @@ export function App({
     }
     try {
       let completed: boolean;
-      setNotice(clipboard.kind === "copy" ? ja.app.copying : ja.app.moving);
+      setNotice(
+        clipboard.kind === "copy" ? messages.app.copying : messages.app.moving,
+      );
       if (clipboard.kind === "copy") {
         completed =
           items.length === 1
@@ -3947,17 +3967,19 @@ export function App({
       }
       setNotice(
         clipboard.kind === "copy" && !navigator.onLine
-          ? ja.app.copyQueued
-          : ja.app.pasted(
+          ? messages.app.copyQueued
+          : messages.app.pasted(
               clipboard.sourcePaths,
               parentPath,
-              clipboard.kind === "copy" ? ja.explorer.copy : ja.app.move,
+              clipboard.kind === "copy"
+                ? messages.explorer.copy
+                : messages.app.move,
             ),
       );
       try {
         await refreshTree(true);
       } catch {
-        setError(ja.app.refreshExplorerFailed);
+        setError(messages.app.refreshExplorerFailed);
       }
     } catch (operationError) {
       if (clipboard.kind === "copy") {
@@ -3987,12 +4009,12 @@ export function App({
         }
         const partialDescription =
           operationCode === "batch_move_partial"
-            ? ja.app.batchMovePartial
-            : ja.app.batchCopyPartial;
+            ? messages.app.batchMovePartial
+            : messages.app.batchCopyPartial;
         setError(
           refreshed
-            ? ja.app.partialRefreshed(partialDescription)
-            : ja.app.partialRefreshFailed(partialDescription),
+            ? messages.app.partialRefreshed(partialDescription)
+            : messages.app.partialRefreshFailed(partialDescription),
         );
         return;
       }
@@ -4007,12 +4029,12 @@ export function App({
           (operationError.message === "offline_copy_unavailable" ||
             operationError.message === "offline_file_unavailable" ||
             operationError.message === "offline_parent_unavailable")
-          ? ja.app.copyUnavailable
-          : ja.app.pasteFailed,
+          ? messages.app.copyUnavailable
+          : messages.app.pasteFailed,
       );
     } finally {
       setNotice((current) =>
-        current === ja.app.copying || current === ja.app.moving
+        current === messages.app.copying || current === messages.app.moving
           ? null
           : current,
       );
@@ -4020,7 +4042,7 @@ export function App({
   }
 
   async function submitDirectMove(sourcePath: string, destinationPath: string) {
-    setNotice(ja.app.moving);
+    setNotice(messages.app.moving);
     try {
       const preview = await prepareMovePreview(sourcePath, destinationPath);
       if (!preview) return;
@@ -4042,8 +4064,8 @@ export function App({
       if (moved) {
         setNotice(
           preview.confirmationId.startsWith("offline-move:")
-            ? ja.app.moveQueued
-            : ja.app.moved(sourcePath, destinationPath),
+            ? messages.app.moveQueued
+            : messages.app.moved(sourcePath, destinationPath),
         );
         await refreshTree();
       }
@@ -4065,26 +4087,28 @@ export function App({
         setMovePreview(null);
         setError(
           operationCode === "confirmation_expired"
-            ? ja.app.moveExpired
-            : ja.app.moveChanged,
+            ? messages.app.moveExpired
+            : messages.app.moveChanged,
         );
         return;
       }
       setError(
         operationError instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
+          ? messages.app.operationUnconfirmed
           : operationMessage === "move_blocked_by_unsynced_work"
-            ? ja.app.moveLocalPending
+            ? messages.app.moveLocalPending
             : operationMessage === "offline_move_unavailable"
-              ? ja.app.moveUnavailable
+              ? messages.app.moveUnavailable
               : operationMessage === "batch_move_partial"
-                ? ja.app.batchMovePartialRefreshed
+                ? messages.app.batchMovePartialRefreshed
                 : operationMessage === "batch_trash_partial"
-                  ? ja.app.batchTrashPartialRefreshed
-                  : ja.app.operationFailed,
+                  ? messages.app.batchTrashPartialRefreshed
+                  : messages.app.operationFailed,
       );
     } finally {
-      setNotice((current) => (current === ja.app.moving ? null : current));
+      setNotice((current) =>
+        current === messages.app.moving ? null : current,
+      );
     }
   }
 
@@ -4158,7 +4182,7 @@ export function App({
                 : {
                     kind: "file",
                     operationId: result.operationId,
-                    action: ja.app.create,
+                    action: messages.app.create,
                     path: result.path,
                   },
             );
@@ -4172,13 +4196,13 @@ export function App({
             }),
           );
           if (result.queued) {
-            setNotice(ja.app.directoryCreatedOffline);
+            setNotice(messages.app.directoryCreatedOffline);
             publishUndo(result.operationId, null);
           } else
             publishUndo(result.operationId, {
               kind: "file",
               operationId: result.operationId,
-              action: ja.app.create,
+              action: messages.app.create,
               path: result.path,
             });
           break;
@@ -4212,8 +4236,8 @@ export function App({
             }
             setNotice(
               preview.confirmationId.startsWith("offline-move:")
-                ? ja.app.moveQueued
-                : ja.app.moved(operation.sourcePath, operationPath),
+                ? messages.app.moveQueued
+                : messages.app.moved(operation.sourcePath, operationPath),
             );
           }
           break;
@@ -4248,7 +4272,7 @@ export function App({
               ),
             );
             if (normalizedDestinations.size !== destinations.length) {
-              setError(ja.app.batchMoveNamesCollide);
+              setError(messages.app.batchMoveNamesCollide);
               return;
             }
             const occupiedPaths = new Set(
@@ -4264,12 +4288,14 @@ export function App({
             );
             if (occupiedDestination) {
               setError(
-                ja.app.destinationOccupied(occupiedDestination.destinationPath),
+                messages.app.destinationOccupied(
+                  occupiedDestination.destinationPath,
+                ),
               );
               return;
             }
             if (destinations.length === 0) {
-              setNotice(ja.app.alreadyMoved);
+              setNotice(messages.app.alreadyMoved);
               break;
             }
             const previewMatches =
@@ -4288,15 +4314,15 @@ export function App({
               return;
             }
             if (attachmentBusyRef.current > 0) {
-              setNotice(ja.app.batchMoveAttachmentsBusy);
+              setNotice(messages.app.batchMoveAttachmentsBusy);
               return;
             }
             if (!(await performBatchMove(destinations, requestAudit, preview)))
               return;
             setNotice(
               preview.confirmationId.startsWith("offline-move:")
-                ? ja.app.moveQueued
-                : ja.app.movedItems(destinations.length, operationPath),
+                ? messages.app.moveQueued
+                : messages.app.movedItems(destinations.length, operationPath),
             );
             if (
               explorerClipboard?.kind === "cut" &&
@@ -4317,19 +4343,19 @@ export function App({
                 );
                 if (stillOrphan === null) return;
                 if (!stillOrphan) {
-                  setNotice(ja.app.orphanReferenced);
+                  setNotice(messages.app.orphanReferenced);
                   closeOperation();
                   return;
                 }
               } catch {
-                setScanError(ja.app.orphanScanFailed);
+                setScanError(messages.app.orphanScanFailed);
                 return;
               } finally {
                 setOrphanRefreshPath(null);
               }
             }
             if (attachmentBusyRef.current > 0) {
-              setNotice(ja.app.trashAttachmentsBusy);
+              setNotice(messages.app.trashAttachmentsBusy);
               return;
             }
             fileMutationBusyRef.current += 1;
@@ -4346,7 +4372,7 @@ export function App({
                   autosave.status === "error" ||
                   autosave.status === "conflict"
                 ) {
-                  setNotice(ja.app.trashPending);
+                  setNotice(messages.app.trashPending);
                   return;
                 }
                 const flushed = await autosave.flush();
@@ -4354,13 +4380,13 @@ export function App({
                   flushed.status === "error" ||
                   flushed.status === "conflict"
                 ) {
-                  setNotice(ja.app.trashSaveFailed);
+                  setNotice(messages.app.trashSaveFailed);
                   return;
                 }
                 savedRevision = flushed.revision;
               }
               if (attachmentBusyRef.current > 0) {
-                setNotice(ja.app.trashAttachmentsBusy);
+                setNotice(messages.app.trashAttachmentsBusy);
                 return;
               }
               const result = await trackFileAction(
@@ -4374,11 +4400,11 @@ export function App({
               publishUndo(result.operationId, {
                 kind: "file",
                 operationId: result.operationId,
-                action: ja.app.trashAction,
+                action: messages.app.trashAction,
                 path: result.path,
                 queued: result.queued,
               });
-              if (result.queued) setNotice(ja.app.trashQueued);
+              if (result.queued) setNotice(messages.app.trashQueued);
               forgetTrashedPaths([operation.path]);
             } finally {
               fileMutationBusyRef.current -= 1;
@@ -4388,7 +4414,7 @@ export function App({
         case "batch_trash":
           {
             if (attachmentBusyRef.current > 0) {
-              setNotice(ja.app.batchTrashAttachmentsBusy);
+              setNotice(messages.app.batchTrashAttachmentsBusy);
               return;
             }
             fileMutationBusyRef.current += 1;
@@ -4408,7 +4434,7 @@ export function App({
                   autosave.status === "error" ||
                   autosave.status === "conflict"
                 ) {
-                  setNotice(ja.app.batchTrashPending);
+                  setNotice(messages.app.batchTrashPending);
                   return;
                 }
                 const flushed = await autosave.flush();
@@ -4416,13 +4442,13 @@ export function App({
                   flushed.status === "error" ||
                   flushed.status === "conflict"
                 ) {
-                  setNotice(ja.app.batchTrashSaveFailed);
+                  setNotice(messages.app.batchTrashSaveFailed);
                   return;
                 }
                 savedRevision = flushed.revision;
               }
               if (attachmentBusyRef.current > 0) {
-                setNotice(ja.app.batchTrashAttachmentsBusy);
+                setNotice(messages.app.batchTrashAttachmentsBusy);
                 return;
               }
               const result = await trackFileAction(
@@ -4438,16 +4464,16 @@ export function App({
               publishUndo(result.operationId, {
                 kind: "file",
                 operationId: result.operationId,
-                action: ja.app.trashBatch,
-                path: operation.paths.join("、"),
+                action: messages.app.trashBatch,
+                path: messages.common.list(operation.paths),
                 paths: operation.paths,
                 queued: result.queued,
               });
               forgetTrashedPaths(operation.paths);
               setNotice(
                 result.queued
-                  ? ja.app.trashItemsQueued(operation.paths.length)
-                  : ja.app.trashedItems(operation.paths.length),
+                  ? messages.app.trashItemsQueued(operation.paths.length)
+                  : messages.app.trashedItems(operation.paths.length),
               );
             } finally {
               fileMutationBusyRef.current -= 1;
@@ -4507,8 +4533,8 @@ export function App({
               );
         setError(
           operationMessage === "destination_exists"
-            ? ja.app.occupiedPathSuggestion(suggestion)
-            : ja.app.invalidPathSuggestion(suggestion),
+            ? messages.app.occupiedPathSuggestion(suggestion)
+            : messages.app.invalidPathSuggestion(suggestion),
         );
         return;
       }
@@ -4522,8 +4548,8 @@ export function App({
         setBatchMovePreview(null);
         setError(
           operationCode === "confirmation_expired"
-            ? ja.app.moveExpired
-            : ja.app.moveChanged,
+            ? messages.app.moveExpired
+            : messages.app.moveChanged,
         );
         return;
       }
@@ -4534,7 +4560,7 @@ export function App({
           forgetTrashedPaths([operation.path]);
         closeOperation();
         await refreshTree(true);
-        setNotice(ja.app.trashAlreadyRemoved);
+        setNotice(messages.app.trashAlreadyRemoved);
         return;
       }
       if (
@@ -4545,12 +4571,12 @@ export function App({
         closeOperation();
         const partialDescription =
           operationMessage === "batch_move_partial"
-            ? ja.app.batchMovePartial
-            : ja.app.batchTrashPartial;
+            ? messages.app.batchMovePartial
+            : messages.app.batchTrashPartial;
         setError(
           refreshed
-            ? ja.app.partialRefreshed(partialDescription)
-            : ja.app.partialRefreshFailed(partialDescription),
+            ? messages.app.partialRefreshed(partialDescription)
+            : messages.app.partialRefreshFailed(partialDescription),
         );
         return;
       }
@@ -4561,21 +4587,21 @@ export function App({
       }
       setError(
         operationError instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
+          ? messages.app.operationUnconfirmed
           : operationMessage === "move_blocked_by_unsynced_work"
-            ? ja.app.moveLocalPending
+            ? messages.app.moveLocalPending
             : operationMessage === "offline_move_unavailable"
-              ? ja.app.moveUnavailable
+              ? messages.app.moveUnavailable
               : operationMessage === "trash_blocked_by_unsynced_work"
-                ? ja.app.trashUnsynced
+                ? messages.app.trashUnsynced
                 : operationMessage === "offline_trash_unavailable"
-                  ? ja.app.trashRequiresCache
+                  ? messages.app.trashRequiresCache
                   : operation.kind === "duplicate" &&
                       (operationMessage === "offline_copy_unavailable" ||
                         operationMessage === "offline_file_unavailable" ||
                         operationMessage === "offline_parent_unavailable")
-                    ? ja.app.copyUnavailable
-                    : ja.app.operationFailed,
+                    ? messages.app.copyUnavailable
+                    : messages.app.operationFailed,
       );
     } finally {
       operationSubmittingRef.current = false;
@@ -4604,7 +4630,7 @@ export function App({
           ? layoutState.markdownViewMode
           : initialDocumentViewMode(nextDocument.path),
     );
-    setNotice(ja.app.recovered(recovered.path));
+    setNotice(messages.app.recovered(recovered.path));
   };
 
   const recoverStaleMutation = async (
@@ -4619,11 +4645,11 @@ export function App({
       mode === "reapply" &&
       destinationPath.trim() !== currentDocumentRef.current?.path
     ) {
-      setRecoveryError(ja.app.recoveryOpen);
+      setRecoveryError(messages.app.recoveryOpen);
       return;
     }
     if (currentDocumentRef.current && !canEditDocumentRef.current()) {
-      setRecoveryError(ja.app.recoveryOwnership);
+      setRecoveryError(messages.app.recoveryOwnership);
       return;
     }
     const recoveryIdentity = staleRecoveryIdentity(claimId, kind);
@@ -4651,7 +4677,7 @@ export function App({
         return;
       }
       if ("content" in recovered) adoptRecoveredDocument(recovered);
-      else setNotice(ja.app.recovered(recovered.path));
+      else setNotice(messages.app.recovered(recovered.path));
       await refreshTree(true);
     } catch (error) {
       if (
@@ -4660,8 +4686,8 @@ export function App({
       ) {
         setRecoveryError(
           error instanceof PendingMutationError
-            ? ja.app.recoveryUnconfirmed
-            : ja.app.recoveryFailed,
+            ? messages.app.recoveryUnconfirmed
+            : messages.app.recoveryFailed,
         );
       }
     } finally {
@@ -4728,10 +4754,10 @@ export function App({
         )
           setConflictError(
             error instanceof NetworkError
-              ? ja.app.recoveryUnconfirmed
+              ? messages.app.recoveryUnconfirmed
               : error instanceof Error && error.message === "destination_exists"
-                ? ja.app.deletedRecoveryOccupied
-                : ja.app.deletedRecoveryFailed,
+                ? messages.app.deletedRecoveryOccupied
+                : messages.app.deletedRecoveryFailed,
           );
       }
     })();
@@ -4753,7 +4779,7 @@ export function App({
         generation === documentGenerationRef.current &&
         isSameDocumentIdentity(currentDocumentRef.current, identity)
       )
-        setConflictError(ja.app.recoveryUnconfirmed);
+        setConflictError(messages.app.recoveryUnconfirmed);
     } finally {
       clearTimeout(timer);
       fileMutationBusyRef.current -= 1;
@@ -4771,7 +4797,7 @@ export function App({
       fileMutationBusyRef.current > 0
     )
       return;
-    if (!globalThis.confirm(ja.app.recoveryDiscardConfirm)) return;
+    if (!globalThis.confirm(messages.app.recoveryDiscardConfirm)) return;
     fileMutationBusyRef.current += 1;
     setDeletedRecoveryBusy(true);
     setConflictError(null);
@@ -4789,7 +4815,7 @@ export function App({
         setDocument(null);
         setWorkspace(nextWorkspace);
         setPendingWorkspaceOpenPath(nextWorkspace.activePath);
-        setNotice(ja.app.deletedEditsDiscarded);
+        setNotice(messages.app.deletedEditsDiscarded);
       }
       await refreshTree();
     } catch {
@@ -4797,7 +4823,7 @@ export function App({
         generation === documentGenerationRef.current &&
         isSameDocumentIdentity(currentDocumentRef.current, identity)
       )
-        setConflictError(ja.app.deletedDiscardFailed);
+        setConflictError(messages.app.deletedDiscardFailed);
     } finally {
       fileMutationBusyRef.current -= 1;
       setDeletedRecoveryBusy(false);
@@ -4809,7 +4835,7 @@ export function App({
     kind: "draft" | "pending",
   ) => {
     if (!sync?.discardStaleMutation) return;
-    if (!globalThis.confirm(ja.app.recoveryDiscardConfirm)) {
+    if (!globalThis.confirm(messages.app.recoveryDiscardConfirm)) {
       return;
     }
     const recoveryIdentity = staleRecoveryIdentity(claimId, kind);
@@ -4820,9 +4846,9 @@ export function App({
     setRecoveryError(null);
     try {
       await sync.discardStaleMutation(claimId, kind);
-      setNotice(ja.app.recoveryDiscarded);
+      setNotice(messages.app.recoveryDiscarded);
     } catch {
-      setRecoveryError(ja.app.recoveryDiscardFailed);
+      setRecoveryError(messages.app.recoveryDiscardFailed);
     } finally {
       setRecoveryBusy((current) => {
         if (!current[recoveryIdentity]) return current;
@@ -4990,15 +5016,15 @@ export function App({
       setNotice(null);
       const upload = api.uploadFiles;
       if (!upload) {
-        setError(ja.app.uploadUnavailable);
+        setError(messages.app.uploadUnavailable);
         return;
       }
       if (fileMutationBusyRef.current > 0) {
-        setNotice(ja.app.uploadBusy);
+        setNotice(messages.app.uploadBusy);
         return;
       }
       attachmentBusyRef.current += 1;
-      setNotice(ja.app.uploading);
+      setNotice(messages.app.uploading);
       try {
         const portableFiles = files.map((file) => {
           const name = safeAttachmentName(file.name);
@@ -5029,22 +5055,22 @@ export function App({
           if (operationCode === "batch_upload_partial") {
             try {
               await refreshTree();
-              setError(ja.app.uploadPartialRefreshed);
+              setError(messages.app.uploadPartialRefreshed);
             } catch {
-              setError(ja.app.uploadPartialRefreshFailed);
+              setError(messages.app.uploadPartialRefreshFailed);
             }
             return;
           }
-          setError(ja.app.uploadFailed);
+          setError(messages.app.uploadFailed);
           return;
         }
         try {
           await refreshTree(true);
         } catch {
-          setError(ja.app.refreshExplorerFailed);
+          setError(messages.app.refreshExplorerFailed);
         }
         if (result.queued) {
-          setNotice(ja.app.uploadsQueued(portableFiles.length));
+          setNotice(messages.app.uploadsQueued(portableFiles.length));
           return;
         }
         publishUndo(
@@ -5054,15 +5080,20 @@ export function App({
             : {
                 kind: "file",
                 operationId: result.operationId,
-                action: ja.app.upload,
-                path: ja.app.uploadTarget(parentPath, portableFiles.length),
+                action: messages.app.upload,
+                path: messages.app.uploadTarget(
+                  parentPath,
+                  portableFiles.length,
+                ),
                 paths: result.uploadedEntries?.map((entry) => entry.path),
               },
         );
-        setNotice(ja.app.uploadedFiles(parentPath, portableFiles.length));
+        setNotice(messages.app.uploadedFiles(parentPath, portableFiles.length));
       } finally {
         attachmentBusyRef.current -= 1;
-        setNotice((current) => (current === ja.app.uploading ? null : current));
+        setNotice((current) =>
+          current === messages.app.uploading ? null : current,
+        );
       }
     },
     [api.uploadFiles, refreshTree, trackFileAction, publishUndo],
@@ -5108,7 +5139,7 @@ export function App({
         throw new Error("attachment_unavailable");
       }
       attachmentBusyRef.current += 1;
-      setNotice(ja.app.uploading);
+      setNotice(messages.app.uploading);
       let holdsBusy = true;
       const releaseBusy = () => {
         if (holdsBusy) {
@@ -5164,7 +5195,7 @@ export function App({
         if (started.some(({ result }) => result?.canonicalPending)) {
           releaseBusy();
           shared?.onPending();
-          setNotice(ja.app.attachmentsPending);
+          setNotice(messages.app.attachmentsPending);
         }
         const completed = await Promise.all(
           started.map(async ({ file, result }) => {
@@ -5194,10 +5225,10 @@ export function App({
           await refreshTree(true);
         } catch {
           refreshFailed = true;
-          setError(ja.app.refreshExplorerFailed);
+          setError(messages.app.refreshExplorerFailed);
         }
         if (failed > 0) {
-          setError(ja.app.attachmentsFailed(failed));
+          setError(messages.app.attachmentsFailed(failed));
         } else if (!refreshFailed) {
           setError(null);
         }
@@ -5207,10 +5238,10 @@ export function App({
           latest.sessionId !== current.sessionId ||
           !canEditDocumentRef.current()
         ) {
-          setNotice(ja.app.attachmentsReady);
+          setNotice(messages.app.attachmentsReady);
           throw new Error("attachment_document_changed");
         }
-        setNotice(ja.app.attached(uploaded.length));
+        setNotice(messages.app.attached(uploaded.length));
         const attachmentLanguage = sourceLanguageForPath(latest.path);
         return attachmentMarkup(
           latest.path,
@@ -5221,7 +5252,9 @@ export function App({
         );
       } finally {
         releaseBusy();
-        setNotice((current) => (current === ja.app.uploading ? null : current));
+        setNotice((current) =>
+          current === messages.app.uploading ? null : current,
+        );
       }
     },
     [api, ensureAssetDirectory, refreshTree],
@@ -5234,7 +5267,7 @@ export function App({
         deletedRecoveryBusy ||
         attachmentBusyRef.current > 0
       ) {
-        setNotice(ja.app.closePending);
+        setNotice(messages.app.closePending);
         return;
       }
       const removeTabs = (current: typeof workspace) =>
@@ -5259,7 +5292,7 @@ export function App({
           return;
         }
         if (autosave.status === "error" || autosave.status === "conflict") {
-          setNotice(ja.app.closePending);
+          setNotice(messages.app.closePending);
           return;
         }
         const request = selectionRequestRef.current;
@@ -5268,7 +5301,7 @@ export function App({
           await sync?.flushDrafts();
           flushed = await autosave.flush();
         } catch {
-          setNotice(ja.app.closeSaveFailed);
+          setNotice(messages.app.closeSaveFailed);
           return;
         }
         if (
@@ -5277,7 +5310,7 @@ export function App({
         )
           return;
         if (flushed.status === "error" || flushed.status === "conflict") {
-          setNotice(ja.app.closeSaveFailed);
+          setNotice(messages.app.closeSaveFailed);
           return;
         }
         if (
@@ -5303,7 +5336,7 @@ export function App({
       if (
         workspaceRef.current.tabs.some((tab) => tab.path === path && tab.pinned)
       ) {
-        setNotice(ja.app.unpinBeforeClose);
+        setNotice(messages.app.unpinBeforeClose);
         return;
       }
       await closeOpenTabs([path]);
@@ -5316,33 +5349,33 @@ export function App({
     const groups = [
       {
         id: "close-tab",
-        label: ja.common.close,
+        label: messages.common.close,
         searchText: "close tab file",
         matches: (candidate: string, _index: number) => candidate === path,
       },
       {
         id: "close-other-tabs",
-        label: ja.app.closeOtherTabs,
+        label: messages.app.closeOtherTabs,
         searchText: "close other tabs",
         matches: (candidate: string, _index: number) => candidate !== path,
       },
       {
         id: "close-right-tabs",
-        label: ja.app.closeRightTabs,
+        label: messages.app.closeRightTabs,
         searchText: "close right tabs",
         matches: (_candidate: string, candidateIndex: number) =>
           candidateIndex > index,
       },
       {
         id: "close-left-tabs",
-        label: ja.app.closeLeftTabs,
+        label: messages.app.closeLeftTabs,
         searchText: "close left tabs",
         matches: (_candidate: string, candidateIndex: number) =>
           candidateIndex < index,
       },
       {
         id: "close-all-tabs",
-        label: ja.app.closeAllTabs,
+        label: messages.app.closeAllTabs,
         searchText: "close all tabs",
         matches: (_candidate: string, _index: number) => true,
       },
@@ -5366,7 +5399,7 @@ export function App({
       }),
       {
         id: "toggle-pin",
-        label: tab?.pinned ? ja.app.unpin : ja.app.pin,
+        label: tab?.pinned ? messages.app.unpin : messages.app.pin,
         detail: path,
         searchText: tab?.pinned ? "unpin tab" : "pin tab",
         disabled: !tab || closingTabs || fileLoading,
@@ -5380,11 +5413,11 @@ export function App({
     ...command,
     label:
       command.id === "close-tab"
-        ? ja.app.closeTab
+        ? messages.app.closeTab
         : command.id === "toggle-pin"
           ? activeWorkspaceTab?.pinned
-            ? ja.app.unpinTab
-            : ja.app.pinTab
+            ? messages.app.unpinTab
+            : messages.app.pinTab
           : command.label,
     detail: command.id === "close-tab" ? "Alt+Shift+W" : command.detail,
   }));
@@ -5509,7 +5542,7 @@ export function App({
         }
       }
     } catch {
-      setManualSyncError(ja.sync.failed);
+      setManualSyncError(messages.sync.failed);
     } finally {
       setManualSyncBusy(false);
     }
@@ -5611,59 +5644,59 @@ export function App({
   const commandItems: SwitcherItem[] = [
     {
       id: "shortcut-help",
-      label: ja.shortcuts.title,
+      label: messages.shortcuts.title,
       detail: "?",
       searchText: "keyboard shortcuts help",
     },
     {
       id: "quick-open",
-      label: ja.app.quickOpen,
+      label: messages.app.quickOpen,
       detail: "Alt+Shift+O",
       searchText: "quick open file switcher",
     },
     {
       id: "vault-search",
-      label: ja.search.title,
+      label: messages.search.title,
       detail: "Alt+Shift+F",
       searchText: "full text search vault",
       disabled: !api.search,
     },
     {
       id: "new-note",
-      label: ja.app.newNote,
+      label: messages.app.newNote,
       detail: "Alt+Shift+N",
       searchText: "new note create file",
     },
     {
       id: "save",
-      label: ja.app.saveFile,
+      label: messages.app.saveFile,
       detail: "Ctrl/Cmd+S",
       searchText: "save file write",
       disabled: !document || document.readOnly,
     },
     {
       id: "delete-current",
-      label: ja.app.deleteFile,
+      label: messages.app.deleteFile,
       detail: document?.path,
       searchText: "delete file trash remove",
       disabled: !document || fileLoading,
     },
     {
       id: "toggle-preview",
-      label: ja.app.togglePreview,
+      label: messages.app.togglePreview,
       detail: "Alt+Shift+E",
       searchText: "toggle preview edit source safe",
       disabled: !safePreviewAvailable,
     },
     {
       id: "split-view",
-      label: ja.app.splitView,
+      label: messages.app.splitView,
       searchText: "split view source preview",
       disabled: !safePreviewAvailable || compactViewport,
     },
     {
       id: "save-status",
-      label: ja.app.saveStatus,
+      label: messages.app.saveStatus,
       searchText: "save status 保存 状態 同期 下書き",
       disabled: !document,
     },
@@ -5672,88 +5705,95 @@ export function App({
       id: "toggle-explorer",
       label: compactViewport
         ? explorerOpen
-          ? ja.settings.collapseExplorer
-          : ja.app.openExplorer
+          ? messages.settings.collapseExplorer
+          : messages.app.openExplorer
         : layoutState.explorerCollapsed
-          ? ja.app.expandExplorer
-          : ja.settings.collapseExplorer,
+          ? messages.app.expandExplorer
+          : messages.settings.collapseExplorer,
       searchText: `${layoutState.explorerCollapsed ? "expand" : "collapse"} explorer files panel sidebar`,
     },
     {
       id: "toggle-toc",
       label: compactViewport
         ? tocOpen
-          ? ja.app.closeRightPane
-          : ja.app.openRightPane
+          ? messages.app.closeRightPane
+          : messages.app.openRightPane
         : layoutState.tocCollapsed
-          ? ja.app.expandRightPane
-          : ja.settings.collapseRightPane,
+          ? messages.app.expandRightPane
+          : messages.settings.collapseRightPane,
       searchText: `${layoutState.tocCollapsed ? "expand" : "collapse"} right pane panel toc outline properties assets sidebar`,
     },
     {
       id: "open-settings",
-      label: ja.commands.openSettings,
+      label: messages.commands.openSettings,
       searchText: "settings preferences font フォント 書体 設定",
     },
     {
+      id: "open-language",
+      label: messages.commands.openLanguage,
+      searchText: "language locale japanese english 表示言語 日本語 英語",
+    },
+    {
       id: "open-activity",
-      label: ja.commands.openActivity,
+      label: messages.commands.openActivity,
       searchText: "activity audit アクティビティ 監査",
     },
     {
       id: "synchronize",
-      label: vaultSyncBusy ? ja.commands.syncStatus : ja.sync.synchronize,
+      label: vaultSyncBusy
+        ? messages.commands.syncStatus
+        : messages.sync.synchronize,
       searchText: "sync synchronize 同期",
       disabled: !sync,
     },
     {
       id: "open-trash",
-      label: ja.app.openTrash,
+      label: messages.app.openTrash,
       searchText: "trash restore purge ごみ箱 復元 完全削除",
     },
     {
       id: "show-files",
-      label: ja.app.showFiles,
+      label: messages.app.showFiles,
       searchText: "files explorer ファイル一覧",
     },
     {
       id: "pane:diagnostics",
-      label: ja.commands.diagnostics,
+      label: messages.commands.diagnostics,
       searchText: "diagnostics status 診断 状態",
     },
     {
       id: "pane:toc",
-      label: ja.commands.showToc,
+      label: messages.commands.showToc,
       searchText: "outline toc 目次",
     },
     {
       id: "pane:orphan-assets",
-      label: ja.commands.showOrphans,
+      label: messages.commands.showOrphans,
       searchText: "orphan assets 未参照 添付 再解析",
     },
     {
       id: "pane:history",
-      label: ja.commands.showHistory,
+      label: messages.commands.showHistory,
       searchText: "history revision restore undo 履歴 復元 保存取り消し",
       disabled: !document,
     },
     {
       id: "pane:properties",
-      label: ja.commands.showProperties,
+      label: messages.commands.showProperties,
       searchText: "properties frontmatter timestamps 属性 日時補完 型変換",
       disabled:
         documentLanguage !== "markdown" || !document || document.readOnly,
     },
     {
       id: "pane:links",
-      label: ja.commands.showLinks,
+      label: messages.commands.showLinks,
       searchText:
         "links backlinks broken 外向き バックリンク リンク切れ 再解析",
       disabled: !document,
     },
     {
       id: "run-html",
-      label: ja.commands.runHtml,
+      label: messages.commands.runHtml,
       searchText: "html run execute 実行",
       disabled:
         documentLanguage !== "html" ||
@@ -5763,41 +5803,41 @@ export function App({
     },
     {
       id: "toggle-scroll-sync",
-      label: ja.commands.scrollSync,
+      label: messages.commands.scrollSync,
       searchText: "scroll sync スクロール連動",
       disabled: documentLanguage !== "markdown",
     },
     {
       id: "toggle-line-wrapping",
-      label: ja.commands.lineWrapping,
+      label: messages.commands.lineWrapping,
       searchText: "line wrap wrapping 折り返し",
     },
     {
       id: "toggle-line-numbers",
-      label: ja.commands.lineNumbers,
+      label: messages.commands.lineNumbers,
       searchText: "line numbers 行番号",
     },
     {
       id: "undo-file-operation",
-      label: ja.app.undoFile,
+      label: messages.app.undoFile,
       searchText: "undo file operation ファイル操作 移動 取り消し",
       disabled: !undoableOperation || undoBusy,
     },
     {
       id: "repair-links",
-      label: ja.commands.repairLinks,
+      label: messages.commands.repairLinks,
       searchText: "repair broken links リンク修復",
       disabled:
         !api.findLinkRepairs || !api.previewLinkRepair || !api.repairLinks,
     },
     {
       id: "storage-persistence",
-      label: ja.commands.persistence,
+      label: messages.commands.persistence,
       searchText: "storage persistence 保存の保護 永続化",
     },
     {
       id: "storage-erase",
-      label: ja.commands.eraseLocal,
+      label: messages.commands.eraseLocal,
       searchText: "clear erase local storage 端末内データ 消去",
       disabled: !sync?.eraseLocalData,
     },
@@ -5805,7 +5845,7 @@ export function App({
       ? [
           {
             id: "download-current",
-            label: ja.commands.downloadDocument,
+            label: messages.commands.downloadDocument,
             detail: document.path,
             searchText: "download current file 現在 ダウンロード",
           },
@@ -5815,7 +5855,7 @@ export function App({
       ? [
           {
             id: "resolve-conflict",
-            label: ja.commands.conflict,
+            label: messages.commands.conflict,
             searchText: "conflict resolve 競合 解決",
           },
         ]
@@ -5825,7 +5865,7 @@ export function App({
       ? [
           {
             id: "show-recoveries",
-            label: ja.commands.recovery,
+            label: messages.commands.recovery,
             searchText: "recovery drafts restore 復旧 再適用",
           },
         ]
@@ -5834,18 +5874,18 @@ export function App({
     ...(explorerView === "files"
       ? fileCommands.map((command) => ({
           ...command,
-          label: ja.commands.files(command.label),
+          label: messages.commands.files(command.label),
         }))
       : []),
     ...(!documentViewer
       ? editorCommands.map((command) => ({
           ...command,
-          label: ja.commands.editor(command.label),
+          label: messages.commands.editor(command.label),
         }))
       : []),
     ...viewerCommands.map((command) => ({
       ...command,
-      label: ja.commands.viewer(command.label),
+      label: messages.commands.viewer(command.label),
     })),
   ];
   const runCommand = (item: SwitcherItem) => {
@@ -5878,6 +5918,7 @@ export function App({
     }
     switch (item.id) {
       case "open-settings":
+      case "open-language":
       case "storage-persistence":
       case "storage-erase":
         closeSwitcher(false);
@@ -5886,7 +5927,9 @@ export function App({
             ? "persistence"
             : item.id === "storage-erase"
               ? "erase"
-              : undefined,
+              : item.id === "open-language"
+                ? "language"
+                : undefined,
         );
         setSettingsOpen(true);
         return;
@@ -6131,17 +6174,17 @@ export function App({
       publishUndo(result.operationId, {
         kind: "file",
         operationId: result.operationId,
-        action: ja.app.restore,
+        action: messages.app.restore,
         path,
       });
       if (result.warnings.includes("replica_refresh_pending")) {
-        setNotice(ja.app.operationRefreshPending);
+        setNotice(messages.app.operationRefreshPending);
         return;
       }
       void refreshTree(true)
         .then((nextTree) => {
           setExplorerView("files");
-          setNotice(ja.app.restored(path));
+          setNotice(messages.app.restored(path));
           if (
             nextTree.entries.some(
               (entry) => entry.path === path && entry.type !== "directory",
@@ -6150,7 +6193,7 @@ export function App({
             void openFile(path);
           }
         })
-        .catch(() => setError(ja.app.restoreRefreshFailed));
+        .catch(() => setError(messages.app.restoreRefreshFailed));
     },
     [openFile, refreshTree, publishUndo],
   );
@@ -6174,7 +6217,7 @@ export function App({
             (operationSubmitting ||
             undoBusy ||
             Object.keys(recoveryBusy).length > 0
-              ? ja.app.operationBusy
+              ? messages.app.operationBusy
               : null)
           }
           onPreviewTimestampRepair={
@@ -6206,7 +6249,7 @@ export function App({
                 content: document.value,
               },
             );
-            setNotice(warning ?? ja.properties.repaired);
+            setNotice(warning ?? messages.properties.repaired);
             return warning;
           }}
           source={document.value}
@@ -6242,7 +6285,7 @@ export function App({
       }
       onBlur={() => void flushDocument()}
       onAttachFiles={api.uploadFile ? uploadAttachments : undefined}
-      onAttachmentError={() => setError(ja.app.attachmentFailed)}
+      onAttachmentError={() => setError(messages.app.attachmentFailed)}
       onChange={(value, saveImmediately, authoredAt, frontmatterSource) => {
         if (saveImmediately)
           immediateDocumentSaveRef.current =
@@ -6314,21 +6357,21 @@ export function App({
         ? batchMovePreview
         : null;
   const vaultSyncStatus = vaultSyncBusy
-    ? ja.sync.syncing
+    ? messages.sync.syncing
     : sync?.state?.status === "partial"
-      ? ja.sync.partial
+      ? messages.sync.partial
       : sync?.state?.status === "quota_error"
-        ? ja.app.capacityError
+        ? messages.app.capacityError
         : sync?.state?.status === "save_error"
-          ? ja.workspace.saveError
+          ? messages.workspace.saveError
           : sync?.state?.status === "conflict"
-            ? ja.workspace.conflict
+            ? messages.workspace.conflict
             : manualSyncError || sync?.state?.status === "error"
-              ? ja.sync.failed
+              ? messages.sync.failed
               : sync?.state && sync.state.pendingCount > 0
-                ? ja.app.localPending
+                ? messages.app.localPending
                 : sync?.state?.status === "offline"
-                  ? ja.app.offline
+                  ? messages.app.offline
                   : null;
 
   return (
@@ -6339,11 +6382,11 @@ export function App({
           <span className="sr-only">Slate</span>
         </h1>
         <div className="app-header-actions">
-          <nav aria-label={ja.app.mobilePanels}>
+          <nav aria-label={messages.app.mobilePanels}>
             <button
               className="icon-button"
-              aria-label={ja.app.openExplorer}
-              title={ja.app.openExplorer}
+              aria-label={messages.app.openExplorer}
+              title={messages.app.openExplorer}
               aria-expanded={explorerOpen}
               onClick={() => {
                 if (explorerOpen) setExplorerOpen(false);
@@ -6358,9 +6401,11 @@ export function App({
               aria-controls="right-pane-panel"
               aria-expanded={tocOpen}
               aria-label={
-                tocOpen ? ja.app.closeRightPane : ja.app.openRightPane
+                tocOpen
+                  ? messages.app.closeRightPane
+                  : messages.app.openRightPane
               }
-              title={ja.app.openRightPane}
+              title={messages.app.openRightPane}
               onClick={() => {
                 if (tocOpen) setTocOpen(false);
                 else showRightPane(rightPaneView);
@@ -6372,8 +6417,8 @@ export function App({
           </nav>
           <button
             className="icon-button"
-            aria-label={ja.app.newNote}
-            title={`${ja.app.newNote} (Alt+Shift+N)`}
+            aria-label={messages.app.newNote}
+            title={`${messages.app.newNote} (Alt+Shift+N)`}
             type="button"
             onClick={(event) => newNote(event.currentTarget)}
           >
@@ -6381,8 +6426,8 @@ export function App({
           </button>
           <button
             className="icon-button"
-            aria-label={ja.app.quickOpen}
-            title={`${ja.app.quickOpen} (Alt+Shift+O)`}
+            aria-label={messages.app.quickOpen}
+            title={`${messages.app.quickOpen} (Alt+Shift+O)`}
             onClick={() => openSwitcher("quick-open")}
             type="button"
           >
@@ -6391,8 +6436,8 @@ export function App({
           {api.search ? (
             <button
               className="icon-button"
-              aria-label={ja.search.title}
-              title={`${ja.search.title} (Alt+Shift+F)`}
+              aria-label={messages.search.title}
+              title={`${messages.search.title} (Alt+Shift+F)`}
               onClick={() => setSearchOpen(true)}
               type="button"
             >
@@ -6401,8 +6446,8 @@ export function App({
           ) : null}
           <button
             className="icon-button"
-            aria-label={ja.app.commandPalette}
-            title={`${ja.app.commandPalette} (Alt+Shift+P)`}
+            aria-label={messages.app.commandPalette}
+            title={`${messages.app.commandPalette} (Alt+Shift+P)`}
             onClick={() => openSwitcher("commands")}
             type="button"
           >
@@ -6426,16 +6471,16 @@ export function App({
             >
               <summary
                 className="icon-button"
-                aria-label={ja.app.operationNotice}
-                title={ja.app.operationNotice}
+                aria-label={messages.app.operationNotice}
+                title={messages.app.operationNotice}
               >
                 <Icon name="notification" />
               </summary>
               <div className="operation-notice-content">
                 <button
                   className="icon-button operation-notice-close"
-                  aria-label={ja.app.closeOperationNotice}
-                  title={ja.app.closeOperationNotice}
+                  aria-label={messages.app.closeOperationNotice}
+                  title={messages.app.closeOperationNotice}
                   type="button"
                   onClick={(event) => {
                     const details = event.currentTarget.closest("details");
@@ -6451,12 +6496,12 @@ export function App({
                   <>
                     {undoableOperation.kind === "file" ? (
                       <p>
-                        {ja.app.undoTarget(undoableOperation.action)}
+                        {messages.app.undoTarget(undoableOperation.action)}
                         {undoableOperation.path}
                       </p>
                     ) : null}
                     <p id="operation-undo-help">
-                      <small>{ja.app.undoHelp}</small>
+                      <small>{messages.app.undoHelp}</small>
                     </p>
                     <button
                       aria-describedby="operation-undo-help"
@@ -6465,10 +6510,10 @@ export function App({
                       type="button"
                     >
                       {undoBusy
-                        ? ja.app.undoing
+                        ? messages.app.undoing
                         : undoableOperation.kind === "file"
-                          ? ja.app.undoFile
-                          : ja.app.undoMove}
+                          ? messages.app.undoFile
+                          : messages.app.undoMove}
                     </button>
                   </>
                 ) : null}
@@ -6480,15 +6525,15 @@ export function App({
             className="icon-button"
             type="button"
             onClick={() => setActivityOpen(true)}
-            aria-label={ja.app.activity}
-            title={ja.app.activity}
+            aria-label={messages.app.activity}
+            title={messages.app.activity}
           >
             <Icon name="activity" />
           </button>
           <button
             className="icon-button"
-            aria-label={ja.settings.title}
-            title={ja.settings.title}
+            aria-label={messages.settings.title}
+            title={messages.settings.title}
             onClick={() => {
               setSettingsSection(undefined);
               setSettingsOpen(true);
@@ -6546,7 +6591,7 @@ export function App({
             return api.previewLinkRepair({ ...audit, moves });
           }}
           applyRepair={(preview) =>
-            applyTextBatch(ja.app.repairBatch, async () => {
+            applyTextBatch(messages.app.repairBatch, async () => {
               if (!api.repairLinks) throw new Error("link_repair_unavailable");
               const result = await api.repairLinks(
                 {
@@ -6638,6 +6683,8 @@ export function App({
           }}
           readStorageOverview={sync?.readStorageOverview}
           eraseLocalData={sync?.eraseLocalData}
+          reloadPage={sync?.reloadPage}
+          reloading={sync?.updating}
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}
@@ -6659,7 +6706,7 @@ export function App({
           readDocuments={api.readReplacementDocuments}
           blockedReason={historyBlockedReason}
           apply={(items) =>
-            applyTextBatch(ja.app.convertBatch, () => {
+            applyTextBatch(messages.app.convertBatch, () => {
               if (!api.replaceTexts) throw new Error("replacement_unavailable");
               return api.replaceTexts({
                 ...audit,
@@ -6676,23 +6723,23 @@ export function App({
         <CommandSwitcher
           items={commandItems}
           key="commands"
-          label={ja.app.commandPalette}
+          label={messages.app.commandPalette}
           onClose={closeSwitcher}
           onSelect={runCommand}
-          placeholder={ja.app.searchCommands}
+          placeholder={messages.app.searchCommands}
         />
       ) : switcherMode === "quick-open" ? (
         <CommandSwitcher
-          emptyMessage={ja.search.noMatches}
+          emptyMessage={messages.search.noMatches}
           items={quickOpenItems}
           key="quick-open"
-          label={ja.app.quickOpen}
+          label={messages.app.quickOpen}
           onClose={closeSwitcher}
           onSelect={(item) => {
             closeSwitcher();
             void openFile(item.id.slice("open:".length));
           }}
-          placeholder={ja.app.searchFiles}
+          placeholder={messages.app.searchFiles}
         >
           <label className="quick-open-options">
             <input
@@ -6702,7 +6749,7 @@ export function App({
                 setQuickOpenIncludeAssets(event.currentTarget.checked)
               }
             />
-            {ja.app.includeAssets}
+            {messages.app.includeAssets}
           </label>
         </CommandSwitcher>
       ) : null}
@@ -6710,11 +6757,11 @@ export function App({
       {pendingMove?.status === "conflict" &&
       pendingMove.offline &&
       api.recoverOfflineMoves ? (
-        <section id="move-recovery" aria-label={ja.app.moveRecoveryTitle}>
-          <h2>{ja.app.moveRecoveryTitle}</h2>
-          <p>{ja.app.moveRecoveryDescription}</p>
+        <section id="move-recovery" aria-label={messages.app.moveRecoveryTitle}>
+          <h2>{messages.app.moveRecoveryTitle}</h2>
+          <p>{messages.app.moveRecoveryDescription}</p>
           <label>
-            {ja.app.moveRecoveryPath}
+            {messages.app.moveRecoveryPath}
             <input
               value={moveRecoveryPath}
               disabled={
@@ -6730,7 +6777,9 @@ export function App({
             disabled={moveRecoveryBusy}
             onClick={() => void recoverOfflineMove()}
           >
-            {moveRecoveryBusy ? ja.app.recoveringMove : ja.app.recoverMove}
+            {moveRecoveryBusy
+              ? messages.app.recoveringMove
+              : messages.app.recoverMove}
           </button>
         </section>
       ) : null}
@@ -6739,7 +6788,7 @@ export function App({
           aria-labelledby="stale-recovery-heading"
           className="stale-recovery-list"
         >
-          <h2 id="stale-recovery-heading">{ja.app.recoveryTitle}</h2>
+          <h2 id="stale-recovery-heading">{messages.app.recoveryTitle}</h2>
           {recoveryError ? <p role="alert">{recoveryError}</p> : null}
           {sync.staleRecoveries.map((recovery) => {
             const recoveryIdentity = staleRecoveryIdentity(
@@ -6761,25 +6810,25 @@ export function App({
               : recovery.content;
             return (
               <section
-                aria-label={ja.app.recoveryLabel(recovery.requestedPath)}
+                aria-label={messages.app.recoveryLabel(recovery.requestedPath)}
                 className="stale-recovery-item"
                 key={recoveryIdentity}
               >
                 <p>
-                  {ja.app.originalPath}
+                  {messages.app.originalPath}
                   <code>{recovery.requestedPath}</code>
                 </p>
                 <p>
                   {canReapply
-                    ? ja.app.recoveryHelp
+                    ? messages.app.recoveryHelp
                     : canCopy
-                      ? ja.app.recoveryUploadHelp
-                      : ja.app.recoveryRetainedHelp}
+                      ? messages.app.recoveryUploadHelp
+                      : messages.app.recoveryRetainedHelp}
                 </p>
                 {canReapply && (
                   <>
                     <p
-                      aria-label={ja.app.recoveryPreview}
+                      aria-label={messages.app.recoveryPreview}
                       className="stale-recovery-preview"
                       role="note"
                     >
@@ -6795,11 +6844,13 @@ export function App({
                       }
                       type="button"
                     >
-                      {expanded ? ja.app.closeRecovery : ja.app.showRecovery}
+                      {expanded
+                        ? messages.app.closeRecovery
+                        : messages.app.showRecovery}
                     </button>
                     {expanded ? (
                       <label>
-                        {ja.app.recoveryContent}
+                        {messages.app.recoveryContent}
                         <textarea readOnly value={recovery.content} />
                       </label>
                     ) : null}
@@ -6821,13 +6872,13 @@ export function App({
                       }}
                       type="button"
                     >
-                      {ja.app.recoveryApply}
+                      {messages.app.recoveryApply}
                     </button>
                   )}
                   {canCopy && (
                     <>
                       <label>
-                        {ja.app.recoveryCopyPath}
+                        {messages.app.recoveryCopyPath}
                         <input
                           onChange={(event) => {
                             const value = event.currentTarget.value;
@@ -6851,18 +6902,18 @@ export function App({
                         }
                         type="button"
                       >
-                        {ja.app.recoveryCopy}
+                        {messages.app.recoveryCopy}
                       </button>
                     </>
                   )}
-                  <p>{ja.app.recoveryDiscardHelp}</p>
+                  <p>{messages.app.recoveryDiscardHelp}</p>
                   <button
                     onClick={() =>
                       void discardStaleMutation(recovery.claimId, recovery.kind)
                     }
                     type="button"
                   >
-                    {ja.app.discard}
+                    {messages.app.discard}
                   </button>
                 </fieldset>
               </section>
@@ -6873,7 +6924,7 @@ export function App({
       {compactViewport && (explorerOpen || tocOpen) ? (
         <button
           className="mobile-panel-backdrop"
-          aria-label={ja.common.close}
+          aria-label={messages.common.close}
           type="button"
           onClick={() => {
             setExplorerOpen(false);
@@ -6896,7 +6947,9 @@ export function App({
           <div className="panel-heading">
             {!layoutState.explorerCollapsed ? (
               <h2>
-                {explorerView === "files" ? ja.explorer.files : ja.trash.title}
+                {explorerView === "files"
+                  ? messages.explorer.files
+                  : messages.trash.title}
               </h2>
             ) : null}
             <div className="panel-heading-actions">
@@ -6905,14 +6958,20 @@ export function App({
                   className="icon-button sync-button"
                   aria-busy={vaultSyncBusy}
                   aria-label={
-                    vaultSyncBusy ? ja.sync.syncing : ja.sync.synchronize
+                    vaultSyncBusy
+                      ? messages.sync.syncing
+                      : messages.sync.synchronize
                   }
                   ref={syncButtonRef}
                   aria-haspopup="dialog"
                   aria-expanded={syncDetailsOpen}
                   aria-controls="vault-sync-details"
                   onClick={() => void synchronizeVault()}
-                  title={vaultSyncBusy ? ja.sync.syncing : ja.sync.synchronize}
+                  title={
+                    vaultSyncBusy
+                      ? messages.sync.syncing
+                      : messages.sync.synchronize
+                  }
                   type="button"
                 >
                   <Icon name="sync" />
@@ -6924,8 +6983,8 @@ export function App({
                   className="icon-button"
                   aria-label={
                     explorerView === "files"
-                      ? ja.app.openTrash
-                      : ja.app.showFiles
+                      ? messages.app.openTrash
+                      : messages.app.showFiles
                   }
                   onClick={() =>
                     setExplorerView((current) =>
@@ -6934,8 +6993,8 @@ export function App({
                   }
                   title={
                     explorerView === "files"
-                      ? ja.app.openTrash
-                      : ja.app.showFiles
+                      ? messages.app.openTrash
+                      : messages.app.showFiles
                   }
                   type="button"
                 >
@@ -6959,16 +7018,16 @@ export function App({
                 aria-expanded={!layoutState.explorerCollapsed}
                 aria-label={
                   layoutState.explorerCollapsed
-                    ? ja.app.expandExplorer
-                    : ja.settings.collapseExplorer
+                    ? messages.app.expandExplorer
+                    : messages.settings.collapseExplorer
                 }
                 onClick={() =>
                   setLayoutState((current) => togglePanel(current, "explorer"))
                 }
                 title={
                   layoutState.explorerCollapsed
-                    ? ja.app.expandExplorer
-                    : ja.settings.collapseExplorer
+                    ? messages.app.expandExplorer
+                    : messages.settings.collapseExplorer
                 }
                 type="button"
               >
@@ -6996,14 +7055,14 @@ export function App({
                 className="vault-sync-status"
                 id="vault-sync-details"
                 role="dialog"
-                aria-label={ja.sync.vaultStatus}
+                aria-label={messages.sync.vaultStatus}
                 ref={syncDetailsRef}
                 tabIndex={-1}
               >
                 <button
                   className="icon-button sync-details-close"
-                  aria-label={ja.common.close}
-                  title={ja.common.close}
+                  aria-label={messages.common.close}
+                  title={messages.common.close}
                   type="button"
                   onClick={() => {
                     setSyncDetailsOpen(false);
@@ -7012,9 +7071,12 @@ export function App({
                 >
                   <Icon name="close" />
                 </button>
-                <output aria-live="polite" aria-label={ja.sync.vaultStatus}>
-                  <strong>{ja.sync.vaultStatus}</strong>
-                  <span>{vaultSyncStatus ?? ja.workspace.synced}</span>
+                <output
+                  aria-live="polite"
+                  aria-label={messages.sync.vaultStatus}
+                >
+                  <strong>{messages.sync.vaultStatus}</strong>
+                  <span>{vaultSyncStatus ?? messages.workspace.synced}</span>
                 </output>
                 {vaultSyncBusy ||
                 sync?.state?.serverRequests?.some(
@@ -7029,10 +7091,10 @@ export function App({
                       setManualSyncError(null);
                       void sync
                         ?.synchronize?.()
-                        .catch(() => setManualSyncError(ja.sync.failed));
+                        .catch(() => setManualSyncError(messages.sync.failed));
                     }}
                   >
-                    {ja.sync.retrySending}
+                    {messages.sync.retrySending}
                   </button>
                 ) : null}
                 {sync?.state?.serverRequests?.length ? (
@@ -7041,12 +7103,12 @@ export function App({
                       <li key={request.operationId}>
                         <span>
                           {request.status === "pending"
-                            ? ja.sync.pendingOperation
+                            ? messages.sync.pendingOperation
                             : request.status === "saved"
-                              ? ja.sync.confirmedOperation
+                              ? messages.sync.confirmedOperation
                               : request.status === "partial"
-                                ? ja.app.operationPartiallyCompleted
-                                : ja.sync.rejectedOperation}
+                                ? messages.app.operationPartiallyCompleted
+                                : messages.sync.rejectedOperation}
                         </span>
                         <ul>
                           {request.paths.map((path) => (
@@ -7064,11 +7126,11 @@ export function App({
                         <span>
                           {request.rejection
                             ? request.rejection.partial
-                              ? ja.app.operationPartiallyCompleted
-                              : ja.sync.rejectedOperation
+                              ? messages.app.operationPartiallyCompleted
+                              : messages.sync.rejectedOperation
                             : request.pending
-                              ? ja.sync.pendingUpload
-                              : ja.sync.confirmedUpload}
+                              ? messages.sync.pendingUpload
+                              : messages.sync.confirmedUpload}
                         </span>
                         <ul>
                           {request.paths.map((path) => (
@@ -7086,11 +7148,11 @@ export function App({
                                     await downloadFile(file.path, file.content);
                                 })
                                 .catch(() =>
-                                  setError(ja.common.downloadFailed),
+                                  setError(messages.common.downloadFailed),
                                 );
                             }}
                           >
-                            {ja.sync.downloadRetainedUpload}
+                            {messages.sync.downloadRetainedUpload}
                           </button>
                         ) : null}
                         {!request.pending &&
@@ -7122,10 +7184,12 @@ export function App({
                               updateDocumentValue(
                                 `${current.value}${current.value.endsWith("\n") ? "" : "\n"}${markup}`,
                               );
-                              setNotice(ja.app.attached(request.paths.length));
+                              setNotice(
+                                messages.app.attached(request.paths.length),
+                              );
                             }}
                           >
-                            {ja.sync.insertUpload}
+                            {messages.sync.insertUpload}
                           </button>
                         ) : null}
                       </li>
@@ -7134,7 +7198,7 @@ export function App({
                 ) : null}
                 {sync?.state?.unavailablePaths?.length ? (
                   <details>
-                    <summary>{ja.sync.unavailableFiles}</summary>
+                    <summary>{messages.sync.unavailableFiles}</summary>
                     <ul>
                       {sync.state.unavailablePaths.map((path) => (
                         <li key={path}>{path}</li>
@@ -7146,7 +7210,7 @@ export function App({
             ) : null}
           </div>
           <input
-            aria-label={ja.app.explorerUpload}
+            aria-label={messages.app.explorerUpload}
             hidden
             multiple
             onChange={(event) => {
@@ -7168,7 +7232,7 @@ export function App({
               hidden={layoutState.explorerCollapsed}
             >
               {treeLoading ? (
-                <p>{ja.app.loadingTree}</p>
+                <p>{messages.app.loadingTree}</p>
               ) : (
                 <FileTree
                   onCommandsChange={setFileCommands}
@@ -7200,7 +7264,7 @@ export function App({
           ) : null}
           {!layoutState.explorerCollapsed ? (
             <hr
-              aria-label={ja.app.resizeExplorer}
+              aria-label={messages.app.resizeExplorer}
               aria-orientation="vertical"
               aria-valuemax={480}
               aria-valuemin={180}
@@ -7236,7 +7300,7 @@ export function App({
           {workspace.tabs.length > 0 ||
           (compactViewport && recentClosedPaths.length > 0) ? (
             <section className="workspace-tabs">
-              <div aria-label={ja.app.openFiles} role="tablist">
+              <div aria-label={messages.app.openFiles} role="tablist">
                 {workspace.tabs.map((tab) => {
                   const label = workspacePathLabel(tab.path, workspacePaths);
                   return (
@@ -7313,7 +7377,7 @@ export function App({
                         tabIndex={workspace.activePath === tab.path ? 0 : -1}
                         title={
                           tab.pinned
-                            ? `${tab.path} — ${ja.app.pinned}`
+                            ? `${tab.path} — ${messages.app.pinned}`
                             : tab.path
                         }
                         type="button"
@@ -7324,18 +7388,20 @@ export function App({
                         <span
                           className="workspace-tab-pin"
                           role="img"
-                          aria-label={ja.app.pinned}
-                          title={ja.app.pinned}
+                          aria-label={messages.app.pinned}
+                          title={messages.app.pinned}
                         >
                           <Icon name="pin" />
                         </span>
                       ) : null}
                       <button
-                        aria-label={ja.app.closeFile(label)}
+                        aria-label={messages.app.closeFile(label)}
                         disabled={tab.pinned}
                         onClick={() => void closeOpenTab(tab.path)}
                         title={
-                          tab.pinned ? ja.app.unpinBeforeClose : ja.common.close
+                          tab.pinned
+                            ? messages.app.unpinBeforeClose
+                            : messages.common.close
                         }
                         type="button"
                       >
@@ -7346,19 +7412,19 @@ export function App({
                 })}
               </div>
               <label className="mobile-open-files">
-                {ja.app.openFiles}
+                {messages.app.openFiles}
                 <select
-                  aria-label={ja.app.openFiles}
+                  aria-label={messages.app.openFiles}
                   onChange={(event) => void openFile(event.currentTarget.value)}
                   value={workspace.activePath ?? ""}
                 >
                   {!workspace.activePath ? (
                     <option value="" disabled>
-                      {ja.app.selectFile}
+                      {messages.app.selectFile}
                     </option>
                   ) : null}
                   {workspace.tabs.length > 0 ? (
-                    <optgroup label={ja.app.openFiles}>
+                    <optgroup label={messages.app.openFiles}>
                       {workspace.tabs.map(({ path, pinned }) => (
                         <option key={path} value={path}>
                           {workspacePathLabel(path, workspacePaths)}
@@ -7368,7 +7434,7 @@ export function App({
                     </optgroup>
                   ) : null}
                   {recentClosedPaths.length > 0 ? (
-                    <optgroup label={ja.app.recentClosedFiles}>
+                    <optgroup label={messages.app.recentClosedFiles}>
                       {recentClosedPaths.map((path) => (
                         <option key={path} value={path}>
                           {workspacePathLabel(path, workspace.recentPaths)}
@@ -7380,8 +7446,8 @@ export function App({
               </label>
               <button
                 ref={tabMenuButtonRef}
-                aria-label={ja.app.tabMenu}
-                title={ja.app.tabMenu}
+                aria-label={messages.app.tabMenu}
+                title={messages.app.tabMenu}
                 aria-haspopup="menu"
                 aria-expanded={tabMenu !== null}
                 className="icon-button tab-menu-trigger"
@@ -7412,7 +7478,7 @@ export function App({
           ) : null}
           <div className="editor-toolbar">
             <strong className="document-path" title={document?.path}>
-              {document?.path ?? ja.app.selectFile}
+              {document?.path ?? messages.app.selectFile}
             </strong>
             {document &&
             safePreviewAvailable &&
@@ -7425,12 +7491,12 @@ export function App({
                   setHtmlRun({ path: document.path, source: document.value })
                 }
               >
-                {ja.run.title}
+                {messages.run.title}
               </button>
             ) : null}
             {safePreviewAvailable ? (
               <fieldset
-                aria-label={ja.app.displayMode}
+                aria-label={messages.app.displayMode}
                 className="view-mode-switch"
               >
                 <button
@@ -7438,14 +7504,14 @@ export function App({
                   onClick={() => chooseDocumentViewMode("source")}
                   type="button"
                 >
-                  {ja.common.source}
+                  {messages.common.source}
                 </button>
                 <button
                   aria-pressed={effectiveDocumentViewMode === "safe"}
                   onClick={() => chooseDocumentViewMode("safe")}
                   type="button"
                 >
-                  {ja.common.safePreview}
+                  {messages.common.safePreview}
                 </button>
                 {!compactViewport ? (
                   <button
@@ -7453,12 +7519,12 @@ export function App({
                     onClick={() => chooseDocumentViewMode("split")}
                     type="button"
                   >
-                    {ja.common.splitPreview}
+                    {messages.common.splitPreview}
                   </button>
                 ) : null}
                 {documentLanguage === "markdown" ? (
                   <button
-                    aria-label={ja.app.scrollSync}
+                    aria-label={messages.app.scrollSync}
                     aria-pressed={layoutState.scrollSyncEnabled}
                     onClick={() =>
                       setLayoutState((current) => ({
@@ -7466,10 +7532,10 @@ export function App({
                         scrollSyncEnabled: !current.scrollSyncEnabled,
                       }))
                     }
-                    title={ja.app.scrollSyncHelp}
+                    title={messages.app.scrollSyncHelp}
                     type="button"
                   >
-                    {ja.app.scrollSync}
+                    {messages.app.scrollSync}
                   </button>
                 ) : null}
               </fieldset>
@@ -7503,7 +7569,7 @@ export function App({
                     await flushDocument();
                     if (navigator.onLine) await sync?.synchronize?.();
                   } catch {
-                    setError(ja.workspace.saveError);
+                    setError(messages.workspace.saveError);
                   }
                 })();
               }}
@@ -7519,24 +7585,24 @@ export function App({
                 onClick={saveExplicitly}
                 type="button"
               >
-                {ja.common.save}
+                {messages.common.save}
               </button>
             ) : null}
           </div>
           {documentLanguage === "markdown" && document && !document.readOnly ? (
             <ManagedTimestamps source={document.value} />
           ) : null}
-          {fileLoading ? <p>{ja.app.loadingFile}</p> : null}
+          {fileLoading ? <p>{messages.app.loadingFile}</p> : null}
           {document && !document.readOnly ? (
             protectionAvailable ? (
               <div role="status">
                 {ownershipState.state !== "editing" ? (
                   <p>
                     {ownershipState.state === "transferring"
-                      ? ja.app.ownershipHandingOver
+                      ? messages.app.ownershipHandingOver
                       : ownershipState.state === "acquiring"
-                        ? ja.app.ownershipRefreshing
-                        : ja.app.ownershipOtherTab}
+                        ? messages.app.ownershipRefreshing
+                        : messages.app.ownershipOtherTab}
                   </p>
                 ) : null}
                 {ownershipState.reason ? <p>{ownershipState.reason}</p> : null}
@@ -7545,32 +7611,32 @@ export function App({
                     type="button"
                     onClick={() => ownershipRef.current?.request()}
                   >
-                    {ja.app.editHere}
+                    {messages.app.editHere}
                   </button>
                 ) : null}
               </div>
             ) : (
-              <p role="status">{ja.app.ownershipUnsupported}</p>
+              <p role="status">{messages.app.ownershipUnsupported}</p>
             )
           ) : null}
           {document?.warning ? <p role="status">{document.warning}</p> : null}
           {document &&
           !document.readOnly &&
           (document.size ?? 0) > textSizeLimits.textMaxMiB * 1024 * 1024 ? (
-            <p role="status">{ja.app.readOnlyLarge}</p>
+            <p role="status">{messages.app.readOnlyLarge}</p>
           ) : document &&
             !document.readOnly &&
             ((document.size ?? 0) >
               textSizeLimits.textWarningMiB * 1024 * 1024 ||
               (!textSizeLimitsKnown && document.largeFileWarning)) ? (
             <>
-              <p role="status">{ja.app.largeFile}</p>
+              <p role="status">{messages.app.largeFile}</p>
               {document.path !== confirmedLargeTextPath ? (
                 <button
                   type="button"
                   onClick={() => setConfirmedLargeTextPath(document.path)}
                 >
-                  {ja.app.editLargeText}
+                  {messages.app.editLargeText}
                 </button>
               ) : null}
             </>
@@ -7580,32 +7646,34 @@ export function App({
               aria-labelledby="conflict-resolution-title"
               className="conflict-resolution"
             >
-              <h2 id="conflict-resolution-title">{ja.app.resolveTitle}</h2>
+              <h2 id="conflict-resolution-title">
+                {messages.app.resolveTitle}
+              </h2>
               <p>
                 {syncConflict?.trash
-                  ? ja.app.trashConflictHelp
+                  ? messages.app.trashConflictHelp
                   : syncConflict?.upload?.copy
-                    ? ja.app.copyConflictHelp
+                    ? messages.app.copyConflictHelp
                     : syncConflict?.upload && syncConflict.serverDeleted
-                      ? ja.app.uploadConflictHelp
+                      ? messages.app.uploadConflictHelp
                       : syncConflict?.serverDeleted
-                        ? ja.app.deletedConflictHelp
+                        ? messages.app.deletedConflictHelp
                         : syncConflict?.createFile
-                          ? ja.app.createConflictHelp
+                          ? messages.app.createConflictHelp
                           : syncConflict?.upload
-                            ? ja.app.attachmentConflictHelp
+                            ? messages.app.attachmentConflictHelp
                             : syncConflict?.serverBytes
-                              ? ja.app.binaryReplacementConflictHelp
-                              : ja.app.textConflictHelp}
+                              ? messages.app.binaryReplacementConflictHelp
+                              : messages.app.textConflictHelp}
               </p>
-              {conflictLoading ? <p>{ja.app.loadingServer}</p> : null}
+              {conflictLoading ? <p>{messages.app.loadingServer}</p> : null}
               {conflictError ? <p role="alert">{conflictError}</p> : null}
               {conflictError && !conflictLoading && !conflictServer ? (
                 <button
                   onClick={() => setConflictReload((reload) => reload + 1)}
                   type="button"
                 >
-                  {ja.app.refreshServer}
+                  {messages.app.refreshServer}
                 </button>
               ) : null}
               {(syncConflict || conflictServer) && !conflictPanelClosed ? (
@@ -7644,7 +7712,7 @@ export function App({
                             ? downloadFile(conflict.path, stored.serverBytes)
                             : undefined,
                         )
-                        .catch(() => setError(ja.common.downloadFailed));
+                        .catch(() => setError(messages.common.downloadFailed));
                     }}
                     onKeepLocal={() => {
                       // Stored conflict bytes are read when the download is requested.
@@ -7659,7 +7727,9 @@ export function App({
                                 stored.localValue,
                             ),
                           )
-                          .catch(() => setError(ja.common.downloadFailed));
+                          .catch(() =>
+                            setError(messages.common.downloadFailed),
+                          );
                         return;
                       }
                       if (syncConflict?.trash) {
@@ -7687,7 +7757,7 @@ export function App({
                   sync?.restoreDeletedConflict ? (
                     <div className="conflict-actions">
                       <label>
-                        {ja.app.deletedRecoveryPath}
+                        {messages.app.deletedRecoveryPath}
                         <input
                           value={deletedRecoveryPath}
                           disabled={Boolean(deletedRecoveryTaskRef.current)}
@@ -7703,7 +7773,7 @@ export function App({
                         }
                         onClick={() => void restoreDeletedConflict()}
                       >
-                        {ja.app.restoreDeletedEdits}
+                        {messages.app.restoreDeletedEdits}
                       </button>
                       {sync.discardDeletedConflict ? (
                         <button
@@ -7711,7 +7781,7 @@ export function App({
                           disabled={!documentEditable}
                           onClick={() => void discardDeletedConflict()}
                         >
-                          {ja.app.discardDeletedEdits}
+                          {messages.app.discardDeletedEdits}
                         </button>
                       ) : null}
                     </div>
@@ -7766,7 +7836,7 @@ export function App({
               <div className="document-source-pane">{sourceEditor}</div>
               {safePreviewAvailable && effectiveDocumentViewMode === "split" ? (
                 <hr
-                  aria-label={ja.app.resizePreview}
+                  aria-label={messages.app.resizePreview}
                   aria-orientation="vertical"
                   aria-valuemax={75}
                   aria-valuemin={25}
@@ -7910,19 +7980,22 @@ export function App({
               ) : null}
             </section>
           ) : (
-            <section className="empty-workspace" aria-label={ja.app.selectFile}>
+            <section
+              className="empty-workspace"
+              aria-label={messages.app.selectFile}
+            >
               <div className="empty-workspace-mark" aria-hidden="true">
                 S
               </div>
-              <h2>{ja.app.workspaceWelcome}</h2>
-              <p>{ja.app.selectExplorerFile}</p>
+              <h2>{messages.app.workspaceWelcome}</h2>
+              <p>{messages.app.selectExplorerFile}</p>
               <div className="empty-workspace-actions">
                 <button
                   type="button"
                   onClick={(event) => newNote(event.currentTarget)}
                 >
                   <Icon name="newFile" />
-                  <span>{ja.app.newNote}</span>
+                  <span>{messages.app.newNote}</span>
                   <kbd>Alt+Shift+N</kbd>
                 </button>
                 <button
@@ -7930,12 +8003,12 @@ export function App({
                   onClick={() => openSwitcher("quick-open")}
                 >
                   <Icon name="fileSearch" />
-                  <span>{ja.app.quickOpen}</span>
+                  <span>{messages.app.quickOpen}</span>
                   <kbd>Alt+Shift+O</kbd>
                 </button>
                 <button type="button" onClick={() => openSwitcher("commands")}>
                   <Icon name="command" />
-                  <span>{ja.app.commandPalette}</span>
+                  <span>{messages.app.commandPalette}</span>
                   <kbd>Alt+Shift+P</kbd>
                 </button>
               </div>
@@ -7949,18 +8022,20 @@ export function App({
           id="right-pane-panel"
         >
           <div className="panel-heading">
-            {!layoutState.tocCollapsed ? <h2>{ja.app.documentInfo}</h2> : null}
+            {!layoutState.tocCollapsed ? (
+              <h2>{messages.app.documentInfo}</h2>
+            ) : null}
             <button
               className="icon-button"
               aria-label={
                 layoutState.tocCollapsed
-                  ? ja.app.expandRightPane
-                  : ja.settings.collapseRightPane
+                  ? messages.app.expandRightPane
+                  : messages.settings.collapseRightPane
               }
               title={
                 layoutState.tocCollapsed
-                  ? ja.app.expandRightPane
-                  : ja.settings.collapseRightPane
+                  ? messages.app.expandRightPane
+                  : messages.settings.collapseRightPane
               }
               aria-expanded={!layoutState.tocCollapsed}
               onClick={() =>
@@ -7987,7 +8062,7 @@ export function App({
           </div>
           <div hidden={layoutState.tocCollapsed}>
             <hr
-              aria-label={ja.app.resizeRightPane}
+              aria-label={messages.app.resizeRightPane}
               aria-orientation="vertical"
               aria-valuemax={420}
               aria-valuemin={180}
@@ -8018,7 +8093,7 @@ export function App({
               tabIndex={0}
             />
             <div
-              aria-label={ja.app.rightPane}
+              aria-label={messages.app.rightPane}
               className="right-pane-tabs"
               role="tablist"
             >
@@ -8026,7 +8101,7 @@ export function App({
                 aria-controls="right-pane-toc"
                 aria-selected={rightPaneView === "toc"}
                 id="right-pane-tab-toc"
-                title={ja.workspace.toc}
+                title={messages.workspace.toc}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(event, "toc", setRightPaneView)
                 }
@@ -8036,11 +8111,13 @@ export function App({
                 type="button"
               >
                 <Icon name="outline" />
-                <span className="sr-only">{ja.workspace.toc}</span>
+                <span className="sr-only">{messages.workspace.toc}</span>
               </button>
               <button
                 aria-controls="right-pane-orphan-assets"
-                aria-label={ja.app.orphanLabel(scan?.orphanAssets.length ?? 0)}
+                aria-label={messages.app.orphanLabel(
+                  scan?.orphanAssets.length ?? 0,
+                )}
                 aria-selected={rightPaneView === "orphan-assets"}
                 id="right-pane-tab-orphan-assets"
                 onKeyDown={(event) =>
@@ -8053,19 +8130,19 @@ export function App({
                 onClick={() => setRightPaneView("orphan-assets")}
                 role="tab"
                 tabIndex={rightPaneView === "orphan-assets" ? 0 : -1}
-                title={ja.orphans.title}
+                title={messages.orphans.title}
                 type="button"
               >
                 <Icon name="attachment" />
                 <span className="sr-only">
-                  {ja.app.orphanCount(scan?.orphanAssets.length ?? 0)}
+                  {messages.app.orphanCount(scan?.orphanAssets.length ?? 0)}
                 </span>
               </button>
               <button
                 aria-controls="right-pane-history"
                 aria-selected={rightPaneView === "history"}
                 id="right-pane-tab-history"
-                title={ja.history.heading}
+                title={messages.history.heading}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(event, "history", setRightPaneView)
                 }
@@ -8075,13 +8152,13 @@ export function App({
                 type="button"
               >
                 <Icon name="history" />
-                <span className="sr-only">{ja.history.heading}</span>
+                <span className="sr-only">{messages.history.heading}</span>
               </button>
               <button
                 aria-controls="right-pane-properties"
                 aria-selected={rightPaneView === "properties"}
                 id="right-pane-tab-properties"
-                title={ja.properties.title}
+                title={messages.properties.title}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(
                     event,
@@ -8095,13 +8172,13 @@ export function App({
                 type="button"
               >
                 <Icon name="properties" />
-                <span className="sr-only">{ja.properties.title}</span>
+                <span className="sr-only">{messages.properties.title}</span>
               </button>
               <button
                 aria-controls="right-pane-links"
                 aria-selected={rightPaneView === "links"}
                 id="right-pane-tab-links"
-                title={ja.references.title}
+                title={messages.references.title}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(event, "links", setRightPaneView)
                 }
@@ -8111,13 +8188,13 @@ export function App({
                 type="button"
               >
                 <Icon name="link" />
-                <span className="sr-only">{ja.references.title}</span>
+                <span className="sr-only">{messages.references.title}</span>
               </button>
               <button
                 aria-controls="right-pane-diagnostics"
                 aria-selected={rightPaneView === "diagnostics"}
                 id="right-pane-tab-diagnostics"
-                title={ja.app.diagnostics}
+                title={messages.app.diagnostics}
                 onKeyDown={(event) =>
                   handleRightPaneTabKeyDown(
                     event,
@@ -8131,7 +8208,7 @@ export function App({
                 type="button"
               >
                 <Icon name="activity" />
-                <span className="sr-only">{ja.app.diagnostics}</span>
+                <span className="sr-only">{messages.app.diagnostics}</span>
               </button>
             </div>
             <div
@@ -8180,11 +8257,11 @@ export function App({
             >
               {documentProperties ?? (
                 <section
-                  aria-label={ja.properties.title}
+                  aria-label={messages.properties.title}
                   className="markdown-properties-pane"
                 >
-                  <h2>{ja.properties.title}</h2>
-                  <p>{ja.app.propertiesHelp}</p>
+                  <h2>{messages.properties.title}</h2>
+                  <p>{messages.app.propertiesHelp}</p>
                 </section>
               )}
             </div>
@@ -8270,7 +8347,7 @@ export function App({
                   scanError ? (
                     <>
                       <p>{scanError}</p>
-                      <p>{ja.app.scanRecoveryHelp}</p>
+                      <p>{messages.app.scanRecoveryHelp}</p>
                       <button
                         type="button"
                         disabled={scanStatusLoading || scanRefreshing}
@@ -8279,8 +8356,8 @@ export function App({
                         }
                       >
                         {scanStatusLoading || scanRefreshing
-                          ? ja.app.checkingScanStatus
-                          : ja.app.retryScanStatus}
+                          ? messages.app.checkingScanStatus
+                          : messages.app.retryScanStatus}
                       </button>
                     </>
                   ) : undefined
@@ -8343,19 +8420,19 @@ export function App({
               <p>
                 {operation.kind === "trash"
                   ? operation.path
-                  : ja.explorer.selectedItems(operation.paths.length)}
+                  : messages.explorer.selectedItems(operation.paths.length)}
               </p>
             ) : (
               <label>
                 {operation.kind === "create_file"
-                  ? ja.app.newFilePath
+                  ? messages.app.newFilePath
                   : operation.kind === "create_directory"
-                    ? ja.app.newDirectoryPath
+                    ? messages.app.newDirectoryPath
                     : operation.kind === "move"
-                      ? ja.app.movePath
+                      ? messages.app.movePath
                       : operation.kind === "batch_move"
-                        ? ja.app.moveDirectory
-                        : ja.app.duplicatePath}
+                        ? messages.app.moveDirectory
+                        : messages.app.duplicatePath}
                 <input
                   data-initial-focus="true"
                   disabled={operationSubmitting}
@@ -8370,8 +8447,11 @@ export function App({
               </label>
             )}
             {linkImpact ? (
-              <section aria-label={ja.app.linkImpact} className="move-impact">
-                <p>{ja.app.updateLinks(linkImpact.totalOccurrences)}</p>
+              <section
+                aria-label={messages.app.linkImpact}
+                className="move-impact"
+              >
+                <p>{messages.app.updateLinks(linkImpact.totalOccurrences)}</p>
                 <ul>
                   {linkImpact.files.map((file) => (
                     <li key={file.path}>
@@ -8383,7 +8463,9 @@ export function App({
                           >
                             {rewrite.oldTarget} → {rewrite.newTarget}
                             {rewrite.occurrences > 1
-                              ? ja.app.linkOccurrences(rewrite.occurrences)
+                              ? messages.app.linkOccurrences(
+                                  rewrite.occurrences,
+                                )
                               : null}
                           </li>
                         ))}
@@ -8395,7 +8477,7 @@ export function App({
             ) : null}
             <div className="dialog-actions">
               <button onClick={closeOperation} type="button">
-                {ja.common.cancel}
+                {messages.common.cancel}
               </button>
               <button
                 aria-live="polite"
@@ -8408,20 +8490,20 @@ export function App({
                 type="submit"
               >
                 {operationSubmitting
-                  ? ja.app.operationProcessing
+                  ? messages.app.operationProcessing
                   : operation.kind === "trash"
-                    ? ja.app.executeTrash
+                    ? messages.app.executeTrash
                     : operation.kind === "batch_trash"
-                      ? ja.app.executeTrashItems(operation.paths.length)
+                      ? messages.app.executeTrashItems(operation.paths.length)
                       : operation.kind === "move"
                         ? movePreview
-                          ? ja.app.moveWithLinks
-                          : ja.app.move
+                          ? messages.app.moveWithLinks
+                          : messages.app.move
                         : operation.kind === "batch_move"
-                          ? ja.app.moveItems(operation.sourcePaths.length)
+                          ? messages.app.moveItems(operation.sourcePaths.length)
                           : operation.kind === "duplicate"
-                            ? ja.explorer.duplicate
-                            : ja.app.create}
+                            ? messages.explorer.duplicate
+                            : messages.app.create}
               </button>
             </div>
           </form>

@@ -7,7 +7,8 @@ import {
 import { NetworkError, PendingMutationError } from "../../api/client";
 import type { TimestampRepairPreviewResponse } from "../../api/generated";
 import type { BrowserApi } from "../../app";
-import { ja } from "../../ui/ja";
+import { locale } from "../../ui/language";
+import { messages } from "../../ui/messages";
 import {
   addFrontmatterListItem,
   addFrontmatterProperty,
@@ -29,15 +30,18 @@ type KindSelection = "" | EditableScalarKind;
 export function ManagedTimestamps({ source }: { source: string }) {
   const model = parseFrontmatterProperties(source);
   return (
-    <dl className="managed-timestamps" aria-label={ja.properties.timestamps}>
+    <dl
+      className="managed-timestamps"
+      aria-label={messages.properties.timestamps}
+    >
       {(["created_at", "updated_at"] as const).map((key) => {
         const property =
           model.status === "valid"
             ? model.properties.find((candidate) => candidate.key === key)
             : undefined;
         return (
-          <div key={key} title={`${key} · ${ja.properties.managed}`}>
-            <dt>{ja.properties.timestampLabels[key]}</dt>
+          <div key={key} title={`${key} · ${messages.properties.managed}`}>
+            <dt>{messages.properties.timestampLabels[key]}</dt>
             <dd>
               {property?.kind === "datetime" || property?.kind === "date" ? (
                 <time dateTime={property.value}>
@@ -46,11 +50,11 @@ export function ManagedTimestamps({ source }: { source: string }) {
                     .replace(/(Z|[+-]\d{2}:\d{2})$/, " $1")}
                 </time>
               ) : model.status === "invalid" ? (
-                ja.properties.timestampInvalidYaml
+                messages.properties.timestampInvalidYaml
               ) : property ? (
-                ja.properties.timestampInvalid
+                messages.properties.timestampInvalid
               ) : (
-                ja.properties.timestampMissing
+                messages.properties.timestampMissing
               )}
             </dd>
           </div>
@@ -63,22 +67,22 @@ export function ManagedTimestamps({ source }: { source: string }) {
 function PropertiesContainer({ children }: { children: ReactNode }) {
   return (
     <section
-      aria-label={ja.properties.title}
+      aria-label={messages.properties.title}
       className="markdown-properties markdown-properties-pane"
     >
-      <h2>{ja.properties.title}</h2>
+      <h2>{messages.properties.title}</h2>
       {children}
     </section>
   );
 }
 
 const kindLabels: Record<EditableScalarKind, string> = {
-  text: ja.properties.types.text,
-  number: ja.properties.types.number,
-  boolean: ja.properties.types.boolean,
-  date: ja.properties.types.date,
-  datetime: ja.properties.types.datetime,
-  link: ja.properties.types.link,
+  text: messages.properties.types.text,
+  number: messages.properties.types.number,
+  boolean: messages.properties.types.boolean,
+  date: messages.properties.types.date,
+  datetime: messages.properties.types.datetime,
+  link: messages.properties.types.link,
 };
 
 function patchErrorMessage(
@@ -86,23 +90,23 @@ function patchErrorMessage(
 ): string {
   switch (result.reason) {
     case "invalid_source":
-      return ja.properties.invalidYaml(result.line, result.column);
+      return messages.properties.invalidYaml(result.line, result.column);
     case "managed_property":
-      return ja.properties.managedError;
+      return messages.properties.managedError;
     case "duplicate_key":
-      return ja.properties.duplicateError;
+      return messages.properties.duplicateError;
     case "unsupported_value":
-      return ja.properties.unsupportedError;
+      return messages.properties.unsupportedError;
     case "stale_property":
     case "stale_list_item":
-      return ja.properties.staleError;
+      return messages.properties.staleError;
     case "missing_property":
     case "missing_list_item":
-      return ja.properties.missingError;
+      return messages.properties.missingError;
     case "serialization_failed":
-      return ja.properties.serializationError;
+      return messages.properties.serializationError;
     case "invalid_key":
-      return ja.properties.invalidName;
+      return messages.properties.invalidName;
   }
 }
 
@@ -198,7 +202,7 @@ function KindSelect({
         }
         value={value}
       >
-        <option value="">{ja.properties.selectKind}</option>
+        <option value="">{messages.properties.selectKind}</option>
         {Object.entries(kindLabels).map(([kind, name]) => (
           <option key={kind} value={kind}>
             {name}
@@ -234,7 +238,7 @@ function ListPropertyEditor({
         {property.items.map((item, index) => (
           <li key={item.index}>
             <ScalarInput
-              label={ja.properties.item(index + 1)}
+              label={messages.properties.item(index + 1)}
               onChange={(value) =>
                 apply(
                   setFrontmatterListItem(
@@ -261,7 +265,7 @@ function ListPropertyEditor({
                 }
                 type="button"
               >
-                {ja.properties.deleteItem(index + 1)}
+                {messages.properties.deleteItem(index + 1)}
               </button>
             ) : null}
           </li>
@@ -270,13 +274,13 @@ function ListPropertyEditor({
       {!property.managed ? (
         <div className="property-list-addition">
           <KindSelect
-            label={ja.properties.addItemKind}
+            label={messages.properties.addItemKind}
             onChange={selectKind}
             value={newKind}
           />
           {newValue ? (
             <ScalarInput
-              label={ja.properties.addItemValue}
+              label={messages.properties.addItemValue}
               onChange={setNewValue}
               onInvalidNumber={invalidNumber}
               value={newValue}
@@ -293,7 +297,7 @@ function ListPropertyEditor({
             }}
             type="button"
           >
-            {ja.properties.addItem}
+            {messages.properties.addItem}
           </button>
         </div>
       ) : null}
@@ -333,13 +337,13 @@ function PropertyEditor({
 
   return (
     <section
-      aria-label={ja.properties.property(property.key)}
+      aria-label={messages.properties.property(property.key)}
       className="markdown-property"
     >
       {editable ? (
         <div className="property-name-actions">
           <label>
-            {ja.properties.name}
+            {messages.properties.name}
             <input
               onChange={(event) => setNextKey(event.currentTarget.value)}
               value={nextKey}
@@ -352,25 +356,25 @@ function PropertyEditor({
             }
             type="button"
           >
-            {ja.properties.rename}
+            {messages.properties.rename}
           </button>
           <button
             onClick={() => apply(deleteFrontmatterProperty(source, property))}
             type="button"
           >
-            {ja.properties.remove}
+            {messages.properties.remove}
           </button>
         </div>
       ) : (
         <h3>{property.key}</h3>
       )}
       {property.managed ? (
-        <p className="property-note">{ja.properties.managed}</p>
+        <p className="property-note">{messages.properties.managed}</p>
       ) : null}
       {!property.managed && onTypeChange ? (
         <div>
           <label>
-            {ja.properties.sharedType}
+            {messages.properties.sharedType}
             <select
               value={declared ?? ""}
               disabled={typeBusy || !navigator.onLine}
@@ -383,21 +387,21 @@ function PropertyEditor({
                 )
               }
             >
-              <option value="">{ja.properties.inferType}</option>
+              <option value="">{messages.properties.inferType}</option>
               {PROPERTY_TYPES.map((kind) => (
                 <option key={kind} value={kind}>
-                  {ja.properties.types[kind]}
+                  {messages.properties.types[kind]}
                 </option>
               ))}
             </select>
           </label>
           {mismatch ? (
             <p role="status">
-              {ja.properties.mismatch(
+              {messages.properties.mismatch(
                 property.kind === "unsupported"
-                  ? ja.properties.unsupportedYaml
-                  : ja.properties.types[property.kind],
-                ja.properties.types[declared],
+                  ? messages.properties.unsupportedYaml
+                  : messages.properties.types[property.kind],
+                messages.properties.types[declared],
               )}
             </p>
           ) : null}
@@ -407,13 +411,13 @@ function PropertyEditor({
               disabled={typeBusy || conversionBlocked}
               onClick={() => onConvert(property.key, declared)}
             >
-              {ja.properties.previewConversion}
+              {messages.properties.previewConversion}
             </button>
           ) : null}
         </div>
       ) : null}
       {property.kind === "unsupported" ? (
-        <div aria-label={ja.properties.readOnlyYaml} role="note">
+        <div aria-label={messages.properties.readOnlyYaml} role="note">
           <pre>{property.raw}</pre>
         </div>
       ) : property.kind === "list" ? (
@@ -430,7 +434,7 @@ function PropertyEditor({
         </fieldset>
       ) : (
         <ScalarInput
-          label={ja.properties.value}
+          label={messages.properties.value}
           onChange={(value) =>
             apply(setFrontmatterProperty(source, property, value, types))
           }
@@ -490,7 +494,7 @@ export function MarkdownProperties({
         },
         () => {
           if (active && generation === typesGeneration.current)
-            setTypeMessage(ja.properties.loadTypesFailed);
+            setTypeMessage(messages.properties.loadTypesFailed);
         },
       );
     };
@@ -510,12 +514,12 @@ export function MarkdownProperties({
     try {
       const result = await api.setPropertyType(key, kind);
       if (generation === typesGeneration.current) setTypes(result);
-      setTypeMessage(ja.properties.savedType);
+      setTypeMessage(messages.properties.savedType);
     } catch (error) {
       setTypeMessage(
         error instanceof NetworkError
-          ? ja.properties.saveTypeUnconfirmed
-          : ja.properties.saveTypeFailed,
+          ? messages.properties.saveTypeUnconfirmed
+          : messages.properties.saveTypeFailed,
       );
     } finally {
       setTypeBusy(false);
@@ -547,7 +551,7 @@ export function MarkdownProperties({
         setRepairPreview(preview);
     } catch (error) {
       setRepairMessage(
-        ja.properties.repairPreviewFailed(
+        messages.properties.repairPreviewFailed(
           error instanceof Error ? error.message : String(error),
         ),
       );
@@ -568,13 +572,13 @@ export function MarkdownProperties({
     try {
       const warning = await onRepairTimestamps(repairPreview);
       setRepairPreview(null);
-      setRepairMessage(warning ?? ja.properties.repaired);
+      setRepairMessage(warning ?? messages.properties.repaired);
     } catch (error) {
       setRepairPreview(null);
       setRepairMessage(
         error instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
-          : ja.properties.repairFailed(
+          ? messages.app.operationUnconfirmed
+          : messages.properties.repairFailed(
               error instanceof Error ? error.message : String(error),
             ),
       );
@@ -592,7 +596,8 @@ export function MarkdownProperties({
     if (result.source !== source) onChange(result.source);
     return true;
   };
-  const invalidNumber = () => setMutationError(ja.properties.finiteNumber);
+  const invalidNumber = () =>
+    setMutationError(messages.properties.finiteNumber);
   const selectNewKind = (kind: KindSelection) => {
     setNewKind(kind);
     setNewValue(kind ? valueForKind(kind) : null);
@@ -602,7 +607,7 @@ export function MarkdownProperties({
     return (
       <PropertiesContainer>
         <p role="alert">
-          {ja.properties.invalidYaml(model.line, model.column)}
+          {messages.properties.invalidYaml(model.line, model.column)}
         </p>
       </PropertiesContainer>
     );
@@ -622,7 +627,7 @@ export function MarkdownProperties({
       {missingManaged.length > 0 ? (
         <div>
           <p className="property-note">
-            {ja.properties.missingManaged(missingManaged)}
+            {messages.properties.missingManaged(missingManaged)}
           </p>
           {onPreviewTimestampRepair ? (
             <button
@@ -630,7 +635,7 @@ export function MarkdownProperties({
               disabled={Boolean(repairBlockedReason) || repairBusy}
               onClick={() => void previewRepair()}
             >
-              {ja.properties.previewRepair}
+              {messages.properties.previewRepair}
             </button>
           ) : null}
           {repairBlockedReason && onPreviewTimestampRepair ? (
@@ -640,18 +645,18 @@ export function MarkdownProperties({
       ) : null}
       {repairPreview ? (
         <section
-          aria-label={ja.properties.repairTitle}
+          aria-label={messages.properties.repairTitle}
           className="timestamp-repair-preview"
         >
-          <h3>{ja.properties.estimates}</h3>
-          <p>{ja.properties.estimateHelp}</p>
+          <h3>{messages.properties.estimates}</h3>
+          <p>{messages.properties.estimateHelp}</p>
           <dl>
             {repairPreview.estimates.map((estimate) => (
               <div key={estimate.field}>
-                <dt>{ja.properties.estimate(estimate.field)}</dt>
+                <dt>{messages.properties.estimate(estimate.field)}</dt>
                 <dd>
                   <time dateTime={estimate.value}>
-                    {new Date(estimate.value).toLocaleString("ja-JP", {
+                    {new Date(estimate.value).toLocaleString(locale, {
                       timeZone: "Asia/Tokyo",
                       hour12: false,
                     })}{" "}
@@ -661,9 +666,10 @@ export function MarkdownProperties({
                 <dd>
                   {
                     {
-                      filesystem_birthtime: ja.properties.birthtime,
-                      earliest_retained_observation: ja.properties.observation,
-                      filesystem_mtime: ja.properties.mtime,
+                      filesystem_birthtime: messages.properties.birthtime,
+                      earliest_retained_observation:
+                        messages.properties.observation,
+                      filesystem_mtime: messages.properties.mtime,
                     }[estimate.source]
                   }
                 </dd>
@@ -671,7 +677,7 @@ export function MarkdownProperties({
             ))}
           </dl>
           <details open>
-            <summary>{ja.properties.repairedDocument}</summary>
+            <summary>{messages.properties.repairedDocument}</summary>
             <pre>{repairPreview.content}</pre>
           </details>
           <button
@@ -679,7 +685,7 @@ export function MarkdownProperties({
             disabled={Boolean(repairBlockedReason) || repairBusy}
             onClick={() => void confirmRepair()}
           >
-            {ja.properties.confirmRepair}
+            {messages.properties.confirmRepair}
           </button>
           <button
             type="button"
@@ -689,14 +695,14 @@ export function MarkdownProperties({
               setRepairMessage(null);
             }}
           >
-            {ja.properties.cancelRepair}
+            {messages.properties.cancelRepair}
           </button>
         </section>
       ) : null}
       {repairMessage ? <p role="status">{repairMessage}</p> : null}
       {typeMessage ? <p role="status">{typeMessage}</p> : null}
       {editableProperties.length === 0 ? (
-        <p>{ja.properties.empty}</p>
+        <p>{messages.properties.empty}</p>
       ) : (
         <div className="markdown-property-list">
           {editableProperties.map((property) => (
@@ -720,22 +726,25 @@ export function MarkdownProperties({
         </div>
       )}
       {mutationError ? <p role="alert">{mutationError}</p> : null}
-      <section aria-label={ja.properties.add} className="property-addition">
+      <section
+        aria-label={messages.properties.add}
+        className="property-addition"
+      >
         <label>
-          {ja.properties.newName}
+          {messages.properties.newName}
           <input
             onChange={(event) => setNewKey(event.currentTarget.value)}
             value={newKey}
           />
         </label>
         <KindSelect
-          label={ja.properties.newKind}
+          label={messages.properties.newKind}
           onChange={selectNewKind}
           value={newKind}
         />
         {newValue ? (
           <ScalarInput
-            label={ja.properties.newValue}
+            label={messages.properties.newValue}
             onChange={setNewValue}
             onInvalidNumber={invalidNumber}
             value={newValue}
@@ -753,7 +762,7 @@ export function MarkdownProperties({
           }}
           type="button"
         >
-          {ja.properties.add}
+          {messages.properties.add}
         </button>
       </section>
     </PropertiesContainer>

@@ -7,7 +7,7 @@ import type {
 import workerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../ui/icon";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { DownloadLink } from "./media-viewer";
 import "pdfjs-dist/web/pdf_viewer.css";
@@ -55,7 +55,7 @@ function PdfPage({
     const canvas = document.createElement("canvas");
     const text = document.createElement("div");
     text.className = "textLayer";
-    canvas.setAttribute("aria-label", ja.pdf.pageCanvas(pageNumber));
+    canvas.setAttribute("aria-label", messages.pdf.pageCanvas(pageNumber));
     target.append(canvas);
     setError(false);
     void (async () => {
@@ -141,7 +141,7 @@ function PdfPage({
   }, [matches, selected, rendered, thumbnail]);
   return (
     <div ref={container} className={thumbnail ? "pdf-thumbnail" : "pdf-page"}>
-      {error ? <p role="alert">{ja.pdf.pageFailed}</p> : null}
+      {error ? <p role="alert">{messages.pdf.pageFailed}</p> : null}
     </div>
   );
 }
@@ -210,8 +210,8 @@ export function PdfViewer({
         if (active)
           setError(
             error?.name === "PasswordException"
-              ? ja.pdf.passwordProtected
-              : ja.pdf.loadFailed,
+              ? messages.pdf.passwordProtected
+              : messages.pdf.loadFailed,
           );
       });
     return () => {
@@ -258,7 +258,7 @@ export function PdfViewer({
       })().catch(() => {
         if (active) {
           setSearching(false);
-          setError(ja.pdf.searchFailed);
+          setError(messages.pdf.searchFailed);
         }
       });
     }, 200);
@@ -283,7 +283,7 @@ export function PdfViewer({
     return {
       previousPage: {
         id: "viewer:pdf-previous-page",
-        label: ja.pdf.previousPage,
+        label: messages.pdf.previousPage,
         disabled: !pdf || page <= 1,
         run: () => {
           if (pdf && page > 1) setPage(page - 1);
@@ -291,7 +291,7 @@ export function PdfViewer({
       },
       nextPage: {
         id: "viewer:pdf-next-page",
-        label: ja.pdf.nextPage,
+        label: messages.pdf.nextPage,
         disabled: !pdf || page >= pdf.numPages,
         run: () => {
           if (pdf && page < pdf.numPages) setPage(page + 1);
@@ -299,25 +299,27 @@ export function PdfViewer({
       },
       search: {
         id: "viewer:pdf-search",
-        label: ja.pdf.search,
+        label: messages.pdf.search,
         disabled: !pdf,
         run: () => searchInputRef.current?.focus(),
       },
       previousMatch: {
         id: "viewer:pdf-previous-match",
-        label: ja.pdf.previousMatch,
+        label: messages.pdf.previousMatch,
         disabled: !matches.length,
         run: () => selectMatch(selected - 1),
       },
       nextMatch: {
         id: "viewer:pdf-next-match",
-        label: ja.pdf.nextMatch,
+        label: messages.pdf.nextMatch,
         disabled: !matches.length,
         run: () => selectMatch(selected + 1),
       },
       fullscreen: {
         id: "viewer:pdf-fullscreen",
-        label: fullscreen ? ja.pdf.exitFullscreen : ja.pdf.fullscreen,
+        label: fullscreen
+          ? messages.pdf.exitFullscreen
+          : messages.pdf.fullscreen,
         disabled: !pdf,
         run: async () => {
           if (!pdf || !viewerRef.current) return;
@@ -329,7 +331,7 @@ export function PdfViewer({
               await viewerRef.current.requestFullscreen();
             }
           } catch {
-            setFullscreenError(ja.pdf.fullscreenFailed);
+            setFullscreenError(messages.pdf.fullscreenFailed);
           }
         },
       },
@@ -353,7 +355,7 @@ export function PdfViewer({
   return (
     <section
       ref={viewerRef}
-      aria-label={ja.pdf.title}
+      aria-label={messages.pdf.title}
       className="media-viewer pdf-viewer"
       onKeyDown={(event) => {
         if (
@@ -433,8 +435,8 @@ export function PdfViewer({
       <div className="viewer-toolbar">
         <button
           className="icon-button"
-          title={ja.pdf.previousPage}
-          aria-label={ja.pdf.previousPage}
+          title={messages.pdf.previousPage}
+          aria-label={messages.pdf.previousPage}
           type="button"
           disabled={commands.previousPage.disabled}
           onClick={commands.previousPage.run}
@@ -442,7 +444,7 @@ export function PdfViewer({
           <Icon name="previous" />
         </button>
         <label>
-          <span className="sr-only">{ja.pdf.page}</span>
+          <span className="sr-only">{messages.pdf.page}</span>
           <input
             type="number"
             min={1}
@@ -464,8 +466,8 @@ export function PdfViewer({
         <span>/ {pdf?.numPages ?? "—"}</span>
         <button
           className="icon-button"
-          title={ja.pdf.nextPage}
-          aria-label={ja.pdf.nextPage}
+          title={messages.pdf.nextPage}
+          aria-label={messages.pdf.nextPage}
           type="button"
           disabled={commands.nextPage.disabled}
           onClick={commands.nextPage.run}
@@ -473,7 +475,7 @@ export function PdfViewer({
           <Icon name="next" />
         </button>
         <label>
-          <span className="sr-only">{ja.pdf.scale}</span>
+          <span className="sr-only">{messages.pdf.scale}</span>
           <select
             value={scale}
             onChange={(event) => setScale(Number(event.currentTarget.value))}
@@ -505,19 +507,19 @@ export function PdfViewer({
       </div>
       <div className="viewer-toolbar">
         <label>
-          {ja.pdf.search}
+          {messages.pdf.search}
           <input
             ref={searchInputRef}
             value={query}
             disabled={!pdf}
             onChange={(event) => setQuery(event.currentTarget.value)}
-            placeholder={ja.pdf.caseSensitive}
+            placeholder={messages.pdf.caseSensitive}
           />
         </label>
         <button
           className="icon-button"
-          title={ja.pdf.previousMatch}
-          aria-label={ja.pdf.previousMatch}
+          title={messages.pdf.previousMatch}
+          aria-label={messages.pdf.previousMatch}
           type="button"
           disabled={commands.previousMatch.disabled}
           onClick={commands.previousMatch.run}
@@ -526,8 +528,8 @@ export function PdfViewer({
         </button>
         <button
           className="icon-button"
-          title={ja.pdf.nextMatch}
-          aria-label={ja.pdf.nextMatch}
+          title={messages.pdf.nextMatch}
+          aria-label={messages.pdf.nextMatch}
           type="button"
           disabled={commands.nextMatch.disabled}
           onClick={commands.nextMatch.run}
@@ -537,8 +539,8 @@ export function PdfViewer({
         {query ? (
           <span role="status">
             {searching
-              ? ja.pdf.searching
-              : ja.pdf.matchCount(
+              ? messages.pdf.searching
+              : messages.pdf.matchCount(
                   matches.length ? selected + 1 : 0,
                   matches.length,
                 )}
@@ -549,11 +551,14 @@ export function PdfViewer({
       {error ? (
         <p role="alert">{error}</p>
       ) : !pdf ? (
-        <p role="status">{ja.pdf.loading}</p>
+        <p role="status">{messages.pdf.loading}</p>
       ) : null}
       {pdf ? (
         <div className="pdf-layout">
-          <aside aria-label={ja.pdf.thumbnails} className="pdf-thumbnails">
+          <aside
+            aria-label={messages.pdf.thumbnails}
+            className="pdf-thumbnails"
+          >
             {Array.from(
               { length: pdf.numPages },
               (_value, index) => index + 1,
@@ -561,7 +566,7 @@ export function PdfViewer({
               <button
                 type="button"
                 key={number}
-                aria-label={ja.pdf.thumbnail(number)}
+                aria-label={messages.pdf.thumbnail(number)}
                 aria-pressed={page === number}
                 onClick={() => setPage(number)}
               >
@@ -574,7 +579,7 @@ export function PdfViewer({
             ref={pagesRef}
             className="pdf-pages"
             role="document"
-            aria-label={ja.pdf.pageCanvas(page)}
+            aria-label={messages.pdf.pageCanvas(page)}
             // biome-ignore lint/a11y/noNoninteractiveTabindex: the reading area receives native scrolling and PDF keyboard shortcuts.
             tabIndex={0}
             onPointerDown={(event) =>

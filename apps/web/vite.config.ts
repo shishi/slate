@@ -97,8 +97,8 @@ export default defineConfig({
       manifest: {
         name: "Slate",
         short_name: "Slate",
-        description: "オンラインメモツール",
-        lang: "ja",
+        description: "Edit the files in your own vault",
+        lang: "en",
         start_url: "/",
         display: "standalone",
         background_color: "#242b35",

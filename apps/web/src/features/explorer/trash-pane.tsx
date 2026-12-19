@@ -7,7 +7,8 @@ import type {
   VaultFileResponse,
   VaultTreeResponse,
 } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { locale } from "../../ui/language";
+import { messages } from "../../ui/messages";
 import { compareExtensions, pathBasename } from "./file-name";
 import { TrashPreview } from "./trash-preview";
 
@@ -98,7 +99,7 @@ function sortTrashItems(
 }
 
 function formatTrashedAt(value: string): string {
-  return new Date(value).toLocaleString("ja-JP");
+  return new Date(value).toLocaleString(locale);
 }
 
 function errorCode(error: unknown): string {
@@ -111,13 +112,13 @@ function errorCode(error: unknown): string {
 function displayError(code: string): string {
   switch (code) {
     case "destination_exists":
-      return ja.trash.occupied;
+      return messages.trash.occupied;
     case "vault_path_not_found":
-      return ja.trash.missing;
+      return messages.trash.missing;
     case "revision_conflict":
-      return ja.trash.changed;
+      return messages.trash.changed;
     default:
-      return ja.trash.failed(code);
+      return messages.trash.failed(code);
   }
 }
 
@@ -165,7 +166,7 @@ export function TrashPane({
       );
       setError(null);
     } catch {
-      setError(ja.trash.loadFailed);
+      setError(messages.trash.loadFailed);
     } finally {
       setLoading(false);
     }
@@ -199,9 +200,9 @@ export function TrashPane({
       const code = errorCode(nextError);
       setError(
         nextError instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
+          ? messages.app.operationUnconfirmed
           : nextError instanceof ApiError && nextError.code.endsWith("_partial")
-            ? ja.app.operationPartiallyCompleted
+            ? messages.app.operationPartiallyCompleted
             : displayError(code),
       );
       if (code === "destination_exists") {
@@ -224,14 +225,14 @@ export function TrashPane({
       setPendingTarget(null);
       if (result.warnings.includes("replica_refresh_pending")) {
         void refresh();
-        setError(ja.app.operationRefreshPending);
+        setError(messages.app.operationRefreshPending);
         return;
       }
       await refresh();
     } catch (nextError) {
       setError(
         nextError instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
+          ? messages.app.operationUnconfirmed
           : displayError(errorCode(nextError)),
       );
     } finally {
@@ -240,12 +241,12 @@ export function TrashPane({
   };
 
   return (
-    <section aria-label={ja.trash.title} className="trash-pane">
+    <section aria-label={messages.trash.title} className="trash-pane">
       <div className="trash-toolbar">
-        <span>{ja.trash.count(items.length)}</span>
+        <span>{messages.trash.count(items.length)}</span>
         <label className="sort-control">
           <select
-            aria-label={ja.explorer.sort}
+            aria-label={messages.explorer.sort}
             onChange={(event) => {
               const next = event.currentTarget.value as TrashSortOrder;
               sortOrderRef.current = next;
@@ -255,9 +256,9 @@ export function TrashPane({
             }}
             value={sortOrder}
           >
-            <option value="name">{ja.explorer.name}</option>
-            <option value="deleted">{ja.trash.deletedAt}</option>
-            <option value="type">{ja.media.type}</option>
+            <option value="name">{messages.explorer.name}</option>
+            <option value="deleted">{messages.trash.deletedAt}</option>
+            <option value="type">{messages.media.type}</option>
           </select>
         </label>
         <button
@@ -265,13 +266,17 @@ export function TrashPane({
           onClick={() => void refresh()}
           type="button"
         >
-          {ja.trash.refresh}
+          {messages.trash.refresh}
         </button>
       </div>
-      {loading && items.length === 0 ? <p>{ja.trash.loading}</p> : null}
-      {!loading && items.length === 0 ? <p>{ja.trash.empty}</p> : null}
+      {loading && items.length === 0 ? <p>{messages.trash.loading}</p> : null}
+      {!loading && items.length === 0 ? <p>{messages.trash.empty}</p> : null}
       {items.length > 0 ? (
-        <div aria-label={ja.trash.items} className="trash-list" role="listbox">
+        <div
+          aria-label={messages.trash.items}
+          className="trash-list"
+          role="listbox"
+        >
           {items.map((item) => (
             <button
               aria-selected={item.trashId === selectedId}
@@ -302,7 +307,7 @@ export function TrashPane({
                 <strong>
                   {pathBasename(item.originalPath ?? item.trashId)}
                 </strong>
-                <small>{item.originalPath ?? ja.trash.unknownPath}</small>
+                <small>{item.originalPath ?? messages.trash.unknownPath}</small>
                 {item.trashedAt &&
                 Number.isFinite(Date.parse(item.trashedAt)) ? (
                   <small>
@@ -341,7 +346,7 @@ export function TrashPane({
           onClick={() => void runRestore()}
           type="button"
         >
-          {ja.trash.restoreOriginal}
+          {messages.trash.restoreOriginal}
         </button>
         <button
           disabled={
@@ -354,7 +359,7 @@ export function TrashPane({
           }}
           type="button"
         >
-          {ja.trash.restoreElsewhere}
+          {messages.trash.restoreElsewhere}
         </button>
         <button
           className="danger-button"
@@ -365,17 +370,17 @@ export function TrashPane({
           }}
           type="button"
         >
-          {ja.trash.purge}
+          {messages.trash.purge}
         </button>
       </div>
       {pendingAction === "restore_as" && pendingTarget ? (
         <div
-          aria-label={ja.trash.restoreElsewhere}
+          aria-label={messages.trash.restoreElsewhere}
           className="trash-dialog"
           role="dialog"
         >
           <label>
-            {ja.trash.destination}
+            {messages.trash.destination}
             <input
               onChange={(event) =>
                 setDestinationPath(event.currentTarget.value)
@@ -391,7 +396,7 @@ export function TrashPane({
               }}
               type="button"
             >
-              {ja.common.cancel}
+              {messages.common.cancel}
             </button>
             <button
               disabled={!destinationPath.trim() || busy}
@@ -400,19 +405,19 @@ export function TrashPane({
               }
               type="button"
             >
-              {ja.trash.restoreHere}
+              {messages.trash.restoreHere}
             </button>
           </div>
         </div>
       ) : null}
       {pendingAction === "purge" && pendingTarget ? (
         <div
-          aria-label={ja.trash.confirmPurge}
+          aria-label={messages.trash.confirmPurge}
           className="trash-dialog"
           role="dialog"
         >
           <p>
-            {ja.trash.purgeWarning(
+            {messages.trash.purgeWarning(
               pendingTarget.originalPath ?? pendingTarget.trashId,
             )}
           </p>
@@ -424,7 +429,7 @@ export function TrashPane({
               }}
               type="button"
             >
-              {ja.common.cancel}
+              {messages.common.cancel}
             </button>
             <button
               className="danger-button"
@@ -432,7 +437,7 @@ export function TrashPane({
               onClick={() => void runPurge()}
               type="button"
             >
-              {ja.trash.executePurge}
+              {messages.trash.executePurge}
             </button>
           </div>
         </div>

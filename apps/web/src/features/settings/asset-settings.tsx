@@ -3,7 +3,16 @@ import { NetworkError } from "../../api/client";
 import type { ServerSettings } from "../../api/generated";
 import type { BrowserApi } from "../../app";
 import type { StorageOverview } from "../../sync/sync-engine";
-import { ja } from "../../ui/ja";
+import type { ReloadFailure, SyncServices } from "../../sync/sync-provider";
+import {
+  type LanguageSetting,
+  language,
+  loadLanguageSetting,
+  locale,
+  resolveLanguage,
+  saveLanguageSetting,
+} from "../../ui/language";
+import { messages } from "../../ui/messages";
 import type {
   LayoutState,
   PersistedDocumentViewMode,
@@ -18,8 +27,10 @@ export function AssetSettings({
   layout,
   onLayoutChange,
   onSettingsChange,
+  reloadPage,
+  reloading = false,
 }: {
-  initialSection?: "persistence" | "erase";
+  initialSection?: "language" | "persistence" | "erase";
   api: BrowserApi;
   onClose: () => void;
   readStorageOverview?: () => Promise<StorageOverview>;
@@ -27,6 +38,9 @@ export function AssetSettings({
   layout: LayoutState;
   onLayoutChange: (layout: LayoutState) => void;
   onSettingsChange?: (settings: ServerSettings) => void;
+  reloadPage?: SyncServices["reloadPage"];
+  /** Also true when the dialog was reopened while the page prepares to reload. */
+  reloading?: boolean;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const assetFoldersRef = useRef<HTMLDialogElement>(null);
@@ -61,6 +75,46 @@ export function AssetSettings({
   const secureContext = globalThis.isSecureContext === true;
   const canRequestPersistence =
     secureContext && typeof navigator.storage?.persist === "function";
+  const [languageSetting, setLanguageSetting] = useState(loadLanguageSetting);
+  const [changingLanguage, setChangingLanguage] = useState(false);
+  const reloadPending = changingLanguage || reloading;
+  const [languageError, setLanguageError] = useState<string | null>(null);
+  const hasUnsavedSettings =
+    savedSettings !== null &&
+    (assetDirectory !== savedSettings.assetDirectory ||
+      autoUpdateLinks !== (savedSettings.autoUpdateLinks ?? true) ||
+      textWarningMiB !== (savedSettings.textWarningMiB ?? 10) ||
+      textMaxMiB !== (savedSettings.textMaxMiB ?? 50));
+  const changeLanguage = async (next: LanguageSetting) => {
+    const previous = languageSetting;
+    setLanguageSetting(next);
+    setLanguageError(null);
+    let failure: ReloadFailure | "unsaved" | null = null;
+    if (reloadPage && resolveLanguage(next) !== language) {
+      setChangingLanguage(true);
+      failure = hasUnsavedSettings
+        ? "unsaved"
+        : await reloadPage(() => saveLanguageSetting(next));
+    } else {
+      try {
+        saveLanguageSetting(next);
+      } catch {
+        failure = "setting";
+      }
+    }
+    if (!failure) return;
+    setChangingLanguage(false);
+    setLanguageSetting(previous);
+    setLanguageError(
+      {
+        busy: messages.settings.languageBusy,
+        offline: messages.settings.languageOffline,
+        drafts: messages.settings.languageFailed,
+        setting: messages.settings.languageStorageFailed,
+        unsaved: messages.settings.languageUnsaved,
+      }[failure],
+    );
+  };
   const [localFonts, setLocalFonts] = useState<string[]>([]);
   const [loadingFonts, setLoadingFonts] = useState(false);
   const [fontNotice, setFontNotice] = useState<string | null>(null);
@@ -87,9 +141,9 @@ export function AssetSettings({
         (a, b) => a.localeCompare(b),
       );
       setLocalFonts(families);
-      setFontNotice(ja.settings.localFontsLoaded(families.length));
+      setFontNotice(messages.settings.localFontsLoaded(families.length));
     } catch {
-      setFontNotice(ja.settings.localFontsFailed);
+      setFontNotice(messages.settings.localFontsFailed);
     } finally {
       setLoadingFonts(false);
     }
@@ -105,12 +159,12 @@ export function AssetSettings({
       );
       setPersistenceNotice(
         granted
-          ? ja.settings.persistenceSuccess
-          : ja.settings.persistenceRejected,
+          ? messages.settings.persistenceSuccess
+          : messages.settings.persistenceRejected,
       );
       setStorageRead((current) => current + 1);
     } catch {
-      setPersistenceNotice(ja.settings.persistenceFailed);
+      setPersistenceNotice(messages.settings.persistenceFailed);
     } finally {
       setRequestingPersistence(false);
     }
@@ -127,7 +181,7 @@ export function AssetSettings({
         if (active) setStorageOverview(overview);
       })
       .catch(() => {
-        if (active) setStorageError(ja.settings.storageFailed);
+        if (active) setStorageError(messages.settings.storageFailed);
       })
       .finally(() => {
         if (active) setStorageLoading(false);
@@ -147,6 +201,8 @@ export function AssetSettings({
       section?.scrollIntoView?.({ block: "nearest" });
       section?.focus();
     }
+    if (initialSection === "language")
+      dialog.querySelector<HTMLElement>("[name=language]")?.focus();
     return () => {
       if (dialog.open && typeof dialog.close === "function") dialog.close();
     };
@@ -178,7 +234,7 @@ export function AssetSettings({
           setLoaded(true);
         }
       } catch {
-        if (active) setError(ja.settings.loadFailed);
+        if (active) setError(messages.settings.loadFailed);
       } finally {
         if (active) setLoading(false);
       }
@@ -206,12 +262,12 @@ export function AssetSettings({
       setTextWarningMiB(settings.textWarningMiB ?? 10);
       setTextMaxMiB(settings.textMaxMiB ?? 50);
       onSettingsChange?.(settings);
-      setNotice(ja.settings.saved);
+      setNotice(messages.settings.saved);
     } catch (error) {
       setError(
         error instanceof NetworkError
-          ? ja.settings.saveUnconfirmed
-          : ja.settings.saveFailed,
+          ? messages.settings.saveUnconfirmed
+          : messages.settings.saveFailed,
       );
     } finally {
       setSaving(false);
@@ -231,13 +287,15 @@ export function AssetSettings({
     >
       <header className="settings-heading">
         <h2 id="asset-settings-title">
-          {confirmErasure ? ja.settings.eraseTitle : ja.settings.title}
+          {confirmErasure
+            ? messages.settings.eraseTitle
+            : messages.settings.title}
         </h2>
         <button
           type="button"
           className="icon-button"
-          aria-label={ja.common.close}
-          title={ja.common.close}
+          aria-label={messages.common.close}
+          title={messages.common.close}
           onClick={onClose}
         >
           <span aria-hidden="true">×</span>
@@ -245,14 +303,14 @@ export function AssetSettings({
       </header>
       {confirmErasure ? (
         <>
-          <p>{ja.settings.eraseLocal}</p>
-          <p>{ja.settings.eraseServer}</p>
-          <p>{ja.settings.eraseRequests}</p>
+          <p>{messages.settings.eraseLocal}</p>
+          <p>{messages.settings.eraseServer}</p>
+          <p>{messages.settings.eraseRequests}</p>
           <button type="button" onClick={() => setConfirmErasure(false)}>
-            {ja.common.cancel}
+            {messages.common.cancel}
           </button>
           <button type="button" onClick={() => void eraseLocalData?.()}>
-            {ja.settings.erase}
+            {messages.settings.erase}
           </button>
         </>
       ) : (
@@ -261,21 +319,53 @@ export function AssetSettings({
             className="device-settings"
             aria-labelledby="device-settings-title"
           >
-            <h3 id="device-settings-title">{ja.settings.deviceTitle}</h3>
-            <p className="settings-help">{ja.settings.deviceScope}</p>
-            <h4>{ja.settings.fontsTitle}</h4>
+            <h3 id="device-settings-title">{messages.settings.deviceTitle}</h3>
+            <p className="settings-help">{messages.settings.deviceScope}</p>
+            <label>
+              {messages.settings.languageTitle}
+              <select
+                aria-describedby="language-settings-description"
+                name="language"
+                disabled={reloadPending}
+                value={languageSetting}
+                onChange={(event) =>
+                  void changeLanguage(
+                    event.currentTarget.value as LanguageSetting,
+                  )
+                }
+              >
+                <option value="browser">
+                  {messages.settings.languageBrowser}
+                </option>
+                <option value="ja" lang="ja">
+                  日本語
+                </option>
+                <option value="en" lang="en">
+                  English
+                </option>
+              </select>
+            </label>
+            <p className="settings-help" id="language-settings-description">
+              {messages.settings.languageHelp}
+            </p>
+            {languageError ? <p role="alert">{languageError}</p> : null}
+            <h4>{messages.settings.fontsTitle}</h4>
             {(
               [
-                ["uiFontFamily", ja.settings.uiFont, ja.settings.uiFontName],
+                [
+                  "uiFontFamily",
+                  messages.settings.uiFont,
+                  messages.settings.uiFontName,
+                ],
                 [
                   "textFontFamily",
-                  ja.settings.textFont,
-                  ja.settings.textFontName,
+                  messages.settings.textFont,
+                  messages.settings.textFontName,
                 ],
                 [
                   "codeFontFamily",
-                  ja.settings.codeFont,
-                  ja.settings.codeFontName,
+                  messages.settings.codeFont,
+                  messages.settings.codeFontName,
                 ],
               ] as const
             ).map(([key, label, nameLabel]) => {
@@ -302,9 +392,9 @@ export function AssetSettings({
                       }}
                     >
                       <option value="">
-                        {ja.settings.defaultFont(bundled[0] ?? "")}
+                        {messages.settings.defaultFont(bundled[0] ?? "")}
                       </option>
-                      <optgroup label={ja.settings.bundledFonts}>
+                      <optgroup label={messages.settings.bundledFonts}>
                         {bundled
                           .toSorted((a, b) => a.localeCompare(b))
                           .map((family) => (
@@ -314,7 +404,7 @@ export function AssetSettings({
                           ))}
                       </optgroup>
                       {localFonts.length > 0 ? (
-                        <optgroup label={ja.settings.localFonts}>
+                        <optgroup label={messages.settings.localFonts}>
                           {localFonts
                             .filter((family) => !bundled.includes(family))
                             .map((family) => (
@@ -327,7 +417,9 @@ export function AssetSettings({
                       {value && !available.includes(value) ? (
                         <option value={value}>{value}</option>
                       ) : null}
-                      <option value="custom">{ja.settings.customFont}</option>
+                      <option value="custom">
+                        {messages.settings.customFont}
+                      </option>
                     </select>
                   </label>
                   {manual ? (
@@ -351,7 +443,7 @@ export function AssetSettings({
                 </div>
               );
             })}
-            <p className="settings-help">{ja.settings.fontHelp}</p>
+            <p className="settings-help">{messages.settings.fontHelp}</p>
             <div className="font-actions">
               <button
                 type="button"
@@ -359,8 +451,8 @@ export function AssetSettings({
                 onClick={() => void loadLocalFonts()}
               >
                 {loadingFonts
-                  ? ja.settings.loadingLocalFonts
-                  : ja.settings.loadLocalFonts}
+                  ? messages.settings.loadingLocalFonts
+                  : messages.settings.loadLocalFonts}
               </button>
               <button
                 type="button"
@@ -374,20 +466,20 @@ export function AssetSettings({
                   });
                 }}
               >
-                {ja.settings.resetFonts}
+                {messages.settings.resetFonts}
               </button>
             </div>
             <p className="settings-help">
               {canListFonts
-                ? ja.settings.localFontsHelp
-                : ja.settings.localFontsUnavailable}
+                ? messages.settings.localFontsHelp
+                : messages.settings.localFontsUnavailable}
             </p>
             {fontNotice ? <p role="status">{fontNotice}</p> : null}
             {(
               [
-                ["editorLineWrapping", ja.settings.lineWrapping],
-                ["editorLineNumbers", ja.settings.lineNumbers],
-                ["scrollSyncEnabled", ja.settings.scrollSync],
+                ["editorLineWrapping", messages.settings.lineWrapping],
+                ["editorLineNumbers", messages.settings.lineNumbers],
+                ["scrollSyncEnabled", messages.settings.scrollSync],
               ] as const
             ).map(([key, label]) => (
               <label key={key}>
@@ -406,8 +498,8 @@ export function AssetSettings({
             ))}
             {(
               [
-                ["markdownViewMode", ja.settings.markdownMode],
-                ["htmlViewMode", ja.settings.htmlMode],
+                ["markdownViewMode", messages.settings.markdownMode],
+                ["htmlViewMode", messages.settings.htmlMode],
               ] as const
             ).map(([key, label]) => (
               <label key={key}>
@@ -422,9 +514,9 @@ export function AssetSettings({
                     })
                   }
                 >
-                  <option value="source">{ja.common.source}</option>
-                  <option value="safe">{ja.common.safePreview}</option>
-                  <option value="split">{ja.common.splitPreview}</option>
+                  <option value="source">{messages.common.source}</option>
+                  <option value="safe">{messages.common.safePreview}</option>
+                  <option value="split">{messages.common.splitPreview}</option>
                 </select>
               </label>
             ))}
@@ -435,15 +527,15 @@ export function AssetSettings({
               void save();
             }}
           >
-            <h3>{ja.settings.sharedTitle}</h3>
-            <p className="settings-help">{ja.settings.sharedScope}</p>
+            <h3>{messages.settings.sharedTitle}</h3>
+            <p className="settings-help">{messages.settings.sharedScope}</p>
             <label>
-              {ja.settings.assetDirectory}
+              {messages.settings.assetDirectory}
               <input
                 aria-describedby="asset-settings-description"
                 autoComplete="off"
                 name="assetDirectory"
-                disabled={!loaded || saving}
+                disabled={!loaded || saving || reloadPending}
                 onChange={(event) => {
                   setAssetDirectory(event.currentTarget.value);
                   setNotice(null);
@@ -454,7 +546,7 @@ export function AssetSettings({
               />
             </label>
             <p className="settings-help" id="asset-settings-description">
-              {ja.settings.assetDescription}
+              {messages.settings.assetDescription}
             </p>
             {savedSettings ? (
               <>
@@ -464,7 +556,9 @@ export function AssetSettings({
                   aria-haspopup="dialog"
                   onClick={() => setShowAssetFolders(true)}
                 >
-                  {ja.settings.assetFoldersButton(assetDirectories.length)}
+                  {messages.settings.assetFoldersButton(
+                    assetDirectories.length,
+                  )}
                 </button>
                 {showAssetFolders ? (
                   <dialog
@@ -480,12 +574,12 @@ export function AssetSettings({
                   >
                     <header className="asset-folders-heading">
                       <h2 id="asset-folders-title">
-                        {ja.settings.assetFoldersTitle}
+                        {messages.settings.assetFoldersTitle}
                       </h2>
                       <button
                         type="button"
                         className="icon-button"
-                        aria-label={ja.common.close}
+                        aria-label={messages.common.close}
                         onClick={() => {
                           assetFoldersRef.current?.close?.();
                           setShowAssetFolders(false);
@@ -495,7 +589,7 @@ export function AssetSettings({
                       </button>
                     </header>
                     <p className="settings-help">
-                      {ja.settings.assetFoldersDescription}
+                      {messages.settings.assetFoldersDescription}
                     </p>
                     <ul
                       aria-labelledby="asset-folders-title"
@@ -507,7 +601,7 @@ export function AssetSettings({
                         <li key={directory}>
                           <code>{directory}</code>
                           {directory === savedSettings.assetDirectory
-                            ? ` — ${ja.settings.currentAssetDirectory}`
+                            ? ` — ${messages.settings.currentAssetDirectory}`
                             : null}
                         </li>
                       ))}
@@ -521,31 +615,33 @@ export function AssetSettings({
                 type="checkbox"
                 aria-describedby="link-update-description"
                 checked={autoUpdateLinks}
-                disabled={!loaded || saving}
+                disabled={!loaded || saving || reloadPending}
                 onChange={(event) => {
                   setAutoUpdateLinks(event.currentTarget.checked);
                   setNotice(null);
                 }}
               />
-              {ja.settings.autoUpdateLinks}
+              {messages.settings.autoUpdateLinks}
             </label>
             <p className="settings-help" id="link-update-description">
-              {ja.settings.linkUpdateDescription}
+              {messages.settings.linkUpdateDescription}
             </p>
             <details className="settings-details">
-              <summary>{ja.settings.excludedEntriesTitle}</summary>
-              <p className="settings-help">{ja.settings.excludedEntries}</p>
+              <summary>{messages.settings.excludedEntriesTitle}</summary>
+              <p className="settings-help">
+                {messages.settings.excludedEntries}
+              </p>
             </details>
-            <h4>{ja.settings.textLimitsTitle}</h4>
+            <h4>{messages.settings.textLimitsTitle}</h4>
             <div className="settings-fields">
               <label>
-                {ja.settings.textWarningMiB}
+                {messages.settings.textWarningMiB}
                 <input
                   type="number"
                   min="0"
                   step="any"
                   required
-                  disabled={!loaded || saving}
+                  disabled={!loaded || saving || reloadPending}
                   value={textWarningMiB}
                   onChange={(event) => {
                     setTextWarningMiB(event.currentTarget.valueAsNumber);
@@ -554,13 +650,13 @@ export function AssetSettings({
                 />
               </label>
               <label>
-                {ja.settings.textMaxMiB}
+                {messages.settings.textMaxMiB}
                 <input
                   type="number"
                   min={textWarningMiB}
                   step="any"
                   required
-                  disabled={!loaded || saving}
+                  disabled={!loaded || saving || reloadPending}
                   value={textMaxMiB}
                   onChange={(event) => {
                     setTextMaxMiB(event.currentTarget.valueAsNumber);
@@ -569,68 +665,71 @@ export function AssetSettings({
                 />
               </label>
             </div>
-            {loading ? <p role="status">{ja.settings.loading}</p> : null}
+            {loading ? <p role="status">{messages.settings.loading}</p> : null}
             {error ? <p role="alert">{error}</p> : null}
             {notice ? <p role="status">{notice}</p> : null}
             <div className="dialog-actions">
               <button
-                disabled={!loaded || !api.updateSettings || saving}
+                disabled={
+                  !loaded || !api.updateSettings || saving || reloadPending
+                }
                 type="submit"
               >
-                {saving ? ja.common.saving : ja.common.save}
+                {saving ? messages.common.saving : messages.common.save}
               </button>
             </div>
           </form>
           <section aria-labelledby="local-storage-title">
-            <h3 id="local-storage-title">{ja.settings.storageTitle}</h3>
-            <p>{ja.settings.storageScope}</p>
+            <h3 id="local-storage-title">{messages.settings.storageTitle}</h3>
+            <p>{messages.settings.storageScope}</p>
             {storageOverview ? (
               <>
                 <p>
-                  {ja.settings.usage}{" "}
+                  {messages.settings.usage}{" "}
                   {storageOverview.estimate?.usage === undefined ? (
-                    ja.common.unavailable
+                    messages.common.unavailable
                   ) : (
                     <span>
-                      {storageOverview.estimate.usage.toLocaleString("ja-JP")}{" "}
-                      {ja.common.bytes}
+                      {storageOverview.estimate.usage.toLocaleString(locale)}{" "}
+                      {messages.common.bytes}
                     </span>
                   )}
                 </p>
                 <p>
-                  {ja.settings.capacity}{" "}
+                  {messages.settings.capacity}{" "}
                   {storageOverview.estimate?.quota === undefined ? (
-                    ja.common.unavailable
+                    messages.common.unavailable
                   ) : (
                     <span>
-                      {storageOverview.estimate.quota.toLocaleString("ja-JP")}{" "}
-                      {ja.common.bytes}
+                      {storageOverview.estimate.quota.toLocaleString(locale)}{" "}
+                      {messages.common.bytes}
                     </span>
                   )}
                 </p>
                 <p>
-                  {ja.settings.persistence}{" "}
+                  {messages.settings.persistence}{" "}
                   {storageOverview.persistentStorage === null
-                    ? ja.settings.persistenceUnknown
+                    ? messages.settings.persistenceUnknown
                     : storageOverview.persistentStorage
-                      ? ja.settings.persistenceGranted
-                      : ja.settings.persistenceDenied}
+                      ? messages.settings.persistenceGranted
+                      : messages.settings.persistenceDenied}
                 </p>
-                <h4>{ja.settings.onlineOnly}</h4>
+                <h4>{messages.settings.onlineOnly}</h4>
                 {storageOverview.onlineOnlyFiles.length === 0 ? (
-                  <p>{ja.settings.noOnlineOnly}</p>
+                  <p>{messages.settings.noOnlineOnly}</p>
                 ) : (
                   <ul className="storage-overview-files">
                     {storageOverview.onlineOnlyFiles.map((file) => (
                       <li key={file.path}>
                         <span>{file.path}</span> —{" "}
-                        {file.size.toLocaleString("ja-JP")} {ja.common.bytes} —{" "}
+                        {file.size.toLocaleString(locale)}{" "}
+                        {messages.common.bytes} —{" "}
                         <span>
                           {file.cacheExclusion === "lru"
-                            ? ja.settings.excludedOld
+                            ? messages.settings.excludedOld
                             : file.cacheExclusion === "quota"
-                              ? ja.settings.excludedInitial
-                              : ja.settings.exclusionUnknown}
+                              ? messages.settings.excludedInitial
+                              : messages.settings.exclusionUnknown}
                         </span>
                       </li>
                     ))}
@@ -639,59 +738,65 @@ export function AssetSettings({
               </>
             ) : null}
             <div className="storage-protection" tabIndex={-1}>
-              <h4>{ja.settings.persistenceTitle}</h4>
+              <h4>{messages.settings.persistenceTitle}</h4>
               <p className="settings-help">
-                {ja.settings.persistenceDescription}
+                {messages.settings.persistenceDescription}
               </p>
               {!secureContext ? (
                 <p className="settings-help">
-                  {ja.settings.persistenceNeedsHttps}
+                  {messages.settings.persistenceNeedsHttps}
                 </p>
               ) : !canRequestPersistence ? (
                 <p className="settings-help">
-                  {ja.settings.persistenceUnsupported}
+                  {messages.settings.persistenceUnsupported}
                 </p>
               ) : storageOverview?.persistentStorage !== true ? (
                 <>
-                  <p className="settings-help">{ja.settings.persistenceHelp}</p>
+                  <p className="settings-help">
+                    {messages.settings.persistenceHelp}
+                  </p>
                   <button
                     type="button"
                     disabled={requestingPersistence || storageLoading}
                     onClick={() => void requestPersistence()}
                   >
                     {requestingPersistence
-                      ? ja.settings.persistenceRequesting
-                      : ja.settings.persistenceRequest}
+                      ? messages.settings.persistenceRequesting
+                      : messages.settings.persistenceRequest}
                   </button>
                 </>
               ) : null}
               {persistenceNotice ? (
                 <p role="status">{persistenceNotice}</p>
               ) : null}
-              <p className="settings-help">{ja.settings.persistenceWarning}</p>
+              <p className="settings-help">
+                {messages.settings.persistenceWarning}
+              </p>
             </div>
             {storageLoading ? (
-              <p role="status">{ja.settings.storageLoading}</p>
+              <p role="status">{messages.settings.storageLoading}</p>
             ) : null}
             {storageError ? <p role="alert">{storageError}</p> : null}
             {!readStorageOverview ? (
-              <p>{ja.settings.storageUnavailable}</p>
+              <p>{messages.settings.storageUnavailable}</p>
             ) : null}
             <button
               disabled={!readStorageOverview || storageLoading}
               onClick={() => setStorageRead((current) => current + 1)}
               type="button"
             >
-              {ja.settings.refresh}
+              {messages.settings.refresh}
             </button>
             <button
               type="button"
-              disabled={!eraseLocalData}
+              disabled={!eraseLocalData || reloadPending}
               onClick={() => setConfirmErasure(true)}
             >
-              {ja.settings.eraseVault}
+              {messages.settings.eraseVault}
             </button>
-            {!eraseLocalData ? <p>{ja.settings.eraseUnavailable}</p> : null}
+            {!eraseLocalData ? (
+              <p>{messages.settings.eraseUnavailable}</p>
+            ) : null}
           </section>
         </>
       )}

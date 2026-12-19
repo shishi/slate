@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import { Icon } from "../../ui/icon";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { DownloadLink } from "./media-viewer";
 
@@ -60,7 +60,7 @@ export function ImageViewer({
     () => [
       {
         id: "viewer:image-zoom-in",
-        label: ja.image.zoomIn,
+        label: messages.image.zoomIn,
         icon: "zoomIn",
         detail: path,
         run: () => {
@@ -77,7 +77,7 @@ export function ImageViewer({
       },
       {
         id: "viewer:image-zoom-out",
-        label: ja.image.zoomOut,
+        label: messages.image.zoomOut,
         icon: "zoomOut",
         detail: path,
         run: () => {
@@ -96,7 +96,7 @@ export function ImageViewer({
       },
       {
         id: "viewer:image-actual",
-        label: ja.image.actualSize,
+        label: messages.image.actualSize,
         detail: path,
         run: () => {
           setSizing("actual");
@@ -105,7 +105,7 @@ export function ImageViewer({
       },
       {
         id: "viewer:image-fit",
-        label: ja.image.fit,
+        label: messages.image.fit,
         icon: "fit",
         detail: path,
         run: () => {
@@ -115,33 +115,33 @@ export function ImageViewer({
       },
       {
         id: "viewer:image-rotate-left",
-        label: ja.image.rotateLeft,
+        label: messages.image.rotateLeft,
         icon: "rotateLeft",
         detail: path,
         run: () => setRotation((value) => value - 90),
       },
       {
         id: "viewer:image-rotate-right",
-        label: ja.image.rotateRight,
+        label: messages.image.rotateRight,
         icon: "rotateRight",
         detail: path,
         run: () => setRotation((value) => value + 90),
       },
       {
         id: "viewer:image-fullscreen",
-        label: ja.image.fullscreen,
+        label: messages.image.fullscreen,
         icon: "fullscreen",
         detail: path,
         run: () => {
           setFullscreenError(null);
           const request = stageRef.current?.requestFullscreen;
           if (!request || !stageRef.current) {
-            setFullscreenError(ja.image.fullscreenFailed);
+            setFullscreenError(messages.image.fullscreenFailed);
             return;
           }
           void request
             .call(stageRef.current)
-            .catch(() => setFullscreenError(ja.image.fullscreenFailed));
+            .catch(() => setFullscreenError(messages.image.fullscreenFailed));
         },
       },
     ],
@@ -203,9 +203,9 @@ export function ImageViewer({
   };
 
   return (
-    <section aria-label={ja.image.title} className="media-viewer">
+    <section aria-label={messages.image.title} className="media-viewer">
       <div
-        aria-label={ja.image.toolbar}
+        aria-label={messages.image.toolbar}
         className="viewer-toolbar"
         role="toolbar"
       >
@@ -231,10 +231,10 @@ export function ImageViewer({
         {fullscreenError ? <span role="alert">{fullscreenError}</span> : null}
       </div>
       {failedUrl === contentUrl ? (
-        <p role="alert">{ja.image.loadFailed}</p>
+        <p role="alert">{messages.image.loadFailed}</p>
       ) : null}
       <figure
-        aria-label={ja.image.stage}
+        aria-label={messages.image.stage}
         className="image-stage"
         data-panning={panning}
         onPointerDown={(event) => {

@@ -1,4 +1,4 @@
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 export type MarkdownEditCommand =
   | "bold"
   | "italic"
@@ -131,7 +131,7 @@ function codeSpanEdit(
     selection,
     `${delimiter}${padding}`,
     `${padding}${delimiter}`,
-    ja.editor.code,
+    messages.editor.code,
   );
 }
 
@@ -244,7 +244,7 @@ function footnoteEdit(
       ? "\n"
       : "\n\n";
   const definitionPrefix = `[^${id}]: `;
-  const definition = `${definitionPrefix}${ja.editor.footnote}`;
+  const definition = `${definitionPrefix}${messages.editor.footnote}`;
 
   if (selection.to === source.length) {
     const insertion = `${reference}${separator}${definition}`;
@@ -257,7 +257,7 @@ function footnoteEdit(
       changes: [{ ...selection, insert: insertion }],
       selection: {
         anchor: bodyStart,
-        head: bodyStart + ja.editor.footnote.length,
+        head: bodyStart + messages.editor.footnote.length,
       },
     };
   }
@@ -276,7 +276,7 @@ function footnoteEdit(
     ],
     selection: {
       anchor: bodyStart,
-      head: bodyStart + ja.editor.footnote.length,
+      head: bodyStart + messages.editor.footnote.length,
     },
   };
 }
@@ -288,22 +288,28 @@ export function applyMarkdownEdit(
 ): MarkdownEdit {
   const selection = normalizeSelection(source, rawSelection);
   if (command === "bold") {
-    return inlineEdit(source, selection, "**", "**", ja.editor.bold);
+    return inlineEdit(source, selection, "**", "**", messages.editor.bold);
   }
   if (command === "italic") {
-    return inlineEdit(source, selection, "*", "*", ja.editor.italic);
+    return inlineEdit(source, selection, "*", "*", messages.editor.italic);
   }
   if (command === "strikethrough") {
-    return inlineEdit(source, selection, "~~", "~~", ja.editor.strikethrough);
+    return inlineEdit(
+      source,
+      selection,
+      "~~",
+      "~~",
+      messages.editor.strikethrough,
+    );
   }
   if (command === "highlight") {
-    return inlineEdit(source, selection, "==", "==", ja.editor.highlight);
+    return inlineEdit(source, selection, "==", "==", messages.editor.highlight);
   }
   if (command === "inline-code") {
     return codeSpanEdit(source, selection);
   }
   if (command === "inline-math") {
-    return inlineEdit(source, selection, "$", "$", ja.editor.math);
+    return inlineEdit(source, selection, "$", "$", messages.editor.math);
   }
   if (isMarkdownLineCommand(command)) {
     return lineEdit(source, selection, command);
@@ -315,17 +321,18 @@ export function applyMarkdownEdit(
           .split("\n")
           .map((line) => `> ${line}`)
           .join("\n")
-      : ja.editor.calloutBody;
+      : messages.editor.calloutBody;
     const edit = blockEdit(
       source,
       selection,
-      ja.editor.calloutHeading,
+      messages.editor.calloutHeading,
       "",
       body,
     );
     if (!selected) {
       edit.selection.anchor += 2;
-      edit.selection.head = edit.selection.anchor + ja.editor.content.length;
+      edit.selection.head =
+        edit.selection.anchor + messages.editor.content.length;
     }
     return edit;
   }
@@ -337,7 +344,7 @@ export function applyMarkdownEdit(
       selection,
       "```\n",
       "\n```",
-      selected || ja.editor.code,
+      selected || messages.editor.code,
     );
   }
   if (command === "math-block") {
@@ -346,7 +353,7 @@ export function applyMarkdownEdit(
       selection,
       "$$\n",
       "\n$$",
-      selected || ja.editor.math,
+      selected || messages.editor.math,
     );
   }
   return blockEdit(

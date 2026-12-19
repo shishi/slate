@@ -85,21 +85,21 @@ The IndexedDB on each device is at version 9. Drafts, unsent operations, and con
 
 Where files were stored in IndexedDB instead of OPFS, Slate moves them to the new location one at a time. The file being processed exists in both places during migration, so extra free space is required.
 
-Where Web Locks are available, Slate does not migrate while a tab with an old version is open. It shows **別の Slate タブを閉じてから再試行してください。** (Close other Slate tabs, then try again.) Close the old tabs and select **再試行** (Retry) to migrate and start.
+Where Web Locks are available, Slate does not migrate while a tab with an old version is open. It shows **Close other Slate tabs, then try again.** Close the old tabs and select **Retry** to migrate and start.
 
-If there is not enough free space, free some up and then select **再試行** (Retry).
+If there is not enough free space, free some up and then select **Retry**.
 
 Migration proceeds record by record. If it stops partway, the device holds both records already in the new format and records still in the original format. Neither is lost, and migration continues on retry or at the next start. Slate does not start until migration finishes.
 
 Where Web Locks are unavailable, the tab that starts performs the migration immediately. Save what you are editing in the old version and close its tab before you open the new version.
 
-If the Service Worker that reads files is outdated, Slate shows a screen that asks you to update the app. Select **再試行** (Retry) to apply the downloaded update and reopen the page. If a connection is required, reconnect and retry.
+If the Service Worker that reads files is outdated, Slate shows a screen that asks you to update the app. Select **Retry** to apply the downloaded update and reopen the page. If a connection is required, reconnect and retry.
 
 ### Roll back to a version that cannot read device data version 9
 
 A device that has migrated to version 9 cannot open an old version that supports only up to 8. The same applies to a device whose migration stopped partway. Opening the old version there shows **ローカルデータを準備できませんでした。再試行してください。** (Local data could not be prepared. Try again.), and selecting **再試行** (Retry) does not open it either. The only way to open the old version is to delete the Slate site data for that device in the browser settings.
 
-Deleting site data permanently removes everything that exists only on that device. [Server backups](#back-up-and-restore) do not include it either. Even if the sync status is **同期済み** (Synced), the device may still hold data that exists nowhere else. Examples, not a complete list:
+Deleting site data permanently removes everything that exists only on that device. [Server backups](#back-up-and-restore) do not include it either. Even if the sync status is **Synced**, the device may still hold data that exists nowhere else. Examples, not a complete list:
 
 - Edits and uploads not yet sent
 - Originals of uploads and attachments that the server did not accept
@@ -116,11 +116,11 @@ For each device, choose one of the following.
 
 To confirm a device:
 
-1. Open the new version of Slate on each device and use **Vault 全体を同期** (Sync the whole vault) to send everything that can be sent. If a device shows **競合** (Conflict), **保存エラー** (Save error), or **容量エラー** (Storage error), resolve it and sync again.
-2. Send anything that remains only on the device to the server through the interface, or save it outside Slate. The following are examples of what you can do. On devices from which you sent something, finish sending with **Vault 全体を同期** (Sync the whole vault) again.
-   - Open the sync details from the **Vault 全体を同期** (Sync the whole vault) button. For upload items that begin with **操作は受け付けられませんでした。** (The operation was not accepted.) or **一部の変更が完了しています。** (Some changes are complete.), you can save the original with **元のファイルをダウンロード** (Download the original file).
-   - You can also open items under **移動前の編集を復旧** (Recover edits from before the move) from the command palette with **未同期編集の復旧候補を表示** (Show recovery candidates for unsynced edits). Send edits with **現在のファイルへ再適用** (Reapply to the current file). Alternatively, enter a destination in **コピー先のパス** (Destination path) and select **指定先へコピー** (Copy to the specified destination). Send uploaded files with **指定先へコピー** (Copy to the specified destination). Leave items that you can neither reapply nor copy. Discarding an item also removes its file from the device.
-   - For files that remain under **共有されたファイル** (Shared files), open the target document and select **この文書の末尾に添付** (Attach to the end of this document).
+1. Open the new version of Slate on each device and use **Sync the whole vault** to send everything that can be sent. If a device shows **Conflict**, **Save error**, or **Storage error**, resolve it and sync again.
+2. Send anything that remains only on the device to the server through the interface, or save it outside Slate. The following are examples of what you can do. On devices from which you sent something, finish sending with **Sync the whole vault** again.
+   - Open the sync details from the **Sync the whole vault** button. For upload items that begin with **The operation was not accepted.** or **Some changes are complete.**, you can save the original with **Download the original file**.
+   - You can also open items under **Recover edits from before the move** from the command palette with **Show recovery candidates for unsynced edits**. Send edits with **Reapply to the current file**. Alternatively, enter a destination in **Destination path** and select **Copy to the specified destination**. Send uploaded files with **Copy to the specified destination**. Leave items that you can neither reapply nor copy. Discarding an item also removes its file from the device.
+   - For files that remain under **Shared files**, open the target document and select **Attach to the end of this document**.
 3. Compare the files you created, edited, or uploaded on that device with the vault on the server. Open the files in the server's vault folder and confirm that every file you need is there and up to date. If a device still holds something you cannot retrieve through the interface, treat it as a device you cannot confirm until you have confirmed that the file is on the server. An example is a file held by an item awaiting recovery from a move to the trash or a copy. You also cannot retrieve drafts of files that cannot be opened, or text from a partly applied replacement.
 4. After you have decided on one option for every device, roll back the server.
 5. Only on confirmed devices, delete the Slate site data in the browser settings and reopen Slate. The old version creates new device data and starts. Set up the device settings again.

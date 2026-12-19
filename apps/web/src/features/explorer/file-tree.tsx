@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import { useTouchLongPress } from "../../ui/use-touch-long-press";
 import type { WorkspaceCommand } from "../workspace/command-switcher";
 import { EntryActions } from "./entry-actions";
@@ -376,8 +376,8 @@ export function FileTree({
       node.entry.type === "directory" && expanded.has(node.entry.path),
   );
   const folderToggleLabel = hasExpandedFolder
-    ? ja.explorer.collapseAll
-    : ja.explorer.expandAll;
+    ? messages.explorer.collapseAll
+    : messages.explorer.expandAll;
 
   const persistPreferences = (
     nextHiddenVisible = hiddenVisible,
@@ -425,8 +425,8 @@ export function FileTree({
     const single = commandEntries.length === 1 ? commandEntries[0] : undefined;
     const paths = topLevelPaths(commandEntries.map(({ path }) => path));
     const detail = commandEntries.length
-      ? `${ja.explorer.selectedItems(commandEntries.length)}: ${commandEntries.map(({ path }) => path).join("、")}`
-      : ja.explorer.noSelection;
+      ? `${messages.explorer.selectedItems(commandEntries.length)}: ${messages.common.list(commandEntries.map(({ path }) => path))}`
+      : messages.explorer.noSelection;
     const destination =
       single?.type === "directory"
         ? single.path
@@ -435,7 +435,9 @@ export function FileTree({
           : "";
     const destinationDetail = multiple
       ? detail
-      : ja.explorer.destination(destination || ja.explorer.vaultRoot);
+      : messages.explorer.destination(
+          destination || messages.explorer.vaultRoot,
+        );
     const operation = (
       id: string,
       label: string,
@@ -453,7 +455,7 @@ export function FileTree({
     return [
       operation(
         "create-directory",
-        ja.explorer.createDirectory,
+        messages.explorer.createDirectory,
         !multiple
           ? { kind: "create_directory", parentPath: destination }
           : undefined,
@@ -461,13 +463,15 @@ export function FileTree({
       ),
       operation(
         "upload",
-        ja.explorer.upload,
+        messages.explorer.upload,
         !multiple ? { kind: "upload", parentPath: destination } : undefined,
         destinationDetail,
       ),
       operation(
         "move",
-        multiple ? ja.explorer.moveSelection : ja.explorer.renameMove,
+        multiple
+          ? messages.explorer.moveSelection
+          : messages.explorer.renameMove,
         multiple
           ? { kind: "batch_move", sourcePaths: paths }
           : single
@@ -476,22 +480,22 @@ export function FileTree({
       ),
       operation(
         "duplicate",
-        ja.explorer.duplicate,
+        messages.explorer.duplicate,
         single ? { kind: "duplicate", sourcePath: single.path } : undefined,
       ),
       operation(
         "cut",
-        ja.explorer.cut,
+        messages.explorer.cut,
         paths.length ? { kind: "cut", sourcePaths: paths } : undefined,
       ),
       operation(
         "copy",
-        ja.explorer.copy,
+        messages.explorer.copy,
         paths.length ? { kind: "copy", sourcePaths: paths } : undefined,
       ),
       operation(
         "paste",
-        ja.explorer.paste,
+        messages.explorer.paste,
         canPaste && !multiple
           ? { kind: "paste", parentPath: destination }
           : undefined,
@@ -499,19 +503,19 @@ export function FileTree({
       ),
       operation(
         "copy-path",
-        ja.explorer.copyPath,
+        messages.explorer.copyPath,
         single ? { kind: "copy_path", path: single.path } : undefined,
       ),
       operation(
         "copy-link",
-        ja.explorer.copyLink,
+        messages.explorer.copyLink,
         single?.type === "file"
           ? { kind: "copy_internal_link", path: single.path }
           : undefined,
       ),
       operation(
         "download",
-        ja.common.download,
+        messages.common.download,
         single?.type === "file"
           ? { kind: "download", path: single.path }
           : paths.length
@@ -520,7 +524,7 @@ export function FileTree({
       ),
       operation(
         "trash",
-        ja.explorer.trash,
+        messages.explorer.trash,
         multiple
           ? { kind: "batch_trash", paths }
           : single
@@ -530,8 +534,8 @@ export function FileTree({
       {
         id: "files:toggle-folders",
         label: folderToggleLabel,
-        detail: ja.explorer.files,
-        searchText: `${ja.explorer.collapseAll} ${ja.explorer.expandAll}`,
+        detail: messages.explorer.files,
+        searchText: `${messages.explorer.collapseAll} ${messages.explorer.expandAll}`,
         disabled: !hasFolders,
         run: () => {
           if (hasFolders) commandActionsRef.current.toggleFolders();
@@ -540,23 +544,25 @@ export function FileTree({
       {
         id: "files:toggle-selection",
         label: multiSelectMode
-          ? ja.explorer.endSelection
-          : ja.explorer.startSelection,
-        detail: ja.explorer.files,
-        searchText: `${ja.explorer.startSelection} ${ja.explorer.endSelection}`,
+          ? messages.explorer.endSelection
+          : messages.explorer.startSelection,
+        detail: messages.explorer.files,
+        searchText: `${messages.explorer.startSelection} ${messages.explorer.endSelection}`,
         run: () => setMultiSelectMode((current) => !current),
       },
       {
         id: "files:toggle-hidden",
-        label: hiddenVisible ? ja.explorer.hideHidden : ja.explorer.showHidden,
-        detail: ja.explorer.files,
-        searchText: `${ja.explorer.showHidden} ${ja.explorer.hideHidden}`,
+        label: hiddenVisible
+          ? messages.explorer.hideHidden
+          : messages.explorer.showHidden,
+        detail: messages.explorer.files,
+        searchText: `${messages.explorer.showHidden} ${messages.explorer.hideHidden}`,
         run: () => commandActionsRef.current.toggleHidden(),
       },
       {
         id: "files:sort",
-        label: ja.explorer.sort,
-        detail: ja.explorer.files,
+        label: messages.explorer.sort,
+        detail: messages.explorer.files,
         run: () => {
           requestAnimationFrame(() => sortRef.current?.focus());
         },
@@ -811,7 +817,7 @@ export function FileTree({
     const label = entryName(entry);
     const duplicateBasename = (basenameCounts.get(label) ?? 0) > 1;
     const accessibleLabel = duplicateBasename
-      ? `${label}（${entry.path}）`
+      ? `${label}${messages.common.parenthesized(entry.path)}`
       : label;
     const parent = parentPath(entry.path);
     const isDirectory = entry.type === "directory";
@@ -907,7 +913,7 @@ export function FileTree({
       openContextMenu(
         entry,
         menuEntries.length > 1
-          ? ja.explorer.selectedItems(menuEntries.length)
+          ? messages.explorer.selectedItems(menuEntries.length)
           : accessibleLabel,
         origin,
         x,
@@ -1061,7 +1067,7 @@ export function FileTree({
             openContextMenu(
               entry,
               menuEntries.length > 1
-                ? ja.explorer.selectedItems(menuEntries.length)
+                ? messages.explorer.selectedItems(menuEntries.length)
                 : accessibleLabel,
               event.currentTarget,
               bounds.left + 16,
@@ -1129,12 +1135,12 @@ export function FileTree({
   const isBlankSpace = (event: React.SyntheticEvent<HTMLElement>) =>
     event.target === event.currentTarget || event.target === treeRef.current;
   const openBlankMenu = (origin: HTMLElement, x: number, y: number) =>
-    openContextMenu(null, ja.explorer.files, origin, x, y);
+    openContextMenu(null, messages.explorer.files, origin, x, y);
   const blankLongPress = touchLongPress(openBlankMenu);
 
   return (
     <section
-      aria-label={ja.explorer.files}
+      aria-label={messages.explorer.files}
       className="file-tree"
       data-drop-target={dropTargetPath === "" ? "true" : undefined}
       onContextMenu={(event) => {
@@ -1176,7 +1182,7 @@ export function FileTree({
         const bounds = event.currentTarget.getBoundingClientRect();
         openContextMenu(
           null,
-          ja.explorer.files,
+          messages.explorer.files,
           event.currentTarget,
           bounds.left + 16,
           bounds.top + 16,
@@ -1216,13 +1222,13 @@ export function FileTree({
           className="icon-button multi-select-toggle"
           aria-label={
             multiSelectMode
-              ? ja.explorer.endSelection
-              : ja.explorer.startSelection
+              ? messages.explorer.endSelection
+              : messages.explorer.startSelection
           }
           title={
             multiSelectMode
-              ? ja.explorer.endSelection
-              : ja.explorer.startSelection
+              ? messages.explorer.endSelection
+              : messages.explorer.startSelection
           }
           onClick={() => setMultiSelectMode((current) => !current)}
           type="button"
@@ -1239,9 +1245,9 @@ export function FileTree({
         </button>
         <button
           className="icon-button hidden-toggle"
-          aria-label={ja.explorer.showHidden}
+          aria-label={messages.explorer.showHidden}
           aria-pressed={hiddenVisible}
-          title={ja.explorer.showHidden}
+          title={messages.explorer.showHidden}
           type="button"
           onClick={toggleHidden}
         >
@@ -1260,7 +1266,7 @@ export function FileTree({
         <label className="sort-control">
           <select
             ref={sortRef}
-            aria-label={ja.explorer.sort}
+            aria-label={messages.explorer.sort}
             onChange={(event) => {
               const next = event.currentTarget.value as SortOrder;
               setSortOrder(next);
@@ -1268,14 +1274,14 @@ export function FileTree({
             }}
             value={sortOrder}
           >
-            <option value="name">{ja.explorer.name}</option>
-            <option value="updated">{ja.media.updatedAt}</option>
-            <option value="type">{ja.media.type}</option>
+            <option value="name">{messages.explorer.name}</option>
+            <option value="updated">{messages.media.updatedAt}</option>
+            <option value="type">{messages.media.type}</option>
           </select>
         </label>
       </div>
       <div
-        aria-label={ja.explorer.files}
+        aria-label={messages.explorer.files}
         aria-multiselectable="true"
         data-drop-target={dropTargetPath === "" ? "true" : undefined}
         onDragOver={(event) => {

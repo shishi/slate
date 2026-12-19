@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { WorkspaceCommand } from "./command-switcher";
 
 export function TabMenu({
@@ -43,7 +43,7 @@ export function TabMenu({
   }, [onClose]);
   return createPortal(
     <div
-      aria-label={ja.app.tabActions(path)}
+      aria-label={messages.app.tabActions(path)}
       className="entry-actions-menu tab-actions-menu"
       ref={menuRef}
       role="menu"

@@ -110,7 +110,7 @@ import {
   type LocalVault,
 } from "../storage/local-vault";
 import { sha256Digest } from "../ui/browser-crypto";
-import { ja } from "../ui/ja";
+import { messages } from "../ui/messages";
 import { recoverOfflineMoves } from "./offline-move-recovery";
 import { OfflineMoves } from "./offline-moves";
 import {
@@ -134,6 +134,23 @@ import {
   hasCompatibleContentReader,
 } from "./vault-content-worker";
 
+/** An attachment or update is busy, the page is unreachable, edits were not kept, or `save` failed. */
+export type ReloadFailure = "busy" | "offline" | "drafts" | "setting";
+
+/** Whether a reload can show Slate again: from the Service Worker or the server. */
+async function canReloadPage(): Promise<boolean> {
+  if (navigator.serviceWorker?.controller) return true;
+  try {
+    const response = await fetch(globalThis.location.href, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(5_000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 export type SyncServices = {
   api: BrowserApi;
   isFileCreationConfirmed: (operationId: string) => Promise<boolean>;
@@ -144,6 +161,11 @@ export type SyncServices = {
   prepareForReload: () => Promise<void>;
   updating: boolean;
   registerReloadCheck: (check: () => string | null) => () => void;
+  /**
+   * Keeps every edit on the device, runs `save`, and reloads the page.
+   * Returns why the page was not reloaded, or null.
+   */
+  reloadPage?: (save: () => void) => Promise<ReloadFailure | null>;
   /** `full` reads every file again; otherwise unchanged files are trusted by size and modification time. */
   synchronize: (options?: { full?: boolean }) => Promise<void>;
   withForegroundDownload: <T>(operation: () => Promise<T>) => Promise<T>;
@@ -5327,18 +5349,18 @@ export function UpdateBanner({
   if (!updateAvailable) return null;
   return (
     <aside
-      aria-label={ja.sync.updateTitle}
+      aria-label={messages.sync.updateTitle}
       className="update-banner"
       role="status"
     >
       <div>
-        <p>{ja.sync.updateAvailable}</p>
-        {hasPendingWork ? <p>{ja.sync.updatePending}</p> : null}
-        {applying ? <p>{ja.sync.updateApplying}</p> : null}
+        <p>{messages.sync.updateAvailable}</p>
+        {hasPendingWork ? <p>{messages.sync.updatePending}</p> : null}
+        {applying ? <p>{messages.sync.updateApplying}</p> : null}
         {error ? <p role="alert">{error}</p> : null}
       </div>
       <button disabled={applying} onClick={onApply} type="button">
-        {ja.sync.applyUpdate}
+        {messages.sync.applyUpdate}
       </button>
     </aside>
   );
@@ -5547,7 +5569,8 @@ export function SyncProvider({
   const closeSession = useRef<() => Promise<void>>(async () => {});
 
   const eraseLocalData = useCallback(async () => {
-    if (!navigator.locks) return;
+    // A reload in progress would interrupt the erasure.
+    if (!navigator.locks || updateBusy.current) return;
     setErasureState("stopping");
     try {
       await closeSession.current();
@@ -5595,7 +5618,7 @@ export function SyncProvider({
           }
           if (erasure === "erased") {
             if (!lock) {
-              setResumeError(ja.sync.resumeBusy);
+              setResumeError(messages.sync.resumeBusy);
               return false;
             }
             localStorage.removeItem(LOCAL_ERASURE_KEY);
@@ -5613,7 +5636,7 @@ export function SyncProvider({
       setErasureState(null);
       setInitialization({ afterBlocked: false });
     } catch {
-      setResumeError(ja.sync.resumeFailed);
+      setResumeError(messages.sync.resumeFailed);
     }
   };
 
@@ -6408,6 +6431,37 @@ export function SyncProvider({
     };
   }, []);
 
+  const reloadPage = useCallback(
+    async (save: () => void): Promise<ReloadFailure | null> => {
+      if (updateBusy.current || !services) return "busy";
+      updateBusy.current = true;
+      // The editor is read-only until the page reloads.
+      flushSync(() => setApplyingUpdate(true));
+      const failure = await (async () => {
+        for (const check of reloadChecks.current) if (check()) return "busy";
+        if (!(await canReloadPage())) return "offline";
+        try {
+          await services.prepareForReload();
+        } catch {
+          return "drafts";
+        }
+        try {
+          save();
+        } catch {
+          return "setting";
+        }
+        globalThis.location.reload();
+        return null;
+      })();
+      if (failure) {
+        updateBusy.current = false;
+        setApplyingUpdate(false);
+      }
+      return failure;
+    },
+    [services],
+  );
+
   const value = useMemo(() => {
     if (!services || !syncState) return null;
     return {
@@ -6418,8 +6472,10 @@ export function SyncProvider({
       staleRecoveries,
       synchronizing,
       updating: applyingUpdate || readerChange !== null,
+      reloadPage,
     };
   }, [
+    reloadPage,
     readerChange,
     services,
     syncState,
@@ -6471,7 +6527,7 @@ export function SyncProvider({
         }
         await services?.prepareForReload();
       } catch {
-        fail(ja.sync.updateSaveFailed);
+        fail(messages.sync.updateSaveFailed);
         return false;
       }
       return !cancelled;
@@ -6481,20 +6537,20 @@ export function SyncProvider({
       try {
         if (!(await hasCompatibleContentReader(navigator.serviceWorker))) {
           if (!cancelled) setReaderChange("incompatible");
-          fail(ja.sync.updateFailed);
+          fail(messages.sync.updateFailed);
           return;
         }
         if (cancelled || (prepareAgain && !(await prepare()))) return;
         globalThis.location.reload();
       } catch {
-        fail(ja.sync.updateFailed);
+        fail(messages.sync.updateFailed);
       }
     };
     if (!(await prepare())) return;
     let worker = registration?.waiting;
     if (repairingReader) {
       const selectionTimer = window.setTimeout(
-        () => fail(ja.sync.updateFailed),
+        () => fail(messages.sync.updateFailed),
         30_000,
       );
       cancelUpdate.current = () => {
@@ -6522,7 +6578,7 @@ export function SyncProvider({
           return;
         }
       } catch {
-        fail(ja.sync.updateFailed);
+        fail(messages.sync.updateFailed);
         return;
       } finally {
         window.clearTimeout(selectionTimer);
@@ -6533,7 +6589,7 @@ export function SyncProvider({
     }
     if (cancelled) return;
     if (!worker) {
-      fail(ja.sync.updateUnavailable);
+      fail(messages.sync.updateUnavailable);
       return;
     }
     const changed = async () => {
@@ -6542,9 +6598,12 @@ export function SyncProvider({
       await reload(true);
     };
     const stateChanged = () => {
-      if (worker.state === "redundant") fail(ja.sync.updateFailed);
+      if (worker.state === "redundant") fail(messages.sync.updateFailed);
     };
-    const timer = window.setTimeout(() => fail(ja.sync.updateFailed), 30_000);
+    const timer = window.setTimeout(
+      () => fail(messages.sync.updateFailed),
+      30_000,
+    );
     const clearActivation = () => {
       window.clearTimeout(timer);
       navigator.serviceWorker.removeEventListener("controllerchange", changed);
@@ -6561,7 +6620,7 @@ export function SyncProvider({
     try {
       worker.postMessage({ type: "SKIP_WAITING" });
     } catch {
-      fail(ja.sync.updateFailed);
+      fail(messages.sync.updateFailed);
     }
   };
 
@@ -6570,24 +6629,24 @@ export function SyncProvider({
       <main>
         {erasureState === "erased" ? (
           <>
-            <h1>{ja.sync.erased}</h1>
-            <p>{ja.sync.erasedHelp}</p>
+            <h1>{messages.sync.erased}</h1>
+            <p>{messages.sync.erasedHelp}</p>
             {resumeError ? <p role="alert">{resumeError}</p> : null}
             <button type="button" onClick={() => void resumeSync()}>
-              {ja.sync.resume}
+              {messages.sync.resume}
             </button>
           </>
         ) : erasureState === "stopping" ? (
-          <p role="status">{ja.sync.preparingErase}</p>
+          <p role="status">{messages.sync.preparingErase}</p>
         ) : (
           <>
             <p role="alert">
               {erasureState === "blocked"
-                ? ja.sync.eraseBlocked
-                : ja.sync.eraseFailed}
+                ? messages.sync.eraseBlocked
+                : messages.sync.eraseFailed}
             </p>
             <button type="button" onClick={() => void eraseLocalData()}>
-              {ja.sync.retryErase}
+              {messages.sync.retryErase}
             </button>
           </>
         )}
@@ -6601,10 +6660,10 @@ export function SyncProvider({
       <p>
         {
           {
-            reader: ja.sync.contentReaderUpdate,
-            blocked: ja.sync.initializationBlocked,
-            storage_full: ja.sync.initializationStorageFull,
-            other: ja.sync.initializationFailed,
+            reader: messages.sync.contentReaderUpdate,
+            blocked: messages.sync.initializationBlocked,
+            storage_full: messages.sync.initializationStorageFull,
+            other: messages.sync.initializationFailed,
           }[issue]
         }
       </p>
@@ -6617,12 +6676,12 @@ export function SyncProvider({
           else setInitialization({ afterBlocked: issue === "blocked" });
         }}
       >
-        {ja.sync.retry}
+        {messages.sync.retry}
       </button>
     </div>
   );
   if (initializationError) return retryView;
-  if (!value) return <p role="status">{ja.sync.initializing}</p>;
+  if (!value) return <p role="status">{messages.sync.initializing}</p>;
   return (
     <SyncContext.Provider value={value}>
       {retryView || (

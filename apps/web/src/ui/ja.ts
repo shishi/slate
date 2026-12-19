@@ -4,6 +4,7 @@ export const ja = {
     files: (label: string) => `ファイル一覧: ${label}`,
     viewer: (label: string) => `ビューアー: ${label}`,
     openSettings: "設定を開く",
+    openLanguage: "表示言語の設定を開く",
     openActivity: "アクティビティを開く",
     syncStatus: "同期状況を表示",
     diagnostics: "診断情報を表示",
@@ -38,6 +39,8 @@ export const ja = {
       "ファイルをダウンロードできませんでした。接続と保存状態を確認してください。",
     unknown: "不明",
     closeLabel: (label: string) => `${label}を閉じる`,
+    list: (values: string[]) => values.join("、"),
+    parenthesized: (text: string) => `（${text}）`,
   },
   shortcuts: {
     title: "ショートカット一覧",
@@ -65,6 +68,20 @@ export const ja = {
     eraseRequests:
       "消去のために新たなサーバー変更は送信しません。すでに送信済みの処理は取り消せません。オフライン起動用のアプリは残ります。",
     erase: "消去する",
+    languageTitle: "表示言語 (Language)",
+    languageBrowser: "ブラウザーに合わせる",
+    languageHelp:
+      "選ぶとページを読み直して切り替えます。未同期の編集は端末に残ります。「ブラウザーに合わせる」では、ブラウザーの言語設定で日本語と英語のうち先にある方を使い、どちらもなければ英語で表示します。",
+    languageBusy:
+      "添付ファイルの準備か更新の適用が進行中のため、言語を切り替えませんでした。終わってから、もう一度選んでください。",
+    languageFailed:
+      "編集を端末に保存したことを確認できないため、言語を切り替えませんでした。編集は保持しています。もう一度選んでください。",
+    languageOffline:
+      "ページを読み直せないため、言語を切り替えませんでした。サーバーに接続してから、もう一度選んでください。",
+    languageUnsaved:
+      "「ファイルとリンク」に未保存の変更があるため、言語を切り替えませんでした。保存するか元の値に戻してから、もう一度選んでください。",
+    languageStorageFailed:
+      "ブラウザーに設定を保存できないため、言語を切り替えませんでした。このサイトのデータ保存を許可してから、もう一度選んでください。",
     deviceScope: "変更はすぐに反映し、このブラウザーに保存します。",
     sharedScope: "すべての端末に適用します。変更後に「保存」を押してください。",
     deviceTitle: "この端末の表示とエディター",
@@ -963,6 +980,7 @@ export const ja = {
     open: (path: string) => `${path} を開く`,
     currentInfo: (size: string) => `現在の参照なし・${size}`,
     pastReferences: (count: number) => `過去の参照 ${count}`,
+    pastReference: (kind: string, seenAt: string) => `${kind}・${seenAt}`,
     unknownHistory: "既知の参照履歴なし",
     trash: (path: string) => `${path} をごみ箱へ移動`,
     rechecking: "再確認中",
@@ -1094,6 +1112,7 @@ export const ja = {
   run: {
     title: "HTML実行",
     hostTitle: "HTML実行 ホスト",
+    frameTitle: "HTML実行フレーム",
     unconfigured: "実行サービスが設定されていません。",
     browserUnsupported:
       "このブラウザーはHTML実行の通信隔離に対応していません。Chrome 152以降など、対応するブラウザーで開いてください。",

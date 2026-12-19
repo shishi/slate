@@ -1,6 +1,6 @@
 import { generate, ident, walk } from "css-tree";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import {
   assignHtmlHeadingIds,
   currentPreviewHeading,
@@ -345,7 +345,9 @@ export function HtmlSafePreview({
     <>
       {currentStyles?.failures.length ? (
         <p role="status">
-          {ja.preview.cssFailure(currentStyles.failures.join("、"))}
+          {messages.preview.cssFailure(
+            messages.common.list(currentStyles.failures),
+          )}
         </p>
       ) : null}
       <iframe
@@ -355,7 +357,7 @@ export function HtmlSafePreview({
         ref={frameRef}
         sandbox="allow-same-origin"
         srcDoc={srcDoc}
-        title={ja.preview.htmlTitle}
+        title={messages.preview.htmlTitle}
       />
     </>
   );

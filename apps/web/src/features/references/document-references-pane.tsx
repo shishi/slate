@@ -3,13 +3,13 @@ import type {
   DocumentLink,
   DocumentReferencesResponse,
 } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 
 type ReferenceView = "outgoing" | "backlinks" | "broken";
 
 const kindLabels: Record<DocumentLink["kind"], string> = {
-  wiki: ja.editor.wikiStyle,
-  markdown: ja.editor.markdownStyle,
+  wiki: messages.editor.wikiStyle,
+  markdown: messages.editor.markdownStyle,
   html: "HTML",
   css: "CSS",
 };
@@ -49,7 +49,7 @@ function ResolvedReferences({
               <small>
                 {duplicated ? `${link.rawTarget} · ` : ""}
                 {kindLabels[link.kind]} ·{" "}
-                {ja.references.occurrences(link.occurrences)}
+                {messages.references.occurrences(link.occurrences)}
               </small>
             </button>
           </li>
@@ -78,86 +78,92 @@ export function DocumentReferencesPane({
   if (!references && !loading && !error) {
     return (
       <section
-        aria-label={ja.references.title}
+        aria-label={messages.references.title}
         className="document-references-pane"
       >
         <div className="document-references-heading">
-          <h2>{ja.references.title}</h2>
+          <h2>{messages.references.title}</h2>
         </div>
-        <p>{ja.references.openFile}</p>
+        <p>{messages.references.openFile}</p>
       </section>
     );
   }
   const links = references?.[view] ?? [];
   const emptyLabel =
     view === "outgoing"
-      ? ja.references.noOutgoing
+      ? messages.references.noOutgoing
       : view === "backlinks"
-        ? ja.references.noBacklinks
-        : ja.references.noBroken;
+        ? messages.references.noBacklinks
+        : messages.references.noBroken;
 
   return (
     <section
-      aria-label={ja.references.title}
+      aria-label={messages.references.title}
       className="document-references-pane"
     >
       <div className="document-references-heading">
-        <h2>{ja.references.title}</h2>
+        <h2>{messages.references.title}</h2>
         {onRepair ? (
           <button type="button" disabled={loading} onClick={onRepair}>
-            {ja.references.findRepair}
+            {messages.references.findRepair}
           </button>
         ) : null}
         <button disabled={loading} onClick={onRefresh} type="button">
-          {ja.references.rescan}
+          {messages.references.rescan}
         </button>
       </div>
       <fieldset
-        aria-label={ja.references.types}
+        aria-label={messages.references.types}
         className="reference-view-tabs"
       >
         <button
-          aria-label={ja.references.outgoingLabel(
+          aria-label={messages.references.outgoingLabel(
             references?.outgoing.length ?? 0,
           )}
           aria-pressed={view === "outgoing"}
           onClick={() => setView("outgoing")}
           type="button"
         >
-          {ja.references.outgoingCount(references?.outgoing.length ?? 0)}
+          {messages.references.outgoingCount(references?.outgoing.length ?? 0)}
         </button>
         <button
-          aria-label={ja.references.backlinksLabel(
+          aria-label={messages.references.backlinksLabel(
             references?.backlinks.length ?? 0,
           )}
           aria-pressed={view === "backlinks"}
           onClick={() => setView("backlinks")}
           type="button"
         >
-          {ja.references.backlinksCount(references?.backlinks.length ?? 0)}
+          {messages.references.backlinksCount(
+            references?.backlinks.length ?? 0,
+          )}
         </button>
         <button
-          aria-label={ja.references.brokenLabel(references?.broken.length ?? 0)}
+          aria-label={messages.references.brokenLabel(
+            references?.broken.length ?? 0,
+          )}
           aria-pressed={view === "broken"}
           onClick={() => setView("broken")}
           type="button"
         >
-          {ja.references.brokenCount(references?.broken.length ?? 0)}
+          {messages.references.brokenCount(references?.broken.length ?? 0)}
         </button>
       </fieldset>
       {loading ? (
         <p role="status">
-          {references ? ja.references.rescanning : ja.references.loading}
+          {references
+            ? messages.references.rescanning
+            : messages.references.loading}
         </p>
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
       {references && !references.analysisComplete ? (
         <p className="reference-analysis-warning">
           {references.status === "complete"
-            ? ja.references.unreadable
+            ? messages.references.unreadable
             : references.status === "running"
-              ? ja.references.scanning
-              : ja.references.incomplete}
+              ? messages.references.scanning
+              : messages.references.incomplete}
         </p>
       ) : null}
       {links.length > 0 && view !== "broken" ? (
@@ -176,7 +182,7 @@ export function DocumentReferencesPane({
               <code>{link.rawTarget}</code>
               <small>
                 {kindLabels[link.kind]} ·{" "}
-                {ja.references.occurrences(link.occurrences)}
+                {messages.references.occurrences(link.occurrences)}
               </small>
             </li>
           ))}

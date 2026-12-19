@@ -1,4 +1,4 @@
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { DocumentHeading } from "../preview/document-outline";
 
 type DocumentTocKind = "markdown" | "html";
@@ -92,8 +92,8 @@ export function DocumentToc({
   const tree = tocTree(headings);
 
   return (
-    <nav aria-label={ja.workspace.tocTitle} className="document-toc">
-      <h2>{ja.workspace.toc}</h2>
+    <nav aria-label={messages.workspace.tocTitle} className="document-toc">
+      <h2>{messages.workspace.toc}</h2>
       {tree.length > 0 ? (
         <TocEntries
           activeId={activeId}
@@ -102,7 +102,7 @@ export function DocumentToc({
           onNavigate={onNavigate}
         />
       ) : (
-        <p>{ja.workspace.noHeadings}</p>
+        <p>{messages.workspace.noHeadings}</p>
       )}
     </nav>
   );

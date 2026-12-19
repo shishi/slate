@@ -66,7 +66,7 @@ import {
   MAX_SEARCH_RESULTS,
 } from "../../../../../shared/vault-search";
 import type { LinkMetadata } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import {
   type DocumentHeading,
   markdownOutline,
@@ -240,25 +240,25 @@ const markdownInsertCommands: readonly {
   command: MarkdownEditCommand;
   label: string;
 }[] = [
-  { command: "heading-1", label: ja.editor.heading1 },
-  { command: "heading-2", label: ja.editor.heading2 },
-  { command: "heading-3", label: ja.editor.heading3 },
-  { command: "heading-4", label: ja.editor.heading4 },
-  { command: "heading-5", label: ja.editor.heading5 },
-  { command: "heading-6", label: ja.editor.heading6 },
-  { command: "blockquote", label: ja.editor.blockquote },
-  { command: "bullet-list", label: ja.editor.bulletList },
-  { command: "ordered-list", label: ja.editor.orderedList },
-  { command: "task-list", label: ja.editor.taskList },
-  { command: "strikethrough", label: ja.editor.strikethrough },
-  { command: "highlight", label: ja.editor.highlight },
-  { command: "inline-code", label: ja.editor.inlineCode },
-  { command: "inline-math", label: ja.editor.inlineMath },
-  { command: "callout", label: ja.editor.callout },
-  { command: "footnote", label: ja.editor.footnote },
-  { command: "code-block", label: ja.editor.codeBlock },
-  { command: "math-block", label: ja.editor.mathBlock },
-  { command: "mermaid", label: ja.editor.mermaid },
+  { command: "heading-1", label: messages.editor.heading1 },
+  { command: "heading-2", label: messages.editor.heading2 },
+  { command: "heading-3", label: messages.editor.heading3 },
+  { command: "heading-4", label: messages.editor.heading4 },
+  { command: "heading-5", label: messages.editor.heading5 },
+  { command: "heading-6", label: messages.editor.heading6 },
+  { command: "blockquote", label: messages.editor.blockquote },
+  { command: "bullet-list", label: messages.editor.bulletList },
+  { command: "ordered-list", label: messages.editor.orderedList },
+  { command: "task-list", label: messages.editor.taskList },
+  { command: "strikethrough", label: messages.editor.strikethrough },
+  { command: "highlight", label: messages.editor.highlight },
+  { command: "inline-code", label: messages.editor.inlineCode },
+  { command: "inline-math", label: messages.editor.inlineMath },
+  { command: "callout", label: messages.editor.callout },
+  { command: "footnote", label: messages.editor.footnote },
+  { command: "code-block", label: messages.editor.codeBlock },
+  { command: "math-block", label: messages.editor.mathBlock },
+  { command: "mermaid", label: messages.editor.mermaid },
 ];
 
 const markdownTableCommands: readonly {
@@ -268,77 +268,77 @@ const markdownTableCommands: readonly {
 }[] = [
   {
     command: "insert-table",
-    label: ja.editor.insertTable,
+    label: messages.editor.insertTable,
     searchText: "insert table",
   },
   {
     command: "format-table",
-    label: ja.editor.formatTable,
+    label: messages.editor.formatTable,
     searchText: "format table",
   },
   {
     command: "table-row-before",
-    label: ja.editor.rowBefore,
+    label: messages.editor.rowBefore,
     searchText: "add row above",
   },
   {
     command: "table-row-after",
-    label: ja.editor.rowAfter,
+    label: messages.editor.rowAfter,
     searchText: "add row below",
   },
   {
     command: "table-row-delete",
-    label: ja.editor.deleteRow,
+    label: messages.editor.deleteRow,
     searchText: "delete row",
   },
   {
     command: "table-row-up",
-    label: ja.editor.rowUp,
+    label: messages.editor.rowUp,
     searchText: "move row up",
   },
   {
     command: "table-row-down",
-    label: ja.editor.rowDown,
+    label: messages.editor.rowDown,
     searchText: "move row down",
   },
   {
     command: "table-column-before",
-    label: ja.editor.columnBefore,
+    label: messages.editor.columnBefore,
     searchText: "add column left",
   },
   {
     command: "table-column-after",
-    label: ja.editor.columnAfter,
+    label: messages.editor.columnAfter,
     searchText: "add column right",
   },
   {
     command: "table-column-delete",
-    label: ja.editor.deleteColumn,
+    label: messages.editor.deleteColumn,
     searchText: "delete column",
   },
   {
     command: "table-column-left",
-    label: ja.editor.columnLeft,
+    label: messages.editor.columnLeft,
     searchText: "move column left",
   },
   {
     command: "table-column-right",
-    label: ja.editor.columnRight,
+    label: messages.editor.columnRight,
     searchText: "move column right",
   },
   {
     command: "table-align-left",
-    label: ja.editor.alignLeft,
+    label: messages.editor.alignLeft,
     searchText: "align left",
   },
   {
     command: "table-align-center",
-    label: ja.editor.alignCenter,
+    label: messages.editor.alignCenter,
     searchText: "align center",
   },
   {
     command: "table-align-right",
-    label: ja.editor.alignRight,
+    label: messages.editor.alignRight,
     searchText: "align right",
   },
 ];
@@ -588,7 +588,7 @@ export function SourceEditor({
         documentKey: documentKeyRef.current,
       };
       pendingLinks.add(pending);
-      setLinkPasteNotice(ja.editor.linkMetadataLoading);
+      setLinkPasteNotice(messages.editor.linkMetadataLoading);
       void readMetadata(url)
         .then((metadata) => {
           if (
@@ -616,7 +616,7 @@ export function SourceEditor({
             pendingLinks.delete(pending) &&
             pending.documentKey === documentKeyRef.current
           )
-            setLinkPasteNotice(ja.editor.linkMetadataFailed);
+            setLinkPasteNotice(messages.editor.linkMetadataFailed);
         });
     };
     pasteClipboardLinkRef.current = (kind) => {
@@ -646,7 +646,7 @@ export function SourceEditor({
         })
         .catch(() => {
           pendingLinks.delete(pending);
-          if (active) setLinkPasteNotice(ja.editor.linkClipboardFailed);
+          if (active) setLinkPasteNotice(messages.editor.linkClipboardFailed);
         });
     };
     let attachmentSequence = 0;
@@ -875,7 +875,7 @@ export function SourceEditor({
           EditorView.editable.of(!initialReadOnlyRef.current),
         ]),
         EditorView.contentAttributes.of({
-          "aria-label": ja.editor.title,
+          "aria-label": messages.editor.title,
           spellcheck: "true",
         }),
         EditorView.updateListener.of((update) => {
@@ -1449,8 +1449,8 @@ export function SourceEditor({
       commands.push(
         ...(
           [
-            { id: "undo", label: ja.editor.undo, run: undo },
-            { id: "redo", label: ja.editor.redo, run: redo },
+            { id: "undo", label: messages.editor.undo, run: undo },
+            { id: "redo", label: messages.editor.redo, run: redo },
           ] as const
         ).map(({ id, label, run }) => ({
           id: `editor:${id}`,
@@ -1467,7 +1467,7 @@ export function SourceEditor({
       if (canAttachFiles) {
         commands.push({
           id: "editor:attach-files",
-          label: ja.editor.selectAttachment,
+          label: messages.editor.selectAttachment,
           searchText: "attach files upload",
           run: () => attachmentInputRef.current?.click(),
         });
@@ -1475,8 +1475,8 @@ export function SourceEditor({
       if (language === "markdown") {
         commands.push(
           ...[
-            { command: "bold" as const, label: ja.editor.bold },
-            { command: "italic" as const, label: ja.editor.italic },
+            { command: "bold" as const, label: messages.editor.bold },
+            { command: "italic" as const, label: messages.editor.italic },
             ...markdownInsertCommands,
           ].map(({ command, label }) => ({
             id: `editor:${command}`,
@@ -1501,7 +1501,7 @@ export function SourceEditor({
           })),
           {
             id: "editor:insert-link",
-            label: ja.editor.insertLink,
+            label: messages.editor.insertLink,
             searchText: "insert link wiki markdown",
             run: () => {
               openLinkDialogRef.current();
@@ -1509,13 +1509,13 @@ export function SourceEditor({
           },
           {
             id: "editor:paste-title-link",
-            label: ja.editor.pasteTitleLink,
+            label: messages.editor.pasteTitleLink,
             searchText: "paste title link url",
             run: () => pasteClipboardLinkRef.current("title"),
           },
           {
             id: "editor:paste-link-card",
-            label: ja.editor.pasteLinkCard,
+            label: messages.editor.pasteLinkCard,
             searchText: "paste link card url",
             run: () => pasteClipboardLinkRef.current("card"),
           },
@@ -1538,29 +1538,29 @@ export function SourceEditor({
           {language === "markdown" ? (
             <>
               <button
-                aria-label={ja.editor.bold}
+                aria-label={messages.editor.bold}
                 onClick={() => {
                   const view = viewRef.current;
                   if (view) applyMarkdownCommand(view, "bold");
                 }}
-                title={ja.editor.boldShortcut}
+                title={messages.editor.boldShortcut}
                 type="button"
               >
                 <strong>B</strong>
               </button>
               <button
-                aria-label={ja.editor.italic}
+                aria-label={messages.editor.italic}
                 onClick={() => {
                   const view = viewRef.current;
                   if (view) applyMarkdownCommand(view, "italic");
                 }}
-                title={ja.editor.italicShortcut}
+                title={messages.editor.italicShortcut}
                 type="button"
               >
                 <em>I</em>
               </button>
               <select
-                aria-label={ja.editor.markdownInsert}
+                aria-label={messages.editor.markdownInsert}
                 defaultValue=""
                 onChange={(event) => {
                   const view = viewRef.current;
@@ -1574,7 +1574,7 @@ export function SourceEditor({
                 }}
               >
                 <option disabled value="">
-                  {ja.editor.insertMenu}
+                  {messages.editor.insertMenu}
                 </option>
                 {markdownInsertCommands.map(({ command, label }) => (
                   <option key={command} value={command}>
@@ -1583,7 +1583,7 @@ export function SourceEditor({
                 ))}
               </select>
               <select
-                aria-label={ja.editor.tableEdit}
+                aria-label={messages.editor.tableEdit}
                 defaultValue=""
                 onChange={(event) => {
                   const view = viewRef.current;
@@ -1601,7 +1601,7 @@ export function SourceEditor({
                 }}
               >
                 <option disabled value="">
-                  {ja.editor.tableMenu}
+                  {messages.editor.tableMenu}
                 </option>
                 {markdownTableCommands.map(({ command, label }) => (
                   <option key={command} value={command}>
@@ -1610,12 +1610,12 @@ export function SourceEditor({
                 ))}
               </select>
               <button
-                aria-label={ja.editor.insertLink}
+                aria-label={messages.editor.insertLink}
                 onClick={() => openLinkDialogRef.current()}
-                title={ja.editor.linkShortcut}
+                title={messages.editor.linkShortcut}
                 type="button"
               >
-                {ja.editor.link}
+                {messages.editor.link}
               </button>
             </>
           ) : null}
@@ -1626,10 +1626,10 @@ export function SourceEditor({
                 onClick={() => attachmentInputRef.current?.click()}
                 type="button"
               >
-                {ja.editor.attachment}
+                {messages.editor.attachment}
               </button>
               <input
-                aria-label={ja.editor.selectAttachment}
+                aria-label={messages.editor.selectAttachment}
                 hidden
                 multiple
                 onChange={(event) => {
@@ -1655,7 +1655,7 @@ export function SourceEditor({
       ) : null}
       {tableDimensions && !readOnly && language === "markdown" ? (
         <form
-          aria-label={ja.editor.insertTable}
+          aria-label={messages.editor.insertTable}
           className="source-editor-link-dialog"
           role="dialog"
           onKeyDown={(event) => {
@@ -1681,7 +1681,7 @@ export function SourceEditor({
           }}
         >
           <label>
-            {ja.editor.tableRows}
+            {messages.editor.tableRows}
             <input
               ref={focusLinkTarget}
               type="number"
@@ -1698,7 +1698,7 @@ export function SourceEditor({
             />
           </label>
           <label>
-            {ja.editor.tableColumns}
+            {messages.editor.tableColumns}
             <input
               type="number"
               min={1}
@@ -1713,7 +1713,7 @@ export function SourceEditor({
               }
             />
           </label>
-          <button type="submit">{ja.editor.insert}</button>
+          <button type="submit">{messages.editor.insert}</button>
           <button
             type="button"
             onClick={() => {
@@ -1721,13 +1721,13 @@ export function SourceEditor({
               viewRef.current?.focus();
             }}
           >
-            {ja.common.cancel}
+            {messages.common.cancel}
           </button>
         </form>
       ) : null}
       {linkDraft && !readOnly && language === "markdown" ? (
         <form
-          aria-label={ja.editor.insertLink}
+          aria-label={messages.editor.insertLink}
           className="source-editor-link-dialog"
           onKeyDown={(event) => {
             if (event.key !== "Escape") return;
@@ -1768,7 +1768,7 @@ export function SourceEditor({
           role="dialog"
         >
           <select
-            aria-label={ja.editor.linkStyle}
+            aria-label={messages.editor.linkStyle}
             onChange={(event) => {
               const style = event.currentTarget.value as MarkdownLinkStyle;
               setLinkDraft((current) =>
@@ -1782,11 +1782,11 @@ export function SourceEditor({
             }}
             value={linkDraft.style}
           >
-            <option value="wiki">{ja.editor.wikiStyle}</option>
-            <option value="markdown">{ja.editor.markdownStyle}</option>
+            <option value="wiki">{messages.editor.wikiStyle}</option>
+            <option value="markdown">{messages.editor.markdownStyle}</option>
           </select>
           <input
-            aria-label={ja.editor.linkTarget}
+            aria-label={messages.editor.linkTarget}
             list={linkTargetListId}
             onChange={(event) => {
               const target = event.currentTarget.value;
@@ -1794,7 +1794,7 @@ export function SourceEditor({
                 current ? { ...current, target } : null,
               );
             }}
-            placeholder={ja.editor.targetPlaceholder}
+            placeholder={messages.editor.targetPlaceholder}
             ref={focusLinkTarget}
             required
             value={linkDraft.target}
@@ -1805,17 +1805,17 @@ export function SourceEditor({
             ))}
           </datalist>
           <input
-            aria-label={ja.editor.linkLabel}
+            aria-label={messages.editor.linkLabel}
             onChange={(event) => {
               const label = event.currentTarget.value;
               setLinkDraft((current) =>
                 current ? { ...current, label } : null,
               );
             }}
-            placeholder={ja.editor.labelPlaceholder}
+            placeholder={messages.editor.labelPlaceholder}
             value={linkDraft.label}
           />
-          <button type="submit">{ja.editor.insert}</button>
+          <button type="submit">{messages.editor.insert}</button>
           <button
             onClick={() => {
               closeLinkDialog();
@@ -1823,7 +1823,7 @@ export function SourceEditor({
             }}
             type="button"
           >
-            {ja.common.cancel}
+            {messages.common.cancel}
           </button>
         </form>
       ) : null}

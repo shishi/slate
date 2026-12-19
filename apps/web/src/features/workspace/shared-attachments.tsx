@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../../api/client";
 import type { PostApiV1OperationsUploadParams } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { WorkspaceCommand } from "./command-switcher";
 
 const cacheName = "slate-shared-attachments";
@@ -36,7 +36,7 @@ export function SharedAttachments({
         ? [
             {
               id: "shared:show-inbox",
-              label: ja.workspace.sharesTitle,
+              label: messages.workspace.sharesTitle,
               run: () => {
                 requestAnimationFrame(() => {
                   inboxRef.current?.scrollIntoView({ block: "nearest" });
@@ -59,9 +59,9 @@ export function SharedAttachments({
   const [online, setOnline] = useState(navigator.onLine);
   const [error, setError] = useState<string | null>(() => {
     const share = new URL(location.href).searchParams.get("share");
-    if (share === "empty") return ja.workspace.sharesMissing;
+    if (share === "empty") return messages.workspace.sharesMissing;
     return share === "receive-failed"
-      ? ja.workspace.sharesRetentionFailed
+      ? messages.workspace.sharesRetentionFailed
       : null;
   });
   useEffect(() => {
@@ -95,7 +95,9 @@ export function SharedAttachments({
     channelRef.current = channel;
     if (channel)
       channel.onmessage = () => {
-        void refresh().catch(() => setError(ja.workspace.sharesLoadFailed));
+        void refresh().catch(() =>
+          setError(messages.workspace.sharesLoadFailed),
+        );
       };
     return () => {
       channel?.close();
@@ -105,7 +107,7 @@ export function SharedAttachments({
   useEffect(() => {
     const update = () => {
       setOnline(navigator.onLine);
-      void refresh().catch(() => setError(ja.workspace.sharesLoadFailed));
+      void refresh().catch(() => setError(messages.workspace.sharesLoadFailed));
     };
     update();
     window.addEventListener("focus", update);
@@ -180,7 +182,7 @@ export function SharedAttachments({
             break;
         }
       }
-      if (failed) setError(ja.workspace.sharesPartialFailure);
+      if (failed) setError(messages.workspace.sharesPartialFailure);
       await refresh();
     };
     const running = (async () => {
@@ -202,7 +204,7 @@ export function SharedAttachments({
     })();
     consumingRef.current = running;
     void running
-      .catch(() => setError(ja.workspace.sharesAttachFailed))
+      .catch(() => setError(messages.workspace.sharesAttachFailed))
       .finally(() => {
         if (consumingRef.current === running) consumingRef.current = null;
         if (ownsConsumption) setPending(false);
@@ -211,29 +213,29 @@ export function SharedAttachments({
   };
   return (
     <section
-      aria-label={ja.workspace.sharesTitle}
+      aria-label={messages.workspace.sharesTitle}
       className="shared-attachments"
       ref={inboxRef}
       tabIndex={-1}
     >
-      <strong>{ja.workspace.sharesTitle}</strong>
+      <strong>{messages.workspace.sharesTitle}</strong>
       <ul>
         {files.map((file) => (
           <li key={file.url}>{file.name}</li>
         ))}
       </ul>
       <p>
-        {ja.workspace.sharesOpenDocument}
-        {!online ? ja.workspace.sharesOffline : ""}
+        {messages.workspace.sharesOpenDocument}
+        {!online ? messages.workspace.sharesOffline : ""}
       </p>
       <button
         type="button"
         disabled={!canAttach || busy || !files.length}
         onClick={() => void attach()}
       >
-        {ja.workspace.sharesAppend}
+        {messages.workspace.sharesAppend}
       </button>
-      {pending ? <p role="status">{ja.workspace.sharesPending}</p> : null}
+      {pending ? <p role="status">{messages.workspace.sharesPending}</p> : null}
       {error ? <p role="alert">{error}</p> : null}
     </section>
   );

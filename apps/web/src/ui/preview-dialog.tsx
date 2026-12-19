@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef } from "react";
-import { ja } from "./ja";
+import { messages } from "./messages";
 
 export function PreviewDialog({
   title,
@@ -36,7 +36,7 @@ export function PreviewDialog({
       <header>
         <h2>{title}</h2>
         <button type="button" onClick={onClose}>
-          {ja.common.close}
+          {messages.common.close}
         </button>
       </header>
       {children}

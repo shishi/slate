@@ -1,6 +1,7 @@
 import { type ReactNode, useState } from "react";
 import { readDownloadBlob } from "../../../worker/vault-content";
-import { ja } from "../../ui/ja";
+import { locale } from "../../ui/language";
+import { messages } from "../../ui/messages";
 
 function filename(path: string): string {
   return path.split("/").at(-1) ?? "download";
@@ -56,8 +57,8 @@ export function DownloadLink({
         download={filename(path)}
         href={contentUrl}
         className={className}
-        title={ja.common.download}
-        aria-label={ja.common.download}
+        title={messages.common.download}
+        aria-label={messages.common.download}
         aria-disabled={busy}
         onClick={(event) => {
           event.preventDefault();
@@ -69,9 +70,11 @@ export function DownloadLink({
             .finally(() => setBusy(false));
         }}
       >
-        {children ?? ja.common.download}
+        {children ?? messages.common.download}
       </a>
-      {error ? <span role="alert">{ja.common.downloadFailed}</span> : null}
+      {error ? (
+        <span role="alert">{messages.common.downloadFailed}</span>
+      ) : null}
     </>
   );
 }
@@ -86,7 +89,8 @@ export function MediaViewer({
   path: string;
 }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const label = kind === "audio" ? ja.media.audioTitle : ja.media.videoTitle;
+  const label =
+    kind === "audio" ? messages.media.audioTitle : messages.media.videoTitle;
   return (
     <section aria-label={label} className="media-viewer">
       <div className="viewer-toolbar">
@@ -94,7 +98,9 @@ export function MediaViewer({
       </div>
       {failedUrl === contentUrl ? (
         <p role="alert">
-          {kind === "audio" ? ja.media.audioFailed : ja.media.videoFailed}
+          {kind === "audio"
+            ? messages.media.audioFailed
+            : messages.media.videoFailed}
         </p>
       ) : null}
       <div className="native-media-stage">
@@ -107,7 +113,7 @@ export function MediaViewer({
             onError={() => setFailedUrl(contentUrl)}
             onLoadedData={() => setFailedUrl(null)}
           >
-            {ja.media.audioFailed}
+            {messages.media.audioFailed}
           </audio>
         ) : (
           // biome-ignore lint/a11y/useMediaCaption: Arbitrary Vault media has no guaranteed caption resource.
@@ -118,7 +124,7 @@ export function MediaViewer({
             onError={() => setFailedUrl(contentUrl)}
             onLoadedData={() => setFailedUrl(null)}
           >
-            {ja.media.videoFailed}
+            {messages.media.videoFailed}
           </video>
         )}
       </div>
@@ -127,7 +133,7 @@ export function MediaViewer({
 }
 
 function formatSize(size: number): string {
-  const bytes = `${new Intl.NumberFormat("ja-JP").format(size)} ${ja.common.bytes}`;
+  const bytes = `${new Intl.NumberFormat(locale).format(size)} ${messages.common.bytes}`;
   if (size < 1024) return bytes;
   const units = ["KiB", "MiB", "GiB"] as const;
   let scaled = size / 1024;
@@ -141,10 +147,10 @@ function formatSize(size: number): string {
 }
 
 function formatUpdatedAt(updatedAt: string | undefined): string {
-  if (!updatedAt) return ja.common.unknown;
+  if (!updatedAt) return messages.common.unknown;
   const date = new Date(updatedAt);
-  if (Number.isNaN(date.valueOf())) return ja.common.unknown;
-  return new Intl.DateTimeFormat("ja-JP", {
+  if (Number.isNaN(date.valueOf())) return messages.common.unknown;
+  return new Intl.DateTimeFormat(locale, {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -173,7 +179,7 @@ export function FileInfoViewer({
 }) {
   return (
     <section
-      aria-label={ja.media.infoTitle}
+      aria-label={messages.media.infoTitle}
       className="file-info-viewer media-viewer"
     >
       {linkTarget === undefined ? (
@@ -181,22 +187,22 @@ export function FileInfoViewer({
           <DownloadLink contentUrl={contentUrl} path={path} />
         </div>
       ) : (
-        <p>{ja.media.symlinkInfo}</p>
+        <p>{messages.media.symlinkInfo}</p>
       )}
       <dl>
-        <dt>{ja.media.path}</dt>
+        <dt>{messages.media.path}</dt>
         <dd>{path}</dd>
-        <dt>{ja.media.type}</dt>
-        <dd>{linkTarget === undefined ? mediaType : ja.media.symlink}</dd>
+        <dt>{messages.media.type}</dt>
+        <dd>{linkTarget === undefined ? mediaType : messages.media.symlink}</dd>
         {linkTarget !== undefined ? (
           <>
-            <dt>{ja.media.linkTarget}</dt>
+            <dt>{messages.media.linkTarget}</dt>
             <dd>{linkTarget}</dd>
           </>
         ) : null}
-        <dt>{ja.media.size}</dt>
+        <dt>{messages.media.size}</dt>
         <dd>{formatSize(size)}</dd>
-        <dt>{ja.media.updatedAt}</dt>
+        <dt>{messages.media.updatedAt}</dt>
         <dd>{formatUpdatedAt(updatedAt)}</dd>
       </dl>
     </section>

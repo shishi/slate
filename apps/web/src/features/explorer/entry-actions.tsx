@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { FileTreeEntry, FileTreeOperation } from "./file-tree";
 
 type EntryActionsProps = {
@@ -74,7 +74,7 @@ export function EntryActions({
 
   return createPortal(
     <div
-      aria-label={ja.explorer.actions(accessibleLabel)}
+      aria-label={messages.explorer.actions(accessibleLabel)}
       className="entry-actions-menu"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) onClose();
@@ -118,7 +118,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.cutSelection}
+            {messages.explorer.cutSelection}
           </button>
           <button
             onClick={() =>
@@ -128,7 +128,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.copySelection}
+            {messages.explorer.copySelection}
           </button>
           <button
             onClick={() =>
@@ -138,7 +138,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.moveSelection}
+            {messages.explorer.moveSelection}
           </button>
           <button
             onClick={() =>
@@ -148,7 +148,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.downloadSelection}
+            {messages.explorer.downloadSelection}
           </button>
           <button
             onClick={() =>
@@ -158,7 +158,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.trashSelection}
+            {messages.explorer.trashSelection}
           </button>
         </>
       ) : canCreate ? (
@@ -171,7 +171,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.createFile}
+            {messages.explorer.createFile}
           </button>
           <button
             onClick={() =>
@@ -184,7 +184,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.createDirectory}
+            {messages.explorer.createDirectory}
           </button>
           <button
             onClick={() =>
@@ -194,7 +194,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.upload}
+            {messages.explorer.upload}
           </button>
           {canPaste ? (
             <button
@@ -205,7 +205,7 @@ export function EntryActions({
               tabIndex={-1}
               type="button"
             >
-              {ja.explorer.paste}
+              {messages.explorer.paste}
             </button>
           ) : null}
         </>
@@ -218,7 +218,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.renameMove}
+            {messages.explorer.renameMove}
           </button>
           <button
             onClick={() =>
@@ -228,7 +228,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.duplicate}
+            {messages.explorer.duplicate}
           </button>
           <button
             onClick={() => choose({ kind: "cut", sourcePaths: [entry.path] })}
@@ -236,7 +236,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.cut}
+            {messages.explorer.cut}
           </button>
           <button
             onClick={() => choose({ kind: "copy", sourcePaths: [entry.path] })}
@@ -244,7 +244,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.copy}
+            {messages.explorer.copy}
           </button>
           <button
             onClick={() => choose({ kind: "copy_path", path: entry.path })}
@@ -252,7 +252,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.copyPath}
+            {messages.explorer.copyPath}
           </button>
           {entry.type === "file" ? (
             <button
@@ -263,7 +263,7 @@ export function EntryActions({
               tabIndex={-1}
               type="button"
             >
-              {ja.explorer.copyLink}
+              {messages.explorer.copyLink}
             </button>
           ) : null}
           <button
@@ -278,7 +278,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.common.download}
+            {messages.common.download}
           </button>
           <button
             onClick={() => choose({ kind: "trash", path: entry.path })}
@@ -286,7 +286,7 @@ export function EntryActions({
             tabIndex={-1}
             type="button"
           >
-            {ja.explorer.trash}
+            {messages.explorer.trash}
           </button>
         </>
       ) : null}

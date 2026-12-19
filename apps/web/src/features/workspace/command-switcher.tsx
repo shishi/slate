@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 
 export const MAX_SWITCHER_RESULTS = 100;
 
@@ -91,7 +91,7 @@ export function rankSwitcherItems(
 
 export function CommandSwitcher({
   children,
-  emptyMessage = ja.workspace.noMatches,
+  emptyMessage = messages.workspace.noMatches,
   items,
   label,
   onClose,
@@ -182,7 +182,7 @@ export function CommandSwitcher({
       <div className="command-switcher-heading">
         <h2 id={titleId}>{label}</h2>
         <button
-          aria-label={ja.common.closeLabel(label)}
+          aria-label={messages.common.closeLabel(label)}
           onClick={onClose}
           type="button"
         >

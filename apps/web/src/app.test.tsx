@@ -3351,6 +3351,129 @@ describe("App", () => {
     expect(readOnlyDuringPreparation).toBe(true);
   });
 
+  test("switches the display language through a reload that keeps edits", async () => {
+    let failure: "busy" | null = "busy";
+    const reloadPage = vi.fn(async (save: () => void) => {
+      if (!failure) save();
+      return failure;
+    });
+    render(
+      <App
+        api={createApi()}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          reloadPage,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    const select = screen.getByLabelText("表示言語 (Language)");
+    expect(select).toHaveValue("browser");
+
+    // The same language needs no reload.
+    fireEvent.change(select, { target: { value: "ja" } });
+    await settleEffects();
+    expect(reloadPage).not.toHaveBeenCalled();
+    expect(localStorage.getItem("slate.language.v1")).toBe("ja");
+
+    fireEvent.change(select, { target: { value: "en" } });
+    await settleEffects();
+    expect(reloadPage).toHaveBeenCalledOnce();
+    expect(localStorage.getItem("slate.language.v1")).toBe("ja");
+    expect(select).toHaveValue("ja");
+    expect(select).toBeEnabled();
+    expect(screen.getByText(/言語を切り替えませんでした/)).toBeVisible();
+
+    failure = null;
+    fireEvent.change(select, { target: { value: "en" } });
+    await settleEffects();
+    expect(localStorage.getItem("slate.language.v1")).toBe("en");
+    expect(screen.queryByText(/言語を切り替えませんでした/)).toBeNull();
+  });
+
+  test("locks settings reopened while the page prepares to reload", async () => {
+    render(
+      <App
+        api={{
+          ...createApi(),
+          getSettings: async () => ({ assetDirectory: "_assets" }),
+        }}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          eraseLocalData: async () => undefined,
+          reloadPage: async () => null,
+          updating: true,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    await settleEffects();
+    expect(screen.getByLabelText("表示言語 (Language)")).toBeDisabled();
+    expect(screen.getByLabelText("添付先フォルダー")).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "この端末の Vault データを消去" }),
+    ).toBeDisabled();
+  });
+
+  test("keeps the page while shared settings are unsaved instead of switching the language", async () => {
+    const reload = Promise.withResolvers<null>();
+    const reloadPage = vi.fn(() => reload.promise);
+    render(
+      <App
+        api={{
+          ...createApi(),
+          getSettings: async () => ({
+            assetDirectory: "_assets",
+            autoUpdateLinks: true,
+            textWarningMiB: 10,
+            textMaxMiB: 50,
+          }),
+        }}
+        sync={{
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          eraseLocalData: async () => undefined,
+          reloadPage,
+        }}
+      />,
+    );
+    await settleEffects();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    await settleEffects();
+    const directory = screen.getByLabelText("添付先フォルダー");
+    const select = screen.getByLabelText("表示言語 (Language)");
+    fireEvent.change(directory, { target: { value: "media" } });
+
+    fireEvent.change(select, { target: { value: "en" } });
+    await settleEffects();
+    expect(reloadPage).not.toHaveBeenCalled();
+    expect(select).toHaveValue("browser");
+    expect(directory).toHaveValue("media");
+    expect(
+      screen.getByText(/未保存の変更があるため、言語を切り替えませんでした/),
+    ).toBeVisible();
+
+    fireEvent.change(directory, { target: { value: "_assets" } });
+    fireEvent.change(select, { target: { value: "en" } });
+    await settleEffects();
+    expect(reloadPage).toHaveBeenCalledOnce();
+    // Nothing typed while the page prepares to reload would survive.
+    expect(directory).toBeDisabled();
+    expect(
+      screen.getByLabelText("大容量テキストの警告閾値 (MiB)"),
+    ).toBeDisabled();
+    // Erasing and reloading must not run at the same time.
+    expect(
+      screen.getByRole("button", { name: "この端末の Vault データを消去" }),
+    ).toBeDisabled();
+    reload.resolve(null);
+    await settleEffects();
+  });
+
   test("blocks reload only while attachment bytes await local preparation", async () => {
     const upload =
       Promise.withResolvers<

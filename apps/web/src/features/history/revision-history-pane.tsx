@@ -7,7 +7,8 @@ import type {
   RevisionListResponse,
   RevisionReadResponse,
 } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { locale } from "../../ui/language";
+import { messages } from "../../ui/messages";
 import { PreviewDialog } from "../../ui/preview-dialog";
 
 export type HistoryDocument = {
@@ -19,8 +20,8 @@ export type HistoryDocument = {
 export function TextComparison({
   before,
   current,
-  label = ja.history.comparison,
-  caption = ja.history.comparisonCaption,
+  label = messages.history.comparison,
+  caption = messages.history.comparisonCaption,
 }: {
   before: string;
   current: string;
@@ -131,7 +132,7 @@ export function RevisionHistoryPane({
           if (active) setRows(result.revisions);
         },
         () => {
-          if (active) setError(ja.history.loadFailed);
+          if (active) setError(messages.history.loadFailed);
         },
       )
       .finally(() => {
@@ -157,7 +158,7 @@ export function RevisionHistoryPane({
           if (active) setHistorical(result);
         },
         () => {
-          if (active) setError(ja.history.versionFailed);
+          if (active) setError(messages.history.versionFailed);
         },
       )
       .finally(() => {
@@ -193,8 +194,8 @@ export function RevisionHistoryPane({
         setNotice(
           warning ??
             (pending.kind === "restore"
-              ? ja.history.restored
-              : ja.history.undone),
+              ? messages.history.restored
+              : messages.history.undone),
         );
         setRefresh((value) => value + 1);
       }
@@ -202,10 +203,10 @@ export function RevisionHistoryPane({
       if (latest.current.current?.path === pending.expected.path)
         setError(
           error instanceof PendingMutationError
-            ? ja.app.operationUnconfirmed
+            ? messages.app.operationUnconfirmed
             : error instanceof ApiError && error.code.endsWith("_partial")
-              ? ja.app.operationPartiallyCompleted
-              : ja.history.operationFailed,
+              ? messages.app.operationPartiallyCompleted
+              : messages.history.operationFailed,
         );
     } finally {
       setBusy(false);
@@ -219,12 +220,15 @@ export function RevisionHistoryPane({
       ? latestRow
       : null;
   return (
-    <section aria-label={ja.history.title} className="revision-history-pane">
-      <h2>{ja.history.heading}</h2>
+    <section
+      aria-label={messages.history.title}
+      className="revision-history-pane"
+    >
+      <h2>{messages.history.heading}</h2>
       {!current ? (
-        <p>{ja.history.openFile}</p>
+        <p>{messages.history.openFile}</p>
       ) : !api.listRevisions || !api.readRevision ? (
-        <p>{ja.history.unavailable}</p>
+        <p>{messages.history.unavailable}</p>
       ) : (
         <>
           <button
@@ -232,12 +236,13 @@ export function RevisionHistoryPane({
             disabled={loading || busy}
             onClick={() => setRefresh((value) => value + 1)}
           >
-            {ja.history.refresh}
+            {messages.history.refresh}
           </button>
           {loading || reading ? (
-            <p role="status">{ja.history.loading}</p>
+            <p role="status">{messages.history.loading}</p>
           ) : null}
-          {error && (!previewOpen || error !== ja.history.versionFailed) ? (
+          {error &&
+          (!previewOpen || error !== messages.history.versionFailed) ? (
             <p role="alert">{error}</p>
           ) : null}
           {notice ? <p role="status">{notice}</p> : null}
@@ -254,11 +259,11 @@ export function RevisionHistoryPane({
                 })
               }
             >
-              {ja.history.undo}
+              {messages.history.undo}
             </button>
           ) : null}
           {!loading && rows.length === 0 && !error ? (
-            <p>{ja.history.empty}</p>
+            <p>{messages.history.empty}</p>
           ) : null}
           <ol className="revision-list">
             {rows.map((row) => (
@@ -274,7 +279,7 @@ export function RevisionHistoryPane({
                   }}
                 >
                   <time dateTime={row.observedAt}>
-                    {new Date(row.observedAt).toLocaleString()}
+                    {new Date(row.observedAt).toLocaleString(locale)}
                   </time>
                   {" · "}
                   {row.actor} / {row.client}
@@ -284,22 +289,22 @@ export function RevisionHistoryPane({
                   {row.revision.slice(0, 8)}
                 </button>
                 {!row.available ? (
-                  <span>{ja.history.contentUnavailable}</span>
+                  <span>{messages.history.contentUnavailable}</span>
                 ) : null}
               </li>
             ))}
           </ol>
           {previewOpen && visible && selected ? (
             <PreviewDialog
-              title={ja.history.comparison}
+              title={messages.history.comparison}
               side="right"
               onClose={() => setPreviewOpen(false)}
             >
               <strong>
                 {current.path} · {selected.slice(0, 12)}
               </strong>
-              {reading ? <p role="status">{ja.history.loading}</p> : null}
-              {error === ja.history.versionFailed ? (
+              {reading ? <p role="status">{messages.history.loading}</p> : null}
+              {error === messages.history.versionFailed ? (
                 <p role="alert">{error}</p>
               ) : null}
               {historical ? (
@@ -312,9 +317,9 @@ export function RevisionHistoryPane({
                   />
                 ) : (
                   <p>
-                    {ja.history.binaryInfo(
-                      historical.mediaType ?? ja.history.binary,
-                      historical.size.toLocaleString(),
+                    {messages.history.binaryInfo(
+                      historical.mediaType ?? messages.history.binary,
+                      historical.size.toLocaleString(locale),
                     )}
                   </p>
                 )
@@ -327,7 +332,7 @@ export function RevisionHistoryPane({
                 download
                 href={`/api/v1/revisions/content?${new URLSearchParams({ path: current.path, revision: selected })}`}
               >
-                {ja.history.download}
+                {messages.history.download}
               </a>
               <button
                 type="button"
@@ -345,7 +350,7 @@ export function RevisionHistoryPane({
                   })
                 }
               >
-                {ja.history.restore}
+                {messages.history.restore}
               </button>
             </>
           ) : null}
@@ -354,15 +359,17 @@ export function RevisionHistoryPane({
               role="dialog"
               aria-label={
                 confirmation.kind === "restore"
-                  ? ja.history.confirmRestore
-                  : ja.history.confirmUndo
+                  ? messages.history.confirmRestore
+                  : messages.history.confirmUndo
               }
             >
               <p>
-                {ja.history.confirmPath(confirmation.expected.path)}
+                {messages.history.confirmPath(confirmation.expected.path)}
                 {confirmation.kind === "restore"
-                  ? ja.history.replaceVersion(confirmation.target.slice(0, 12))
-                  : ja.history.returnBefore}
+                  ? messages.history.replaceVersion(
+                      confirmation.target.slice(0, 12),
+                    )
+                  : messages.history.returnBefore}
               </p>
               <button
                 type="button"
@@ -370,11 +377,11 @@ export function RevisionHistoryPane({
                 onClick={() => void execute()}
               >
                 {confirmation.kind === "restore"
-                  ? ja.history.executeRestore
-                  : ja.history.executeUndo}
+                  ? messages.history.executeRestore
+                  : messages.history.executeUndo}
               </button>
               <button type="button" onClick={() => setConfirmation(null)}>
-                {ja.common.cancel}
+                {messages.common.cancel}
               </button>
             </div>
           ) : null}

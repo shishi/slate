@@ -1,6 +1,6 @@
 import { markdownLanguage } from "@codemirror/lang-markdown";
 import { isEscapedAt } from "../../../../../shared/markdown-syntax";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { MarkdownEdit, MarkdownSelection } from "./markdown-editing";
 
 export type MarkdownTableCommand =
@@ -454,12 +454,12 @@ function insertedTable(
     { length: Math.max(dimensions?.rows ?? 1, selectedRows?.length ?? 0) },
     (_, index) =>
       selectedRows?.[index] ??
-      Array(columns).fill(selectedRows ? "" : ja.editor.content),
+      Array(columns).fill(selectedRows ? "" : messages.editor.content),
   );
   const model: TableModel = {
     header: Array.from(
       { length: columns },
-      (_, index) => `${ja.editor.column} ${index + 1}`,
+      (_, index) => `${messages.editor.column} ${index + 1}`,
     ),
     alignments: Array(columns).fill("none"),
     rows,
@@ -572,7 +572,7 @@ export function applyMarkdownTableEdit(
   ) {
     const insertionIndex =
       activeColumn + (command === "table-column-after" ? 1 : 0);
-    model.header.splice(insertionIndex, 0, ja.editor.column);
+    model.header.splice(insertionIndex, 0, messages.editor.column);
     model.alignments.splice(insertionIndex, 0, "none");
     for (const row of model.rows) row.splice(insertionIndex, 0, "");
     activeColumn = insertionIndex;

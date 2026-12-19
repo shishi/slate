@@ -1,5 +1,5 @@
 import { operationId } from "../../ui/browser-crypto";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 export const DOCUMENT_EDIT_LOCK_PREFIX = "slate-edit:";
 
 export type SharedDocument = {
@@ -132,7 +132,7 @@ export class DocumentOwnership {
             this.publish(true);
             await held;
           } catch {
-            this.#change("error", ja.workspace.ownershipContentFailed);
+            this.#change("error", messages.workspace.ownershipContentFailed);
           } finally {
             this.#release = null;
           }
@@ -140,7 +140,7 @@ export class DocumentOwnership {
       )
       .catch(() => {
         if (!waiting.signal.aborted)
-          this.#change("error", ja.workspace.ownershipFailed);
+          this.#change("error", messages.workspace.ownershipFailed);
       });
   }
 
@@ -177,7 +177,7 @@ export class DocumentOwnership {
     try {
       reason = await this.callbacks.flush();
     } catch {
-      reason = ja.workspace.handoffFailed;
+      reason = messages.workspace.handoffFailed;
     }
     if (this.#closed) return;
     if (reason) {

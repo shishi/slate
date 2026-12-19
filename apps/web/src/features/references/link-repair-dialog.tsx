@@ -4,7 +4,8 @@ import type {
   LinkRepairCandidatesResponse,
   LinkRepairPreviewResponse,
 } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { locale } from "../../ui/language";
+import { messages } from "../../ui/messages";
 import { TextComparison } from "../history/revision-history-pane";
 
 export function LinkRepairDialog({
@@ -56,7 +57,7 @@ export function LinkRepairDialog({
       },
       () => {
         if (activeRef.current) {
-          setError(ja.repair.loadFailed);
+          setError(messages.repair.loadFailed);
           setBusy(false);
         }
       },
@@ -82,7 +83,7 @@ export function LinkRepairDialog({
       setPreview(result);
       setPreviewPath(result.files[0]?.path ?? "");
     } catch {
-      if (activeRef.current) setError(ja.repair.previewFailed);
+      if (activeRef.current) setError(messages.repair.previewFailed);
     } finally {
       if (activeRef.current) setBusy(false);
     }
@@ -102,13 +103,13 @@ export function LinkRepairDialog({
       setPreview(null);
       setError(
         error instanceof PendingMutationError
-          ? ja.app.operationUnconfirmed
+          ? messages.app.operationUnconfirmed
           : error instanceof ApiError && error.code.endsWith("_partial")
-            ? ja.app.operationPartiallyCompleted
+            ? messages.app.operationPartiallyCompleted
             : error instanceof Error &&
                 error.message === "history_refresh_failed"
-              ? ja.repair.refreshFailed
-              : ja.repair.failed,
+              ? messages.repair.refreshFailed
+              : messages.repair.failed,
       );
     } finally {
       setBusy(false);
@@ -126,18 +127,18 @@ export function LinkRepairDialog({
         else onClose();
       }}
     >
-      <h2 id="link-repair-title">{ja.repair.title}</h2>
-      <p>{ja.repair.help}</p>
-      {busy ? <p role="status">{ja.repair.busy}</p> : null}
+      <h2 id="link-repair-title">{messages.repair.title}</h2>
+      <p>{messages.repair.help}</p>
+      {busy ? <p role="status">{messages.repair.busy}</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
       {blockedReason ? <p role="status">{blockedReason}</p> : null}
-      {candidates?.targets.length === 0 ? <p>{ja.repair.empty}</p> : null}
+      {candidates?.targets.length === 0 ? <p>{messages.repair.empty}</p> : null}
       {candidates?.targets.map((target) => (
         <label key={target.oldPath}>
-          {ja.repair.destination(target.oldPath)}
+          {messages.repair.destination(target.oldPath)}
           <select
-            aria-label={ja.repair.destination(target.oldPath)}
+            aria-label={messages.repair.destination(target.oldPath)}
             disabled={busy || !!notice}
             value={selected[target.oldPath] ?? ""}
             onChange={(event) => {
@@ -148,28 +149,29 @@ export function LinkRepairDialog({
               setPreview(null);
             }}
           >
-            <option value="">{ja.repair.skip}</option>
+            <option value="">{messages.repair.skip}</option>
             {target.candidates.map((candidate) => (
               <option key={candidate.path} value={candidate.path}>
-                {candidate.path}（
-                {candidate.evidence === "latest_retained_revision"
-                  ? ja.repair.latestMatch
-                  : candidate.evidence === "older_retained_revision"
-                    ? ja.repair.historicalMatch
-                    : ja.repair.changedMatch}
-                ）
+                {candidate.path}
+                {messages.common.parenthesized(
+                  candidate.evidence === "latest_retained_revision"
+                    ? messages.repair.latestMatch
+                    : candidate.evidence === "older_retained_revision"
+                      ? messages.repair.historicalMatch
+                      : messages.repair.changedMatch,
+                )}
               </option>
             ))}
           </select>
           <small>
-            {target.references
-              .map((reference) =>
-                ja.repair.reference(
+            {messages.common.list(
+              target.references.map((reference) =>
+                messages.repair.reference(
                   reference.sourcePath,
                   reference.occurrences,
                 ),
-              )
-              .join("、")}
+              ),
+            )}
           </small>
         </label>
       ))}
@@ -183,19 +185,19 @@ export function LinkRepairDialog({
         }
         onClick={() => void prepare()}
       >
-        {ja.repair.preview}
+        {messages.repair.preview}
       </button>
       {preview ? (
         <>
           <p>
-            {ja.repair.summary(
+            {messages.repair.summary(
               preview.files.length,
               preview.totalOccurrences,
-              new Date(preview.expiresAt).toLocaleString("ja-JP"),
+              new Date(preview.expiresAt).toLocaleString(locale),
             )}
           </p>
           <label>
-            {ja.search.comparisonFile}
+            {messages.search.comparisonFile}
             <select
               value={previewPath}
               disabled={busy}
@@ -212,8 +214,8 @@ export function LinkRepairDialog({
             <TextComparison
               before={file.before}
               current={file.after}
-              label={ja.repair.comparison}
-              caption={ja.repair.comparisonCaption}
+              label={messages.repair.comparison}
+              caption={messages.repair.comparisonCaption}
             />
           ) : null}
           <button
@@ -221,12 +223,12 @@ export function LinkRepairDialog({
             disabled={busy || !!blockedReason}
             onClick={() => void apply()}
           >
-            {ja.repair.apply}
+            {messages.repair.apply}
           </button>
         </>
       ) : null}
       <button type="button" disabled={applying} onClick={onClose}>
-        {ja.common.close}
+        {messages.common.close}
       </button>
     </dialog>
   );

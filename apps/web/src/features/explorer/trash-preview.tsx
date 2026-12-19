@@ -5,7 +5,7 @@ import type {
   VaultFileResponse,
   VaultTreeResponse,
 } from "../../api/generated";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import { PreviewDialog } from "../../ui/preview-dialog";
 import { ImageViewer } from "../viewers/image-viewer";
 import { FileInfoViewer, MediaViewer } from "../viewers/media-viewer";
@@ -70,13 +70,17 @@ export function TrashPreview({
   const url = `/api/v1/trash/content?path=${encodeURIComponent(path ?? item.trashId)}`;
   const mediaType = file?.mediaType ?? "application/octet-stream";
   return (
-    <PreviewDialog title={ja.trash.previewTitle} side="left" onClose={onClose}>
-      <p>{ja.trash.previewHelp}</p>
+    <PreviewDialog
+      title={messages.trash.previewTitle}
+      side="left"
+      onClose={onClose}
+    >
+      <p>{messages.trash.previewHelp}</p>
       {item.type === "directory" ? (
         entries === null && !error ? (
-          <p role="status">{ja.trash.loading}</p>
+          <p role="status">{messages.trash.loading}</p>
         ) : entries?.length === 0 ? (
-          <p>{ja.trash.emptyDirectory}</p>
+          <p>{messages.trash.emptyDirectory}</p>
         ) : (
           <ul className="trash-preview-files">
             {entries?.map((entry) => (
@@ -97,9 +101,11 @@ export function TrashPreview({
           </ul>
         )
       ) : null}
-      {error ? <p role="alert">{ja.trash.previewFailed}</p> : null}
+      {error ? <p role="alert">{messages.trash.previewFailed}</p> : null}
       {path ? <strong>{displayPath}</strong> : null}
-      {path && !file && !error ? <p role="status">{ja.trash.loading}</p> : null}
+      {path && !file && !error ? (
+        <p role="status">{messages.trash.loading}</p>
+      ) : null}
       {file?.kind === "text" ? (
         <pre className="trash-preview-text">{file.content}</pre>
       ) : file ? (

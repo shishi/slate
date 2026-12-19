@@ -1,16 +1,16 @@
 import { type RefObject, useEffect, useRef, useState } from "react";
 import type { DraftStatus } from "../../storage/draft-queue";
 import { Icon } from "../../ui/icon";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 import type { AutosaveStatus } from "./use-logical-autosave";
 
 const labels: Record<AutosaveStatus, string> = {
-  disabled: ja.workspace.readOnly,
-  pending: ja.workspace.savePending,
-  saving: ja.workspace.saving,
-  synced: ja.workspace.synced,
-  conflict: ja.workspace.conflict,
-  error: ja.workspace.saveError,
+  disabled: messages.workspace.readOnly,
+  pending: messages.workspace.savePending,
+  saving: messages.workspace.saving,
+  synced: messages.workspace.synced,
+  conflict: messages.workspace.conflict,
+  error: messages.workspace.saveError,
 };
 
 export function SaveState({
@@ -74,51 +74,53 @@ export function SaveState({
 
   const failure =
     draftStatus === "quota_error"
-      ? ja.app.capacityError
+      ? messages.app.capacityError
       : draftStatus === "stale_path_error"
-        ? ja.app.staleRecovery
+        ? messages.app.staleRecovery
         : draftStatus === "draft_error"
-          ? ja.app.draftError
+          ? messages.app.draftError
           : status === "conflict" || status === "error"
             ? labels[status]
             : null;
   const warning =
     failure ??
-    (syncFailed ? ja.workspace.saveError : null) ??
+    (syncFailed ? messages.workspace.saveError : null) ??
     (pending &&
     (!online || (delayed !== null && delayed.revision === confirmedRevision))
-      ? ja.app.unsynced
+      ? messages.app.unsynced
       : null);
   let summary = warning;
   if (explicit && !failure && !syncFailed) {
     if (status === "pending" || status === "saving") {
-      summary = warning ? ja.app.savingUnsynced : ja.workspace.saving;
+      summary = warning
+        ? messages.app.savingUnsynced
+        : messages.workspace.saving;
     } else if (status === "synced") {
       summary = pendingConfirmation
-        ? ja.app.savedUnsynced
-        : ja.workspace.synced;
+        ? messages.app.savedUnsynced
+        : messages.workspace.synced;
     }
   }
   const label =
     failure ??
     (draftStatus === "draft_saving" && status !== "saving"
-      ? ja.app.draftSaving
+      ? messages.app.draftSaving
       : pendingConfirmation && status === "synced"
-        ? ja.app.savedOnDevice
+        ? messages.app.savedOnDevice
         : labels[status]);
   const help = failure
     ? status === "conflict"
-      ? ja.app.saveConflictHelp
+      ? messages.app.saveConflictHelp
       : draftStatus === "stale_path_error"
-        ? ja.app.staleRecoveryHelp
-        : ja.app.saveFailureHelp
+        ? messages.app.staleRecoveryHelp
+        : messages.app.saveFailureHelp
     : syncFailed
-      ? ja.app.serverSaveErrorHelp
+      ? messages.app.serverSaveErrorHelp
       : pending
-        ? ja.app.unsyncedHelp
+        ? messages.app.unsyncedHelp
         : status === "disabled"
-          ? ja.workspace.readOnly
-          : ja.app.serverSavedHelp;
+          ? messages.workspace.readOnly
+          : messages.app.serverSavedHelp;
 
   return (
     <details
@@ -136,9 +138,11 @@ export function SaveState({
     >
       <summary
         aria-label={
-          summary ? `${ja.app.saveStatus}: ${summary}` : ja.app.saveStatus
+          summary
+            ? `${messages.app.saveStatus}: ${summary}`
+            : messages.app.saveStatus
         }
-        title={ja.app.saveStatus}
+        title={messages.app.saveStatus}
       >
         <span className="save-state-notice">
           <output aria-live="polite">{summary ?? ""}</output>
@@ -146,19 +150,19 @@ export function SaveState({
         <Icon name="more" />
       </summary>
       <div className="save-state-details">
-        <strong>{ja.app.saveStatus}</strong>
+        <strong>{messages.app.saveStatus}</strong>
         <p className="save-state-current">
-          {warning === label ? `${ja.app.saveStatus}: ${label}` : label}
+          {warning === label ? `${messages.app.saveStatus}: ${label}` : label}
         </p>
         <p>{help}</p>
         {status === "conflict" && onResolveConflict ? (
           <button type="button" onClick={onResolveConflict}>
-            {ja.commands.conflict}
+            {messages.commands.conflict}
           </button>
         ) : pending || failure ? (
           onRetry ? (
             <button type="button" onClick={onRetry}>
-              {ja.app.retrySave}
+              {messages.app.retrySave}
             </button>
           ) : null
         ) : null}

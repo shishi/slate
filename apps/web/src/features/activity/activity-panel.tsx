@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from "react";
-import { ja } from "../../ui/ja";
+import { language } from "../../ui/language";
+import { messages } from "../../ui/messages";
 
 export function ActivityPanel({ onClose }: { onClose: () => void }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -20,14 +21,14 @@ export function ActivityPanel({ onClose }: { onClose: () => void }) {
       }}
     >
       <header>
-        <h2 id="activity-title">{ja.app.activity}</h2>
+        <h2 id="activity-title">{messages.app.activity}</h2>
         <button type="button" onClick={onClose}>
-          {ja.common.close}
+          {messages.common.close}
         </button>
       </header>
       <iframe
-        title={ja.app.activityRecords}
-        src="/activity?embedded=1"
+        title={messages.app.activityRecords}
+        src={`/activity?embedded=1&lang=${language}`}
         sandbox="allow-same-origin allow-forms"
       />
     </dialog>

@@ -1,44 +1,44 @@
 import { useId, useLayoutEffect, useRef } from "react";
-import { ja } from "../../ui/ja";
+import { messages } from "../../ui/messages";
 
 const groups = [
   {
-    title: ja.shortcuts.basic,
+    title: messages.shortcuts.basic,
     entries: [
-      ["Ctrl/Cmd+S", ja.common.save],
-      ["Ctrl/Cmd+Z", ja.shortcuts.undo],
-      ["Ctrl/Cmd+X", ja.explorer.cut],
-      ["Ctrl/Cmd+C", ja.explorer.copy],
-      ["Ctrl/Cmd+V", ja.explorer.paste],
-      ["Ctrl/Cmd+Shift+V", ja.editor.pasteTitleLink],
-      ["Ctrl/Cmd+Alt+V", ja.editor.pasteLinkCard],
-      ["Ctrl/Cmd+B", ja.editor.bold],
-      ["Ctrl/Cmd+I", ja.editor.italic],
-      ["Tab / Shift+Tab", ja.shortcuts.indent],
-      ["Esc → Tab", ja.shortcuts.leaveEditor],
+      ["Ctrl/Cmd+S", messages.common.save],
+      ["Ctrl/Cmd+Z", messages.shortcuts.undo],
+      ["Ctrl/Cmd+X", messages.explorer.cut],
+      ["Ctrl/Cmd+C", messages.explorer.copy],
+      ["Ctrl/Cmd+V", messages.explorer.paste],
+      ["Ctrl/Cmd+Shift+V", messages.editor.pasteTitleLink],
+      ["Ctrl/Cmd+Alt+V", messages.editor.pasteLinkCard],
+      ["Ctrl/Cmd+B", messages.editor.bold],
+      ["Ctrl/Cmd+I", messages.editor.italic],
+      ["Tab / Shift+Tab", messages.shortcuts.indent],
+      ["Esc → Tab", messages.shortcuts.leaveEditor],
     ],
   },
   {
-    title: ja.shortcuts.app,
+    title: messages.shortcuts.app,
     entries: [
-      ["Alt+Shift+O", ja.app.quickOpen],
-      ["Alt+Shift+F", ja.search.title],
-      ["Alt+Shift+P", ja.app.commandPalette],
-      ["Alt+Shift+N", ja.app.newNote],
-      ["Alt+Shift+E", ja.app.togglePreview],
-      ["Alt+Shift+W", ja.app.closeTab],
-      ["Alt+Shift+M", ja.editor.insertTable],
-      ["Alt+Shift+K", ja.editor.insertLink],
-      ["Alt+Shift+H", ja.editor.highlight],
-      ["Alt+Shift+X", ja.editor.strikethrough],
+      ["Alt+Shift+O", messages.app.quickOpen],
+      ["Alt+Shift+F", messages.search.title],
+      ["Alt+Shift+P", messages.app.commandPalette],
+      ["Alt+Shift+N", messages.app.newNote],
+      ["Alt+Shift+E", messages.app.togglePreview],
+      ["Alt+Shift+W", messages.app.closeTab],
+      ["Alt+Shift+M", messages.editor.insertTable],
+      ["Alt+Shift+K", messages.editor.insertLink],
+      ["Alt+Shift+H", messages.editor.highlight],
+      ["Alt+Shift+X", messages.editor.strikethrough],
     ],
   },
   {
-    title: ja.shortcuts.table,
+    title: messages.shortcuts.table,
     entries: [
-      ["Tab", ja.shortcuts.nextCell],
-      ["Shift+Tab", ja.shortcuts.previousCell],
-      ["Enter", ja.editor.rowAfter],
+      ["Tab", messages.shortcuts.nextCell],
+      ["Shift+Tab", messages.shortcuts.previousCell],
+      ["Enter", messages.editor.rowAfter],
     ],
   },
 ] as const;
@@ -74,13 +74,17 @@ export function ShortcutHelp({ onClose }: { onClose: () => void }) {
       }}
     >
       <div className="command-switcher-heading">
-        <h2 id={titleId}>{ja.shortcuts.title}</h2>
-        <button aria-label={ja.common.close} onClick={onClose} type="button">
+        <h2 id={titleId}>{messages.shortcuts.title}</h2>
+        <button
+          aria-label={messages.common.close}
+          onClick={onClose}
+          type="button"
+        >
           ×
         </button>
       </div>
       <div className="shortcut-help-content">
-        <p>{ja.shortcuts.modifiers}</p>
+        <p>{messages.shortcuts.modifiers}</p>
         {groups.map(({ title, entries }) => (
           <section key={title}>
             <h3>{title}</h3>
@@ -96,7 +100,7 @@ export function ShortcutHelp({ onClose }: { onClose: () => void }) {
             </dl>
           </section>
         ))}
-        <p>{ja.shortcuts.help}</p>
+        <p>{messages.shortcuts.help}</p>
       </div>
     </dialog>
   );
