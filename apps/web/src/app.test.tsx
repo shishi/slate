@@ -5,6 +5,7 @@ import { deleteCharBackward, redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -12,7 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ApiError, NetworkError, PendingMutationError } from "./api/client";
 import { putPendingOperation } from "./storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "./storage/database";
@@ -1626,7 +1627,16 @@ describe("App", () => {
     const original = navigator.locks;
     Object.defineProperty(navigator, "locks", {
       configurable: true,
-      value: { request: () => new Promise(() => {}) },
+      value: {
+        request: (
+          _name: string,
+          options: LockOptions,
+          callback: (lock: null) => unknown,
+        ) =>
+          options.ifAvailable
+            ? Promise.resolve(callback(null))
+            : new Promise(() => {}),
+      },
     });
     const saveText = vi.fn(createApi().saveText);
     const enqueueDraft = vi.fn(async () => undefined);
@@ -1751,6 +1761,165 @@ describe("App", () => {
     }
   });
 
+  describe("input after a document opens", () => {
+    const originalLocks = navigator.locks;
+    let queued: (() => Promise<void>) | undefined;
+
+    beforeEach(() => {
+      queued = undefined;
+      vi.stubGlobal(
+        "BroadcastChannel",
+        class {
+          postMessage() {}
+          close() {}
+        },
+      );
+    });
+
+    afterEach(() => {
+      cleanup();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: originalLocks,
+      });
+      vi.unstubAllGlobals();
+    });
+
+    function stubLocks(available: boolean) {
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async (
+            _name: string,
+            options: LockOptions,
+            callback: (lock: object | null) => Promise<void>,
+          ) => {
+            if (options.ifAvailable) return callback(available ? {} : null);
+            if (available) return callback({});
+            return new Promise<void>((resolve) => {
+              queued = async () => resolve(await callback({}));
+            });
+          },
+        },
+      });
+    }
+
+    test("shows an opened document only when it accepts input", async () => {
+      stubLocks(true);
+      const acquisition =
+        Promise.withResolvers<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+      const readEditingFile = vi.fn(() => acquisition.promise);
+      const readCachedFile = vi.fn(createApi().readFile);
+      render(<App api={createApi({ readCachedFile, readEditingFile })} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await waitFor(() => expect(readEditingFile).toHaveBeenCalled());
+      expect(
+        screen.queryByRole("textbox", { name: "本文エディター" }),
+      ).not.toBeInTheDocument();
+
+      await act(async () =>
+        acquisition.resolve(await createApi().readFile("note.md")),
+      );
+      expect(
+        await screen.findByRole("textbox", { name: "本文エディター" }),
+      ).toHaveAttribute("contenteditable", "true");
+      // Each read of a large file adds to the wait.
+      expect(readEditingFile).toHaveBeenCalledOnce();
+      expect(readCachedFile).not.toHaveBeenCalled();
+    });
+
+    test("shows the device's copy when the editing read fails", async () => {
+      stubLocks(true);
+      const readEditingFile = vi.fn(async () => {
+        throw new Error("storage failed");
+      });
+      render(
+        <App
+          api={createApi({
+            readCachedFile: createApi().readFile,
+            readEditingFile,
+          })}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      expect(
+        await screen.findByRole("textbox", { name: "本文エディター" }),
+      ).toHaveAttribute("contenteditable", "false");
+    });
+
+    test("keeps the focused editor when this tab becomes the owner", async () => {
+      stubLocks(false);
+      render(<App api={createApi()} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      expect(editor).toHaveAttribute("contenteditable", "false");
+      act(() => editor.focus());
+      expect(editor).toHaveFocus();
+
+      await act(async () => void queued?.());
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        ).toHaveAttribute("contenteditable", "true"),
+      );
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveFocus();
+    });
+
+    test("releases the edit lock of a document that another choice replaced", async () => {
+      const held = new Set<string>();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async (
+            name: string,
+            _options: LockOptions,
+            callback: (lock: object | null) => Promise<void>,
+          ) => {
+            held.add(name);
+            await callback({});
+            held.delete(name);
+          },
+        },
+      });
+      const first =
+        Promise.withResolvers<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+      const api = createApi({
+        getTree: async () => ({
+          entries: ["note.md", "other.md"].map((path) => ({
+            path,
+            type: "file" as const,
+            hidden: false,
+            updatedAt: "2026-08-28T00:00:00.000Z",
+          })),
+        }),
+      });
+      const readEditingFile = vi.fn((path: string) =>
+        path === "note.md" ? first.promise : api.readFile(path),
+      );
+      render(<App api={{ ...api, readEditingFile }} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await waitFor(() =>
+        expect(readEditingFile).toHaveBeenCalledWith("note.md"),
+      );
+      fireEvent.click(screen.getByRole("treeitem", { name: "other.md" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        ).toHaveAttribute("contenteditable", "true"),
+      );
+      await act(async () => first.resolve(await api.readFile("note.md")));
+      await waitFor(() => expect([...held]).toEqual(["slate-edit:other.md"]));
+    });
+  });
+
   test.each(["handoff", "close"] as const)(
     "releases a document acquisition after %s",
     async (action) => {
@@ -1773,9 +1942,10 @@ describe("App", () => {
         value: {
           request: async (
             _name: string,
-            _options: unknown,
-            callback: () => Promise<void>,
+            options: LockOptions,
+            callback: (lock?: null) => Promise<void>,
           ) => {
+            if (options.ifAvailable) return callback(null);
             if (requested) return new Promise(() => {});
             requested = true;
             await Promise.resolve();

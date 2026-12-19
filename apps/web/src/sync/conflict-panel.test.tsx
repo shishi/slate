@@ -863,6 +863,32 @@ describe("UpdateBanner", () => {
     }
   });
 
+  test("keeps accepting input while a new worker's reader is being checked", async () => {
+    const fixture = await mountUpdate();
+    try {
+      let answer: ((version: number) => void) | undefined;
+      fixture.serviceWorker.controller = {
+        ...compatibleContentReader(),
+        postMessage: (_message: unknown, [reply]: MessagePort[]) => {
+          answer = (version) => reply.postMessage(version);
+        },
+      };
+      act(() =>
+        fixture.serviceWorker.dispatchEvent(new Event("controllerchange")),
+      );
+      await waitFor(() => expect(answer).toBeDefined());
+      expect(fixture.editor.closest("[inert]")).toBeNull();
+
+      // Device format 8 is older than this page writes.
+      await act(async () => answer?.(8));
+      await waitFor(() =>
+        expect(fixture.editor.closest("[inert]")).not.toBeNull(),
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("reloads preserved edits when another tab has already activated the update", async () => {
     const reload = vi.fn();
     vi.stubGlobal("location", { reload });
