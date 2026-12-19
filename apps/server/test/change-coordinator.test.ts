@@ -19,8 +19,10 @@ import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { createApp } from "../src/app";
 import {
+  AtomicPathChangedError,
   AtomicWriteCommittedError,
   commitAtomicTempNoReplace,
+  renameNoReplaceAndSync,
   writeAtomicFile,
 } from "../src/change/atomic-file";
 import {
@@ -38,6 +40,7 @@ import {
 import { recoverPendingChanges } from "../src/change/recovery";
 import { Ledger } from "../src/storage/ledger";
 import { RevisionStore } from "../src/storage/revision-store";
+import { openDescriptorCount } from "./descriptors";
 
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
@@ -8067,3 +8070,23 @@ describe("folders that hold names the file list hides", () => {
     },
   );
 });
+
+// Bun ends the process when it collects a folder handle that was left open.
+test.skipIf(process.platform !== "linux")(
+  "closes the source folder when the destination folder is missing",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-missing-folder-"));
+    try {
+      await writeFile(join(root, "note.txt"), "note");
+      await expect(
+        renameNoReplaceAndSync(
+          join(root, "note.txt"),
+          join(root, "missing/note.txt"),
+        ),
+      ).rejects.toBeInstanceOf(AtomicPathChangedError);
+      expect(await openDescriptorCount(root)).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
