@@ -280,7 +280,8 @@ export type SyncState = {
     batch: boolean;
     alreadyRemoved?: true;
   };
-  rejectedTrash?: { operationId: string; paths: string[]; batch: boolean };
+  /** A Trash the server refused; `conflict` when files keep two versions to choose from. */
+  rejectedTrash?: { operationId: string; paths: string[]; conflict: boolean };
   confirmedUploadBatch?: {
     reused?: true;
     operationId: string;
@@ -1701,17 +1702,25 @@ export class SyncEngine {
     }
   }
 
-  /** Earlier versions kept Trash for a file the server had already removed as a conflict, which blocked the device copy forever. */
+  /** Earlier versions kept Trash conflicts for files already removed from the server or identical there, which blocked the device copy forever. */
   async #retireSettledTrashConflicts(): Promise<void> {
-    const retired = (await this.#database.getAll("conflicts")).filter(
+    const conflicts = (await this.#database.getAll("conflicts")).filter(
+      (conflict) => conflict.trash,
+    );
+    const removed = conflicts.filter(
       (conflict) =>
         conflict.serverDeleted &&
         conflict.trash?.items.every((item) => isAlreadyRemoved(item, true)),
     );
-    if (retired.length === 0) return;
-    for (const conflict of retired)
+    const identical = conflicts.filter(
+      (conflict) =>
+        !conflict.serverDeleted &&
+        conflict.serverRevision === conflict.baseRevision,
+    );
+    for (const conflict of [...removed, ...identical])
       await this.#database.delete("conflicts", conflict.operationId);
-    await this.#forgetRemovedPaths(retired.map((conflict) => conflict.path));
+    if (removed.length)
+      await this.#forgetRemovedPaths(removed.map((conflict) => conflict.path));
   }
 
   /** Drops device copies of entries the server reported missing, unless local work still needs them. */
@@ -2962,17 +2971,6 @@ export class SyncEngine {
               trashNotFound),
         ) === true;
       if (alreadyRemoved) result = { status: "saved", revision: "" };
-      // A folder still on the server with none of the device's files left is
-      // a changed folder, which Trash rejects like any other changed folder.
-      else if (
-        result.status === "trash_conflicts" &&
-        currentOperation.trash?.items.every(
-          (item) =>
-            item.replica.entryType === "directory" ||
-            isAlreadyRemoved(item, serverDeleted(item.path)),
-        )
-      )
-        result = { status: "trash_rejected" };
 
       if (
         result.status === "server_rejected" &&
@@ -3128,29 +3126,6 @@ export class SyncEngine {
         });
         return;
       }
-      if (result.status === "trash_rejected") {
-        await this.#mutationGate.runExclusive(async () => {
-          const current = await this.#database.get(
-            "pendingOperations",
-            operation.operationId,
-          );
-          if (current?.trash && isSameOperationIdentity(operation, current)) {
-            delete current.trash.started;
-            await this.#database.put("pendingOperations", current);
-          }
-        });
-        this.#update({
-          status: "save_error",
-          rejectedTrash: {
-            operationId: operation.operationId,
-            paths: (operation.trash?.roots ?? operation.trash?.items)?.map(
-              (item) => item.path,
-            ) ?? [operation.path],
-            batch: operation.trash?.batch === true,
-          },
-        });
-        return;
-      }
       if (result.status === "failed") {
         this.#operationOutcomes.set(operation.operationId, {
           operation,
@@ -3166,26 +3141,30 @@ export class SyncEngine {
         return;
       }
 
-      if (result.status === "trash_conflicts" && currentOperation.trash) {
+      if (
+        (result.status === "trash_rejected" ||
+          result.status === "trash_conflicts") &&
+        currentOperation.trash
+      ) {
         const trash = currentOperation.trash;
         const sent = hydrateBytes(sentBytes);
+        const conflicts: ConflictRecord[] = [];
         await this.#mutationGate.runExclusive(async () => {
           const capture = new ByteSnapshotCapture();
-          const conflicts: ConflictRecord[] = [];
           for (const [index, item] of trash.items.entries()) {
             if (
               item.replica.entryType === "directory" ||
               isAlreadyRemoved(item, serverDeleted(item.path))
             )
               continue;
-            const server = result.files.find(
-              (entry) => entry.path === item.path,
-            );
+            const server = trashFiles.find((entry) => entry.path === item.path);
+            const baseRevision = item.confirmed?.revision ?? item.baseRevision;
+            if (server?.serverRevision === baseRevision) continue;
             conflicts.push(
               await capture.conflict({
                 operationId: `${operation.operationId}:trash:${index}`,
                 path: item.path,
-                baseRevision: item.confirmed?.revision ?? item.baseRevision,
+                baseRevision,
                 createdAt: operation.createdAt,
                 trash: {
                   ...trash,
@@ -3249,11 +3228,24 @@ export class SyncEngine {
             },
           );
         });
-        if (this.#state.pendingTrash?.operationId === operation.operationId)
-          this.#update({ pendingTrash: undefined });
+        this.#update({
+          pendingTrash:
+            this.#state.pendingTrash?.operationId === operation.operationId
+              ? undefined
+              : this.#state.pendingTrash,
+          rejectedTrash: {
+            operationId: operation.operationId,
+            paths: (trash.roots ?? trash.items).map((item) => item.path),
+            conflict: conflicts.length > 0,
+          },
+        });
+        void this.refresh();
         continue;
       }
-      if (result.status === "trash_conflicts") {
+      if (
+        result.status === "trash_rejected" ||
+        result.status === "trash_conflicts"
+      ) {
         this.#update({ status: "save_error" });
         return;
       }

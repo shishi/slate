@@ -2084,24 +2084,11 @@ export function App({
   } | null>(null);
   useEffect(() => {
     if (!rejectedTrash) return;
-    const { operationId, paths, batch } = rejectedTrash;
-    settledTrash.current = {
-      operationId,
-      undo: {
-        kind: "file",
-        operationId,
-        action: batch ? messages.app.trashBatch : messages.app.trashAction,
-        path: messages.common.list(paths),
-        paths,
-        queued: true,
-      },
-    };
-    setNotice({
-      text: messages.app.rejectedTrash(paths),
-      operationId,
-      undoHint: messages.app.rejectedTrashUndo,
-    });
-  }, [rejectedTrash]);
+    const { operationId, paths, conflict } = rejectedTrash;
+    settledTrash.current = { operationId, undo: null };
+    publishUndo(operationId, null);
+    setNotice(messages.app.rejectedTrash(paths, conflict));
+  }, [rejectedTrash, publishUndo]);
   const trashConflictIds = sync?.state?.conflicts
     .filter((conflict) => conflict.trash)
     .map((conflict) => conflict.operationId)

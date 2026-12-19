@@ -234,10 +234,12 @@ export const en: Messages = {
     confirmTrashItems: (total) =>
       `Confirm moving ${count(total, "item")} to the trash`,
     downloadItems: (total) => `Download ${count(total, "item")}`,
-    rejectedTrash: (paths) =>
-      `The move to the trash was stopped because the server no longer matches the versions you confirmed: ${list(paths)}.`,
-    rejectedTrashUndo:
-      "Use “Undo file operation” to cancel the pending operation.",
+    rejectedTrash: (paths, conflict) =>
+      `The move to the trash was stopped because the server no longer matches the versions you confirmed: ${list(paths)}. ${
+        conflict
+          ? "Open the files in conflict and choose a version, then move the items to the trash again."
+          : "Check the updated list, then move the items to the trash again."
+      }`,
     trashedItems: (total) => `Moved ${count(total, "item")} to the trash.`,
     uploadTarget: (parent, total) =>
       `${count(total, "file")} in ${folder(parent)}`,

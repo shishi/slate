@@ -219,9 +219,12 @@ export const ja = {
     moveItems: (count: number) => `${count}項目を移動`,
     confirmTrashItems: (count: number) => `${count}項目のごみ箱への移動を確認`,
     downloadItems: (count: number) => `${count}項目をダウンロード`,
-    rejectedTrash: (paths: string[]) =>
-      `${paths.join("、")} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。`,
-    rejectedTrashUndo: "「ファイル操作を元に戻す」で保留を取り消せます。",
+    rejectedTrash: (paths: string[], conflict: boolean) =>
+      `${paths.join("、")} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。${
+        conflict
+          ? "競合しているファイルを開いて版を選んでから、もう一度ごみ箱へ移動してください。"
+          : "最新の一覧を確認してから、もう一度ごみ箱へ移動してください。"
+      }`,
     trashedItems: (count: number) => `${count}項目をごみ箱へ移動しました。`,
     uploadTarget: (parent: string, count: number) =>
       `${parent || "Vaultルート"} の${count}件`,
