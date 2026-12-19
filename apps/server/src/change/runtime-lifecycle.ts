@@ -8,6 +8,7 @@ import {
   resolveWriteSafeRoot,
 } from "../domain/path-policy";
 import { Ledger } from "../storage/ledger";
+import { RevisionStore } from "../storage/revision-store";
 import { assertStateRootOutsideVaultCanonical } from "./change-coordinator";
 
 type RuntimeResources = {
@@ -56,6 +57,7 @@ export async function openRuntimeLedger(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
+    await new RevisionStore(stateRoot).discardInterruptedUploads();
     const databasePath = await resolveWriteSafePath(stateRoot, "ledger.sqlite");
     let backup: string | undefined;
     if (Ledger.needsMigration(databasePath)) {

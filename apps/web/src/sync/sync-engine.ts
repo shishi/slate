@@ -47,7 +47,7 @@ import {
   uploadDeviceBytes,
   writeAtomically,
 } from "../storage/byte-snapshots";
-import { equalBytes } from "../storage/bytes";
+import { equalBytes, snapshotBlob } from "../storage/bytes";
 import type {
   ConflictRecord,
   HydratedPendingOperation,
@@ -239,6 +239,7 @@ export interface SyncTransport {
   save(
     operation: HydratedPendingOperation,
     signal?: AbortSignal,
+    uploadRevisions?: readonly string[],
   ): Promise<SaveResult>;
   /** Whether the server answers a request now. A transport without the check is taken to answer. */
   serverAnswers?(): Promise<boolean>;
@@ -624,6 +625,36 @@ function creationReplica(
     hidden: operation.path
       .split("/")
       .some((segment) => segment.startsWith(".")),
+  };
+}
+
+type UploadedFile = NonNullable<PendingUpload<Uint8Array>["files"]>[number];
+
+function normalizeUploadFile(original: UploadedFile) {
+  const decoded =
+    !original.textFormat && !mediaKind(original.mediaType)
+      ? decodeEditableText(original.content)
+      : undefined;
+  if (decoded?.editable)
+    return {
+      file: {
+        ...original,
+        textFormat: {
+          encoding: decoded.encoding,
+          bom: decoded.bom,
+          newline: decoded.newline,
+        },
+      },
+      bytes:
+        decoded.encoding === "utf-8"
+          ? decoded.bom
+            ? original.content.subarray(3)
+            : original.content
+          : encoder.encode(decoded.text),
+    };
+  return {
+    file: original,
+    bytes: original.textFormat ? uploadDeviceBytes(original) : original.content,
   };
 }
 
@@ -1151,6 +1182,7 @@ export class SyncEngine {
   readonly #operationOutcomes = new Map<string, TransientOperationOutcome>();
   /** Whether the last request to the server got an answer; undefined until one is made. */
   #serverAnswered: boolean | undefined;
+  #recentUploadBytes = new Map<ByteSnapshotId, WeakRef<Uint8Array>>();
   #editingOperation: LocalPendingOperationRecord | null = null;
   #lastEnqueuedAt = 0;
   #state: SyncState = {
@@ -1379,7 +1411,10 @@ export class SyncEngine {
     return hydrateConflict(transaction.objectStore("fileContents"), conflict);
   }
 
-  async #hydrateStored(operation: PendingOperationRecord): Promise<
+  async #hydrateStored(
+    operation: PendingOperationRecord,
+    known?: ReadonlyMap<ByteSnapshotId, Uint8Array>,
+  ): Promise<
     | {
         operation: HydratedPendingOperation;
         bytes: ReadonlyMap<ByteSnapshotId, Uint8Array>;
@@ -1396,6 +1431,7 @@ export class SyncEngine {
       const bytes = await readByteSnapshots(
         this.#database.transaction("fileContents", "readonly").store,
         refs,
+        known,
       );
       return {
         operation: mapPendingBytes(operation, hydrateBytes(bytes)),
@@ -1971,16 +2007,30 @@ export class SyncEngine {
           )
             throw new Error("history_pending_edits");
         }
+        let uploadBytes = capture.bytes;
         if (current) {
-          const currentBytes = (await this.#hydrateStored(current))?.operation;
-          if (!isSameOperationIdentityWith(operation, currentBytes, equalBytes))
+          const hydrated = await this.#hydrateStored(current);
+          if (
+            !hydrated ||
+            !isSameOperationIdentityWith(
+              operation,
+              hydrated.operation,
+              equalBytes,
+            )
+          )
             throw new Error("operation_id_reused");
+          uploadBytes = hydrated.bytes;
         }
         const stored =
           current ??
           (await this.#persistUploadOriginal(operationId, () =>
             putPendingOperation(this.#database, operation, capture),
           ));
+        if (operation.upload?.request && uploadBytes.size) {
+          this.#recentUploadBytes.clear();
+          for (const [id, bytes] of uploadBytes)
+            this.#recentUploadBytes.set(id, new WeakRef(bytes));
+        }
         this.#update({
           pendingCount: await this.#database.count("pendingOperations"),
           status: "offline",
@@ -2696,16 +2746,23 @@ export class SyncEngine {
         }
         if (current.upload?.copy) this.#update({ pendingCopy: undefined });
       }
-      const request = this.#transport.save(
-        sending.serverRequest
-          ? sending
-          : {
-              ...sending,
-              content: sending.resolvedContent ?? sending.content,
-              baseRevision:
-                sending.resolvedBaseRevision ?? sending.baseRevision,
-            },
-      );
+      const operation = sending.serverRequest
+        ? sending
+        : {
+            ...sending,
+            content: sending.resolvedContent ?? sending.content,
+            baseRevision: sending.resolvedBaseRevision ?? sending.baseRevision,
+          };
+      const upload = current.upload;
+      const request = upload?.request
+        ? this.#transport.save(
+            operation,
+            undefined,
+            (upload.files ?? [upload]).map(
+              (file) => file.content.byteSnapshotId,
+            ),
+          )
+        : this.#transport.save(operation);
       return { request };
     });
   }
@@ -2819,8 +2876,18 @@ export class SyncEngine {
       let sending: HydratedPendingOperation;
       let sentBytes: ReadonlyMap<ByteSnapshotId, Uint8Array>;
       let result: SaveResult;
+      let localUpload: ReturnType<typeof normalizeUploadFile> | undefined;
+      let staged: PreparedVaultWrite | undefined;
       try {
-        const hydration = await this.#hydrateStored(currentOperation);
+        const known = new Map<ByteSnapshotId, Uint8Array>();
+        for (const { byteSnapshotId } of pendingByteSnapshotRefs(
+          currentOperation,
+        )) {
+          const bytes = this.#recentUploadBytes.get(byteSnapshotId)?.deref();
+          if (bytes) known.set(byteSnapshotId, bytes);
+          this.#recentUploadBytes.delete(byteSnapshotId);
+        }
+        const hydration = await this.#hydrateStored(currentOperation, known);
         if (!hydration) continue;
         ({ operation: sending, bytes: sentBytes } = hydration);
         const started = await this.#startSend(
@@ -2829,7 +2896,45 @@ export class SyncEngine {
           signal,
         );
         if (!started) continue;
-        result = await started.request;
+        const upload = sending.upload;
+        let preparing: Promise<PreparedVaultWrite | undefined> | undefined;
+        if (
+          this.#vault.prepareWrite &&
+          upload?.request &&
+          (upload.files?.length ?? 1) === 1
+        ) {
+          const first = upload.files?.[0] ?? {
+            path: sending.path,
+            content: upload.content,
+            mediaType: upload.mediaType,
+            textFormat: upload.textFormat,
+          };
+          localUpload = normalizeUploadFile(first);
+          preparing =
+            (localUpload.bytes === first.content
+              ? this.#takeUploadPreparation(
+                  operation.operationId,
+                  currentOperation.upload?.content.byteSnapshotId,
+                )
+              : undefined) ??
+            this.#vault
+              .prepareWrite(
+                snapshotBlob(
+                  localUpload.bytes,
+                  currentOperation.upload?.content.byteSnapshotId,
+                ) ?? localUpload.bytes,
+              )
+              .catch(() => undefined);
+        }
+        try {
+          result = await started.request;
+        } catch (error) {
+          await (await preparing)?.discard();
+          throw error;
+        }
+        staged = await preparing;
+        if (result.status !== "saved" || !result.result)
+          await staged?.discard();
       } catch (error) {
         this.#reportUnsent(operation, error);
         return;
@@ -3476,9 +3581,9 @@ export class SyncEngine {
         const canonicalEntries = canonical.uploadedEntries ?? [
           { path: canonical.path, revision: result.revision },
         ];
-        const fingerprint = await storedOperationFingerprint(operation);
-        const digest = upload.content.byteSnapshotId;
         try {
+          const fingerprint = await storedOperationFingerprint(operation);
+          const digest = upload.content.byteSnapshotId;
           await this.#mutationGate.runExclusive(async () => {
             const pending = await this.#database.get(
               "pendingOperations",
@@ -3495,43 +3600,26 @@ export class SyncEngine {
               for (const [index, originalFile] of originalFiles.entries()) {
                 const entry = canonicalEntries[index];
                 if (!entry || protectedPaths.has(entry.path)) continue;
-                const decoded =
-                  !originalFile.textFormat && !mediaKind(originalFile.mediaType)
-                    ? decodeEditableText(originalFile.content)
-                    : undefined;
-                const file = decoded?.editable
-                  ? {
-                      ...originalFile,
-                      textFormat: {
-                        encoding: decoded.encoding,
-                        bom: decoded.bom,
-                        newline: decoded.newline,
-                      },
-                    }
-                  : originalFile;
-                const bytes = file.textFormat
-                  ? encoder.encode(
-                      new TextDecoder(file.textFormat.encoding).decode(
-                        file.content,
-                      ),
-                    )
-                  : file.content;
-                const staged =
+                const { file, bytes } =
+                  localUpload ?? normalizeUploadFile(originalFile);
+                const contentId =
                   bytes === originalFile.content
-                    ? await this.#takeUploadPreparation(
-                        operation.operationId,
-                        (upload.files?.[index]?.content ?? upload.content)
-                          .byteSnapshotId,
-                      )
+                    ? (upload.files?.[index]?.content ?? upload.content)
+                        .byteSnapshotId
                     : undefined;
+                const writeFile = () =>
+                  contentId && this.#vault.readContent
+                    ? this.#vault.write(entry.path, bytes, contentId)
+                    : this.#vault.write(entry.path, bytes);
                 if (staged) {
                   try {
                     await staged.publish(entry.path);
                   } catch {
-                    await staged.discard();
-                    await this.#vault.write(entry.path, bytes);
+                    await writeFile();
                   }
-                } else await this.#vault.write(entry.path, bytes);
+                } else {
+                  await writeFile();
+                }
                 replicas.push({
                   ...creationReplica(
                     { ...sentOperation, path: entry.path },
@@ -3582,6 +3670,8 @@ export class SyncEngine {
         } catch {
           this.#update({ status: "save_error" });
           return;
+        } finally {
+          await staged?.discard();
         }
         this.#operationOutcomes.set(operation.operationId, {
           operation,

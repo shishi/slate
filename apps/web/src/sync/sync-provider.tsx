@@ -356,6 +356,12 @@ async function staleMutationRecoveries(
   }));
 }
 
+function uploadBlobPart(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer && !bytes.buffer.resizable
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : Uint8Array.from(bytes);
+}
+
 async function sha256Fingerprint(value: string): Promise<string> {
   return sha256Digest(encoder.encode(value));
 }
@@ -1040,12 +1046,13 @@ export class BrowserSyncTransport implements SyncTransport {
   async save(
     operation: Parameters<SyncTransport["save"]>[0],
     signal?: AbortSignal,
+    uploadRevisions?: readonly string[],
   ): Promise<SaveResult> {
-    if (signal) return this.#save(operation, signal);
+    if (signal) return this.#save(operation, signal, uploadRevisions);
     const controller = new AbortController();
     this.#requests.add(controller);
     try {
-      return await this.#save(operation, controller.signal);
+      return await this.#save(operation, controller.signal, uploadRevisions);
     } finally {
       this.#requests.delete(controller);
     }
@@ -1054,8 +1061,10 @@ export class BrowserSyncTransport implements SyncTransport {
   async #save(
     operation: Parameters<SyncTransport["save"]>[0],
     signal: AbortSignal,
+    uploadRevisions?: readonly string[],
   ): Promise<SaveResult> {
     let result: OperationResult;
+    let sentUpload: Blob[] = [];
     try {
       if (operation.serverRequest) {
         const { kind, request, paths } = operation.serverRequest;
@@ -1118,17 +1127,35 @@ export class BrowserSyncTransport implements SyncTransport {
         };
         if (request.kind === "upload") {
           const { kind: _, ...params } = request;
-          result = (await this.api.uploadFile?.(
+          const content = new Blob(
+            [
+              snapshotBlob(upload.content, uploadRevisions?.[0]) ??
+                uploadBlobPart(upload.content),
+            ],
             {
-              ...audit,
-              ...params,
-              content: new Blob([Uint8Array.from(upload.content).buffer], {
-                type: upload.mediaType,
-              }),
+              type: upload.mediaType,
             },
+          );
+          sentUpload = [content];
+          result = (await this.api.uploadFile?.(
+            { ...audit, ...params, content },
             signal,
           )) as OperationResult;
         } else {
+          const files = (upload.files ?? []).map(
+            (file, index) =>
+              new File(
+                [
+                  snapshotBlob(file.content, uploadRevisions?.[index]) ??
+                    uploadBlobPart(file.content),
+                ],
+                request.names[index],
+                {
+                  type: file.mediaType,
+                },
+              ),
+          );
+          sentUpload = files;
           result = (await this.api.uploadFiles?.(
             {
               ...audit,
@@ -1136,14 +1163,7 @@ export class BrowserSyncTransport implements SyncTransport {
               ...(request.exactPath !== undefined
                 ? { exactPath: request.exactPath }
                 : {}),
-              files: (upload.files ?? []).map(
-                (file, index) =>
-                  new File(
-                    [Uint8Array.from(file.content).buffer],
-                    request.names[index],
-                    { type: file.mediaType },
-                  ),
-              ),
+              files,
             },
             signal,
           )) as OperationResult;
@@ -1253,19 +1273,7 @@ export class BrowserSyncTransport implements SyncTransport {
                   files: operation.upload.files.map(
                     (file) =>
                       new File(
-                        [
-                          file.content.buffer instanceof ArrayBuffer &&
-                          !(
-                            "resizable" in file.content.buffer &&
-                            file.content.buffer.resizable
-                          )
-                            ? new Uint8Array(
-                                file.content.buffer,
-                                file.content.byteOffset,
-                                file.content.byteLength,
-                              )
-                            : Uint8Array.from(file.content),
-                        ],
+                        [uploadBlobPart(file.content)],
                         file.path.split("/").at(-1) ?? "",
                         { type: file.mediaType },
                       ),
@@ -1598,7 +1606,6 @@ export class BrowserSyncTransport implements SyncTransport {
       };
     }
     if (operation.upload?.request) {
-      const upload = operation.upload;
       const request = operation.upload.request;
       if (
         !result ||
@@ -1607,21 +1614,24 @@ export class BrowserSyncTransport implements SyncTransport {
         !result.path
       )
         return { status: "failed", kind: "protocol" };
+      const revisions =
+        uploadRevisions ??
+        (await Promise.all(
+          sentUpload.map(async (blob) =>
+            sha256Digest(new Uint8Array(await blob.arrayBuffer())),
+          ),
+        ));
+      if (request.kind === "upload" && result.revision !== revisions[0])
+        return { status: "failed", kind: "protocol" };
       if (
-        request.kind === "upload" &&
-        result.revision !== (await sha256Digest(upload.content))
+        request.kind === "batch_upload" &&
+        (result.uploadedEntries?.length !== revisions.length ||
+          revisions.some(
+            (revision, index) =>
+              revision !== result.uploadedEntries?.[index]?.revision,
+          ))
       )
         return { status: "failed", kind: "protocol" };
-      if (request.kind === "batch_upload") {
-        if (result.uploadedEntries?.length !== upload.files?.length)
-          return { status: "failed", kind: "protocol" };
-        for (const [index, file] of (upload.files ?? []).entries())
-          if (
-            result.uploadedEntries?.[index]?.revision !==
-            (await sha256Digest(file.content))
-          )
-            return { status: "failed", kind: "protocol" };
-      }
       return {
         status: "saved",
         revision:

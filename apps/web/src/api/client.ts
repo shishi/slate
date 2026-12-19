@@ -16,6 +16,7 @@ import {
   getApiV1TrashFiles,
   getApiV1TrashTree,
   getApiV1Tree,
+  getPostApiV1OperationsUploadBatchFileUrl,
   postApiV1LinkMetadata,
   postApiV1OperationsCreateDirectory,
   postApiV1OperationsCreateFile,
@@ -399,6 +400,38 @@ export const browserApi: BrowserApi = {
   uploadFiles: async ({ files, exactPath, ...request }, signal) => {
     const query = new URLSearchParams(request);
     if (exactPath) query.set("exactPath", "true");
+    if (files.length === 1 && !/["\r\n/\\]/.test(files[0].name)) {
+      const file = files[0];
+      const response = await networkFetch(
+        getPostApiV1OperationsUploadBatchFileUrl({
+          operationId: request.operationId,
+          actor: request.actor,
+          client: request.client,
+          path: request.parentPath
+            ? `${request.parentPath}/${file.name}`
+            : file.name,
+          ...(exactPath ? { exactPath: "true" } : {}),
+        }),
+        {
+          ...sameOrigin,
+          signal,
+          method: "POST",
+          headers: {
+            ...sameOrigin.headers,
+            "Content-Type": "application/octet-stream",
+          },
+          body: file,
+        },
+      );
+      if (
+        response.status !== 404 ||
+        response.headers.get("Content-Type")?.includes("json")
+      )
+        return unwrap(
+          { data: await response.json(), status: response.status },
+          200,
+        );
+    }
     const form = new FormData();
     for (const file of files) form.append("files", file);
     const response = await networkFetch(

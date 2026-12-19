@@ -617,6 +617,26 @@ const uploadFileRoute = createRoute({
   },
   responses: responseDefinitions,
 });
+const batchUploadFileRoute = createRoute({
+  method: "post",
+  path: "/api/v1/operations/upload-batch-file",
+  request: {
+    query: z.object({
+      ...audit,
+      path: z.string().min(1),
+      exactPath: z.enum(["true", "false"]).optional(),
+    }),
+    body: {
+      required: true,
+      content: {
+        "application/octet-stream": {
+          schema: z.string().openapi({ format: "binary" }),
+        },
+      },
+    },
+  },
+  responses: responseDefinitions,
+});
 const batchUploadRoute = createRoute({
   method: "post",
   path: "/api/v1/operations/upload-batch",
@@ -999,6 +1019,24 @@ export function registerOperationRoutes(
         content,
         deduplicate: deduplicate !== "false",
         exactPath: exactPath === "true",
+      }),
+    );
+  });
+  app.openapi(batchUploadFileRoute, async (context) => {
+    if (
+      context.req
+        .header("Content-Type")
+        ?.split(";", 1)[0]
+        ?.trim()
+        .toLowerCase() !== "application/octet-stream"
+    )
+      return context.json({ code: "invalid_request" }, 400);
+    const { exactPath, ...request } = context.req.valid("query");
+    return handle(context, coordinator, (service) =>
+      service.uploadBatchFile({
+        ...request,
+        exactPath: exactPath === "true",
+        stream: context.req.raw.body ?? new Blob([]).stream(),
       }),
     );
   });

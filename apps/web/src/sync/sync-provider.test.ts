@@ -426,6 +426,65 @@ describe("createOfflineApi", () => {
     },
   );
 
+  test.each(["upload", "batch_upload"] as const)(
+    "confirms the original bytes of a resizable subarray sent by %s",
+    async (kind) => {
+      const buffer = new ArrayBuffer(7, { maxByteLength: 14 });
+      const bytes = new Uint8Array(buffer);
+      bytes.set([99, 0, 128, 255, 13, 10, 88]);
+      const content = bytes.subarray(1, 6);
+      const expected = new Uint8Array([0, 128, 255, 13, 10]);
+      const revision = createHash("sha256").update(expected).digest("hex");
+      const result = {
+        operationId: "resize",
+        kind,
+        path: "raw.bin",
+        replayed: false,
+        warnings: [],
+        revision,
+      };
+      const received = async (blob: Blob) => {
+        buffer.resize(1);
+        expect(new Uint8Array(await blob.arrayBuffer())).toEqual(expected);
+      };
+      const transport = new BrowserSyncTransport({
+        uploadFile: async ({ content: blob }) => {
+          await received(blob);
+          return result;
+        },
+        uploadFiles: async ({ files }) => {
+          await received(files[0]);
+          return {
+            ...result,
+            uploadedEntries: [{ path: "raw.bin", revision }],
+          };
+        },
+      } as Pick<BrowserApi, "uploadFile" | "uploadFiles"> as BrowserApi);
+      const file = {
+        path: "raw.bin",
+        mediaType: "application/octet-stream",
+        content,
+      };
+      const upload =
+        kind === "upload"
+          ? { request: { kind, path: file.path } }
+          : {
+              request: { kind, parentPath: "", names: [file.path] },
+              files: [file],
+            };
+      await expect(
+        transport.save({
+          operationId: "resize",
+          createdAt: 1,
+          path: file.path,
+          baseRevision: "local-upload:resize",
+          content: "",
+          upload: { ...file, actor: "user", client: "slate-web", ...upload },
+        }),
+      ).resolves.toMatchObject({ status: "saved", revision });
+    },
+  );
+
   test.each(["single", "batch"])(
     "keeps cached work available after a confirmed %s Move while reference reads wait",
     async (mode) => {

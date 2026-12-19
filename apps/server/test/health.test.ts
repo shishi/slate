@@ -32,6 +32,35 @@ describe("health routes", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  test("removes an interrupted private upload only after taking runtime ownership", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-interrupted-upload-"));
+    const vaultRoot = join(root, "vault"),
+      stateRoot = join(root, "state"),
+      history = join(stateRoot, "history");
+    await mkdir(vaultRoot);
+    await mkdir(history, { recursive: true });
+    const first = await openRuntimeLedger(vaultRoot, stateRoot);
+    const stage = Bun.file(
+      join(history, ".slate-tmp-upload-4c4b7680-8c49-4fe9-8701-822e69069c69"),
+    );
+    const revision = Bun.file(join(history, "a".repeat(64)));
+    try {
+      await Bun.write(stage, "in progress");
+      await Bun.write(revision, "kept");
+      await expect(openRuntimeLedger(vaultRoot, stateRoot)).rejects.toThrow(
+        "runtime_in_use",
+      );
+      expect(await stage.text()).toBe("in progress");
+      first.close();
+      (await openRuntimeLedger(vaultRoot, stateRoot)).close();
+      expect(await stage.exists()).toBe(false);
+      expect(await revision.text()).toBe("kept");
+    } finally {
+      first.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("rejects canonical state overlap before creating state or SQLite", async () => {
     const root = await mkdtemp(join(tmpdir(), "slate-runtime-path-"));
     const vaultRoot = join(root, "vault");

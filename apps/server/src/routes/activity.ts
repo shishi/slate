@@ -29,6 +29,7 @@ const operationNames = {
     "create-directory": ["create", "フォルダー作成"],
     upload: ["upload", "アップロード"],
     "upload-batch": ["upload", "一括アップロード"],
+    "upload-batch-file": ["upload", "一括アップロード"],
     move: ["move", "移動・改名"],
     "move-batch": ["move", "一括移動・改名"],
     duplicate: ["duplicate", "複製"],

@@ -1246,6 +1246,34 @@ export const PostApiV1OperationsUploadExactPath = {
   false: "false",
 } as const;
 
+export type PostApiV1OperationsUploadBatchFileParams = {
+  /**
+   * @minLength 1
+   */
+  operationId: string;
+  /**
+   * @minLength 1
+   */
+  actor: string;
+  /**
+   * @minLength 1
+   */
+  client: string;
+  /**
+   * @minLength 1
+   */
+  path: string;
+  exactPath?: PostApiV1OperationsUploadBatchFileExactPath;
+};
+
+export type PostApiV1OperationsUploadBatchFileExactPath =
+  (typeof PostApiV1OperationsUploadBatchFileExactPath)[keyof typeof PostApiV1OperationsUploadBatchFileExactPath];
+
+export const PostApiV1OperationsUploadBatchFileExactPath = {
+  true: "true",
+  false: "false",
+} as const;
+
 export type PostApiV1OperationsUploadBatchParams = {
   /**
    * @minLength 1
@@ -3103,6 +3131,117 @@ export const postApiV1OperationsUpload = async (
     status: res.status,
     headers: res.headers,
   } as postApiV1OperationsUploadResponse;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse200 = {
+  data: OperationResult;
+  status: 200;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse400 = {
+  data: OperationErrorResponse;
+  status: 400;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse403 = {
+  data: OperationErrorResponse;
+  status: 403;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse404 = {
+  data: OperationErrorResponse;
+  status: 404;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse409 = {
+  data: OperationErrorResponse;
+  status: 409;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse500 = {
+  data: OperationErrorResponse;
+  status: 500;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse503 = {
+  data: OperationErrorResponse;
+  status: 503;
+};
+
+export type postApiV1OperationsUploadBatchFileResponseSuccess =
+  postApiV1OperationsUploadBatchFileResponse200 & {
+    headers: Headers;
+  };
+export type postApiV1OperationsUploadBatchFileResponseError = (
+  | postApiV1OperationsUploadBatchFileResponse400
+  | postApiV1OperationsUploadBatchFileResponse403
+  | postApiV1OperationsUploadBatchFileResponse404
+  | postApiV1OperationsUploadBatchFileResponse409
+  | postApiV1OperationsUploadBatchFileResponse500
+  | postApiV1OperationsUploadBatchFileResponse503
+) & {
+  headers: Headers;
+};
+
+export type postApiV1OperationsUploadBatchFileResponse =
+  | postApiV1OperationsUploadBatchFileResponseSuccess
+  | postApiV1OperationsUploadBatchFileResponseError;
+
+export const getPostApiV1OperationsUploadBatchFileUrl = (
+  params: PostApiV1OperationsUploadBatchFileParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/operations/upload-batch-file?${stringifiedParams}`
+    : `/api/v1/operations/upload-batch-file`;
+};
+
+export const postApiV1OperationsUploadBatchFile = async (
+  postApiV1OperationsUploadBatchFileBody: Blob,
+  params: PostApiV1OperationsUploadBatchFileParams,
+  options?: RequestInit,
+  fetchFn?: typeof globalThis.fetch,
+): Promise<postApiV1OperationsUploadBatchFileResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Array.isArray(h)) return Object.fromEntries(h);
+    return h;
+  };
+  const res = await (fetchFn ?? fetch)(
+    getPostApiV1OperationsUploadBatchFileUrl(params),
+    {
+      ...options,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ...getHeaders(options?.headers),
+      },
+      body: postApiV1OperationsUploadBatchFileBody,
+    },
+  );
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiV1OperationsUploadBatchFileResponse["data"] = body
+    ? JSON.parse(body)
+    : {};
+  return {
+    data,
+    status: res.status,
+    headers: res.headers,
+  } as postApiV1OperationsUploadBatchFileResponse;
 };
 
 export type postApiV1OperationsUploadBatchResponse200 = {

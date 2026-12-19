@@ -286,6 +286,69 @@ describe("browserApi", () => {
     expect(new Headers(init.headers).has("content-type")).toBe(false);
   });
 
+  test("preserves multipart filename handling when a name contains a quote", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(Response.json({ operationId: "quoted" }));
+    vi.stubGlobal("fetch", fetch);
+    const file = new File(["test"], 'a"b.txt');
+    await browserApi.uploadFiles?.({
+      operationId: "quoted",
+      actor: "user",
+      client: "slate-web",
+      parentPath: "",
+      files: [file],
+    });
+    const [url, init] = fetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain("/api/v1/operations/upload-batch?");
+    const part = (init.body as FormData).get("files") as File;
+    expect(part.name).toBe(file.name);
+    expect(await part.text()).toBe("test");
+  });
+
+  test("resends the same Explorer batch as multipart to a server that lacks the single-file route", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("404 Not Found", { status: 404 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          kind: "batch_upload",
+          operationId: "same-id",
+          path: "photo.bin",
+          warnings: [],
+          replayed: false,
+        }),
+      );
+    vi.stubGlobal("fetch", fetch);
+    const file = new File([new Uint8Array([0, 255])], "photo.bin");
+    const result = await browserApi.uploadFiles?.({
+      files: [file],
+      parentPath: "",
+      operationId: "same-id",
+      actor: "user",
+      client: "slate-web",
+    });
+    expect(result?.operationId).toBe("same-id");
+    const [[raw, first], [multipart, second]] = fetch.mock.calls as [
+      [string, RequestInit],
+      [string, RequestInit],
+    ];
+    expect(raw).toContain("/operations/upload-batch-file?");
+    expect(first.body).toBe(file);
+    expect(multipart).toContain("/operations/upload-batch?");
+    expect(
+      new URL(raw, "http://localhost").searchParams.get("operationId"),
+    ).toBe("same-id");
+    expect(
+      new URL(multipart, "http://localhost").searchParams.get("operationId"),
+    ).toBe("same-id");
+    const replayed = (second.body as FormData).get("files") as File;
+    expect(replayed.name).toBe("photo.bin");
+    expect(new Uint8Array(await replayed.arrayBuffer())).toEqual(
+      new Uint8Array([0, 255]),
+    );
+  });
+
   test("marks a fetch connectivity failure with an explicit network error", async () => {
     vi.stubGlobal(
       "fetch",

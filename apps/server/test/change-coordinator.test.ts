@@ -3100,6 +3100,132 @@ describe("ChangeCoordinator", () => {
     });
   });
 
+  test("rejects a single upload changed after its operation fingerprint was taken", async () => {
+    const content = new Uint8Array([1, 2, 3]);
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await expect(
+          coordinator.uploadFile({
+            ...audit,
+            operationId: "changed-upload",
+            path: "changed.bin",
+            content,
+          }),
+        ).rejects.toThrow("revision_capture_changed");
+        expect(ledger.getOperation("changed-upload")).toBeUndefined();
+        expect(await readdir(vaultRoot)).toEqual([]);
+      },
+      {
+        uploadCommitBarrier: async () => {
+          content[0] = 42;
+        },
+      },
+    );
+  });
+
+  test("replays a streamed Explorer upload through the multipart route and undoes the batch", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+      const app = createApp(
+        {
+          host: "127.0.0.1",
+          port: 8787,
+          vaultRoot,
+          stateRoot,
+          allowedOrigin: "http://localhost:5173",
+          version: "test",
+        },
+        { coordinator },
+      );
+      const query = "?operationId=raw-explorer&actor=user&client=slate-web";
+      const raw = await app.request(
+        "/api/v1/operations/upload-batch-file" + query + "&path=photo.bin",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: new Uint8Array([0, 1, 255]),
+        },
+      );
+      expect(raw.status).toBe(200);
+      const result = await raw.json();
+      expect(result).toMatchObject({
+        operationId: "raw-explorer",
+        kind: "batch_upload",
+        uploadedEntries: [
+          {
+            path: "photo.bin",
+            revision: revision(new Uint8Array([0, 1, 255])),
+          },
+        ],
+      });
+      const form = new FormData();
+      form.append(
+        "files",
+        new File([new Uint8Array([0, 1, 255])], "photo.bin"),
+      );
+      const replay = await app.request(
+        "/api/v1/operations/upload-batch" + query,
+        { method: "POST", body: form },
+      );
+      expect(await replay.json()).toEqual({ ...result, replayed: true });
+      const changed = await app.request(
+        "/api/v1/operations/upload-batch-file" + query + "&path=photo.bin",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: "changed",
+        },
+      );
+      expect(changed.status).toBe(409);
+      expect(await readFile(join(vaultRoot, "photo.bin"))).toEqual(
+        Buffer.from([0, 1, 255]),
+      );
+      await coordinator.undoOperation({
+        operationId: "undo-raw-explorer",
+        targetOperationId: "raw-explorer",
+        ...audit,
+      });
+      expect(await Bun.file(join(vaultRoot, "photo.bin")).exists()).toBe(false);
+    });
+  });
+
+  test("an interrupted request discards its private bytes and can retry the same batch", async () => {
+    await withCoordinator(
+      async ({ coordinator, vaultRoot, stateRoot, ledger }) => {
+        const request = {
+          ...audit,
+          operationId: "interrupted-raw-batch",
+          path: "cached.bin",
+        };
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) controller.error(new Error("sender_disconnected"));
+            else {
+              sent = true;
+              controller.enqueue(new Uint8Array([8, 9]));
+            }
+          },
+        });
+        await expect(
+          coordinator.uploadBatchFile({ ...request, stream }),
+        ).rejects.toThrow("sender_disconnected");
+        expect(await readdir(join(stateRoot, "history"))).toEqual([]);
+        expect(await readdir(vaultRoot)).toEqual([]);
+        expect(ledger.getOperation(request.operationId)).toBeUndefined();
+        const complete = await coordinator.uploadBatchFile({
+          ...request,
+          stream: new Blob([new Uint8Array([8, 9, 10])]).stream(),
+        });
+        expect(complete.uploadedEntries).toEqual([
+          {
+            path: request.path,
+            revision: revision(new Uint8Array([8, 9, 10])),
+          },
+        ]);
+      },
+    );
+  });
+
   test("uploads multiple files as one replayable parent operation", async () => {
     await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
       const firstBytes = new TextEncoder().encode("first upload\n");

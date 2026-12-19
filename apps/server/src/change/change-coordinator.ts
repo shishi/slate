@@ -49,7 +49,7 @@ import type {
   RevisionRecord,
   StoredOperation,
 } from "../storage/ledger";
-import { RevisionStore } from "../storage/revision-store";
+import { RevisionStore, type StagedUpload } from "../storage/revision-store";
 import type { ReferenceSource } from "../vault/asset-references";
 import {
   type DocumentLink,
@@ -2221,6 +2221,28 @@ export class ChangeCoordinator {
     return this.runMutation(() => this.uploadFileLocked(input));
   }
 
+  async uploadBatchFile(
+    input: AuditInput & {
+      path: string;
+      exactPath?: boolean;
+      stream: ReadableStream<Uint8Array>;
+    },
+  ): Promise<ChangeResult> {
+    const { stream, path, ...request } = input;
+    validateMutationPath(path);
+    return this.revisionStore.withStagedUpload(stream, (staged) =>
+      this.runMutation(() =>
+        this.uploadFilesLocked(
+          {
+            ...request,
+            items: [{ path, content: staged.content }],
+          },
+          staged,
+        ),
+      ),
+    );
+  }
+
   async uploadFiles(input: BatchUploadInput): Promise<ChangeResult> {
     return this.runMutation(() => this.uploadFilesLocked(input));
   }
@@ -2830,12 +2852,13 @@ export class ChangeCoordinator {
     input: UploadFileInput,
     batchParentOperationId?: string,
     expectedContentRevision?: string,
+    staged?: StagedUpload,
   ): Promise<ChangeResult> {
+    const intendedRevision =
+      expectedContentRevision ?? hashBytes(input.content);
     const fingerprint = requestFingerprint(
       { kind: "upload", input },
-      expectedContentRevision === undefined
-        ? undefined
-        : () => expectedContentRevision,
+      () => intendedRevision,
     );
     const replay = this.replay(input.operationId, fingerprint);
     if (replay) return replay;
@@ -2854,8 +2877,6 @@ export class ChangeCoordinator {
       throw new ChangeError("vault_path_not_found");
     }
 
-    const intendedRevision =
-      input.deduplicate === false ? undefined : hashBytes(input.content);
     const requestedExtension =
       extname(requestedPath).toLocaleLowerCase("en-US");
     let uploadCommitBarrierPassed = false;
@@ -2974,12 +2995,14 @@ export class ChangeCoordinator {
       replaceExisting: false,
       requestFingerprint: fingerprint,
       payload: { batchParentOperationId },
-      expectedContentRevision,
+      expectedContentRevision: intendedRevision,
+      staged,
     });
   }
 
   private async uploadFilesLocked(
     request: BatchUploadInput,
+    staged?: StagedUpload,
   ): Promise<ChangeResult> {
     const input = {
       ...request,
@@ -2989,7 +3012,7 @@ export class ChangeCoordinator {
     const fingerprint = requestFingerprint(
       { kind: "batch_upload", input },
       (bytes) => {
-        const revision = hashBytes(bytes);
+        const revision = staged?.revision ?? hashBytes(bytes);
         contentRevisions.push(revision);
         return revision;
       },
@@ -3069,6 +3092,7 @@ export class ChangeCoordinator {
           },
           input.operationId,
           contentRevisions[index],
+          staged,
         );
         completedChildOperationIds.push(child.operationId);
         result.uploadedEntries?.push({
@@ -7102,6 +7126,7 @@ export class ChangeCoordinator {
     replaceExisting?: boolean;
     requestFingerprint: string;
     expectedContentRevision?: string;
+    staged?: StagedUpload;
     payload?: Record<string, unknown>;
   }): Promise<ChangeResult> {
     const destination =
@@ -7132,10 +7157,13 @@ export class ChangeCoordinator {
         await before.close();
       }
     }
-    const intendedRevision = await this.revisionStore.captureBytes(
-      options.bytes,
-      options.expectedContentRevision,
-    );
+    const intendedRevision = options.staged
+      ? options.staged.revision
+      : await this.revisionStore.captureBytes(
+          options.bytes,
+          options.expectedContentRevision,
+        );
+    if (options.staged) await options.staged.publish();
     const observedAt = options.observedAt.toISOString();
     const result: ChangeResult = {
       operationId: options.input.operationId,
