@@ -173,3 +173,126 @@ test("reports a finished Trash of several files", async ({ page }) => {
   await expect(entry(page, "one.txt")).toBeVisible();
   expect(await readFile(join(root, "several/one.txt"), "utf8")).toBe("one.txt");
 });
+
+const stopped = (path: string, next: string) =>
+  `${path} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。${next}`;
+const checkList =
+  "最新の一覧を確認してから、もう一度ごみ箱へ移動してください。";
+const chooseVersion =
+  "競合しているファイルを開いて版を選んでから、もう一度ごみ箱へ移動してください。";
+
+/** Changes the folder while its Trash is on the way to the server. */
+async function trashDuring(
+  page: Page,
+  name: string,
+  change: () => Promise<void>,
+): Promise<void> {
+  await page.route(
+    "**/api/v1/operations/trash",
+    async (route) => {
+      await change();
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  await moveToTrash(page, name);
+}
+
+for (const [kind, files, change, remaining] of [
+  [
+    "a file was added",
+    ["a.txt", "b.txt"],
+    (folder: string) => writeFile(join(folder, "c.txt"), "added"),
+    ["a.txt", "b.txt", "c.txt"],
+  ],
+  [
+    "a file was removed",
+    ["a.txt", "b.txt"],
+    (folder: string) => rm(join(folder, "a.txt")),
+    ["b.txt"],
+  ],
+  [
+    "its only file was removed",
+    ["a.txt"],
+    (folder: string) => rm(join(folder, "a.txt")),
+    [],
+  ],
+  [
+    "an empty folder received a file",
+    [],
+    (folder: string) => writeFile(join(folder, "c.txt"), "added"),
+    ["c.txt"],
+  ],
+] as const)
+  for (const offline of [false, true])
+    test(`explains a Trash refused because ${kind}, offline=${offline}`, async ({
+      page,
+      context,
+    }) => {
+      const name = "refused";
+      const folder = join(root, name);
+      await createFolder(name, [...files]);
+      await openVault(page, name);
+      if (offline) {
+        await context.setOffline(true);
+        try {
+          await moveToTrash(page, name);
+          await expect(page.getByText(queued)).toBeVisible();
+          await change(folder);
+        } finally {
+          await context.setOffline(false);
+        }
+      } else await trashDuring(page, name, () => change(folder));
+      await expectSettledNotice(
+        page,
+        stopped(`trash-folders/${name}`, checkList),
+      );
+      await expect(
+        page.getByRole("button", { name: "ファイル操作を元に戻す" }),
+      ).toHaveCount(0);
+      await entry(page, name).click();
+      for (const file of ["a.txt", "b.txt", "c.txt"])
+        await expect(entry(page, file)).toHaveCount(
+          (remaining as readonly string[]).includes(file) ? 1 : 0,
+        );
+      expect(await names(folder)).toEqual([...remaining]);
+
+      await moveToTrash(page, name);
+      await expectSettledNotice(page, trashed);
+      expect(await names(folder)).toBe("ENOENT");
+    });
+
+test("keeps both versions of only the changed file when a Trash is refused", async ({
+  page,
+}) => {
+  const name = "changed";
+  const folder = join(root, name);
+  await createFolder(name, ["a.txt", "b.txt"]);
+  await openVault(page, name);
+  await trashDuring(page, name, () =>
+    writeFile(join(folder, "a.txt"), "outside"),
+  );
+  await expectSettledNotice(
+    page,
+    stopped(`trash-folders/${name}`, chooseVersion),
+  );
+  await entry(page, name).click();
+  const heading = page.getByRole("heading", {
+    name: "保存競合の解消",
+    exact: true,
+  });
+  await entry(page, "b.txt").click();
+  await expect(page.getByRole("tab", { name: "b.txt" })).toBeVisible();
+  await expect(heading).toHaveCount(0);
+  await entry(page, "a.txt").click();
+  await expect(heading).toBeVisible();
+  await expect(page.locator(".conflict-resolution")).toContainText("outside");
+  await page
+    .getByRole("button", { name: "サーバー版を使用", exact: true })
+    .click();
+  await expect(heading).toHaveCount(0);
+
+  await moveToTrash(page, name);
+  await expectSettledNotice(page, trashed);
+  expect(await names(folder)).toBe("ENOENT");
+});

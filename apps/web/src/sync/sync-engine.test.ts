@@ -399,7 +399,111 @@ describe("SyncEngine", () => {
 
     expect(await database.get("replica", "folder")).toEqual(folder);
     expect(engine.state.confirmedTrash).toBeUndefined();
-    expect(engine.state.rejectedTrash?.paths).toEqual(["folder"]);
+    expect(engine.state.rejectedTrash).toMatchObject({
+      paths: ["folder"],
+      conflict: false,
+    });
+    expect(await database.getAll("pendingOperations")).toEqual([]);
+    expect(engine.state.pendingTrash).toBeUndefined();
+    await engine.stop();
+  });
+
+  test.each([
+    ["an added file", "gone-base", []],
+    ["a changed file", "outside", ["folder/changed.md"]],
+  ])(
+    "stops Trash of a folder after %s and keeps only real conflicts",
+    async (_, changedRevision, conflicts) => {
+      const folder = {
+        ...gone,
+        path: "folder",
+        kind: "metadata" as const,
+        entryType: "directory" as const,
+      };
+      const files = ["folder/same.md", "folder/changed.md"].map((path) => ({
+        ...gone,
+        path,
+      }));
+      const { engine, database } = await createEngine({
+        remote: transport({
+          save: async () => ({
+            status: "trash_conflicts",
+            files: files.map(({ path }) => ({
+              path,
+              serverValue: path,
+              serverRevision:
+                path === "folder/changed.md" ? changedRevision : "gone-base",
+            })),
+          }),
+        }),
+      });
+      for (const replica of [folder, ...files])
+        await database.put("replica", replica);
+      await putPendingOperation(database, {
+        operationId: "trash-folder",
+        path: "folder",
+        baseRevision: "folder-base",
+        content: "",
+        createdAt: 1,
+        trash: {
+          actor: "user",
+          client: "slate-web",
+          roots: [{ path: "folder", baseRevision: "folder-base" }],
+          items: [folder, ...files].map((replica) => ({
+            path: replica.path,
+            baseRevision: replica.revision,
+            content: new Uint8Array(),
+            replica,
+          })),
+        },
+      });
+
+      await engine.synchronize();
+
+      expect(
+        (await database.getAll("conflicts")).map((conflict) => conflict.path),
+      ).toEqual(conflicts);
+      expect(await database.getAll("pendingOperations")).toEqual([]);
+      expect(engine.state.rejectedTrash).toEqual({
+        operationId: "trash-folder",
+        paths: ["folder"],
+        conflict: conflicts.length > 0,
+      });
+      await engine.stop();
+    },
+  );
+
+  test("drops a Trash conflict kept for a file that never differed", async () => {
+    const { engine, vault, database } = await createEngine({});
+    await vault.write("gone.md", encoder.encode("gone"));
+    await database.put("replica", gone);
+    await putConflict(database, {
+      operationId: "trash-same:trash:0",
+      path: "gone.md",
+      baseRevision: "gone-base",
+      createdAt: 1,
+      trash: {
+        actor: "user",
+        client: "slate-web",
+        items: [
+          {
+            path: "gone.md",
+            baseRevision: "gone-base",
+            content: encoder.encode("gone"),
+            replica: gone,
+          },
+        ],
+      },
+      localValue: "gone",
+      serverValue: "gone",
+      serverRevision: "gone-base",
+    });
+
+    await engine.initializeLocal();
+
+    expect(await database.getAll("conflicts")).toEqual([]);
+    expect(await database.get("replica", "gone.md")).toEqual(gone);
+    expect(await vault.read("gone.md")).toEqual(encoder.encode("gone"));
     await engine.stop();
   });
 

@@ -8693,7 +8693,8 @@ describe("App", () => {
       confirmed: batch
         ? "2項目をごみ箱へ移動しました。"
         : "ごみ箱へ移動しました。",
-      rejected: `${batch ? "note.md、notes/day.md" : "note.md"} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。「ファイル操作を元に戻す」で保留を取り消せます。`,
+      rejected: `${batch ? "note.md、notes/day.md" : "note.md"} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。最新の一覧を確認してから、もう一度ごみ箱へ移動してください。`,
+      conflicted: `${batch ? "note.md、notes/day.md" : "note.md"} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。競合しているファイルを開いて版を選んでから、もう一度ごみ箱へ移動してください。`,
     };
 
     async function startTrash() {
@@ -8751,11 +8752,10 @@ describe("App", () => {
         }),
       );
       const operationId = await started.promise;
-      const settle = async (outcome: "confirmed" | "rejected") => {
+      const settle = async (outcome: keyof typeof settledText) => {
         const trash = {
           operationId,
           paths: batch ? ["note.md", "notes/day.md"] : ["note.md"],
-          batch,
         };
         view.rerender(
           <App
@@ -8765,8 +8765,13 @@ describe("App", () => {
               state: {
                 ...sync.state,
                 ...(outcome === "confirmed"
-                  ? { confirmedTrash: trash }
-                  : { rejectedTrash: trash, pendingTrash: trash }),
+                  ? { confirmedTrash: { ...trash, batch } }
+                  : {
+                      rejectedTrash: {
+                        ...trash,
+                        conflict: outcome === "conflicted",
+                      },
+                    }),
               },
             }}
           />,
@@ -8785,7 +8790,7 @@ describe("App", () => {
       return { operationId, settle, finish, undoOperation };
     }
 
-    test.each(["confirmed", "rejected"] as const)(
+    test.each(["confirmed", "rejected", "conflicted"] as const)(
       "keeps the %s result that sync reported first",
       async (outcome) => {
         const { settle, finish, operationId, undoOperation } =
@@ -8794,9 +8799,12 @@ describe("App", () => {
         await finish();
         expect(screen.getByText(settledText[outcome])).toBeVisible();
         expect(screen.queryByText(queuedText)).toBeNull();
-        fireEvent.click(
-          screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
-        );
+        const undo = { name: "ファイル操作を元に戻す" };
+        if (outcome !== "confirmed") {
+          expect(screen.queryByRole("button", undo)).toBeNull();
+          return;
+        }
+        fireEvent.click(screen.getByRole("button", undo));
         await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
         expect(undoOperation.mock.calls[0]?.[0].targetOperationId).toBe(
           operationId,
@@ -8804,7 +8812,7 @@ describe("App", () => {
       },
     );
 
-    test.each(["confirmed", "rejected"] as const)(
+    test.each(["confirmed", "rejected", "conflicted"] as const)(
       "replaces the pending notice once sync reports the %s result",
       async (outcome) => {
         const { settle, finish } = await startTrash();
