@@ -114,6 +114,6 @@ The development environment includes checks for desktop, mobile emulation, and r
 
 ## Conditions for updates and completion
 
-After you implement an adopted feature, check it through normal use. Check the display and results, the response time, the content after a reload, and any recovery it needs. When you change a feature, also update its reference and user instructions.
+Implement every adopted feature, and then check it through normal use. Check the display and results, the response time, the content after a reload, and any recovery it needs. When you change a feature, also update its reference and user instructions.
 
 Documenting a limitation does not cancel a requirement. The user decides whether to move a feature out of scope.

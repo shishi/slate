@@ -141,7 +141,7 @@ Tab indents by 2 spaces, and Shift+Tab removes the indentation. Enter carries ov
 Inside a table, Tab and Shift+Tab move between cells, and Enter adds a row. Slate aligns the column widths after you commit Japanese input.
 
 If you specify a language name such as `ruby` or `js` on a code block, Slate highlights it in both the editor and the preview. For the languages you can specify, see [Supported languages](feature-reference.md#code-syntax-highlighting).
-Text can be UTF-8 or UTF-16 with a BOM, and Slate keeps the original BOM and line endings. By default, Slate asks for confirmation before you edit a file over 10 MiB. You cannot edit a file over 50 MiB.
+Text can be UTF-8 or UTF-16 with a BOM, and Slate keeps the original BOM and line endings. Slate asks for confirmation before you edit a file over the warning size, and you cannot edit a file over the editing limit. The defaults are 10 MiB and 50 MiB, and you can change both in the vault-wide settings.
 
 ### Paste URLs
 
@@ -172,7 +172,7 @@ Offline, the device keeps the attachment and the body text, and Slate sends them
 ### HTML preview and execution
 
 The preview shows relative CSS, images, and internal links. Scripts, form submission, and loading of external resources are disabled. Write styles in a CSS file or a `style` element.
-To run scripts, choose **`HTML実行`** (Run HTML). The Run server, which you deploy separately, runs the page with the body text at that moment and the synced dependency files. Save and sync any dependencies you are editing first. See the [HTML Run specification](feature-reference.md#html-run) for supported browsers and limits.
+To run scripts, choose **`HTML実行`** (Run HTML). Your browser runs the body text at that moment and the synced dependency files in an isolated page. The Run server, which you deploy separately, provides that page. Save and sync any dependencies you are editing first. See the [HTML Run specification](feature-reference.md#html-run) for supported browsers and limits.
 
 ## Properties, creation time, and modified time
 
