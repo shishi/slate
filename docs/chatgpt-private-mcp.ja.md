@@ -1,5 +1,7 @@
 # ChatGPT から非公開の Slate MCP へ接続する
 
+[English](chatgpt-private-mcp.md) | 日本語
+
 ChatGPT から tailnet 内の Slate を使うには、Slate Main に届くホストで `tunnel-client` を起動し、そのトンネルを ChatGPT に登録します。Main のインターネット公開は不要です。MCP で読み出した内容は OpenAI に渡ります。
 
 ## 先に確認する利用条件
@@ -16,7 +18,7 @@ ChatGPT Plus の個人用接続を作る前に、Web 版の [Plugins](https://ch
 
 ## 1. Main を私設 HTTPS で公開する
 
-[運用ガイドの公開設定](server-operations.md#公開範囲とホスト管理)に従い、Main を localhost で待ち受け、Tailscale Serve から転送します。Main の `SLATE_ALLOWED_ORIGIN` は Tailscale Serve の HTTPS URL に合わせます。Main の `/mcp` は、Host がこの値のホスト名とポートに一致し、Origin を付けた場合はその値がスキームを含めて一致する要求だけを受け付けます。リバースプロキシは元の Host を転送してください。書き換えると、画面は使えても `/mcp` だけが `mcp_origin_mismatch` を返します。HTML 実行用の Run はこの接続には使いません。
+[運用ガイドの公開設定](server-operations.ja.md#公開範囲とホスト管理)に従い、Main を localhost で待ち受け、Tailscale Serve から転送します。Main の `SLATE_ALLOWED_ORIGIN` は Tailscale Serve の HTTPS URL に合わせます。Main の `/mcp` は、Host がこの値のホスト名とポートに一致し、Origin を付けた場合はその値がスキームを含めて一致する要求だけを受け付けます。リバースプロキシは元の Host を転送してください。書き換えると、画面は使えても `/mcp` だけが `mcp_origin_mismatch` を返します。HTML 実行用の Run はこの接続には使いません。
 
 ## 2. Tunnel と実行用キーを用意する
 
@@ -103,7 +105,7 @@ Main・Run・Tailscale の自動起動はホスト側で用意します。
 
 ## 5. ChatGPT に接続を登録する
 
-1. [Plugins](https://chatgpt.com/plugins) の 「＋」から「Add custom MCP server」を開きます。
+1. [Plugins](https://chatgpt.com/plugins) の「＋」から「Add custom MCP server」を開きます。
 2. 名前に Slate と入力し、「Connection」で「Tunnel」を選びます。対象を選ぶかトンネル ID を入力します。
 3. 「Authentication」は「No authentication」を選びます。実行用キーはホストのトンネル接続に使います。
 4. 説明を読み、同意する場合は「I understand and want to continue」を選んで「Create as a plugin」を押します。
@@ -128,7 +130,7 @@ Main・Run・Tailscale の自動起動はホスト側で用意します。
 
 トンネルの上限は既定で毎分 600 要求です。要求・応答はヘッダーなどを含め各 10 MiB、待ち時間を含む期限は 120 秒です。Slate が読める本文でも経路の上限を超えると返せません。[OpenAI のサービス制限](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels#limits)
 
-添付の HTTP PUT はトンネルを通らないため、発行された私設 URL に届く実行元で別に確認してください。[添付の転送](mcp-reference.md#添付の転送)
+添付の HTTP PUT はトンネルを通らないため、発行された私設 URL に届く実行元で別に確認してください。[添付の転送](mcp-reference.ja.md#添付の転送)
 
 ## 操作スキル付きローカルパッケージ
 

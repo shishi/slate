@@ -1,6 +1,8 @@
 # 開発と検証
 
-以下のコマンドはリポジトリールートで実行します。配備・バックアップの手順は[運用ガイド](server-operations.md)にあります。
+[English](development.md) | 日本語
+
+以下のコマンドはリポジトリールートで実行します。配備・バックアップの手順は[運用ガイド](server-operations.ja.md)にあります。
 
 ## 環境を用意する
 
@@ -32,7 +34,7 @@ HTML のスクリプトを実行するときは、別のターミナルで同じ
 PORT=8789 SLATE_MAIN_ORIGIN=http://localhost:5173 nix develop -c bun run dev:run
 ```
 
-[ビルド済みサーバーの起動](server-operations.md#ビルド済みサーバーの起動)では Main が画面も配信します。
+[ビルド済みサーバーの起動](server-operations.ja.md#ビルド済みサーバーの起動)では Main が画面も配信します。
 
 ## 検査とビルド
 

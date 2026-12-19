@@ -1,12 +1,14 @@
 # MCP リファレンス
 
-Slate Main の `/mcp` は Model Context Protocol（MCP）の Streamable HTTP に対応します。クライアントは接続時に `tools/list`、`resources/list`、`resources/templates/list` を取得できます。引数はサーバーが返すツールスキーマに従ってください。[ChatGPT での登録手順](chatgpt-private-mcp.md)
+[English](mcp-reference.md) | 日本語
+
+Slate Main の `/mcp` は Model Context Protocol（MCP）の Streamable HTTP に対応します。クライアントは接続時に `tools/list`、`resources/list`、`resources/templates/list` を取得できます。引数はサーバーが返すツールスキーマに従ってください。[ChatGPT での登録手順](chatgpt-private-mcp.ja.md)
 
 ## 接続と参照範囲
 
-Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_ORIGIN` のホスト名とポートに一致すること、送信元が Origin を付けた場合はその値がスキームを含めて `SLATE_ALLOWED_ORIGIN` と一致することを検査し、外れた要求を `mcp_origin_mismatch` で拒否します。リバースプロキシは元の Host を転送してください。書き換えると、画面は使えても `/mcp` だけが `mcp_origin_mismatch` を返します。[運用ガイド](server-operations.md#公開範囲とホスト管理)に従い、localhost の Main に Tailscale Serve などから転送します。内蔵認証はないため、到達できる端末は tailnet などホスト側で限定してください。
+Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_ORIGIN` のホスト名とポートに一致すること、送信元が Origin を付けた場合はその値がスキームを含めて `SLATE_ALLOWED_ORIGIN` と一致することを検査し、外れた要求を `mcp_origin_mismatch` で拒否します。リバースプロキシは元の Host を転送してください。書き換えると、画面は使えても `/mcp` だけが `mcp_origin_mismatch` を返します。[運用ガイド](server-operations.ja.md#公開範囲とホスト管理)に従い、localhost の Main に Tailscale Serve などから転送します。内蔵認証はないため、到達できる端末は tailnet などホスト側で限定してください。
 
-対象はサーバー上の Vault です。[同期対象外の一時ファイル](feature-reference.md#ファイル操作と添付)を除き、`.obsidian` や `.git` などの隠しファイルも含みます。端末だけの下書きは読めません。ごみ箱・履歴・サーバーの競合には専用ツールを使います。
+対象はサーバー上の Vault です。[同期対象外の一時ファイル](feature-reference.ja.md#ファイル操作と添付)を除き、`.obsidian` や `.git` などの隠しファイルも含みます。端末だけの下書きは読めません。ごみ箱・履歴・サーバーの競合には専用ツールを使います。
 
 ## リソース
 
@@ -44,7 +46,7 @@ Main は `/mcp` を常に有効にします。Slate は Host が `SLATE_ALLOWED_
 現在本文、履歴本文、表示用テキストの内容取得は、元ファイル最大 50 MiB です。
 上限を超える場合はメタデータを返します。
 バイナリーは明示取得時だけ Base64 で返します。
-検索構文と取得できない内容の扱いは[検索と置換](feature-reference.md#検索と置換)に従います。
+検索構文と取得できない内容の扱いは[検索と置換](feature-reference.ja.md#検索と置換)に従います。
 
 `{"query":"Ruby","path":"context/"}` はフォルダー配下を検索します。ファイルを一つ指定するには `path` に `context/ruby.md` を渡し、Vault 全体を探すには `path` を省略します。
 
