@@ -5770,7 +5770,7 @@ export function App({
     {
       id: "open-settings",
       label: messages.commands.openSettings,
-      searchText: "settings preferences font フォント 書体 設定",
+      searchText: "settings preferences fonts フォント 書体 設定",
     },
     {
       id: "open-language",
