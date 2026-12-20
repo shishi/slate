@@ -1020,8 +1020,11 @@ export class BrowserSyncTransport implements SyncTransport {
     return entries;
   }
 
-  async readEntry(entry: RemoteEntry): Promise<string | Uint8Array> {
-    await this.#waitForForegroundDownload();
+  async readEntry(
+    entry: RemoteEntry,
+    purpose?: "draft-recovery",
+  ): Promise<string | Uint8Array> {
+    if (purpose !== "draft-recovery") await this.#waitForForegroundDownload();
     const file = this.#files.get(entry.path);
     if (file?.kind === "text" && file.content !== undefined)
       return file.content;
@@ -3717,11 +3720,11 @@ export function createOfflineApi(
         return offlineApi.getTree();
       }
     },
-    readCachedFile: async (path) => {
+    readCachedFile: async (path, priority, signal) => {
       try {
         return await mutationGate.runExclusive(() => readCachedFile(path));
       } catch {
-        return offlineApi.readFile(path);
+        return offlineApi.readFile(path, priority, signal);
       }
     },
     recoverOfflineMoves: async (destinationPath) => {
@@ -4506,7 +4509,7 @@ export function createOfflineApi(
       }
     },
     releaseEditingFile: (path) => engine.releaseEditingOperation(path),
-    readEditingFile: async (path, refreshRemote = true) => {
+    readEditingFile: async (path, refreshRemote = true, openSignal) => {
       const durable = await mutationGate.runExclusive(() =>
         readDurableEditingFile(path),
       );
@@ -4526,7 +4529,14 @@ export function createOfflineApi(
           const file = await fetchAndCacheCoherently(
             database,
             mutationGate,
-            () => remote.readFile(path, cached ? "low" : undefined),
+            () =>
+              cached
+                ? remote.readFile(path, "low")
+                : remote.readFile(
+                    path,
+                    openSignal ? "high" : undefined,
+                    openSignal,
+                  ),
             async (file) => {
               latest = await readDurableEditingFile(path);
               if (!latest) await cacheFile(database, vault, path, file);
@@ -4537,6 +4547,7 @@ export function createOfflineApi(
             onCacheUpdated?.();
           return latest ?? file;
         } catch {
+          if (!cached) openSignal?.throwIfAborted();
           return mutationGate.runExclusive(async () => {
             const durable = await readDurableEditingFile(path);
             if (durable) return durable;
@@ -4624,7 +4635,7 @@ export function createOfflineApi(
         };
       });
     },
-    readFile: async (path) => {
+    readFile: async (path, priority, signal) => {
       const durable = await mutationGate.runExclusive(() =>
         readDurableEditingFile(path, false),
       );
@@ -4634,7 +4645,7 @@ export function createOfflineApi(
         const file = await fetchAndCacheCoherently(
           database,
           mutationGate,
-          () => remote.readFile(path),
+          () => remote.readFile(path, priority, signal),
           async (file) => {
             latest = await readDurableEditingFile(path, false);
             if (!latest) await cacheFile(database, vault, path, file);
@@ -4643,6 +4654,7 @@ export function createOfflineApi(
         );
         return latest ?? file;
       } catch {
+        signal?.throwIfAborted();
         return mutationGate.runExclusive(() => readCachedFile(path));
       }
     },

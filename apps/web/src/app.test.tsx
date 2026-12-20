@@ -209,6 +209,49 @@ function openEntryActions(label: string) {
 }
 
 describe("App", () => {
+  test("cancels a pending file open and shows the newly selected file", async () => {
+    const firstRead = Promise.withResolvers<AbortSignal | undefined>();
+    const late =
+      Promise.withResolvers<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+    const readFile: BrowserApi["readFile"] = async (
+      path,
+      _priority,
+      signal,
+    ) => {
+      if (path === "note.md") {
+        firstRead.resolve(signal);
+        return late.promise;
+      }
+      return {
+        kind: "text",
+        content: "Second selection",
+        size: 16,
+        revision: "revision-2",
+      };
+    };
+    render(<App api={createApi({ readFile })} />);
+
+    fireEvent.click(await screen.findByRole("treeitem", { name: "note.md" }));
+    const signal = await firstRead.promise;
+    expect(screen.getByText("ファイルを読み込み中")).toBeVisible();
+    fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }));
+    expect(signal?.aborted).toBe(true);
+    const editor = await screen.findByRole("textbox", {
+      name: "本文エディター",
+    });
+    expect(editor).toHaveTextContent("Second selection");
+    await act(async () =>
+      late.resolve({
+        kind: "text",
+        content: "Too late",
+        size: 8,
+        revision: "revision-1",
+      }),
+    );
+    expect(editor).toHaveTextContent("Second selection");
+    expect(screen.queryByText("ファイルを読み込み中")).toBeNull();
+  });
+
   test("does not retain another document's save error when switching pending documents", async () => {
     const read = async (path: string) => ({
       kind: "text" as const,
@@ -1907,7 +1950,9 @@ describe("App", () => {
       await settleEffects();
       fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
       await waitFor(() =>
-        expect(readEditingFile).toHaveBeenCalledWith("note.md"),
+        expect(readEditingFile.mock.calls.map(([path]) => path)).toContain(
+          "note.md",
+        ),
       );
       fireEvent.click(screen.getByRole("treeitem", { name: "other.md" }));
       await waitFor(() =>
@@ -2460,7 +2505,9 @@ describe("App", () => {
     first.unmount();
     readFile.mockClear();
     render(<App api={api} />);
-    await waitFor(() => expect(readFile).toHaveBeenCalledWith("note.md"));
+    await waitFor(() =>
+      expect(readFile.mock.calls.map(([path]) => path)).toContain("note.md"),
+    );
     expect(screen.getByRole("tab", { name: "note.md" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -6128,7 +6175,9 @@ describe("App", () => {
             : "",
         }),
       );
-      await waitFor(() => expect(readFile).toHaveBeenCalledWith(expected));
+      await waitFor(() =>
+        expect(readFile.mock.calls.map(([path]) => path)).toContain(expected),
+      );
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(
         screen.getByRole("tab", { name: expected.split("/").at(-1) }),
@@ -11734,7 +11783,7 @@ describe("App", () => {
   });
 
   test("opens the affected file and repair pane from diagnostics", async () => {
-    const readFile = vi.fn(async () => ({
+    const readFile = vi.fn<BrowserApi["readFile"]>(async () => ({
       kind: "text" as const,
       content: "# Note",
       revision: "r1",
@@ -11769,7 +11818,7 @@ describe("App", () => {
         "true",
       ),
     );
-    expect(readFile).toHaveBeenCalledWith("note.md");
+    expect(readFile.mock.calls.map(([path]) => path)).toContain("note.md");
     fireEvent.click(screen.getByRole("tab", { name: "診断情報" }));
     fireEvent.click(screen.getByRole("button", { name: "リンク関係を開く" }));
     await waitFor(() =>
@@ -11778,7 +11827,7 @@ describe("App", () => {
         "true",
       ),
     );
-    expect(readFile).toHaveBeenCalledWith("notes/day.md");
+    expect(readFile.mock.calls.map(([path]) => path)).toContain("notes/day.md");
   });
 
   test("renders a TOC-first right pane with drawer, diagnostics, and collapse controls", async ({
@@ -12711,7 +12760,11 @@ describe("App", () => {
       await screen.findByRole("button", { name: "notes/day.md" }),
     );
 
-    await waitFor(() => expect(readFile).toHaveBeenCalledWith("notes/day.md"));
+    await waitFor(() =>
+      expect(readFile.mock.calls.map(([path]) => path)).toContain(
+        "notes/day.md",
+      ),
+    );
     await waitFor(() =>
       expect(
         EditorView.findFromDOM(
@@ -13446,7 +13499,9 @@ describe("App", () => {
       fireEvent.keyDown(query, { key: "Enter" });
 
       await waitFor(() =>
-        expect(readFile).toHaveBeenCalledWith(`${assetDirectory}/day.txt`),
+        expect(readFile.mock.calls.map(([path]) => path)).toContain(
+          `${assetDirectory}/day.txt`,
+        ),
       );
       expect(
         screen.queryByRole("dialog", { name: "クイックオープン" }),

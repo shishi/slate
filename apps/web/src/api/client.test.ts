@@ -167,6 +167,11 @@ describe("browserApi", () => {
   test.each([
     ["tree", () => browserApi.getTree()],
     ["file", () => browserApi.readFile("note.md")],
+    [
+      "selected file",
+      () =>
+        browserApi.readFile("note.md", "high", new AbortController().signal),
+    ],
     ["scan status", () => browserApi.getScanStatus()],
     ["scan start", () => browserApi.startScan()],
     ["run origin", () => browserApi.getRunOrigin?.()],
@@ -196,7 +201,9 @@ describe("browserApi", () => {
     const timedOut = expect(read()).rejects.toMatchObject({
       name: "RequestTimeoutError",
     });
-    await vi.advanceTimersByTimeAsync(name === "search" ? 31_000 : 2_000);
+    await vi.advanceTimersByTimeAsync(
+      name === "search" || name === "selected file" ? 31_000 : 2_000,
+    );
     await timedOut;
   });
 

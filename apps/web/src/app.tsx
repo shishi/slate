@@ -226,7 +226,7 @@ export type BrowserApi = {
     signal?: AbortSignal,
   ) => Promise<VaultTreeResponse>;
   getCachedTree?: () => Promise<VaultTreeResponse>;
-  readCachedFile?: (path: string) => ReturnType<BrowserApi["readFile"]>;
+  readCachedFile?: BrowserApi["readFile"];
   readFile: (
     path: string,
     priority?: RequestPriority,
@@ -247,6 +247,7 @@ export type BrowserApi = {
   readEditingFile?: (
     path: string,
     refreshRemote?: boolean,
+    openSignal?: AbortSignal,
   ) => Promise<
     VaultFileResponse & {
       queuedOperationId?: string;
@@ -1193,6 +1194,7 @@ export function App({
   const [recoveryBusy, setRecoveryBusy] = useState<Record<string, true>>({});
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const selectionRequestRef = useRef(0);
+  const fileOpenControllerRef = useRef<AbortController | null>(null);
   const documentGenerationRef = useRef(0);
   const currentDocumentRef = useRef<OpenDocument | null>(null);
   const [confirmedLargeTextPath, setConfirmedLargeTextPath] = useState<
@@ -1214,6 +1216,7 @@ export function App({
   useEffect(
     () => () => {
       selectionRequestRef.current += 1;
+      fileOpenControllerRef.current?.abort();
       releaseDocumentClaim();
     },
     [releaseDocumentClaim],
@@ -2796,6 +2799,7 @@ export function App({
       }
       const request = selectionRequestRef.current + 1;
       selectionRequestRef.current = request;
+      fileOpenControllerRef.current?.abort();
       releaseDocumentClaim();
       clickedPointRef.current = undefined;
       if (path === document?.path) {
@@ -2803,6 +2807,8 @@ export function App({
         setFileLoading(false);
         return true;
       }
+      const controller = new AbortController();
+      fileOpenControllerRef.current = controller;
       const generation = documentGenerationRef.current + 1;
       documentGenerationRef.current = generation;
       setRecoveryBusy({});
@@ -2859,24 +2865,30 @@ export function App({
         }
         claim = release && { path, release };
         documentClaimRef.current = claim;
-        const readCached = api.readCachedFile ?? api.readFile;
-        let file: Awaited<ReturnType<BrowserApi["readFile"]>>;
-        try {
-          file = await (claim
-            ? (api.readEditingFile ?? readCached)
-            : readCached)(path);
-        } catch (cause) {
-          if (
-            !claim ||
-            !api.readCachedFile ||
-            (cause instanceof Error &&
-              cause.message === "offline_file_unavailable")
-          )
-            throw cause;
-          // Show it read-only; acquiring ownership reports the failure.
-          dropClaim();
-          file = await api.readCachedFile(path);
-        }
+        const readCached = () =>
+          (api.readCachedFile ?? api.readFile)(path, "high", controller.signal);
+        const readSelected = async () => {
+          try {
+            return claim && api.readEditingFile
+              ? await api.readEditingFile(path, true, controller.signal)
+              : await readCached();
+          } catch (cause) {
+            if (
+              superseded() ||
+              !claim ||
+              !api.readCachedFile ||
+              (cause instanceof Error &&
+                cause.message === "offline_file_unavailable")
+            )
+              throw cause;
+            // Show it read-only; acquiring ownership reports the failure.
+            dropClaim();
+            return readCached();
+          }
+        };
+        const file = await (sync?.withForegroundDownload
+          ? sync.withForegroundDownload(readSelected)
+          : readSelected());
         if (superseded()) return false;
         if (
           attachmentBusyRef.current > 0 &&
@@ -2909,6 +2921,8 @@ export function App({
         }
         return false;
       } finally {
+        if (fileOpenControllerRef.current === controller)
+          fileOpenControllerRef.current = null;
         if (!opened) dropClaim();
         if (
           request === selectionRequestRef.current &&
@@ -4797,6 +4811,7 @@ export function App({
     const generation = documentGenerationRef.current + 1;
     documentGenerationRef.current = generation;
     selectionRequestRef.current += 1;
+    fileOpenControllerRef.current?.abort();
     const identity = documentIdentity(currentDocumentRef.current);
     setFileLoading(false);
     setRecoveryBusy((current) => ({

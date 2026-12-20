@@ -235,7 +235,10 @@ export interface SyncTransport {
   listEntries(
     known?: ReadonlyMap<string, ReplicaRecord>,
   ): Promise<RemoteEntry[]>;
-  readEntry(entry: RemoteEntry): Promise<string | Uint8Array>;
+  readEntry(
+    entry: RemoteEntry,
+    purpose?: "draft-recovery",
+  ): Promise<string | Uint8Array>;
   save(
     operation: HydratedPendingOperation,
     signal?: AbortSignal,
@@ -5205,7 +5208,7 @@ export class SyncEngine {
           );
           if (!remote) return;
           const serverContent = decoder.decode(
-            bytes(await this.#transport.readEntry(remote)),
+            bytes(await this.#transport.readEntry(remote, "draft-recovery")),
           );
           await this.#vault.write(draft.path, encoder.encode(draft.content));
           const conflict: ConflictRecord = {

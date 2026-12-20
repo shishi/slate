@@ -71,6 +71,7 @@ export class RequestTimeoutError extends NetworkError {
 
 const movePreviewTimeoutMs = 30_000;
 const vaultSearchTimeoutMs = 30_000;
+const documentReadTimeoutMs = 30_000;
 
 export class PendingMutationError extends NetworkError {
   constructor(readonly operationId: string) {
@@ -321,7 +322,9 @@ export const browserApi: BrowserApi = {
               ),
               200,
             ),
-          FOREGROUND_REQUEST_TIMEOUT_MS,
+          priority === "high"
+            ? documentReadTimeoutMs
+            : FOREGROUND_REQUEST_TIMEOUT_MS,
           signal,
         ),
   listRevisions: async (path) =>
@@ -339,7 +342,7 @@ export const browserApi: BrowserApi = {
           ),
           200,
         ),
-      30_000,
+      documentReadTimeoutMs,
     ),
   restoreRevision: async (request, signal) =>
     unwrap(

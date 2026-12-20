@@ -2387,6 +2387,101 @@ describe("createOfflineApi", () => {
     2_000,
   );
 
+  test.each(["editing", "read-only"])(
+    "opens uncached text for %s while the first Vault import is still reading",
+    async (mode) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const backgroundStarted = deferred<void>();
+      const releaseBackground = deferred<void>();
+      const response = {
+        kind: "text",
+        content: "First download",
+        size: 14,
+        revision: "server-revision",
+        encoding: "utf-8",
+        bom: false,
+        newline: "lf",
+      };
+      const path = "first.md";
+      const entries = [{ path, type: "file", hidden: false, size: 14 }];
+      vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+        if (input === "/api/v1/tree") return Response.json({ entries });
+        if (input !== "/api/v1/files?path=first.md")
+          throw new Error(`Unexpected request: ${input}`);
+        if (init?.priority === "low") {
+          backgroundStarted.resolve();
+          await releaseBackground.promise;
+        } else {
+          await new Promise<void>((resolve, reject) => {
+            const timeout = setTimeout(resolve, 1_750);
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timeout);
+                reject(init.signal?.reason);
+              },
+              { once: true },
+            );
+          });
+        }
+        return Response.json(response);
+      });
+      const transport = new BrowserSyncTransport(browserApi);
+      const engine = new SyncEngine({ database, vault, transport });
+      const api = createOfflineApi(
+        browserApi,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      await expect(api.getCachedTree?.()).resolves.toMatchObject({ entries });
+      expect(await vault.read(path)).toBeUndefined();
+      const listing = transport.listEntries();
+      try {
+        await backgroundStarted.promise;
+        const { signal } = new AbortController();
+        const opened =
+          mode === "editing"
+            ? api.readEditingFile?.(path, true, signal)
+            : api.readCachedFile?.(path, "high", signal);
+        await expect(opened).resolves.toMatchObject({
+          content: "First download",
+          revision: "server-revision",
+        });
+        expect(new TextDecoder().decode(await vault.read(path))).toBe(
+          "First download",
+        );
+      } finally {
+        releaseBackground.resolve();
+        await listing;
+      }
+    },
+  );
+
+  test("draft recovery can finish while opening a file waits for the mutation lock", async () => {
+    const transport = new BrowserSyncTransport(browserApi);
+    vi.stubGlobal("fetch", async () => new Response("original"));
+    const release = deferred<void>();
+    const opening = transport.withForegroundDownload(() => release.promise);
+    try {
+      const recovery = transport.readEntry(
+        { path: "old.md", kind: "text", revision: "base", size: 8 },
+        "draft-recovery",
+      );
+      expect(
+        await Promise.race([
+          recovery,
+          new Promise((resolve) => setImmediate(() => resolve("blocked"))),
+        ]),
+      ).toEqual(new TextEncoder().encode("original"));
+    } finally {
+      release.resolve();
+      await opening;
+    }
+  });
+
   test.each(["success", "failure", "close"])(
     "resumes background metadata and bytes after foreground download %s",
     async (outcome) => {
