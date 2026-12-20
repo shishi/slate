@@ -23,7 +23,7 @@ The user interface is available in English and Japanese. It follows the language
 
 ## Getting started
 
-1. Use Nix to [start Slate directly](docs/server-operations.md#start-a-built-server) or [build container images on Linux](docs/server-operations.md#oci-containers).
+1. On Linux, [start Slate with `nix run`](docs/server-operations.md#start-with-nix-on-linux) or [use containers](docs/server-operations.md#oci-containers). On Apple silicon Macs, [build and start Slate in the Nix devShell](docs/server-operations.md#start-a-built-server).
 2. To use it from other devices, [publish it only to the devices you allow](docs/server-operations.md#access-and-host-management).
 3. Write notes with the help of the [user guide](docs/user-guide.md).
 

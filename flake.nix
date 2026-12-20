@@ -1,5 +1,5 @@
 {
-  description = "Slate development environment and Docker images";
+  description = "Slate packages, development environment, and Docker images";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   inputs.nixpkgs-browser.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 

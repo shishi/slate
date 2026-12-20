@@ -8,13 +8,36 @@ Main provides the vault, the HTTP API, and the browser interface. To run scripts
 
 The Nix devShell provides GNU coreutils and the Bun version specified in [package.json](../package.json). Linux requires coreutils 9.5 or later. Slate uses `mv -nT --no-copy` to prevent overwriting and copying to another file system. On storage that supports it, Slate exchanges files with `mv --exchange`.
 
-To run Slate as a service with Nix, use `packages.<system>.runtime` from the Slate flake. It contains the same Bun and coreutils as the devShell, so you do not need to choose their versions in the host configuration.
+For a service that builds and runs Slate from a working tree, use `packages.<system>.runtime` from the Slate flake. It contains the same Bun and coreutils as the devShell.
 
 Give each Main one writable vault. The vault can be on a local disk or a mounted NAS. The state folder holds SQLite, history, the trash, and temporary files for recovery. Put it on a local disk outside the vault, and manage it as a pair with its vault.
 
 By default, Slate listens on `127.0.0.1`. It has no built-in authentication, so control access on the host so that only devices you allow can connect.
 
+## Start with Nix on Linux
+
+Use Nix with flakes enabled. Each `nix run` command uses the same build output as its container image. Set environment variables in your shell. These commands ignore the checkout’s `.env` files.
+
+1. Choose two writable directories for the vault and its state. Keep the state directory outside the vault. Start Main from your Slate checkout with both absolute paths.
+
+   ```sh
+   mkdir -p "$HOME/.local/share/slate/vault" "$HOME/.local/share/slate/state"
+   SLATE_VAULT_ROOT="$HOME/.local/share/slate/vault" SLATE_STATE_ROOT="$HOME/.local/share/slate/state" nix run .
+   ```
+
+2. Open `http://127.0.0.1:8787`. To run scripts in HTML, start Run in a second terminal from the same checkout.
+
+   ```sh
+   nix run .#run
+   ```
+
+   Run listens at `http://127.0.0.1:8789`. If you change the ports or public URLs, set `SLATE_ALLOWED_ORIGIN` and `SLATE_RUN_ORIGIN` for Main and `SLATE_MAIN_ORIGIN` for Run to match those URLs.
+
+3. To update, stop Run if it is running, then stop Main. Update the checkout and its lockfile to the desired version. Repeat the start commands with the same vault and state paths. Check that you can read and save files in the browser.
+
 ## Environment variables
+
+These defaults apply when you start the server processes directly. The `nix run` launchers set the local origins above and serve the packaged web files.
 
 | Variable | When to set it | Default | Description |
 | --- | --- | --- | --- |

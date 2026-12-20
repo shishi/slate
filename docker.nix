@@ -9,6 +9,7 @@ let
     writeShellApplication
     ;
   inherit (lib) fileset;
+  version = (lib.importJSON ./package.json).version;
   manifests = fileset.unions [
     ./bun.lock
     ./bunfig.toml
@@ -65,7 +66,7 @@ let
     ];
   };
 
-  main = runCommand "slate-main" { nativeBuildInputs = [ bun ]; } ''
+  mainBuild = runCommand "slate-main" { nativeBuildInputs = [ bun ]; } ''
     export HOME=$TMPDIR
     cp -r ${mainSource}/. .
     chmod -R u+w apps
@@ -79,7 +80,7 @@ let
     cp -r apps/web/dist "$out/apps/web/"
   '';
 
-  run = runCommand "slate-run" { nativeBuildInputs = [ bun ]; } ''
+  runBuild = runCommand "slate-run" { nativeBuildInputs = [ bun ]; } ''
     cp ${./apps/server/src/html-run-server.ts} html-run-server.ts
     bun build html-run-server.ts --target=bun --outdir="$out"
   '';
@@ -123,7 +124,7 @@ let
     extraCommands = ''
       mkdir -p app vault state tmp
       chmod 1777 tmp
-      cp -r ${main}/. app/
+      cp -r ${mainBuild}/. app/
       ${coreutils}/bin/mv --help | grep -q -- '--no-copy'
       ${coreutils}/bin/mv --help | grep -q -- '--exchange'
     '';
@@ -142,7 +143,7 @@ let
         "SLATE_ALLOWED_ORIGIN=http://127.0.0.1:8787"
         "SLATE_STATE_ROOT=/state"
         "SLATE_VAULT_ROOT=/vault"
-        "SLATE_VERSION=${(lib.importJSON ./package.json).version}"
+        "SLATE_VERSION=${version}"
         "SLATE_WEB_ROOT=/app/apps/web/dist"
       ];
       ExposedPorts."8787/tcp" = { };
@@ -159,7 +160,7 @@ let
     contents = [ bun ];
     extraCommands = ''
       mkdir app
-      cp ${run}/html-run-server.js app/
+      cp ${runBuild}/html-run-server.js app/
     '';
     config = common // {
       Cmd = [
@@ -176,6 +177,25 @@ let
   };
 in
 {
+  default = writeShellApplication {
+    name = "slate";
+    runtimeInputs = runtime;
+    text = ''
+      export SLATE_ALLOWED_ORIGIN="''${SLATE_ALLOWED_ORIGIN-http://127.0.0.1:''${PORT-8787}}"
+      export SLATE_RUN_ORIGIN="''${SLATE_RUN_ORIGIN-http://127.0.0.1:8789}"
+      export SLATE_VERSION="''${SLATE_VERSION-${version}}"
+      export SLATE_WEB_ROOT=${mainBuild}/apps/web/dist
+      exec bun --no-env-file ${mainBuild}/apps/server/dist/index.js "$@"
+    '';
+  };
+  run = writeShellApplication {
+    name = "slate-run";
+    runtimeInputs = [ bun ];
+    text = ''
+      export SLATE_MAIN_ORIGIN="''${SLATE_MAIN_ORIGIN-http://127.0.0.1:8787}"
+      exec bun --no-env-file ${runBuild}/html-run-server.js "$@"
+    '';
+  };
   docker = mainImage.archive;
   docker-run = runImage.archive;
   docker-load = writeShellApplication {

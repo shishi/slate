@@ -8,13 +8,36 @@ Main が Vault、HTTP API、ブラウザー画面を提供します。HTML の�
 
 Nix の devShell は [package.json](../package.json) で指定した Bun と GNU coreutils を用意します。Linux では coreutils 9.5 以上が必要です。Slate は `mv -nT --no-copy` で、上書きと別ファイルシステムへのコピーを防ぎます。対応する保存先では `mv --exchange` でファイルを交換します。
 
-Nix でサービスとして動かすときは、Slate の flake の `packages.<system>.runtime` を使います。devShell と同じ Bun と coreutils が入っているので、ホスト側の構成で版を指定する必要はありません。
+作業ツリーからビルドして起動するサービスでは、Slate の flake の `packages.<system>.runtime` を使います。devShell と同じ Bun と coreutils が入っています。
 
 Main 一つにつき書き込み可能な Vault を一つ指定します。Vault はローカルまたはマウント済みの NAS に置けます。状態フォルダーには、SQLite・履歴・ごみ箱と、復旧用の一時ファイルが入ります。状態フォルダーは Vault の外のローカルディスクに置き、対応する Vault と組にして管理してください。
 
 Slate は既定で `127.0.0.1` で待ち受けます。内蔵認証がないため、許可した端末だけが接続できるようにホスト側でアクセスを制御してください。
 
+## Linux で nix run から起動する
+
+flake を有効にした Nix を使います。それぞれの `nix run` コマンドは、対応するコンテナーイメージと同じビルド成果物を使います。作業ツリーの `.env` は読み込まないので、環境変数はシェルで指定してください。
+
+1. Vault と状態フォルダーに、書き込み可能な保存先をそれぞれ用意します。状態フォルダーは Vault の外に置きます。Slate の作業ツリーで両方の絶対パスを指定し、Main を起動します。
+
+   ```sh
+   mkdir -p "$HOME/.local/share/slate/vault" "$HOME/.local/share/slate/state"
+   SLATE_VAULT_ROOT="$HOME/.local/share/slate/vault" SLATE_STATE_ROOT="$HOME/.local/share/slate/state" nix run .
+   ```
+
+2. `http://127.0.0.1:8787` を開きます。HTML のスクリプトを実行する場合は、別のターミナルで同じ作業ツリーから Run を起動します。
+
+   ```sh
+   nix run .#run
+   ```
+
+   Run は `http://127.0.0.1:8789` で待ち受けます。ポートや公開 URL を変える場合は、オリジンも合わせて変更します。Main に `SLATE_ALLOWED_ORIGIN` と `SLATE_RUN_ORIGIN`、Run に `SLATE_MAIN_ORIGIN` を設定します。
+
+3. 更新時は、Run を起動していれば先に止め、その後 Main を止めます。作業ツリーとロックファイルを使いたい版に更新します。同じ Vault と状態フォルダーを指定して起動し、ブラウザーでファイルを読んで保存できることを確かめます。
+
 ## 環境変数
+
+次の既定値は、サーバープロセスを直接起動する場合に適用します。`nix run` では上記のローカルオリジンを設定し、パッケージに含まれる Web ファイルを配信します。
 
 | 変数 | 指定条件 | 既定値 | 内容 |
 | --- | --- | --- | --- |
