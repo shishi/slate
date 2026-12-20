@@ -1,7 +1,6 @@
 import { serve } from "bun";
 import { createApp } from "./app";
 import { ChangeCoordinator } from "./change/change-coordinator";
-import { recoverPendingChanges } from "./change/recovery";
 import {
   createRuntimeStop,
   openRuntimeLedger,
@@ -30,7 +29,7 @@ try {
   });
   const readAccess = <T>(operation: () => Promise<T>) =>
     coordinator.readVault(operation);
-  await recoverPendingChanges(coordinator);
+  await coordinator.startRecovery();
   watcher = await startVaultWatcher({
     vaultRoot: config.vaultRoot,
     ledger,

@@ -109,6 +109,7 @@ import {
   type StoredBatchUndo,
 } from "./move-operation";
 import { operationToken } from "./operation-token";
+import { recoverPendingChanges } from "./recovery";
 import { parseStoredBatchTrash } from "./trash-operation";
 
 export type ChangeErrorCode =
@@ -142,8 +143,11 @@ export type ChangeErrorCode =
   | "vault_unavailable";
 
 export class ChangeError extends Error {
-  constructor(readonly code: ChangeErrorCode) {
-    super(code);
+  constructor(
+    readonly code: ChangeErrorCode,
+    options?: ErrorOptions,
+  ) {
+    super(code, options);
     this.name = "ChangeError";
   }
 }
@@ -956,6 +960,9 @@ export class ChangeCoordinator {
   readonly revisionStore: RevisionStore;
   private readonly reader: VaultReader;
   private readonly now: () => Date;
+  private recoveryWorker?: ChangeCoordinator;
+  private needsRecovery = false;
+  private recoveryAttempt?: Promise<void>;
   private readonly mutationBarrier?: () => Promise<void>;
   private readonly onMutation?: () => void;
   private readonly createDirectoryCommitBarrier?: () => Promise<void>;
@@ -1111,12 +1118,31 @@ export class ChangeCoordinator {
       options.duplicateDestinationOwnedBarrier;
   }
 
+  async startRecovery(): Promise<void> {
+    await recoverPendingChanges(this);
+    // Recovery may run nested mutations. Its queue is isolated from the live queue it holds.
+    this.recoveryWorker = new ChangeCoordinator({
+      vaultRoot: this.vaultRoot,
+      stateRoot: this.stateRoot,
+      ledger: this.ledger,
+    });
+    this.needsRecovery = this.ledger.listPending().length > 0;
+  }
+
   async saveText(input: SaveTextInput): Promise<ChangeResult> {
     await this.mutationBarrier?.();
     return this.runMutation(() => this.saveTextLocked(input));
   }
 
   readVault<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.needsRecovery) {
+      this.recoveryAttempt ??= this.runExclusive(() =>
+        this.resumePending(),
+      ).finally(() => {
+        this.recoveryAttempt = undefined;
+      });
+      return this.recoveryAttempt.then(() => this.readVault(operation));
+    }
     const reading = this.mutationTail.then(() => {
       if (this.ledger.listPending().length > 0) {
         throw new Error("vault_unavailable");
@@ -7167,7 +7193,33 @@ export class ChangeCoordinator {
     return toChangeError(error);
   }
 
-  private async runMutation<T>(operation: () => Promise<T>): Promise<T> {
+  private async resumePending(): Promise<void> {
+    if (!this.recoveryWorker || !this.needsRecovery) return;
+    try {
+      await recoverPendingChanges(this.recoveryWorker);
+    } catch (cause) {
+      throw new ChangeError("operation_pending", { cause });
+    }
+    if (this.ledger.listPending().length)
+      throw new ChangeError("operation_pending");
+    this.needsRecovery = false;
+    this.onMutation?.();
+  }
+
+  private runMutation<T>(operation: () => Promise<T>): Promise<T> {
+    return this.runExclusive(async () => {
+      await this.resumePending();
+      try {
+        return await operation();
+      } finally {
+        if (this.recoveryWorker)
+          this.needsRecovery = this.ledger.listPending().length > 0;
+        this.onMutation?.();
+      }
+    });
+  }
+
+  private async runExclusive<T>(operation: () => Promise<T>): Promise<T> {
     let release!: () => void;
     const previous = Promise.all([this.mutationTail, this.readTail]);
     this.mutationTail = new Promise<void>((resolveRelease) => {
@@ -7177,7 +7229,6 @@ export class ChangeCoordinator {
     try {
       return await operation();
     } finally {
-      this.onMutation?.();
       release();
     }
   }

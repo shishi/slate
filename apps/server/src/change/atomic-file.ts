@@ -360,7 +360,7 @@ async function replaceWithoutExchange(
       if (restored && (error as NodeJS.ErrnoException)?.code === "ENOENT")
         throw new AtomicPathChangedError();
     } else if (!(await optionalEntryStatus(previous))) {
-      await rm(stableTempPath);
+      await rm(stableTempPath, { force: true });
     }
     if ((error as NodeJS.ErrnoException).code === "EEXIST")
       throw new AtomicPathChangedError();

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { unlinkSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -167,6 +168,48 @@ test("does not expose a NAS save's retired path to file reads, listing, search o
   }
 });
 
+test("reads queued during a save start together when publication finishes", async () => {
+  const f = await fixture();
+  const staged = Promise.withResolvers<void>();
+  const publish = Promise.withResolvers<void>();
+  const endReads = Promise.withResolvers<void>();
+  const coordinator = new ChangeCoordinator({
+    vaultRoot: f.vaultRoot,
+    stateRoot: f.stateRoot,
+    ledger: f.ledger,
+    writeFileTempSyncedBarrier: () => {
+      staged.resolve();
+      return publish.promise;
+    },
+  });
+  await coordinator.startRecovery();
+  const save = coordinator.createFile({
+    ...audit,
+    operationId: "publish",
+    path: "note.html",
+    content: "saved",
+  });
+  await staged.promise;
+  let readers = 0;
+  const start = () =>
+    coordinator.readVault(async () => {
+      readers++;
+      await endReads.promise;
+    });
+  const reads = [start(), start()];
+  try {
+    expect(readers).toBe(0);
+    publish.resolve();
+    await save;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(readers).toBe(2);
+  } finally {
+    endReads.resolve();
+    await Promise.allSettled([...reads, save]);
+    await f.close();
+  }
+});
+
 test("keeps reads concurrent and waits for them before changing the Vault", async () => {
   const f = await fixture();
   let release!: () => void;
@@ -225,6 +268,93 @@ async function fixture() {
       await rm(stateRoot, { recursive: true });
     },
   };
+}
+
+test("a missing temp does not hide a refused NAS retirement", async () => {
+  const f = await fixture();
+  const original = Bun.spawn;
+  let removed = false;
+  Bun.spawn = ((...args: unknown[]) => {
+    const command = args[0];
+    if (Array.isArray(command) && command[0] === "mv" && command[1] === "-nT") {
+      const previous = String(command.at(-1));
+      if (previous.endsWith(".previous")) {
+        unlinkSync(previous.slice(0, -".previous".length));
+        removed = true;
+        return original(["sh", "-c", "echo 'Permission denied' >&2; exit 1"], {
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+      }
+    }
+    return Reflect.apply(original, Bun, args);
+  }) as typeof Bun.spawn;
+  try {
+    await writeFile(join(f.vaultRoot, "note.html"), "old");
+    await expect(
+      f.coordinator.saveText({
+        ...audit,
+        operationId: "refused",
+        path: "note.html",
+        baseRevision: revision("old"),
+        content: "new",
+      }),
+    ).rejects.toThrow();
+    expect(removed).toBe(true);
+    expect(f.ledger.getOperation("refused")?.state).toBe("rolled_back");
+    expect(
+      await f.coordinator.readVault(() =>
+        Bun.file(join(f.vaultRoot, "note.html")).text(),
+      ),
+    ).toBe("old");
+  } finally {
+    Bun.spawn = original;
+    await f.close();
+  }
+});
+
+for (const first of ["read", "replay"]) {
+  test(`recovers on the first ${first} after reconnect without restarting Main`, async () => {
+    const f = await fixture();
+    const offline = `${f.vaultRoot}-offline`;
+    let disconnected = false;
+    let invalidations = 0;
+    const coordinator = new ChangeCoordinator({
+      onMutation: () => {
+        invalidations++;
+      },
+      vaultRoot: f.vaultRoot,
+      stateRoot: f.stateRoot,
+      ledger: f.ledger,
+      createDirectoryCommitBarrier: async () => {
+        await rename(f.vaultRoot, offline);
+        disconnected = true;
+      },
+    });
+    await coordinator.startRecovery();
+    const input = { ...audit, operationId: "directory", path: "folder" };
+    const read = () => coordinator.readVault(() => readdir(f.vaultRoot));
+    try {
+      await expect(coordinator.createDirectory(input)).rejects.toThrow();
+      const afterWrite = invalidations;
+      await expect(read()).rejects.toMatchObject({ code: "operation_pending" });
+      expect(invalidations).toBe(afterWrite);
+      expect(f.ledger.getOperation("directory")?.state).toBe("pending");
+      await rename(offline, f.vaultRoot);
+      disconnected = false;
+      if (first === "read") expect(await read()).toEqual(["folder"]);
+      const [replay, files] = await Promise.all([
+        coordinator.createDirectory(input),
+        read(),
+      ]);
+      expect(replay.replayed).toBe(true);
+      expect(files).toEqual(["folder"]);
+      expect(f.ledger.listPending()).toEqual([]);
+    } finally {
+      if (disconnected) await rename(offline, f.vaultRoot);
+      await f.close();
+    }
+  });
 }
 
 test("trashes and restores a watched folder while continuing to capture external edits", async () => {

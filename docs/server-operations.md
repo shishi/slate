@@ -64,7 +64,7 @@ Mount the share in the server OS and set `SLATE_VAULT_ROOT` to a folder in it. P
 
 Choose a vault path that disappears when you unmount the share. If a local directory remains at the same path, Slate cannot distinguish it from the vault.
 
-If the file system refuses a write and Slate can confirm that nothing changed, you can still open other files. If the vault disappears before Slate can verify the result, the operation stays pending. Reconnect the share before restarting Main. If recovery cannot finish because access is denied, restore write access and restart Main. Keep the temporary files in place.
+If the file system refuses a write and Slate can confirm that nothing changed, you can still open other files. If the vault disappears before Slate can verify the result, Slate keeps the operation pending. Reconnect the same share and restore write access. Leave the temporary files in place. While Main is running, the next vault read, write, or periodic scan retries recovery automatically. If Main stopped during startup, start it again after restoring access.
 
 On storage that cannot exchange files atomically, Slate moves the old revision aside within the same folder and then puts the new one in place. Slate controls the order of saves and reads so that text, lists, search, and scans never read an intermediate state. Reads run in parallel with one another. If a save is unfinished, Slate returns HTTP 503 instead of making the file appear to be missing.
 
