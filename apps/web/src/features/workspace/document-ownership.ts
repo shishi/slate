@@ -96,7 +96,7 @@ export class DocumentOwnership {
     if (claim) {
       this.state = "editing";
       this.#release = claim;
-      this.#findFollowers();
+      void this.#findFollowers();
     } else this.#enqueue();
     this.#channel.postMessage({ type: "hello", sender: this.#id });
   }
@@ -113,22 +113,20 @@ export class DocumentOwnership {
     if (!this.#closed) this.callbacks.changed(state, reason);
   }
 
-  #findFollowers() {
+  async #findFollowers() {
     if (this.#peers !== "unknown") return;
     // Existing followers wait on this lock. A later hello takes precedence over the query.
-    void navigator.locks.query?.().then(
-      ({ pending }) => {
-        if (this.#peers === "unknown" && pending)
-          this.#peers = pending.some(
-            (lock) => lock.name === `${DOCUMENT_EDIT_LOCK_PREFIX}${this.path}`,
-          )
-            ? "shared"
-            : "alone";
-        // A claim can outlast the hello of a follower that opened meanwhile.
-        if (!this.#lastPublished) this.publish();
-      },
-      () => undefined,
-    );
+    const locks = await navigator.locks.query?.().catch(() => undefined);
+    if (this.#peers !== "unknown") return;
+    this.#peers =
+      !locks?.pending ||
+      locks.pending.some(
+        (lock) => lock.name === `${DOCUMENT_EDIT_LOCK_PREFIX}${this.path}`,
+      )
+        ? "shared"
+        : "alone";
+    // A claim can outlast the hello of a follower that opened meanwhile.
+    this.publish();
   }
 
   #enqueue() {
@@ -158,7 +156,7 @@ export class DocumentOwnership {
               this.#enqueue();
               return;
             }
-            this.#findFollowers();
+            void this.#findFollowers();
             this.#change("editing");
             this.publish(true);
             await held;
@@ -181,7 +179,12 @@ export class DocumentOwnership {
   }
 
   publish(force = false) {
-    if (!this.canSave || this.#closed || (!force && this.#peers === "alone"))
+    if (!this.canSave || this.#closed) return;
+    if (
+      !force &&
+      (this.#peers === "alone" ||
+        (this.#peers === "unknown" && !this.#lastPublished))
+    )
       return;
     const snapshot = this.callbacks.snapshot();
     if (!snapshot) return;

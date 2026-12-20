@@ -123,6 +123,10 @@ test("sends its document to a tab that began to follow during the claim", async 
   );
   try {
     expect(owner.canEdit).toBe(true);
+    owner.publish();
+    expect(postMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "snapshot" }),
+    );
     await vi.waitFor(() =>
       expect(postMessage).toHaveBeenCalledWith(
         expect.objectContaining({ type: "snapshot", snapshot }),
