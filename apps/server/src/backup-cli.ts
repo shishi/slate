@@ -18,6 +18,42 @@ const messages: Record<string, { ja: string; en: string }> = {
     ja: "値の指定が正しくありません",
     en: "The value of this option is missing or not valid",
   },
+  "SLATE_VAULT_ROOT must be an absolute path": {
+    ja: "SLATE_VAULT_ROOT には Vault の絶対パスを指定してください。",
+    en: "SLATE_VAULT_ROOT must be an absolute path",
+  },
+  "SLATE_STATE_ROOT must be an absolute path": {
+    ja: "SLATE_STATE_ROOT には状態ディレクトリーの絶対パスを指定してください。",
+    en: "SLATE_STATE_ROOT must be an absolute path",
+  },
+  "PORT must be a valid port": {
+    ja: "PORT には 1 から 65535 までの整数を指定してください。",
+    en: "PORT must be a valid port",
+  },
+  "SLATE_ALLOWED_ORIGIN must be a valid URL": {
+    ja: "SLATE_ALLOWED_ORIGIN には有効な URL を指定してください。",
+    en: "SLATE_ALLOWED_ORIGIN must be a valid URL",
+  },
+  "SLATE_RUN_ORIGIN must be a separate HTTP origin": {
+    ja: "SLATE_RUN_ORIGIN には Main と異なる HTTP または HTTPS のオリジンを指定してください。",
+    en: "SLATE_RUN_ORIGIN must be a separate HTTP origin",
+  },
+  state_root_inside_vault: {
+    ja: "Vault と状態ディレクトリーは、互いに含まない場所を指定してください。\nstate_root_inside_vault",
+    en: "The vault and the state directory may not contain each other.\nstate_root_inside_vault",
+  },
+  invalid_vault_path: {
+    ja: "パスが正しくありません。Vault 内の相対パスを確認してください。\ninvalid_vault_path",
+    en: "The path is invalid. Check the relative path within the vault.\ninvalid_vault_path",
+  },
+  symlink_unsupported: {
+    ja: "シンボリックリンクを含むパスは指定できません。実体のパスを指定してください。\nsymlink_unsupported",
+    en: "Use a path that does not traverse a symbolic link.\nsymlink_unsupported",
+  },
+  vault_path_not_found: {
+    ja: "パスが見つかりません。フォルダーの場所を確認してください。\nvault_path_not_found",
+    en: "The path was not found. Check the folder location.\nvault_path_not_found",
+  },
   backup_root_overlap: {
     ja: "Vault、状態ディレクトリー、バックアップは、互いに含まない場所を指定してください。",
     en: "Specify separate locations for the vault, the state directory and the backup. None may contain another.",
@@ -80,6 +116,43 @@ const messages: Record<string, { ja: string; en: string }> = {
   },
 };
 
+const permissionDenied = "アクセスが拒否されました。権限を確認してください。";
+const filesystemMessages: Record<string, string> = {
+  EACCES: permissionDenied,
+  EPERM: permissionDenied,
+  EEXIST: "同じパスに項目が存在します。パスを確認してください。",
+  EISDIR:
+    "通常のファイルが必要な場所にフォルダーがあります。パスを確認してください。",
+  ELOOP: "シンボリックリンクをたどれません。実体のパスを確認してください。",
+  ENOENT: "ファイルまたはフォルダーが見つかりません。パスを確認してください。",
+  ENOSPC: "書き込みに必要な空き容量がありません。空き容量を確保してください。",
+  ENOTDIR:
+    "フォルダーが必要な場所にファイルがあります。パスを確認してください。",
+  EROFS:
+    "読み取り専用の場所には書き込めません。書き込み可能な場所を指定してください。",
+};
+
+function formatError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const message = messages[error.message];
+  if (message) return message[language];
+  if (language !== "ja") return error.message;
+
+  const { code, syscall, path, dest } = error as NodeJS.ErrnoException & {
+    dest?: string;
+  };
+  if (code === "SQLITE_CANTOPEN") {
+    return "データベースを開けません。状態ディレクトリーの場所と権限を確認してください。\nSQLITE_CANTOPEN";
+  }
+  if (code && filesystemMessages[code]) {
+    if (!syscall || !path)
+      return `${filesystemMessages[code]}\n${error.message}`;
+    const destination = dest === undefined ? "" : ` -> '${dest}'`;
+    return `${filesystemMessages[code]}\n${code}: ${syscall} '${path}'${destination}`;
+  }
+  return error.message;
+}
+
 function parseOptions() {
   try {
     return parseArgs({
@@ -132,7 +205,6 @@ try {
     );
   } else throw new Error("usage");
 } catch (error) {
-  const code = error instanceof Error ? error.message : "backup_failed";
-  console.error(messages[code]?.[language] ?? code);
+  console.error(formatError(error));
   process.exitCode = 1;
 }

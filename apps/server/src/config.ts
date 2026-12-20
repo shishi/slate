@@ -25,11 +25,14 @@ export function loadConfig(
   const allowedOrigin = env.SLATE_ALLOWED_ORIGIN ?? "http://localhost:5173";
   const runOrigin = env.SLATE_RUN_ORIGIN;
   if (runOrigin) {
-    const url = new URL(runOrigin);
+    const main = URL.parse(allowedOrigin);
+    if (!main) throw new Error("SLATE_ALLOWED_ORIGIN must be a valid URL");
+    const url = URL.parse(runOrigin);
     if (
+      !url ||
       url.origin !== runOrigin ||
       !["https:", "http:"].includes(url.protocol) ||
-      url.origin === new URL(allowedOrigin).origin
+      url.origin === main.origin
     )
       throw new Error("SLATE_RUN_ORIGIN must be a separate HTTP origin");
   }

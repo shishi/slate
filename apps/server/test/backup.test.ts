@@ -293,36 +293,40 @@ test("rejects damaged backup bytes before dry-run or restore can change destinat
   }
 });
 
+function backupCommand(root: string) {
+  return async (
+    env: Record<string, string>,
+    args = ["backup", "--output", join(root, "existing")],
+  ) => {
+    const command = Bun.spawn(
+      ["bun", join(import.meta.dir, "../src/backup-cli.ts"), ...args],
+      {
+        env: {
+          PATH: process.env.PATH ?? "",
+          SLATE_VAULT_ROOT: join(root, "vault"),
+          SLATE_STATE_ROOT: join(root, "state"),
+          ...env,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const exitCode = await command.exited;
+    return {
+      exitCode,
+      stdout: await new Response(command.stdout).text(),
+      stderr: (await new Response(command.stderr).text()).trim(),
+    };
+  };
+}
+
 test("prints backup command errors in the language of the locale", async () => {
   const root = await mkdtemp(join(tmpdir(), "slate-backup-language-"));
   try {
     await mkdir(join(root, "vault"));
     await mkdir(join(root, "state"));
     await mkdir(join(root, "existing"));
-    const run = async (
-      env: Record<string, string>,
-      args = ["backup", "--output", join(root, "existing")],
-    ) => {
-      const command = Bun.spawn(
-        ["bun", join(import.meta.dir, "../src/backup-cli.ts"), ...args],
-        {
-          env: {
-            PATH: process.env.PATH ?? "",
-            SLATE_VAULT_ROOT: join(root, "vault"),
-            SLATE_STATE_ROOT: join(root, "state"),
-            ...env,
-          },
-          stdout: "pipe",
-          stderr: "pipe",
-        },
-      );
-      const exitCode = await command.exited;
-      return {
-        exitCode,
-        stdout: await new Response(command.stdout).text(),
-        stderr: (await new Response(command.stderr).text()).trim(),
-      };
-    };
+    const run = backupCommand(root);
     const japanese = await run({ LANG: "ja_JP.UTF-8" });
     const english = await run({ LANG: "en_US.UTF-8" });
     const unset = await run({});
@@ -376,6 +380,108 @@ test("prints backup command errors in the language of the locale", async () => {
     expect((await run({}, overlapping)).stderr).toBe(
       "Specify separate locations for the vault, the state directory and the backup. None may contain another.",
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("translates configuration errors and keeps diagnostic codes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-config-"));
+  try {
+    await mkdir(join(root, "vault"));
+    await mkdir(join(root, "state"));
+    const run = backupCommand(root);
+    for (const [env, expected] of [
+      [
+        { SLATE_VAULT_ROOT: "relative-vault" },
+        "SLATE_VAULT_ROOT には Vault の絶対パスを指定してください。",
+      ],
+      [
+        { SLATE_STATE_ROOT: "relative-state" },
+        "SLATE_STATE_ROOT には状態ディレクトリーの絶対パスを指定してください。",
+      ],
+      [
+        { SLATE_RUN_ORIGIN: "not-a-url" },
+        "SLATE_RUN_ORIGIN には Main と異なる HTTP または HTTPS のオリジンを指定してください。",
+      ],
+      [
+        {
+          SLATE_RUN_ORIGIN: "http://localhost:8789",
+          SLATE_ALLOWED_ORIGIN: "bad",
+        },
+        "SLATE_ALLOWED_ORIGIN には有効な URL を指定してください。",
+      ],
+      [
+        { SLATE_STATE_ROOT: join(root, "vault/state") },
+        "Vault と状態ディレクトリーは、互いに含まない場所を指定してください。\nstate_root_inside_vault",
+      ],
+    ] as const) {
+      const result = await run({ ...env, LANG: "ja_JP.UTF-8" });
+      expect(result).toEqual({ exitCode: 1, stdout: "", stderr: expected });
+    }
+    expect(
+      (await run({ SLATE_STATE_ROOT: "relative-state", LANG: "en_US.UTF-8" }))
+        .stderr,
+    ).toBe("SLATE_STATE_ROOT must be an absolute path");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("preserves file paths and unknown errors in backup diagnostics", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-diagnostics-"));
+  try {
+    await mkdir(join(root, "vault"));
+    await mkdir(join(root, "state"));
+    const run = backupCommand(root);
+    const incomplete = join(root, "incomplete");
+    await mkdir(incomplete);
+    const manifest = join(incomplete, "manifest.json");
+    const restore = [
+      "restore",
+      "--input",
+      incomplete,
+      "--vault-root",
+      join(root, "restored-vault"),
+      "--state-root",
+      join(root, "restored-state"),
+      "--dry-run",
+    ];
+    const japaneseMissing = await run({ LANG: "ja_JP.UTF-8" }, restore);
+    const englishMissing = await run({ LANG: "en_US.UTF-8" }, restore);
+    expect(japaneseMissing).toEqual({
+      exitCode: 1,
+      stdout: "",
+      stderr: `ファイルまたはフォルダーが見つかりません。パスを確認してください。\nENOENT: open '${manifest}'`,
+    });
+    expect(englishMissing).toEqual({
+      exitCode: 1,
+      stdout: "",
+      stderr: `ENOENT: no such file or directory, open '${manifest}'`,
+    });
+
+    const noDatabase = await run({ LANG: "ja_JP.UTF-8" }, [
+      "backup",
+      "--output",
+      join(root, "new-backup"),
+    ]);
+    expect(noDatabase).toEqual({
+      exitCode: 1,
+      stdout: "",
+      stderr:
+        "データベースを開けません。状態ディレクトリーの場所と権限を確認してください。\nSQLITE_CANTOPEN",
+    });
+
+    await writeFile(manifest, "{");
+    await writeFile(
+      join(incomplete, "manifest.sha256"),
+      createHash("sha256").update("{").digest("hex"),
+    );
+    const unknownJapanese = await run({ LANG: "ja_JP.UTF-8" }, restore);
+    const unknownEnglish = await run({ LANG: "en_US.UTF-8" }, restore);
+    expect(unknownJapanese).toEqual(unknownEnglish);
+    expect(unknownJapanese.exitCode).toBe(1);
+    expect(unknownJapanese.stderr).toMatch(/JSON|Unexpected/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
