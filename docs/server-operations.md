@@ -8,6 +8,8 @@ Main provides the vault, the HTTP API, and the browser interface. To run scripts
 
 The Nix devShell provides GNU coreutils and the Bun version specified in [package.json](../package.json). Linux requires coreutils 9.5 or later. Slate uses `mv -nT --no-copy` to prevent overwriting and copying to another file system. On storage that supports it, Slate exchanges files with `mv --exchange`.
 
+To run Slate as a service with Nix, use `packages.<system>.runtime` from the Slate flake. It contains the same Bun and coreutils as the devShell, so you do not need to choose their versions in the host configuration.
+
 Give each Main one writable vault. The vault can be on a local disk or a mounted NAS. The state folder holds SQLite, history, the trash, and temporary files for recovery. Put it on a local disk outside the vault, and manage it as a pair with its vault.
 
 By default, Slate listens on `127.0.0.1`. It has no built-in authentication, so control access on the host so that only devices you allow can connect.

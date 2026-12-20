@@ -1,4 +1,4 @@
-{ pkgs }:
+{ pkgs, runtime }:
 let
   inherit (pkgs)
     bun
@@ -119,10 +119,7 @@ let
   mainImage = mkImage {
     name = "slate";
     tag = "nix";
-    contents = [
-      bun
-      coreutils
-    ];
+    contents = runtime;
     extraCommands = ''
       mkdir -p app vault state tmp
       chmod 1777 tmp

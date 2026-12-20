@@ -8,6 +8,8 @@ Main が Vault、HTTP API、ブラウザー画面を提供します。HTML の�
 
 Nix の devShell は [package.json](../package.json) で指定した Bun と GNU coreutils を用意します。Linux では coreutils 9.5 以上が必要です。Slate は `mv -nT --no-copy` で、上書きと別ファイルシステムへのコピーを防ぎます。対応する保存先では `mv --exchange` でファイルを交換します。
 
+Nix でサービスとして動かすときは、Slate の flake の `packages.<system>.runtime` を使います。devShell と同じ Bun と coreutils が入っているので、ホスト側の構成で版を指定する必要はありません。
+
 Main 一つにつき書き込み可能な Vault を一つ指定します。Vault はローカルまたはマウント済みの NAS に置けます。状態フォルダーには、SQLite・履歴・ごみ箱と、復旧用の一時ファイルが入ります。状態フォルダーは Vault の外のローカルディスクに置き、対応する Vault と組にして管理してください。
 
 Slate は既定で `127.0.0.1` で待ち受けます。内蔵認証がないため、許可した端末だけが接続できるようにホスト側でアクセスを制御してください。
