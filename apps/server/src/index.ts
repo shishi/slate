@@ -1,3 +1,5 @@
+import { access, constants, stat } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { serve } from "bun";
 import { createApp } from "./app";
 import { ChangeCoordinator } from "./change/change-coordinator";
@@ -19,7 +21,12 @@ let watcher: VaultWatcher | undefined;
 // Watcher and coordinator events start before the corpus exists.
 let searchCorpus: VaultSearchCorpus | undefined;
 
+class FolderProblemError extends Error {}
+const permissionCodes = ["EACCES", "EPERM", "EROFS"];
+
 try {
+  const folderProblem = await describeFolderProblems();
+  if (folderProblem) throw new FolderProblemError(folderProblem);
   ledger = await openRuntimeLedger(config.vaultRoot, config.stateRoot, config);
   const coordinator = new ChangeCoordinator({
     vaultRoot: config.vaultRoot,
@@ -100,10 +107,58 @@ try {
   } finally {
     ledger?.close();
   }
-  console.error({
-    level: "error",
-    message: "server startup failed",
-    error,
-  });
+  console.error(
+    error instanceof FolderProblemError
+      ? { level: "error", message: error.message }
+      : { level: "error", message: "server startup failed", error },
+  );
   process.exitCode = 1;
+}
+
+// Checks only the causes that a missing or wrongly owned mount produces, so that
+// other failures, such as an unreachable network share, keep their original error.
+async function describeFolderProblems() {
+  const problems = [
+    await describeVaultProblem(resolve(config.vaultRoot)),
+    await describeStateProblem(resolve(config.stateRoot)),
+  ].filter(Boolean);
+  return problems.join(" ");
+}
+
+async function describeVaultProblem(vaultRoot: string) {
+  const missing = await errorCode(stat(vaultRoot));
+  if (missing === "ENOENT")
+    return `The vault folder ${vaultRoot} does not exist. Create or mount it, or set SLATE_VAULT_ROOT to an existing folder, then start Slate again.`;
+  if (missing) return;
+  // Matches the access that /readyz requires of the vault.
+  const code = await errorCode(
+    access(vaultRoot, constants.R_OK | constants.W_OK),
+  );
+  if (!code || !permissionCodes.includes(code)) return;
+  return `Slate cannot read and write the vault folder ${vaultRoot} (${code}). Change its owner or permissions so that ${slateUser()} can read and write it, or set SLATE_VAULT_ROOT to a folder it can, then start Slate again.`;
+}
+
+async function describeStateProblem(stateRoot: string) {
+  let folder = stateRoot;
+  while ((await errorCode(stat(folder))) === "ENOENT") {
+    if (dirname(folder) === folder) return;
+    folder = dirname(folder);
+  }
+  const code = await errorCode(access(folder, constants.W_OK | constants.X_OK));
+  if (!code || !permissionCodes.includes(code)) return;
+  const user = slateUser();
+  if (folder === stateRoot)
+    return `Slate cannot write to the state folder ${stateRoot} (${code}). Change its owner or permissions so that ${user} can write to it, or set SLATE_STATE_ROOT to a writable folder, then start Slate again.`;
+  return `Slate cannot create the state folder ${stateRoot} because ${user} cannot write to ${folder} (${code}). Create or mount a folder there that ${user} can write to, or set SLATE_STATE_ROOT to one, then start Slate again.`;
+}
+
+function slateUser() {
+  return process.getuid ? `UID ${process.getuid()}` : "Slate's user";
+}
+
+async function errorCode(operation: Promise<unknown>) {
+  return operation.then(
+    () => undefined,
+    (error: NodeJS.ErrnoException) => error.code,
+  );
 }
