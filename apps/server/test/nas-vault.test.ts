@@ -369,6 +369,25 @@ test("preserves an external edit made after staging the replacement", async () =
   }
 });
 
+test("reports a conflict after restoring the old file when the new temporary file disappears", async () => {
+  const f = await fixture();
+  try {
+    const destination = join(f.vaultRoot, "note.html");
+    const temp = join(f.vaultRoot, ".slate-tmp-missing");
+    await writeFile(destination, "old");
+    await expect(
+      writeAtomicFile(destination, temp, new TextEncoder().encode("new"), {
+        expectedRevision: revision("old"),
+        onDestinationStaged: () => rm(temp),
+      }),
+    ).rejects.toMatchObject({ code: "ESTALE" });
+    expect(await Bun.file(destination).text()).toBe("old");
+    expect(await readdir(f.vaultRoot)).toEqual(["note.html"]);
+  } finally {
+    await f.close();
+  }
+});
+
 test("retains all versions when an external file appears while the old file is retired", async () => {
   const f = await fixture();
   try {

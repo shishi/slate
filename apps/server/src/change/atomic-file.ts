@@ -347,14 +347,18 @@ async function replaceWithoutExchange(
         throw new AtomicWriteCommittedError(error, updatedAt);
       }
     } else if (retired) {
+      let restored = false;
       try {
         await moveNoReplace(previous, stableDestination);
         await syncParent();
-        await rm(stableTempPath);
+        await rm(stableTempPath, { force: true });
         await syncParent();
+        restored = true;
       } catch {
         // A concurrently created destination or an outage must retain both versions.
       }
+      if (restored && (error as NodeJS.ErrnoException)?.code === "ENOENT")
+        throw new AtomicPathChangedError();
     } else if (!(await optionalEntryStatus(previous))) {
       await rm(stableTempPath);
     }
@@ -779,7 +783,15 @@ export async function writeAtomicFile(
         throw new AtomicWriteCommittedError(error, updatedAt);
       }
     }
-    if (owned) await rm(stableTempPath, { force: true }).catch(() => {});
+    if (owned) {
+      await rm(stableTempPath, { force: true }).catch(() => {});
+      if (
+        options.replaceExisting !== false &&
+        (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ) {
+        throw new AtomicPathChangedError();
+      }
+    }
     throw error;
   } finally {
     await parentHandle?.close().catch(() => {});

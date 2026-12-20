@@ -8360,6 +8360,47 @@ describe("failed Vault operations", () => {
     },
   );
 
+  test("losing only the temporary file before publication leaves the Vault usable", async () => {
+    let root = "";
+    let interrupt = true;
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        root = vaultRoot;
+        const file = {
+          ...input,
+          path: "note.html",
+          baseRevision: revision("old"),
+          content: "new",
+        };
+        await writeFile(join(root, file.path), "old");
+        await writeFile(join(root, "other.txt"), "unrelated");
+        await expect(coordinator.saveText(file)).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(
+          await coordinator.readVault(() =>
+            readFile(join(root, "other.txt"), "utf8"),
+          ),
+        ).toBe("unrelated");
+        expect(await readFile(join(root, file.path), "utf8")).toBe("old");
+        expect(ledger.getOperation(input.operationId)?.state).toBe("conflict");
+        await coordinator.saveText({ ...file, operationId: "retry" });
+        expect(await readFile(join(root, file.path), "utf8")).toBe("new");
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          if (!interrupt) return;
+          interrupt = false;
+          const name = (await readdir(root)).find((item) =>
+            item.startsWith(".slate-tmp-"),
+          );
+          if (!name) throw new Error("missing temporary file");
+          await rm(join(root, name));
+        },
+      },
+    );
+  });
+
   test("recovers a published file when its temporary name disappears during cleanup", async () => {
     let root = "";
     await withCoordinator(
