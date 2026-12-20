@@ -30,13 +30,17 @@ let
         ];
         outputHashMode = "recursive";
         outputHashAlgo = "sha256";
-        outputHash = "sha256-lsIPnVkeRr8Tszz0duy81x3hfOpDNkuqd1gz4Y/BgdE=";
+        outputHash = "sha256-JKRNMwUDjHS1UyebBMl4C7EU2BHESKYvq5Ex9jGLE7Y=";
       }
       ''
         export HOME=$TMPDIR
         cp -r ${dependencySource}/. .
         chmod -R u+w apps
         bun install --frozen-lockfile --ignore-scripts --cpu=x64 --cpu=arm64
+        # Bun does not always link the same commands for packages that depend
+        # on each other, which would change the output hash between machines.
+        # Only the commands of the workspace packages are used.
+        rm -rf node_modules/.bun/*/node_modules/.bin
         mkdir -p "$out/apps/"{server,web}
         mv node_modules "$out/"
         mv apps/server/node_modules "$out/apps/server/"
