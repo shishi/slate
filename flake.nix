@@ -11,8 +11,23 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
+      # The tools that Slate needs to build and run. The devShell and deployments share them.
+      runtimeFor =
+        pkgs:
+        pkgs.buildEnv {
+          name = "slate-runtime";
+          paths = [
+            pkgs.bun
+            pkgs.coreutils
+          ];
+          pathsToLink = [ "/bin" ];
+        };
     in
     {
+      packages = nixpkgs.lib.genAttrs systems (system: {
+        runtime = runtimeFor nixpkgs.legacyPackages.${system};
+      });
+
       devShells = builtins.listToAttrs (
         map (
           system:
@@ -62,8 +77,7 @@
               pkgs.mkShell (
                 {
                   packages = [
-                    pkgs.bun
-                    pkgs.coreutils
+                    (runtimeFor pkgs)
                     pkgs.git
                     pkgs.actionlint
                     pkgs.nixfmt
