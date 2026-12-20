@@ -137,10 +137,8 @@ describe("server asset directory settings", () => {
       baseRevision: file.revision,
       content: `${file.content}b`,
     });
-    const revision = await coordinator.readRevision(
-      "text.txt",
-      saved.revision!,
-    );
+    if (!saved.revision) throw new Error("missing saved revision");
+    const revision = await coordinator.readRevision("text.txt", saved.revision);
     expect({
       kind: revision.kind,
       warning: revision.kind === "text" ? revision.warning : undefined,
@@ -150,7 +148,7 @@ describe("server asset directory settings", () => {
       await (await app.request("/api/v1/files?path=text.txt")).json(),
     ).toMatchObject({ kind: "binary", reason: "file_too_large" });
     expect(
-      await coordinator.readRevision("text.txt", saved.revision!),
+      await coordinator.readRevision("text.txt", saved.revision),
     ).toMatchObject({ kind: "binary", reason: "file_too_large" });
     await expect(
       coordinator.saveText({
@@ -158,7 +156,7 @@ describe("server asset directory settings", () => {
         actor: "test",
         client: "test",
         path: "text.txt",
-        baseRevision: saved.revision!,
+        baseRevision: saved.revision,
         content: "replacement",
       }),
     ).rejects.toMatchObject({ code: "unsupported_encoding" });

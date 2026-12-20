@@ -3144,7 +3144,7 @@ describe("ChangeCoordinator", () => {
       );
       const query = "?operationId=raw-explorer&actor=user&client=slate-web";
       const raw = await app.request(
-        "/api/v1/operations/upload-batch-file" + query + "&path=photo.bin",
+        `/api/v1/operations/upload-batch-file${query}&path=photo.bin`,
         {
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
@@ -3169,12 +3169,12 @@ describe("ChangeCoordinator", () => {
         new File([new Uint8Array([0, 1, 255])], "photo.bin"),
       );
       const replay = await app.request(
-        "/api/v1/operations/upload-batch" + query,
+        `/api/v1/operations/upload-batch${query}`,
         { method: "POST", body: form },
       );
       expect(await replay.json()).toEqual({ ...result, replayed: true });
       const changed = await app.request(
-        "/api/v1/operations/upload-batch-file" + query + "&path=photo.bin",
+        `/api/v1/operations/upload-batch-file${query}&path=photo.bin`,
         {
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
@@ -8317,7 +8317,7 @@ describe("failed Vault operations", () => {
         {
           writeFileTempSyncedBarrier: async () => {
             if (change === "replace") {
-              await rename(folder, folder + "-moved");
+              await rename(folder, `${folder}-moved`);
               await writeFile(folder, "external");
               return;
             }

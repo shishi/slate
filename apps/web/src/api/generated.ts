@@ -5182,7 +5182,7 @@ export const getApiV1Activity = async (
 };
 
 export type postApiV1DiagnosticsScanResponse204 = {
-  data: void;
+  data: undefined;
   status: 204;
 };
 

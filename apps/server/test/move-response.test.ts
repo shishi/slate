@@ -8,7 +8,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { reportTiming } from "../../../shared/test-timing";
 import { createApp } from "../src/app";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
@@ -175,8 +175,7 @@ test.each([
     const f = await fixture();
     try {
       await writeFile(join(f.vaultRoot, "note.md"), "# Original\n");
-      if (path.includes("/"))
-        await mkdir(join(f.vaultRoot, path.split("/")[0]!));
+      if (path.includes("/")) await mkdir(join(f.vaultRoot, dirname(path)));
       await writeFile(join(f.vaultRoot, path), content);
       if (path === "no-read.md") await chmod(join(f.vaultRoot, path), 0);
       const move = { sourcePath: "note.md", destinationPath: "renamed.md" };

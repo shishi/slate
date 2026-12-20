@@ -450,12 +450,10 @@ test("edits during startup downloads and manually refreshes offline files", asyn
     const trashBounds = await page
       .getByRole("button", { name: "ごみ箱を開く", exact: true })
       .boundingBox();
-    expect(syncBounds).not.toBeNull();
-    expect(trashBounds).not.toBeNull();
-    expect(syncBounds!.x + syncBounds!.width).toBeLessThanOrEqual(
-      trashBounds!.x,
-    );
-    expect(Math.abs(syncBounds!.y - trashBounds!.y)).toBeLessThan(2);
+    if (!syncBounds || !trashBounds)
+      throw new Error("missing sync or trash button bounds");
+    expect(syncBounds.x + syncBounds.width).toBeLessThanOrEqual(trashBounds.x);
+    expect(Math.abs(syncBounds.y - trashBounds.y)).toBeLessThan(2);
   } finally {
     release.resolve();
     await context.setOffline(false);
