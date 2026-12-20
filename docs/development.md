@@ -97,6 +97,8 @@ For changes to closing tabs, check the tab order, pinned tabs, and reopening fro
 
 Measure the first visible response separately from the time until the result is usable. The tab response test records the DOM update and the second frame callback after it. If the time from the action to that callback is within 100 ms, treat it as an upper bound on the visible response time. If it is longer, check the response with images that match the time of the action. Without images, you cannot determine the rendering time.
 
+Use the `timing` lines in the test log to compare elapsed times with their targets. For example, `overTarget: true` means the operation took longer than its target. Repeat the measurement under comparable load before drawing conclusions. Tests still fail if an operation never finishes, the result is wrong, or a measurement is missing.
+
 Tests that use mocks cannot verify real connections or the OS features for sharing, copying, and full screen. For changes to those features, start verification from the actual operation.
 
 ### Real Android devices

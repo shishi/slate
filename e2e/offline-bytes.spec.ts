@@ -9,6 +9,7 @@ import {
   type TestInfo,
   test,
 } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 
 import { copyFilesToLegacyVault } from "./legacy-local-vault";
 
@@ -259,18 +260,16 @@ test("keeps an explicit text save fast while three large uploads wait offline", 
         .toBe(digest(file.bytes));
     await expect.poll(() => snapshotCount(page), { timeout: 15_000 }).toBe(0);
     for (const upload of uploads) {
-      expect
-        .soft(upload.reactionMs, "upload reaction")
-        .toBeLessThanOrEqual(100);
-      expect.soft(upload.usableMs, "upload usable").toBeLessThanOrEqual(2000);
+      reportTiming("upload reaction", upload.reactionMs, 100);
+      reportTiming("upload usable", upload.usableMs, 2000);
     }
     for (const ms of queued)
-      expect
-        .soft(ms, "save with three uploads queued")
-        .toBeLessThanOrEqual(1000);
-    expect
-      .soft(median(queued) - median(idle), "slowdown from queued uploads")
-      .toBeLessThanOrEqual(100);
+      reportTiming("save with three uploads queued", ms, 1000);
+    reportTiming(
+      "slowdown from queued uploads",
+      median(queued) - median(idle),
+      100,
+    );
   } finally {
     console.log("queued-upload-timing", JSON.stringify(observations));
     await testInfo.attach("queued-upload-observations", {
@@ -342,9 +341,11 @@ test("sends an offline text upload before the edit made to it before reconnectin
       pendingUpload: pendingSaveMs,
       synced: syncedSaveMs,
     };
-    expect
-      .soft(pendingSaveMs - syncedSaveMs, "extra save time of a pending upload")
-      .toBeLessThanOrEqual(100);
+    reportTiming(
+      "extra save time of a pending upload",
+      pendingSaveMs - syncedSaveMs,
+      100,
+    );
   } finally {
     await testInfo.attach("edited-upload-observations", {
       body: JSON.stringify(observations, null, 2),

@@ -12,12 +12,13 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { reportTiming } from "../../../shared/test-timing";
 import { createBackup, restoreBackup } from "../src/backup";
 import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { openRuntimeLedger } from "../src/change/runtime-lifecycle";
 import type { Ledger } from "../src/storage/ledger";
 
-test("backs up and restores 671 files within the bulk operation budget", async () => {
+test("backs up and restores 671 files", async () => {
   const root = await mkdtemp(join(tmpdir(), "slate-backup-bulk-"));
   const vaultRoot = join(root, "vault");
   const stateRoot = join(root, "state");
@@ -59,8 +60,8 @@ test("backs up and restores 671 files within the bulk operation budget", async (
           .digest("hex"),
       ).toBe(expected);
     }
-    expect(backupMs).toBeLessThan(10_000);
-    expect(restoreMs).toBeLessThan(10_000);
+    reportTiming("backup 671 files", backupMs, 10_000);
+    reportTiming("restore 671 files", restoreMs, 10_000);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

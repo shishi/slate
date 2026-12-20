@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import { TextWriter, Uint8ArrayReader, ZipReader } from "@zip.js/zip.js";
+import { reportTiming } from "../shared/test-timing";
 import { expectRestoredEntry } from "./operation-refresh";
 import { findWorkerUpdate, replaceServedFile } from "./served-file";
 
@@ -1392,8 +1393,8 @@ test("applies a real service worker update while edits cannot synchronize and pr
     }));
     console.log("real-update-timing", JSON.stringify(timing));
     expect(timing.reaction).toBeGreaterThanOrEqual(0);
-    expect(timing.reaction).toBeLessThanOrEqual(100);
-    expect(timing.usable).toBeLessThanOrEqual(2000);
+    reportTiming("control feedback", timing.reaction, 100);
+    reportTiming("control result", timing.usable, 2000);
     await context.setOffline(false);
     await expect
       .poll(

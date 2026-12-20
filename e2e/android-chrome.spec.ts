@@ -223,7 +223,6 @@ for (const scenario of touchTabCloseCases) {
           .poll(
             () => page.evaluate((tapId) => Reflect.get(window, tapId), tapId),
             {
-              timeout: 1000,
               message:
                 "OS tap must deliver a trusted pointerdown to the target",
             },

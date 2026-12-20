@@ -26,6 +26,7 @@
     "test",
     "scripts",
     "../../shared/frontmatter.ts",
+    "../../shared/test-timing.ts",
     "../../shared/text-codec.ts",
     "../../shared/text-merge.ts",
     "../../shared/vault-search.ts",

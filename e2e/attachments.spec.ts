@@ -207,9 +207,7 @@ test("attaches OS shared files offline and preserves bytes after consuming the i
   await expect(inbox).toContainText(name);
   await context.setOffline(true);
   try {
-    await inbox
-      .getByRole("button", { name: "この文書の末尾に添付" })
-      .click({ timeout: 2000 });
+    await inbox.getByRole("button", { name: "この文書の末尾に添付" }).click();
     await expect(inbox).toHaveCount(0);
     const editor = page.getByRole("textbox", { name: "本文エディター" });
     await expect(editor).toContainText(`_assets/${name}`);

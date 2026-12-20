@@ -26,6 +26,7 @@ test("tells each client to close its connection after the answer", async () => {
   });
   cleanups.push(() => proxy.stop(true));
   let received = "";
+  const response = Promise.withResolvers<void>();
   // Playwright's request client keeps a connection the answer does not ask
   // it to close, and later sends on it even as the proxy closes it.
   const connection = await Bun.connect({
@@ -34,13 +35,13 @@ test("tells each client to close its connection after the answer", async () => {
     socket: {
       data(_socket, data) {
         received += data.toString();
+        if (received.endsWith("\r\n\r\nok")) response.resolve();
       },
     },
   });
   cleanups.push(() => connection.end());
   connection.write(`GET /ok HTTP/1.1\r\nHost: 127.0.0.1:${proxy.port}\r\n\r\n`);
-  const deadline = Date.now() + 2_000;
-  while (!received.endsWith("ok") && Date.now() < deadline) await Bun.sleep(10);
+  await response.promise;
 
   const head = received.split("\r\n\r\n")[0]?.toLowerCase() ?? "";
   expect(head.split("\r\n")).toContain("connection: close");

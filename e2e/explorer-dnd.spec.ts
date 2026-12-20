@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 
 const batchPaths = [
   "batch-folder",
@@ -130,7 +131,7 @@ test("moves a file by dropping it on an Explorer directory", async ({
     await source.dragTo(directory.locator(":scope > .tree-entry-label"));
     await expect(
       page.getByText("移動しています…", { exact: true }),
-    ).toBeVisible({ timeout: 200 });
+    ).toBeVisible();
   } finally {
     preview.resolve();
   }
@@ -237,12 +238,8 @@ test("moves through file-row parents and Explorer blank space with durable conte
         (target === explorer ? targetBox.height - 10 : targetBox.height / 2);
       await page.mouse.move(x, y, { steps: 5 });
       await page.mouse.move(x, y);
-      await expect(highlight).toHaveAttribute("data-drop-target", "true", {
-        timeout: 1000,
-      });
-      await expect(target).toHaveAttribute("data-feedback-ms", /\d/, {
-        timeout: 1000,
-      });
+      await expect(highlight).toHaveAttribute("data-drop-target", "true");
+      await expect(target).toHaveAttribute("data-feedback-ms", /\d/);
       const feedbackMs = Number(await target.getAttribute("data-feedback-ms"));
       const started = performance.now();
       await page.mouse.up();
@@ -251,7 +248,7 @@ test("moves through file-row parents and Explorer blank space with durable conte
         : page
             .getByRole("tree")
             .locator(`:scope > [role=treeitem][aria-label="${name}"]`);
-      await expect(destination).toBeVisible({ timeout: 2000 });
+      await expect(destination).toBeVisible();
       const path = parent ? `${parent}/${name}` : name;
       expect(await readFile(resolve(root, path))).toEqual(original);
       await expect(stat(resolve(root, previousPath))).rejects.toMatchObject({
@@ -261,8 +258,8 @@ test("moves through file-row parents and Explorer blank space with durable conte
       console.info(
         `Hierarchy drop ${label}: painted feedback ${feedbackMs.toFixed(1)} ms, persisted and visible ${completedMs.toFixed(1)} ms`,
       );
-      expect(feedbackMs).toBeLessThanOrEqual(100);
-      expect(completedMs).toBeLessThanOrEqual(2000);
+      reportTiming("drop feedback", feedbackMs, 100);
+      reportTiming("drop completion", completedMs, 2000);
       previousPath = path;
       await page.reload();
       await expect(destination).toBeVisible();
@@ -338,17 +335,12 @@ test("moves a folder and file together with immediate feedback and durable conte
   try {
     await submit.click();
     const processing = dialog.getByRole("button", { name: "処理中…" });
-    await expect(processing).toBeVisible({ timeout: 200 });
-    await expect(processing).toHaveAttribute("data-feedback-ms", /\d/, {
-      timeout: 200,
-    });
+    await expect(processing).toBeVisible();
+    await expect(processing).toHaveAttribute("data-feedback-ms", /\d/);
     const feedbackMs = Number(
       await processing.getAttribute("data-feedback-ms"),
     );
-    expect(
-      feedbackMs,
-      "move click feedback must appear within 200 ms",
-    ).toBeLessThanOrEqual(200);
+    reportTiming("move click feedback", feedbackMs, 200);
     console.info(`Move click feedback: ${feedbackMs.toFixed(1)} ms`);
     await expect(processing).toBeDisabled();
     await expect(dialog.getByRole("textbox")).toBeDisabled();

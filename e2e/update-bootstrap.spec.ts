@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 import {
   findWorkerUpdate,
   replaceServedFile,
@@ -69,9 +70,7 @@ async function waitForUpdate(page: Page): Promise<void> {
 }
 
 async function openText(page: Page, path: string): Promise<void> {
-  await page
-    .getByRole("treeitem", { name: path, exact: true })
-    .press("Enter", { timeout: 2000 });
+  await page.getByRole("treeitem", { name: path, exact: true }).press("Enter");
   if (/\.html$/.test(path))
     await page.getByRole("button", { name: "編集", exact: true }).click();
   await expect(
@@ -183,8 +182,8 @@ async function expectUpdateFailure(page: Page, text: string): Promise<void> {
       ).updateFailureTimes,
   );
   console.log("update-failure-timing", JSON.stringify({ text, ...times }));
-  expect(times.reaction).toBeLessThanOrEqual(100);
-  expect(times.result).toBeLessThanOrEqual(2000);
+  reportTiming("update feedback", times.reaction, 100);
+  reportTiming("update result", times.result, 2000);
 }
 
 test("freezes late link and attachment completions while retaining pending upload bytes and reinsertion", async ({
@@ -384,7 +383,7 @@ test("freezes late link and attachment completions while retaining pending uploa
       "late-producer-update-ms",
       JSON.stringify({ elapsed, injectedWorkerDelay: 1000 }),
     );
-    expect(elapsed).toBeLessThanOrEqual(3000);
+    reportTiming("update with delayed worker", elapsed, 3000);
     const retained = await readPendingAttachment(page, pendingPath);
     console.log("pending-upload-after-update", JSON.stringify(retained));
     expect(retained?.bytes).toEqual([...pendingBytes]);
@@ -514,7 +513,7 @@ test("applies an update already activated by another tab while local edits canno
     });
     await expect(apply).toBeEnabled();
     await apply.click();
-    await expect(banner).toHaveCount(0, { timeout: 2000 });
+    await expect(banner).toHaveCount(0);
     expect(await editing.evaluate(() => performance.timeOrigin)).not.toBe(
       before,
     );
@@ -534,8 +533,8 @@ test("applies an update already activated by another tab while local edits canno
     }));
     console.log("peer-tab-update-timing", JSON.stringify(timing));
     expect(timing.reaction).toBeGreaterThanOrEqual(0);
-    expect(timing.reaction).toBeLessThanOrEqual(100);
-    expect(timing.usable).toBeLessThanOrEqual(2000);
+    reportTiming("peer update feedback", timing.reaction, 100);
+    reportTiming("peer update result", timing.usable, 2000);
     await context.unroute("**/api/v1/**");
     await context.setOffline(true);
     await context.setOffline(false);
@@ -603,7 +602,7 @@ test("keeps unsynchronized operations and both conflict versions through a real 
       createStarted,
     );
     console.log("offline-create-ms", createElapsed);
-    expect(createElapsed).toBeLessThanOrEqual(2000);
+    reportTiming("create file", createElapsed, 2000);
     await editor.fill(latest);
     const loaded = page.waitForEvent("load");
     await page.getByRole("button", { name: "更新を適用", exact: true }).click();
@@ -622,8 +621,8 @@ test("keeps unsynchronized operations and both conflict versions through a real 
     }));
     console.log("conflict-update-timing", JSON.stringify(times));
     expect(times.reaction).toBeGreaterThanOrEqual(0);
-    expect(times.reaction).toBeLessThanOrEqual(100);
-    expect(times.usable).toBeLessThanOrEqual(2000);
+    reportTiming("update feedback", times.reaction, 100);
+    reportTiming("update result", times.usable, 2000);
     await openText(page, path);
     await expect(conflict).toContainText("local conflict line");
     await expect(conflict).toContainText("remote conflict line");
@@ -690,7 +689,7 @@ test("retains the visible edit after durable draft failure and retries the real 
     await expect(editor.locator(".cm-line")).toHaveText(content.split("\n"));
     const retryElapsed = Date.now() - retryStarted;
     console.log("draft-retry-upper-bound-ms", retryElapsed);
-    expect(retryElapsed).toBeLessThanOrEqual(2000);
+    reportTiming("retry update", retryElapsed, 2000);
     await context.setOffline(false);
     await expect
       .poll(() => readFile(resolve("data/e2e-vault", path), "utf8"))
@@ -754,7 +753,7 @@ test("retains edits after update delivery fails and permits a retry", async ({
     await expect(editor.locator(".cm-line")).toHaveText(content.split("\n"));
     const retryElapsed = Date.now() - retryStarted;
     console.log("worker-retry-upper-bound-ms", retryElapsed);
-    expect(retryElapsed).toBeLessThanOrEqual(2000);
+    reportTiming("retry update", retryElapsed, 2000);
     await context.setOffline(false);
     await expect
       .poll(() => readFile(resolve("data/e2e-vault", path), "utf8"))

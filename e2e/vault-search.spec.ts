@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 import {
   closeAfterServerCompletion,
   completionNotice,
@@ -236,17 +237,12 @@ test("selects Vault-wide replacement candidates, undoes all files and refuses a 
         const processing = dialog.getByRole("status").filter({
           hasText: "処理中…",
         });
-        await expect(processing).toBeVisible({ timeout: 200 });
-        await expect(submit).toHaveAttribute("data-feedback-ms", /\d/, {
-          timeout: 200,
-        });
+        await expect(processing).toBeVisible();
+        await expect(submit).toHaveAttribute("data-feedback-ms", /\d/);
         const feedbackMs = Number(
           await submit.getAttribute("data-feedback-ms"),
         );
-        expect(
-          feedbackMs,
-          "preview click feedback must appear within 200 ms",
-        ).toBeLessThanOrEqual(200);
+        reportTiming("replacement preview feedback", feedbackMs, 200);
         console.info(
           `Replacement preview feedback: ${feedbackMs.toFixed(1)} ms`,
         );

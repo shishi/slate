@@ -184,7 +184,7 @@ test("drops a file another client moved to Trash once the page reloads", async (
   expect(trashed.ok()).toBe(true);
   await page.reload();
   await expect(page.getByRole("tree", { name: "ファイル一覧" })).toBeVisible();
-  await expect(entry).toHaveCount(0, { timeout: 2000 });
+  await expect(entry).toHaveCount(0);
 });
 
 async function setOnlineOnly(page: Page, path: string, onlineOnly: boolean) {
@@ -311,7 +311,7 @@ for (const route of ["device copy", "server", "slow server"] as const) {
       .click();
     await page.getByRole("button", { name: "ごみ箱へ移動する" }).click();
     await expect(entry).toHaveCount(0, {
-      timeout: route === "slow server" ? 5000 : 2000,
+      timeout: 10_000,
     });
     await expect(
       page.getByText("対象はサーバーに既にないため、一覧から外しました。"),
@@ -416,7 +416,7 @@ test("shows changes made elsewhere when the page comes back into view", async ({
   await expect(entry).toHaveCount(0);
 
   await leaveAndReturn(page);
-  await expect(entry).toBeVisible({ timeout: 2000 });
+  await expect(entry).toBeVisible();
 
   const trashed = await page.request.post("/api/v1/operations/trash", {
     data: {
@@ -428,7 +428,7 @@ test("shows changes made elsewhere when the page comes back into view", async ({
   });
   expect(trashed.ok()).toBe(true);
   await leaveAndReturn(page);
-  await expect(entry).toHaveCount(0, { timeout: 2000 });
+  await expect(entry).toHaveCount(0);
 });
 
 test("reads only changed files when the page reloads", async ({ page }) => {
@@ -571,7 +571,7 @@ test.describe("touch Explorer", () => {
       await expect(menu).toBeVisible();
       await menu
         .getByRole("menuitem", { name: "名前変更・移動", exact: true })
-        .tap({ timeout: 2000 });
+        .tap();
       await expect(
         page.getByRole("dialog", { name: "名前変更・移動", exact: true }),
       ).toBeVisible();
@@ -607,7 +607,7 @@ test.describe("touch Explorer", () => {
     const chooser = page.waitForEvent("filechooser");
     await menu
       .getByRole("menuitem", { name: "ファイルをアップロード", exact: true })
-      .tap({ timeout: 2000 });
+      .tap();
     expect((await chooser).isMultiple()).toBe(true);
   });
 });

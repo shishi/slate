@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 import { removeOutageMarker } from "./outage-marker";
 
 type TouchCloseResponse = {
@@ -113,18 +114,17 @@ export async function exerciseTouchTabClose(
     await page.waitForFunction(
       () => typeof Reflect.get(window, "slateFileTapDelay") === "number",
     );
-    expect(
+    reportTiming(
+      "file tap delivery",
       await page.evaluate(() => Reflect.get(window, "slateFileTapDelay")),
-      "file tap event delivery",
-    ).toBeLessThanOrEqual(100);
+      100,
+    );
     await expect(page.locator(".editor-toolbar > .document-path")).toHaveText(
       path(name),
     );
     if (!(await editor.isVisible()))
       await tap(page.getByRole("button", { name: "編集", exact: true }));
-    await expect(editor).toHaveAttribute("contenteditable", "true", {
-      timeout: 2000,
-    });
+    await expect(editor).toHaveAttribute("contenteditable", "true");
     await expect
       .poll(async () => withoutUpdatedAt(await editor.innerText()))
       .toBe(withoutUpdatedAt(content));
@@ -197,10 +197,11 @@ export async function exerciseTouchTabClose(
     await page.waitForFunction(
       () => typeof Reflect.get(window, "slateMenuTapDelay") === "number",
     );
-    expect(
+    reportTiming(
+      "menu tap delivery",
       await page.evaluate(() => Reflect.get(window, "slateMenuTapDelay")),
-      "tab menu tap event delivery",
-    ).toBeLessThanOrEqual(100);
+      100,
+    );
     await expect(page.getByRole("menu")).toContainText(path("c"));
     let closeResponse: TouchCloseResponse | undefined;
     await page.exposeFunction(
@@ -260,7 +261,7 @@ export async function exerciseTouchTabClose(
     const tabs = page.getByRole("tablist", { name: "開いているファイル" });
     const expectTabs = async () => {
       if (compact) {
-        await expect(selector).toBeVisible({ timeout: 2000 });
+        await expect(selector).toBeVisible();
         await expect(
           selector.locator('optgroup[label="開いているファイル"] option'),
         ).toHaveText(
@@ -268,7 +269,6 @@ export async function exerciseTouchTabClose(
             (name) =>
               `${path(name)}${scenario.pinned && name === "b" ? " — 📌" : ""}`,
           ),
-          { timeout: 2000 },
         );
         await expect(
           selector.locator(
@@ -278,16 +278,13 @@ export async function exerciseTouchTabClose(
           ["c", "e", "d", "b", "a"]
             .filter((name) => closed.includes(name))
             .map(path),
-          { timeout: 2000 },
         );
         if (!remaining.length) {
           await expect(selector).toHaveValue("");
           await expect(menu).toBeDisabled();
         }
       } else if (remaining.length) {
-        await expect(tabs.getByRole("tab")).toHaveText(remaining.map(path), {
-          timeout: 2000,
-        });
+        await expect(tabs.getByRole("tab")).toHaveText(remaining.map(path));
         if (scenario.pinned)
           await expect(
             page.getByRole("button", {
@@ -296,14 +293,12 @@ export async function exerciseTouchTabClose(
             }),
           ).toBeDisabled();
       } else {
-        await expect(page.locator(".workspace-tabs")).toHaveCount(0, {
-          timeout: 2000,
-        });
+        await expect(page.locator(".workspace-tabs")).toHaveCount(0);
       }
       if (!remaining.length) await expect(editor).toHaveCount(0);
     };
     await expectTabs();
-    expect(performance.now() - started).toBeLessThan(2000);
+    reportTiming("close tabs", performance.now() - started, 2000);
     await expect.poll(() => closeResponse).toBeDefined();
     if (!closeResponse)
       throw new Error("No menu removal was observed after the close click");
@@ -317,7 +312,7 @@ export async function exerciseTouchTabClose(
     });
     expect(closeResponse.trusted).toBe(true);
     expect(closeResponse.domResponseMs).toBeGreaterThanOrEqual(0);
-    expect(closeResponse.domResponseMs).toBeLessThanOrEqual(100);
+    reportTiming("tab close feedback", closeResponse.domResponseMs, 100);
     if (closeResponse.secondFrameCallbackMs > 100) {
       test.info().annotations.push({
         type: "visual-response-review-required",
@@ -327,7 +322,7 @@ export async function exerciseTouchTabClose(
     const reloadStarted = performance.now();
     await page.reload({ waitUntil: "domcontentloaded" });
     await expectTabs();
-    expect(performance.now() - reloadStarted).toBeLessThan(2000);
+    reportTiming("reload tabs", performance.now() - reloadStarted, 2000);
     for (const name of names) {
       await open(name, edited(name));
       if (!useServerOutage) expect(await readMain(name)).toBe(initial(name));

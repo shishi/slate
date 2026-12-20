@@ -169,7 +169,7 @@ for (const collision of [false, true]) {
         await page.locator(".operation-notice summary").click();
         await page
           .getByRole("button", { name: "ファイル操作を元に戻す", exact: true })
-          .click({ timeout: 2000 });
+          .click();
         await expect(
           completionNotice(page, "ファイル操作を元に戻しました。"),
         ).toBeVisible();

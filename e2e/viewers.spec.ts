@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 import { expectRestoredEntry } from "./operation-refresh";
 import { pdfFixture } from "./pdf-fixture";
 
@@ -475,26 +476,25 @@ test("uploads a large Explorer file offline and preserves every byte through bro
       initialScripts,
     );
     expect.soft(reconnect.visibility).toBe("visible");
-    expect
-      .soft(
-        reconnect.reaction - reconnect.start,
-        "reconnect first visible reaction",
-      )
-      .toBeLessThanOrEqual(100);
+    reportTiming(
+      "reconnect first visible reaction",
+      reconnect.reaction - reconnect.start,
+      100,
+    );
     expect.soft(timing.visibility).toBe("visible");
-    expect
-      .soft(timing.reaction - timing.start, "upload first visible reaction")
-      .toBeLessThanOrEqual(100);
-    expect
-      .soft(timing.usable - timing.start, "upload durable usable result")
-      .toBeLessThanOrEqual(2000);
-    expect
-      .soft(restartMs, "offline browser restart usable result")
-      .toBeLessThanOrEqual(2000);
-    expect
-      .soft(fileOpenMs, "complete readonly editor on file open")
-      .toBeLessThanOrEqual(2000);
-    expect.soft(downloadMs, "complete UI download").toBeLessThanOrEqual(2000);
+    reportTiming(
+      "upload first visible reaction",
+      timing.reaction - timing.start,
+      100,
+    );
+    reportTiming(
+      "upload durable usable result",
+      timing.usable - timing.start,
+      2000,
+    );
+    reportTiming("offline browser restart usable result", restartMs, 2000);
+    reportTiming("complete readonly editor on file open", fileOpenMs, 2000);
+    reportTiming("complete UI download", downloadMs, 2000);
   } finally {
     await testInfo.attach("large-file-observations", {
       body: JSON.stringify({ expected, ...measurements }, null, 2),

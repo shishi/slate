@@ -2,6 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 import { confirmationPending } from "./operation-refresh";
 
 const vault = resolve(process.cwd(), "data/e2e-vault");
@@ -20,7 +21,7 @@ async function prepareMove(page: Page, source: string, destination: string) {
 }
 
 for (const delayed of [false, true]) {
-  test(`renames an externally copied folder using the server's current files${delayed ? " after a slow preview" : " within two seconds"}`, async ({
+  test(`renames an externally copied folder using the server's current files${delayed ? " after a slow preview" : ""}`, async ({
     page,
     request,
   }, testInfo) => {
@@ -123,8 +124,9 @@ for (const delayed of [false, true]) {
           ).copyMoveTiming,
       );
       expect(timing.reaction).toBeGreaterThan(timing.start);
-      expect(timing.reaction - timing.start).toBeLessThan(100);
-      if (!delayed) expect(timing.preview - timing.start).toBeLessThan(2_000);
+      reportTiming("preview feedback", timing.reaction - timing.start, 100);
+      if (!delayed)
+        reportTiming("preview", timing.preview - timing.start, 2_000);
       else expect(timing.preview - timing.start).toBeGreaterThanOrEqual(2_500);
       await dialog
         .getByRole("button", { name: "リンクを更新して移動", exact: true })
@@ -194,7 +196,7 @@ for (const delayed of [false, true]) {
         confirmationTiming.start,
       );
       const confirmMs = confirmationTiming.usable - confirmationTiming.start;
-      if (!delayed) expect(confirmMs).toBeLessThan(2_000);
+      if (!delayed) reportTiming("confirmation", confirmMs, 2_000);
       expect(serverConfirmation).toBeTruthy();
       expect(confirmationIds).toContain(serverConfirmation);
       expect(

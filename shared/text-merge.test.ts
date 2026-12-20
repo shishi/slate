@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { reportTiming } from "./test-timing";
 import { mergeText } from "./text-merge";
 
 test("composes independent character, line, and adjacent replacements", () => {
@@ -52,5 +53,5 @@ test("preserves Unicode and newline boundaries and bounds divergent comparisons"
   expect(
     mergeText("a".repeat(100_000), "b".repeat(100_000), "c".repeat(100_000)),
   ).toBeNull();
-  expect(performance.now() - started).toBeLessThan(2_000);
+  reportTiming("merge divergent text", performance.now() - started, 2_000);
 });

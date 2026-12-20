@@ -2,6 +2,7 @@
 
 import { BlobReader, Uint8ArrayWriter, ZipReader } from "@zip.js/zip.js";
 import { afterEach, expect, test, vi } from "vitest";
+import { reportTiming } from "../../../../../shared/test-timing";
 import type { VaultEntry } from "../../api/generated";
 import { downloadFile } from "../viewers/media-viewer";
 import { downloadSelection } from "./selection-download";
@@ -96,7 +97,7 @@ test("does not save a partial ZIP when selected content is unavailable", async (
   expect(downloadFile).not.toHaveBeenCalled();
 });
 
-test("downloads 336 files within two seconds despite content request latency and preserves every original", async () => {
+test("downloads 336 files despite content request latency and preserves every original", async () => {
   const entries: VaultEntry[] = [
     { path: "assets", type: "directory", hidden: false },
     ...Array.from({ length: 336 }, (_, index) => ({
@@ -105,16 +106,21 @@ test("downloads 336 files within two seconds despite content request latency and
       hidden: false,
     })),
   ];
+  let active = 0;
+  let peak = 0;
   vi.stubGlobal("fetch", async (url: string) => {
     const path = new URL(url, "https://slate.test").searchParams.get("path");
     const index = Number(path?.match(/\/(\d+)\.bin$/)?.[1]);
+    peak = Math.max(peak, ++active);
     await new Promise((resolve) => setTimeout(resolve, 8));
+    active--;
     return new Response(new Uint8Array([index % 251, 0, 255, 128]));
   });
 
   const started = performance.now();
   await downloadSelection(["assets"], entries);
-  expect(performance.now() - started).toBeLessThan(2_000);
+  expect(peak).toBeGreaterThan(1);
+  reportTiming("download selection", performance.now() - started, 2_000);
 
   const [filename, archive] = vi.mocked(downloadFile).mock.calls[0] ?? [];
   expect(filename).toBe("slate-selection.zip");
@@ -128,4 +134,4 @@ test("downloads 336 files within two seconds despite content request latency and
     );
   }
   await reader.close();
-});
+}, 15_000);

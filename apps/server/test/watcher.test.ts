@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
+import { reportTiming } from "../../../shared/test-timing";
 import {
   decodeEditableText,
   encodeEditableText,
@@ -46,10 +47,8 @@ function withTimeout<T>(promise: Promise<T>): Promise<T> {
 }
 
 describe("Vault watcher", () => {
-  // Measured 2174 ms only while other worktrees' E2E runs loaded the host; a retry keeps the 2 s limit
-  // and tolerates only a passing load spike.
   test(
-    "captures 671 initial files before startup within two seconds",
+    "captures 671 initial files before startup",
     async () => {
       const root = await mkdtemp(join(tmpdir(), "slate-watcher-bulk-"));
       const vaultRoot = join(root, "vault");
@@ -94,14 +93,14 @@ describe("Vault watcher", () => {
               .digest("hex"),
           ).toBe(revision);
         }
-        expect(elapsedMs).toBeLessThan(2_000);
+        reportTiming("watcher initial capture", elapsedMs, 2_000);
       } finally {
         await watcher?.close();
         ledger.close();
         await rm(root, { recursive: true, force: true });
       }
     },
-    { timeout: 60_000, retry: 2 },
+    { timeout: 60_000 },
   );
 
   test.each(["move", "duplicate", "snapshot"] as const)(

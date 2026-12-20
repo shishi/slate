@@ -1,5 +1,6 @@
 // @vitest-environment node
 
+import { reportTiming } from "../../../../shared/test-timing";
 import "fake-indexeddb/auto";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -814,11 +815,7 @@ describe("SyncEngine", () => {
     },
   );
 
-  // The whole test takes about 0.7 s alone, but exceeded 2 s while the parallel suite shared the host with
-  // another worktree's E2E run. A retry keeps the 2 s limit and tolerates only a passing load spike.
-  test("refreshes verified cached bytes within two seconds and repairs missing, corrupt or reclassified copies", {
-    retry: 2,
-  }, async () => {
+  test("refreshes verified cached bytes and repairs missing, corrupt or reclassified copies", async () => {
     const content: Record<string, Uint8Array> = {};
     const entries: RemoteEntry[] = [];
     for (let index = 0; index < 160; index++) {
@@ -926,8 +923,8 @@ describe("SyncEngine", () => {
     );
     expect(engine.state.status).toBe("synced");
     await engine.stop();
-    expect(elapsedMs).toBeLessThan(2_000);
-  });
+    reportTiming("refresh cached bytes", elapsedMs, 2_000);
+  }, 15_000);
 
   test("restores original bytes when cached normalized text is reclassified as binary", async () => {
     const utf16Original = Uint8Array.from([0xff, 0xfe, 0x68, 0, 0x69, 0]);

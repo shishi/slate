@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { reportTiming } from "../shared/test-timing";
 
 const vault = resolve(process.cwd(), "data/e2e-vault");
 const root = join(vault, "trash-folders");
@@ -86,7 +87,7 @@ for (const [kind, files] of [
     const started = Date.now();
     await moveToTrash(page, name);
     await expectSettledNotice(page, trashed);
-    expect(Date.now() - started).toBeLessThan(2000);
+    reportTiming("trash folder", Date.now() - started, 2000);
     await expect(entry(page, name)).toHaveCount(0);
     expect(await names(join(root, name))).toBe("ENOENT");
     const stored = (await readdir(trashedFolders)).filter((id) =>

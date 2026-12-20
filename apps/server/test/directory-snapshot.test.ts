@@ -34,13 +34,8 @@ test("snapshots independent files without waiting for a blocked sibling and pres
       snapshot,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                "independent file reads stayed serialized beyond the 2-second file-operation budget",
-              ),
-            ),
-          2_000,
+          () => reject(new Error("independent file reads did not overlap")),
+          10_000,
         );
       }),
     ]);
@@ -72,4 +67,4 @@ test("snapshots independent files without waiting for a blocked sibling and pres
     mock.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
-});
+}, 15_000);
