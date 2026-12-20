@@ -231,6 +231,7 @@ export type BrowserApi = {
     path: string,
     priority?: RequestPriority,
     signal?: AbortSignal,
+    onlineOnly?: boolean,
   ) => Promise<
     VaultFileResponse & {
       queuedOperationId?: string;

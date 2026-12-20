@@ -2598,7 +2598,7 @@ class CoherentReadRetryLimitError extends Error {
 async function fetchAndCacheCoherently<T>(
   database: SlateDatabase,
   mutationGate: BrowserMutationGate,
-  fetchRemote: () => Promise<T>,
+  fetchRemote: (onlineOnly: boolean) => Promise<T>,
   commitCache: (value: T) => Promise<void>,
   filePath?: string,
 ): Promise<T> {
@@ -2608,16 +2608,19 @@ async function fetchAndCacheCoherently<T>(
     refetches += 1
   ) {
     const before = await mutationEpoch(database);
-    const revision =
+    const replica =
       filePath === undefined
         ? undefined
-        : (await database.get("replica", filePath))?.revision;
-    const value = await fetchRemote();
+        : await database.get("replica", filePath);
+    const value = await fetchRemote(
+      replica?.onlineOnly === true && replica.kind !== "metadata",
+    );
     const committed = await mutationGate.runExclusive(async () => {
       if (
         (await mutationEpoch(database)) !== before ||
         (filePath !== undefined &&
-          (await database.get("replica", filePath))?.revision !== revision)
+          (await database.get("replica", filePath))?.revision !==
+            replica?.revision)
       )
         return false;
       await commitCache(value);
@@ -4529,13 +4532,14 @@ export function createOfflineApi(
           const file = await fetchAndCacheCoherently(
             database,
             mutationGate,
-            () =>
+            (onlineOnly) =>
               cached
                 ? remote.readFile(path, "low")
                 : remote.readFile(
                     path,
                     openSignal ? "high" : undefined,
                     openSignal,
+                    onlineOnly,
                   ),
             async (file) => {
               latest = await readDurableEditingFile(path);
@@ -4645,7 +4649,7 @@ export function createOfflineApi(
         const file = await fetchAndCacheCoherently(
           database,
           mutationGate,
-          () => remote.readFile(path, priority, signal),
+          (onlineOnly) => remote.readFile(path, priority, signal, onlineOnly),
           async (file) => {
             latest = await readDurableEditingFile(path, false);
             if (!latest) await cacheFile(database, vault, path, file);

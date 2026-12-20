@@ -179,6 +179,7 @@ describe("browserApi", () => {
     ["reference index", () => browserApi.getReferenceIndex()],
     ["search", () => browserApi.search?.("note")],
     ["revisions", () => browserApi.listRevisions?.("note.md")],
+    ["revision body", () => browserApi.readRevision?.("note.md", "rev")],
     ["trash", () => browserApi.listTrash()],
     ["trash tree", () => browserApi.listTrashTree?.()],
     ["repair candidates", () => browserApi.findLinkRepairs?.()],
@@ -198,13 +199,20 @@ describe("browserApi", () => {
           );
         }),
     );
-    const timedOut = expect(read()).rejects.toMatchObject({
-      name: "RequestTimeoutError",
-    });
-    await vi.advanceTimersByTimeAsync(
-      name === "search" || name === "selected file" ? 31_000 : 2_000,
+    const timedOut = vi.fn();
+    void read()?.catch(timedOut);
+    const deadline =
+      name === "search" || name === "revision body"
+        ? 30_000
+        : name === "selected file"
+          ? 2_000
+          : 1_500;
+    await vi.advanceTimersByTimeAsync(deadline - 1);
+    expect(timedOut).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(timedOut).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "RequestTimeoutError" }),
     );
-    await timedOut;
   });
 
   test("uploads attachment bytes as an octet-stream with audit query fields", async () => {

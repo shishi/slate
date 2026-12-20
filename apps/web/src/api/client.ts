@@ -71,7 +71,24 @@ export class RequestTimeoutError extends NetworkError {
 
 const movePreviewTimeoutMs = 30_000;
 const vaultSearchTimeoutMs = 30_000;
-const documentReadTimeoutMs = 30_000;
+const revisionReadTimeoutMs = 30_000;
+const onlineOnlyFileTimeoutMs = 30_000;
+const selectedFileTimeoutMs = 2_000;
+const selectionDeadlines = new WeakMap<AbortSignal, number>();
+
+function selectedFileTimeout(signal?: AbortSignal, onlineOnly?: boolean) {
+  const timeout = onlineOnly ? onlineOnlyFileTimeoutMs : selectedFileTimeoutMs;
+  if (!signal) return timeout;
+  signal.throwIfAborted();
+  const now = performance.now();
+  const deadline = selectionDeadlines.get(signal);
+  if (deadline === undefined) {
+    selectionDeadlines.set(signal, now + timeout);
+    return timeout;
+  }
+  if (deadline <= now) throw new RequestTimeoutError();
+  return deadline - now;
+}
 
 export class PendingMutationError extends NetworkError {
   constructor(readonly operationId: string) {
@@ -302,7 +319,7 @@ export const browserApi: BrowserApi = {
           FOREGROUND_REQUEST_TIMEOUT_MS,
           signal,
         ),
-  readFile: async (path, priority, signal) =>
+  readFile: async (path, priority, signal, onlineOnly) =>
     priority === "low"
       ? unwrap(
           await getApiV1Files(
@@ -323,7 +340,7 @@ export const browserApi: BrowserApi = {
               200,
             ),
           priority === "high"
-            ? documentReadTimeoutMs
+            ? selectedFileTimeout(signal, onlineOnly)
             : FOREGROUND_REQUEST_TIMEOUT_MS,
           signal,
         ),
@@ -342,7 +359,7 @@ export const browserApi: BrowserApi = {
           ),
           200,
         ),
-      documentReadTimeoutMs,
+      revisionReadTimeoutMs,
     ),
   restoreRevision: async (request, signal) =>
     unwrap(

@@ -21,6 +21,8 @@ When you rename, move, or trash a folder, the items with these names inside it g
 
 The device remembers the sort order of the list, whether hidden files are shown, and which folders are expanded. Sorting by modification time puts newer files first. Items without a time come at the end in name order. Sorting by type puts files without an extension first.
 
+During the initial sync, you can select a file as soon as it appears in the list. Slate prioritizes fetching its content and waits up to two seconds, including retries. If the content does not arrive in time, open it again after sync finishes. For files already marked as online-only, Slate waits up to 30 seconds because there is no local copy to open. In either case, selecting another file cancels the earlier request.
+
 On a touch screen, press and hold an item, a tab, or the empty space at the end of the list for about 550 ms to open a menu. You can lift your finger before you choose. During the long press, Slate suppresses the browser's text selection, callout, and dragging. The menu you open from the empty space at the end acts on the vault root.
 To select multiple items, use modifier keys or the touch selection mode. If you select both a parent and items under it, bulk operations remove the overlap. When you drop items to move or upload them, the drop position decides where they go.
 

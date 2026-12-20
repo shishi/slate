@@ -2395,6 +2395,8 @@ describe("createOfflineApi", () => {
       const vault = new MemoryVault();
       const backgroundStarted = deferred<void>();
       const releaseBackground = deferred<void>();
+      const selectedStarted = deferred<void>();
+      const releaseSelected = deferred<void>();
       const response = {
         kind: "text",
         content: "First download",
@@ -2414,17 +2416,13 @@ describe("createOfflineApi", () => {
           backgroundStarted.resolve();
           await releaseBackground.promise;
         } else {
-          await new Promise<void>((resolve, reject) => {
-            const timeout = setTimeout(resolve, 1_750);
-            init?.signal?.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(timeout);
-                reject(init.signal?.reason);
-              },
-              { once: true },
-            );
-          });
+          selectedStarted.resolve();
+          init?.signal?.addEventListener(
+            "abort",
+            () => releaseSelected.reject(init.signal?.reason),
+            { once: true },
+          );
+          await releaseSelected.promise;
         }
         return Response.json(response);
       });
@@ -2442,11 +2440,17 @@ describe("createOfflineApi", () => {
       const listing = transport.listEntries();
       try {
         await backgroundStarted.promise;
+        vi.useFakeTimers({
+          toFake: ["setTimeout", "clearTimeout", "performance"],
+        });
         const { signal } = new AbortController();
         const opened =
           mode === "editing"
             ? api.readEditingFile?.(path, true, signal)
             : api.readCachedFile?.(path, "high", signal);
+        await selectedStarted.promise;
+        await vi.advanceTimersByTimeAsync(1_750);
+        releaseSelected.resolve();
         await expect(opened).resolves.toMatchObject({
           content: "First download",
           revision: "server-revision",
@@ -2455,8 +2459,103 @@ describe("createOfflineApi", () => {
           "First download",
         );
       } finally {
+        vi.useRealTimers();
         releaseBackground.resolve();
         await listing;
+      }
+    },
+  );
+
+  test.each([
+    ["editing", "first.md", 2_000],
+    ["read-only", "first.md", 2_000],
+    ["editing", "video.mp4", 30_000],
+    ["read-only", "video.mp4", 30_000],
+  ] as const)(
+    "shares the selected %s deadline for %s across stale responses",
+    async (mode, path, deadline) => {
+      database = await openSlateDatabase(databaseName);
+      const vault = new MemoryVault();
+      const transport = new BrowserSyncTransport(browserApi);
+      const engine = new SyncEngine({ database, vault, transport });
+      const api = createOfflineApi(
+        browserApi,
+        database,
+        vault,
+        engine,
+        new DraftQueue({ database }),
+      );
+      const onlineOnly = path === "video.mp4";
+      const file = onlineOnly
+        ? {
+            kind: "binary" as const,
+            revision: "rev-1",
+            size: 314_572_800,
+            mediaType: "video/mp4",
+          }
+        : {
+            kind: "text" as const,
+            revision: "rev-1",
+            size: 3,
+            content: "old",
+            encoding: "utf-8",
+            bom: false,
+            newline: "lf",
+          };
+      await database.put("replica", {
+        path,
+        kind: onlineOnly ? "binary" : "metadata",
+        revision: onlineOnly ? file.revision : "metadata",
+        size: file.size,
+        synced: true,
+        lastAccessed: 1,
+        onlineOnly: true,
+        entryType: "file",
+        ...(onlineOnly ? { cacheExclusion: "quota" as const } : {}),
+      });
+      const first = deferred<Response>();
+      const started = deferred<void>();
+      const retried = deferred<AbortSignal>();
+      let requests = 0;
+      vi.stubGlobal("fetch", (_input: string, init: RequestInit) => {
+        if (++requests === 1) {
+          started.resolve();
+          return first.promise;
+        }
+        const signal = init.signal;
+        if (!signal) throw new Error("missing selection signal");
+        retried.resolve(signal);
+        return new Promise<Response>((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason)),
+        );
+      });
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "performance"],
+      });
+      try {
+        const { signal } = new AbortController();
+        const opened =
+          mode === "editing"
+            ? api.readEditingFile?.(path, true, signal)
+            : api.readCachedFile?.(path, "high", signal);
+        await started.promise;
+        await database.put("settings", { key: "mutationEpoch", value: 1 });
+        await vi.advanceTimersByTimeAsync(1_750);
+        first.resolve(Response.json(file));
+        const retry = await retried.promise;
+        const unavailable = expect(opened).rejects.toThrow(
+          "offline_file_unavailable",
+        );
+        await vi.advanceTimersByTimeAsync(deadline - 1_750 - 1);
+        const abortedEarly = retry.aborted;
+        await vi.advanceTimersByTimeAsync(1);
+        await unavailable;
+        expect(abortedEarly).toBe(false);
+        expect(retry.aborted).toBe(true);
+        expect(requests).toBe(2);
+        expect(await vault.read(path)).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
       }
     },
   );
