@@ -62,9 +62,13 @@ Mount the share in the server OS and set `SLATE_VAULT_ROOT` to a folder in it. P
 - Moves that do not overwrite
 - Syncing files and directories to storage
 
+Choose a vault path that disappears when you unmount the share. If a local directory remains at the same path, Slate cannot distinguish it from the vault.
+
+If the file system refuses a write and Slate can confirm that nothing changed, you can still open other files. If the vault disappears before Slate can verify the result, the operation stays pending. Reconnect the share before restarting Main. If recovery cannot finish because access is denied, restore write access and restart Main. Keep the temporary files in place.
+
 On storage that cannot exchange files atomically, Slate moves the old revision aside within the same folder and then puts the new one in place. Slate controls the order of saves and reads so that text, lists, search, and scans never read an intermediate state. Reads run in parallel with one another. If a save is unfinished, Slate returns HTTP 503 instead of making the file appear to be missing.
 
-External apps may temporarily be unable to see the original path. If an external app creates a file with the same name during that time, Slate keeps both versions and reports a conflict. After a lost connection or a shutdown, reconnect the NAS and start Main to recover from the ledger. Keep `.slate-tmp-*` files, because recovery uses them.
+External apps may temporarily be unable to see the original path. If an external app creates a file with the same name during that time, Slate keeps both versions and reports a conflict. Keep `.slate-tmp-*` files, because recovery uses them.
 
 ## Start a built server
 

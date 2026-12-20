@@ -156,6 +156,9 @@ async function fileRevision(path: string): Promise<string> {
   }
 }
 
+const refusedMove =
+  /(?:Permission denied|Operation not permitted|Read-only file system|No space left on device|Disk quota exceeded|File too large)\s*$/;
+
 async function exchangePaths(left: string, right: string): Promise<void> {
   const childPath = (path: string) =>
     path.replace("/proc/self/", `/proc/${process.pid}/`);
@@ -181,9 +184,23 @@ async function exchangePaths(left: string, right: string): Promise<void> {
     ) {
       throw errno("ENOTSUP", "atomic_exchange_unsupported");
     }
+    if (
+      !(await optionalEntryStatus(right)) ||
+      !(await optionalEntryStatus(left))
+    )
+      throw new AtomicPathChangedError();
+    if (refusedMove.test(stderr)) throw new RenameRefusedError(stderr.trim());
     throw errno("EIO", stderr.trim() || "atomic_exchange_failed");
   }
 }
+
+export function isWriteRefused(error: unknown): boolean {
+  return ["EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT", "EFBIG"].includes(
+    (error as NodeJS.ErrnoException)?.code ?? "",
+  );
+}
+
+export class RenameRefusedError extends Error {}
 
 async function moveNoReplace(
   source: string,
@@ -193,7 +210,7 @@ async function moveNoReplace(
     path.replace("/proc/self/", `/proc/${process.pid}/`);
   const child = Bun.spawn(
     ["mv", "-nT", "--no-copy", "--", childPath(source), childPath(destination)],
-    { stdout: "ignore", stderr: "pipe" },
+    { stdout: "ignore", stderr: "pipe", env: { ...process.env, LC_ALL: "C" } },
   );
   const exitCode = await child.exited;
   const stderr = await new Response(child.stderr).text();
@@ -202,6 +219,10 @@ async function moveNoReplace(
     optionalEntryStatus(destination),
   ]);
   if (remaining && moved) throw errno("EEXIST", "destination_exists");
+  if (!remaining && !moved) throw new AtomicPathChangedError();
+  if (remaining && !moved && exitCode !== 0 && refusedMove.test(stderr)) {
+    throw new RenameRefusedError(stderr.trim());
+  }
   if (remaining || !moved || exitCode !== 0) {
     throw errno("EIO", stderr.trim() || "no_replace_move_failed");
   }
@@ -541,6 +562,46 @@ export async function renameNoReplaceAndSync(
     await sourceParent.handle?.close().catch(() => {});
     await destinationParent.handle?.close().catch(() => {});
   }
+}
+
+export async function removeStagedEntry(
+  tombstone: string,
+  source: string,
+  identity: DirectoryIdentity,
+  directory: boolean,
+  expectedRevision: string,
+): Promise<void> {
+  try {
+    await rm(tombstone, { recursive: directory });
+  } catch (error) {
+    if (!isWriteRefused(error)) throw error;
+    // Recursive removal may have deleted siblings before hitting a read-only folder.
+    const treeRevision = async (path: string) =>
+      (await trashDirectoryRevision(path, true)).revision;
+    try {
+      const status = await lstat(tombstone);
+      if (status.dev !== identity.dev || status.ino !== identity.ino)
+        throw error;
+      const remaining = status.isDirectory()
+        ? await treeRevision(tombstone)
+        : status.isSymbolicLink()
+          ? (await readSymlinkEntry(tombstone)).revision
+          : status.isFile()
+            ? await fileRevision(tombstone)
+            : undefined;
+      if (remaining !== expectedRevision) throw error;
+      await renameNoReplaceAndSync(tombstone, source, {
+        expectedSource: identity,
+        expectedRevision: directory ? undefined : expectedRevision,
+        expectedTreeRevision: directory ? expectedRevision : undefined,
+        treeRevision,
+      });
+    } catch {
+      throw error;
+    }
+    throw new AtomicPathChangedError();
+  }
+  await syncDirectory(dirname(tombstone));
 }
 
 export async function writeAtomicFile(

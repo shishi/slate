@@ -1,6 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { chmodSync, renameSync, unlinkSync } from "node:fs";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -8117,3 +8119,535 @@ test.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+describe("failed Vault operations", () => {
+  const input = { ...audit, operationId: "denied" };
+  const paths = {
+    ...input,
+    sourcePath: "other.txt",
+    destinationPath: "locked/other.txt",
+  };
+  const refused = {
+    save: (c: ChangeCoordinator) =>
+      c.saveText({
+        ...input,
+        path: "locked/note.txt",
+        baseRevision: revision("original"),
+        content: "changed",
+      }),
+    create: (c: ChangeCoordinator) =>
+      c.createDirectory({ ...input, path: "locked/new" }),
+    move: (c: ChangeCoordinator) => c.moveEntry(paths),
+    duplicate: (c: ChangeCoordinator) => c.duplicateEntry(paths),
+  };
+  for (const [kind, run] of Object.entries(refused))
+    test.skipIf(process.getuid?.() === 0)(
+      `other files stay accessible after a refused ${kind}`,
+      async () => {
+        await withCoordinator(
+          async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+            const locked = join(vaultRoot, "locked");
+            await mkdir(locked);
+            await writeFile(join(locked, "note.txt"), "original");
+            await writeFile(join(vaultRoot, "other.txt"), "other");
+            await chmod(locked, 0o500);
+            try {
+              await expect(run(coordinator)).rejects.toThrow();
+              const app = createApp(
+                {
+                  vaultRoot,
+                  stateRoot,
+                  port: 8787,
+                  host: "127.0.0.1",
+                  allowedOrigin: "http://localhost",
+                  version: "test",
+                },
+                { coordinator, ledger },
+              );
+              const response = await app.request(
+                "/api/v1/files?path=other.txt",
+              );
+              expect(response.status).toBe(200);
+              expect(await response.json()).toMatchObject({ content: "other" });
+              expect(ledger.getOperation(input.operationId)?.state).toBe(
+                "rolled_back",
+              );
+              expect(await readdir(locked)).toEqual(["note.txt"]);
+              expect(await readFile(join(locked, "note.txt"), "utf8")).toBe(
+                "original",
+              );
+              await recoverPendingChanges(coordinator);
+            } finally {
+              await chmod(locked, 0o700);
+            }
+          },
+        );
+      },
+    );
+
+  test("an overlong directory name cannot block reads or startup", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const path = "a".repeat(256);
+      await expect(
+        coordinator.createDirectory({ ...input, path }),
+      ).rejects.toThrow();
+      expect(ledger.listPending()).toEqual([]);
+      ledger.recordPending({
+        ...audit,
+        operationId: "legacy",
+        kind: "create_directory",
+        destinationPath: path,
+        observedAt: now.toISOString(),
+      });
+      await recoverPendingChanges(coordinator);
+      expect(await coordinator.readVault(() => readdir(vaultRoot))).toEqual([]);
+    });
+  });
+
+  test("an upload rejected for lack of space leaves the Vault readable", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        await expect(
+          coordinator.uploadFile({
+            ...input,
+            path: "image.bin",
+            content: new Uint8Array([42]),
+          }),
+        ).rejects.toMatchObject({ code: "ENOSPC" });
+        expect(ledger.getOperation(input.operationId)?.state).toBe(
+          "rolled_back",
+        );
+        expect(await coordinator.readVault(() => readdir(vaultRoot))).toEqual(
+          [],
+        );
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+        },
+      },
+    );
+  });
+
+  test("a new folder deleted before verification is a conflict", async () => {
+    let folder = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        folder = join(vaultRoot, "new");
+        await expect(
+          coordinator.createDirectory({ ...input, path: "new" }),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+        expect(ledger.getOperation(input.operationId)?.state).toBe("conflict");
+      },
+      { createDirectoryCommitBarrier: () => rm(folder, { recursive: true }) },
+    );
+  });
+
+  test.each(["save", "move"])(
+    "an outside deletion just before %s leaves other notes readable",
+    async (action) => {
+      let source = "";
+      const removeSource = () => rm(source);
+      await withCoordinator(
+        async ({ coordinator, ledger, vaultRoot }) => {
+          source = join(vaultRoot, "source.txt");
+          const other = join(vaultRoot, "other.txt");
+          await writeFile(source, "original");
+          await writeFile(other, "untouched");
+          const operation =
+            action === "save"
+              ? coordinator.saveText({
+                  ...input,
+                  path: "source.txt",
+                  baseRevision: revision("original"),
+                  content: "edited",
+                })
+              : coordinator.moveEntry({
+                  ...input,
+                  sourcePath: "source.txt",
+                  destinationPath: "moved.txt",
+                });
+          await expect(operation).rejects.toMatchObject({
+            code: "revision_conflict",
+          });
+          expect(ledger.getOperation(input.operationId)?.state).toBe(
+            "conflict",
+          );
+          expect(
+            await coordinator.readVault(() => readFile(other, "utf8")),
+          ).toBe("untouched");
+        },
+        {
+          writeFileTempSyncedBarrier: removeSource,
+          moveSourceCommitBarrier: removeSource,
+        },
+      );
+    },
+  );
+
+  test.each([
+    ["save", "empty"],
+    ["create", "empty"],
+    ["save", "replace"],
+    ["create", "replace"],
+  ])(
+    "keeps the Vault readable after a concurrent %s and folder change (%s)",
+    async (action, change) => {
+      let folder = "";
+      await withCoordinator(
+        async ({ coordinator, ledger, vaultRoot }) => {
+          folder = join(vaultRoot, "notes");
+          await mkdir(folder);
+          const file = { ...input, path: "notes/a.html", content: "new" };
+          if (action === "save") await writeFile(join(folder, "a.html"), "old");
+          const operation =
+            action === "save"
+              ? coordinator.saveText({ ...file, baseRevision: revision("old") })
+              : coordinator.createFile(file);
+          await expect(operation).rejects.toMatchObject({
+            code: "revision_conflict",
+          });
+          expect(ledger.getOperation(input.operationId)?.state).toBe(
+            "conflict",
+          );
+          expect(
+            await coordinator.readVault(() => readdir(vaultRoot)),
+          ).toContain("notes");
+        },
+        {
+          writeFileTempSyncedBarrier: async () => {
+            if (change === "replace") {
+              await rename(folder, folder + "-moved");
+              await writeFile(folder, "external");
+              return;
+            }
+            for (const item of await readdir(folder))
+              await rm(join(folder, item));
+          },
+        },
+      );
+    },
+  );
+
+  test.each(["mkdir", "duplicate"])(
+    "losing a directory before %s leaves the Vault readable",
+    async (action) => {
+      await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+        const folder = join(vaultRoot, "notes");
+        await mkdir(folder);
+        const record = ledger.recordPending.bind(ledger);
+        ledger.recordPending = (pending) => {
+          const result = record(pending);
+          renameSync(folder, join(vaultRoot, "moved"));
+          return result;
+        };
+        const operation =
+          action === "mkdir"
+            ? coordinator.createDirectory({ ...input, path: "notes/new" })
+            : coordinator.duplicateEntry({
+                ...input,
+                sourcePath: "notes",
+                destinationPath: "copy",
+              });
+        await expect(operation).rejects.toMatchObject({
+          code: "revision_conflict",
+        });
+        expect(ledger.getOperation(input.operationId)?.state).toBe("conflict");
+        expect(await coordinator.readVault(() => readdir(vaultRoot))).toEqual([
+          "moved",
+        ]);
+      });
+    },
+  );
+
+  test("recovers a published file when its temporary name disappears during cleanup", async () => {
+    let root = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot }) => {
+        root = vaultRoot;
+        const file = { ...input, path: "note.html", content: "published" };
+        await expect(coordinator.createFile(file)).rejects.toThrow();
+        expect(ledger.getOperation(input.operationId)?.state).toBe("pending");
+        await recoverPendingChanges(coordinator);
+        expect((await coordinator.createFile(file)).replayed).toBe(true);
+        expect(await readFile(join(root, file.path), "utf8")).toBe(
+          file.content,
+        );
+      },
+      {
+        writeFileTempSyncedBarrier: async () => {
+          const [name] = await readdir(root);
+          if (!name) throw new Error("missing temporary file");
+          const temp = join(root, name);
+          await rename(temp, join(root, "note.html"));
+          await rm(temp);
+        },
+      },
+    );
+  });
+
+  test("reports an outside deletion before recording a move as a conflict", async () => {
+    await withCoordinator(async ({ coordinator, ledger, vaultRoot }) => {
+      const publish = coordinator.completePublishedEntry.bind(coordinator);
+      coordinator.completePublishedEntry = async (...args) => {
+        await rm(join(vaultRoot, "moved.txt"));
+        return publish(...args);
+      };
+      await writeFile(join(vaultRoot, "note.txt"), "original");
+      await expect(
+        coordinator.moveEntry({
+          ...audit,
+          operationId: "deleted",
+          sourcePath: "note.txt",
+          destinationPath: "moved.txt",
+        }),
+      ).rejects.toMatchObject({ code: "revision_conflict" });
+      expect(ledger.getOperation("deleted")?.state).toBe("conflict");
+      expect(await coordinator.readVault(() => readdir(vaultRoot))).toEqual([]);
+    });
+  });
+
+  test("rechecks a disconnected Vault before recovering the pending operation", async () => {
+    let root = "";
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        root = vaultRoot;
+        await expect(
+          coordinator.createDirectory({
+            ...audit,
+            operationId: "folder",
+            path: "folder",
+          }),
+        ).rejects.toThrow();
+        const restarted = new ChangeCoordinator({
+          vaultRoot,
+          stateRoot,
+          ledger,
+        });
+        await expect(recoverPendingChanges(restarted)).rejects.toThrow(
+          "vault_unavailable",
+        );
+        expect(ledger.getOperation("folder")?.state).toBe("pending");
+        await rename(`${root}-offline`, root);
+        expect((await recoverPendingChanges(restarted)).finalized).toEqual([
+          "folder",
+        ]);
+        expect(await readdir(vaultRoot)).toEqual(["folder"]);
+      },
+      { createDirectoryCommitBarrier: () => rename(root, `${root}-offline`) },
+    );
+  });
+
+  test("a disconnected batch trash copy never becomes a completed child", async () => {
+    await withCoordinator(
+      async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+        await writeFile(join(vaultRoot, "first.txt"), "first");
+        await writeFile(join(vaultRoot, "second.txt"), "second");
+        const child = "batch:trash:1";
+        const update = ledger.updatePendingPayload.bind(ledger);
+        const spy = spyOn(ledger, "updatePendingPayload").mockImplementation(
+          (id, payload) => {
+            update(id, payload);
+            if (id === child && payload.trashPhase === "copy_in_progress") {
+              renameSync(vaultRoot, `${vaultRoot}-offline`);
+              throw Object.assign(new Error("disconnected"), { code: "EIO" });
+            }
+          },
+        );
+        try {
+          await expect(
+            coordinator.trashEntries({
+              ...audit,
+              operationId: "batch",
+              items: [{ path: "first.txt" }, { path: "second.txt" }],
+            }),
+          ).rejects.toThrow();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(ledger.getOperation(child)?.state).toBe("pending");
+        expect(ledger.getOperation("batch")?.state).toBe("pending");
+        await rename(`${vaultRoot}-offline`, vaultRoot);
+        const restarted = new ChangeCoordinator({
+          vaultRoot,
+          stateRoot,
+          ledger,
+        });
+        await recoverPendingChanges(restarted);
+        expect(ledger.getOperation(child)?.state).toBe("conflict");
+        expect(ledger.listPending()).toEqual([]);
+        expect(await readFile(join(vaultRoot, "first.txt"), "utf8")).toBe(
+          "first",
+        );
+        expect(await readFile(join(vaultRoot, "second.txt"), "utf8")).toBe(
+          "second",
+        );
+        expect(
+          (await restarted.listTrash()).items.some(
+            (item) => item.originalPath === "second.txt",
+          ),
+        ).toBe(false);
+      },
+      { forceTrashCopyFallback: true },
+    );
+  });
+
+  for (const kind of ["trash", "restore", "purge"])
+    test.skipIf(process.getuid?.() === 0)(
+      `resumes ${kind} without publishing a partially removed folder`,
+      async () => {
+        await withCoordinator(
+          async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+            const folder = join(vaultRoot, "folder");
+            await mkdir(join(folder, "locked"), { recursive: true });
+            await writeFile(join(folder, "sibling.txt"), "sibling");
+            await writeFile(join(folder, "locked/note.txt"), "keep");
+            const item =
+              kind === "trash"
+                ? undefined
+                : await coordinator.trashEntry({
+                    ...audit,
+                    operationId: "first",
+                    path: "folder",
+                  });
+            const source = item
+              ? join(stateRoot, "trash", item.trashId ?? "")
+              : folder;
+            const update = ledger.updatePendingPayload.bind(ledger);
+            let locked = "";
+            ledger.updatePendingPayload = (id, payload) => {
+              update(id, payload);
+              if (payload[`${kind}Phase`] !== "purge_in_progress") return;
+              const staged =
+                kind === "trash"
+                  ? join(vaultRoot, String(payload.tombstonePath))
+                  : join(stateRoot, ledger.getOperation(id)?.tempPath ?? "");
+              unlinkSync(join(staged, "sibling.txt"));
+              locked = join(staged, "locked");
+              chmodSync(locked, 0o500);
+            };
+            const request = {
+              ...input,
+              trashId: item?.trashId ?? "",
+              baseRevision: item?.revision ?? "",
+            };
+            try {
+              const operation =
+                kind === "trash"
+                  ? coordinator.trashEntry({ ...input, path: "folder" })
+                  : kind === "restore"
+                    ? coordinator.restoreTrash(request)
+                    : coordinator.purgeTrash(request);
+              await expect(operation).rejects.toThrow();
+              expect(ledger.getOperation(input.operationId)?.state).toBe(
+                "pending",
+              );
+              await expect(lstat(source)).rejects.toMatchObject({
+                code: "ENOENT",
+              });
+              await expect(
+                recoverPendingChanges(coordinator),
+              ).rejects.toThrow();
+              expect(ledger.getOperation(input.operationId)?.state).toBe(
+                "pending",
+              );
+            } finally {
+              if (locked)
+                await chmod(locked, 0o700).catch(() =>
+                  chmod(join(source, "locked"), 0o700),
+                );
+            }
+            const restarted = new ChangeCoordinator({
+              vaultRoot,
+              stateRoot,
+              ledger,
+            });
+            expect((await recoverPendingChanges(restarted)).finalized).toEqual([
+              input.operationId,
+            ]);
+            const trash = (await restarted.listTrash()).items;
+            if (kind === "trash") expect(trash[0]?.originalPath).toBe("folder");
+            else expect(trash).toEqual([]);
+            if (kind !== "purge") {
+              const copy =
+                kind === "trash"
+                  ? join(stateRoot, "trash", trash[0]?.trashId ?? "")
+                  : folder;
+              expect(await readFile(join(copy, "sibling.txt"), "utf8")).toBe(
+                "sibling",
+              );
+              expect(
+                await readFile(join(copy, "locked/note.txt"), "utf8"),
+              ).toBe("keep");
+            }
+          },
+          { forceTrashCopyFallback: true, forceRestoreCopyFallback: true },
+        );
+      },
+    );
+
+  for (const restart of [false, true])
+    test.skipIf(process.getuid?.() === 0)(
+      `preserves both copies after trash cleanup is refused (restart=${restart})`,
+      async () => {
+        let locked = "";
+        await withCoordinator(
+          async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+            locked = join(vaultRoot, "folder/locked");
+            await mkdir(locked, { recursive: true });
+            await writeFile(join(locked, "note.txt"), "keep");
+            if (restart) {
+              const update = ledger.updatePendingPayload.bind(ledger);
+              ledger.updatePendingPayload = (id, payload) => {
+                update(id, payload);
+                if (payload.trashPhase === "purge_in_progress")
+                  throw new Error("stopped");
+              };
+            }
+            try {
+              await expect(
+                coordinator.trashEntry({
+                  ...audit,
+                  operationId: "denied",
+                  path: "folder",
+                }),
+              ).rejects.toThrow();
+              if (restart) {
+                expect(ledger.getOperation("denied")?.state).toBe("pending");
+                const restarted = new ChangeCoordinator({
+                  vaultRoot,
+                  stateRoot,
+                  ledger,
+                });
+                expect(
+                  (await recoverPendingChanges(restarted)).conflicts,
+                ).toEqual(["denied"]);
+              }
+              expect(ledger.getOperation("denied")?.state).toBe("conflict");
+              expect(await readFile(join(locked, "note.txt"), "utf8")).toBe(
+                "keep",
+              );
+              const trashPath = ledger.getOperation("denied")?.trashPath ?? "";
+              expect(
+                await readFile(
+                  join(stateRoot, trashPath, "locked/note.txt"),
+                  "utf8",
+                ),
+              ).toBe("keep");
+              await recoverPendingChanges(coordinator);
+              expect(
+                await coordinator.readVault(() => readdir(vaultRoot)),
+              ).toEqual(["folder"]);
+            } finally {
+              for (const path of await readdir(vaultRoot))
+                await chmod(join(vaultRoot, path, "locked"), 0o700);
+            }
+          },
+          {
+            forceTrashCopyFallback: true,
+            trashCopyReadyBarrier: () => chmod(locked, 0o500),
+          },
+        );
+      },
+    );
+});

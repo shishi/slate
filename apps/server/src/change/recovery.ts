@@ -17,7 +17,9 @@ import {
   commitAtomicTempNoReplace,
   directoryTreeRevision,
   hashOpenFile,
+  RenameRefusedError,
   recoverRetiredFile,
+  removeStagedEntry,
   renameNoReplaceAndSync,
   syncDirectory,
   trashDirectoryRevision,
@@ -576,8 +578,7 @@ async function recoverPendingMoveRollback(
       await removeAllowedAtomicTemp(absolute, name, allowed);
     }
   }
-  coordinator.ledger.markRolledBack(operation.operationId);
-  report.rolledBack.push(operation.operationId);
+  await markRecoveryRollback(coordinator, operation, report);
 }
 
 async function continueRecoveredMoveAsRollback(
@@ -609,7 +610,7 @@ async function continueRecoveredMoveAsRollback(
       report,
     );
   } catch {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
   }
 }
 
@@ -714,8 +715,7 @@ async function recoverPendingUndoRollback(
       await removeAllowedAtomicTemp(absolute, name, allowed);
     }
   }
-  coordinator.ledger.markRolledBack(operation.operationId);
-  report.rolledBack.push(operation.operationId);
+  await markRecoveryRollback(coordinator, operation, report);
 }
 
 async function continueRecoveredUndoAsRollback(
@@ -747,7 +747,7 @@ async function continueRecoveredUndoAsRollback(
       report,
     );
   } catch {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
   }
 }
 
@@ -758,7 +758,7 @@ async function recoverStagedLinkMove(
   report: RecoveryReport,
 ): Promise<void> {
   if (!operation.sourcePath || !operation.destinationPath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -784,7 +784,7 @@ async function recoverStagedLinkMove(
         report,
       );
     } catch {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
     }
     return;
   }
@@ -802,7 +802,7 @@ async function recoverStagedLinkMove(
   let retried = false;
   if (!destinationIsMovedSource) {
     if (destination.kind !== "missing" || !matchesSource(source, operation)) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
@@ -831,7 +831,7 @@ async function recoverStagedLinkMove(
         (await directoryTreeRevision(sourcePath, true)) !==
           metadata.sourceRevision)
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
@@ -886,14 +886,14 @@ async function recoverStagedLinkMove(
       });
     }
   } catch {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
 
   if (!destinationIsMovedSource) {
     const identity = sourceIdentity(operation);
     if (!identity) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     try {
@@ -909,10 +909,12 @@ async function recoverStagedLinkMove(
         (error as NodeJS.ErrnoException).code === "EEXIST" ||
         error instanceof AtomicPathChangedError
       ) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
-      throw error;
+      if (!(error instanceof RenameRefusedError)) throw error;
+      await markRecoveryRollback(coordinator, operation, report);
+      return;
     }
     retried = true;
     [source, destination] = await Promise.all([
@@ -1028,7 +1030,7 @@ async function recoverStagedLinkMove(
         ? await directoryTreeRevision(destinationPath, true)
         : undefined;
   if (!completedSourceRevision) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   for (const item of validated) {
@@ -1094,7 +1096,7 @@ async function recoverUndo(
 ): Promise<void> {
   const metadata = stagedUndoMove(operation);
   if (!metadata || !operation.sourcePath || !operation.destinationPath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -1116,7 +1118,7 @@ async function recoverUndo(
         report,
       );
     } catch {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
     }
     return;
   }
@@ -1149,7 +1151,7 @@ async function recoverUndo(
       !matchesIdentity(source, metadata.sourceIdentity) ||
       !sourceRevisionMatches
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
@@ -1201,7 +1203,7 @@ async function recoverUndo(
       });
     }
   } catch {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
 
@@ -1224,10 +1226,12 @@ async function recoverUndo(
         (error as NodeJS.ErrnoException).code === "EEXIST" ||
         error instanceof AtomicPathChangedError
       ) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
-      throw error;
+      if (!(error instanceof RenameRefusedError)) throw error;
+      await markRecoveryRollback(coordinator, operation, report);
+      return;
     }
     retried = true;
     [source, destination] = await Promise.all([
@@ -1247,7 +1251,7 @@ async function recoverUndo(
         destination.revision === restoredSource.beforeRevision
       ))
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
 
@@ -1376,7 +1380,7 @@ async function recoverOperationUndo(
 ): Promise<void> {
   const metadata = parseStoredOperationUndo(operation.payload.operationUndo);
   if (!metadata) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   let inverse = coordinator.ledger.getOperation(metadata.inverseOperationId);
@@ -1423,17 +1427,16 @@ async function recoverOperationUndo(
       }
       inverse = coordinator.ledger.getOperation(metadata.inverseOperationId);
     } catch {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
   }
   if (inverse?.state === "rolled_back") {
-    coordinator.ledger.markRolledBack(operation.operationId);
-    report.rolledBack.push(operation.operationId);
+    await markRecoveryRollback(coordinator, operation, report);
     return;
   }
   if (inverse?.state !== "completed" || !inverse.result) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const result = {
@@ -1477,7 +1480,7 @@ async function recoverDirectory(
   report: RecoveryReport,
 ): Promise<void> {
   if (!operation.destinationPath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destination = await resolveVaultPath(
@@ -1488,7 +1491,7 @@ async function recoverDirectory(
   if (state.kind === "directory") {
     const revision = await directoryTreeRevision(destination);
     if (revision !== EMPTY_DIRECTORY_TREE_REVISION) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const result = {
@@ -1502,10 +1505,9 @@ async function recoverDirectory(
     coordinator.ledger.complete(operation.operationId, result);
     report.finalized.push(operation.operationId);
   } else if (state.kind === "missing") {
-    coordinator.ledger.markRolledBack(operation.operationId);
-    report.rolledBack.push(operation.operationId);
+    await markRecoveryRollback(coordinator, operation, report);
   } else {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
   }
 }
 
@@ -1520,7 +1522,7 @@ async function recoverMove(
     return;
   }
   if (!operation.sourcePath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destinationPath = operation.destinationPath
@@ -1530,7 +1532,7 @@ async function recoverMove(
       )
     : undefined;
   if (!destinationPath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -1558,7 +1560,7 @@ async function recoverMove(
   if (destination.kind === "missing" && matchesSource(source, operation)) {
     const identity = sourceIdentity(operation);
     if (!identity) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     try {
@@ -1571,10 +1573,12 @@ async function recoverMove(
         (error as NodeJS.ErrnoException).code === "EEXIST" ||
         error instanceof AtomicPathChangedError
       ) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
-      throw error;
+      if (!(error instanceof RenameRefusedError)) throw error;
+      await markRecoveryRollback(coordinator, operation, report);
+      return;
     }
     await coordinator.completePublishedEntry(
       operation,
@@ -1589,7 +1593,7 @@ async function recoverMove(
     report.retried.push(operation.operationId);
     return;
   }
-  markRecoveryConflict(coordinator, operation, report);
+  await markRecoveryConflict(coordinator, operation, report);
 }
 
 type DuplicateDirectoryMetadata = {
@@ -1632,7 +1636,7 @@ async function recoverDirectoryDuplicate(
 ): Promise<void> {
   const metadata = duplicateDirectoryMetadata(operation);
   if (!metadata || !operation.destinationPath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destinationPath = await resolveVaultEntryPath(
@@ -1642,10 +1646,9 @@ async function recoverDirectoryDuplicate(
   const destination = await entryState(destinationPath);
   if (metadata.phase === "copy_pending") {
     if (destination.kind === "missing") {
-      coordinator.ledger.markRolledBack(operation.operationId);
-      report.rolledBack.push(operation.operationId);
+      await markRecoveryRollback(coordinator, operation, report);
     } else {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
     }
     return;
   }
@@ -1654,7 +1657,7 @@ async function recoverDirectoryDuplicate(
     !metadata.destinationOwned ||
     !metadata.treeRevision
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const destinationMatches = await entryMatchesRevision(
@@ -1673,7 +1676,7 @@ async function recoverDirectoryDuplicate(
     report.finalized.push(operation.operationId);
     return;
   }
-  markRecoveryConflict(coordinator, operation, report);
+  await markRecoveryConflict(coordinator, operation, report);
 }
 
 async function entryMatchesRevision(
@@ -1733,12 +1736,21 @@ function entryMatchesIdentity(
   );
 }
 
-function markRecoveryConflict(
+async function markRecoveryRollback(
   coordinator: ChangeCoordinator,
   operation: StoredOperation,
   report: RecoveryReport,
-): void {
-  coordinator.ledger.markConflict(operation.operationId);
+): Promise<void> {
+  await coordinator.markFailed(operation.operationId, "rolled_back");
+  report.rolledBack.push(operation.operationId);
+}
+
+async function markRecoveryConflict(
+  coordinator: ChangeCoordinator,
+  operation: StoredOperation,
+  report: RecoveryReport,
+): Promise<void> {
+  await coordinator.markFailed(operation.operationId, "conflict");
   report.conflicts.push(operation.operationId);
 }
 
@@ -1748,7 +1760,7 @@ async function recoverTrash(
   report: RecoveryReport,
 ): Promise<void> {
   if (!operation.sourcePath || !operation.trashPath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -1780,17 +1792,18 @@ async function recoverTrash(
         copiedRevision,
       ));
     if (!destinationOwned || !destinationMatches) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const identity = sourceIdentity(operation);
     if (!identity) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     if (phase === "source_removed") {
+      await coordinator.assertVaultPresent();
       if (entryMatchesIdentity(source, identity)) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
       finalize(coordinator, operation);
@@ -1800,7 +1813,7 @@ async function recoverTrash(
 
     const tombstonePath = operation.payload.tombstonePath;
     if (typeof tombstonePath !== "string") {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const tombstone = await resolveVaultEntryPath(
@@ -1811,7 +1824,7 @@ async function recoverTrash(
       dirname(tombstone) !== dirname(sourcePath) ||
       !basename(tombstone).startsWith(".slate-tmp-trash-")
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     let tombstoneState = await entryState(tombstone);
@@ -1819,7 +1832,7 @@ async function recoverTrash(
     if (phase === "copy_ready") {
       if (source.kind === "missing") {
         if (!entryMatchesIdentity(tombstoneState, identity)) {
-          markRecoveryConflict(coordinator, operation, report);
+          await markRecoveryConflict(coordinator, operation, report);
           return;
         }
         if (
@@ -1841,7 +1854,7 @@ async function recoverTrash(
               throw error;
             }
           }
-          markRecoveryConflict(coordinator, operation, report);
+          await markRecoveryConflict(coordinator, operation, report);
           return;
         }
       } else if (entryMatchesIdentity(source, identity)) {
@@ -1849,7 +1862,7 @@ async function recoverTrash(
           tombstoneState.kind !== "missing" ||
           !(await entryMatchesRevision(source, sourcePath, copiedRevision))
         ) {
-          markRecoveryConflict(coordinator, operation, report);
+          await markRecoveryConflict(coordinator, operation, report);
           return;
         }
         await renameNoReplaceAndSync(sourcePath, tombstone, {
@@ -1868,7 +1881,7 @@ async function recoverTrash(
         !entryMatchesIdentity(tombstoneState, identity) ||
         !(await entryMatchesRevision(tombstoneState, tombstone, copiedRevision))
       ) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
       coordinator.ledger.updatePendingPayload(operation.operationId, {
@@ -1879,11 +1892,12 @@ async function recoverTrash(
     }
 
     if (entryMatchesIdentity(source, identity)) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     if (phase === "source_staged") {
       if (tombstoneState.kind === "missing") {
+        await coordinator.assertVaultPresent();
         coordinator.ledger.updatePendingPayload(operation.operationId, {
           ...operation.payload,
           trashPhase: "source_removed",
@@ -1893,7 +1907,7 @@ async function recoverTrash(
         return;
       }
       if (!entryMatchesIdentity(tombstoneState, identity)) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
       if (
@@ -1913,7 +1927,7 @@ async function recoverTrash(
             }
           }
         }
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
       coordinator.ledger.updatePendingPayload(operation.operationId, {
@@ -1924,7 +1938,7 @@ async function recoverTrash(
     }
 
     if (phase !== "purge_in_progress") {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     tombstoneState = await entryState(tombstone);
@@ -1932,15 +1946,18 @@ async function recoverTrash(
       tombstoneState.kind !== "missing" &&
       !entryMatchesIdentity(tombstoneState, identity)
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     if (tombstoneState.kind !== "missing") {
-      await rm(tombstone, {
-        recursive: tombstoneState.kind === "directory",
-      });
-      await syncDirectory(dirname(tombstone));
-    }
+      await removeStagedEntry(
+        tombstone,
+        sourcePath,
+        identity,
+        tombstoneState.kind === "directory",
+        copiedRevision,
+      );
+    } else await coordinator.assertVaultPresent();
     coordinator.ledger.updatePendingPayload(operation.operationId, {
       ...operation.payload,
       trashPhase: "source_removed",
@@ -1950,7 +1967,7 @@ async function recoverTrash(
     return;
   }
   if (phase !== "move_pending") {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   if (
@@ -1967,7 +1984,7 @@ async function recoverTrash(
     !(await trashEntryMatches(operation, source, sourcePath)) ||
     !identity
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   try {
@@ -1988,10 +2005,12 @@ async function recoverTrash(
       ) ||
       error instanceof AtomicPathChangedError
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
-    throw error;
+    if (!(error instanceof RenameRefusedError)) throw error;
+    await markRecoveryRollback(coordinator, operation, report);
+    return;
   }
   finalize(coordinator, operation);
   report.retried.push(operation.operationId);
@@ -2007,7 +2026,7 @@ async function recoverRestore(
     !operation.trashPath ||
     !operation.intendedRevision
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -2020,7 +2039,7 @@ async function recoverRestore(
   );
   const identity = sourceIdentity(operation);
   if (!identity) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   let [source, destination] = await Promise.all([
@@ -2053,7 +2072,7 @@ async function recoverRestore(
       return;
     }
     if (!sourceMatches || destination.kind !== "missing") {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     try {
@@ -2074,10 +2093,12 @@ async function recoverRestore(
         ) ||
         error instanceof AtomicPathChangedError
       ) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         return;
       }
-      throw error;
+      if (!(error instanceof RenameRefusedError)) throw error;
+      await markRecoveryRollback(coordinator, operation, report);
+      return;
     }
     await coordinator.completePublishedEntry(
       operation,
@@ -2089,7 +2110,7 @@ async function recoverRestore(
   }
 
   if (phase === "copy_pending" || phase === "copy_in_progress") {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   if (
@@ -2098,7 +2119,7 @@ async function recoverRestore(
     phase !== "purge_in_progress" &&
     phase !== "source_removed"
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const copiedRevision = operation.payload.copiedRevision;
@@ -2111,7 +2132,7 @@ async function recoverRestore(
     entryMatchesIdentity(destination, destinationIdentity) &&
     (await entryMatchesRevision(destination, destinationPath, copiedRevision));
   if (!destinationMatchesCopy || !operation.tempPath) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const tombstonePath = await resolveVaultEntryPath(
@@ -2122,7 +2143,7 @@ async function recoverRestore(
     dirname(tombstonePath) !== dirname(sourcePath) ||
     !basename(tombstonePath).startsWith(".slate-tmp-restore-")
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   let tombstone = await entryState(tombstonePath);
@@ -2148,7 +2169,7 @@ async function recoverRestore(
         operation.intendedRevision,
       ))
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     coordinator.ledger.updatePendingPayload(operation.operationId, {
@@ -2166,7 +2187,7 @@ async function recoverRestore(
         operation.intendedRevision,
       ))
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     coordinator.ledger.updatePendingPayload(operation.operationId, {
@@ -2176,17 +2197,26 @@ async function recoverRestore(
     phase = "purge_in_progress";
   }
   if (phase === "purge_in_progress") {
+    if (entryMatchesIdentity(source, identity)) {
+      await markRecoveryConflict(coordinator, operation, report);
+      return;
+    }
     tombstone = await entryState(tombstonePath);
     if (
       tombstone.kind !== "missing" &&
       !entryMatchesIdentity(tombstone, identity)
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     if (tombstone.kind !== "missing") {
-      await rm(tombstonePath, { recursive: tombstone.kind === "directory" });
-      await syncDirectory(dirname(tombstonePath));
+      await removeStagedEntry(
+        tombstonePath,
+        sourcePath,
+        identity,
+        tombstone.kind === "directory",
+        operation.intendedRevision,
+      );
     }
     coordinator.ledger.updatePendingPayload(operation.operationId, {
       ...operation.payload,
@@ -2195,7 +2225,7 @@ async function recoverRestore(
     phase = "source_removed";
   }
   if (phase !== "source_removed") {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   tombstone = await entryState(tombstonePath);
@@ -2209,7 +2239,7 @@ async function recoverRestore(
       operation.intendedRevision,
     ))
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   await coordinator.completePublishedEntry(
@@ -2230,7 +2260,7 @@ async function recoverPurge(
     !operation.tempPath ||
     !operation.intendedRevision
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const sourcePath = await resolveVaultEntryPath(
@@ -2245,12 +2275,12 @@ async function recoverPurge(
     dirname(sourcePath) !== dirname(tombstonePath) ||
     !basename(tombstonePath).startsWith(".slate-tmp-purge-")
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const identity = sourceIdentity(operation);
   if (!identity) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   let [source, tombstone] = await Promise.all([
@@ -2263,7 +2293,7 @@ async function recoverPurge(
       tombstone.kind !== "missing" ||
       entryMatchesIdentity(source, identity)
     ) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     finalize(coordinator, operation);
@@ -2295,7 +2325,7 @@ async function recoverPurge(
       source = { kind: "missing" };
       tombstone = await entryState(tombstonePath);
     } else if (!tombstoneMatches || entryMatchesIdentity(source, identity)) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     coordinator.ledger.updatePendingPayload(operation.operationId, {
@@ -2304,8 +2334,8 @@ async function recoverPurge(
     });
     phase = "purge_in_progress";
   }
-  if (phase !== "purge_in_progress") {
-    markRecoveryConflict(coordinator, operation, report);
+  if (phase !== "purge_in_progress" || entryMatchesIdentity(source, identity)) {
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   tombstone = await entryState(tombstonePath);
@@ -2313,12 +2343,17 @@ async function recoverPurge(
     tombstone.kind !== "missing" &&
     !entryMatchesIdentity(tombstone, identity)
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   if (tombstone.kind !== "missing") {
-    await rm(tombstonePath, { recursive: tombstone.kind === "directory" });
-    await syncDirectory(dirname(tombstonePath));
+    await removeStagedEntry(
+      tombstonePath,
+      sourcePath,
+      identity,
+      tombstone.kind === "directory",
+      operation.intendedRevision,
+    );
   }
   coordinator.ledger.updatePendingPayload(operation.operationId, {
     ...operation.payload,
@@ -2335,7 +2370,7 @@ async function recoverBatchMove(
 ): Promise<void> {
   const batch = parseStoredBatchMove(operation.payload.batchMove);
   if (!batch) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2391,10 +2426,9 @@ async function recoverBatchMove(
     }
   }
   if (childConflict || rollbackFailed) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
   } else {
-    coordinator.ledger.markRolledBack(operation.operationId);
-    report.rolledBack.push(operation.operationId);
+    await markRecoveryRollback(coordinator, operation, report);
   }
 }
 
@@ -2405,7 +2439,7 @@ async function recoverBatchTrash(
 ): Promise<void> {
   const batch = parseStoredBatchTrash(operation.payload.batchTrash);
   if (!batch) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2432,7 +2466,7 @@ async function recoverBatchTrash(
       };
     });
     if (trashedEntries.some((entry) => !entry)) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const payload = {
@@ -2526,10 +2560,9 @@ async function recoverBatchTrash(
     }
   }
   if (rollbackFailed) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
   } else {
-    coordinator.ledger.markRolledBack(operation.operationId);
-    report.rolledBack.push(operation.operationId);
+    await markRecoveryRollback(coordinator, operation, report);
   }
 }
 
@@ -2540,7 +2573,7 @@ async function recoverBatchUpload(
 ): Promise<void> {
   const batch = parseStoredBatchUpload(operation.payload.batchUpload);
   if (!batch) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2557,7 +2590,7 @@ async function recoverBatchUpload(
           child.intendedRevision !== batch.items[index]?.revision),
     )
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   if (
@@ -2574,7 +2607,7 @@ async function recoverBatchUpload(
         : undefined;
     });
     if (uploadedEntries.some((entry) => !entry)) {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
       return;
     }
     const payload = {
@@ -2612,7 +2645,7 @@ async function recoverBatchDuplicate(
 ): Promise<void> {
   const batch = parseStoredBatchDuplicate(operation.payload.batchDuplicate);
   if (!batch) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const children = batch.childOperationIds.map((id) =>
@@ -2629,7 +2662,7 @@ async function recoverBatchDuplicate(
           child.destinationPath !== batch.items[index]?.destinationPath),
     )
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   if (
@@ -2703,10 +2736,9 @@ async function rollBackBatchChildren(
     }
   }
   if (rollbackFailed) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
   } else {
-    coordinator.ledger.markRolledBack(operation.operationId);
-    report.rolledBack.push(operation.operationId);
+    await markRecoveryRollback(coordinator, operation, report);
   }
 }
 
@@ -2717,7 +2749,7 @@ async function recoverBatchUndo(
 ): Promise<void> {
   const batchUndo = parseStoredBatchUndo(operation.payload.batchUndo);
   if (!batchUndo) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const childTargets = batchUndo.childTargetOperationIds.map((id) =>
@@ -2729,7 +2761,7 @@ async function recoverBatchUndo(
         child?.payload.batchParentOperationId !== batchUndo.targetOperationId,
     )
   ) {
-    markRecoveryConflict(coordinator, operation, report);
+    await markRecoveryConflict(coordinator, operation, report);
     return;
   }
   const rollbackCompletedChildren = async (): Promise<void> => {
@@ -2767,10 +2799,9 @@ async function recoverBatchUndo(
       }
     }
     if (rolledBack) {
-      coordinator.ledger.markRolledBack(operation.operationId);
-      report.rolledBack.push(operation.operationId);
+      await markRecoveryRollback(coordinator, operation, report);
     } else {
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
     }
   };
   if (batchUndo.phase === "rollback_pending") {
@@ -2972,6 +3003,7 @@ export async function recoverPendingChanges(
     .listPending()
     .sort((left, right) => recoveryDepth(left) - recoveryDepth(right));
   for (const operation of pending) {
+    await coordinator.assertVaultPresent();
     try {
       await recoverOperationRetiredFiles(coordinator, operation);
       if (
@@ -3052,7 +3084,7 @@ export async function recoverPendingChanges(
       }
       if (operation.kind === "upload" && operation.payload.uploadReused) {
         if (!operation.destinationPath || !operation.intendedRevision) {
-          markRecoveryConflict(coordinator, operation, report);
+          await markRecoveryConflict(coordinator, operation, report);
           continue;
         }
         const destination = await entryState(
@@ -3068,7 +3100,7 @@ export async function recoverPendingChanges(
           finalize(coordinator, operation, destination.updatedAt);
           report.finalized.push(operation.operationId);
         } else {
-          markRecoveryConflict(coordinator, operation, report);
+          await markRecoveryConflict(coordinator, operation, report);
         }
         continue;
       }
@@ -3082,7 +3114,7 @@ export async function recoverPendingChanges(
         !operation.intendedRevision ||
         (replacesContent && !operation.baseRevision)
       ) {
-        markRecoveryConflict(coordinator, operation, report);
+        await markRecoveryConflict(coordinator, operation, report);
         continue;
       }
       const destination = await entryState(paths.destination);
@@ -3105,7 +3137,7 @@ export async function recoverPendingChanges(
           tempRevision === operation.intendedRevision ||
           (replacesContent && tempRevision === operation.baseRevision);
         if (!expectedCommittedTemp) {
-          markRecoveryConflict(coordinator, operation, report);
+          await markRecoveryConflict(coordinator, operation, report);
           continue;
         }
         if (tempRevision !== undefined) {
@@ -3149,7 +3181,7 @@ export async function recoverPendingChanges(
             ) ||
               error instanceof AtomicPathChangedError)
           ) {
-            markRecoveryConflict(coordinator, operation, report);
+            await markRecoveryConflict(coordinator, operation, report);
             continue;
           }
           throw error;
@@ -3163,12 +3195,63 @@ export async function recoverPendingChanges(
         continue;
       }
       if (destinationIsBase && tempRevision === undefined) {
-        coordinator.ledger.markRolledBack(operation.operationId);
-        report.rolledBack.push(operation.operationId);
+        await markRecoveryRollback(coordinator, operation, report);
         continue;
       }
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
     } catch (error) {
+      const current = coordinator.ledger.getOperation(operation.operationId);
+      if (current?.state === "conflict") {
+        report.conflicts.push(operation.operationId);
+        continue;
+      }
+      const failure = error as NodeJS.ErrnoException;
+      if (
+        failure?.code === "ENAMETOOLONG" &&
+        operation.destinationPath &&
+        failure.path ===
+          join(coordinator.vaultRoot, operation.destinationPath) &&
+        ["create_directory", "create_file", "duplicate", "move"].includes(
+          operation.kind,
+        )
+      ) {
+        if (operation.kind === "create_directory")
+          await markRecoveryRollback(coordinator, operation, report);
+        else await markRecoveryConflict(coordinator, operation, report);
+        continue;
+      }
+      if (error instanceof RenameRefusedError) {
+        if (
+          current?.kind === "purge" &&
+          current.payload.purgePhase === "stage_pending"
+        ) {
+          await markRecoveryRollback(coordinator, operation, report);
+          continue;
+        }
+        if (
+          current?.payload.trashPhase === "copy_ready" &&
+          current.sourcePath
+        ) {
+          const source = await resolveVaultEntryPath(
+            coordinator.vaultRoot,
+            current.sourcePath,
+          );
+          if (
+            !(await trashEntryMatches(
+              current,
+              await entryState(source),
+              source,
+            ))
+          )
+            throw error;
+          await markRecoveryConflict(coordinator, operation, report);
+          continue;
+        }
+        if (current?.payload.restorePhase === "copy_ready") {
+          await markRecoveryConflict(coordinator, operation, report);
+          continue;
+        }
+      }
       if (
         !(error instanceof VaultError) &&
         !(error instanceof CopyEntryError) &&
@@ -3176,7 +3259,7 @@ export async function recoverPendingChanges(
       ) {
         throw error;
       }
-      markRecoveryConflict(coordinator, operation, report);
+      await markRecoveryConflict(coordinator, operation, report);
     }
   }
   return report;

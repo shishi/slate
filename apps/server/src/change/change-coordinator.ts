@@ -84,6 +84,9 @@ import {
   directoryTreeRevision,
   directoryTreeSnapshot,
   hashOpenFile,
+  isWriteRefused,
+  RenameRefusedError,
+  removeStagedEntry,
   renameNoReplaceAndSync,
   syncDirectory,
   trashDirectoryRevision,
@@ -748,6 +751,23 @@ function activeTrashOperation(
         operation.state === "completed" &&
         operation.trashPath === trashPath,
     );
+}
+
+function pathChanged(error: unknown): boolean {
+  return (
+    error instanceof AtomicPathChangedError ||
+    ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException)?.code ?? "")
+  );
+}
+
+async function existsAfterPathChange(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if (pathChanged(error)) return false;
+    throw error;
+  }
 }
 
 function toChangeError(error: unknown): never {
@@ -1752,8 +1772,10 @@ export class ChangeCoordinator {
           failed = true;
         }
       }
-      if (failed) this.ledger.markConflict(operation.operationId);
-      else this.ledger.markRolledBack(operation.operationId);
+      await this.markFailed(
+        operation.operationId,
+        failed ? "conflict" : "rolled_back",
+      );
     };
     if (batch.phase === "rollback_pending") {
       await rollback();
@@ -1821,7 +1843,7 @@ export class ChangeCoordinator {
         const state = this.ledger.getOperation(operation.operationId)?.state;
         if (state === "rolled_back") return "rolled_back";
         if (state === "conflict") return "conflict";
-        this.ledger.markConflict(operation.operationId);
+        await this.markFailed(operation.operationId, "conflict");
         return "conflict";
       }
     });
@@ -2856,12 +2878,28 @@ export class ChangeCoordinator {
       requestFingerprint: fingerprint,
       payload: { result },
     });
-    await mkdir(destination);
+    try {
+      await mkdir(destination);
+    } catch (error) {
+      if (pathChanged(error)) {
+        await this.markFailed(input.operationId, "conflict");
+        throw new ChangeError("revision_conflict");
+      }
+      if (isWriteRefused(error))
+        await this.markFailed(input.operationId, "rolled_back");
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        await this.markFailed(input.operationId, "conflict");
+        throw new ChangeError("destination_exists");
+      }
+      throw error;
+    }
     await syncDirectory(dirname(destination));
     await this.createDirectoryCommitBarrier?.();
-    result.revision = await directoryTreeRevision(destination);
+    result.revision = await this.checkPublished(input.operationId, () =>
+      directoryTreeRevision(destination),
+    );
     if (result.revision !== EMPTY_DIRECTORY_TREE_REVISION) {
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       throw new ChangeError("revision_conflict");
     }
     this.ledger.updatePendingPayload(input.operationId, { result });
@@ -3155,10 +3193,10 @@ export class ChangeCoordinator {
         }
       }
       if (rolledBack) {
-        this.ledger.markRolledBack(input.operationId);
+        await this.markFailed(input.operationId, "rolled_back");
         return toChangeError(error);
       }
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       throw new ChangeError("batch_upload_partial");
     }
     this.ledger.updatePendingPayload(input.operationId, {
@@ -3346,10 +3384,10 @@ export class ChangeCoordinator {
         }
       }
       if (rolledBack) {
-        this.ledger.markRolledBack(input.operationId);
+        await this.markFailed(input.operationId, "rolled_back");
         return toChangeError(error);
       }
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       throw new ChangeError("batch_move_partial");
     }
     await this.batchMoveChildrenCompletedBarrier?.();
@@ -3357,8 +3395,17 @@ export class ChangeCoordinator {
     for (const path of prepared.linkPlan.files
       .map((file) => file.movedPath)
       .sort()) {
-      const current = await this.reader.readRaw(path);
-      updatedLinks.push({ path, revision: current.revision });
+      try {
+        const current = await this.reader.readRaw(path);
+        updatedLinks.push({ path, revision: current.revision });
+      } catch (error) {
+        if (
+          !(error instanceof VaultError) ||
+          error.code !== "vault_path_not_found"
+        )
+          throw error;
+        await this.assertVaultPresent();
+      }
     }
     result.warnings = [...warnings];
     result.updatedLinks = updatedLinks;
@@ -3552,16 +3599,15 @@ export class ChangeCoordinator {
           destination,
           input.operationId,
         );
-        if (rolledBack) this.ledger.markRolledBack(input.operationId);
-        else this.ledger.markConflict(input.operationId);
+        await this.markFailed(
+          input.operationId,
+          rolledBack ? "rolled_back" : "conflict",
+        );
       }
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-        if (!moved) this.ledger.markConflict(input.operationId);
+      if (!moved)
+        return this.failRename(input.operationId, error, source, destination);
+      if ((error as NodeJS.ErrnoException).code === "EEXIST")
         throw new ChangeError("destination_exists");
-      }
-      if (error instanceof AtomicPathChangedError) {
-        if (!moved) this.ledger.markConflict(input.operationId);
-      }
       return toChangeError(error);
     }
     const movedSourceUpdate = writtenLinks.find(
@@ -3580,7 +3626,9 @@ export class ChangeCoordinator {
     const completedSourceRevision =
       sourceStatus.isFile() || sourceStatus.isSymbolicLink()
         ? (result.revision ?? fileRevision)
-        : await directoryTreeRevision(destination, true);
+        : await this.checkPublished(input.operationId, () =>
+            directoryTreeRevision(destination, true),
+          );
     this.ledger.updatePendingPayload(input.operationId, {
       result,
       sourceIdentity: { dev: sourceStatus.dev, ino: sourceStatus.ino },
@@ -3907,9 +3955,12 @@ export class ChangeCoordinator {
           destination,
           input.operationId,
         );
-        if (rolledBack) this.ledger.markRolledBack(input.operationId);
-        else this.ledger.markConflict(input.operationId);
-      }
+        await this.markFailed(
+          input.operationId,
+          rolledBack ? "rolled_back" : "conflict",
+        );
+      } else
+        return this.failRename(input.operationId, error, source, destination);
       return toChangeError(error);
     }
     this.ledger.updatePendingPayload(input.operationId, {
@@ -4005,7 +4056,10 @@ export class ChangeCoordinator {
         input.operationId,
       );
     } catch (error) {
-      this.settleFailedOperationUndo(input.operationId, inverseOperationId);
+      await this.settleFailedOperationUndo(
+        input.operationId,
+        inverseOperationId,
+      );
       throw error;
     }
     Object.assign(result, {
@@ -4089,7 +4143,10 @@ export class ChangeCoordinator {
         input.operationId,
       );
     } catch (error) {
-      this.settleFailedOperationUndo(input.operationId, inverseOperationId);
+      await this.settleFailedOperationUndo(
+        input.operationId,
+        inverseOperationId,
+      );
       throw error;
     }
     Object.assign(result, {
@@ -4109,15 +4166,15 @@ export class ChangeCoordinator {
     return result;
   }
 
-  private settleFailedOperationUndo(
+  private async settleFailedOperationUndo(
     operationId: string,
     inverseOperationId: string,
-  ): void {
+  ): Promise<void> {
     const inverse = this.ledger.getOperation(inverseOperationId);
     if (!inverse || inverse.state === "rolled_back") {
-      this.ledger.markRolledBack(operationId);
+      await this.markFailed(operationId, "rolled_back");
     } else if (inverse.state === "conflict") {
-      this.ledger.markConflict(operationId);
+      await this.markFailed(operationId, "conflict");
     }
   }
 
@@ -4281,10 +4338,10 @@ export class ChangeCoordinator {
         rollingBack,
       );
       if (rolledBack) {
-        this.ledger.markRolledBack(input.operationId);
+        await this.markFailed(input.operationId, "rolled_back");
         return toChangeError(error);
       }
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       throw new ChangeError("batch_undo_partial");
     }
     result.warnings = [...warnings];
@@ -4542,7 +4599,7 @@ export class ChangeCoordinator {
           phase: "rollback_pending",
         },
       });
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       throw new ChangeError("batch_undo_partial");
     }
     result.warnings = [...warnings];
@@ -4726,9 +4783,12 @@ export class ChangeCoordinator {
           destination,
           input.operationId,
         );
-        if (rolledBack) this.ledger.markRolledBack(input.operationId);
-        else this.ledger.markConflict(input.operationId);
-      }
+        await this.markFailed(
+          input.operationId,
+          rolledBack ? "rolled_back" : "conflict",
+        );
+      } else
+        return this.failRename(input.operationId, error, source, destination);
       return toChangeError(error);
     }
     result.updatedLinks = files.map((file) => ({
@@ -5581,10 +5641,10 @@ export class ChangeCoordinator {
         }
       }
       if (rolledBack) {
-        this.ledger.markRolledBack(input.operationId);
+        await this.markFailed(input.operationId, "rolled_back");
         return toChangeError(error);
       }
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       throw new ChangeError("batch_duplicate_partial");
     }
     result.warnings = [...warnings];
@@ -5862,16 +5922,28 @@ export class ChangeCoordinator {
           : {}),
       });
     } catch (error) {
-      if (destinationOwned) {
-        this.ledger.markConflict(options.input.operationId);
-      }
-      if (
+      const collision =
         (error instanceof ChangeError && error.code === "destination_exists") ||
         ["EEXIST", "ENOTEMPTY"].includes(
           (error as NodeJS.ErrnoException).code ?? "",
-        )
+        );
+      if (
+        pathChanged(error) &&
+        !destinationOwned &&
+        !(await existsAfterPathChange(destination))
       ) {
-        this.ledger.markConflict(options.input.operationId);
+        await this.markFailed(options.input.operationId, "conflict");
+        throw new ChangeError("revision_conflict");
+      }
+      if (destinationOwned || collision) {
+        await this.markFailed(options.input.operationId, "conflict");
+      } else if (
+        isWriteRefused(error) &&
+        !(await optionalStatus(destination))
+      ) {
+        await this.markFailed(options.input.operationId, "rolled_back");
+      }
+      if (collision) {
         throw new ChangeError(
           destinationOwned ? "revision_conflict" : "destination_exists",
         );
@@ -6006,7 +6078,7 @@ export class ChangeCoordinator {
           sourceStatus,
         });
       }
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         throw new ChangeError("destination_exists");
       }
@@ -6132,6 +6204,7 @@ export class ChangeCoordinator {
         result,
         batchTrash: { ...batchTrash, phase: "rollback_pending" },
       });
+      await this.assertVaultPresent();
       let rolledBack = true;
       for (let index = childOperationIds.length - 1; index >= 0; index -= 1) {
         const childOperationId = childOperationIds[index] ?? "";
@@ -6151,7 +6224,7 @@ export class ChangeCoordinator {
           child.state === "pending" &&
           (await this.batchTrashChildHasNoEffect(child))
         ) {
-          this.ledger.markRolledBack(childOperationId);
+          await this.markFailed(childOperationId, "rolled_back");
           continue;
         }
         const trashed = (child.result ?? child.payload.result) as
@@ -6162,6 +6235,26 @@ export class ChangeCoordinator {
           continue;
         }
         if (child.state === "pending") {
+          // Only a finished move can be restored. A copy interrupted before verification may be empty.
+          const phase = child.payload.trashPhase;
+          if (
+            !child.trashPath ||
+            !child.sourcePath ||
+            (phase !== "move_pending" && phase !== "source_removed") ||
+            (await optionalStatus(
+              await resolveVaultEntryPath(this.vaultRoot, child.sourcePath),
+            ))
+          )
+            throw error;
+          const path = await resolveVaultEntryPath(
+            this.stateRoot,
+            child.trashPath,
+          );
+          const revision = (await lstat(path)).isDirectory()
+            ? await directoryTreeRevision(path, true)
+            : await hashFileOrSymlink(path);
+          if (revision !== trashed.revision) throw error;
+          await this.assertVaultPresent();
           this.ledger.complete(childOperationId, trashed);
         }
         const restoreOperationId = batchTrash.restoreOperationIds[index] ?? "";
@@ -6185,10 +6278,10 @@ export class ChangeCoordinator {
         }
       }
       if (rolledBack) {
-        this.ledger.markRolledBack(input.operationId);
+        await this.markFailed(input.operationId, "rolled_back");
         return toChangeError(error);
       }
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       throw new ChangeError("batch_trash_partial");
     }
     result.trashedEntries = completed.map((entry) => ({
@@ -6327,7 +6420,7 @@ export class ChangeCoordinator {
         tombstonePath: relativePath(this.vaultRoot, tombstone),
       });
     } catch (error) {
-      this.ledger.markConflict(options.input.operationId);
+      await this.markFailed(options.input.operationId, "conflict");
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         throw new ChangeError("destination_exists");
       }
@@ -6343,10 +6436,19 @@ export class ChangeCoordinator {
       sourceIdentity,
       tombstonePath: relativePath(this.vaultRoot, tombstone),
     });
-    await rm(tombstone, {
-      recursive: options.sourceStatus.isDirectory(),
-    });
-    await syncDirectory(dirname(tombstone));
+    try {
+      await removeStagedEntry(
+        tombstone,
+        options.source,
+        sourceIdentity,
+        options.sourceStatus.isDirectory(),
+        options.sourceRevision,
+      );
+    } catch (error) {
+      if (error instanceof AtomicPathChangedError)
+        await this.markFailed(options.input.operationId, "conflict");
+      return toChangeError(error);
+    }
     this.ledger.updatePendingPayload(options.input.operationId, {
       ...ownership,
       result: options.result,
@@ -6482,7 +6584,7 @@ export class ChangeCoordinator {
           trashRoot: await this.resolveTrashRoot(),
         });
       }
-      this.ledger.markConflict(input.operationId);
+      await this.markFailed(input.operationId, "conflict");
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         throw new ChangeError("destination_exists");
       }
@@ -6492,7 +6594,35 @@ export class ChangeCoordinator {
     return result;
   }
 
+  private async checkPublished<T>(
+    operationId: string,
+    check: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await check();
+    } catch (error) {
+      if (
+        error instanceof VaultError ||
+        error instanceof CopyEntryError ||
+        pathChanged(error) ||
+        (error instanceof ChangeError && error.code === "revision_conflict")
+      ) {
+        await this.markFailed(operationId, "conflict");
+        throw new ChangeError("revision_conflict");
+      }
+      throw error;
+    }
+  }
+
   async completePublishedEntry(
+    ...args: Parameters<ChangeCoordinator["recordPublishedEntry"]>
+  ): Promise<void> {
+    return this.checkPublished(args[0].operationId, () =>
+      this.recordPublishedEntry(...args),
+    );
+  }
+
+  private async recordPublishedEntry(
     input: AuditInput,
     result: ChangeResult,
     observedAt: string,
@@ -6802,8 +6932,13 @@ export class ChangeCoordinator {
         sourceIdentity,
         sourceIsDirectory: options.sourceStatus.isDirectory(),
       });
-      await rm(tombstone, { recursive: options.sourceStatus.isDirectory() });
-      await syncDirectory(options.trashRoot);
+      await removeStagedEntry(
+        tombstone,
+        options.source,
+        sourceIdentity,
+        options.sourceStatus.isDirectory(),
+        options.sourceRevision,
+      );
       this.ledger.updatePendingPayload(options.input.operationId, {
         ...ownership,
         result: options.result,
@@ -6815,7 +6950,13 @@ export class ChangeCoordinator {
         sourceIsDirectory: options.sourceStatus.isDirectory(),
       });
     } catch (error) {
-      this.ledger.markConflict(options.input.operationId);
+      if (
+        this.ledger.getOperation(options.input.operationId)?.payload
+          .restorePhase === "purge_in_progress" &&
+        !(error instanceof AtomicPathChangedError)
+      )
+        throw error;
+      await this.markFailed(options.input.operationId, "conflict");
       if (
         ["EEXIST", "ENOTEMPTY"].includes(
           (error as NodeJS.ErrnoException).code ?? "",
@@ -6925,8 +7066,13 @@ export class ChangeCoordinator {
         sourceIdentity,
         sourceIsDirectory: sourceStatus.isDirectory(),
       });
-      await rm(tombstone, { recursive: sourceStatus.isDirectory() });
-      await syncDirectory(trashRoot);
+      await removeStagedEntry(
+        tombstone,
+        source,
+        sourceIdentity,
+        sourceStatus.isDirectory(),
+        sourceRevision,
+      );
       this.ledger.updatePendingPayload(input.operationId, {
         result,
         purgePhase: "source_removed",
@@ -6935,6 +7081,13 @@ export class ChangeCoordinator {
         sourceIsDirectory: sourceStatus.isDirectory(),
       });
     } catch (error) {
+      if (
+        this.ledger.getOperation(input.operationId)?.payload.purgePhase ===
+        "stage_pending"
+      )
+        return this.failRename(input.operationId, error, source, tombstone);
+      if (error instanceof AtomicPathChangedError)
+        await this.markFailed(input.operationId, "conflict");
       return toChangeError(error);
     }
     this.ledger.complete(input.operationId, result);
@@ -6974,6 +7127,44 @@ export class ChangeCoordinator {
       throw new ChangeError("operation_id_conflict");
     }
     return { ...(operation.result as ChangeResult), replayed: true };
+  }
+
+  async assertVaultPresent(): Promise<void> {
+    const root = await optionalStatus(this.vaultRoot);
+    if (!root?.isDirectory()) throw new Error("vault_unavailable");
+  }
+
+  async markFailed(
+    operationId: string,
+    state: "conflict" | "rolled_back",
+  ): Promise<void> {
+    // A disconnected share can make every path look deleted. Keep the operation pending for recovery.
+    await this.assertVaultPresent();
+    if (state === "conflict") this.ledger.markConflict(operationId);
+    else this.ledger.markRolledBack(operationId);
+  }
+
+  private async failRename(
+    operationId: string,
+    error: unknown,
+    source: string,
+    destination: string,
+  ): Promise<never> {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (
+      error instanceof RenameRefusedError ||
+      (isWriteRefused(error) &&
+        (await optionalStatus(source)) &&
+        !(await optionalStatus(destination)))
+    )
+      await this.markFailed(operationId, "rolled_back");
+    else if (pathChanged(error) || code === "EEXIST") {
+      await this.markFailed(operationId, "conflict");
+      throw new ChangeError(
+        code === "EEXIST" ? "destination_exists" : "revision_conflict",
+      );
+    }
+    return toChangeError(error);
   }
 
   private async runMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -7041,7 +7232,15 @@ export class ChangeCoordinator {
         throw new ChangeError("destination_exists");
       }
     }
-    return join(parent, name);
+    const destination = join(parent, name);
+    try {
+      await optionalStatus(destination);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENAMETOOLONG")
+        throw new ChangeError("invalid_vault_path");
+      throw error;
+    }
+    return destination;
   }
 
   private async resolveVaultRoot(): Promise<string> {
@@ -7221,12 +7420,30 @@ export class ChangeCoordinator {
         options.replaceExisting === false &&
         (error as NodeJS.ErrnoException).code === "EEXIST"
       ) {
-        this.ledger.markConflict(options.input.operationId);
+        await this.markFailed(options.input.operationId, "conflict");
         throw new ChangeError("destination_exists");
       }
-      if (error instanceof AtomicPathChangedError) {
-        this.ledger.markConflict(options.input.operationId);
+      if (pathChanged(error)) {
+        const current = await existsAfterPathChange(destination);
+        if (current && !(error instanceof AtomicPathChangedError)) throw error;
+        if (
+          options.baseRevision &&
+          !current &&
+          (await existsAfterPathChange(`${tempPath}.previous`))
+        )
+          throw error;
+        await this.markFailed(options.input.operationId, "conflict");
         throw new ChangeError("revision_conflict");
+      }
+      if (
+        (isWriteRefused(error) || error instanceof RenameRefusedError) &&
+        !(await optionalStatus(tempPath)) &&
+        !(await optionalStatus(`${tempPath}.previous`)) &&
+        (options.replaceExisting === false
+          ? !(await optionalStatus(destination))
+          : (await hashFile(destination)) === options.baseRevision)
+      ) {
+        await this.markFailed(options.input.operationId, "rolled_back");
       }
       throw error;
     }
