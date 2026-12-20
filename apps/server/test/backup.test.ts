@@ -292,3 +292,91 @@ test("rejects damaged backup bytes before dry-run or restore can change destinat
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("prints backup command errors in the language of the locale", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slate-backup-language-"));
+  try {
+    await mkdir(join(root, "vault"));
+    await mkdir(join(root, "state"));
+    await mkdir(join(root, "existing"));
+    const run = async (
+      env: Record<string, string>,
+      args = ["backup", "--output", join(root, "existing")],
+    ) => {
+      const command = Bun.spawn(
+        ["bun", join(import.meta.dir, "../src/backup-cli.ts"), ...args],
+        {
+          env: {
+            PATH: process.env.PATH ?? "",
+            SLATE_VAULT_ROOT: join(root, "vault"),
+            SLATE_STATE_ROOT: join(root, "state"),
+            ...env,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const exitCode = await command.exited;
+      return {
+        exitCode,
+        stdout: await new Response(command.stdout).text(),
+        stderr: (await new Response(command.stderr).text()).trim(),
+      };
+    };
+    const japanese = await run({ LANG: "ja_JP.UTF-8" });
+    const english = await run({ LANG: "en_US.UTF-8" });
+    const unset = await run({});
+    const overridden = await run({ LANG: "ja_JP.UTF-8", LC_ALL: "C" });
+    expect(japanese.stderr).toBe(
+      "バックアップ先は未作成のディレクトリーを指定してください。",
+    );
+    expect(english.stderr).toBe(
+      "Specify a backup destination that does not exist yet.",
+    );
+    expect(unset.stderr).toBe(english.stderr);
+    expect(overridden.stderr).toBe(english.stderr);
+    for (const result of [japanese, english, unset, overridden]) {
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+    }
+    const syntax =
+      "backup --output PATH | restore --input PATH --vault-root PATH --state-root PATH [--dry-run]";
+    const missing = ["restore", "--input", join(root, "existing")];
+    expect((await run({ LANG: "ja_JP.UTF-8" }, missing)).stderr).toBe(
+      `使い方: ${syntax}`,
+    );
+    expect((await run({}, missing)).stderr).toBe(`usage: ${syntax}`);
+    for (const [extra, ja, en] of [
+      [
+        "--bogus",
+        "使えない引数です: --bogus",
+        "This argument is not supported: --bogus",
+      ],
+      [
+        "/tmp/O'Brien's\nnotes",
+        "使えない引数です: /tmp/O'Brien's\nnotes",
+        "This argument is not supported: /tmp/O'Brien's\nnotes",
+      ],
+      [
+        "--vault-root",
+        "値の指定が正しくありません: --vault-root",
+        "The value of this option is missing or not valid: --vault-root",
+      ],
+    ] as const) {
+      const wrong = [...missing, extra];
+      expect((await run({ LANG: "ja_JP.UTF-8" }, wrong)).stderr).toBe(
+        `${ja}\n使い方: ${syntax}`,
+      );
+      expect((await run({}, wrong)).stderr).toBe(`${en}\nusage: ${syntax}`);
+    }
+    const overlapping = ["backup", "--output", join(root, "vault/backup")];
+    expect((await run({ LANG: "ja_JP.UTF-8" }, overlapping)).stderr).toBe(
+      "Vault、状態ディレクトリー、バックアップは、互いに含まない場所を指定してください。",
+    );
+    expect((await run({}, overlapping)).stderr).toBe(
+      "Specify separate locations for the vault, the state directory and the backup. None may contain another.",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

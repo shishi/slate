@@ -5,6 +5,7 @@ import { deleteCharBackward, redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -12,7 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ApiError, NetworkError, PendingMutationError } from "./api/client";
 import { putPendingOperation } from "./storage/byte-snapshots";
 import { deleteSlateDatabase, openSlateDatabase } from "./storage/database";
@@ -1626,7 +1627,16 @@ describe("App", () => {
     const original = navigator.locks;
     Object.defineProperty(navigator, "locks", {
       configurable: true,
-      value: { request: () => new Promise(() => {}) },
+      value: {
+        request: (
+          _name: string,
+          options: LockOptions,
+          callback: (lock: null) => unknown,
+        ) =>
+          options.ifAvailable
+            ? Promise.resolve(callback(null))
+            : new Promise(() => {}),
+      },
     });
     const saveText = vi.fn(createApi().saveText);
     const enqueueDraft = vi.fn(async () => undefined);
@@ -1751,6 +1761,165 @@ describe("App", () => {
     }
   });
 
+  describe("input after a document opens", () => {
+    const originalLocks = navigator.locks;
+    let queued: (() => Promise<void>) | undefined;
+
+    beforeEach(() => {
+      queued = undefined;
+      vi.stubGlobal(
+        "BroadcastChannel",
+        class {
+          postMessage() {}
+          close() {}
+        },
+      );
+    });
+
+    afterEach(() => {
+      cleanup();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: originalLocks,
+      });
+      vi.unstubAllGlobals();
+    });
+
+    function stubLocks(available: boolean) {
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async (
+            _name: string,
+            options: LockOptions,
+            callback: (lock: object | null) => Promise<void>,
+          ) => {
+            if (options.ifAvailable) return callback(available ? {} : null);
+            if (available) return callback({});
+            return new Promise<void>((resolve) => {
+              queued = async () => resolve(await callback({}));
+            });
+          },
+        },
+      });
+    }
+
+    test("shows an opened document only when it accepts input", async () => {
+      stubLocks(true);
+      const acquisition =
+        Promise.withResolvers<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+      const readEditingFile = vi.fn(() => acquisition.promise);
+      const readCachedFile = vi.fn(createApi().readFile);
+      render(<App api={createApi({ readCachedFile, readEditingFile })} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await waitFor(() => expect(readEditingFile).toHaveBeenCalled());
+      expect(
+        screen.queryByRole("textbox", { name: "本文エディター" }),
+      ).not.toBeInTheDocument();
+
+      await act(async () =>
+        acquisition.resolve(await createApi().readFile("note.md")),
+      );
+      expect(
+        await screen.findByRole("textbox", { name: "本文エディター" }),
+      ).toHaveAttribute("contenteditable", "true");
+      // Each read of a large file adds to the wait.
+      expect(readEditingFile).toHaveBeenCalledOnce();
+      expect(readCachedFile).not.toHaveBeenCalled();
+    });
+
+    test("shows the device's copy when the editing read fails", async () => {
+      stubLocks(true);
+      const readEditingFile = vi.fn(async () => {
+        throw new Error("storage failed");
+      });
+      render(
+        <App
+          api={createApi({
+            readCachedFile: createApi().readFile,
+            readEditingFile,
+          })}
+        />,
+      );
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      expect(
+        await screen.findByRole("textbox", { name: "本文エディター" }),
+      ).toHaveAttribute("contenteditable", "false");
+    });
+
+    test("keeps the focused editor when this tab becomes the owner", async () => {
+      stubLocks(false);
+      render(<App api={createApi()} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      const editor = await screen.findByRole("textbox", {
+        name: "本文エディター",
+      });
+      expect(editor).toHaveAttribute("contenteditable", "false");
+      act(() => editor.focus());
+      expect(editor).toHaveFocus();
+
+      await act(async () => void queued?.());
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        ).toHaveAttribute("contenteditable", "true"),
+      );
+      expect(
+        screen.getByRole("textbox", { name: "本文エディター" }),
+      ).toHaveFocus();
+    });
+
+    test("releases the edit lock of a document that another choice replaced", async () => {
+      const held = new Set<string>();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async (
+            name: string,
+            _options: LockOptions,
+            callback: (lock: object | null) => Promise<void>,
+          ) => {
+            held.add(name);
+            await callback({});
+            held.delete(name);
+          },
+        },
+      });
+      const first =
+        Promise.withResolvers<Awaited<ReturnType<BrowserApi["readFile"]>>>();
+      const api = createApi({
+        getTree: async () => ({
+          entries: ["note.md", "other.md"].map((path) => ({
+            path,
+            type: "file" as const,
+            hidden: false,
+            updatedAt: "2026-08-28T00:00:00.000Z",
+          })),
+        }),
+      });
+      const readEditingFile = vi.fn((path: string) =>
+        path === "note.md" ? first.promise : api.readFile(path),
+      );
+      render(<App api={{ ...api, readEditingFile }} />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole("treeitem", { name: "note.md" }));
+      await waitFor(() =>
+        expect(readEditingFile).toHaveBeenCalledWith("note.md"),
+      );
+      fireEvent.click(screen.getByRole("treeitem", { name: "other.md" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "本文エディター" }),
+        ).toHaveAttribute("contenteditable", "true"),
+      );
+      await act(async () => first.resolve(await api.readFile("note.md")));
+      await waitFor(() => expect([...held]).toEqual(["slate-edit:other.md"]));
+    });
+  });
+
   test.each(["handoff", "close"] as const)(
     "releases a document acquisition after %s",
     async (action) => {
@@ -1773,9 +1942,10 @@ describe("App", () => {
         value: {
           request: async (
             _name: string,
-            _options: unknown,
-            callback: () => Promise<void>,
+            options: LockOptions,
+            callback: (lock?: null) => Promise<void>,
           ) => {
+            if (options.ifAvailable) return callback(null);
             if (requested) return new Promise(() => {});
             requested = true;
             await Promise.resolve();
@@ -8685,6 +8855,351 @@ describe("App", () => {
     expect(screen.getByRole("alert")).not.toHaveTextContent("一括移動");
   });
 
+  describe.each([false, true])("Trash result notice, batch=%s", (batch) => {
+    const queuedText = batch
+      ? "2項目のごみ箱への移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。"
+      : "ごみ箱への移動を端末に保持しました。送信前なら元に戻せます。再接続後に同期します。";
+    const settledText = {
+      confirmed: batch
+        ? "2項目をごみ箱へ移動しました。"
+        : "ごみ箱へ移動しました。",
+      rejected: `${batch ? "note.md、notes/day.md" : "note.md"} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。最新の一覧を確認してから、もう一度ごみ箱へ移動してください。`,
+      conflicted: `${batch ? "note.md、notes/day.md" : "note.md"} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。競合しているファイルを開いて版を選んでから、もう一度ごみ箱へ移動してください。`,
+    };
+
+    async function startTrash() {
+      const started = Promise.withResolvers<string>();
+      const answer = Promise.withResolvers<void>();
+      const trash = async (operationId: string) => {
+        started.resolve(operationId);
+        await answer.promise;
+        return {
+          ...operationResult(
+            operationId,
+            batch ? "batch_trash" : "trash",
+            "note.md",
+          ),
+          queued: true,
+        };
+      };
+      const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+        async (request) =>
+          operationResult(request.operationId, "undo", "note.md"),
+      );
+      const api = createApi({
+        trashEntry: ({ operationId }) => trash(operationId),
+        trashEntries: ({ operationId }) => trash(operationId),
+        undoOperation,
+      });
+      const sync = {
+        enqueueDraft: async () => undefined,
+        flushDrafts: async () => undefined,
+        state: {
+          status: "synced" as const,
+          persistentStorage: true,
+          pendingCount: 0,
+          conflicts: [],
+        },
+      };
+      const view = render(<App api={api} sync={sync} />);
+      await settleEffects();
+      const note = screen.getByRole("treeitem", { name: "note.md" });
+      if (batch) {
+        fireEvent.click(note, { ctrlKey: true });
+        fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+          ctrlKey: true,
+        });
+      }
+      fireEvent.contextMenu(note);
+      fireEvent.click(
+        screen.getByRole("menuitem", {
+          name: batch ? "選択項目をごみ箱へ移動" : "ごみ箱へ移動",
+        }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: batch ? "2項目をごみ箱へ移動する" : "ごみ箱へ移動する",
+        }),
+      );
+      const operationId = await started.promise;
+      const settle = async (outcome: keyof typeof settledText) => {
+        const trash = {
+          operationId,
+          paths: batch ? ["note.md", "notes/day.md"] : ["note.md"],
+        };
+        view.rerender(
+          <App
+            api={api}
+            sync={{
+              ...sync,
+              state: {
+                ...sync.state,
+                ...(outcome === "confirmed"
+                  ? { confirmedTrash: { ...trash, batch } }
+                  : {
+                      rejectedTrash: {
+                        ...trash,
+                        conflict: outcome === "conflicted",
+                      },
+                    }),
+              },
+            }}
+          />,
+        );
+        await settleEffects();
+      };
+      const finish = async () => {
+        await act(async () => answer.resolve());
+        await waitFor(() =>
+          expect(
+            screen.queryByRole("dialog", { name: /ごみ箱/ }),
+          ).not.toBeInTheDocument(),
+        );
+        await settleEffects();
+      };
+      return { operationId, settle, finish, undoOperation };
+    }
+
+    test.each(["confirmed", "rejected", "conflicted"] as const)(
+      "keeps the %s result that sync reported first",
+      async (outcome) => {
+        const { settle, finish, operationId, undoOperation } =
+          await startTrash();
+        await settle(outcome);
+        await finish();
+        expect(screen.getByText(settledText[outcome])).toBeVisible();
+        expect(screen.queryByText(queuedText)).toBeNull();
+        const undo = { name: "ファイル操作を元に戻す" };
+        if (outcome !== "confirmed") {
+          expect(screen.queryByRole("button", undo)).toBeNull();
+          return;
+        }
+        fireEvent.click(screen.getByRole("button", undo));
+        await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+        expect(undoOperation.mock.calls[0]?.[0].targetOperationId).toBe(
+          operationId,
+        );
+      },
+    );
+
+    test.each(["confirmed", "rejected", "conflicted"] as const)(
+      "replaces the pending notice once sync reports the %s result",
+      async (outcome) => {
+        const { settle, finish } = await startTrash();
+        await finish();
+        expect(screen.getByText(queuedText)).toBeVisible();
+        await settle(outcome);
+        expect(screen.getByText(settledText[outcome])).toBeVisible();
+        expect(screen.queryByText(queuedText)).toBeNull();
+      },
+    );
+  });
+
+  describe.each(["paste", "paste several", "duplicate"] as const)(
+    "copy result notice, %s",
+    (kind) => {
+      const queuedText = "複製を端末に保持しました。再接続後に同期します。";
+      const paths =
+        kind === "paste several"
+          ? ["archive/note.md", "archive/day.md"]
+          : [kind === "paste" ? "archive/note.md" : "copied.md"];
+      const settledText = {
+        confirmed: `${paths.length}項目を複製しました。`,
+        rejected:
+          "複製先に同名の項目があるため、複製を保留しています。保存したローカル版を保持しています。複製後に編集していなければ保留を取り消せます。",
+      };
+
+      async function startCopy() {
+        const started = Promise.withResolvers<string>();
+        const answer = Promise.withResolvers<void>();
+        const copy = async (operationId: string) => {
+          started.resolve(operationId);
+          await answer.promise;
+          return {
+            ...operationResult(operationId, "duplicate", paths[0] ?? ""),
+            queued: true,
+          };
+        };
+        const undoOperation = vi.fn<BrowserApi["undoOperation"]>(
+          async (request) =>
+            operationResult(request.operationId, "undo", paths[0] ?? ""),
+        );
+        const tree = await createApi().getTree();
+        const api = createApi({
+          getTree: async () => ({
+            ...tree,
+            entries: [
+              ...tree.entries,
+              { path: "archive", type: "directory" as const, hidden: false },
+            ],
+          }),
+          duplicateEntry: ({ operationId }) => copy(operationId),
+          duplicateEntries: ({ operationId }) => copy(operationId),
+          undoOperation,
+        });
+        const sync = {
+          enqueueDraft: async () => undefined,
+          flushDrafts: async () => undefined,
+          state: {
+            status: "synced" as const,
+            persistentStorage: true,
+            pendingCount: 0,
+            conflicts: [],
+          },
+        };
+        const view = render(<App api={api} sync={sync} />);
+        await settleEffects();
+        const note = screen.getByRole("treeitem", { name: "note.md" });
+        if (kind === "duplicate") {
+          fireEvent.contextMenu(note);
+          fireEvent.click(screen.getByRole("menuitem", { name: "複製" }));
+          const dialog = within(screen.getByRole("dialog"));
+          fireEvent.change(dialog.getByRole("textbox"), {
+            target: { value: "copied.md" },
+          });
+          fireEvent.click(dialog.getByRole("button", { name: "複製" }));
+        } else {
+          if (kind === "paste several") {
+            fireEvent.click(note, { ctrlKey: true });
+            fireEvent.click(screen.getByRole("treeitem", { name: "day.md" }), {
+              ctrlKey: true,
+            });
+          }
+          fireEvent.contextMenu(note);
+          fireEvent.click(
+            screen.getByRole("menuitem", {
+              name: kind === "paste" ? "コピー" : "選択項目をコピー",
+            }),
+          );
+          fireEvent.click(
+            openEntryActions("archive").getByRole("menuitem", {
+              name: "貼り付け",
+            }),
+          );
+        }
+        const operationId = await started.promise;
+        const copyKind =
+          kind === "paste several" ? ("batch" as const) : ("single" as const);
+        const settle = async (outcome: keyof typeof settledText) => {
+          const copied = { operationId, paths, copy: copyKind };
+          view.rerender(
+            <App
+              api={api}
+              sync={{
+                ...sync,
+                state: {
+                  ...sync.state,
+                  ...(outcome === "confirmed"
+                    ? { confirmedUploadBatch: copied }
+                    : { rejectedCopy: copied, pendingCopy: copied }),
+                },
+              }}
+            />,
+          );
+          await settleEffects();
+        };
+        const finish = async () => {
+          await act(async () => answer.resolve());
+          await settleEffects();
+        };
+        return { operationId, settle, finish, undoOperation };
+      }
+
+      test.each(["confirmed", "rejected"] as const)(
+        "keeps the %s result that sync reported first",
+        async (outcome) => {
+          const { settle, finish, operationId, undoOperation } =
+            await startCopy();
+          await settle(outcome);
+          await finish();
+          expect(screen.getByText(settledText[outcome])).toBeVisible();
+          expect(screen.queryByText(queuedText)).toBeNull();
+          fireEvent.click(
+            screen.getByRole("button", { name: "ファイル操作を元に戻す" }),
+          );
+          await waitFor(() => expect(undoOperation).toHaveBeenCalledOnce());
+          expect(undoOperation.mock.calls[0]?.[0].targetOperationId).toBe(
+            operationId,
+          );
+        },
+      );
+
+      test.each(["confirmed", "rejected"] as const)(
+        "replaces the pending notice once sync reports the %s result",
+        async (outcome) => {
+          const { settle, finish } = await startCopy();
+          await finish();
+          expect(screen.getByText(queuedText)).toBeVisible();
+          await settle(outcome);
+          expect(screen.getByText(settledText[outcome])).toBeVisible();
+          expect(screen.queryByText(queuedText)).toBeNull();
+        },
+      );
+    },
+  );
+
+  test("keeps the result of an upload that sync confirmed while the list refreshed", async () => {
+    const started = Promise.withResolvers<string>();
+    const listed = Promise.withResolvers<void>();
+    let uploading = false;
+    const base = createApi();
+    const api = createApi({
+      getCachedTree: async () => {
+        if (uploading) await listed.promise;
+        return base.getTree();
+      },
+      uploadFiles: async ({ operationId }) => {
+        uploading = true;
+        started.resolve(operationId);
+        return {
+          ...operationResult(operationId, "batch_upload", "notes/up.txt"),
+          queued: true,
+        };
+      },
+    });
+    const sync = {
+      enqueueDraft: async () => undefined,
+      flushDrafts: async () => undefined,
+      state: {
+        status: "synced" as const,
+        persistentStorage: true,
+        pendingCount: 0,
+        conflicts: [],
+      },
+    };
+    const view = render(<App api={api} sync={sync} />);
+    await settleEffects();
+    fireEvent.click(
+      openEntryActions("notes").getByRole("menuitem", {
+        name: "ファイルをアップロード",
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText("ファイル一覧へファイルをアップロード"),
+      { target: { files: [new File(["up"], "up.txt")] } },
+    );
+    const operationId = await started.promise;
+    await settleEffects();
+    view.rerender(
+      <App
+        api={api}
+        sync={{
+          ...sync,
+          state: {
+            ...sync.state,
+            confirmedUploadBatch: { operationId, paths: ["notes/up.txt"] },
+          },
+        }}
+      />,
+    );
+    await settleEffects();
+    await act(async () => listed.resolve());
+    await settleEffects();
+    expect(
+      screen.getByText("notes に1件のファイルをアップロードしました。"),
+    ).toBeVisible();
+  });
+
   test("leaves failed batch Trash compensation to the server", async () => {
     const trashEntry = vi.fn(createApi().trashEntry);
     const restoreTrash = vi.fn(createApi().restoreTrash);
@@ -9614,9 +10129,11 @@ describe("App", () => {
       />,
     );
 
+    expect(screen.getByText("復旧が必要")).toBeVisible();
+    fireEvent.click(screen.getByLabelText(/現在の文書の保存状態/));
     expect(
       screen.getByText(
-        "移動前の編集を復旧用に保持しました。ファイルを開き直してください。",
+        "移動前の編集を復旧用に保持しました。ファイルを開き直して、復旧先を選んでください。",
       ),
     ).toBeVisible();
   });
@@ -11344,7 +11861,7 @@ describe("App", () => {
                 {
                   sourcePath: "notes/removed.md",
                   kind: "markdown",
-                  lastSeenAt: "2026-08-31T01:00:00.000Z",
+                  lastSeenAt: new Date(2026, 7, 31, 10).toISOString(),
                 },
               ],
             },
@@ -11363,7 +11880,7 @@ describe("App", () => {
                 {
                   sourcePath: "notes/removed.md",
                   kind: "markdown",
-                  lastSeenAt: "2026-08-31T01:00:00.000Z",
+                  lastSeenAt: new Date(2026, 7, 31, 10).toISOString(),
                 },
               ],
             },
@@ -11887,6 +12404,66 @@ describe("App", () => {
     ).toBeVisible();
     expect(scanStarts).toBe(2);
   });
+
+  test.each(["before", "after"] as const)(
+    "reports a failed orphan recheck %s the trash confirmation where the user is looking",
+    async (stage) => {
+      const candidate = {
+        path: "_assets/orphan.png",
+        size: 12,
+        updatedAt: "2026-08-31T00:00:00.000Z",
+        reason: "no_current_reference" as const,
+        knownReferences: [],
+      };
+      const complete = {
+        ...scan,
+        status: "complete" as const,
+        orphanAssets: [candidate],
+      };
+      const successfulScans = stage === "before" ? 1 : 2;
+      let scanStarts = 0;
+      const api = createApi({
+        getTree: async () => ({
+          entries: [
+            { path: "_assets", type: "directory", hidden: false },
+            {
+              path: candidate.path,
+              type: "file",
+              hidden: false,
+              size: candidate.size,
+            },
+          ],
+        }),
+        getScanStatus: async () => complete,
+        startScan: async () => {
+          scanStarts += 1;
+          if (scanStarts > successfulScans) throw new Error("scan_failed");
+          return complete;
+        },
+      });
+      render(<App api={api} />);
+      await settleEffects();
+      fireEvent.click(
+        await screen.findByRole("tab", { name: "未参照ファイル 1" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "_assets/orphan.png をごみ箱へ移動",
+        }),
+      );
+      if (stage === "after")
+        fireEvent.click(
+          within(await screen.findByRole("dialog")).getByRole("button", {
+            name: "ごみ箱へ移動する",
+          }),
+        );
+      const shown =
+        stage === "before"
+          ? screen.getByRole("region", { name: "未参照ファイル" })
+          : screen.getByRole("dialog");
+      expect(await within(shown).findByRole("alert")).toBeVisible();
+    },
+  );
 
   test("distinguishes an incomplete orphan analysis from a confirmed empty result", async () => {
     const api = createApi({

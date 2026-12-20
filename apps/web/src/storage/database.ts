@@ -347,6 +347,11 @@ export type SettingRecord =
       /** Present while records of an earlier layout may still embed their bytes. */
       key: "embeddedBytesPending" | "localFilesMigrationPending";
       value: true;
+    }
+  | {
+      /** Where this device keeps file contents. Fixed at the first start. */
+      key: "fileStorage";
+      value: "opfs" | "indexeddb";
     };
 
 export type MoveRedirectMapping = {
@@ -501,6 +506,7 @@ export class DatabaseMigrationRequiredError extends Error {
 const DATABASE_VERSION = 9;
 const EMBEDDED_BYTES_PENDING = "embeddedBytesPending";
 const DATABASE_OPEN_START_TIMEOUT_MS = 2_000;
+const DATABASE_DELETE_BLOCKED_TIMEOUT_MS = 2_000;
 // Rejected open promises can still leave uncancellable requests in IndexedDB's queue.
 const pendingRawOpenings = new Map<string, Set<Promise<SlateDatabase>>>();
 
@@ -1006,13 +1012,18 @@ export async function readPendingTrashOperations(
 }
 
 export async function deleteSlateDatabase(name = "slate"): Promise<void> {
+  let blockedTimer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve, reject) => {
     void deleteDB(name, {
       blocked() {
-        reject(new Error("local_database_delete_blocked"));
+        // WebKit also reports a connection that has not finished closing.
+        blockedTimer = setTimeout(
+          () => reject(new Error("local_database_delete_blocked")),
+          DATABASE_DELETE_BLOCKED_TIMEOUT_MS,
+        );
       },
     }).then(resolve, reject);
-  });
+  }).finally(() => clearTimeout(blockedTimer));
 }
 
 export async function writeDraft(

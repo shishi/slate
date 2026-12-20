@@ -305,6 +305,27 @@ function ListPropertyEditor({
   );
 }
 
+type Feedback = { key: string | null; text: string };
+
+function FeedbackMessage({
+  feedback,
+  role,
+}: {
+  feedback: Feedback;
+  role: "alert" | "status";
+}) {
+  const ref = useRef<HTMLParagraphElement>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a repeated result must come back into view.
+  useEffect(() => {
+    ref.current?.scrollIntoView?.({ block: "nearest" });
+  }, [feedback]);
+  return (
+    <p ref={ref} role={role}>
+      {feedback.text}
+    </p>
+  );
+}
+
 function PropertyEditor({
   property,
   source,
@@ -315,6 +336,7 @@ function PropertyEditor({
   onConvert,
   typeBusy,
   conversionBlocked,
+  feedback,
 }: {
   property: FrontmatterProperty;
   source: string;
@@ -325,6 +347,7 @@ function PropertyEditor({
   onConvert?: (key: string, kind: PropertyType) => void;
   typeBusy: boolean;
   conversionBlocked: boolean;
+  feedback: ReactNode;
 }) {
   const [nextKey, setNextKey] = useState(property.key);
   useEffect(() => setNextKey(property.key), [property.key]);
@@ -447,6 +470,7 @@ function PropertyEditor({
           }
         />
       )}
+      {feedback}
     </section>
   );
 }
@@ -476,7 +500,7 @@ export function MarkdownProperties({
   const [types, setTypes] = useState<PropertyTypes>({});
   const [typesReady, setTypesReady] = useState(false);
   const [typeBusy, setTypeBusy] = useState(false);
-  const [typeMessage, setTypeMessage] = useState<string | null>(null);
+  const [typeMessage, setTypeMessage] = useState<Feedback | null>(null);
   const typesGeneration = useRef(0);
   const getTypes = api?.getPropertyTypes;
   useEffect(() => {
@@ -494,7 +518,10 @@ export function MarkdownProperties({
         },
         () => {
           if (active && generation === typesGeneration.current)
-            setTypeMessage(messages.properties.loadTypesFailed);
+            setTypeMessage({
+              key: null,
+              text: messages.properties.loadTypesFailed,
+            });
         },
       );
     };
@@ -514,18 +541,20 @@ export function MarkdownProperties({
     try {
       const result = await api.setPropertyType(key, kind);
       if (generation === typesGeneration.current) setTypes(result);
-      setTypeMessage(messages.properties.savedType);
+      setTypeMessage({ key, text: messages.properties.savedType });
     } catch (error) {
-      setTypeMessage(
-        error instanceof NetworkError
-          ? messages.properties.saveTypeUnconfirmed
-          : messages.properties.saveTypeFailed,
-      );
+      setTypeMessage({
+        key,
+        text:
+          error instanceof NetworkError
+            ? messages.properties.saveTypeUnconfirmed
+            : messages.properties.saveTypeFailed,
+      });
     } finally {
       setTypeBusy(false);
     }
   };
-  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<Feedback | null>(null);
   const [newKey, setNewKey] = useState("");
   const [newKind, setNewKind] = useState<KindSelection>("");
   const [newValue, setNewValue] = useState<EditableScalarValue | null>(null);
@@ -538,6 +567,7 @@ export function MarkdownProperties({
     sourceRef.current = source;
     setRepairPreview(null);
     setRepairMessage(null);
+    setMutationError(null);
   }, [source]);
 
   const previewRepair = async () => {
@@ -587,17 +617,20 @@ export function MarkdownProperties({
     }
   };
 
-  const apply = (result: FrontmatterPatchResult): boolean => {
+  const apply = (
+    key: string | null,
+    result: FrontmatterPatchResult,
+  ): boolean => {
     if (!result.ok) {
-      setMutationError(patchErrorMessage(result));
+      setMutationError({ key, text: patchErrorMessage(result) });
       return false;
     }
     setMutationError(null);
     if (result.source !== source) onChange(result.source);
     return true;
   };
-  const invalidNumber = () =>
-    setMutationError(messages.properties.finiteNumber);
+  const invalidNumber = (key: string | null) =>
+    setMutationError({ key, text: messages.properties.finiteNumber });
   const selectNewKind = (kind: KindSelection) => {
     setNewKind(kind);
     setNewValue(kind ? valueForKind(kind) : null);
@@ -700,7 +733,10 @@ export function MarkdownProperties({
         </section>
       ) : null}
       {repairMessage ? <p role="status">{repairMessage}</p> : null}
-      {typeMessage ? <p role="status">{typeMessage}</p> : null}
+      {typeMessage &&
+      !editableProperties.some(({ key }) => key === typeMessage.key) ? (
+        <p role="status">{typeMessage.text}</p>
+      ) : null}
       {editableProperties.length === 0 ? (
         <p>{messages.properties.empty}</p>
       ) : (
@@ -716,8 +752,18 @@ export function MarkdownProperties({
               }
               onConvert={onConvertProperty}
               conversionBlocked={Boolean(repairBlockedReason)}
-              apply={apply}
-              invalidNumber={invalidNumber}
+              apply={(result) => apply(property.key, result)}
+              invalidNumber={() => invalidNumber(property.key)}
+              feedback={
+                <>
+                  {typeMessage?.key === property.key ? (
+                    <FeedbackMessage feedback={typeMessage} role="status" />
+                  ) : null}
+                  {mutationError?.key === property.key ? (
+                    <FeedbackMessage feedback={mutationError} role="alert" />
+                  ) : null}
+                </>
+              }
               key={property.key}
               property={property}
               source={source}
@@ -725,7 +771,6 @@ export function MarkdownProperties({
           ))}
         </div>
       )}
-      {mutationError ? <p role="alert">{mutationError}</p> : null}
       <section
         aria-label={messages.properties.add}
         className="property-addition"
@@ -746,7 +791,7 @@ export function MarkdownProperties({
           <ScalarInput
             label={messages.properties.newValue}
             onChange={setNewValue}
-            onInvalidNumber={invalidNumber}
+            onInvalidNumber={() => invalidNumber(null)}
             value={newValue}
           />
         ) : null}
@@ -754,7 +799,7 @@ export function MarkdownProperties({
           disabled={!newKey.trim() || !newValue}
           onClick={() => {
             if (!newValue) return;
-            if (apply(addFrontmatterProperty(source, newKey, newValue))) {
+            if (apply(null, addFrontmatterProperty(source, newKey, newValue))) {
               setNewKey("");
               setNewKind("");
               setNewValue(null);
@@ -765,6 +810,9 @@ export function MarkdownProperties({
           {messages.properties.add}
         </button>
       </section>
+      {mutationError?.key === null ? (
+        <FeedbackMessage feedback={mutationError} role="alert" />
+      ) : null}
     </PropertiesContainer>
   );
 }

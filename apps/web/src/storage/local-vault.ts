@@ -9,6 +9,7 @@ import { readStoredBytes } from "./bytes";
 import {
   deleteSlateDatabase,
   durableTransaction,
+  openSlateDatabase,
   type SlateDatabase,
 } from "./database";
 import {
@@ -21,6 +22,7 @@ import {
   parentDirectory,
   readOpfsFile,
   removeOpfsFile,
+  setOpfsInUse,
   supportsOpfsWrites,
 } from "./opfs-file";
 
@@ -354,16 +356,53 @@ class IndexedDbLocalVault implements LocalVault {
   }
 }
 
+function chooseFileStorage(database: SlateDatabase, opfsOpened: boolean) {
+  const stores = [...database.objectStoreNames];
+  return commitAtomically(
+    durableTransaction(database, stores),
+    async (transaction) => {
+      const settings = transaction.objectStore("settings");
+      const stored = await settings.get("fileStorage");
+      if (stored?.key === "fileStorage") return stored.value;
+      const counts = await Promise.all(
+        stores.map((store) => transaction.objectStore(store).count()),
+      );
+      // These records already rule out a fallback, and a full device cannot store another.
+      if (counts.some((count) => count > 0)) return "opfs";
+      const value = opfsOpened ? "opfs" : "indexeddb";
+      await settings.put({ key: "fileStorage", value });
+      return value;
+    },
+  );
+}
+
+/**
+ * Returns undefined when this device keeps its files in IndexedDB. Safari and
+ * Firefox private windows have getDirectory() but reject it, and a passing
+ * failure looks the same. Only a device without any records may fall back then:
+ * otherwise files already in OPFS would seem missing.
+ */
+async function openOpfsRoot(
+  database: SlateDatabase,
+): Promise<FileSystemDirectoryHandle | undefined> {
+  if (typeof navigator.storage?.getDirectory !== "function") return undefined;
+  const stored = await database.get("settings", "fileStorage");
+  if (stored?.value === "indexeddb") return undefined;
+  const opening = navigator.storage.getDirectory();
+  const opened = await opening.then(
+    () => true,
+    () => false,
+  );
+  const storage = stored?.value ?? (await chooseFileStorage(database, opened));
+  return storage === "indexeddb" ? undefined : opening;
+}
+
 export async function createLocalVault(
   database: SlateDatabase,
 ): Promise<LocalVault & { close(): Promise<void> }> {
-  const storage = navigator.storage as
-    | (StorageManager & {
-        getDirectory?: () => Promise<FileSystemDirectoryHandle>;
-      })
-    | undefined;
-  if (typeof storage?.getDirectory === "function") {
-    const root = await storage.getDirectory();
+  const root = await openOpfsRoot(database);
+  setOpfsInUse(Boolean(root));
+  if (root) {
     if (navigator.locks)
       await navigator.locks.request(
         uploadStageLock,
@@ -397,10 +436,18 @@ export async function eraseLocalVault(): Promise<void> {
   if (typeof caches !== "undefined")
     await caches.delete("slate-shared-attachments");
   if (typeof navigator.storage?.getDirectory === "function") {
-    const root = (await navigator.storage.getDirectory()) as DirectoryHandle;
-    for await (const [name] of root.entries()) {
-      await root.removeEntry(name, { recursive: true });
-    }
+    const root = (await navigator.storage.getDirectory().catch(async () => {
+      const database = await openSlateDatabase();
+      try {
+        return await openOpfsRoot(database);
+      } finally {
+        database.close();
+      }
+    })) as DirectoryHandle | undefined;
+    if (root)
+      for await (const [name] of root.entries()) {
+        await root.removeEntry(name, { recursive: true });
+      }
   }
   // A previous browser session may have used the fallback before OPFS existed.
   await deleteSlateDatabase("slate-local-vault");

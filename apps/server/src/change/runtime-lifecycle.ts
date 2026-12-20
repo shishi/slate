@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { pickEnvironmentLanguage } from "../../../../shared/language";
 import { loadConfig, type ServerConfig } from "../config";
 import {
   resolveWriteSafePath,
@@ -87,8 +88,12 @@ export async function openRuntimeLedger(
         : join(import.meta.dir, "../backup-cli.ts");
       const restoreVault = join(dirname(backup), `${basename(backup)}-vault`);
       const restoreState = join(dirname(backup), `${basename(backup)}-state`);
+      const reason = error instanceof Error ? error.message : "database_error";
+      const restoreCommand = `${quote(process.execPath)} ${quote(cli)} restore --input ${quote(backup)} --vault-root ${quote(restoreVault)} --state-root ${quote(restoreState)} --dry-run`;
       throw new Error(
-        `migration_failed: ${error instanceof Error ? error.message : "database_error"}\n移行前バックアップ: ${backup}\n既存データを上書きしない復元: ${quote(process.execPath)} ${quote(cli)} restore --input ${quote(backup)} --vault-root ${quote(restoreVault)} --state-root ${quote(restoreState)} --dry-run\n確認後は --dry-run を外して復元し、元のバージョンで復元先を指定して起動できます。`,
+        pickEnvironmentLanguage(process.env) === "ja"
+          ? `migration_failed: ${reason}\n移行前バックアップ: ${backup}\n既存データを上書きしない復元: ${restoreCommand}\n確認後は --dry-run を外して復元し、元のバージョンで復元先を指定して起動できます。`
+          : `migration_failed: ${reason}\nBackup before the migration: ${backup}\nRestore without overwriting existing data: ${restoreCommand}\nAfter checking, run it again without --dry-run to restore, then start the original version with the restored folders.`,
         { cause: error },
       );
     }

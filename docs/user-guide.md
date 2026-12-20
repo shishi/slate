@@ -285,7 +285,7 @@ This browser saves line wrapping, line numbers, synced scrolling, and the displa
 
 #### Display language
 
-Choose **Match the browser**, **日本語** (Japanese), or **English** under **Language (表示言語)**. You can also open the setting by entering "language" in the command palette. **Match the browser** is the default. It uses Japanese or English, whichever comes first in the language settings of the browser, and English if neither is listed.
+Choose **Match the browser**, **日本語** (Japanese), or **English** under **Language (表示言語)**. You can also open the setting by entering "language" in the command palette. **Match the browser** is the default. It uses Japanese or English, whichever comes first in the language settings of the browser, and English if neither is listed. The activity page opened directly at `/activity` uses the same choice, provided it is opened in the browser where you made it. The commands that back up and restore on the server do not use this setting. They follow the locale of the shell instead (see [Back up and restore](server-operations.md#back-up-and-restore)).
 
 Slate saves your edits on the device and reloads the page to switch languages. If the app is ready for offline use, it also switches while offline. The reload closes the settings and clears the undo history for typing. If **Files and links** has unsaved changes, save them before you switch. The choice stays only in this browser, and other open Slate tabs use it after you reload them.
 
@@ -329,7 +329,7 @@ The files, history, and trash on the server remain, as do the display language a
 
 ## Activity, diagnostics, and app updates
 
-Open activity with the waveform button in the action bar. It shows the operation history 100 items at a time, newest first. In **Record details**, you can read the operation ID, the resulting revision, and more. Filter with **Source** and **Operation type**, and go to the next page with **Older records**. **Show latest records** reloads while keeping the filters. While connected, you can also read it at `/activity`, which opens in the language of the browser. To restore body text, use change history.
+Open activity with the waveform button in the action bar. It shows the operation history 100 items at a time, newest first. In **Record details**, you can read the operation ID, the resulting revision, and more. Filter with **Source** and **Operation type**, and go to the next page with **Older records**. **Show latest records** reloads while keeping the filters. While connected, you can also read it at `/activity`, which opens in the display language you chose in Slate. If you have not chosen one, it follows the browser. To restore body text, use change history.
 
 **Diagnostics** in the right pane shows the path, reason, and remedy for each problem. Fix the problem and choose **Check again**. While Slate cannot get the latest diagnostics, it shows the previous results.
 

@@ -129,77 +129,69 @@ Data on devices where you kept the site data can be opened again after the serve
 
 ## OCI containers
 
-Containers are an alternative environment for deployment and running. Use Nix for development and standard checks. Provide Docker or Podman on the host.
+Use Nix on Linux to build the images. Install Docker with Compose, or Podman, on the host.
 
-`compose.yaml` starts Main and Run in separate containers and publishes them only to localhost on the host. They run as UID/GID `10001`. The first time, create empty storage folders. Use root only for the initialization that sets the owner.
+### Start Main and Run with Docker
 
-```sh
-mkdir -p data/compose-vault data/compose-state
-docker compose build
-docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
-docker compose up
-```
+`compose.yaml` starts Main and Run in separate containers as UID/GID `10001`. It publishes Main at `http://127.0.0.1:8787` and Run at `http://127.0.0.1:8789`. Run serves only the static execution host from a read-only file system. It mounts no vault, SQLite, environment files, or credentials.
 
-For existing data, UID/GID `10001` must also be able to read and write everything inside. Both folders are excluded from Git and the container build.
+1. Build and load the images.
 
-Main is at `http://127.0.0.1:8787`, and Run is at `http://127.0.0.1:8789`. The `html-run` target in `Containerfile` builds Run. Run contains only a static execution host. It mounts no vault, SQLite, environment files, or credentials, and its file system is read-only.
+   ```sh
+   nix run .#docker-load
+   ```
 
-### Build Docker images with Nix
+2. Set up the storage folders if you are starting with an empty vault and state folder. Only the `chown` command runs as root inside the container. If you are reusing existing data, make sure UID/GID `10001` can read and write the data and its folders. Git and the Nix image build exclude both folders.
 
-On Linux, use these commands in place of the Docker Compose steps above to match the development shell's Bun and GNU coreutils. Use a version of Docker Compose that supports `!reset`. Run `mkdir` and `chown` only when setting up empty storage for the first time.
+   ```sh
+   mkdir -p data/compose-vault data/compose-state
+   docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
+   ```
 
-```sh
-nix run .#docker-load
-mkdir -p data/compose-vault data/compose-state
-docker compose -f compose.yaml -f compose.nix.yaml run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
-docker compose -f compose.yaml -f compose.nix.yaml up
-```
+3. Start Slate.
 
-To update Slate, run the following command. Nix builds Main and Run separately and skips loading an image if Docker already has it with the same inputs. For example, changing only `html-run-server.ts` updates only Run.
+   ```sh
+   docker compose up -d
+   ```
 
-```sh
-nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml up -d
-```
-
-`compose.nix.yaml` uses the local images `slate:nix` and `slate-run:nix`. These tags are shared across Compose projects on the same Docker daemon. Use separate Docker daemons to run different builds from multiple working trees in parallel.
-
-To build archives without loading them, run `nix build --no-link --print-out-paths .#docker` for Main and `nix build --no-link --print-out-paths .#docker-run` for Run.
+For HTTPS, keep both [origin settings](#access-and-host-management) in `.env` for every start and update. To update Slate, repeat steps 1 and 3. Nix builds Main and Run separately and skips loading an image if Docker already has it with the same inputs. The image tags `slate:nix` and `slate-run:nix` are shared across Compose projects on the same Docker daemon. Use separate Docker daemons to run different builds in parallel.
 
 ### Start Main with Podman
 
-The following example starts only Main with rootless Podman. The normal HTML preview still works in this setup. Running scripts requires a separate Run.
+The following example starts Main with rootless Podman. You can preview HTML. To run scripts in HTML, you also need a separate Run.
 
 ```sh
+archive=$(nix build --no-link --print-out-paths .#docker)
+podman load --input "$archive"
 mkdir -p data/podman-vault data/podman-state
 podman unshare chown -R 10001:10001 data/podman-vault data/podman-state
-podman build -f Containerfile -t slate:local .
-podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" slate:local
+podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
 ```
+
+To build a Run archive, use `.#docker-run` in place of `.#docker` in the build command.
 
 ## Access and host management
 
-Manage TLS, Tailscale Services, and tailnet access policy on the host. Inside the container, Main listens on `0.0.0.0`, so keep the host side limited to localhost.
+Manage TLS, Tailscale Services, and tailnet access policy on the host. Inside the container, Main listens on `0.0.0.0`. Keep the host port bindings limited to localhost.
 
 To use two fixed HTTPS hosts, define the Services `slate` and `slate-run` in Tailscale. Register `tcp:443` for each, and prepare a tagged host. You also need MagicDNS and HTTPS. Follow the [official Tailscale instructions](https://tailscale.com/docs/features/tailscale-services) for Service approval and access settings. Clients on Tailscale 1.94 or later do not need to enable `accept-routes` to connect to Services.
 
-Change the DNS suffix below to the value shown in your admin console. The first time, initialize the Compose storage folders before you run these commands.
+In the repository root, create or edit the Git-ignored `.env` file. Set both origins there so Compose uses them on future updates. Replace the example DNS suffix with the value shown in your admin console. Shell variables take precedence over `.env`.
+
+```dotenv
+SLATE_MAIN_ORIGIN=https://slate.tailnet-name.ts.net
+SLATE_RUN_ORIGIN=https://slate-run.tailnet-name.ts.net
+```
+
+With these variables set, [start Main and Run with Docker](#start-main-and-run-with-docker). Then configure Tailscale Serve.
 
 ```sh
-export SLATE_MAIN_ORIGIN=https://slate.tailnet-name.ts.net
-export SLATE_RUN_ORIGIN=https://slate-run.tailnet-name.ts.net
-docker compose -f compose.yaml -f compose.tailscale.yaml up --build -d
 tailscale serve --service=svc:slate --https=443 http://127.0.0.1:8787
 tailscale serve --service=svc:slate-run --https=443 http://127.0.0.1:8789
 tailscale serve status
 ```
 
-For Nix images, set both origin variables above and replace only the `docker compose` line with the following command.
-
-```sh
-nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml -f compose.tailscale.yaml up -d
-```
-
-If the host needs approval, complete it first, and then open the HTTPS URL shown for Main. Set the origin of Main to that URL. Do not let the proxy remove Run's network restriction headers. Outside localhost, installing the PWA and working offline require HTTPS.
+If the host needs approval, complete it first, and then open the HTTPS URL shown for Main. Preserve Run's network restriction headers in the proxy. Outside localhost, installing the PWA and working offline require HTTPS.
 
 Use plain HTTP only to check online viewing and basic editing. For the conditions on exposing MCP, see the [MCP reference](mcp-reference.md).
 
@@ -252,6 +244,8 @@ bun run restore --input /backups/slate-copy --vault-root /data/restored-vault --
 ```
 
 The dry run does not create the destinations. The actual restore does not overwrite existing data either. After it succeeds, change the startup settings to the restored locations. Slate does not apply the settings in the manifest automatically. Start Slate from the restored locations and check the file contents, history, trash, and shared settings. Inside a container, pass the same arguments to `bun /app/apps/server/dist/backup-cli.js backup` or `restore`.
+
+The messages of `backup` and `restore` are in Japanese or English. The language comes from the first non-empty value of `LC_ALL`, `LC_MESSAGES`, and `LANG`, such as `ja_JP.UTF-8`. Any other value, including `C` and `POSIX`, or no value at all, gives English. The JSON output, the exit codes, and the error codes do not change. The migration failure message in the next section follows the same rule.
 
 If the restore is interrupted, you can run the same restore command again. The server refuses to start until both the vault and the state folder are in place. If an incomplete destination was changed externally, the restore stops without overwriting it.
 

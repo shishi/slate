@@ -386,4 +386,20 @@ describe("TrashPane", () => {
       expect(purgeTrash).toHaveBeenCalledWith("trash-first", "revision-first"),
     );
   });
+
+  test("does not call the trash empty when the list cannot be loaded", async () => {
+    render(
+      <TrashPane
+        listTrash={async () => {
+          throw new Error("server_unavailable");
+        }}
+        onRestored={vi.fn()}
+        purgeTrash={vi.fn()}
+        restoreTrash={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(screen.queryByText("ごみ箱は空です")).toBeNull();
+    expect(screen.queryByText("0件")).toBeNull();
+  });
 });

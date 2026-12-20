@@ -146,11 +146,13 @@ describe("StatusPage", () => {
           orphanAssets: [],
           orphanAnalysisComplete: true,
         }}
-        unavailable
+        errorDetails="再確認してください。"
         onRefresh={() => {}}
       />,
     );
-    expect(screen.getByRole("alert")).toHaveTextContent("再確認");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "再確認してください。前回取得した結果を表示しています。",
+    );
   });
 
   test("does not claim capabilities are available without measuring their state", () => {

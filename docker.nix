@@ -29,7 +29,7 @@ let
         ];
         outputHashMode = "recursive";
         outputHashAlgo = "sha256";
-        outputHash = "sha256-yuIQLchU+/4ESFpbTmVHYeU+DDs1e+C0irKBSFa4lOk=";
+        outputHash = "sha256-lsIPnVkeRr8Tszz0duy81x3hfOpDNkuqd1gz4Y/BgdE=";
       }
       ''
         export HOME=$TMPDIR

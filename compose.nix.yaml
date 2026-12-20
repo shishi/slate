@@ -1,9 +1,0 @@
-services:
-  slate:
-    build: !reset null
-    image: slate:nix
-    pull_policy: never
-  slate-run:
-    build: !reset null
-    image: slate-run:nix
-    pull_policy: never

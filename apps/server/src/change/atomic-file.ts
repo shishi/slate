@@ -76,7 +76,10 @@ async function openStableDirectory(path: string): Promise<{
     }
     throw error;
   }
-  const status = await handle.stat();
+  const status = await handle.stat().catch(async (error) => {
+    await handle.close().catch(() => {});
+    throw error;
+  });
   return {
     handle,
     identity: { dev: status.dev, ino: status.ino },
@@ -410,7 +413,12 @@ export async function renameNoReplaceAndSync(
     return;
   }
   const sourceParent = await openStableDirectory(dirname(source));
-  const destinationParent = await openStableDirectory(dirname(destination));
+  const destinationParent = await openStableDirectory(
+    dirname(destination),
+  ).catch(async (error) => {
+    await sourceParent.handle?.close().catch(() => {});
+    throw error;
+  });
   try {
     if (!sourceParent.handle || !destinationParent.handle) {
       throw new AtomicPathChangedError();

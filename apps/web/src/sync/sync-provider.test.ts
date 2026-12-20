@@ -2889,6 +2889,7 @@ describe("createOfflineApi", () => {
         synced: true,
         onlineOnly: false,
         lastAccessed: 1,
+        updatedAt: "2026-08-31T00:00:00.000Z",
         mediaType: "audio/wav",
       });
       let online = true;
@@ -2900,6 +2901,7 @@ describe("createOfflineApi", () => {
             revision: changed ? "new-revision" : revision,
             size: content.length,
             mediaType: "audio/wav",
+            updatedAt: "2026-08-31T00:00:00.000Z",
           };
         },
       } as unknown as BrowserApi;
@@ -2930,6 +2932,7 @@ describe("createOfflineApi", () => {
         await expect(api.readFile("audio.wav")).resolves.toMatchObject({
           kind: "binary",
           revision,
+          updatedAt: "2026-08-31T00:00:00.000Z",
         });
       await engine.stop();
     },
@@ -5954,17 +5957,17 @@ describe("createOfflineApi", () => {
       expect(await database.count("pendingOperations")).toBe(0);
       expect(server.get("keep.bin")?.content).toEqual(binary);
       if (changed) {
-        expect(
-          (await database.getAll("conflicts")).find(
-            (entry) => entry.path === notePath,
-          )?.localValue,
-        ).toBe(canonical);
-        const binaryConflict = (await database.getAll("conflicts")).find(
-          (entry) => entry.path === "new.bin",
+        const conflicts = await database.getAll("conflicts");
+        expect(conflicts.map((entry) => entry.path)).toEqual(["new.bin"]);
+        expect(engine.state.rejectedTrash).toMatchObject({
+          paths: [rootPath, "new.bin"],
+          conflict: true,
+        });
+        expect(new TextDecoder().decode(await vault.read(notePath))).toBe(
+          canonical,
         );
         expect(
-          binaryConflict &&
-            (await storedConflict(database, binaryConflict.operationId)),
+          await storedConflict(database, conflicts[0]?.operationId ?? ""),
         ).toMatchObject({
           localBytes: binary,
           serverBytes: new Uint8Array([9, 8, 7]),
@@ -7701,9 +7704,11 @@ describe("createOfflineApi", () => {
       await engine.synchronize();
       expect(trashEntry).toHaveBeenCalledOnce();
       if (kind === "directory" && changed) {
-        expect(engine.state.status).toBe("save_error");
-        expect(await database.count("pendingOperations")).toBe(1);
-        expect(await engine.cancelTrash("offline-trash")).toBe(true);
+        expect(engine.state.rejectedTrash).toEqual({
+          operationId: "offline-trash",
+          paths: ["trash-offline.bin"],
+          conflict: false,
+        });
         expect(await database.count("pendingOperations")).toBe(0);
         expect(await vault.list()).toEqual([]);
         return;

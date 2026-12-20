@@ -9,6 +9,7 @@ import { validateVaultPath } from "../domain/path-policy";
 import { VaultSearchCorpus } from "../vault/search-corpus";
 import type { VaultReader } from "../vault/vault-reader";
 import type { VaultScanner } from "../vault/vault-scanner";
+import { contentResponse } from "./content-response";
 
 const pathQuery = z
   .object({ path: z.string().min(1) })
@@ -415,16 +416,22 @@ export function registerVaultReadRoutes(
         }
         if (range) {
           const [start, end] = range;
-          return context.body(content.stream(range), 206, {
-            "Accept-Ranges": "bytes",
-            "Content-Length": String(end - start + 1),
-            "Content-Range": `bytes ${start}-${end}/${content.size}`,
-            "Content-Type": content.mediaType,
-            ETag: `"${content.revision}"`,
-            ...securityHeaders,
-          });
+          return await contentResponse(
+            context,
+            content,
+            206,
+            {
+              "Accept-Ranges": "bytes",
+              "Content-Length": String(end - start + 1),
+              "Content-Range": `bytes ${start}-${end}/${content.size}`,
+              "Content-Type": content.mediaType,
+              ETag: `"${content.revision}"`,
+              ...securityHeaders,
+            },
+            range,
+          );
         }
-        return context.body(content.stream(), 200, {
+        return await contentResponse(context, content, 200, {
           "Accept-Ranges": "bytes",
           "Content-Length": String(content.size),
           "Content-Type": content.mediaType,

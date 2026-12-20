@@ -25,6 +25,28 @@ export function editingProtectionAvailable(): boolean {
   return Boolean(navigator.locks && typeof BroadcastChannel !== "undefined");
 }
 
+/**
+ * Takes the edit lock of a document that is about to open, so that it can
+ * appear ready for input. Resolves null while another tab edits or waits.
+ */
+export function claimDocument(path: string): Promise<(() => void) | null> {
+  return new Promise((resolve) => {
+    navigator.locks
+      .request(
+        `${DOCUMENT_EDIT_LOCK_PREFIX}${path}`,
+        { ifAvailable: true },
+        (lock) => {
+          if (lock === null) {
+            resolve(null);
+            return;
+          }
+          return new Promise<void>((release) => resolve(release));
+        },
+      )
+      .catch(() => resolve(null));
+  });
+}
+
 // The lock lasts for the selected document's editing lifetime. Short storage
 // mutations continue to use the separate slate-browser-mutation lock.
 export class DocumentOwnership {
@@ -47,6 +69,8 @@ export class DocumentOwnership {
       flush: () => Promise<string | null>;
       changed: (state: OwnershipState, reason?: string) => void;
     },
+    /** Releases the lock from claimDocument; the content is already current. */
+    claim?: () => void,
   ) {
     this.#channel = new BroadcastChannel(`slate-edit:${path}`);
     this.#channel.onmessage = (event: MessageEvent<Message>) => {
@@ -69,7 +93,11 @@ export class DocumentOwnership {
         }
       }
     };
-    this.#enqueue();
+    if (claim) {
+      this.state = "editing";
+      this.#release = claim;
+      this.#findFollowers();
+    } else this.#enqueue();
     this.#channel.postMessage({ type: "hello", sender: this.#id });
   }
 
@@ -83,6 +111,24 @@ export class DocumentOwnership {
   #change(state: OwnershipState, reason?: string) {
     this.state = state;
     if (!this.#closed) this.callbacks.changed(state, reason);
+  }
+
+  #findFollowers() {
+    if (this.#peers !== "unknown") return;
+    // Existing followers wait on this lock. A later hello takes precedence over the query.
+    void navigator.locks.query?.().then(
+      ({ pending }) => {
+        if (this.#peers === "unknown" && pending)
+          this.#peers = pending.some(
+            (lock) => lock.name === `${DOCUMENT_EDIT_LOCK_PREFIX}${this.path}`,
+          )
+            ? "shared"
+            : "alone";
+        // A claim can outlast the hello of a follower that opened meanwhile.
+        if (!this.#lastPublished) this.publish();
+      },
+      () => undefined,
+    );
   }
 
   #enqueue() {
@@ -112,22 +158,7 @@ export class DocumentOwnership {
               this.#enqueue();
               return;
             }
-            if (this.#peers === "unknown") {
-              // Existing followers wait on this lock. A later hello takes precedence over the query.
-              void navigator.locks.query?.().then(
-                ({ pending }) => {
-                  if (this.#peers === "unknown" && pending)
-                    this.#peers = pending.some(
-                      (lock) =>
-                        lock.name ===
-                        `${DOCUMENT_EDIT_LOCK_PREFIX}${this.path}`,
-                    )
-                      ? "shared"
-                      : "alone";
-                },
-                () => undefined,
-              );
-            }
+            this.#findFollowers();
             this.#change("editing");
             this.publish(true);
             await held;

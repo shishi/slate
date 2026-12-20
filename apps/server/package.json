@@ -14,7 +14,7 @@
     "@modelcontextprotocol/server": "2.3.0",
     "chokidar": "5.0.0",
     "es-module-lexer": "2.3.2",
-    "hono": "4.13.5",
+    "hono": "4.13.27",
     "parse5": "8.0.1",
     "remark-frontmatter": "5.0.0",
     "remark-gfm": "4.0.1",
@@ -22,6 +22,6 @@
     "remark-parse": "11.0.0",
     "unified": "11.0.5",
     "yaml": "2.9.0",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   }
 }

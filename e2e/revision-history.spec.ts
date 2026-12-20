@@ -103,7 +103,7 @@ test("save Undo and confirmed history restore Undo persist after reload", async 
   await expect(editor).toHaveText("<p>new current</p>");
   await showHistory();
   await expect(
-    pane.getByText("restore_revision", { exact: false }),
+    pane.getByText("以前の版へ復元", { exact: false }),
   ).toBeVisible();
   const history = await (
     await page.request.get(`/api/v1/revisions?path=${path}`)

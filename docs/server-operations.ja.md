@@ -129,77 +129,69 @@ Web Locks が使えない環境では、起動したタブがそのまま移行�
 
 ## OCI コンテナー
 
-コンテナーは、配備と実行のための代替環境です。開発と標準の検証には Nix を使います。Docker または Podman はホスト側で用意します。
+イメージは Linux 上で Nix を使って作ります。ホストに Docker と Compose、または Podman を用意します。
 
-`compose.yaml` は Main と Run を別コンテナーで起動し、ホストでは localhost にだけ公開します。実行ユーザーは UID/GID `10001` です。初回は空の保存先を用意します。所有者を合わせる初期化のときだけ root を使います。
+### Docker で Main と Run を起動する
 
-```sh
-mkdir -p data/compose-vault data/compose-state
-docker compose build
-docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
-docker compose up
-```
+`compose.yaml` は Main と Run を別々のコンテナーで起動します。どちらも UID/GID `10001` で実行します。Main は `http://127.0.0.1:8787`、Run は `http://127.0.0.1:8789` で公開します。Run は読み取り専用のファイルシステムから静的な実行ホストだけを配信します。Vault・SQLite・環境ファイル・認証情報はマウントしません。
 
-既存データでは、配下も UID/GID `10001` から読み書きできる権限が必要です。この二つの保存先は Git とコンテナービルドから除外します。
+1. イメージを作り、Docker に読み込みます。
 
-Main は `http://127.0.0.1:8787`、Run は `http://127.0.0.1:8789` です。`Containerfile` では `html-run` ターゲットで Run を作ります。Run は静的な実行ホストだけを含みます。Vault・SQLite・環境ファイル・認証情報はマウントしません。ファイルシステムは読み取り専用です。
+   ```sh
+   nix run .#docker-load
+   ```
 
-### Nix で Docker イメージを作る
+2. 空の Vault と状態フォルダーから始める場合は、保存先を用意します。コンテナー内で root を使うのは `chown` を実行するときだけです。既存データを使う場合は、UID/GID `10001` でフォルダーとデータを読み書きできることを確かめます。この二つのフォルダーは Git と Nix のイメージビルドの対象外です。
 
-Linux で開発環境と同じ Bun と GNU coreutils を使うには、上の Docker Compose の手順を次の手順に置き換えます。Docker Compose は `!reset` に対応した版を使います。初回に空の保存先を用意するときだけ、`mkdir` と `chown` を実行します。
+   ```sh
+   mkdir -p data/compose-vault data/compose-state
+   docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
+   ```
 
-```sh
-nix run .#docker-load
-mkdir -p data/compose-vault data/compose-state
-docker compose -f compose.yaml -f compose.nix.yaml run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
-docker compose -f compose.yaml -f compose.nix.yaml up
-```
+3. Slate を起動します。
 
-更新時は次のコマンドを実行します。Nix は Main と Run を別々にビルドし、Docker に同じ入力のイメージがあれば読み込みを省きます。たとえば `html-run-server.ts` だけを変更すると、Run だけを更新します。
+   ```sh
+   docker compose up -d
+   ```
 
-```sh
-nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml up -d
-```
-
-`compose.nix.yaml` はローカルの `slate:nix` と `slate-run:nix` を使います。この 2 つのタグは Compose のプロジェクト名を変えても同じ Docker デーモン内で共有されます。別の作業ツリーで異なる版を並行して使う場合は、Docker デーモンも分けてください。
-
-アーカイブだけが必要な場合は、Main には `nix build --no-link --print-out-paths .#docker`、Run には `nix build --no-link --print-out-paths .#docker-run` を使います。
+HTTPS で使う場合は、起動時も更新時も [2 つのオリジン](#公開範囲とホスト管理)を `.env` に設定しておきます。Slate の更新時は手順 1 と 3 を実行します。Nix は Main と Run を別々にビルドし、Docker に同じ入力のイメージがあれば読み込みを省きます。同じ Docker デーモンでは、すべての Compose プロジェクトが `slate:nix` と `slate-run:nix` を共有します。異なる版を並行して使う場合は、Docker デーモンを分けます。
 
 ### Podman で Main を起動する
 
-次は、Rootless Podman で Main だけを起動する例です。この構成でも HTML の通常プレビューは使えます。スクリプトの実行には、別途 Run が必要です。
+次は、Rootless Podman で Main を起動する例です。HTML のプレビューが使えます。HTML 内のスクリプトを実行するには、別途 Run が必要です。
 
 ```sh
+archive=$(nix build --no-link --print-out-paths .#docker)
+podman load --input "$archive"
 mkdir -p data/podman-vault data/podman-state
 podman unshare chown -R 10001:10001 data/podman-vault data/podman-state
-podman build -f Containerfile -t slate:local .
-podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" slate:local
+podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
 ```
+
+Run のアーカイブを作る場合は、ビルドコマンドの `.#docker` を `.#docker-run` に替えます。
 
 ## 公開範囲とホスト管理
 
-TLS、Tailscale Services、tailnet のアクセス方針はホスト側で管理します。コンテナー内の Main は `0.0.0.0` で待ち受けるため、ホスト側の localhost 限定を維持します。
+TLS、Tailscale Services、tailnet のアクセス方針はホスト側で管理します。コンテナー内の Main は `0.0.0.0` で待ち受けます。ホスト側のポートは localhost に限定します。
 
 固定した二つの HTTPS ホストを使う場合は、Tailscale で `slate` と `slate-run` の Service を定義します。それぞれに `tcp:443` を登録し、タグ付きホストを用意します。MagicDNS と HTTPS も必要です。Service の承認とアクセス設定は[Tailscale の公式手順](https://tailscale.com/docs/features/tailscale-services)に従います。Tailscale 1.94 以降のクライアントは、Services に接続するために `accept-routes` を有効にする必要はありません。
 
-以下の DNS サフィックスは、管理画面に表示される実際の値へ変更します。初回は Compose の保存先を初期化してから実行します。
+次回の更新にも同じオリジンを使うため、リポジトリールートの `.env` に次の 2 行を設定します。`.env` は Git の対象外です。例の DNS サフィックスは管理画面に表示される値へ変更します。シェルで設定した値は `.env` より優先されます。
+
+```dotenv
+SLATE_MAIN_ORIGIN=https://slate.tailnet-name.ts.net
+SLATE_RUN_ORIGIN=https://slate-run.tailnet-name.ts.net
+```
+
+環境変数を設定したまま、[Docker で Main と Run を起動](#docker-で-main-と-run-を起動する)します。続けて Tailscale Serve を設定します。
 
 ```sh
-export SLATE_MAIN_ORIGIN=https://slate.tailnet-name.ts.net
-export SLATE_RUN_ORIGIN=https://slate-run.tailnet-name.ts.net
-docker compose -f compose.yaml -f compose.tailscale.yaml up --build -d
 tailscale serve --service=svc:slate --https=443 http://127.0.0.1:8787
 tailscale serve --service=svc:slate-run --https=443 http://127.0.0.1:8789
 tailscale serve status
 ```
 
-Nix で作ったイメージを使う場合は、上の 2 つの環境変数を設定し、`docker compose` の行だけを次のコマンドに置き換えます。
-
-```sh
-nix run .#docker-load && docker compose -f compose.yaml -f compose.nix.yaml -f compose.tailscale.yaml up -d
-```
-
-ホストの承認が必要な場合は、承認を済ませてから、表示された Main の HTTPS URL を開きます。Main の Origin はその URL に合わせます。Run の通信制限ヘッダーは、プロキシで除去しないでください。localhost 以外では、PWA のインストールとオフライン動作に HTTPS が必要です。
+ホストの承認が必要な場合は、承認を済ませてから、表示された Main の HTTPS URL を開きます。プロキシは Run の通信制限ヘッダーを保持するように設定します。localhost 以外では、PWA のインストールとオフライン動作に HTTPS が必要です。
 
 平文 HTTP の利用は、オンライン閲覧と基本編集の確認に限ります。MCP の公開条件は[MCP リファレンス](mcp-reference.ja.md)を参照してください。
 
@@ -252,6 +244,8 @@ bun run restore --input /backups/slate-copy --vault-root /data/restored-vault --
 ```
 
 dry-run は復元先を作りません。実際の復元も、既存データを上書きしません。復元に成功したら、起動設定を復元先へ変更します。マニフェストの設定は自動適用しません。復元先で Slate を起動し、履歴・ごみ箱・共有設定とファイルの内容を照合します。コンテナー内では `bun /app/apps/server/dist/backup-cli.js backup`／`restore` に同じ引数を渡します。
+
+`backup` と `restore` のメッセージは日本語か英語で表示します。言語は `LC_ALL`・`LC_MESSAGES`・`LANG` のうち、最初に空でない値で決まります（例: `ja_JP.UTF-8`）。`C` や `POSIX` などそれ以外の値と、どれも未設定の場合は英語です。JSON 出力・終了コード・エラーコードは変わりません。次の節の移行失敗のメッセージも同じ規則です。
 
 復元が中断した場合は、同じ復元コマンドを再実行できます。Vault と状態フォルダーの両方の配置が終わるまで、サーバーは起動を拒否します。未完了の復元先が外部で変更されていた場合は、上書きせずに中止します。
 

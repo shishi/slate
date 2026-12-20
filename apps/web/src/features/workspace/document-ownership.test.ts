@@ -93,3 +93,44 @@ test.each([
     }
   },
 );
+
+test("sends its document to a tab that began to follow during the claim", async () => {
+  const postMessage = vi.fn();
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class {
+      postMessage = postMessage;
+      close() {}
+    },
+  );
+  vi.stubGlobal("navigator", {
+    locks: {
+      query: async () => ({ pending: [{ name: "slate-edit:note.md" }] }),
+    },
+  });
+  const snapshot = { value: "new", revision: "v2", baselineValue: "new" };
+  const release = vi.fn();
+  const owner = new DocumentOwnership(
+    "note.md",
+    {
+      acquire: async () => {},
+      snapshot: () => snapshot,
+      follow: () => {},
+      flush: async () => null,
+      changed: () => {},
+    },
+    release,
+  );
+  try {
+    expect(owner.canEdit).toBe(true);
+    await vi.waitFor(() =>
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "snapshot", snapshot }),
+      ),
+    );
+  } finally {
+    owner.close();
+    vi.unstubAllGlobals();
+  }
+  expect(release).toHaveBeenCalledOnce();
+});

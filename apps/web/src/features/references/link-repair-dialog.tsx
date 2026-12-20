@@ -165,12 +165,16 @@ export function LinkRepairDialog({
           </select>
           <small>
             {messages.common.list(
-              target.references.map((reference) =>
-                messages.repair.reference(
-                  reference.sourcePath,
-                  reference.occurrences,
+              [
+                ...target.references.reduce(
+                  (counts, { sourcePath, occurrences }) =>
+                    counts.set(
+                      sourcePath,
+                      (counts.get(sourcePath) ?? 0) + occurrences,
+                    ),
+                  new Map<string, number>(),
                 ),
-              ),
+              ].map(([path, count]) => messages.repair.reference(path, count)),
             )}
           </small>
         </label>

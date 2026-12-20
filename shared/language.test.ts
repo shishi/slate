@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { pickLanguage, pickRequestLanguage } from "./language";
+import {
+  pickEnvironmentLanguage,
+  pickLanguage,
+  pickRequestLanguage,
+} from "./language";
 
 test.each([
   [["ja"], "ja"],
@@ -24,4 +28,26 @@ test.each([
   [undefined, "en"],
 ] as const)("reads Accept-Language %j by preference", (header, expected) => {
   expect(pickRequestLanguage(header)).toBe(expected);
+});
+
+test.each([
+  [{ LANG: "ja_JP.UTF-8" }, "ja"],
+  [{ LANG: "ja_JP.eucJP@euro" }, "ja"],
+  [{ LANG: "ja" }, "ja"],
+  [{ LANG: "en_US.UTF-8" }, "en"],
+  [{ LANG: "C" }, "en"],
+  [{ LANG: "POSIX" }, "en"],
+  [{ LANG: "C.UTF-8" }, "en"],
+  [{}, "en"],
+  [{ LANG: "" }, "en"],
+  // LC_ALL wins over LC_MESSAGES, which wins over LANG.
+  [{ LC_ALL: "en_US.UTF-8", LC_MESSAGES: "ja_JP", LANG: "ja_JP" }, "en"],
+  [{ LC_ALL: "ja_JP.UTF-8", LANG: "en_US" }, "ja"],
+  [{ LC_MESSAGES: "ja_JP.UTF-8", LANG: "en_US" }, "ja"],
+  [{ LC_ALL: "", LC_MESSAGES: "", LANG: "ja_JP.UTF-8" }, "ja"],
+  [{ LC_ALL: "C", LANG: "ja_JP.UTF-8" }, "en"],
+  [{ LANG: "fr_FR.UTF-8" }, "en"],
+  [{ LANG: "jam_XX" }, "en"],
+] as const)("picks the language of the locale %j", (env, expected) => {
+  expect(pickEnvironmentLanguage(env)).toBe(expected);
 });

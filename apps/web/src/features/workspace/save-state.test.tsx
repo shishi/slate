@@ -57,7 +57,7 @@ test("distinguishes offline retained content from confirmed server saves", () =>
 test.each([
   ["quota_error", "容量エラー"],
   ["draft_error", "下書き保存エラー"],
-  ["stale_path_error", "移動前の編集を復旧用に保持しました"],
+  ["stale_path_error", "復旧が必要"],
 ] as const)("keeps %s visible until resolved", (draftStatus, label) => {
   const view = render(<SaveState status="synced" draftStatus={draftStatus} />);
   expect(screen.getByRole("status")).toHaveTextContent(label);

@@ -344,9 +344,14 @@ test("closes the Trash dialog once a lost reply is confirmed", async ({
   });
   expect(created.ok()).toBe(true);
   let trashCalls = 0;
+  const retry = Promise.withResolvers<void>();
   await page.route("**/api/v1/operations/trash", async (route) => {
     trashCalls += 1;
-    if (trashCalls > 1) return route.continue();
+    if (trashCalls > 1) {
+      // A fast retry would replace the message before the test can see it.
+      await retry.promise;
+      return route.continue();
+    }
     // The server applies the first request but its reply never arrives.
     await route.fetch();
     await route.abort("connectionreset");
@@ -368,6 +373,7 @@ test("closes the Trash dialog once a lost reply is confirmed", async ({
   await page.getByRole("button", { name: "ごみ箱へ移動する" }).click();
   const dialog = page.getByRole("dialog", { name: "ごみ箱への移動を確認" });
   await expect(dialog).toContainText("操作の結果を確認できていません。");
+  retry.resolve();
   await expect(dialog).toBeHidden({ timeout: 10_000 });
   await expect(
     page.getByText("結果を確認できていなかった操作が完了しました。"),

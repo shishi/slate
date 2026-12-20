@@ -123,6 +123,7 @@ import {
   type WorkspaceCommand,
 } from "./features/workspace/command-switcher";
 import {
+  claimDocument,
   DocumentOwnership,
   editingProtectionAvailable,
   type OwnershipState,
@@ -152,6 +153,7 @@ import {
 } from "./features/workspace/shared-attachments";
 import { ShortcutHelp } from "./features/workspace/shortcut-help";
 import {
+  type ClickedPoint,
   SourceEditor,
   type SourceNavigation,
 } from "./features/workspace/source-editor";
@@ -386,6 +388,10 @@ type OpenDocument = {
   frontmatterSource?: string;
   path: string;
   sessionId: string;
+  /** Outlives the session while the same document is read again, so the editor keeps its focus and selection. */
+  editorId: string;
+  /** Where the user clicked in the previous document's editor while this one was loading. */
+  clickedPoint?: ClickedPoint;
   value: string;
   revision: string;
   readOnly: boolean;
@@ -596,6 +602,11 @@ function workspacePathLabel(path: string, paths: readonly string[]): string {
     : basename;
 }
 
+/** Whether the device holds this move until it can reach the server. */
+function isOfflineMove(preview: { confirmationId: string }): boolean {
+  return preview.confirmationId.startsWith("offline-move:");
+}
+
 function inDirectory(parentPath: string, name: string): string {
   return parentPath ? `${parentPath}/${name}` : name;
 }
@@ -684,13 +695,12 @@ function operationTitle(operation: FileTreeOperation): string {
     case "copy_internal_link":
       return messages.explorer.copyLink;
     case "download":
+    case "batch_download":
       return messages.common.download;
     case "batch_move":
       return messages.app.moveItems(operation.sourcePaths.length);
     case "batch_trash":
       return messages.app.confirmTrashItems(operation.paths.length);
-    case "batch_download":
-      return messages.app.downloadItems(operation.paths.length);
   }
 }
 
@@ -744,12 +754,14 @@ function toOpenDocument(
   file: Awaited<ReturnType<BrowserApi["readFile"]>> & {
     baselineValue?: string;
   },
+  editorId: string = operationId(),
 ): OpenDocument {
   const sessionId = operationId();
   if (file.kind === "text" && file.content !== undefined) {
     return {
       path,
       sessionId,
+      editorId,
       value: file.content,
       revision: file.revision,
       readOnly: false,
@@ -765,6 +777,7 @@ function toOpenDocument(
   return {
     path,
     sessionId,
+    editorId,
     value: "",
     revision: file.revision,
     readOnly: true,
@@ -1004,9 +1017,10 @@ export function App({
       ? messages.app.fileCreatedLocally(pendingCreation.path)
       : null;
   const notice =
+    noticeState.text &&
     noticeState.undo &&
     undoableOperation?.operationId === noticeState.undo.operationId
-      ? noticeState.text + noticeState.undo.undoHint
+      ? messages.common.sentences([noticeState.text, noticeState.undo.undoHint])
       : (noticeState.text ?? queuedCreationNotice);
   const isFileCreationConfirmed = sync?.isFileCreationConfirmed;
   useEffect(() => {
@@ -1189,6 +1203,32 @@ export function App({
     setConfirmedLargeTextPath(null);
   }, [document?.path]);
   const ownershipRef = useRef<DocumentOwnership | null>(null);
+  const documentClaimRef = useRef<{
+    path: string;
+    release: () => void;
+  } | null>(null);
+  const releaseDocumentClaim = useCallback(() => {
+    documentClaimRef.current?.release();
+    documentClaimRef.current = null;
+  }, []);
+  useEffect(
+    () => () => {
+      selectionRequestRef.current += 1;
+      releaseDocumentClaim();
+    },
+    [releaseDocumentClaim],
+  );
+  const clickedPointRef = useRef<ClickedPoint | undefined>(undefined);
+  useEffect(() => {
+    const remember = (event: PointerEvent) => {
+      clickedPointRef.current =
+        event.target instanceof Element && event.target.closest(".cm-content")
+          ? { x: event.clientX, y: event.clientY }
+          : undefined;
+    };
+    window.addEventListener("pointerdown", remember, true);
+    return () => window.removeEventListener("pointerdown", remember, true);
+  }, []);
   const protectionAvailable = editingProtectionAvailable();
   const [ownershipState, setOwnershipState] = useState<{
     state: OwnershipState;
@@ -1408,7 +1448,11 @@ export function App({
     )
       return false;
     let adopted = true;
-    let next = { ...refreshed, sessionId: selected.sessionId };
+    let next = {
+      ...refreshed,
+      sessionId: selected.sessionId,
+      editorId: selected.editorId,
+    };
     if (current.revision !== selected.revision) {
       adopted = false;
       next = { ...current, path: refreshed.path };
@@ -2066,25 +2110,41 @@ export function App({
   useEffect(() => {
     if (rejectedMove) setNotice(messages.app.moveRejected);
   }, [rejectedMove]);
+  // Sync can settle a file operation before the request that started it returns.
+  const settledFile = useRef<{
+    operationId: string;
+    undo?: FileUndoTarget;
+  } | null>(null);
+  /** Whether sync has already reported this operation, so its notice stands. */
+  const keepSettledFile = useCallback(
+    (operationId: string) => {
+      const settled = settledFile.current;
+      if (settled?.operationId !== operationId) return false;
+      if (settled.undo !== undefined) publishUndo(operationId, settled.undo);
+      return true;
+    },
+    [publishUndo],
+  );
   const rejectedCopy = sync?.state?.rejectedCopy;
   useEffect(() => {
-    if (rejectedCopy)
-      setNotice({
-        text: messages.app.copyRejected,
-        operationId: rejectedCopy.operationId,
-        undoHint: messages.app.copyRejectedUndo,
-      });
+    if (!rejectedCopy) return;
+    const { operationId } = rejectedCopy;
+    settledFile.current = { operationId };
+    setNotice({
+      text: messages.app.copyRejected,
+      operationId,
+      undoHint: messages.app.copyRejectedUndo,
+    });
   }, [rejectedCopy]);
   const confirmedTrash = sync?.state?.confirmedTrash;
   const rejectedTrash = sync?.state?.rejectedTrash;
   useEffect(() => {
-    if (rejectedTrash)
-      setNotice({
-        text: messages.app.rejectedTrash(rejectedTrash.paths),
-        operationId: rejectedTrash.operationId,
-        undoHint: messages.app.rejectedTrashUndo,
-      });
-  }, [rejectedTrash]);
+    if (!rejectedTrash) return;
+    const { operationId, paths, conflict } = rejectedTrash;
+    settledFile.current = { operationId, undo: null };
+    publishUndo(operationId, null);
+    setNotice(messages.app.rejectedTrash(paths, conflict));
+  }, [rejectedTrash, publishUndo]);
   const trashConflictIds = sync?.state?.conflicts
     .filter((conflict) => conflict.trash)
     .map((conflict) => conflict.operationId)
@@ -2106,24 +2166,24 @@ export function App({
   }, [api, trashConflictIds]);
   useEffect(() => {
     if (!confirmedTrash) return;
-    if (confirmedTrash.alreadyRemoved) {
-      publishUndo(confirmedTrash.operationId, null);
-      setNotice(messages.app.trashAlreadyRemoved);
-      return;
-    }
-    publishUndo(confirmedTrash.operationId, {
-      kind: "file",
-      operationId: confirmedTrash.operationId,
-      action: confirmedTrash.batch
-        ? messages.app.trashBatch
-        : messages.app.trashAction,
-      path: messages.common.list(confirmedTrash.paths),
-      paths: confirmedTrash.paths,
-    });
+    const { operationId, paths, batch, alreadyRemoved } = confirmedTrash;
+    const undo: FileUndoTarget = alreadyRemoved
+      ? null
+      : {
+          kind: "file",
+          operationId,
+          action: batch ? messages.app.trashBatch : messages.app.trashAction,
+          path: messages.common.list(paths),
+          paths,
+        };
+    settledFile.current = { operationId, undo };
+    publishUndo(operationId, undo);
     setNotice(
-      confirmedTrash.batch
-        ? messages.app.trashedItems(confirmedTrash.paths.length)
-        : messages.app.trashed,
+      alreadyRemoved
+        ? messages.app.trashAlreadyRemoved
+        : batch
+          ? messages.app.trashedItems(paths.length)
+          : messages.app.trashed,
     );
   }, [confirmedTrash, publishUndo]);
   const previouslyPendingFiles = useRef<(string | undefined)[]>([]);
@@ -2188,28 +2248,28 @@ export function App({
     if (!confirmedUploadBatch) return;
     const parentPath =
       confirmedUploadBatch.paths[0]?.split("/").slice(0, -1).join("/") ?? "";
-    publishUndo(
-      confirmedUploadBatch.operationId,
-      confirmedUploadBatch.reused
-        ? null
-        : {
-            kind: "file",
-            operationId: confirmedUploadBatch.operationId,
-            action:
-              confirmedUploadBatch.copy === "single"
-                ? messages.explorer.duplicate
-                : confirmedUploadBatch.copy === "batch"
-                  ? messages.app.copyBatch
-                  : messages.app.upload,
-            path: confirmedUploadBatch.copy
-              ? messages.common.list(confirmedUploadBatch.paths)
-              : messages.app.uploadTarget(
-                  parentPath,
-                  confirmedUploadBatch.paths.length,
-                ),
-            paths: confirmedUploadBatch.paths,
-          },
-    );
+    const { operationId } = confirmedUploadBatch;
+    const undo: FileUndoTarget = confirmedUploadBatch.reused
+      ? null
+      : {
+          kind: "file",
+          operationId,
+          action:
+            confirmedUploadBatch.copy === "single"
+              ? messages.explorer.duplicate
+              : confirmedUploadBatch.copy === "batch"
+                ? messages.app.copyBatch
+                : messages.app.upload,
+          path: confirmedUploadBatch.copy
+            ? messages.common.list(confirmedUploadBatch.paths)
+            : messages.app.uploadTarget(
+                parentPath,
+                confirmedUploadBatch.paths.length,
+              ),
+          paths: confirmedUploadBatch.paths,
+        };
+    settledFile.current = { operationId, undo };
+    publishUndo(operationId, undo);
     setNotice(
       confirmedUploadBatch.copy
         ? messages.app.copiedItems(confirmedUploadBatch.paths.length)
@@ -2282,7 +2342,10 @@ export function App({
         api.releaseEditingFile?.(current.path);
         throw new Error("document_selection_changed");
       }
-      const next = toOpenDocument(current.path, file);
+      const next = {
+        ...toOpenDocument(current.path, file, current.editorId),
+        addExternalChangesToHistory: false,
+      };
       currentDocumentRef.current = next;
       effectiveSavePathRef.current = current.path;
       setDocument(next);
@@ -2334,18 +2397,26 @@ export function App({
     },
   };
   useLayoutEffect(() => {
+    const claim = documentClaimRef.current;
+    documentClaimRef.current = null;
+    const claimed = claim?.path === document?.path && !document?.readOnly;
+    if (!claimed) claim?.release();
     if (!protectionAvailable || !document?.path || document.readOnly) return;
-    const owner = new DocumentOwnership(document.path, {
-      acquire: () => ownershipCallbacksRef.current.acquire(),
-      snapshot: () => ownershipCallbacksRef.current.snapshot(),
-      follow: (snapshot) => ownershipCallbacksRef.current.follow(snapshot),
-      flush: () => ownershipCallbacksRef.current.flush(),
-      changed: (state, reason) => {
-        if (state === "following" || state === "error")
-          api.releaseEditingFile?.(document.path);
-        setOwnershipState({ state, reason });
+    const owner = new DocumentOwnership(
+      document.path,
+      {
+        acquire: () => ownershipCallbacksRef.current.acquire(),
+        snapshot: () => ownershipCallbacksRef.current.snapshot(),
+        follow: (snapshot) => ownershipCallbacksRef.current.follow(snapshot),
+        flush: () => ownershipCallbacksRef.current.flush(),
+        changed: (state, reason) => {
+          if (state === "following" || state === "error")
+            api.releaseEditingFile?.(document.path);
+          setOwnershipState({ state, reason });
+        },
       },
-    });
+      claimed ? claim?.release : undefined,
+    );
     ownershipRef.current = owner;
     setOwnershipState({ state: owner.state });
     return () => {
@@ -2467,7 +2538,7 @@ export function App({
       } catch {
         return messages.app.operationRefreshFailed;
       }
-      const next = toOpenDocument(result.path, file);
+      const next = toOpenDocument(result.path, file, current.editorId);
       const latest = currentDocumentRef.current;
       if (
         generation !== documentGenerationRef.current ||
@@ -2532,7 +2603,7 @@ export function App({
           const file = await readServerFile(api, current.path);
           if (file.revision !== updated.revision)
             throw new Error("history_current_revision_changed");
-          const next = toOpenDocument(current.path, file);
+          const next = toOpenDocument(current.path, file, current.editorId);
           const latest = currentDocumentRef.current;
           if (latest?.sessionId !== current.sessionId)
             return messages.app.batchEditsRetained(action);
@@ -2725,6 +2796,8 @@ export function App({
       }
       const request = selectionRequestRef.current + 1;
       selectionRequestRef.current = request;
+      releaseDocumentClaim();
+      clickedPointRef.current = undefined;
       if (path === document?.path) {
         setWorkspace((current) => openWorkspacePath(current, path));
         setFileLoading(false);
@@ -2734,6 +2807,19 @@ export function App({
       documentGenerationRef.current = generation;
       setRecoveryBusy({});
       setNotice(null);
+      let claim: typeof documentClaimRef.current = null;
+      let opened = false;
+      const dropClaim = () => {
+        if (!claim) return;
+        if (documentClaimRef.current === claim) releaseDocumentClaim();
+        claim = null;
+        // A newer choice may have opened the same document meanwhile.
+        if (
+          documentClaimRef.current?.path !== path &&
+          currentDocumentRef.current?.path !== path
+        )
+          api.releaseEditingFile?.(path);
+      };
       try {
         if (document) {
           if (autosave.status === "conflict" || autosave.status === "error") {
@@ -2760,13 +2846,38 @@ export function App({
           return false;
         }
         setFileLoading(true);
-        const file = await (api.readCachedFile ?? api.readFile)(path);
-        if (
+        // A document shown before its tab may edit it would ignore the first
+        // keys, so take the lock first and read once under it. Reading again
+        // after showing it would double the wait for a large file.
+        const release = protectionAvailable ? await claimDocument(path) : null;
+        const superseded = () =>
           request !== selectionRequestRef.current ||
-          generation !== documentGenerationRef.current
-        ) {
+          generation !== documentGenerationRef.current;
+        if (superseded()) {
+          release?.();
           return false;
         }
+        claim = release && { path, release };
+        documentClaimRef.current = claim;
+        const readCached = api.readCachedFile ?? api.readFile;
+        let file: Awaited<ReturnType<BrowserApi["readFile"]>>;
+        try {
+          file = await (claim
+            ? (api.readEditingFile ?? readCached)
+            : readCached)(path);
+        } catch (cause) {
+          if (
+            !claim ||
+            !api.readCachedFile ||
+            (cause instanceof Error &&
+              cause.message === "offline_file_unavailable")
+          )
+            throw cause;
+          // Show it read-only; acquiring ownership reports the failure.
+          dropClaim();
+          file = await api.readCachedFile(path);
+        }
+        if (superseded()) return false;
         if (
           attachmentBusyRef.current > 0 &&
           path !== currentDocumentRef.current?.path
@@ -2775,6 +2886,9 @@ export function App({
           return false;
         }
         const nextDocument = toOpenDocument(path, file);
+        opened = true;
+        if (globalThis.document.activeElement?.closest(".cm-content"))
+          nextDocument.clickedPoint = clickedPointRef.current;
         currentDocumentRef.current = nextDocument;
         setDocument(nextDocument);
         setWorkspace((current) => openWorkspacePath(current, path));
@@ -2795,6 +2909,7 @@ export function App({
         }
         return false;
       } finally {
+        if (!opened) dropClaim();
         if (
           request === selectionRequestRef.current &&
           generation === documentGenerationRef.current
@@ -2810,6 +2925,8 @@ export function App({
       document,
       layoutState.htmlViewMode,
       layoutState.markdownViewMode,
+      protectionAvailable,
+      releaseDocumentClaim,
       sync,
     ],
   );
@@ -2902,7 +3019,11 @@ export function App({
     }
     setDocument((current) =>
       current?.path === conflictServer.path
-        ? { ...adopted, sessionId: current.sessionId }
+        ? {
+            ...adopted,
+            sessionId: current.sessionId,
+            editorId: current.editorId,
+          }
         : current,
     );
     setConflictServer(null);
@@ -3714,6 +3835,20 @@ export function App({
     }
   }
 
+  function reportCopy(
+    result: OperationResult & { queued?: boolean },
+    undo: FileUndoTarget,
+    done?: string,
+  ) {
+    if (result.queued) {
+      if (!keepSettledFile(result.operationId))
+        setNotice(messages.app.copyQueued);
+      return;
+    }
+    publishUndo(result.operationId, undo);
+    if (done) setNotice(done);
+  }
+
   async function performDuplicate(
     sourcePath: string,
     destinationPath: string,
@@ -3721,6 +3856,7 @@ export function App({
       DuplicateEntryRequest,
       "actor" | "client" | "operationId"
     >,
+    done?: string,
   ): Promise<boolean> {
     const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
@@ -3756,14 +3892,16 @@ export function App({
           authoredAt,
         }),
       );
-      if (result.queued) setNotice(messages.app.copyQueued);
-      else
-        publishUndo(result.operationId, {
+      reportCopy(
+        result,
+        {
           kind: "file",
           operationId: result.operationId,
           action: messages.explorer.duplicate,
           path: result.path,
-        });
+        },
+        done,
+      );
       return true;
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -3776,6 +3914,7 @@ export function App({
       BatchDuplicateRequest,
       "actor" | "client" | "operationId"
     >,
+    done?: string,
   ): Promise<boolean> {
     const authoredAt = localTimestamp();
     if (attachmentBusyRef.current > 0) {
@@ -3813,15 +3952,17 @@ export function App({
           authoredAt,
         }),
       );
-      if (result.queued) setNotice(messages.app.copyQueued);
-      else
-        publishUndo(result.operationId, {
+      reportCopy(
+        result,
+        {
           kind: "file",
           operationId: result.operationId,
           action: messages.app.copyBatch,
           path: messages.explorer.selectedItems(items.length),
           paths: items.map((item) => item.destinationPath),
-        });
+        },
+        done,
+      );
       return true;
     } finally {
       fileMutationBusyRef.current -= 1;
@@ -3897,6 +4038,12 @@ export function App({
     }
     try {
       let completed: boolean;
+      let heldOnDevice = false;
+      const done = messages.app.pasted(
+        clipboard.sourcePaths,
+        parentPath,
+        clipboard.kind === "copy" ? messages.explorer.copy : messages.app.move,
+      );
       setNotice(
         clipboard.kind === "copy" ? messages.app.copying : messages.app.moving,
       );
@@ -3907,8 +4054,9 @@ export function App({
                 items[0]?.sourcePath ?? "",
                 items[0]?.destinationPath ?? "",
                 requestAudit,
+                done,
               )
-            : await performBatchDuplicate(items, requestAudit);
+            : await performBatchDuplicate(items, requestAudit, done);
       } else {
         if (items.length === 1) {
           const [item] = items;
@@ -3928,6 +4076,7 @@ export function App({
             setMovePreview(preview);
             return;
           }
+          heldOnDevice = isOfflineMove(preview);
           completed = await performMove(
             item.sourcePath,
             item.destinationPath,
@@ -3947,6 +4096,7 @@ export function App({
             setBatchMovePreview(preview);
             return;
           }
+          heldOnDevice = isOfflineMove(preview);
           completed = await performBatchMove(items, requestAudit, preview);
         }
       }
@@ -3965,17 +4115,7 @@ export function App({
             : current,
         );
       }
-      setNotice(
-        clipboard.kind === "copy" && !navigator.onLine
-          ? messages.app.copyQueued
-          : messages.app.pasted(
-              clipboard.sourcePaths,
-              parentPath,
-              clipboard.kind === "copy"
-                ? messages.explorer.copy
-                : messages.app.move,
-            ),
-      );
+      if (clipboard.kind === "cut" && !heldOnDevice) setNotice(done);
       try {
         await refreshTree(true);
       } catch {
@@ -4062,11 +4202,8 @@ export function App({
         preview,
       );
       if (moved) {
-        setNotice(
-          preview.confirmationId.startsWith("offline-move:")
-            ? messages.app.moveQueued
-            : messages.app.moved(sourcePath, destinationPath),
-        );
+        if (!isOfflineMove(preview))
+          setNotice(messages.app.moved(sourcePath, destinationPath));
         await refreshTree();
       }
     } catch (operationError) {
@@ -4234,11 +4371,10 @@ export function App({
             ) {
               setExplorerClipboard(null);
             }
-            setNotice(
-              preview.confirmationId.startsWith("offline-move:")
-                ? messages.app.moveQueued
-                : messages.app.moved(operation.sourcePath, operationPath),
-            );
+            if (!isOfflineMove(preview))
+              setNotice(
+                messages.app.moved(operation.sourcePath, operationPath),
+              );
           }
           break;
         case "duplicate":
@@ -4319,11 +4455,10 @@ export function App({
             }
             if (!(await performBatchMove(destinations, requestAudit, preview)))
               return;
-            setNotice(
-              preview.confirmationId.startsWith("offline-move:")
-                ? messages.app.moveQueued
-                : messages.app.movedItems(destinations.length, operationPath),
-            );
+            if (!isOfflineMove(preview))
+              setNotice(
+                messages.app.movedItems(destinations.length, operationPath),
+              );
             if (
               explorerClipboard?.kind === "cut" &&
               JSON.stringify(explorerClipboard.sourcePaths) ===
@@ -4349,6 +4484,7 @@ export function App({
                 }
               } catch {
                 setScanError(messages.app.orphanScanFailed);
+                setError(messages.app.orphanScanFailed);
                 return;
               } finally {
                 setOrphanRefreshPath(null);
@@ -4397,14 +4533,16 @@ export function App({
                     selectedPath === operation.path ? savedRevision : undefined,
                 }),
               );
-              publishUndo(result.operationId, {
-                kind: "file",
-                operationId: result.operationId,
-                action: messages.app.trashAction,
-                path: result.path,
-                queued: result.queued,
-              });
-              if (result.queued) setNotice(messages.app.trashQueued);
+              if (!keepSettledFile(result.operationId)) {
+                publishUndo(result.operationId, {
+                  kind: "file",
+                  operationId: result.operationId,
+                  action: messages.app.trashAction,
+                  path: result.path,
+                  queued: result.queued,
+                });
+                if (result.queued) setNotice(messages.app.trashQueued);
+              }
               forgetTrashedPaths([operation.path]);
             } finally {
               fileMutationBusyRef.current -= 1;
@@ -4461,20 +4599,22 @@ export function App({
                   })),
                 }),
               );
-              publishUndo(result.operationId, {
-                kind: "file",
-                operationId: result.operationId,
-                action: messages.app.trashBatch,
-                path: messages.common.list(operation.paths),
-                paths: operation.paths,
-                queued: result.queued,
-              });
+              if (!keepSettledFile(result.operationId)) {
+                publishUndo(result.operationId, {
+                  kind: "file",
+                  operationId: result.operationId,
+                  action: messages.app.trashBatch,
+                  path: messages.common.list(operation.paths),
+                  paths: operation.paths,
+                  queued: result.queued,
+                });
+                setNotice(
+                  result.queued
+                    ? messages.app.trashItemsQueued(operation.paths.length)
+                    : messages.app.trashedItems(operation.paths.length),
+                );
+              }
               forgetTrashedPaths(operation.paths);
-              setNotice(
-                result.queued
-                  ? messages.app.trashItemsQueued(operation.paths.length)
-                  : messages.app.trashedItems(operation.paths.length),
-              );
             } finally {
               fileMutationBusyRef.current -= 1;
             }
@@ -4615,6 +4755,7 @@ export function App({
     const nextDocument = {
       path: recovered.path,
       sessionId: operationId(),
+      editorId: operationId(),
       value: recovered.content,
       frontmatterSource: recovered.frontmatterSource,
       revision: recovered.revision,
@@ -5064,15 +5205,14 @@ export function App({
           setError(messages.app.uploadFailed);
           return;
         }
+        if (result.queued && !keepSettledFile(result.operationId))
+          setNotice(messages.app.uploadsQueued(portableFiles.length));
         try {
           await refreshTree(true);
         } catch {
           setError(messages.app.refreshExplorerFailed);
         }
-        if (result.queued) {
-          setNotice(messages.app.uploadsQueued(portableFiles.length));
-          return;
-        }
+        if (result.queued) return;
         publishUndo(
           result.operationId,
           result.warnings.includes("asset_reused")
@@ -5096,7 +5236,13 @@ export function App({
         );
       }
     },
-    [api.uploadFiles, refreshTree, trackFileAction, publishUndo],
+    [
+      api.uploadFiles,
+      refreshTree,
+      trackFileAction,
+      publishUndo,
+      keepSettledFile,
+    ],
   );
   const documentContentUrl = document ? contentUrl(document.path) : "";
   const workspacePaths = workspace.tabs.map((tab) => tab.path);
@@ -5518,7 +5664,8 @@ export function App({
     setManualSyncError(null);
     try {
       const saved = await flushDocument();
-      const identity = documentIdentity(currentDocumentRef.current);
+      const selected = currentDocumentRef.current;
+      const identity = documentIdentity(selected);
       const generation = documentGenerationRef.current;
       // The explicit command rereads every file, beyond what size and
       // modification time reveal.
@@ -5536,7 +5683,7 @@ export function App({
           generation === documentGenerationRef.current &&
           isSameDocumentIdentity(currentDocumentRef.current, identity)
         ) {
-          const next = toOpenDocument(identity.path, file);
+          const next = toOpenDocument(identity.path, file, selected?.editorId);
           currentDocumentRef.current = next;
           setDocument(next);
         }
@@ -5726,7 +5873,7 @@ export function App({
     {
       id: "open-settings",
       label: messages.commands.openSettings,
-      searchText: "settings preferences font フォント 書体 設定",
+      searchText: "settings preferences fonts フォント 書体 設定",
     },
     {
       id: "open-language",
@@ -6210,7 +6357,7 @@ export function App({
               ? (key, kind) => setPropertyConversion({ key, kind })
               : undefined
           }
-          key={`properties:${document.sessionId}`}
+          key={`properties:${document.editorId}`}
           onChange={(value) => updateDocumentValue(value, true)}
           repairBlockedReason={
             historyBlockedReason ??
@@ -6267,10 +6414,11 @@ export function App({
   const sourceEditor = document ? (
     <SourceEditor
       addExternalChangesToHistory={document.addExternalChangesToHistory ?? true}
-      documentKey={document.sessionId}
+      clickedPoint={document.clickedPoint}
+      documentKey={document.editorId}
       documentPath={document.path}
       initialScrollTop={activeWorkspaceTab?.sourceScrollTop ?? 0}
-      key={document.sessionId}
+      key={document.editorId}
       language={documentLanguage}
       manageTimestamps={documentLanguage === "markdown"}
       frontmatterSource={document.frontmatterSource}
@@ -8237,6 +8385,7 @@ export function App({
                     : null
                 }
                 assets={scan?.orphanAssets ?? []}
+                error={scanError}
                 refreshing={scanRefreshing}
                 refreshingPath={orphanRefreshPath}
                 onRefresh={rescanVault}
@@ -8342,7 +8491,6 @@ export function App({
               <StatusPage
                 scan={scan}
                 offline={!online}
-                unavailable={Boolean(scanError)}
                 errorDetails={
                   scanError ? (
                     <>

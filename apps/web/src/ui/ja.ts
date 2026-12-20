@@ -41,6 +41,7 @@ export const ja = {
     closeLabel: (label: string) => `${label}を閉じる`,
     list: (values: string[]) => values.join("、"),
     parenthesized: (text: string) => `（${text}）`,
+    sentences: (sentences: string[]) => sentences.join(""),
   },
   shortcuts: {
     title: "ショートカット一覧",
@@ -218,10 +219,12 @@ export const ja = {
       "複製先との衝突で同期を停止しました。両版を保持しています。ローカル版をダウンロードし、別の名前でアップロードできます。",
     moveItems: (count: number) => `${count}項目を移動`,
     confirmTrashItems: (count: number) => `${count}項目のごみ箱への移動を確認`,
-    downloadItems: (count: number) => `${count}項目をダウンロード`,
-    rejectedTrash: (paths: string[]) =>
-      `${paths.join("、")} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。`,
-    rejectedTrashUndo: "「ファイル操作を元に戻す」で保留を取り消せます。",
+    rejectedTrash: (paths: string[], conflict: boolean) =>
+      `${paths.join("、")} の確認した版とサーバーの状態が一致しないため、ごみ箱への移動を停止しました。${
+        conflict
+          ? "競合しているファイルを開いて版を選んでから、もう一度ごみ箱へ移動してください。"
+          : "最新の一覧を確認してから、もう一度ごみ箱へ移動してください。"
+      }`,
     trashedItems: (count: number) => `${count}項目をごみ箱へ移動しました。`,
     uploadTarget: (parent: string, count: number) =>
       `${parent || "Vaultルート"} の${count}件`,
@@ -408,7 +411,7 @@ export const ja = {
     operationPartiallyCompleted:
       "一部の変更が完了しています。同期の詳細と一覧を確認してください。",
     operationRefreshPending:
-      "操作はサーバーで完了しています。最新の表示を取得中です。ほかの作業を続けられます。",
+      "操作はサーバーで完了しました。最新の表示には自動で切り替わります。ほかの作業を続けられます。",
     operationUnconfirmed:
       "操作の結果を確認できていません。要求は端末に保持しています。同期の詳細から送信を再試行して確認できます。",
     scanUnconfirmed:
@@ -500,7 +503,6 @@ export const ja = {
     displayMode: "表示モード",
     scrollSync: "スクロール連動",
     scrollSyncHelp: "分割表示の編集とプレビューのスクロールを連動",
-    mobileEditing: "モバイル編集",
     ownershipHandingOver: "保存して編集権を引き渡しています。",
     ownershipRefreshing: "最新の編集内容を取得しています。",
     ownershipOtherTab: "別のタブで編集中です。このタブは読み取り専用です。",
@@ -558,8 +560,7 @@ export const ja = {
     discard: "破棄",
     loadingTree: "ファイル一覧を読み込み中",
     capacityError: "容量エラー",
-    staleRecovery:
-      "移動前の編集を復旧用に保持しました。ファイルを開き直してください。",
+    staleRecovery: "復旧が必要",
     draftError: "下書き保存エラー",
     draftSaving: "下書き保存中",
     saveStatus: "現在の文書の保存状態",
@@ -575,13 +576,12 @@ export const ja = {
     saveFailureHelp:
       "本文をコピーして控え、接続と端末の空き容量を確認して保存を再試行してください。",
     staleRecoveryHelp:
-      "ファイルを開き直して、保持した編集内容の復旧先を選んでください。",
+      "移動前の編集を復旧用に保持しました。ファイルを開き直して、復旧先を選んでください。",
     saveConflictHelp:
       "競合解決を開き、保持した内容を確認して採用する版を選んでください。",
     retrySave: "保存・同期を再試行",
     localPending: "ローカル保留",
     offline: "オフライン",
-    command: "コマンド",
     loadingFile: "ファイルを読み込み中",
     editHere: "このタブで編集",
     ownershipUnsupported:
@@ -603,8 +603,6 @@ export const ja = {
       "診断の更新にはサーバーへの接続が必要です。接続が戻ると状態を再確認します。",
     running: "スキャン中です。項目は順次更新されます。",
     idle: "まだスキャンしていません。「再確認」で開始してください。",
-    unavailable:
-      "最新の診断を取得できませんでした。接続を確認して「再確認」を押してください。",
     previousResults: "前回取得した結果を表示しています。",
     noIssues: "問題は見つかりませんでした。",
     refresh: "再確認",
@@ -782,10 +780,10 @@ export const ja = {
     saveTypeUnconfirmed:
       "共通型の保存結果を確認できませんでした。接続が戻ったら現在の型を確認し、必要なら設定し直してください。",
     repairPreviewFailed: (error: string) =>
-      `修復プレビューを取得できませんでした: ${error}`,
+      `修復プレビューを取得できませんでした。接続を確認して、もう一度プレビューしてください。（コード: ${error}）`,
     repaired: "管理日時を修復しました。履歴から元に戻せます。",
     repairFailed: (error: string) =>
-      `管理日時を修復できませんでした。プレビューからやり直してください: ${error}`,
+      `管理日時を修復できませんでした。プレビューからやり直してください。（コード: ${error}）`,
     finiteNumber: "有限の数値を入力してください。",
     missingManaged: (keys: string[]) =>
       `${keys.join(" と ")} が未設定です。更新日時は編集時に記録し、不足している作成日時はオンライン保存時に推定します。`,
@@ -870,7 +868,8 @@ export const ja = {
     occupied: "元の場所は使用中です。別の復元先を指定してください。",
     missing: "ごみ箱の対象が見つかりません。一覧を更新してください。",
     changed: "ごみ箱の内容が一覧表示後に変わりました。一覧を更新してください。",
-    failed: (code: string) => `操作に失敗しました: ${code}`,
+    failed: (code: string) =>
+      `操作を完了できませんでした。接続とサーバーの状態を確認し、表示を更新してから再試行してください。（コード: ${code}）`,
     count: (count: number) => `${count}件`,
     deletedAt: "削除日時",
     refresh: "表示を更新",
@@ -906,6 +905,26 @@ export const ja = {
     undo: "直前の保存・復元を取り消す",
     empty: "保持された履歴はありません。",
     contentUnavailable: "内容未保持（復元不可）",
+    kinds: {
+      save: "保存",
+      batch_save: "一括保存",
+      restore_revision: "以前の版へ復元",
+      create_file: "ファイル作成",
+      upload: "アップロード",
+      batch_upload: "一括アップロード",
+      batch_duplicate: "一括複製",
+      create_directory: "フォルダー作成",
+      move: "移動・改名",
+      batch_move: "一括移動・改名",
+      batch_trash: "ごみ箱へ一括移動",
+      undo: "操作の取り消し",
+      duplicate: "複製",
+      trash: "ごみ箱へ移動",
+      restore: "ごみ箱から復元",
+      purge: "ごみ箱から完全削除",
+      external: "Slate の外での変更",
+      discard_conflict: "競合記録の破棄",
+    },
     binary: "バイナリ",
     binaryInfo: (type: string, size: string) =>
       `この版: ${type} / ${size} バイト（テキスト比較不可）`,
@@ -1200,7 +1219,7 @@ export const ja = {
     title: "全文検索",
     query: "検索語",
     path: "検索対象パス",
-    pathPlaceholder: "空欄で Vault 全体。例: context または context/ruby.md",
+    pathPlaceholder: "空欄で Vault 全体。例: context",
     regex: "正規表現（RE2）",
     currentFileOnly: "現在のファイルだけ",
     regexHelp:
@@ -1208,7 +1227,7 @@ export const ja = {
     textHelp:
       "ファイル名・title・パス・タグ・属性・見出し・本文を検索します。空白区切りは AND、引用符で囲むとフレーズを検索します。最大100件を表示します。",
     filtersHelp:
-      "絞り込み: ext:md、tags:work、property:status=done。空白を含む値は引用符で囲めます。場所は検索対象パスに指定します。フォルダーは配下全体を対象とし、末尾の / は無視します。",
+      "絞り込み: ext:md、tags:work、property:status=done。空白を含む値は引用符で囲めます。場所は検索対象パスに指定します（例: context、context/ruby.md）。フォルダーは配下全体を対象とし、末尾の / は無視します。",
     currentReplacement: "現在ファイルの置換",
     vaultReplacement: "検索範囲の置換",
     replacement: "置換後",

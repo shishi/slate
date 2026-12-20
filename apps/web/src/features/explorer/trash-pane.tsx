@@ -61,7 +61,7 @@ function compareNames(
 ): number {
   return pathBasename(left.originalPath ?? left.trashId).localeCompare(
     pathBasename(right.originalPath ?? right.trashId),
-    "ja",
+    locale,
     { numeric: true, sensitivity: "base" },
   );
 }
@@ -140,6 +140,7 @@ export function TrashPane({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const unread = loading || error === messages.trash.loadFailed;
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [pendingTarget, setPendingTarget] =
     useState<TrashListResponseItemsItem | null>(null);
@@ -243,7 +244,11 @@ export function TrashPane({
   return (
     <section aria-label={messages.trash.title} className="trash-pane">
       <div className="trash-toolbar">
-        <span>{messages.trash.count(items.length)}</span>
+        <span>
+          {unread && items.length === 0
+            ? null
+            : messages.trash.count(items.length)}
+        </span>
         <label className="sort-control">
           <select
             aria-label={messages.explorer.sort}
@@ -270,7 +275,7 @@ export function TrashPane({
         </button>
       </div>
       {loading && items.length === 0 ? <p>{messages.trash.loading}</p> : null}
-      {!loading && items.length === 0 ? <p>{messages.trash.empty}</p> : null}
+      {!unread && items.length === 0 ? <p>{messages.trash.empty}</p> : null}
       {items.length > 0 ? (
         <div
           aria-label={messages.trash.items}

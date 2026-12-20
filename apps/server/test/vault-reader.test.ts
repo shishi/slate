@@ -5,8 +5,6 @@ import {
   mkdir,
   mkdtemp,
   open,
-  readdir,
-  readlink,
   rename,
   rm,
   symlink,
@@ -16,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
 import { VaultReader } from "../src/vault/vault-reader";
+import { openDescriptorCount } from "./descriptors";
 
 test("lists symlink entries and reads their own targets without following or downloading them", async () => {
   await withVault(async (root) => {
@@ -69,27 +68,6 @@ async function withVault(run: (root: string) => Promise<void>): Promise<void> {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-}
-
-async function openDescriptorCount(
-  target: string,
-): Promise<number | undefined> {
-  let descriptors: string[];
-  try {
-    descriptors = await readdir("/proc/self/fd");
-  } catch {
-    return undefined;
-  }
-  const targets = await Promise.all(
-    descriptors.map(async (descriptor) => {
-      try {
-        return await readlink(`/proc/self/fd/${descriptor}`);
-      } catch {
-        return undefined;
-      }
-    }),
-  );
-  return targets.filter((openTarget) => openTarget === target).length;
 }
 
 describe("VaultReader", () => {
@@ -298,22 +276,28 @@ describe("VaultReader", () => {
         const response = await app.request(
           `/api/v1/content?path=${encodeURIComponent(path)}`,
         );
-        expect(response.headers.get("content-type")).toBe(mediaType);
-        if (mediaType === "image/svg+xml") {
-          expect(response.headers.get("content-security-policy")).toBe(
-            "sandbox; default-src 'none'",
-          );
-          const ranged = await app.request(
-            `/api/v1/content?path=${encodeURIComponent(path)}`,
-            { headers: { Range: "bytes=0-0" } },
-          );
-          expect(ranged.status).toBe(206);
-          expect(ranged.headers.get("content-security-policy")).toBe(
-            "sandbox; default-src 'none'",
-          );
-          await ranged.body?.cancel();
+        try {
+          expect(response.headers.get("content-type")).toBe(mediaType);
+          if (mediaType === "image/svg+xml") {
+            expect(response.headers.get("content-security-policy")).toBe(
+              "sandbox; default-src 'none'",
+            );
+            const ranged = await app.request(
+              `/api/v1/content?path=${encodeURIComponent(path)}`,
+              { headers: { Range: "bytes=0-0" } },
+            );
+            try {
+              expect(ranged.status).toBe(206);
+              expect(ranged.headers.get("content-security-policy")).toBe(
+                "sandbox; default-src 'none'",
+              );
+            } finally {
+              await ranged.body?.cancel();
+            }
+          }
+        } finally {
+          await response.body?.cancel();
         }
-        await response.body?.cancel();
       }
     });
   });
@@ -435,16 +419,14 @@ describe("VaultReader", () => {
       expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(
         new Uint8Array([0x00, 0x41]),
       );
-      expect(
-        (await app.request("/api/v1/content?path=image.png")).headers.get(
-          "content-type",
-        ),
-      ).toBe("image/png");
-      expect(
-        (await app.request("/api/v1/content?path=document.pdf")).headers.get(
-          "content-type",
-        ),
-      ).toBe("application/pdf");
+      for (const [path, mediaType] of [
+        ["image.png", "image/png"],
+        ["document.pdf", "application/pdf"],
+      ]) {
+        const response = await app.request(`/api/v1/content?path=${path}`);
+        await response.arrayBuffer();
+        expect(response.headers.get("content-type")).toBe(mediaType);
+      }
     });
   });
 
@@ -464,6 +446,20 @@ describe("VaultReader", () => {
       });
     },
   );
+
+  test("closes a small file's descriptor when its stream is cancelled after the source finished reading", async () => {
+    await withVault(async (root) => {
+      const target = join(root, "binary.bin");
+      if ((await openDescriptorCount(target)) === undefined) return;
+      const content = await new VaultReader(root).openContent("binary.bin");
+      const stream = content.stream();
+      await Bun.sleep(50);
+
+      await stream.cancel();
+
+      expect(await openDescriptorCount(target)).toBe(0);
+    });
+  });
 
   test("closes opened content descriptors on cancellation, EOF, and invalid Range", async () => {
     await withVault(async (root) => {
@@ -507,6 +503,24 @@ describe("VaultReader", () => {
         ).status,
       ).toBe(416);
       expect(await openDescriptorCount(binaryTarget)).toBe(0);
+
+      for (const range of [undefined, "bytes=1-2"]) {
+        const headers = range ? { Range: range } : undefined;
+        const get = await app.request("/api/v1/content?path=large.txt", {
+          headers,
+        });
+        await get.body?.cancel();
+        const head = await app.request("/api/v1/content?path=large.txt", {
+          method: "HEAD",
+          headers,
+        });
+        expect(head.status).toBe(get.status);
+        expect(Object.fromEntries(head.headers)).toEqual(
+          Object.fromEntries(get.headers),
+        );
+        expect(await head.arrayBuffer()).toHaveLength(0);
+        expect(await openDescriptorCount(target)).toBe(0);
+      }
     });
   });
 });

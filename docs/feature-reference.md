@@ -17,6 +17,8 @@ Slate shows hidden files by default. `.obsidian` and `.git` still sync when you 
 | Names starting with `.slate-tmp-` | Slate's temporary files for recovery |
 | `.__smb` followed by four uppercase hexadecimal digits | Files waiting for deletion over SMB (example: `.__smb0006`) |
 
+When you rename, move, or trash a folder, the items with these names inside it go along. Undoing the operation or restoring the folder brings them back. A change to these items alone does not count as a change to the folder.
+
 The device remembers the sort order of the list, whether hidden files are shown, and which folders are expanded. Sorting by modification time puts newer files first. Items without a time come at the end in name order. Sorting by type puts files without an extension first.
 
 On a touch screen, press and hold an item, a tab, or the empty space at the end of the list for about 550 ms to open a menu. You can lift your finger before you choose. During the long press, Slate suppresses the browser's text selection, callout, and dragging. The menu you open from the empty space at the end acts on the vault root.
@@ -113,13 +115,12 @@ When you move one or more items to the trash, Slate moves only the revisions you
 **Offline.** If the device has the full content, Slate can hold moves to the trash as pending for ordinary files, folders, and synced links. It can do so for mixed types and for folders that contain empty folders. After a reload you can still cancel the move if it has not been sent. If a folder contains items that are not downloaded or are in conflict, Slate does not hold the move.
 A folder on the server can contain items that the file list does not show. The device cannot detect these items, so it holds the move as pending. The server then rejects the move when the device sends it, and the folder stays where it was. This applies to the following items.
 
-- Files and folders with an [excluded name](#file-operations-and-attachments)
 - Items with `\` in the name
 - Special files such as FIFOs (anything other than an ordinary file, a folder, or a link)
 
 When you move an ordinary file or folder to the trash after an unsynced creation, upload, save, or move, Slate creates items from the parent down. It passes the confirmed revisions of all items to the move to the trash together. It keeps those revisions even if the connection is cut off. If a preceding operation fails or conflicts, it does not send the move to the trash. If you cancel before sending, the original edits remain. If the device's records do not determine which unsynced operation the move follows, Slate reports that it canceled the move to the trash and does not hold it. Try again after syncing finishes.
 
-**Revision checks.** A folder's revision includes the paths under it and the revision of each file and link. If an item under the folder has been added, deleted, or updated, Slate stops and leaves everything in place. For a file conflict, you can retrieve both the device's revision and the server's. For a link conflict, you can check both target strings and accept the server's revision. If moving a folder that contains no files is rejected, you can cancel the pending operation.
+**Revision checks.** A folder's revision includes the paths under it and the revision of each file and link. If an item under the folder has been added, deleted, or updated, Slate stops and leaves everything in place. It shows the reason, ends the move without keeping it as pending, and updates the list. Check the list and move the folder to the trash again. Only files whose content differs between the device and the server become conflicts. Choose a version for each of them before you try again. For a file conflict, you can retrieve both the device's revision and the server's. For a link conflict, you can check both target strings and accept the server's revision.
 
 **Items that cannot be restored.** You cannot move a folder that contains special files to the trash. If the existing trash contains unsupported items, Slate still shows the other items. For the unsupported ones it allows only permanent deletion, which does not follow link targets. If a restore to another file system stops partway, Slate keeps the original in the trash and the partially copied destination. You can then restore the item to another path.
 
@@ -426,6 +427,8 @@ At startup, Slate first restores the edits on the device. It then downloads from
 4. Other binaries
 
 Slate stores content in OPFS, or in a dedicated IndexedDB database where OPFS is not supported. It uses IndexedDB for drafts, operations, conflicts, and metadata.
+
+Private windows in Safari and Firefox do not allow OPFS, so Slate stores content in IndexedDB there too. When you close a private window, the browser deletes its device data, including edits and uploads that have not reached the server. Wait until syncing finishes before you close it.
 
 For file content kept for uploads, the trash, moves, and conflicts, Slate stores identical bytes only once in IndexedDB. The record of each operation refers to that content. For a move of a symbolic link, the bytes that represent the link target also stay in the move's record. Slate removes file content that no record refers to any longer at the next sync or startup.
 

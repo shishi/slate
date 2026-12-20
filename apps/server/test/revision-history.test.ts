@@ -16,6 +16,7 @@ import { ChangeCoordinator } from "../src/change/change-coordinator";
 import { recoverPendingChanges } from "../src/change/recovery";
 import { startVaultWatcher } from "../src/change/watcher";
 import { Ledger } from "../src/storage/ledger";
+import { openDescriptorCount } from "./descriptors";
 
 const audit = { actor: "alice", client: "browser" };
 const hash = (bytes: string | Uint8Array) =>
@@ -389,6 +390,20 @@ test("history routes bind content to path, expose unavailable legacy metadata an
     );
     expect(download.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(await download.text()).toContain("<script>alert(1)</script>");
+    if (!html.revision) throw new Error("missing revision");
+    const historyFile = join(f.stateRoot, "history", html.revision);
+    if ((await openDescriptorCount(historyFile)) !== undefined) {
+      const head = await app.request(
+        `/api/v1/revisions/content?path=evil.html&revision=${html.revision}`,
+        { method: "HEAD" },
+      );
+      expect(head.status).toBe(download.status);
+      expect(Object.fromEntries(head.headers)).toEqual(
+        Object.fromEntries(download.headers),
+      );
+      expect(await head.arrayBuffer()).toHaveLength(0);
+      expect(await openDescriptorCount(historyFile)).toBe(0);
+    }
     const body = {
       ...audit,
       operationId: "restore-api",

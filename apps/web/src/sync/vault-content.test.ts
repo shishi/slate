@@ -635,6 +635,46 @@ test("serves a migrated fallback file when OPFS exists but lacks that path", asy
   );
 });
 
+test("serves a cached file offline in a window where the browser refuses OPFS", async () => {
+  const refused = {
+    storage: {
+      getDirectory: async () => {
+        throw new DOMException("private window", "UnknownError");
+      },
+    },
+  };
+  vi.stubGlobal("navigator", refused);
+  const path = "private.bin";
+  const database = await openSlateDatabase("slate");
+  try {
+    const vault = await createLocalVault(database);
+    await database.put("replica", {
+      path,
+      kind: "binary",
+      entryType: "file",
+      revision: "kept",
+      size: 3,
+      synced: true,
+      onlineOnly: false,
+      lastAccessed: 1,
+    });
+    await vault.write(path, new Uint8Array([61, 62, 63]));
+    await vault.close();
+  } finally {
+    database.close();
+    vi.unstubAllGlobals();
+  }
+  const response = await dispatchContent(
+    new Request(`http://slate.test/api/v1/content?path=${path}`),
+    { navigator: refused },
+  );
+  if (!response) throw new Error("content request was not handled");
+  expect(response.status).toBe(200);
+  expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+    new Uint8Array([61, 62, 63]),
+  );
+});
+
 test("takes the OPFS bytes while the service worker still has its read lock", async () => {
   const database = await openSlateDatabase("slate");
   await database.put("replica", {

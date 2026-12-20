@@ -4,6 +4,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -19,8 +20,10 @@ import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { createApp } from "../src/app";
 import {
+  AtomicPathChangedError,
   AtomicWriteCommittedError,
   commitAtomicTempNoReplace,
+  renameNoReplaceAndSync,
   writeAtomicFile,
 } from "../src/change/atomic-file";
 import {
@@ -38,6 +41,7 @@ import {
 import { recoverPendingChanges } from "../src/change/recovery";
 import { Ledger } from "../src/storage/ledger";
 import { RevisionStore } from "../src/storage/revision-store";
+import { openDescriptorCount } from "./descriptors";
 
 const now = new Date("2026-08-28T01:02:03.000Z");
 const audit = { actor: "alice", client: "browser" };
@@ -7799,3 +7803,317 @@ describe("mutation Origin guard", () => {
     });
   });
 });
+
+describe("folders that hold names the file list hides", () => {
+  const visible = [
+    ["note.txt", "file", revision("note")],
+    ["sub", "directory"],
+    ["sub/inner.txt", "file", revision("inner")],
+  ];
+  const listed = (entries: unknown[]) =>
+    `tree-v1:${revision(JSON.stringify(entries))}`;
+  const excluded = [
+    ".DS_Store",
+    "Thumbs.db",
+    "draft.swp",
+    "sub/backup~",
+    "old~/kept.txt",
+  ];
+
+  async function createFolder(root: string): Promise<void> {
+    await mkdir(join(root, "sub"), { recursive: true });
+    await mkdir(join(root, "old~"));
+    await writeFile(join(root, "note.txt"), "note");
+    await writeFile(join(root, "sub/inner.txt"), "inner");
+    for (const name of excluded) await writeFile(join(root, name), name);
+  }
+
+  async function expectWholeFolder(root: string): Promise<void> {
+    expect(await Bun.file(join(root, "note.txt")).text()).toBe("note");
+    expect(await Bun.file(join(root, "sub/inner.txt")).text()).toBe("inner");
+    for (const name of excluded)
+      expect(await Bun.file(join(root, name)).text()).toBe(name);
+  }
+
+  const trash = (
+    coordinator: ChangeCoordinator,
+    batch: boolean,
+    baseRevision: string,
+    operationId = "trash-folder",
+  ) =>
+    batch
+      ? coordinator.trashEntries({
+          ...audit,
+          operationId,
+          items: [{ path: "folder", baseRevision }],
+        })
+      : coordinator.trashEntry({
+          ...audit,
+          operationId,
+          path: "folder",
+          baseRevision,
+        });
+
+  async function move(
+    coordinator: ChangeCoordinator,
+    batch: boolean,
+    baseRevision: string,
+  ): Promise<ChangeResult> {
+    const item = {
+      sourcePath: "folder",
+      destinationPath: "moved",
+      baseRevision,
+    };
+    if (batch) {
+      const request = { ...audit, moves: [item] };
+      const { confirmationId } = await coordinator.previewMoveEntries(request);
+      return coordinator.moveEntries({
+        ...request,
+        operationId: "move-folder",
+        confirmationId,
+      });
+    }
+    const request = { ...audit, ...item };
+    const { confirmationId } = await coordinator.previewMove(request);
+    return coordinator.moveEntry({
+      ...request,
+      operationId: "move-folder",
+      confirmationId,
+    });
+  }
+
+  test.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    "takes them to Trash and back, batch=%s, copy fallback=%s",
+    async (batch, copyFallback) => {
+      await withCoordinator(
+        async ({ coordinator, vaultRoot, stateRoot }) => {
+          const folder = join(vaultRoot, "folder");
+          await createFolder(folder);
+          const result = await trash(coordinator, batch, listed(visible));
+          const trashId =
+            result.trashId ?? result.trashedEntries?.[0]?.trashId ?? "";
+          await expect(lstat(folder)).rejects.toMatchObject({ code: "ENOENT" });
+          await expectWholeFolder(join(stateRoot, "trash", trashId));
+          await coordinator.undoOperation({
+            ...audit,
+            operationId: "undo-trash",
+            targetOperationId: "trash-folder",
+          });
+          await expectWholeFolder(folder);
+
+          const again = await trash(
+            coordinator,
+            batch,
+            listed(visible),
+            "trash-again",
+          );
+          const entry = again.trashedEntries?.[0] ?? again;
+          await coordinator.restoreTrash({
+            ...audit,
+            operationId: "restore-folder",
+            trashId: entry.trashId ?? "",
+            baseRevision: entry.revision ?? "",
+            destinationPath: "restored",
+          });
+          await expectWholeFolder(join(vaultRoot, "restored"));
+        },
+        {
+          forceTrashCopyFallback: copyFallback,
+          forceRestoreCopyFallback: copyFallback,
+        },
+      );
+    },
+  );
+
+  test.each([false, true])(
+    "takes them along on a move and back on undo, batch=%s",
+    async (batch) => {
+      await withCoordinator(async ({ coordinator, vaultRoot }) => {
+        await createFolder(join(vaultRoot, "folder"));
+        await writeFile(
+          join(vaultRoot, "reference.md"),
+          "[note](folder/note.txt)\n",
+        );
+        await move(coordinator, batch, listed(visible));
+        await expectWholeFolder(join(vaultRoot, "moved"));
+        expect(
+          await Bun.file(join(vaultRoot, "reference.md")).text(),
+        ).toContain("[note](moved/note.txt)");
+        await coordinator.undoOperation({
+          ...audit,
+          operationId: "undo-move",
+          targetOperationId: "move-folder",
+        });
+        await expectWholeFolder(join(vaultRoot, "folder"));
+        expect(
+          await Bun.file(join(vaultRoot, "reference.md")).text(),
+        ).toContain("[note](folder/note.txt)");
+      });
+    },
+  );
+
+  test.each([
+    [false, listed([])],
+    [false, revision("[]")],
+    [true, listed([])],
+    [true, revision("[]")],
+  ])(
+    "moves and trashes a folder that looks empty, batch=%s, revision=%s",
+    async (batch, baseRevision) => {
+      await withCoordinator(async ({ coordinator, vaultRoot, stateRoot }) => {
+        await mkdir(join(vaultRoot, "folder"));
+        await writeFile(join(vaultRoot, "folder/.DS_Store"), "view");
+        await move(coordinator, batch, baseRevision);
+        expect(await Bun.file(join(vaultRoot, "moved/.DS_Store")).text()).toBe(
+          "view",
+        );
+        await rename(join(vaultRoot, "moved"), join(vaultRoot, "folder"));
+        const result = await trash(coordinator, batch, baseRevision);
+        const trashId =
+          result.trashId ?? result.trashedEntries?.[0]?.trashId ?? "";
+        expect(
+          await Bun.file(join(stateRoot, "trash", trashId, ".DS_Store")).text(),
+        ).toBe("view");
+      });
+    },
+  );
+
+  test.each([
+    ["an added file", "sub/added.txt"],
+    ["a changed file", "note.txt"],
+    ["a name with a backslash", "sub/back\\slash.txt"],
+  ])("still refuses %s", async (_, path) => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await createFolder(join(vaultRoot, "folder"));
+      await writeFile(join(vaultRoot, "folder", path), "outside");
+      for (const batch of [false, true]) {
+        await expect(
+          trash(coordinator, batch, listed(visible), `trash-${batch}`),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+        await expect(
+          move(coordinator, batch, listed(visible)),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+      }
+    });
+  });
+
+  test("refuses an empty revision once the folder shows a file", async () => {
+    await withCoordinator(async ({ coordinator, vaultRoot }) => {
+      await createFolder(join(vaultRoot, "folder"));
+      for (const baseRevision of [listed([]), revision("[]")])
+        await expect(
+          trash(coordinator, false, baseRevision, `trash-${baseRevision}`),
+        ).rejects.toMatchObject({ code: "revision_conflict" });
+    });
+  });
+
+  test.each([".DS_Store", "note.txt"])(
+    "leaves the folder in place when %s changes before the rename",
+    async (name) => {
+      let changed = "";
+      await withCoordinator(
+        async ({ coordinator, vaultRoot }) => {
+          const folder = join(vaultRoot, "folder");
+          await createFolder(folder);
+          changed = join(folder, name);
+          await expect(
+            trash(coordinator, false, listed(visible)),
+          ).rejects.toMatchObject({ code: "revision_conflict" });
+          expect(await Bun.file(changed).text()).toBe("raced");
+        },
+        { trashCommitBarrier: () => writeFile(changed, "raced") },
+      );
+    },
+  );
+
+  test.each([
+    ["trash", false],
+    ["trash", true],
+    ["move", false],
+    ["move", true],
+  ] as const)(
+    "finishes an interrupted %s after a restart, batch=%s",
+    async (kind, batch) => {
+      await withCoordinator(
+        async ({ coordinator, ledger, vaultRoot, stateRoot }) => {
+          await createFolder(join(vaultRoot, "folder"));
+          const complete = ledger.complete.bind(ledger);
+          let interrupted = true;
+          ledger.complete = (...args) => {
+            if (!interrupted) complete(...args);
+          };
+          const result =
+            kind === "trash"
+              ? await trash(coordinator, batch, listed(visible))
+              : await move(coordinator, batch, listed(visible));
+          interrupted = false;
+          const report = await recoverPendingChanges(coordinator);
+          expect(report.conflicts).toEqual([]);
+          expect(ledger.getOperation(result.operationId)?.state).toBe(
+            "completed",
+          );
+          await expectWholeFolder(
+            kind === "move"
+              ? join(vaultRoot, "moved")
+              : join(
+                  stateRoot,
+                  "trash",
+                  result.trashId ?? result.trashedEntries?.[0]?.trashId ?? "",
+                ),
+          );
+        },
+      );
+    },
+  );
+});
+
+// Bun ends the process when it collects a folder handle that was left open.
+test.skipIf(process.platform !== "linux")(
+  "closes the source folder when the destination folder is missing",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-missing-folder-"));
+    try {
+      await writeFile(join(root, "note.txt"), "note");
+      await expect(
+        renameNoReplaceAndSync(
+          join(root, "note.txt"),
+          join(root, "missing/note.txt"),
+        ),
+      ).rejects.toBeInstanceOf(AtomicPathChangedError);
+      expect(await openDescriptorCount(root)).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "closes a folder whose status cannot be read",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "slate-unreadable-folder-"));
+    const probe = await open(root);
+    const status = spyOn(Object.getPrototypeOf(probe), "stat");
+    await probe.close();
+    try {
+      await writeFile(join(root, "note.txt"), "note");
+      status.mockRejectedValue(
+        Object.assign(new Error("i/o error"), { code: "EIO" }),
+      );
+      await expect(
+        renameNoReplaceAndSync(
+          join(root, "note.txt"),
+          join(root, "renamed.txt"),
+        ),
+      ).rejects.toThrow("i/o error");
+      expect(await openDescriptorCount(root)).toBe(0);
+    } finally {
+      status.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

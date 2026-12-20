@@ -48,15 +48,12 @@ export function rankSwitcherItems(
   return items
     .map((item, index) => {
       const label = normalized(item.label);
-      const searchable = normalized(
-        `${item.label} ${item.detail ?? ""} ${item.searchText ?? ""}`,
-      );
+      const searchText = normalized(item.searchText ?? "");
+      const detail = normalized(item.detail ?? "");
+      const searchable = `${label} ${detail} ${searchText}`;
       // Prefer a command phrase over words scattered across another command.
       let score =
-        terms.length > 1 &&
-        normalized(item.searchText ?? "").startsWith(terms.join(" "))
-          ? -250
-          : 0;
+        terms.length > 1 && searchText.startsWith(terms.join(" ")) ? -250 : 0;
       for (const term of terms) {
         if (label.startsWith(term)) {
           score -= 1_000;
@@ -67,9 +64,15 @@ export function rankSwitcherItems(
           score -= 500 - labelIndex;
           continue;
         }
-        const searchableIndex = searchable.indexOf(term);
-        if (searchableIndex >= 0) {
-          score -= 250 - searchableIndex;
+        const searchTextIndex = searchText.indexOf(term);
+        if (searchTextIndex >= 0) {
+          score -= 250 - Math.min(searchTextIndex, 149);
+          continue;
+        }
+        // The detail can name the open document, which says nothing about the command.
+        const detailIndex = detail.indexOf(term);
+        if (detailIndex >= 0) {
+          score -= 100 - Math.min(detailIndex, 99);
           continue;
         }
         const fuzzy = fuzzyScore(searchable, term);

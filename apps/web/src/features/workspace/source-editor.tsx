@@ -94,6 +94,8 @@ export type SourceNavigation = {
   focus: boolean;
 };
 
+export type ClickedPoint = { x: number; y: number };
+
 export type SourceScrollOrigin = "restore" | "user";
 
 const slateDarkHighlightStyle = HighlightStyle.define([
@@ -121,6 +123,8 @@ export type SourceEditorProps = {
   value: string;
   language: SourceLanguage;
   readOnly: boolean;
+  /** A click the editor takes over, with its focus, once it accepts input. */
+  clickedPoint?: ClickedPoint;
   showLineNumbers?: boolean;
   lineWrapping?: boolean;
   documentPath?: string;
@@ -347,6 +351,7 @@ export function SourceEditor({
   value,
   language,
   readOnly,
+  clickedPoint,
   showLineNumbers = true,
   lineWrapping = false,
   documentPath,
@@ -402,6 +407,7 @@ export function SourceEditor({
     () => undefined,
   );
   const viewRef = useRef<EditorView | null>(null);
+  const clickedPointRef = useRef(clickedPoint);
   const lastEditorValue = useRef<{
     doc: EditorState["doc"];
     value: string;
@@ -876,6 +882,8 @@ export function SourceEditor({
         ]),
         EditorView.contentAttributes.of({
           "aria-label": messages.editor.title,
+          // A click before the editor accepts input must still place the caret.
+          tabindex: "0",
           spellcheck: "true",
         }),
         EditorView.updateListener.of((update) => {
@@ -1360,6 +1368,17 @@ export function SourceEditor({
       inputTarget.removeEventListener("compositionend", finishComposition);
     };
   }, [language, readOnly]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    const point = clickedPointRef.current;
+    if (!view || readOnly || !point) return;
+    clickedPointRef.current = undefined;
+    const { activeElement, body } = view.dom.ownerDocument;
+    if (activeElement !== body) return;
+    view.dispatch({ selection: { anchor: view.posAtCoords(point, false) } });
+    view.focus();
+  }, [readOnly]);
 
   useEffect(() => {
     viewRef.current?.dispatch({
