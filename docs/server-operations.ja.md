@@ -158,19 +158,21 @@ Web Locks が使えない環境では、起動したタブがそのまま移行�
 
 ## OCI コンテナー
 
-イメージは Linux 上で Nix を使って作ります。ホストに Docker と Compose、または Podman を用意します。
+Slate は x86_64 と arm64 の Linux 向けイメージを GitHub Container Registry で公開しています。Main は `ghcr.io/shishi/slate`、Run は `ghcr.io/shishi/slate-run` です。`master` への push が CI を通るたびに、完全なコミット ID のタグを追加します。`latest` タグは、そのコミットがまだ `master` の最新である場合だけ移します。古いコミットの実行が後から終わっても、新しい `latest` は古い版に戻りません。古い実行をやり直した場合も同じです。このイメージを使う場合、ホストには Docker と Compose、または Podman だけを用意します。Nix が必要なのは、[イメージを自分で作る場合](#nix-で作ったイメージを使う)だけです。
+
+Main はコンテナーの中にノートを保存しません。書き込める Vault のフォルダーを `/vault` に、状態フォルダーを `/state` にマウントします。どちらも所有者を UID/GID `10001` にします。どちらかのマウントがない場合や、Main がどちらかのフォルダーに書き込めない場合、Main は接続を受け付ける前に止まります。ログには、問題のあるフォルダーごとに名前と直し方が表示されます。
+
+名前付きボリュームも同じ所有者にします。Docker は新しい名前付きボリュームを root 所有で作ります。バインドマウントで指定したホストのフォルダーがまだない場合も、root 所有で作ります。初めて起動する前に所有者を変えます。たとえば `slate-vault` と `slate-state` という名前のボリュームなら、次のように実行します。
+
+```sh
+docker run --rm --user 0 -v slate-vault:/vault -v slate-state:/state ghcr.io/shishi/slate:latest chown 10001:10001 /vault /state
+```
 
 ### Docker で Main と Run を起動する
 
-これまで `docker compose up --build` を使っていた場合は、更新のたびに `nix run .#docker-load` を実行してから `docker compose up -d` で起動します。Compose はローカルのイメージだけを使います。`compose.tailscale.yaml` を使っていた場合は、[両方の HTTPS オリジン](#公開範囲とホスト管理)を `.env` に設定し、`compose.yaml` だけで起動します。
+`compose.yaml` は Main と Run を別々のコンテナーで起動します。どちらも UID/GID `10001` で実行します。Main は `http://127.0.0.1:8787`、Run は `http://127.0.0.1:8789` で公開します。`data/compose-vault` を `/vault` に、`data/compose-state` を `/state` にマウントします。Run は読み取り専用のファイルシステムから静的な実行ホストだけを配信します。Vault・SQLite・環境ファイル・認証情報はマウントしません。
 
-`compose.yaml` は Main と Run を別々のコンテナーで起動します。どちらも UID/GID `10001` で実行します。Main は `http://127.0.0.1:8787`、Run は `http://127.0.0.1:8789` で公開します。Run は読み取り専用のファイルシステムから静的な実行ホストだけを配信します。Vault・SQLite・環境ファイル・認証情報はマウントしません。
-
-1. イメージを作り、Docker に読み込みます。
-
-   ```sh
-   nix run .#docker-load
-   ```
+1. リポジトリーを clone し、以下のコマンドはそのルートで実行します。
 
 2. 空の Vault と状態フォルダーから始める場合は、保存先を用意します。コンテナー内で root を使うのは `chown` を実行するときだけです。既存データを使う場合は、UID/GID `10001` でフォルダーとデータを読み書きできることを確かめます。この二つのフォルダーは Git と Nix のイメージビルドの対象外です。
 
@@ -179,27 +181,67 @@ Web Locks が使えない環境では、起動したタブがそのまま移行�
    docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
    ```
 
-3. Slate を起動します。
+3. Slate を起動します。初回は Compose が `latest` のイメージをダウンロードします。
 
    ```sh
    docker compose up -d
    ```
 
-HTTPS で使う場合は、起動時も更新時も [2 つのオリジン](#公開範囲とホスト管理)を `.env` に設定しておきます。Slate の更新時は手順 1 と 3 を実行します。Nix は Main と Run を別々にビルドし、Docker に同じ入力のイメージがあれば読み込みを省きます。同じ Docker デーモンでは、すべての Compose プロジェクトが `slate:nix` と `slate-run:nix` を共有します。異なる版を並行して使う場合は、Docker デーモンを分けます。
+`docker compose up -d` は、Main が起動直後に止まった場合も、コンテナーを起動したと表示します。Slate が応答しない場合は、`docker compose ps --all` で `slate` が終了していないかを確かめます。止まった理由は `docker compose logs slate` で読めます。
+
+Slate を更新するときは、最新のイメージをダウンロードしてから起動し直します。Compose はイメージが変わったコンテナーだけを作り直します。ノートと状態は二つのフォルダーに残ります。
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+特定のビルドを使う場合は、`.env` の `SLATE_IMAGE_TAG` にその完全なコミット ID を設定します。末尾に `-amd64` や `-arm64` が付いたタグは使いません。これらは片方の CPU のイメージだけを指します。HTTPS で使う場合は、起動時も更新時も [2 つのオリジン](#公開範囲とホスト管理)を `.env` に設定しておきます。
+
+### Nix で作ったイメージを使う
+
+Linux 上の Nix で、作業ツリーから同じイメージを作れます。読み込んだイメージの名前は `ghcr.io/shishi/slate:nix` と `ghcr.io/shishi/slate-run:nix` です。
+
+1. 公開イメージの代わりに手元のイメージを Compose に使わせるため、リポジトリーのルートの `.env` に次の行を書きます。
+
+   ```dotenv
+   SLATE_IMAGE_TAG=nix
+   ```
+
+2. イメージを作り、Docker に読み込みます。
+
+   ```sh
+   nix run .#docker-load
+   ```
+
+3. 保存先のフォルダーがまだなければ、[上の手順 2](#docker-で-main-と-run-を起動する) のとおりに用意します。その後、Slate を起動します。
+
+   ```sh
+   docker compose up -d
+   ```
+
+Slate の更新時は、作業ツリーを更新してから手順 2 と 3 を実行します。Nix は Main と Run を別々にビルドし、Docker に同じ入力のイメージがあれば読み込みを省きます。同じ Docker デーモンでは、すべての Compose プロジェクトが `nix` タグのイメージを共有します。異なる版を並行して使う場合は、Docker デーモンを分けます。
+
+### 以前の Compose 構成から移る
+
+以前の `compose.yaml` は、手元のイメージ `slate:nix` と `slate-run:nix` だけを使っていました。作業ツリーを更新すると、`.env` に `SLATE_IMAGE_TAG` がない限り、`docker compose up -d` は公開イメージを使います。Vault と状態は `data/compose-vault` と `data/compose-state` に残るので、どちらを選んでもノートは引き継がれます。
+
+- 公開イメージを使う場合は、`docker compose up -d` を実行します。Compose が新しいイメージから両方のコンテナーを作り直します。
+- 引き続き Nix で作る場合は、[Nix で作ったイメージを使う](#nix-で作ったイメージを使う)に従います。Nix のビルドはイメージに `ghcr.io/shishi/slate:nix` と `ghcr.io/shishi/slate-run:nix` の名前を付けるため、`.env` に `SLATE_IMAGE_TAG=nix` がないと Compose はこのイメージを使いません。
+
+`compose.tailscale.yaml` を使っていた場合は、[両方の HTTPS オリジン](#公開範囲とホスト管理)を `.env` に設定し、`compose.yaml` だけで起動します。古いイメージは `docker image rm slate:nix slate-run:nix` で削除できます。
 
 ### Podman で Main を起動する
 
 次は、Rootless Podman で Main を起動する例です。HTML のプレビューが使えます。HTML 内のスクリプトを実行するには、別途 Run が必要です。
 
 ```sh
-archive=$(nix build --no-link --print-out-paths .#docker)
-podman load --input "$archive"
 mkdir -p data/podman-vault data/podman-state
 podman unshare chown -R 10001:10001 data/podman-vault data/podman-state
-podman run --pull=never --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
+podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" ghcr.io/shishi/slate:latest
 ```
 
-`podman load` が別のイメージ名を表示したら、`localhost/slate:nix` をその名前に替えます。Run のアーカイブを作る場合は、ビルドコマンドの `.#docker` を `.#docker-run` に替えます。
+Nix で作ったイメージを使う場合は、`podman load --input "$(nix build --no-link --print-out-paths .#docker)"` で読み込み、`ghcr.io/shishi/slate:latest` を `ghcr.io/shishi/slate:nix` に替えます。Run のアーカイブを作る場合は、`.#docker` を `.#docker-run` に替えます。
 
 ## 公開範囲とホスト管理
 

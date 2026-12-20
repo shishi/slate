@@ -22,7 +22,7 @@ cp -n .env.example .env
 
 Bun や依存パッケージを更新したら、Linux で `nix build --no-link .#docker` を実行します。Nix は Bun のバージョンと依存の設定が同じなら、インストール済みの依存を再利用します。判定には `bun.lock`、`bunfig.toml`、各 `package.json` を使います。
 
-`slate-deps` のハッシュが一致しない場合は、依存の変更が意図どおりか確かめます。[docker.nix](../docker.nix) の `outputHash` を Nix が `got` に示した値に更新し、もう一度ビルドします。[Docker での起動手順](server-operations.ja.md#docker-で-main-と-run-を起動する)に従って動作を確認します。
+`slate-deps` のハッシュが一致しない場合は、依存の変更が意図どおりか確かめます。[docker.nix](../docker.nix) の `outputHash` を Nix が `got` に示した値に更新し、もう一度ビルドします。[Nix で作ったイメージの起動手順](server-operations.ja.md#nix-で作ったイメージを使う)に従って動作を確認します。
 
 ## 開発サーバーの起動
 

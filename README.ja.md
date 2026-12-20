@@ -23,7 +23,7 @@ Slate は、自分のサーバーにある Markdown や HTML のファイルを�
 
 ## 使い始める
 
-1. Linux では [`nix run` で Slate を起動する](docs/server-operations.ja.md#linux-で-nix-run-から起動する)か、[コンテナーで動かします](docs/server-operations.ja.md#oci-コンテナー)。Apple シリコン搭載の Mac では [Nix の devShell でビルドして起動します](docs/server-operations.ja.md#ビルド済みサーバーの起動)。
+1. Linux では、Docker か Podman で[公開済みのコンテナーイメージを起動する](docs/server-operations.ja.md#oci-コンテナー)か、[`nix run` で Slate を起動します](docs/server-operations.ja.md#linux-で-nix-run-から起動する)。Apple シリコン搭載の Mac では [Nix の devShell でビルドして起動します](docs/server-operations.ja.md#ビルド済みサーバーの起動)。
 2. ほかの端末から使う場合は、[接続できる端末を限定して公開](docs/server-operations.ja.md#公開範囲とホスト管理)します。
 3. [操作ガイド](docs/user-guide.ja.md)を見ながらノートを書きます。
 

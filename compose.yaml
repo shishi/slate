@@ -3,8 +3,7 @@ x-required-origins:
   run: "${SLATE_MAIN_ORIGIN:+${SLATE_RUN_ORIGIN:?Set SLATE_RUN_ORIGIN}}"
 services:
   slate:
-    image: slate:nix
-    pull_policy: never
+    image: ghcr.io/shishi/slate:${SLATE_IMAGE_TAG:-latest}
     environment:
       SLATE_ALLOWED_ORIGIN: ${SLATE_MAIN_ORIGIN:-http://127.0.0.1:8787}
       SLATE_RUN_ORIGIN: ${SLATE_RUN_ORIGIN:-http://127.0.0.1:8789}
@@ -14,9 +13,8 @@ services:
       - ./data/compose-vault:/vault
       - ./data/compose-state:/state
   slate-run:
-    image: slate-run:nix
+    image: ghcr.io/shishi/slate-run:${SLATE_IMAGE_TAG:-latest}
     init: true
-    pull_policy: never
     environment:
       SLATE_MAIN_ORIGIN: ${SLATE_MAIN_ORIGIN:-http://127.0.0.1:8787}
     ports:

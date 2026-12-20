@@ -88,6 +88,7 @@ let
   common = {
     User = "10001:10001";
     WorkingDir = "/app";
+    Labels."org.opencontainers.image.source" = "https://github.com/shishi/slate";
   };
   inputLabel = "io.github.shishi.slate.nix-inputs";
   mkImage =
@@ -118,18 +119,17 @@ let
     };
 
   mainImage = mkImage {
-    name = "slate";
+    name = "ghcr.io/shishi/slate";
     tag = "nix";
     contents = runtime;
+    # Keep /vault and /state out of the image and its Volumes, so that a container without
+    # both mounts stops at startup instead of saving notes in the container or an anonymous volume.
     extraCommands = ''
-      mkdir -p app vault state tmp
+      mkdir -p app tmp
       chmod 1777 tmp
       cp -r ${mainBuild}/. app/
       ${coreutils}/bin/mv --help | grep -q -- '--no-copy'
       ${coreutils}/bin/mv --help | grep -q -- '--exchange'
-    '';
-    fakeRootCommands = ''
-      chown 10001:10001 vault state
     '';
     config = common // {
       Cmd = [
@@ -147,15 +147,11 @@ let
         "SLATE_WEB_ROOT=/app/apps/web/dist"
       ];
       ExposedPorts."8787/tcp" = { };
-      Volumes = {
-        "/vault" = { };
-        "/state" = { };
-      };
     };
   };
 
   runImage = mkImage {
-    name = "slate-run";
+    name = "ghcr.io/shishi/slate-run";
     tag = "nix";
     contents = [ bun ];
     extraCommands = ''

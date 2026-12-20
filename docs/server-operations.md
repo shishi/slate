@@ -158,19 +158,21 @@ Data on devices where you kept the site data can be opened again after the serve
 
 ## OCI containers
 
-Use Nix on Linux to build the images. Install Docker with Compose, or Podman, on the host.
+Slate publishes images for x86_64 and arm64 Linux to GitHub Container Registry: `ghcr.io/shishi/slate` for Main and `ghcr.io/shishi/slate-run` for Run. Each push to `master` that passes CI adds a tag with the full commit ID. The `latest` tag then moves to that commit only if it is still the newest commit on `master`, so an older commit that finishes later, or a re-run of one, never replaces a newer `latest`. To use these images, install Docker with Compose, or Podman, on the host. You need Nix only if you [build the images yourself](#use-images-built-with-nix).
+
+Main keeps no notes inside its container. Mount a writable vault folder at `/vault` and a state folder at `/state`, both owned by UID/GID `10001`. If either mount is missing, or Main cannot write to either folder, Main stops before it listens for connections. Its log names each folder with a problem and how to fix it.
+
+Named volumes need the same owner. Docker creates a new named volume owned by root, and does the same for a bind-mounted host folder that does not exist yet. Change the owner before the first start. For example, for volumes named `slate-vault` and `slate-state`, run:
+
+```sh
+docker run --rm --user 0 -v slate-vault:/vault -v slate-state:/state ghcr.io/shishi/slate:latest chown 10001:10001 /vault /state
+```
 
 ### Start Main and Run with Docker
 
-If you used `docker compose up --build`, run `nix run .#docker-load` before `docker compose up -d` on each update. Compose uses local images and never pulls them. If you used `compose.tailscale.yaml`, keep [both HTTPS origins](#access-and-host-management) in `.env` and use only `compose.yaml`.
+`compose.yaml` starts Main and Run in separate containers as UID/GID `10001`. It publishes Main at `http://127.0.0.1:8787` and Run at `http://127.0.0.1:8789`. It mounts `data/compose-vault` at `/vault` and `data/compose-state` at `/state`. Run serves only the static execution host from a read-only file system. It mounts no vault, SQLite, environment files, or credentials.
 
-`compose.yaml` starts Main and Run in separate containers as UID/GID `10001`. It publishes Main at `http://127.0.0.1:8787` and Run at `http://127.0.0.1:8789`. Run serves only the static execution host from a read-only file system. It mounts no vault, SQLite, environment files, or credentials.
-
-1. Build and load the images.
-
-   ```sh
-   nix run .#docker-load
-   ```
+1. Clone the repository and run the following commands in its root.
 
 2. Set up the storage folders if you are starting with an empty vault and state folder. Only the `chown` command runs as root inside the container. If you are reusing existing data, make sure UID/GID `10001` can read and write the data and its folders. Git and the Nix image build exclude both folders.
 
@@ -179,27 +181,67 @@ If you used `docker compose up --build`, run `nix run .#docker-load` before `doc
    docker compose run --rm --no-deps --user 0 slate chown 10001:10001 /vault /state
    ```
 
-3. Start Slate.
+3. Start Slate. Compose downloads the `latest` images the first time.
 
    ```sh
    docker compose up -d
    ```
 
-For HTTPS, keep both [origin settings](#access-and-host-management) in `.env` for every start and update. To update Slate, repeat steps 1 and 3. Nix builds Main and Run separately and skips loading an image if Docker already has it with the same inputs. The image tags `slate:nix` and `slate-run:nix` are shared across Compose projects on the same Docker daemon. Use separate Docker daemons to run different builds in parallel.
+`docker compose up -d` reports that the containers started even when Main stops right after it starts. If Slate does not respond, run `docker compose ps --all` to see whether `slate` has exited, and `docker compose logs slate` to read why it stopped.
+
+To update Slate, download the latest images and start the containers again. Compose replaces only the containers whose image changed. Your notes and state stay in the two folders.
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+To run a specific build, set `SLATE_IMAGE_TAG` in `.env` to its full commit ID. Use the tag without the `-amd64` or `-arm64` suffix. Those tags hold the image for one CPU only. For HTTPS, keep both [origin settings](#access-and-host-management) in `.env` for every start and update.
+
+### Use images built with Nix
+
+Nix on Linux builds the same images from your checkout and loads them as `ghcr.io/shishi/slate:nix` and `ghcr.io/shishi/slate-run:nix`.
+
+1. Add the following line to `.env` in the repository root, so that Compose uses the local images instead of the published ones.
+
+   ```dotenv
+   SLATE_IMAGE_TAG=nix
+   ```
+
+2. Build and load the images.
+
+   ```sh
+   nix run .#docker-load
+   ```
+
+3. If the storage folders do not exist yet, set them up as in [step 2 above](#start-main-and-run-with-docker). Then start Slate.
+
+   ```sh
+   docker compose up -d
+   ```
+
+To update Slate, update the checkout and repeat steps 2 and 3. Nix builds Main and Run separately and skips loading an image if Docker already has it with the same inputs. The `nix` tags are shared across Compose projects on the same Docker daemon. Use separate Docker daemons to run different builds in parallel.
+
+### Switch from the earlier Compose setup
+
+Earlier versions of `compose.yaml` used only the local images `slate:nix` and `slate-run:nix`. After you update the checkout, `docker compose up -d` uses the published images unless `.env` sets `SLATE_IMAGE_TAG`. The vault and state in `data/compose-vault` and `data/compose-state` stay in place, so both choices keep your notes.
+
+- To use the published images, run `docker compose up -d`. Compose recreates both containers from the new images.
+- To keep building with Nix, follow [Use images built with Nix](#use-images-built-with-nix). The Nix build names the images `ghcr.io/shishi/slate:nix` and `ghcr.io/shishi/slate-run:nix`, so Compose finds them only when `.env` sets `SLATE_IMAGE_TAG=nix`.
+
+If you used `compose.tailscale.yaml`, keep [both HTTPS origins](#access-and-host-management) in `.env` and use only `compose.yaml`. You can delete the old images with `docker image rm slate:nix slate-run:nix`.
 
 ### Start Main with Podman
 
 The following example starts Main with rootless Podman. You can preview HTML. To run scripts in HTML, you also need a separate Run.
 
 ```sh
-archive=$(nix build --no-link --print-out-paths .#docker)
-podman load --input "$archive"
 mkdir -p data/podman-vault data/podman-state
 podman unshare chown -R 10001:10001 data/podman-vault data/podman-state
-podman run --pull=never --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
+podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" ghcr.io/shishi/slate:latest
 ```
 
-If `podman load` prints a different image name, replace `localhost/slate:nix` with that name. To build a Run archive, use `.#docker-run` in place of `.#docker` in the build command.
+To use an image built with Nix, load it with `podman load --input "$(nix build --no-link --print-out-paths .#docker)"` and replace `ghcr.io/shishi/slate:latest` with `ghcr.io/shishi/slate:nix`. To build a Run archive, use `.#docker-run` in place of `.#docker`.
 
 ## Access and host management
 

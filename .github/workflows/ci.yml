@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Each master commit gets its own group, so a newer push never cancels a run that is publishing images.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -76,3 +77,120 @@ jobs:
           path: /tmp/slate-playwright-test-results
           if-no-files-found: ignore
           retention-days: 7
+
+  image:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+
+      - name: Build images
+        run: |
+          mkdir images
+          cp -L "$(nix build --no-link --print-out-paths .#docker)" images/slate.tar.gz
+          cp -L "$(nix build --no-link --print-out-paths .#docker-run)" images/slate-run.tar.gz
+          docker load --input images/slate.tar.gz
+          docker load --input images/slate-run.tar.gz
+
+      - name: Check that Main stops without its folders
+        run: |
+          if output=$(docker run --rm ghcr.io/shishi/slate:nix 2>&1); then
+            printf '%s\n' "$output"
+            echo "::error::Main started without the vault and state folders"
+            exit 1
+          fi
+          printf '%s\n' "$output"
+          grep -F 'The vault folder /vault does not exist' <<<"$output"
+          grep -F 'Slate cannot create the state folder /state' <<<"$output"
+
+      - name: Check that Main and Run respond
+        run: |
+          mkdir "$RUNNER_TEMP/vault" "$RUNNER_TEMP/state"
+          sudo chown 10001:10001 "$RUNNER_TEMP/vault" "$RUNNER_TEMP/state"
+          docker run --detach --name slate --publish 127.0.0.1:8787:8787 \
+            --env SLATE_RUN_ORIGIN=http://127.0.0.1:8789 \
+            --volume "$RUNNER_TEMP/vault:/vault" --volume "$RUNNER_TEMP/state:/state" \
+            ghcr.io/shishi/slate:nix
+          docker run --detach --name slate-run --read-only --publish 127.0.0.1:8789:8789 \
+            --env SLATE_MAIN_ORIGIN=http://127.0.0.1:8787 \
+            ghcr.io/shishi/slate-run:nix
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8787/api/v1/status
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors --output /dev/null http://127.0.0.1:8789/
+
+      - name: Show container logs
+        if: failure()
+        run: |
+          docker logs slate || true
+          docker logs slate-run || true
+
+      - name: Upload images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+          path: images
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [check, image]
+    # Pushes from forks and pull requests never publish, so only this repository's master writes the images.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'shishi/slate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: images-*
+          path: images
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN"
+
+      - name: Publish images for x86_64 and arm64
+        # Each CPU's image needs its own tag because the runner's skopeo 1.13 cannot push without one.
+        # OCI manifests let the index carry the source annotation.
+        run: |
+          for name in slate slate-run; do
+            for arch in amd64 arm64; do
+              skopeo copy --format oci --digestfile "$RUNNER_TEMP/$name-$arch.digest" \
+                "docker-archive:images/images-$arch/$name.tar.gz" "docker://ghcr.io/shishi/$name:$GITHUB_SHA-$arch"
+            done
+          done
+          for name in slate slate-run; do
+            repository=ghcr.io/shishi/$name
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.source=https://github.com/shishi/slate" \
+              --tag "$repository:$GITHUB_SHA" \
+              "$repository@$(<"$RUNNER_TEMP/$name-amd64.digest")" \
+              "$repository@$(<"$RUNNER_TEMP/$name-arm64.digest")"
+          done
+
+      - name: Point latest at this commit
+        # Runs for different commits can finish in any order, and a re-run keeps its original commit,
+        # so latest moves only while this commit is still the head of master.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::notice::latest was not updated because master has moved from $GITHUB_SHA to $head."
+            exit 0
+          fi
+          for name in slate slate-run; do
+            docker buildx imagetools create --tag "ghcr.io/shishi/$name:latest" "ghcr.io/shishi/$name:$GITHUB_SHA"
+          done
