@@ -369,8 +369,12 @@ test("persists tabs, pane widths, view mode, and recent file navigation", async 
 }) => {
   await page.setViewportSize({ width: 1440, height: 400 });
   await page.goto("/");
-  await page.getByRole("treeitem", { name: "note.md", exact: true }).click();
-  await page.getByRole("treeitem", { name: "preview.md", exact: true }).click();
+  for (const path of ["note.md", "preview.md"]) {
+    await page.getByRole("treeitem", { name: path, exact: true }).click();
+    await expect(
+      page.getByRole("tab", { name: path, exact: true }),
+    ).toHaveAttribute("aria-selected", "true");
+  }
   await page.getByRole("tab", { name: "note.md" }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "固定", exact: true }).click();
   await expect(
