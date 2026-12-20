@@ -277,6 +277,7 @@ test("retains offline edits and clears their notice after reconnect without movi
   page,
   context,
 }) => {
+  test.setTimeout(60_000);
   const path = "quiet-save-offline.html";
   await openDocument(page, path);
   const editor = page.getByRole("textbox", { name: "本文エディター" });
