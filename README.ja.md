@@ -23,7 +23,7 @@ Slate は、自分のサーバーにある Markdown や HTML のファイルを�
 
 ## 使い始める
 
-1. [コンテナー](docs/server-operations.ja.md#oci-コンテナー)か [Nix](docs/server-operations.ja.md#ビルド済みサーバーの起動)で起動します。
+1. Nix で [Slate を直接起動する](docs/server-operations.ja.md#ビルド済みサーバーの起動)か、[Linux でコンテナーイメージを作ります](docs/server-operations.ja.md#oci-コンテナー)。
 2. ほかの端末から使う場合は、[接続できる端末を限定して公開](docs/server-operations.ja.md#公開範囲とホスト管理)します。
 3. [操作ガイド](docs/user-guide.ja.md)を見ながらノートを書きます。
 

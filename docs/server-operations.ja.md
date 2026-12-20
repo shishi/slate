@@ -135,6 +135,8 @@ Web Locks が使えない環境では、起動したタブがそのまま移行�
 
 ### Docker で Main と Run を起動する
 
+これまで `docker compose up --build` を使っていた場合は、更新のたびに `nix run .#docker-load` を実行してから `docker compose up -d` で起動します。Compose はローカルのイメージだけを使います。`compose.tailscale.yaml` を使っていた場合は、[両方の HTTPS オリジン](#公開範囲とホスト管理)を `.env` に設定し、`compose.yaml` だけで起動します。
+
 `compose.yaml` は Main と Run を別々のコンテナーで起動します。どちらも UID/GID `10001` で実行します。Main は `http://127.0.0.1:8787`、Run は `http://127.0.0.1:8789` で公開します。Run は読み取り専用のファイルシステムから静的な実行ホストだけを配信します。Vault・SQLite・環境ファイル・認証情報はマウントしません。
 
 1. イメージを作り、Docker に読み込みます。
@@ -167,10 +169,10 @@ archive=$(nix build --no-link --print-out-paths .#docker)
 podman load --input "$archive"
 mkdir -p data/podman-vault data/podman-state
 podman unshare chown -R 10001:10001 data/podman-vault data/podman-state
-podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
+podman run --pull=never --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
 ```
 
-Run のアーカイブを作る場合は、ビルドコマンドの `.#docker` を `.#docker-run` に替えます。
+`podman load` が別のイメージ名を表示したら、`localhost/slate:nix` をその名前に替えます。Run のアーカイブを作る場合は、ビルドコマンドの `.#docker` を `.#docker-run` に替えます。
 
 ## 公開範囲とホスト管理
 

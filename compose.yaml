@@ -1,3 +1,6 @@
+x-required-origins:
+  main: "${SLATE_RUN_ORIGIN:+${SLATE_MAIN_ORIGIN:?Set SLATE_MAIN_ORIGIN}}"
+  run: "${SLATE_MAIN_ORIGIN:+${SLATE_RUN_ORIGIN:?Set SLATE_RUN_ORIGIN}}"
 services:
   slate:
     image: slate:nix

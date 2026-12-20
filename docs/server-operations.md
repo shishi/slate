@@ -135,6 +135,8 @@ Use Nix on Linux to build the images. Install Docker with Compose, or Podman, on
 
 ### Start Main and Run with Docker
 
+If you used `docker compose up --build`, run `nix run .#docker-load` before `docker compose up -d` on each update. Compose uses local images and never pulls them. If you used `compose.tailscale.yaml`, keep [both HTTPS origins](#access-and-host-management) in `.env` and use only `compose.yaml`.
+
 `compose.yaml` starts Main and Run in separate containers as UID/GID `10001`. It publishes Main at `http://127.0.0.1:8787` and Run at `http://127.0.0.1:8789`. Run serves only the static execution host from a read-only file system. It mounts no vault, SQLite, environment files, or credentials.
 
 1. Build and load the images.
@@ -167,10 +169,10 @@ archive=$(nix build --no-link --print-out-paths .#docker)
 podman load --input "$archive"
 mkdir -p data/podman-vault data/podman-state
 podman unshare chown -R 10001:10001 data/podman-vault data/podman-state
-podman run --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
+podman run --pull=never --rm -p 127.0.0.1:8787:8787 -v "$PWD/data/podman-vault:/vault" -v "$PWD/data/podman-state:/state" localhost/slate:nix
 ```
 
-To build a Run archive, use `.#docker-run` in place of `.#docker` in the build command.
+If `podman load` prints a different image name, replace `localhost/slate:nix` with that name. To build a Run archive, use `.#docker-run` in place of `.#docker` in the build command.
 
 ## Access and host management
 
