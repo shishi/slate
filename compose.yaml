@@ -1,6 +1,8 @@
 x-required-origins:
   main: "${SLATE_RUN_ORIGIN:+${SLATE_MAIN_ORIGIN:?Set SLATE_MAIN_ORIGIN}}"
   run: "${SLATE_MAIN_ORIGIN:+${SLATE_RUN_ORIGIN:?Set SLATE_RUN_ORIGIN}}"
+# The images come from GitHub Container Registry. Set SLATE_IMAGE_TAG=nix in
+# .env only to run images that you built on this machine with Nix.
 services:
   slate:
     image: ghcr.io/shishi/slate:${SLATE_IMAGE_TAG:-latest}

@@ -200,6 +200,8 @@ To run a specific build, set `SLATE_IMAGE_TAG` in `.env` to its full commit ID. 
 
 ### Use images built with Nix
 
+Follow this section only if you build the images on your own machine, for example to run changes that are not published yet. To run the published images, leave `SLATE_IMAGE_TAG` unset.
+
 Nix on Linux builds the same images from your checkout and loads them as `ghcr.io/shishi/slate:nix` and `ghcr.io/shishi/slate-run:nix`.
 
 1. Add the following line to `.env` in the repository root, so that Compose uses the local images instead of the published ones.
