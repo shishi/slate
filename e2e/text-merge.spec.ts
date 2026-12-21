@@ -81,8 +81,50 @@ for (const restoreAsCopy of [false, true]) {
     expect((await request.get(`/api/v1/files?path=${path}`)).status()).toBe(
       404,
     );
+    // The newest edit is sent again once the page is online and the server
+    // refuses it again. Hold that answer until the destination has been typed.
+    let releaseResentSave!: () => void;
+    const resentSaveReleased = new Promise<void>((resolve) => {
+      releaseResentSave = resolve;
+    });
+    await page.route("**/api/v1/operations/save", async (route) => {
+      try {
+        const response = await route.fetch();
+        await resentSaveReleased;
+        await route.fulfill({ response });
+      } catch {
+        // The page that sent the request was reloaded.
+        await route.abort().catch(() => undefined);
+      }
+    });
+    const storedConflicts = () =>
+      page.evaluate(
+        (conflictPath) =>
+          new Promise<number>((resolve, reject) => {
+            const opening = indexedDB.open("slate");
+            opening.onerror = () => reject(opening.error);
+            opening.onsuccess = () => {
+              const database = opening.result;
+              const reading = database
+                .transaction("conflicts")
+                .objectStore("conflicts")
+                .getAll();
+              reading.onerror = () => reject(reading.error);
+              reading.onsuccess = () => {
+                database.close();
+                resolve(
+                  reading.result.filter(
+                    (conflict) => conflict.path === conflictPath,
+                  ).length,
+                );
+              };
+            };
+          }),
+        path,
+      );
     await page.context().setOffline(false);
     await page.reload();
+    const resentSave = page.waitForResponse("**/api/v1/operations/save");
     await expect(
       page.getByText("サーバーでは削除されています", { exact: true }),
     ).toBeVisible();
@@ -118,6 +160,19 @@ for (const restoreAsCopy of [false, true]) {
       exact: true,
     });
     await destination.fill(occupiedPath);
+    const conflictsBeforeAnswer = await storedConflicts();
+    releaseResentSave();
+    expect((await resentSave).status()).toBe(404);
+    // The refused save is stored as another conflict of the same file. The
+    // typed destination must survive it.
+    await expect.poll(storedConflicts).toBeGreaterThan(conflictsBeforeAnswer);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    await expect(destination).toHaveValue(occupiedPath);
     await page
       .getByRole("button", { name: "編集内容を復元", exact: true })
       .click();

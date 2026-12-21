@@ -2972,16 +2972,23 @@ export function App({
     .sort((left, right) => right.createdAt - left.createdAt)[0];
   const syncConflictId = syncConflict?.operationId;
 
+  // A file can receive a newer conflict while its panel is open. The typed
+  // destination is kept then. It is reset when another file's conflict is
+  // shown or when a conflict appears again.
+  const hasSyncConflict = Boolean(syncConflictId);
+  useEffect(() => {
+    if (hasSyncConflict) setDeletedRecoveryPath(conflictPath ?? "");
+  }, [hasSyncConflict, conflictPath]);
+
   useEffect(() => {
     if (syncConflictId) {
-      setDeletedRecoveryPath(conflictPath ?? "");
       setConflictServer(null);
       setConflictError(null);
       setConflictLoading(false);
       setConflictPanelClosed(false);
       return;
     }
-  }, [syncConflictId, conflictPath]);
+  }, [syncConflictId]);
 
   useEffect(() => {
     if (syncConflictId) return;
