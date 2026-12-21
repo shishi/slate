@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { hasUpperCase, literalPattern } from "../../../../../shared/smart-case";
 import { messages } from "../../ui/messages";
 
 export const MAX_SWITCHER_RESULTS = 100;
@@ -22,60 +23,60 @@ export type SwitcherItem = {
 
 export type WorkspaceCommand = SwitcherItem & { run: () => void };
 
-function normalized(value: string): string {
-  return value.normalize("NFKC").toLocaleLowerCase("ja-JP");
-}
-
-function fuzzyScore(value: string, query: string): number | null {
-  let previous = -1;
+function fuzzyScore(value: string, characters: RegExp[]): number | null {
+  let offset = 0;
   let score = 0;
-  for (const character of query) {
-    const index = value.indexOf(character, previous + 1);
-    if (index === -1) return null;
-    score += index - previous - 1;
-    if (previous >= 0 && index === previous + 1) score -= 2;
-    previous = index;
+  let length = 0;
+  for (const character of characters) {
+    const match = character.exec(value.slice(offset));
+    if (!match) return null;
+    score += match.index;
+    if (offset > 0 && match.index === 0) score -= 2;
+    offset += match.index + match[0].length;
+    length += match[0].length;
   }
-  return score + Math.max(0, value.length - query.length) / 1_000;
+  return score + (value.length - length) / 1_000;
 }
 
 export function rankSwitcherItems(
   items: readonly SwitcherItem[],
   query: string,
 ): SwitcherItem[] {
-  const terms = normalized(query).trim().split(/\s+/u).filter(Boolean);
-  if (terms.length === 0) return items.slice(0, MAX_SWITCHER_RESULTS);
+  const words = query.normalize("NFKC").trim().split(/\s+/u).filter(Boolean);
+  if (words.length === 0) return items.slice(0, MAX_SWITCHER_RESULTS);
+  const matchCase = hasUpperCase(query);
+  const literal = (value: string) => literalPattern(value, { matchCase });
+  const phrase = words.length > 1 ? literal(words.join(" ")) : null;
+  const terms = words.map((word) => ({
+    pattern: literal(word),
+    characters: Array.from(word, literal),
+  }));
   return items
     .map((item, index) => {
-      const label = normalized(item.label);
-      const searchText = normalized(item.searchText ?? "");
-      const detail = normalized(item.detail ?? "");
+      const label = item.label.normalize("NFKC");
+      const searchText = (item.searchText ?? "").normalize("NFKC");
+      const detail = (item.detail ?? "").normalize("NFKC");
       const searchable = `${label} ${detail} ${searchText}`;
       // Prefer a command phrase over words scattered across another command.
-      let score =
-        terms.length > 1 && searchText.startsWith(terms.join(" ")) ? -250 : 0;
-      for (const term of terms) {
-        if (label.startsWith(term)) {
-          score -= 1_000;
-          continue;
-        }
-        const labelIndex = label.indexOf(term);
+      let score = phrase && searchText.search(phrase) === 0 ? -250 : 0;
+      for (const { pattern, characters } of terms) {
+        const labelIndex = label.search(pattern);
         if (labelIndex >= 0) {
-          score -= 500 - labelIndex;
+          score -= labelIndex === 0 ? 1_000 : 500 - labelIndex;
           continue;
         }
-        const searchTextIndex = searchText.indexOf(term);
+        const searchTextIndex = searchText.search(pattern);
         if (searchTextIndex >= 0) {
           score -= 250 - Math.min(searchTextIndex, 149);
           continue;
         }
         // The detail can name the open document, which says nothing about the command.
-        const detailIndex = detail.indexOf(term);
+        const detailIndex = detail.search(pattern);
         if (detailIndex >= 0) {
           score -= 100 - Math.min(detailIndex, 99);
           continue;
         }
-        const fuzzy = fuzzyScore(searchable, term);
+        const fuzzy = fuzzyScore(searchable, characters);
         if (fuzzy === null) return null;
         score += fuzzy;
       }

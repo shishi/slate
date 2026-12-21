@@ -831,9 +831,13 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
       canvas.evaluate((element) => element.getBoundingClientRect().width),
     )
     .toBe(initialWidth * 1.5);
-  await viewer
-    .getByRole("textbox", { name: "PDF内検索", exact: true })
-    .fill("needle");
+  const pdfSearch = viewer.getByRole("textbox", {
+    name: "PDF内検索",
+    exact: true,
+  });
+  await pdfSearch.fill("slate");
+  await expect(viewer.locator(".pdf-find-highlight")).toHaveText("Slate");
+  await pdfSearch.fill("needle");
   await expect(
     viewer.getByRole("status").filter({ hasText: "1 / 2件" }),
   ).toBeVisible();
@@ -847,15 +851,11 @@ test("renders selectable PDF text with page navigation, thumbnails, zoom and doc
   await expect(
     viewer.getByRole("status").filter({ hasText: "1 / 2件" }),
   ).toBeVisible();
-  await viewer
-    .getByRole("textbox", { name: "PDF内検索", exact: true })
-    .fill("NEEDLE");
+  await pdfSearch.fill("NEEDLE");
   await expect(
     viewer.getByRole("status").filter({ hasText: "0 / 0件" }),
   ).toBeVisible();
-  await viewer
-    .getByRole("textbox", { name: "PDF内検索", exact: true })
-    .fill("needle");
+  await pdfSearch.fill("needle");
   await expect(
     viewer.getByRole("status").filter({ hasText: "1 / 2件" }),
   ).toBeVisible();

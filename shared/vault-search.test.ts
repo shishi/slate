@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { reportTiming } from "./test-timing";
 import {
+  compileSearchRegex,
   regexReplacementCandidates,
   searchVault,
   VaultSearchIndex,
@@ -75,7 +76,7 @@ test("previews replacement captures and rejects more than 100000 candidates", ()
   expect(
     regexReplacementCandidates(
       "👩‍💻 日本語 1234 / 日本語 5678",
-      "(?P<label>日本語) (\\d{4})",
+      compileSearchRegex("(?P<label>日本語) (\\d{4})"),
       "$<label> [$2] $$ $&",
     ),
   ).toEqual([
@@ -93,7 +94,11 @@ test("previews replacement captures and rejects more than 100000 candidates", ()
     },
   ]);
   expect(() =>
-    regexReplacementCandidates("a".repeat(100001), "a", "b"),
+    regexReplacementCandidates(
+      "a".repeat(100001),
+      compileSearchRegex("a"),
+      "b",
+    ),
   ).toThrow("replacement_match_limit");
 });
 
@@ -256,4 +261,173 @@ test("ranks file name, path and body deterministically and highlights original t
   expect(body?.snippet.slice(body.highlightStart, body.highlightEnd)).toBe(
     "ＣＡＦÉ",
   );
+});
+
+test("applies smart case to every term on repeated searches of the same index", () => {
+  const documents = [
+    { path: "a.txt", content: "İ Ａlpha 東京" },
+    { path: "b.txt", content: "alpha 東京" },
+    { path: "c.txt", content: "ALPHA 東京" },
+  ];
+  const index = new VaultSearchIndex();
+  index.prepare(documents);
+  const paths = (query: string) =>
+    index.search(documents, query).map((hit) => hit.path);
+  expect(paths("alpha")).toEqual(["a.txt", "b.txt", "c.txt"]);
+  expect(paths("Alpha")).toEqual(["a.txt"]);
+  const [hit] = index.search(documents, "東京 Ａlpha");
+  expect(hit.snippet.slice(hit.highlightStart, hit.highlightEnd)).toBe("東京");
+  expect(paths("alpha İ")).toEqual([]);
+  expect(paths("alpha")).toEqual(["a.txt", "b.txt", "c.txt"]);
+});
+
+test("uses the same case for filters, property keys and values", () => {
+  const documents = [
+    { path: "a.MD", content: "---\nStatus: Done\ntags: [Work/Team]\n---\n" },
+    { path: "b.md", content: "---\nstatus: done\ntags: [work/team]\n---\n" },
+  ];
+  const paths = (query: string) =>
+    searchVault(documents, query).map((hit) => hit.path);
+  expect(paths("tags:work property:status=done ext:md")).toEqual([
+    "a.MD",
+    "b.md",
+  ]);
+  expect(paths("tags:Work property:Status=Done ext:MD")).toEqual(["a.MD"]);
+  expect(paths("tags:Work ext:md")).toEqual([]);
+  expect(paths("tags:work ext:MD")).toEqual([]);
+  expect(paths("property:status=Done")).toEqual([]);
+  expect(paths("property:Status=done")).toEqual([]);
+});
+
+test("matches Greek final sigma and keeps the original highlight", () => {
+  const docs = [{ path: "a.txt", content: "İ Ａ ΟΣ" }];
+  for (const query of ["οσ", "ΟΣ", "ος"]) {
+    const [hit] = searchVault(docs, query);
+    expect(hit?.snippet.slice(hit.highlightStart, hit.highlightEnd)).toBe("ΟΣ");
+  }
+});
+
+test("treats a titlecase letter as an uppercase search", () => {
+  const docs = [{ path: "a.txt", content: "ǆ" }];
+  expect(searchVault(docs, "ǅ")).toEqual([]);
+});
+
+test("recognizes named groups after a literal opening bracket", () => {
+  const hits = regexReplacementCandidates(
+    "[Alpha [alpha",
+    compileSearchRegex("[[](?P<word>alpha)"),
+    "$<word>",
+  );
+  expect(hits.map((hit) => hit.after)).toEqual(["Alpha", "alpha"]);
+});
+
+test("preserves explicit letter classes when matching surrounding lowercase text", () => {
+  const source = "Afoo afoo AFOO aFOO";
+  const hits = (pattern: string) =>
+    regexReplacementCandidates(source, compileSearchRegex(pattern), "").map(
+      (hit) => hit.before,
+    );
+  expect(hits("[[:upper:]]foo")).toEqual(["Afoo", "AFOO"]);
+  expect(hits("[[:lower:]]foo")).toEqual(["afoo", "aFOO"]);
+  expect(hits("\\p{Lu}foo")).toEqual(["Afoo", "AFOO"]);
+  expect(hits("\\p{Uppercase}foo")).toEqual(["Afoo", "AFOO"]);
+  expect(hits("\\P{Lowercase}foo")).toEqual(["Afoo", "AFOO"]);
+  expect(hits("(?i:[[:upper:]])foo")).toEqual(source.split(" "));
+  expect(hits("[a-z]foo")).toEqual(source.split(" "));
+});
+
+test("folds literal members of mixed classes before negation", () => {
+  const source = "Afoo afoo Bfoo bfoo Cfoo cfoo";
+  const hits = (pattern: string) =>
+    regexReplacementCandidates(source, compileSearchRegex(pattern), "").map(
+      (hit) => hit.before,
+    );
+  expect(hits("[^[:lower:]b]foo")).toEqual(["Afoo", "Cfoo"]);
+  expect(hits("[[:upper:]a-b]foo")).toEqual([
+    "Afoo",
+    "afoo",
+    "Bfoo",
+    "bfoo",
+    "Cfoo",
+  ]);
+  expect(hits("[\\p{Ll}a-b]foo")).toEqual([
+    "Afoo",
+    "afoo",
+    "Bfoo",
+    "bfoo",
+    "cfoo",
+  ]);
+});
+
+test("preserves hyphens next to named class members", () => {
+  const source = "Afoo afoo Bfoo bfoo Cfoo cfoo -foo";
+  for (const pattern of [
+    "[[:lower:]-b]foo",
+    "[\\p{Ll}-b]foo",
+    "[-b[:lower:]]foo",
+    "[b[:lower:]-]foo",
+  ]) {
+    const hits = regexReplacementCandidates(
+      source,
+      compileSearchRegex(pattern),
+      "",
+    );
+    expect(hits.map((hit) => hit.before)).toEqual([
+      "afoo",
+      "Bfoo",
+      "bfoo",
+      "cfoo",
+      "-foo",
+    ]);
+  }
+});
+
+test("consumes range endpoints before recognizing named classes", () => {
+  const source = "5] A] z]";
+  for (const query of ["[[:upper:]--[:lower:]]", "[0-[:lower:]]"]) {
+    const hits = regexReplacementCandidates(
+      source,
+      compileSearchRegex(query),
+      "",
+    );
+    expect(hits.map((hit) => hit.before)).toEqual(["5]", "A]", "z]"]);
+  }
+});
+
+test("keeps literal class punctuation separate from named classes", () => {
+  const hits = (pattern: string) =>
+    regexReplacementCandidates("aA^uU", compileSearchRegex(pattern), "").map(
+      (hit) => hit.before,
+    );
+  expect(hits("[^^[:upper:]]")).toEqual(["a", "u"]);
+  expect(hits("[\\[:upper:]")).toEqual(["u", "U"]);
+});
+
+test("uses smart case in RE2 search and preserves inline flags", () => {
+  const documents = [
+    { path: "a.txt", content: "Alpha!" },
+    { path: "b.txt", content: "alpha!" },
+  ];
+  const paths = (query: string) =>
+    searchVault(documents, query, { mode: "regex" }).map((hit) => hit.path);
+  expect(paths("alpha\\S")).toEqual(["a.txt", "b.txt"]);
+  expect(paths("Alpha\\S")).toEqual(["a.txt"]);
+  expect(paths("[A]lpha")).toEqual(["a.txt"]);
+  expect(paths("\\Qalpha!\\E")).toEqual(["a.txt", "b.txt"]);
+  expect(paths("(?U)alpha\\x{21}")).toEqual(["a.txt", "b.txt"]);
+  expect(paths("[(?P<A>)]lpha")).toEqual(["a.txt"]);
+  expect(paths("(?i)Alpha")).toEqual(["a.txt", "b.txt"]);
+  expect(paths("(?-i)alpha")).toEqual(["b.txt"]);
+});
+
+test("ignores RE2 syntax when deciding how to match replacement candidates", () => {
+  const candidates = regexReplacementCandidates(
+    "Alpha! alpha!",
+    compileSearchRegex("(?P<Word>alpha)\\P{L}"),
+    "$<Word>",
+  );
+  expect(candidates).toEqual([
+    { start: 0, end: 6, before: "Alpha!", after: "Alpha" },
+    { start: 7, end: 13, before: "alpha!", after: "alpha" },
+  ]);
 });

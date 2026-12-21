@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  compileSearchRegex,
   MAX_REPLACEMENT_MATCHES,
   MAX_SEARCH_RESULTS,
   type RegexReplacementCandidate,
@@ -110,13 +111,13 @@ export function VaultSearch({
     setReplacing(true);
     setError(null);
     try {
-      regexReplacementCandidates("", query, replacement);
+      const pattern = compileSearchRegex(query);
       const files: NonNullable<typeof preview>["files"] = [];
       let count = 0;
       const addDocument = (expected: HistoryDocument & { content: string }) => {
         const candidates = regexReplacementCandidates(
           expected.content,
-          query,
+          pattern,
           replacement,
         );
         count += candidates.length;

@@ -29,6 +29,7 @@
     "../../shared/test-timing.ts",
     "../../shared/text-codec.ts",
     "../../shared/text-merge.ts",
+    "../../shared/smart-case.ts",
     "../../shared/vault-search.ts",
     "../web/src/features/preview/obsidian-markdown.ts",
     "../web/src/features/preview/markdown-heading-id.ts"

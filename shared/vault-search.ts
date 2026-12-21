@@ -5,6 +5,7 @@ import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { parseDocument } from "yaml";
 import { remarkObsidian } from "../apps/web/src/features/preview/obsidian-markdown";
+import { hasUpperCase, literalPattern } from "./smart-case";
 
 export const MAX_SEARCH_RESULTS = 100;
 export const MAX_SEARCH_QUERY_BYTES = 4_096;
@@ -28,11 +29,122 @@ export type RegexReplacementCandidate = {
   after: string;
 };
 
-function compileRegex(query: string): RE2JS {
+const re2Escape = /\\(?:[pP](?:\{[^}]*\}|.)|x(?:\{[\da-fA-F]+\}|..)|.)/gsu;
+const classCharacter = /(?:\\(?:x(?:\{[\da-fA-F]+\}|..)|[0-7]{1,3}|.)|.)/su;
+const classMember = new RegExp(
+  [
+    /\[:\^?\w+:\]/.source,
+    /\\(?:[pP](?:\{[^}]*\}|.)|[dDsSwW])/.source,
+    `${classCharacter.source}(?:-(?!\\])${classCharacter.source})?`,
+  ].join("|"),
+  "gsu",
+);
+const caseClass =
+  /\[:\^?(?:upper|lower):\]|\\[pP]\{\^?(?:L[ult]|Uppercase|Lowercase)\}/u;
+const re2Tokens = new RegExp(
+  [
+    /\\Q(.*?)(?:\\E|$)/.source,
+    re2Escape.source,
+    /\[\^?/.source,
+    /\(\?(?:P?<\w+>|([imsU-]*)[:)])/.source,
+    /[^\\[()]+|./.source,
+  ].join("|"),
+  "gsu",
+);
+
+let casedLetters: string | undefined;
+
+function caseAlphabet() {
+  if (casedLetters !== undefined) return casedLetters;
+  const letters: string[] = [];
+  for (let code = 0; code <= 0x10ffff; code++) {
+    const char = String.fromCodePoint(code);
+    if (/\p{Changes_When_Casemapped}/u.test(char)) letters.push(char);
+  }
+  casedLetters = letters.join("");
+  return casedLetters;
+}
+
+const emptyClass = "\\P{Any}";
+
+function readClass(query: string, start: number, explicitCase: boolean) {
+  const bodyStart = start + (query.startsWith("[^", start) ? 2 : 1);
+  let end = bodyStart;
+  let boundary = -1;
+  let ordinary = "";
+  classMember.lastIndex = bodyStart;
+  do {
+    const match = classMember.exec(query);
+    if (!match) throw new Error("search_pattern_invalid");
+    const member = match[0];
+    end = classMember.lastIndex;
+    if (caseClass.test(member)) {
+      boundary = end - start;
+      ordinary += emptyClass;
+    } else {
+      ordinary += member;
+    }
+  } while (query[end] !== "]");
+  const token = query.slice(start, end + 1);
+  if (hasUpperCase(token.replace(re2Escape, ""))) return null;
+  if (explicitCase || boundary < 0) return { token, end };
+  return {
+    token: preserveCaseClass(token, ordinary, boundary),
+    end,
+  };
+}
+
+function preserveCaseClass(token: string, ordinary: string, boundary: number) {
+  if (ordinary === emptyClass) return `(?-i:${token})`;
+  const folded = RE2JS.compile(
+    `[${ordinary.replace(/^\^/, "\\^")}]`,
+    RE2JS.CASE_INSENSITIVE,
+  );
+  const matches = folded.matcher(caseAlphabet());
+  let letters = "";
+  while (matches.find()) letters += matches.group();
+  return `(?-i:${token.slice(0, boundary)}${letters}${emptyClass}${token.slice(boundary)})`;
+}
+
+function smartCasePattern(query: string) {
+  const groups: boolean[] = [];
+  let explicitCase = false;
+  let pattern = "";
+  re2Tokens.lastIndex = 0;
+  while (re2Tokens.lastIndex < query.length) {
+    const match = re2Tokens.exec(query);
+    if (!match) throw new Error("search_pattern_invalid");
+    const [token, quoted, flags] = match;
+    if (token.startsWith("[")) {
+      const group = readClass(query, match.index, explicitCase);
+      if (!group) return query;
+      pattern += group.token;
+      re2Tokens.lastIndex = group.end + 1;
+      continue;
+    }
+    if (token.startsWith("(")) {
+      if (!token.endsWith(")")) groups.push(explicitCase);
+      if (flags?.includes("i")) explicitCase = true;
+    } else if (token === ")") {
+      explicitCase = groups.pop() ?? false;
+    } else {
+      const literals = quoted ?? token.replace(re2Escape, "");
+      if (hasUpperCase(literals)) return query;
+      if (!explicitCase && quoted === undefined && caseClass.test(token)) {
+        pattern += `(?-i:${token})`;
+        continue;
+      }
+    }
+    pattern += token;
+  }
+  return `(?i)${pattern}`;
+}
+
+export function compileSearchRegex(query: string): RE2JS {
   if (new TextEncoder().encode(query).length > MAX_SEARCH_QUERY_BYTES)
     throw new Error("search_query_too_long");
   try {
-    return RE2JS.compile(query);
+    return RE2JS.compile(smartCasePattern(query));
   } catch {
     throw new Error("search_pattern_invalid");
   }
@@ -40,10 +152,9 @@ function compileRegex(query: string): RE2JS {
 
 export function regexReplacementCandidates(
   source: string,
-  query: string,
+  pattern: RE2JS,
   replacement: string,
 ): RegexReplacementCandidate[] {
-  const pattern = compileRegex(query);
   const matcher = pattern.matcher(source);
   const groups = pattern.namedGroups();
   const candidates: RegexReplacementCandidate[] = [];
@@ -107,7 +218,8 @@ export type SearchResponse = {
 };
 
 const segmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
-const normalized = (value: string) => value.normalize("NFKC").toLowerCase();
+const normalized = (value: string) => value.normalize("NFKC");
+
 const markdownParser = unified().use(remarkParse).use(remarkGfm);
 const MAX_STRUCTURED_SEARCH_BYTES = 10 * 1024 * 1024;
 const MAX_CACHED_SEARCH_BYTES = 16 * 1024 * 1024;
@@ -123,9 +235,10 @@ type FieldKind =
   | "source"
   | "ext";
 type SearchField = ReturnType<typeof field>;
-type SearchTerm =
-  | { kind: "text" | "ext" | "tags"; value: string }
-  | { kind: "property"; value: string; key: string; propertyValue?: true };
+type SearchTerm = { pattern: RegExp; length: number } & (
+  | { kind: "text" | "ext" | "tags" }
+  | { kind: "property"; key: RegExp; propertyValue?: true }
+);
 type MarkdownNode = {
   type: string;
   value?: string;
@@ -140,7 +253,14 @@ function field(
   kind: FieldKind,
   propertyKey?: string,
 ) {
-  return { value, text: normalized(value), weight, kind, propertyKey };
+  return {
+    value,
+    text: normalized(value),
+    weight,
+    kind,
+    propertyKey:
+      propertyKey === undefined ? undefined : normalized(propertyKey),
+  };
 }
 
 function htmlText(node: DefaultTreeAdapterTypes.Node): string {
@@ -232,9 +352,7 @@ function documentFields(
             const rendered =
               typeof value === "string" ? value : JSON.stringify(value);
             if (rendered === undefined) continue;
-            fields.push(
-              field(`${key}: ${rendered}`, 400, "property", normalized(key)),
-            );
+            fields.push(field(`${key}: ${rendered}`, 400, "property", key));
             if (key === "title" && typeof value === "string")
               fields.push(field(value, 800, "title"));
             if (
@@ -278,26 +396,36 @@ function documentFields(
 }
 
 function searchTerms(query: string): SearchTerm[] {
+  const matchCase = hasUpperCase(query);
+  const literal = (value: string) => ({
+    pattern: literalPattern(value, { matchCase }),
+    length: value.length,
+  });
   return [...query.matchAll(/(?:[^\s"]+|"[^"]*")+/gu)].map((match) => {
     const value = normalized(match[0].replace(/"([^"]*)"/g, "$1"));
-    const selected = value.match(/^(ext|tags|property):(.*)$/s);
-    if (!selected) return { kind: "text", value };
-    const kind = selected[1] as Exclude<SearchTerm["kind"], "text">;
+    const selected = value.match(/^(ext|tags|property):(.*)$/is);
+    if (!selected) return { kind: "text", ...literal(value) };
+    const kind = selected[1].toLowerCase() as Exclude<
+      SearchTerm["kind"],
+      "text"
+    >;
     let needle = selected[2];
     if (kind === "property") {
       const separator = needle.indexOf("=");
-      return separator < 0
-        ? { kind, key: needle, value: needle }
-        : {
-            kind,
-            key: needle.slice(0, separator),
-            value: needle.slice(separator + 1),
-            propertyValue: true,
-          };
+      if (separator < 0) {
+        const key = literal(needle);
+        return { kind, key: key.pattern, ...key };
+      }
+      return {
+        kind,
+        key: literalPattern(needle.slice(0, separator), { matchCase }),
+        ...literal(needle.slice(separator + 1)),
+        propertyValue: true,
+      };
     }
     if (kind === "tags") needle = needle.replace(/^#/, "");
     if (kind === "ext") needle = needle.replace(/^\./, "");
-    return { kind, value: needle };
+    return { kind, ...literal(needle) };
   });
 }
 
@@ -324,20 +452,26 @@ export function extractDisplayText(path: string, content: string): string {
 }
 
 function fieldMatch(candidate: SearchField, term: SearchTerm): number {
-  if (!term.value) return -1;
+  if (!term.length) return -1;
   if (term.kind !== "text" && candidate.kind !== term.kind) return -1;
-  if (term.kind === "ext") return candidate.text === term.value ? 0 : -1;
-  if (term.kind === "tags")
-    return candidate.text === term.value ||
-      candidate.text.startsWith(`${term.value}/`)
-      ? 0
-      : -1;
-  if (term.kind === "property") {
-    if (candidate.propertyKey !== term.key) return -1;
-    const offset = term.propertyValue ? candidate.propertyKey.length + 2 : 0;
-    return candidate.text.indexOf(term.value, offset);
+  const { text, propertyKey } = candidate;
+  if (term.kind === "ext" && text.length !== term.length) return -1;
+  if (term.kind === "tags") {
+    if (text.length !== term.length && text[term.length] !== "/") return -1;
+    return text.search(term.pattern) === 0 ? 0 : -1;
   }
-  return candidate.text.indexOf(term.value);
+  if (term.kind === "property") {
+    if (
+      propertyKey === undefined ||
+      term.key.exec(propertyKey)?.[0] !== propertyKey
+    )
+      return -1;
+    if (!term.propertyValue) return 0;
+    const offset = propertyKey.length + 2;
+    const index = text.slice(offset).search(term.pattern);
+    return index < 0 ? -1 : offset + index;
+  }
+  return text.search(term.pattern);
 }
 
 function originalRange(value: string, start: number, end: number) {
@@ -477,7 +611,7 @@ function searchDocuments(
     matchesSearchPath(document.path, options.path),
   );
   if (options.mode === "regex") {
-    const pattern = compileRegex(query);
+    const pattern = compileSearchRegex(query);
     const results: SearchResult[] = [];
     for (const document of documents) {
       if (document.content === undefined) continue;
@@ -512,7 +646,10 @@ function searchDocuments(
       | undefined;
     for (const term of terms) {
       const match = fields
-        .map((candidate) => ({ candidate, at: fieldMatch(candidate, term) }))
+        .map((candidate) => ({
+          candidate,
+          at: fieldMatch(candidate, term),
+        }))
         .find(({ at }) => at >= 0);
       if (!match) {
         matchedAll = false;
@@ -525,7 +662,7 @@ function searchDocuments(
           ...originalRange(
             match.candidate.value,
             match.at,
-            match.at + term.value.length,
+            match.at + term.length,
           ),
           weight: match.candidate.weight,
         };

@@ -1265,7 +1265,7 @@ export const en: Messages = {
     nextPage: "Next page",
     scale: "Zoom",
     search: "Search in PDF",
-    caseSensitive: "Match case",
+    searchCaseHint: "Case-sensitive with uppercase",
     previousMatch: "Previous match",
     nextMatch: "Next match",
     searching: "Searching the text.",
@@ -1283,9 +1283,9 @@ export const en: Messages = {
     regex: "Regular expression (RE2)",
     currentFileOnly: "Current file only",
     regexHelp:
-      "Searches the text with an RE2-compatible regular expression of up to 4 KiB, and shows up to 100 files. The search matches case. You can use (?i) and (?m).",
+      "Searches the text with an RE2-compatible regular expression of up to 4 KiB, and shows up to 100 files. Uppercase literals make the search match case by default. Use (?i) or (?-i) to set case matching explicitly. Use (?m) so ^ and $ match line boundaries.",
     textHelp:
-      "Searches file names, titles, paths, tags, properties, headings, and text. Words separated by spaces must all match. Use quotation marks to search for a phrase. Shows up to 100 results.",
+      "Searches file names, titles, paths, tags, properties, headings, and text. Words separated by spaces must all match. Use quotation marks to search for a phrase. The search matches case when your query includes an uppercase letter. Shows up to 100 results.",
     filtersHelp:
       "Filters: ext:md, tags:work, property:status=done. Put values with spaces in quotation marks. Set the location with the search path, such as context or context/ruby.md. A folder includes everything under it, and a trailing / is ignored.",
     currentReplacement: "Replace in the current file",

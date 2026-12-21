@@ -1038,44 +1038,145 @@ test.each([
   },
 );
 
-test("completes cached hierarchical tags on typing without treating a heading marker as a tag", async () => {
-  const readTags = vi.fn(async () => ["project/設計"]);
-  const source = "# Heading\n\n";
+test.each([
+  ["#pro", "project/設計", "pro"],
+  ["#가", "가/one", "가"],
+])(
+  "completes cached hierarchical tags for %s but ignores a heading marker",
+  async (prefix, tag, highlighted) => {
+    const readTags = vi.fn(async () => [tag]);
+    const source = "# Heading\n\n";
+    render(
+      <SourceEditor
+        documentPath="current.md"
+        language="markdown"
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        readOnly={false}
+        value={source}
+        onReadTagCandidates={readTags}
+      />,
+    );
+    const editor = screen.getByRole("textbox", { name: "本文エディター" });
+    const view = EditorView.findFromDOM(editor);
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.focus();
+    view.dispatch({
+      changes: { from: source.length, insert: prefix },
+      selection: { anchor: source.length + prefix.length },
+      annotations: Transaction.userEvent.of("input.type"),
+    });
+    const option = await screen.findByRole("option", { name: tag });
+    expect(option.querySelector(".cm-completionMatchedText")?.textContent).toBe(
+      highlighted,
+    );
+    fireEvent.mouseDown(option);
+    await waitFor(() =>
+      expect(view.state.doc.toString()).toBe(`${source}#${tag}`),
+    );
+    expect(readTags).toHaveBeenCalledOnce();
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "# " },
+      selection: { anchor: 2 },
+      annotations: Transaction.userEvent.of("input.type"),
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("listbox")).not.toBeInTheDocument(),
+    );
+    expect(readTags).toHaveBeenCalledOnce();
+  },
+);
+
+test.each([
+  ["οσ/", ["οσ/team", "ος/team"]],
+  ["foo", ["FOOZ", "FooBar"]],
+] as const)(
+  "keeps tag matches in completion order for #%s",
+  async (query, expected) => {
+    render(
+      <SourceEditor
+        documentPath="current.md"
+        language="markdown"
+        onBlur={vi.fn()}
+        onChange={vi.fn()}
+        onReadTagCandidates={async () => [
+          "ος/team",
+          "οσ/team",
+          "FOOZ",
+          "FooBar",
+        ]}
+        readOnly={false}
+        value=""
+      />,
+    );
+    const view = EditorView.findFromDOM(
+      screen.getByRole("textbox", { name: "本文エディター" }),
+    );
+    if (!view) throw new Error("CodeMirror EditorView was not created");
+    view.focus();
+    view.dispatch({
+      changes: { from: 0, insert: `#${query}` },
+      selection: { anchor: query.length + 1 },
+      annotations: Transaction.userEvent.of("input.type"),
+    });
+    await screen.findByRole("option", { name: expected[0] });
+    expect(
+      screen
+        .getAllByRole("option", { name: /team$|FOOZ|FooBar/ })
+        .map((option) => option.textContent),
+    ).toEqual(expected);
+  },
+);
+
+test("matches tag completion case when the prefix includes uppercase", async () => {
+  const source = "Beginning ";
   render(
     <SourceEditor
       documentPath="current.md"
       language="markdown"
       onBlur={vi.fn()}
       onChange={vi.fn()}
+      onReadTagCandidates={async () => ["alpha/Design", "alpha/design"]}
       readOnly={false}
       value={source}
-      onReadTagCandidates={readTags}
     />,
   );
-  const editor = screen.getByRole("textbox", { name: "本文エディター" });
-  const view = EditorView.findFromDOM(editor);
+  const view = EditorView.findFromDOM(
+    screen.getByRole("textbox", { name: "本文エディター" }),
+  );
   if (!view) throw new Error("CodeMirror EditorView was not created");
   view.focus();
+  const prefix = "#alpha/";
+  const cursor = source.length + prefix.length;
   view.dispatch({
-    changes: { from: source.length, insert: "#pro" },
-    selection: { anchor: source.length + 4 },
+    changes: { from: source.length, insert: prefix },
+    selection: { anchor: cursor },
     annotations: Transaction.userEvent.of("input.type"),
   });
-  const option = await screen.findByRole("option", { name: "project/設計" });
-  fireEvent.mouseDown(option);
-  await waitFor(() =>
-    expect(view.state.doc.toString()).toBe(`${source}#project/設計`),
-  );
-  expect(readTags).toHaveBeenCalledOnce();
+  expect(
+    await screen.findByRole("option", { name: "alpha/design" }),
+  ).toBeVisible();
+  expect(screen.getByRole("option", { name: "alpha/Design" })).toBeVisible();
+
   view.dispatch({
-    changes: { from: 0, to: view.state.doc.length, insert: "# " },
-    selection: { anchor: 2 },
+    changes: { from: cursor, insert: "D" },
+    selection: { anchor: cursor + 1 },
     annotations: Transaction.userEvent.of("input.type"),
   });
-  await waitFor(() =>
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument(),
-  );
-  expect(readTags).toHaveBeenCalledOnce();
+  await waitFor(() => {
+    expect(screen.getByRole("option", { name: "alpha/Design" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "alpha/design" })).toBeNull();
+  });
+
+  view.dispatch({
+    changes: { from: cursor, to: cursor + 1 },
+    selection: { anchor: cursor },
+    annotations: Transaction.userEvent.of("delete.backward"),
+  });
+  expect(
+    await screen.findByRole("option", { name: "alpha/design" }),
+  ).toBeVisible();
+  expect(screen.getByRole("option", { name: "alpha/Design" })).toBeVisible();
 });
 
 test("completes a current unsaved heading after typing [[ and replaces the opener", async () => {
@@ -1239,6 +1340,36 @@ test("filters link completion to at most 100 live Vault candidates", () => {
   expect(
     targetList?.querySelector('option[value="notes/Needle.md"]'),
   ).toBeInTheDocument();
+});
+
+test("matches link completion case when the query includes uppercase", () => {
+  render(
+    <SourceEditor
+      language="markdown"
+      linkTargets={["notes/Alpha.md", "notes/alpha.md"]}
+      onBlur={vi.fn()}
+      onChange={vi.fn()}
+      readOnly={false}
+      value=""
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "リンクを挿入" }));
+  const target = screen.getByRole("combobox", { name: "リンク先" });
+  const targetList = document.getElementById(target.getAttribute("list") ?? "");
+
+  for (const [query, expected] of [
+    ["alpha", ["notes/Alpha.md", "notes/alpha.md"]],
+    ["Alpha", ["notes/Alpha.md"]],
+    ["alpha", ["notes/Alpha.md", "notes/alpha.md"]],
+  ] as const) {
+    fireEvent.change(target, { target: { value: query } });
+    expect(
+      Array.from(
+        targetList?.querySelectorAll("option") ?? [],
+        ({ value }) => value,
+      ),
+    ).toEqual(expected);
+  }
 });
 
 test("closes the link helper when its pending source position is edited", async () => {

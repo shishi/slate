@@ -26,6 +26,7 @@
     "../../shared/markdown-syntax.ts",
     "../../shared/directory-content.ts",
     "../../shared/property-types.ts",
+    "../../shared/smart-case.ts",
     "vite.config.ts",
     "build-vault-content.ts",
     "../../shared/frontmatter.ts",

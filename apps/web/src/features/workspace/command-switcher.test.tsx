@@ -40,6 +40,36 @@ test("ranks prefix matches before fuzzy path matches", () => {
   ]);
 });
 
+test("ranks a literal match before a fuzzy match across sigma forms", () => {
+  const choices = [
+    { id: "fuzzy", label: "ο.ς" },
+    { id: "literal", label: "ΟΣ" },
+    { id: "unrelated", label: "οx" },
+  ];
+  expect(rankSwitcherItems(choices, "οσ").map(({ id }) => id)).toEqual([
+    "literal",
+    "fuzzy",
+  ]);
+});
+
+test("matches case across the whole switcher query after width normalization", () => {
+  const choices: SwitcherItem[] = [
+    { id: "upper", label: "Alpha note" },
+    { id: "lower", label: "alpha note" },
+    { id: "upper-note", label: "Alpha Note" },
+  ];
+
+  for (const [query, expected] of [
+    ["alpha note", ["upper", "lower", "upper-note"]],
+    ["Ａlpha note", ["upper"]],
+    ["alpha note", ["upper", "lower", "upper-note"]],
+  ] as const) {
+    expect(rankSwitcherItems(choices, query).map(({ id }) => id)).toEqual(
+      expected,
+    );
+  }
+});
+
 test("ranks a command's own words above the document name shown beside another command", () => {
   const commands: SwitcherItem[] = [
     {

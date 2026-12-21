@@ -42,6 +42,9 @@ Use **Open files** to switch documents. From **Recently closed files**, you can 
 
 ## Find notes and actions
 
+Type `slate` to find `slate`, `Slate`, and `SLATE`. Type `Slate` to match only `Slate`.
+An uppercase letter anywhere in the query makes the entire search case-sensitive.
+
 | What you want to find | Where to look |
 | --- | --- |
 | File name or path | Quick open (`Alt+Shift+O`) |
@@ -81,7 +84,7 @@ For unsynced documents, Slate gives priority to the content on the device. If yo
 2. Fill in **Replace with** and press **Preview replacement**. You can use captures such as `$1`.
 3. Check the diff and the checkboxes for each file, then press **Replace selected candidates**. If a target has changed, create the preview again.
 
-Regular expressions search the source of each file. You cannot use filter syntax such as `ext:`. Use `(?i)` for case-insensitive search and `(?m)` to match the start and end of each line. You cannot use lookahead, lookbehind, or backreferences.
+Regular expressions search the source of each file. You cannot use filter syntax such as `ext:`. Check the preview before replacing text. For example, `cat` also matches `Cat` and `CAT`. Use `(?-i)cat` to replace only lowercase `cat`. Use `(?i)` to ignore case and `(?m)` to match the start and end of each line. You cannot use lookahead, lookbehind, or backreferences.
 Replacement requires an online connection. Resolve unsynced edits and conflicts first. A replacement can have up to 100,000 candidates in total, and each page shows 100.
 
 ### Run an action by name
@@ -202,7 +205,7 @@ When you open an image, it fits the screen. You can choose actual size, zoom in 
 
 ![Page navigation, text search, and thumbnails in a PDF](images/user-guide/en/pdf.png)
 
-In a PDF, you can move between pages with the page number, the previous and next buttons, and the thumbnails. The zoom range is 50–300%. You can select and search text, use full screen in supported environments, and get the original. Search is case-sensitive and covers only pages that contain text data. For a password-protected PDF, open the original in an app that supports it. Slate does not support working with forms or annotations.
+In a PDF, you can move between pages with the page number, the previous and next buttons, and the thumbnails. The zoom range is 50–300%. You can select and search text, use full screen in supported environments, and get the original. Search covers only pages with text data. It matches case only when you type an uppercase letter. For a password-protected PDF, open the original in an app that supports it. Slate does not support working with forms or annotations.
 
 | Keys when the PDF body has focus | Action |
 | --- | --- |

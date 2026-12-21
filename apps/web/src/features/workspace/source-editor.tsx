@@ -61,6 +61,7 @@ import {
   splitFrontmatter,
   timestampFrontmatterSource,
 } from "../../../../../shared/frontmatter";
+import { literalPattern } from "../../../../../shared/smart-case";
 import {
   extractMarkdownTags,
   MAX_SEARCH_RESULTS,
@@ -536,16 +537,13 @@ export function SourceEditor({
         target: `#${heading.id}`,
         label: heading.label,
       }));
-  const linkSuggestions = linkDraft
+  const linkPattern = linkDraft && literalPattern(linkDraft.target);
+  const linkSuggestions = linkPattern
     ? [
         ...headingSuggestions,
         ...linkTargets.map((target) => ({ target, label: target })),
       ]
-        .filter(({ target, label }) =>
-          `${target} ${label}`
-            .toLocaleLowerCase("en-US")
-            .includes(linkDraft.target.toLocaleLowerCase("en-US")),
-        )
+        .filter(({ target, label }) => linkPattern.test(`${target} ${label}`))
         .slice(0, 100)
     : [];
 
@@ -807,25 +805,43 @@ export function SourceEditor({
               documentPathRef.current ?? "current.md",
               context.state.doc.toString(),
             );
-            const prefix = token.text
-              .slice(1)
-              .normalize("NFC")
-              .toLocaleLowerCase("en-US");
+            const input = token.text.slice(1);
+            const query = input.normalize("NFC");
+            const prefix = literalPattern(query);
+            const letters = Array.from(input);
             const candidates = [...new Set([...known, ...local])]
-              .filter((tag) =>
-                tag
-                  .normalize("NFC")
-                  .toLocaleLowerCase("en-US")
-                  .startsWith(prefix),
-              )
+              .filter((tag) => tag.normalize("NFC").search(prefix) === 0)
               .sort()
               .slice(0, MAX_SEARCH_RESULTS);
             return {
               from: token.from + 1,
-              options: candidates.map((label) => ({
-                label,
-                type: "keyword",
-              })),
+              getMatch: ({ displayLabel = "" }) => {
+                let end = query.length;
+                while (
+                  end < displayLabel.length &&
+                  !prefix.test(displayLabel.slice(0, end).normalize("NFC"))
+                )
+                  end++;
+                return [0, end];
+              },
+              options: candidates.map((tag) => {
+                const chars = Array.from(tag.slice(0, input.length));
+                if (
+                  letters.every(
+                    (letter, i) =>
+                      chars[i] === letter || chars[i] === letter.toUpperCase(),
+                  )
+                )
+                  return { label: tag, type: "keyword" };
+                return {
+                  label: input + tag.normalize("NFC").slice(query.length),
+                  displayLabel: tag,
+                  apply: tag,
+                  sortText: tag,
+                  boost: -1,
+                  type: "keyword",
+                };
+              }),
             };
           },
         }),

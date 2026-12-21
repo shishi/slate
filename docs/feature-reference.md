@@ -286,7 +286,7 @@ PDF.js renders with a worker and a canvas. You can use the following features.
 - Full screen where supported
 
 The [user guide](user-guide.md#images-pdf-audio-and-video) lists the keys available when the PDF content has focus.
-Search uses the text data in the PDF and is case-sensitive. It moves to matches and highlights them.
+PDF search uses the text data in the PDF and matches case only if the query contains an uppercase letter. It moves to matches and highlights them.
 Slate does not run OCR on pages that contain only images. It does not include PDF text in the vault's full-text search.
 For a password-protected PDF, download the original and open it in a compatible application.
 Slate does not offer PDF scripts, forms, or annotation operations.
@@ -343,6 +343,10 @@ The check of communication restrictions at startup, not the device name, decides
 
 ## Search and replace
 
+Slate matches case across the entire query if you type any uppercase letter. Otherwise, it ignores case.
+This rule also applies to quick open, the command palette, link and tag suggestions, PDF search, the HTTP API, and MCP.
+The search path sets the scope separately. Its capitalization does not affect the query.
+
 Quick open is a fuzzy search over file names and paths. It shows up to 100 candidates.
 Full-text search covers the following items. Items higher in the list give each term more weight.
 
@@ -354,7 +358,7 @@ Full-text search covers the following items. Items higher in the list give each 
 6. Displayed text
 7. Source text
 
-A space means AND, and quotation marks mean a phrase. Search handles Japanese, combining characters, and emoji. It treats full-width and half-width characters as the same, and upper and lower case as the same.
+A space means AND, and quotation marks mean a phrase. Search handles Japanese, combining characters, and emoji. It treats full-width and half-width characters as the same.
 The whole search input can be up to 4 KiB in UTF-8, and results cover up to 100 files.
 
 Slate extracts the structure of Markdown and HTML up to 10 MiB in UTF-8.
@@ -390,7 +394,9 @@ If you select **Current file only**, the open document takes precedence and Slat
 Regular expressions search the source with the RE2 engine, which the server and the device share.
 Slate shows the first match in each file, for up to 100 files. A pattern can be up to 4 KiB in UTF-8.
 It does not apply the conversion to displayed text, NFKC equivalence, or the filter syntax above.
-Matching is case-sensitive, and you can use `(?i)` and `(?m)`.
+Search and replacement use the same case rules. Only uppercase letters in the text to match count. For example, `cat\S` matches both `Cat!` and `cat!` because `\S` stands for a nonspace character.
+An explicit class such as `[[:upper:]]` or `\p{Lu}` keeps its case restriction. For example, `[[:upper:]]foo` matches `Afoo` and `AFOO` but skips `afoo`.
+To override the default for the entire pattern, start it with `(?i)` to ignore case or `(?-i)` to match case. A flag later in the pattern applies from that point to the end of its group. Use `(?m)` for multiline anchors.
 Slate rejects lookahead, lookbehind, and backreferences before the search starts.
 The device keeps the settings for using a regular expression and for searching only the current document. It restores them after you close and reopen the search or reload offline.
 If no document is open, Slate searches the scope in **Search path**.

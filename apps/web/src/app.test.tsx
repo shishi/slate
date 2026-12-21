@@ -13650,6 +13650,10 @@ describe("App", () => {
       }
     }
     fireEvent.change(query, { target: { value: "NEW NOTE" } });
+    expect(
+      within(palette).queryByRole("option", { name: "新しいノートを作成" }),
+    ).toBeNull();
+    fireEvent.change(query, { target: { value: "new note" } });
     fireEvent.keyDown(query, { key: "Enter" });
 
     expect(

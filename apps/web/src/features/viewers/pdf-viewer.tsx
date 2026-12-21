@@ -6,6 +6,7 @@ import type {
 } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { literalPattern } from "../../../../../shared/smart-case";
 import { Icon } from "../../ui/icon";
 import { messages } from "../../ui/messages";
 import type { WorkspaceCommand } from "../workspace/command-switcher";
@@ -238,6 +239,7 @@ export function PdfViewer({
     setSearching(true);
     const timer = window.setTimeout(() => {
       void (async () => {
+        const pattern = literalPattern(query, { global: true });
         const found: Match[] = [];
         for (let number = 1; number <= pdf.numPages; number++) {
           let text = texts.current.get(number);
@@ -249,14 +251,12 @@ export function PdfViewer({
               .join("");
             texts.current.set(number, text);
           }
-          let offset = text.indexOf(query);
-          while (offset !== -1) {
+          for (const match of text.matchAll(pattern)) {
             found.push({
               page: number,
-              start: offset,
-              end: offset + query.length,
+              start: match.index,
+              end: match.index + match[0].length,
             });
-            offset = text.indexOf(query, offset + query.length);
           }
         }
         if (!active) return;
@@ -521,7 +521,7 @@ export function PdfViewer({
             value={query}
             disabled={!pdf}
             onChange={(event) => setQuery(event.currentTarget.value)}
-            placeholder={messages.pdf.caseSensitive}
+            placeholder={messages.pdf.searchCaseHint}
           />
         </label>
         <button
