@@ -18,11 +18,36 @@ In `.env`, set `SLATE_VAULT_ROOT` to the absolute path of a writable vault. Set 
 
 `default` and `ci` are the same shell. [flake.lock](../flake.lock) pins the OS-level dependencies, and [bun.lock](../bun.lock) pins the JavaScript dependencies. Vitest, Playwright, and the code generators also run on Bun.
 
-### Update dependencies for Docker images
+### Update dependencies
 
-After changing Bun or a dependency, run `nix build --no-link .#docker` on Linux. Nix reuses installed dependencies when the Bun version, `bun.lock`, `bunfig.toml`, and all workspace and root `package.json` files stay the same.
+Three values follow the lock files. In `package.json`, the version of `@playwright/test` equals Playwright in nixpkgs, and `packageManager` names the Bun that nixpkgs supplies. In [docker.nix](../docker.nix), `outputHash` is the hash of the dependencies that the Docker images install.
 
-If Nix reports a hash mismatch for `slate-deps`, verify that you intended the dependency changes. Set `outputHash` in [docker.nix](../docker.nix) to the value Nix reports under `got`. Build again and [run the images built with Nix](server-operations.md#use-images-built-with-nix).
+After you change `flake.lock`, `bun.lock`, `bunfig.toml`, or a `package.json`, run `scripts/sync-nix-pins.sh` on Linux and commit what it changes. The script sets the two versions from `flake.lock` and updates `bun.lock` to match. It then installs the dependencies with Nix and writes their hash to `outputHash`. Check that the hash changed only because you meant to change the dependencies, then [run the images built with Nix](server-operations.md#use-images-built-with-nix).
+
+Nix reuses installed dependencies when the Bun version, `bun.lock`, `bunfig.toml`, and all workspace and root `package.json` files stay the same.
+
+### Automatic dependency updates
+
+[Renovate](https://docs.renovatebot.com/) reads [renovate.json](../renovate.json) and opens pull requests on Mondays between 0:00 and 6:00 in Japan. It opens a pull request for a security fix outside those hours, when it finds a vulnerability report for a dependency.
+
+| Pull request | Contents | Merge |
+| --- | --- | --- |
+| Lock file maintenance | `flake.lock` | Automatic |
+| Lock file maintenance | Indirect dependencies in `bun.lock` | Automatic |
+| Non-major dependencies | Minor and patch versions released at least 3 days ago | Automatic |
+| GitHub Actions | Actions in the workflows, except major versions | Automatic |
+| One for each security fix | The version that fixes the vulnerability | Automatic, except major versions |
+| One for each major version | A major version released at least 7 days ago | By hand |
+
+Renovate cannot set the values that follow the lock files. When it pushes a branch, the [Renovate pins workflow](../.github/workflows/renovate-pins.yml) runs `scripts/sync-nix-pins.sh`. If the script changes a file, the workflow commits the change to the branch and starts CI for that commit. GitHub does not count the jobs of a run started this way as required checks, so the last job of CI reports the result of every run as the commit status `ci`. For the same reason, Renovate leaves `@playwright/test` and `packageManager` alone, and they change with `flake.lock`.
+
+GitHub merges an automatic pull request when the status `ci` succeeds on a branch that is up to date with `master`. A pull request that fails stays open until you fix or close it, together with the other updates in it. When CI passes on `master` after a merge, it publishes new Docker images.
+
+Automatic merging needs these GitHub settings:
+
+- The Renovate app is installed for the repository.
+- The repository allows auto-merge.
+- The branch protection of `master` requires the status check `ci`, and requires branches to be up to date before merging.
 
 ## Start the development servers
 

@@ -198,6 +198,8 @@ in
   };
   docker = mainImage.archive;
   docker-run = runImage.archive;
+  # scripts/sync-nix-pins.sh builds this alone to learn the hash that outputHash needs.
+  inherit dependencies;
   docker-load = writeShellApplication {
     name = "docker-load";
     text = ''
