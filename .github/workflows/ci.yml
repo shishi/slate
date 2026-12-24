@@ -15,6 +15,11 @@ concurrency:
 
 jobs:
   check:
+    # The push run already covers a Renovate branch of this repository, and Renovate pins may still have to fix its commit.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !startsWith(github.head_ref, 'renovate/')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -79,6 +84,11 @@ jobs:
           retention-days: 7
 
   image:
+    # The push run already covers a Renovate branch of this repository, and Renovate pins may still have to fix its commit.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !startsWith(github.head_ref, 'renovate/')
     strategy:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
@@ -139,6 +149,31 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+  report:
+    # Branch protection requires this commit status instead of the jobs, because GitHub
+    # ignores the jobs of a run that Renovate pins started. A pull request from a fork gets
+    # no status, because its token cannot write one.
+    needs: [check, image]
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        !startsWith(github.head_ref, 'renovate/')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Report the result as the commit status "ci"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          STATE: ${{ needs.check.result == 'success' && needs.image.result == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            --field state="$STATE" --field context=ci \
+            --field target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
   publish:
     needs: [check, image]

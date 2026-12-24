@@ -1,0 +1,52 @@
+name: Renovate pins
+
+on:
+  push:
+    branches:
+      - renovate/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+
+      - name: Set the values that follow the lock files
+        run: scripts/sync-nix-pins.sh
+
+      - name: Commit the values and start CI
+        # A push with GITHUB_TOKEN starts no workflow, so CI is started for the new commit here.
+        # GitHub ignores the checks of that run as required checks, which is why CI also
+        # reports its result as the commit status "ci".
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --all --message "chore(deps): set the values that follow the lock files"
+          remote="https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          if ! git push "$remote" "HEAD:$GITHUB_REF_NAME"; then
+            # A rerun finds the commit that an earlier attempt pushed, and only starts CI.
+            git fetch "$remote" "$GITHUB_REF_NAME"
+            [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$(git rev-parse 'HEAD^{tree}')" ]]
+          fi
+          gh workflow run ci.yml --ref "$GITHUB_REF_NAME"

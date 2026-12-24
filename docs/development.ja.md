@@ -18,11 +18,36 @@ cp -n .env.example .env
 
 `default` と `ci` は同じシェルです。OS 側の依存は [flake.lock](../flake.lock)、JavaScript の依存は [bun.lock](../bun.lock) で固定します。Vitest、Playwright、生成ツールも Bun で起動します。
 
-### Docker イメージの依存を更新する
+### 依存を更新する
 
-Bun や依存パッケージを更新したら、Linux で `nix build --no-link .#docker` を実行します。Nix は Bun のバージョンと依存の設定が同じなら、インストール済みの依存を再利用します。判定には `bun.lock`、`bunfig.toml`、各 `package.json` を使います。
+ロックファイルに合わせて決まる値が 3 つあります。`package.json` の `@playwright/test` は nixpkgs の Playwright と同じバージョンにし、`packageManager` には nixpkgs が提供する Bun のバージョンを書きます。[docker.nix](../docker.nix) の `outputHash` は、Docker イメージに入れる依存のハッシュです。
 
-`slate-deps` のハッシュが一致しない場合は、依存の変更が意図どおりか確かめます。[docker.nix](../docker.nix) の `outputHash` を Nix が `got` に示した値に更新し、もう一度ビルドします。[Nix で作ったイメージの起動手順](server-operations.ja.md#nix-で作ったイメージを使う)に従って動作を確認します。
+`flake.lock`・`bun.lock`・`bunfig.toml`・`package.json` のどれかを変えたら、Linux で `scripts/sync-nix-pins.sh` を実行します。書き換わったファイルはコミットします。スクリプトは 2 つのバージョンを `flake.lock` に合わせ、`bun.lock` も更新します。続いて Nix で依存をインストールし、そのハッシュを `outputHash` に書き込みます。ハッシュが変わった理由が意図した依存の変更だけであることを確かめ、[Nix で作ったイメージの起動手順](server-operations.ja.md#nix-で作ったイメージを使う)に従って動作を確認します。
+
+Nix は Bun のバージョンと依存の設定が同じなら、インストール済みの依存を再利用します。判定には `bun.lock`、`bunfig.toml`、各 `package.json` を使います。
+
+### 依存の自動更新
+
+[Renovate](https://docs.renovatebot.com/) が [renovate.json](../renovate.json) に従い、月曜の日本時間 0:00 から 6:00 の間にプルリクエストを作ります。セキュリティ修正のプルリクエストは、依存の脆弱性情報を見つけたときに、この時間帯を待たずに作ります。
+
+| プルリクエスト | 内容 | マージ |
+| --- | --- | --- |
+| Lock file maintenance | `flake.lock` | 自動 |
+| Lock file maintenance | `bun.lock` の間接的な依存 | 自動 |
+| Non-major dependencies | 公開から 3 日以上たったマイナー・パッチバージョン | 自動 |
+| GitHub Actions | ワークフローが使うアクション（メジャーバージョンを除く） | 自動 |
+| セキュリティ修正ごとに 1 件 | 脆弱性を修正したバージョン | 自動（メジャーバージョンは手動） |
+| メジャーバージョンごとに 1 件 | 公開から 7 日以上たったメジャーバージョン | 手動 |
+
+ロックファイルに合わせて決まる値は Renovate では更新できません。Renovate がブランチを push すると、[Renovate pins ワークフロー](../.github/workflows/renovate-pins.yml)が `scripts/sync-nix-pins.sh` を実行します。スクリプトがファイルを書き換えた場合は、ワークフローがその変更をブランチにコミットし、そのコミットの CI を開始します。GitHub はこの方法で開始した実行のジョブを必須チェックとして数えません。そのため CI の最後のジョブが、結果をコミットステータス `ci` として報告します。フォークからのプルリクエストの実行はステータスを書き込めません。フォークからのプルリクエストは、管理者がチェックの結果を確かめてマージします。2 つのバージョンは nixpkgs に合わせるため、Renovate は `@playwright/test` と `packageManager` を更新しません。この 2 つは `flake.lock` と一緒に変わります。
+
+自動でマージするプルリクエストは、`master` の最新を取り込んだブランチでステータス `ci` が成功すると GitHub がマージします。失敗したプルリクエストは、同じプルリクエストに入っているほかの更新と一緒に、修正するか閉じるまで開いたまま残ります。マージ後の `master` で CI が成功すると、新しい Docker イメージを公開します。
+
+自動マージには GitHub の次の設定が必要です。
+
+- リポジトリーに Renovate アプリをインストールします。
+- リポジトリーで自動マージを許可します。
+- `master` のブランチ保護で、ステータスチェック `ci` を必須にし、マージ前にブランチを最新にすることを求めます。
 
 ## 開発サーバーの起動
 
