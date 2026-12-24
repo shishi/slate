@@ -15,7 +15,7 @@
     "chokidar": "5.0.0",
     "es-module-lexer": "2.3.2",
     "hono": "4.13.27",
-    "parse5": "8.0.1",
+    "parse5": "8.1.1",
     "remark-frontmatter": "5.0.0",
     "remark-gfm": "4.0.1",
     "remark-math": "6.0.0",
