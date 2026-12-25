@@ -1015,8 +1015,7 @@ export interface SettingsError {
  * @nullable
  */
 export type PropertyTypeRequestKind =
-  | (typeof PropertyTypeRequestKind)[keyof typeof PropertyTypeRequestKind]
-  | null;
+  (typeof PropertyTypeRequestKind)[keyof typeof PropertyTypeRequestKind] | null;
 
 export const PropertyTypeRequestKind = {
   text: "text",
@@ -1464,8 +1463,7 @@ export type getApiV1SearchResponseError = (
 };
 
 export type getApiV1SearchResponse =
-  | getApiV1SearchResponseSuccess
-  | getApiV1SearchResponseError;
+  getApiV1SearchResponseSuccess | getApiV1SearchResponseError;
 
 export const getGetApiV1SearchUrl = (params: GetApiV1SearchParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1535,8 +1533,7 @@ export type getApiV1TreeResponseError = (
 };
 
 export type getApiV1TreeResponse =
-  | getApiV1TreeResponseSuccess
-  | getApiV1TreeResponseError;
+  getApiV1TreeResponseSuccess | getApiV1TreeResponseError;
 
 export const getGetApiV1TreeUrl = () => {
   return `/api/v1/tree`;
@@ -1593,8 +1590,7 @@ export type getApiV1FilesResponseError = (
 };
 
 export type getApiV1FilesResponse =
-  | getApiV1FilesResponseSuccess
-  | getApiV1FilesResponseError;
+  getApiV1FilesResponseSuccess | getApiV1FilesResponseError;
 
 export const getGetApiV1FilesUrl = (params: GetApiV1FilesParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1678,8 +1674,7 @@ export type getApiV1ContentResponseError = (
 };
 
 export type getApiV1ContentResponse =
-  | getApiV1ContentResponseSuccess
-  | getApiV1ContentResponseError;
+  getApiV1ContentResponseSuccess | getApiV1ContentResponseError;
 
 export const getGetApiV1ContentUrl = (params: GetApiV1ContentParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1750,8 +1745,7 @@ export type postApiV1LinkMetadataResponseError = (
 };
 
 export type postApiV1LinkMetadataResponse =
-  | postApiV1LinkMetadataResponseSuccess
-  | postApiV1LinkMetadataResponseError;
+  postApiV1LinkMetadataResponseSuccess | postApiV1LinkMetadataResponseError;
 
 export const getPostApiV1LinkMetadataUrl = () => {
   return `/api/v1/link-metadata`;
@@ -1824,8 +1818,7 @@ export type getApiV1TrashTreeResponseError = (
 };
 
 export type getApiV1TrashTreeResponse =
-  | getApiV1TrashTreeResponseSuccess
-  | getApiV1TrashTreeResponseError;
+  getApiV1TrashTreeResponseSuccess | getApiV1TrashTreeResponseError;
 
 export const getGetApiV1TrashTreeUrl = () => {
   return `/api/v1/trash/tree`;
@@ -1883,8 +1876,7 @@ export type getApiV1TrashFilesResponseError = (
 };
 
 export type getApiV1TrashFilesResponse =
-  | getApiV1TrashFilesResponseSuccess
-  | getApiV1TrashFilesResponseError;
+  getApiV1TrashFilesResponseSuccess | getApiV1TrashFilesResponseError;
 
 export const getGetApiV1TrashFilesUrl = (params: GetApiV1TrashFilesParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1968,8 +1960,7 @@ export type getApiV1TrashContentResponseError = (
 };
 
 export type getApiV1TrashContentResponse =
-  | getApiV1TrashContentResponseSuccess
-  | getApiV1TrashContentResponseError;
+  getApiV1TrashContentResponseSuccess | getApiV1TrashContentResponseError;
 
 export const getGetApiV1TrashContentUrl = (
   params: GetApiV1TrashContentParams,
@@ -2062,8 +2053,7 @@ export type postApiV1ScanResponseError = postApiV1ScanResponse409 & {
 };
 
 export type postApiV1ScanResponse =
-  | postApiV1ScanResponseSuccess
-  | postApiV1ScanResponseError;
+  postApiV1ScanResponseSuccess | postApiV1ScanResponseError;
 
 export const getPostApiV1ScanUrl = () => {
   return `/api/v1/scan`;
@@ -2107,8 +2097,7 @@ export type getApiV1ReferencesResponseError = getApiV1ReferencesResponse400 & {
 };
 
 export type getApiV1ReferencesResponse =
-  | getApiV1ReferencesResponseSuccess
-  | getApiV1ReferencesResponseError;
+  getApiV1ReferencesResponseSuccess | getApiV1ReferencesResponseError;
 
 export const getGetApiV1ReferencesUrl = (params: GetApiV1ReferencesParams) => {
   const normalizedParams = new URLSearchParams();
@@ -2235,8 +2224,7 @@ export type postApiV1OperationsSaveResponseError = (
 };
 
 export type postApiV1OperationsSaveResponse =
-  | postApiV1OperationsSaveResponseSuccess
-  | postApiV1OperationsSaveResponseError;
+  postApiV1OperationsSaveResponseSuccess | postApiV1OperationsSaveResponseError;
 
 export const getPostApiV1OperationsSaveUrl = () => {
   return `/api/v1/operations/save`;
@@ -3495,8 +3483,7 @@ export type postApiV1OperationsMoveResponseError = (
 };
 
 export type postApiV1OperationsMoveResponse =
-  | postApiV1OperationsMoveResponseSuccess
-  | postApiV1OperationsMoveResponseError;
+  postApiV1OperationsMoveResponseSuccess | postApiV1OperationsMoveResponseError;
 
 export const getPostApiV1OperationsMoveUrl = () => {
   return `/api/v1/operations/move`;
@@ -4427,8 +4414,7 @@ export type getApiV1TrashResponseError = (
 };
 
 export type getApiV1TrashResponse =
-  | getApiV1TrashResponseSuccess
-  | getApiV1TrashResponseError;
+  getApiV1TrashResponseSuccess | getApiV1TrashResponseError;
 
 export const getGetApiV1TrashUrl = () => {
   return `/api/v1/trash`;
@@ -4504,8 +4490,7 @@ export type postApiV1OperationsUndoResponseError = (
 };
 
 export type postApiV1OperationsUndoResponse =
-  | postApiV1OperationsUndoResponseSuccess
-  | postApiV1OperationsUndoResponseError;
+  postApiV1OperationsUndoResponseSuccess | postApiV1OperationsUndoResponseError;
 
 export const getPostApiV1OperationsUndoUrl = () => {
   return `/api/v1/operations/undo`;
@@ -4584,8 +4569,7 @@ export type getApiV1RevisionsResponseError = (
 };
 
 export type getApiV1RevisionsResponse =
-  | getApiV1RevisionsResponseSuccess
-  | getApiV1RevisionsResponseError;
+  getApiV1RevisionsResponseSuccess | getApiV1RevisionsResponseError;
 
 export const getGetApiV1RevisionsUrl = (params: GetApiV1RevisionsParams) => {
   const normalizedParams = new URLSearchParams();
@@ -4662,8 +4646,7 @@ export type getApiV1RevisionsReadResponseError = (
 };
 
 export type getApiV1RevisionsReadResponse =
-  | getApiV1RevisionsReadResponseSuccess
-  | getApiV1RevisionsReadResponseError;
+  getApiV1RevisionsReadResponseSuccess | getApiV1RevisionsReadResponseError;
 
 export const getGetApiV1RevisionsReadUrl = (
   params: GetApiV1RevisionsReadParams,
@@ -4805,8 +4788,7 @@ export type getApiV1PropertyTypesResponseError =
   };
 
 export type getApiV1PropertyTypesResponse =
-  | getApiV1PropertyTypesResponseSuccess
-  | getApiV1PropertyTypesResponseError;
+  getApiV1PropertyTypesResponseSuccess | getApiV1PropertyTypesResponseError;
 
 export const getGetApiV1PropertyTypesUrl = () => {
   return `/api/v1/property-types`;
@@ -4866,8 +4848,7 @@ export type putApiV1PropertyTypesResponseError = (
 };
 
 export type putApiV1PropertyTypesResponse =
-  | putApiV1PropertyTypesResponseSuccess
-  | putApiV1PropertyTypesResponseError;
+  putApiV1PropertyTypesResponseSuccess | putApiV1PropertyTypesResponseError;
 
 export const getPutApiV1PropertyTypesUrl = () => {
   return `/api/v1/property-types`;
@@ -4934,8 +4915,7 @@ export type getApiV1SettingsResponseError = (
 };
 
 export type getApiV1SettingsResponse =
-  | getApiV1SettingsResponseSuccess
-  | getApiV1SettingsResponseError;
+  getApiV1SettingsResponseSuccess | getApiV1SettingsResponseError;
 
 export const getGetApiV1SettingsUrl = () => {
   return `/api/v1/settings`;
@@ -4998,8 +4978,7 @@ export type putApiV1SettingsResponseError = (
 };
 
 export type putApiV1SettingsResponse =
-  | putApiV1SettingsResponseSuccess
-  | putApiV1SettingsResponseError;
+  putApiV1SettingsResponseSuccess | putApiV1SettingsResponseError;
 
 export const getPutApiV1SettingsUrl = () => {
   return `/api/v1/settings`;
@@ -5090,8 +5069,7 @@ export type getReadyzResponseError = getReadyzResponse503 & {
 };
 
 export type getReadyzResponse =
-  | getReadyzResponseSuccess
-  | getReadyzResponseError;
+  getReadyzResponseSuccess | getReadyzResponseError;
 
 export const getGetReadyzUrl = () => {
   return `/readyz`;
@@ -5142,8 +5120,7 @@ export type getApiV1ActivityResponseError = (
 };
 
 export type getApiV1ActivityResponse =
-  | getApiV1ActivityResponseSuccess
-  | getApiV1ActivityResponseError;
+  getApiV1ActivityResponseSuccess | getApiV1ActivityResponseError;
 
 export const getGetApiV1ActivityUrl = (params?: GetApiV1ActivityParams) => {
   const normalizedParams = new URLSearchParams();

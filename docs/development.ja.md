@@ -30,14 +30,14 @@ Nix は Bun のバージョンと依存の設定が同じなら、インスト�
 
 [Renovate](https://docs.renovatebot.com/) が [renovate.json](../renovate.json) に従い、月曜の日本時間 0:00 から 6:00 の間にプルリクエストを作ります。セキュリティ修正のプルリクエストは、依存の脆弱性情報を見つけたときに、この時間帯を待たずに作ります。
 
-| プルリクエスト | 内容 | マージ |
-| --- | --- | --- |
-| Lock file maintenance | `flake.lock` | 自動 |
-| Lock file maintenance | `bun.lock` の間接的な依存 | 自動 |
-| Non-major dependencies | 公開から 3 日以上たったマイナー・パッチバージョン | 自動 |
-| GitHub Actions | ワークフローが使うアクション（メジャーバージョンを除く） | 自動 |
-| セキュリティ修正ごとに 1 件 | 脆弱性を修正したバージョン | 自動（メジャーバージョンは手動） |
-| メジャーバージョンごとに 1 件 | 公開から 7 日以上たったメジャーバージョン | 手動 |
+| プルリクエスト                | 内容                                                     | マージ                           |
+| ----------------------------- | -------------------------------------------------------- | -------------------------------- |
+| Lock file maintenance         | `flake.lock`                                             | 自動                             |
+| Lock file maintenance         | `bun.lock` の間接的な依存                                | 自動                             |
+| Non-major dependencies        | 公開から 3 日以上たったマイナー・パッチバージョン        | 自動                             |
+| GitHub Actions                | ワークフローが使うアクション（メジャーバージョンを除く） | 自動                             |
+| セキュリティ修正ごとに 1 件   | 脆弱性を修正したバージョン                               | 自動（メジャーバージョンは手動） |
+| メジャーバージョンごとに 1 件 | 公開から 7 日以上たったメジャーバージョン                | 手動                             |
 
 ロックファイルに合わせて決まる値は Renovate では更新できません。Renovate がブランチを push すると、[Renovate pins ワークフロー](../.github/workflows/renovate-pins.yml)が `scripts/sync-nix-pins.sh` を実行します。スクリプトがファイルを書き換えた場合は、ワークフローがその変更をブランチにコミットし、そのコミットの CI を開始します。GitHub はこの方法で開始した実行のジョブを必須チェックとして数えません。そのため CI の最後のジョブが、結果をコミットステータス `ci` として報告します。フォークからのプルリクエストの実行はステータスを書き込めません。フォークからのプルリクエストは、管理者がチェックの結果を確かめてマージします。2 つのバージョンは nixpkgs に合わせるため、Renovate は `@playwright/test` と `packageManager` を更新しません。この 2 つは `flake.lock` と一緒に変わります。
 
@@ -83,16 +83,16 @@ bun run build
 
 ### ブラウザー別の検査
 
-| コマンド | 対象 |
-| --- | --- |
-| `bun run test:e2e` | デスクトップ Chromium |
-| `bun run test:e2e:edge` | Microsoft Edge |
-| `bun run test:e2e:android:emulated` | Chromium の Pixel 7 エミュレーション |
-| `bun run test:e2e:iphone` | WebKit の iPhone 13 エミュレーション |
-| `bun run test:e2e:ipad` | WebKit の iPad Pro 11 エミュレーション |
-| `bun run test:e2e:webkit` | デスクトップ WebKit |
-| `bun run test:e2e:release` | 上記のブラウザー検査を順番に実行 |
-| `bun run test:e2e:android` | ADB 接続した Android Chrome |
+| コマンド                            | 対象                                   |
+| ----------------------------------- | -------------------------------------- |
+| `bun run test:e2e`                  | デスクトップ Chromium                  |
+| `bun run test:e2e:edge`             | Microsoft Edge                         |
+| `bun run test:e2e:android:emulated` | Chromium の Pixel 7 エミュレーション   |
+| `bun run test:e2e:iphone`           | WebKit の iPhone 13 エミュレーション   |
+| `bun run test:e2e:ipad`             | WebKit の iPad Pro 11 エミュレーション |
+| `bun run test:e2e:webkit`           | デスクトップ WebKit                    |
+| `bun run test:e2e:release`          | 上記のブラウザー検査を順番に実行       |
+| `bun run test:e2e:android`          | ADB 接続した Android Chrome            |
 
 E2E は作業ツリーの `data/e2e-vault` と `data/e2e-state` を作り直し、ポート 8787・8789 で検証用サーバーを起動します。専用の作業ツリーを用意し、両ポートにほかのサービスがいない環境で一つずつ実行してください。稼働中の配信ディレクトリーで実行すると、検査用ビルドが配信ファイルを書き換えます。
 Nix が提供した実行ファイルを直接起動し、別途ブラウザーをダウンロードしません。

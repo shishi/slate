@@ -2,12 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { editAfterSave } from "../../../../../shared/text-merge";
 
 export type AutosaveStatus =
-  | "disabled"
-  | "pending"
-  | "saving"
-  | "synced"
-  | "conflict"
-  | "error";
+  "disabled" | "pending" | "saving" | "synced" | "conflict" | "error";
 
 export type AutosaveRequest = {
   authoredAt?: string;

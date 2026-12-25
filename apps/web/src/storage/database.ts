@@ -196,8 +196,7 @@ export type ServerPendingOperationRecord = {
 >;
 
 export type PendingOperationRecord<Bytes = ByteSnapshotRef> =
-  | LocalPendingOperationRecord<Bytes>
-  | ServerPendingOperationRecord;
+  LocalPendingOperationRecord<Bytes> | ServerPendingOperationRecord;
 
 export type HydratedPendingOperation = PendingOperationRecord<Uint8Array>;
 

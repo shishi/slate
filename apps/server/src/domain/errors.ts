@@ -1,7 +1,5 @@
 export type VaultErrorCode =
-  | "invalid_vault_path"
-  | "symlink_unsupported"
-  | "vault_path_not_found";
+  "invalid_vault_path" | "symlink_unsupported" | "vault_path_not_found";
 
 export class VaultError extends Error {
   constructor(

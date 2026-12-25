@@ -3,9 +3,7 @@ import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 
 type FileLookup =
-  | { kind: "file"; path: string }
-  | { kind: "missing" }
-  | { kind: "blocked" };
+  { kind: "file"; path: string } | { kind: "missing" } | { kind: "blocked" };
 
 function isBelow(root: string, candidate: string): boolean {
   const fromRoot = relative(root, candidate);

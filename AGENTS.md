@@ -5,37 +5,37 @@ Slate は一人の利用者と一つの Vault を扱います。サーバーの�
 
 ## 最初に読む文書
 
-| 調べる内容 | 参照先 |
-| --- | --- |
-| 起動とプロジェクト全体の入口 | [README](README.md) |
-| 製品の機能契約、対応範囲、対象外 | [機能契約と対応範囲](docs/implementation-status.md) |
-| 保存・同期・競合・復旧を含む操作の条件 | [機能仕様](docs/feature-reference.md) |
-| 画面と操作方法 | [操作ガイド](docs/user-guide.md) |
-| 開発環境、生成処理、検証 | [開発ガイド](docs/development.md) |
-| 配備・公開・バックアップ・復元 | [運用ガイド](docs/server-operations.md) |
-| MCP のツールと接続 | [MCP リファレンス](docs/mcp-reference.md)、[ChatGPT 接続ガイド](docs/chatgpt-private-mcp.md) |
-| 設計上の決定と理由 | [ADR](docs/ADR/) |
+| 調べる内容                             | 参照先                                                                                       |
+| -------------------------------------- | -------------------------------------------------------------------------------------------- |
+| 起動とプロジェクト全体の入口           | [README](README.md)                                                                          |
+| 製品の機能契約、対応範囲、対象外       | [機能契約と対応範囲](docs/implementation-status.md)                                          |
+| 保存・同期・競合・復旧を含む操作の条件 | [機能仕様](docs/feature-reference.md)                                                        |
+| 画面と操作方法                         | [操作ガイド](docs/user-guide.md)                                                             |
+| 開発環境、生成処理、検証               | [開発ガイド](docs/development.md)                                                            |
+| 配備・公開・バックアップ・復元         | [運用ガイド](docs/server-operations.md)                                                      |
+| MCP のツールと接続                     | [MCP リファレンス](docs/mcp-reference.md)、[ChatGPT 接続ガイド](docs/chatgpt-private-mcp.md) |
+| 設計上の決定と理由                     | [ADR](docs/ADR/)                                                                             |
 
 ## コードの配置
 
 TypeScript と Bun のワークスペースです。サーバーは Hono、画面は React・Vite・CodeMirror を使います。
 
-| 場所 | 役割 |
-| --- | --- |
-| `apps/server/src/index.ts`、`app.ts` | サーバーの起動、HTTP API の組み立て |
-| `apps/server/src/routes/` | HTTP API のルートとスキーマ |
-| `apps/server/src/change/` | 変更処理 |
-| `apps/server/src/domain/` | ドメイン処理 |
-| `apps/server/src/vault/` | 実ファイルへのアクセス |
-| `apps/server/src/storage/` | SQLite 台帳・履歴 |
-| `apps/server/src/mcp.ts` | MCP の接続とツール |
-| `apps/server/src/html-run-server.ts` | HTML 実行用の Run サーバー |
-| `apps/web/src/features/`、`ui/` | 機能ごとの画面と共通 UI |
-| `apps/web/src/storage/`、`sync/` | ブラウザー内の保存、未同期操作、同期・競合処理 |
-| `shared/` | サーバーと画面で共有するテキスト・パス・リンク・検索などの処理 |
-| `openapi/openapi.json`、`apps/web/src/api/generated.ts` | API 定義から生成する OpenAPI 文書とクライアント |
-| `apps/server/test/`、`apps/web/src/**/*.test.*`、`shared/*.test.ts` | サーバー・画面・共有処理のテスト |
-| `e2e/` | Playwright によるブラウザー操作の検証 |
+| 場所                                                                | 役割                                                           |
+| ------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `apps/server/src/index.ts`、`app.ts`                                | サーバーの起動、HTTP API の組み立て                            |
+| `apps/server/src/routes/`                                           | HTTP API のルートとスキーマ                                    |
+| `apps/server/src/change/`                                           | 変更処理                                                       |
+| `apps/server/src/domain/`                                           | ドメイン処理                                                   |
+| `apps/server/src/vault/`                                            | 実ファイルへのアクセス                                         |
+| `apps/server/src/storage/`                                          | SQLite 台帳・履歴                                              |
+| `apps/server/src/mcp.ts`                                            | MCP の接続とツール                                             |
+| `apps/server/src/html-run-server.ts`                                | HTML 実行用の Run サーバー                                     |
+| `apps/web/src/features/`、`ui/`                                     | 機能ごとの画面と共通 UI                                        |
+| `apps/web/src/storage/`、`sync/`                                    | ブラウザー内の保存、未同期操作、同期・競合処理                 |
+| `shared/`                                                           | サーバーと画面で共有するテキスト・パス・リンク・検索などの処理 |
+| `openapi/openapi.json`、`apps/web/src/api/generated.ts`             | API 定義から生成する OpenAPI 文書とクライアント                |
+| `apps/server/test/`、`apps/web/src/**/*.test.*`、`shared/*.test.ts` | サーバー・画面・共有処理のテスト                               |
+| `e2e/`                                                              | Playwright によるブラウザー操作の検証                          |
 
 ## 変更時に守ること
 

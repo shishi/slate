@@ -10,11 +10,7 @@ export type SharedDocument = {
 };
 
 export type OwnershipState =
-  | "following"
-  | "acquiring"
-  | "editing"
-  | "transferring"
-  | "error";
+  "following" | "acquiring" | "editing" | "transferring" | "error";
 
 type Message =
   | { type: "hello" | "request"; sender: string }

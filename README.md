@@ -29,14 +29,14 @@ The user interface is available in English and Japanese. It follows the language
 
 ## Documentation
 
-| Topic | Document |
-| --- | --- |
-| Supported features and non-goals | [Feature scope](docs/implementation-status.md) |
-| Saving, syncing, and conflicts | [Feature reference](docs/feature-reference.md) |
-| Configuration, updates, and backups | [Server operations](docs/server-operations.md) |
-| Access from ChatGPT and other MCP clients | [ChatGPT connection guide](docs/chatgpt-private-mcp.md), [MCP reference](docs/mcp-reference.md) |
-| Development environment, builds, and tests | [Development guide](docs/development.md) |
-| Reasons behind design choices | [Architecture decision records (ADR)](docs/ADR/) |
+| Topic                                      | Document                                                                                        |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| Supported features and non-goals           | [Feature scope](docs/implementation-status.md)                                                  |
+| Saving, syncing, and conflicts             | [Feature reference](docs/feature-reference.md)                                                  |
+| Configuration, updates, and backups        | [Server operations](docs/server-operations.md)                                                  |
+| Access from ChatGPT and other MCP clients  | [ChatGPT connection guide](docs/chatgpt-private-mcp.md), [MCP reference](docs/mcp-reference.md) |
+| Development environment, builds, and tests | [Development guide](docs/development.md)                                                        |
+| Reasons behind design choices              | [Architecture decision records (ADR)](docs/ADR/)                                                |
 
 ## License
 

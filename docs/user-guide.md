@@ -10,11 +10,11 @@ Below, `Ctrl/Cmd` means Ctrl on Windows and Linux, and Command on macOS. On macO
 
 ![File list on the left, editor and preview in the center, and document information on the right](images/user-guide/en/workspace.png)
 
-| Place | What you can open |
-| --- | --- |
-| Action bar at the far left | New note, search, command palette, activity, settings |
-| Left pane | Files, trash |
-| Right pane | Outline, change history, properties, link relationships, diagnostics, unreferenced attachment candidates |
+| Place                      | What you can open                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Action bar at the far left | New note, search, command palette, activity, settings                                                    |
+| Left pane                  | Files, trash                                                                                             |
+| Right pane                 | Outline, change history, properties, link relationships, diagnostics, unreferenced attachment candidates |
 
 Open and close a pane with the button at its edge. To change its width, drag the border, or focus the border and use the arrow keys.
 
@@ -45,11 +45,11 @@ Use **Open files** to switch documents. From **Recently closed files**, you can 
 Type `slate` to find `slate`, `Slate`, and `SLATE`. Type `Slate` to match only `Slate`.
 An uppercase letter anywhere in the query makes the entire search case-sensitive.
 
-| What you want to find | Where to look |
-| --- | --- |
-| File name or path | Quick open (`Alt+Shift+O`) |
+| What you want to find          | Where to look                    |
+| ------------------------------ | -------------------------------- |
+| File name or path              | Quick open (`Alt+Shift+O`)       |
 | Body text, tags, or properties | Full-text search (`Alt+Shift+F`) |
-| Action name | Command palette (`Alt+Shift+P`) |
+| Action name                    | Command palette (`Alt+Shift+P`)  |
 
 ### Open by name
 
@@ -63,14 +63,14 @@ Type part of a name or path, choose a candidate with the up and down arrow keys,
 
 Enter words in **Search terms** to show up to 100 matching files. Slate searches file names, titles, paths, tags, properties, headings, and body text. Select a result to open the file.
 
-| Example input | What matches |
-| --- | --- |
-| `設計 余白` | Contains both words |
-| `"日々の発見"` | Contains the quoted words in sequence |
-| `ext:md` | Has the extension md |
-| `tags:design` | Has the tag design or a tag under it |
-| `property:status` | Has a status property |
-| `property:status=done` | The value of the status property contains done |
+| Example input                  | What matches                                                           |
+| ------------------------------ | ---------------------------------------------------------------------- |
+| `設計 余白`                    | Contains both words                                                    |
+| `"日々の発見"`                 | Contains the quoted words in sequence                                  |
+| `ext:md`                       | Has the extension md                                                   |
+| `tags:design`                  | Has the tag design or a tag under it                                   |
+| `property:status`              | Has a status property                                                  |
+| `property:status=done`         | The value of the status property contains done                         |
 | `property:title="weekly note"` | The value of the title property matches a phrase that contains a space |
 
 If **Search path** is empty, Slate searches the whole vault. `Projects` and `Projects/` both cover everything under the folder, and `Projects/note.md` covers only that file. Select **Current file only** to search the open document.
@@ -100,13 +100,13 @@ To restore, repair, resolve conflicts, or erase device data, check the target on
 
 Right-click an item in the list. On a touch screen, long-press it, lift your finger, and choose from the menu. To create or upload directly under the vault root, open the menu in the empty space below the last item.
 
-| What you want to do | How |
-| --- | --- |
-| Create a note or folder | Use the new note button in the action bar or `Alt+Shift+N` to open a Markdown note. From a folder's menu, you can create Markdown, HTML, and folders. If the name is taken, Slate adds a sequential number. |
-| Upload or move | Choose files from the menu or drop them. Where you do this decides the destination: inside the folder for a folder row, the same level for a file row, and the vault root for empty space. |
-| Duplicate, copy, or cut | Use the item's menu or the standard keys in the list. Select the folder to paste into. Duplicates with the same name get `copy`, then `copy 2`. |
-| Copy a path or internal link | Paths are relative to the vault. Internal links are Markdown links that use the file name with its path from the vault root. |
-| Download | A single regular file downloads as the original. Multiple items, folders, and symbolic links download as a ZIP. The ZIP keeps the hierarchy, empty folders, and the links themselves. |
+| What you want to do          | How                                                                                                                                                                                                         |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Create a note or folder      | Use the new note button in the action bar or `Alt+Shift+N` to open a Markdown note. From a folder's menu, you can create Markdown, HTML, and folders. If the name is taken, Slate adds a sequential number. |
+| Upload or move               | Choose files from the menu or drop them. Where you do this decides the destination: inside the folder for a folder row, the same level for a file row, and the vault root for empty space.                  |
+| Duplicate, copy, or cut      | Use the item's menu or the standard keys in the list. Select the folder to paste into. Duplicates with the same name get `copy`, then `copy 2`.                                                             |
+| Copy a path or internal link | Paths are relative to the vault. Internal links are Markdown links that use the file name with its path from the vault root.                                                                                |
+| Download                     | A single regular file downloads as the original. Multiple items, folders, and symbolic links download as a ZIP. The ZIP keeps the hierarchy, empty folders, and the links themselves.                       |
 
 For multiple selection, use `Ctrl/Cmd`+click. Use Shift+click to select a range and `Ctrl+Space` to toggle a selection. On a touch screen, use the list's selection mode. If you select both a parent folder and items under it, Slate does not process them twice.
 Use the eye button in the list to show or hide hidden files. Slate also syncs the files you hide. You can sort by name, modified time, or type.
@@ -132,13 +132,13 @@ At the top of the document, choose **Edit**, **Preview**, or **Split view**. Mar
 
 ### Input and formatting
 
-| Where to start | What it does |
-| --- | --- |
-| **B** / *I* | Makes the selection bold or italic. |
-| **Insert…** menu | Inserts headings, emphasis, quotes, lists, code, footnotes, math, Mermaid, and more. |
-| **Table…** menu / `Alt+Shift+M` | Creates and formats tables. You can also add, delete, and move rows and columns, and set column alignment. |
+| Where to start                  | What it does                                                                                                                 |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| **B** / _I_                     | Makes the selection bold or italic.                                                                                          |
+| **Insert…** menu                | Inserts headings, emphasis, quotes, lists, code, footnotes, math, Mermaid, and more.                                         |
+| **Table…** menu / `Alt+Shift+M` | Creates and formats tables. You can also add, delete, and move rows and columns, and set column alignment.                   |
 | **Link** / `Alt+Shift+K` / `[[` | Lets you choose a file and heading, then inserts a wiki or Markdown link. You can use the selected text as the display name. |
-| **Attach** | Imports a file and inserts an image or link into the body. |
+| **Attach**                      | Imports a file and inserts an image or link into the body.                                                                   |
 
 Tab indents by 2 spaces, and Shift+Tab removes the indentation. Enter carries over indentation and list or quote markers. Press Enter on an empty list item to end that level. To move focus out of the editor, press Esc and then Tab.
 Inside a table, Tab and Shift+Tab move between cells, and Enter adds a row. Slate aligns the column widths after you commit Japanese input.
@@ -152,14 +152,14 @@ Copy the URL of a public page, then press `Ctrl/Cmd+Shift+V` to insert a link wi
 
 ### Markdown preview
 
-| Syntax | Display |
-| --- | --- |
-| `[[ノート]]`, `[[ノート\|表示名]]` | Internal link. You can also specify a heading. |
-| `![[ノート]]`, `![[ノート#見出し]]` | Embeds a whole note or a section. Circular embeds become links. |
-| `![[画像やメディアの名前]]` | Image, PDF, or audio and video player |
-| `==強調==`, `> [!note]` | Highlight, callout |
-| GFM tables and task lists, footnotes, Obsidian comments | Shows tables, checkboxes, and footnotes, and hides comments. |
-| Math, `mermaid` code blocks | KaTeX math, Mermaid diagrams |
+| Syntax                                                  | Display                                                         |
+| ------------------------------------------------------- | --------------------------------------------------------------- |
+| `[[ノート]]`, `[[ノート\|表示名]]`                      | Internal link. You can also specify a heading.                  |
+| `![[ノート]]`, `![[ノート#見出し]]`                     | Embeds a whole note or a section. Circular embeds become links. |
+| `![[画像やメディアの名前]]`                             | Image, PDF, or audio and video player                           |
+| `==強調==`, `> [!note]`                                 | Highlight, callout                                              |
+| GFM tables and task lists, footnotes, Obsidian comments | Shows tables, checkboxes, and footnotes, and hides comments.    |
+| Math, `mermaid` code blocks                             | KaTeX math, Mermaid diagrams                                    |
 
 Links with no target and links with several candidates appear as unresolved. When you drag an image's handle or use the keyboard to change its width, Slate saves the width in the Markdown. Other devices use the same width setting.
 When you press a task list checkbox, Slate rewrites `[ ]` and `[x]` in the Markdown. You cannot change checkboxes in documents you cannot edit or in embedded notes.
@@ -207,14 +207,14 @@ When you open an image, it fits the screen. You can choose actual size, zoom in 
 
 In a PDF, you can move between pages with the page number, the previous and next buttons, and the thumbnails. The zoom range is 50–300%. You can select and search text, use full screen in supported environments, and get the original. Search covers only pages with text data. It matches case only when you type an uppercase letter. For a password-protected PDF, open the original in an app that supports it. Slate does not support working with forms or annotations.
 
-| Keys when the PDF body has focus | Action |
-| --- | --- |
-| Up / Down arrow | Scroll |
-| Left / Right arrow, PageUp / PageDown | Previous / next page |
-| Space / Shift+Space | Next / previous page |
-| Home / End | First / last page |
-| `+`, `-`, `0` | Zoom in, zoom out, 100%. These also work while you hold `Ctrl/Cmd`. |
-| `Ctrl/Cmd+F` | Search in the PDF. In the search box, Enter / Shift+Enter goes to the next / previous match, and Esc returns to the body. |
+| Keys when the PDF body has focus      | Action                                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Up / Down arrow                       | Scroll                                                                                                                    |
+| Left / Right arrow, PageUp / PageDown | Previous / next page                                                                                                      |
+| Space / Shift+Space                   | Next / previous page                                                                                                      |
+| Home / End                            | First / last page                                                                                                         |
+| `+`, `-`, `0`                         | Zoom in, zoom out, 100%. These also work while you hold `Ctrl/Cmd`.                                                       |
+| `Ctrl/Cmd+F`                          | Search in the PDF. In the search box, Enter / Shift+Enter goes to the next / previous match, and Esc returns to the body. |
 
 Audio and video play in the standard player, whether you open them alone or embed them in a document. If the device does not support the format or codec, you can download the original. For other binaries, you can check the path, type, size, and modified time. For symbolic links, you can check the link target string.
 
@@ -226,12 +226,12 @@ Slate saves 500 ms after you stop typing, and at intervals of up to 2 seconds wh
 
 When you save manually, **Saving** appears at the top of the body. It changes to **Saved, not synced** if the content is saved only on the device, or to **Synced** once the server confirms it. The normal display returns the next time you edit the body. You can check the progress of automatic saves in the details. To open the details, choose **Save status of the current document** to the right of the preview switch, or the item with the same name in the command palette. Close them with Esc or a tap outside.
 
-| Display or situation | Meaning and what to do |
-| --- | --- |
-| **Synced** | The server has finished saving. |
-| **Unsynced** | You are offline, or 5 seconds have passed and Slate has not confirmed the save. The details show what is saved on the device. |
-| **Save error** or **Storage error** | Check the cause and the content that remains on the device, check the connection and free space, and try again. |
-| **Conflict**, or edits waiting for recovery | Read both contents, then choose the revision to keep or the restore destination. |
+| Display or situation                        | Meaning and what to do                                                                                                        |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| **Synced**                                  | The server has finished saving.                                                                                               |
+| **Unsynced**                                | You are offline, or 5 seconds have passed and Slate has not confirmed the save. The details show what is saved on the device. |
+| **Save error** or **Storage error**         | Check the cause and the content that remains on the device, check the connection and free space, and try again.               |
+| **Conflict**, or edits waiting for recovery | Read both contents, then choose the revision to keep or the restore destination.                                              |
 
 ### Sync the whole vault
 
@@ -240,12 +240,12 @@ When you save manually, **Saving** appears at the top of the body. It changes to
 At startup, Slate restores the edits on the device first. Offline, you can open the files already downloaded. **Online-only files** in **Settings** lists the files whose originals are not on the device, with the reasons.
 The following table shows which operations Slate can hold as pending offline and which require a connection.
 
-| Operation | Offline |
-| --- | --- |
-| Edit, create, attach, upload | Slate holds them as pending on the device. |
-| Duplicate, move, or trash items already downloaded | Slate holds them as pending on the device. A move that updates links requires copies of all Markdown files on the device. |
-| Replace, rescan, repair links, convert properties in bulk, restore history | Requires a connection. |
-| Restore from the trash or delete permanently | Requires a connection. |
+| Operation                                                                  | Offline                                                                                                                   |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Edit, create, attach, upload                                               | Slate holds them as pending on the device.                                                                                |
+| Duplicate, move, or trash items already downloaded                         | Slate holds them as pending on the device. A move that updates links requires copies of all Markdown files on the device. |
+| Replace, rescan, repair links, convert properties in bulk, restore history | Requires a connection.                                                                                                    |
+| Restore from the trash or delete permanently                               | Requires a connection.                                                                                                    |
 
 While the screen is visible, Slate checks the connection to the server regularly. When the connection returns, it resumes sending and receiving. A hidden tab resumes when it becomes visible again.
 
@@ -296,10 +296,10 @@ Slate saves your edits on the device and reloads the page to switch languages. I
 
 You can choose fonts for each place.
 
-| Place | Fonts to choose from | Default |
-| --- | --- | --- |
-| Screen, body of the Markdown preview | Noto Sans JP, BIZ UDPGothic, BIZ UDPMincho, Noto Serif JP | Noto Sans JP |
-| Editor, code blocks, inline code, shortcuts | NOTONOTO, UDEV Gothic NF (both monospaced) | NOTONOTO |
+| Place                                       | Fonts to choose from                                      | Default      |
+| ------------------------------------------- | --------------------------------------------------------- | ------------ |
+| Screen, body of the Markdown preview        | Noto Sans JP, BIZ UDPGothic, BIZ UDPMincho, Noto Serif JP | Noto Sans JP |
+| Editor, code blocks, inline code, shortcuts | NOTONOTO, UDEV Gothic NF (both monospaced)                | NOTONOTO     |
 
 Slate downloads about 30.5 MiB of bundled fonts the first time, and they also work offline. In supported desktop browsers, you can choose fonts on the device with **Load local fonts**. In other browsers, use **Enter font name…**. Slate shows a fallback font for fonts that are unavailable and for characters that a font lacks. The font list and settings stay only in this browser. **Reset fonts to default** restores the initial values.
 
@@ -358,25 +358,25 @@ MCP can work only with content that has reached the server. If you want ChatGPT 
 
 Press `?` outside an input field, or open **Shortcut list** in the command palette.
 
-| Key | Action |
-| --- | --- |
-| `Ctrl/Cmd+S` / `Ctrl/Cmd+Z` | Save the document / undo editor input |
-| `Ctrl/Cmd+B` / `Ctrl/Cmd+I` | Bold / italic |
-| `Ctrl/Cmd+X` / `Ctrl/Cmd+C` / `Ctrl/Cmd+V` | Cut / copy / paste in the body or the list |
-| `Ctrl/Cmd+Shift+V` / `Ctrl/Cmd+Alt+V` | Paste a link with its title / paste a link card |
-| `Alt+Shift+O` / `Alt+Shift+F` / `Alt+Shift+P` | Quick open / full-text search / command palette |
+| Key                                           | Action                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------ |
+| `Ctrl/Cmd+S` / `Ctrl/Cmd+Z`                   | Save the document / undo editor input                              |
+| `Ctrl/Cmd+B` / `Ctrl/Cmd+I`                   | Bold / italic                                                      |
+| `Ctrl/Cmd+X` / `Ctrl/Cmd+C` / `Ctrl/Cmd+V`    | Cut / copy / paste in the body or the list                         |
+| `Ctrl/Cmd+Shift+V` / `Ctrl/Cmd+Alt+V`         | Paste a link with its title / paste a link card                    |
+| `Alt+Shift+O` / `Alt+Shift+F` / `Alt+Shift+P` | Quick open / full-text search / command palette                    |
 | `Alt+Shift+N` / `Alt+Shift+E` / `Alt+Shift+W` | New note / switch between edit and preview / close the current tab |
-| `Alt+Shift+K` / `Alt+Shift+M` | Insert a link / table |
-| `Alt+Shift+H` / `Alt+Shift+X` | Highlight / strikethrough |
+| `Alt+Shift+K` / `Alt+Shift+M`                 | Insert a link / table                                              |
+| `Alt+Shift+H` / `Alt+Shift+X`                 | Highlight / strikethrough                                          |
 
 ## Troubleshooting
 
-| Situation | Where to check |
-| --- | --- |
-| Not in the search results | **Search path**, **Current file only**, **Regular expression (RE2)**, and whether Slate is searching only the device |
-| Not in the list | Hidden file display, folder expansion, trash |
-| Cannot open offline | **Online-only files** in the settings |
-| Saving stops | The document's save status, the details of the whole-vault sync, and conflict or recovery notices |
-| Links broke after a move | Rescan and repair in **Link relationships** in the right pane |
-| Cannot edit a property | The line and column of the YAML error, a mismatch with the vault-wide type, or a read-only value |
-| Changing, backing up, or restoring the vault | [Server configuration and operations](server-operations.md) |
+| Situation                                    | Where to check                                                                                                       |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Not in the search results                    | **Search path**, **Current file only**, **Regular expression (RE2)**, and whether Slate is searching only the device |
+| Not in the list                              | Hidden file display, folder expansion, trash                                                                         |
+| Cannot open offline                          | **Online-only files** in the settings                                                                                |
+| Saving stops                                 | The document's save status, the details of the whole-vault sync, and conflict or recovery notices                    |
+| Links broke after a move                     | Rescan and repair in **Link relationships** in the right pane                                                        |
+| Cannot edit a property                       | The line and column of the YAML error, a mismatch with the vault-wide type, or a read-only value                     |
+| Changing, backing up, or restoring the vault | [Server configuration and operations](server-operations.md)                                                          |

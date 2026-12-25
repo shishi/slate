@@ -30,14 +30,14 @@ Nix reuses installed dependencies when the Bun version, `bun.lock`, `bunfig.toml
 
 [Renovate](https://docs.renovatebot.com/) reads [renovate.json](../renovate.json) and opens pull requests on Mondays between 0:00 and 6:00 in Japan. It opens a pull request for a security fix without waiting for those hours, when it finds a vulnerability report for a dependency.
 
-| Pull request | Contents | Merge |
-| --- | --- | --- |
-| Lock file maintenance | `flake.lock` | Automatic |
-| Lock file maintenance | Indirect dependencies in `bun.lock` | Automatic |
-| Non-major dependencies | Minor and patch versions released at least 3 days ago | Automatic |
-| GitHub Actions | Actions in the workflows, except major versions | Automatic |
-| One for each security fix | The version that fixes the vulnerability | Automatic, except major versions |
-| One for each major version | A major version released at least 7 days ago | By hand |
+| Pull request               | Contents                                              | Merge                            |
+| -------------------------- | ----------------------------------------------------- | -------------------------------- |
+| Lock file maintenance      | `flake.lock`                                          | Automatic                        |
+| Lock file maintenance      | Indirect dependencies in `bun.lock`                   | Automatic                        |
+| Non-major dependencies     | Minor and patch versions released at least 3 days ago | Automatic                        |
+| GitHub Actions             | Actions in the workflows, except major versions       | Automatic                        |
+| One for each security fix  | The version that fixes the vulnerability              | Automatic, except major versions |
+| One for each major version | A major version released at least 7 days ago          | By hand                          |
 
 Renovate cannot set the values that follow the lock files. When it pushes a branch, the [Renovate pins workflow](../.github/workflows/renovate-pins.yml) runs `scripts/sync-nix-pins.sh`. If the script changes a file, the workflow commits the change to the branch and starts CI for that commit. GitHub does not count the jobs of a run started this way as required checks, so the last job of CI reports the result as the commit status `ci`. A pull request from a fork gets no status, because its run cannot write one, and an administrator merges it after reading its checks. Because the two versions follow nixpkgs, Renovate leaves `@playwright/test` and `packageManager` alone, and they change with `flake.lock`.
 
@@ -83,16 +83,16 @@ bun run build
 
 ### Checks by browser
 
-| Command | Target |
-| --- | --- |
-| `bun run test:e2e` | Desktop Chromium |
-| `bun run test:e2e:edge` | Microsoft Edge |
-| `bun run test:e2e:android:emulated` | Pixel 7 emulation in Chromium |
-| `bun run test:e2e:iphone` | iPhone 13 emulation in WebKit |
-| `bun run test:e2e:ipad` | iPad Pro 11 emulation in WebKit |
-| `bun run test:e2e:webkit` | Desktop WebKit |
-| `bun run test:e2e:release` | All the browser checks above, in order |
-| `bun run test:e2e:android` | Android Chrome connected over ADB |
+| Command                             | Target                                 |
+| ----------------------------------- | -------------------------------------- |
+| `bun run test:e2e`                  | Desktop Chromium                       |
+| `bun run test:e2e:edge`             | Microsoft Edge                         |
+| `bun run test:e2e:android:emulated` | Pixel 7 emulation in Chromium          |
+| `bun run test:e2e:iphone`           | iPhone 13 emulation in WebKit          |
+| `bun run test:e2e:ipad`             | iPad Pro 11 emulation in WebKit        |
+| `bun run test:e2e:webkit`           | Desktop WebKit                         |
+| `bun run test:e2e:release`          | All the browser checks above, in order |
+| `bun run test:e2e:android`          | Android Chrome connected over ADB      |
 
 The E2E tests recreate `data/e2e-vault` and `data/e2e-state` in the working tree and start test servers on ports 8787 and 8789. Use a dedicated working tree, make sure no other service uses those ports, and run one suite at a time. If you run the tests in a directory that is serving a live instance, the test build overwrites the served files.
 The tests launch the executables provided by Nix directly and do not download browsers.

@@ -32,10 +32,7 @@ export type ByteSnapshotRef = {
 
 /** Stores whose rows may hold a `ByteSnapshotRef`; collection reads exactly these. */
 export type ByteSnapshotOwnerStore =
-  | "pendingOperations"
-  | "conflicts"
-  | "settings"
-  | "moveIntents";
+  "pendingOperations" | "conflicts" | "settings" | "moveIntents";
 
 type HoldsByteSnapshotRef<T> = T extends ByteSnapshotRef
   ? true

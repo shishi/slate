@@ -10,11 +10,11 @@ From the file list, you can create folders and Markdown and HTML files (includin
 
 Slate shows hidden files by default. `.obsidian` and `.git` still sync when you hide them. Slate excludes only the following names from the tree, scans, and syncing.
 
-| Excluded name | Purpose |
-| --- | --- |
-| `.DS_Store`, `Thumbs.db` | OS metadata |
-| Names ending in `.swp` or `~` | Swap and backup files |
-| Names starting with `.slate-tmp-` | Slate's temporary files for recovery |
+| Excluded name                                          | Purpose                                                     |
+| ------------------------------------------------------ | ----------------------------------------------------------- |
+| `.DS_Store`, `Thumbs.db`                               | OS metadata                                                 |
+| Names ending in `.swp` or `~`                          | Swap and backup files                                       |
+| Names starting with `.slate-tmp-`                      | Slate's temporary files for recovery                        |
 | `.__smb` followed by four uppercase hexadecimal digits | Files waiting for deletion over SMB (example: `.__smb0006`) |
 
 When you rename, move, or trash a folder, the items with these names inside it go along. Undoing the operation or restoring the folder brings them back. A change to these items alone does not count as a change to the folder.
@@ -95,14 +95,14 @@ It rejects invalid, out-of-range, and multiple-range requests with 416.
 
 Automatic link updating is a vault-wide setting and is enabled by default. When it is enabled, Slate rewrites the Markdown and wiki references you confirmed together with the move or rename. When it is disabled, the referring files stay as they are. If the setting changes after you confirm, you must get a new preview. A confirmation ID works once and expires after at most 5 minutes. If the revision of a target or a referring file changes, Slate rejects the whole bulk operation.
 
-| Condition while offline | How the move and syncing work |
-| --- | --- |
-| Moving synced files, folders, or links | Slate first saves the original revisions and all content on the device. If automatic link updating is enabled, it also needs copies of all Markdown files. After a reload you can still edit at the new path. On reconnection, it checks the whole source, the referring files, and the setting. It then saves your edits on top of the revision that has the updated references. |
-| Not enough free space on the device | You can display, search, and retrieve the content as it was before the move. You cannot duplicate or move to the trash the targets whose move is unfinished or the files that refer to them. You can keep using other documents. After space is freed, retrying continues the move and the reference updates. |
-| Moving right after creating, uploading, or saving | The move uses the confirmed revision and content of the previous operation. Slate records the completion of that operation and its handover to the move in the same transaction, and keeps the character encoding and BOM. If the previous operation conflicts, Slate does not move the item. If you cancel the move, the original work and the conflict remain. |
-| Moving repeatedly | Slate passes the confirmed revisions and referring files to the next move. It saves edits that arrive late for an old path to the final path, and does not recreate files under intermediate names. If an earlier move conflicts, the later ones also stop. |
-| A recovery draft exists | Slate acquires the edit lock and moves the file only if it can identify the revision. It applies the draft's differences to the merged result of the preceding save. If changes overlap, it keeps both the device's revision and the server's, and stops the move. It keeps the content and the base revision after a disconnection or restart. |
-| Adding items inside the destination | Slate sends creations, uploads, and duplicates after the move is confirmed. If you then move the folder to the trash, it checks the whole folder, including the confirmed revisions of the added items and empty folders. If you cancel the move to the trash before it is sent, the preceding work remains. |
+| Condition while offline                           | How the move and syncing work                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Moving synced files, folders, or links            | Slate first saves the original revisions and all content on the device. If automatic link updating is enabled, it also needs copies of all Markdown files. After a reload you can still edit at the new path. On reconnection, it checks the whole source, the referring files, and the setting. It then saves your edits on top of the revision that has the updated references. |
+| Not enough free space on the device               | You can display, search, and retrieve the content as it was before the move. You cannot duplicate or move to the trash the targets whose move is unfinished or the files that refer to them. You can keep using other documents. After space is freed, retrying continues the move and the reference updates.                                                                     |
+| Moving right after creating, uploading, or saving | The move uses the confirmed revision and content of the previous operation. Slate records the completion of that operation and its handover to the move in the same transaction, and keeps the character encoding and BOM. If the previous operation conflicts, Slate does not move the item. If you cancel the move, the original work and the conflict remain.                  |
+| Moving repeatedly                                 | Slate passes the confirmed revisions and referring files to the next move. It saves edits that arrive late for an old path to the final path, and does not recreate files under intermediate names. If an earlier move conflicts, the later ones also stop.                                                                                                                       |
+| A recovery draft exists                           | Slate acquires the edit lock and moves the file only if it can identify the revision. It applies the draft's differences to the merged result of the preceding save. If changes overlap, it keeps both the device's revision and the server's, and stops the move. It keeps the content and the base revision after a disconnection or restart.                                   |
+| Adding items inside the destination               | Slate sends creations, uploads, and duplicates after the move is confirmed. If you then move the folder to the trash, it checks the whole folder, including the confirmed revisions of the added items and empty folders. If you cancel the move to the trash before it is sent, the preceding work remains.                                                                      |
 
 If you have not edited a moved item, you can cancel the move before it is sent or after it is rejected in the check before sending. You step back through consecutive moves one at a time, starting from the last. After syncing, undo reverts only the last move. If there is an external change or a name collision, the process stops and keeps the content.
 
@@ -126,12 +126,12 @@ When you move an ordinary file or folder to the trash after an unsynced creation
 
 **Items that cannot be restored.** You cannot move a folder that contains special files to the trash. If the existing trash contains unsupported items, Slate still shows the other items. For the unsupported ones it allows only permanent deletion, which does not follow link targets. If a restore to another file system stops partway, Slate keeps the original in the trash and the partially copied destination. You can then restore the item to another path.
 
-| Last operation | Result of undo |
-| --- | --- |
-| Creation, duplication, restore, upload from the list | Moves the items to the trash. |
-| Move to the trash, ordinary move | Returns the items to their original location. |
-| Saving content, restoring from history | Returns to the revision just before the save, from the change history. |
-| Attaching multiple files from the editor, reusing an existing attachment, permanent deletion | There is no undo for the operation. |
+| Last operation                                                                               | Result of undo                                                         |
+| -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Creation, duplication, restore, upload from the list                                         | Moves the items to the trash.                                          |
+| Move to the trash, ordinary move                                                             | Returns the items to their original location.                          |
+| Saving content, restoring from history                                                       | Returns to the revision just before the save, from the change history. |
+| Attaching multiple files from the editor, reusing an existing attachment, permanent deletion | There is no undo for the operation.                                    |
 
 Undoing an operation requires a connection. The only exception is a pending operation that you can cancel before it is sent. For a bulk operation, Slate first validates every item and records each item and its reverse operation in the ledger. After an interruption, it uses the ledger to resume completion or rollback. If external changes prevent it from reverting everything, it does not overwrite them and reports a partially completed conflict.
 
@@ -184,16 +184,16 @@ Slate restores the order, pinned state, selection, scroll position, and closed h
 
 Slate determines the language of code files and reads the language names on Markdown fences. It uses the same colors in the editor and the preview.
 
-| Category | Supported languages and formats |
-| --- | --- |
-| Ruby | Ruby, ERB, Gemfile, Rakefile, gemspec, and RSpec `.rb` files |
-| Web | JavaScript, TypeScript, JSX, TSX, HTML, CSS, SCSS, Sass, Vue, Svelte, PHP |
-| Shell | Bash, sh, zsh, PowerShell, Nushell, Windows batch, fish |
-| Programming | Python, Go, Rust, C, C++, C#, Java, Kotlin, Swift, Lua |
-| Data and configuration | JSON, JSONC, YAML, TOML, INI, XML, SVG, Nix, HCL, Terraform |
-| Queries and communication | SQL, PostgreSQL, MySQL, SQLite, GraphQL, Protocol Buffers, HTTP |
-| Build and operations | Dockerfile, Makefile, Nginx configuration, diff, patch |
-| Documents and editor configuration | Markdown, Vim script, Emacs Lisp |
+| Category                           | Supported languages and formats                                           |
+| ---------------------------------- | ------------------------------------------------------------------------- |
+| Ruby                               | Ruby, ERB, Gemfile, Rakefile, gemspec, and RSpec `.rb` files              |
+| Web                                | JavaScript, TypeScript, JSX, TSX, HTML, CSS, SCSS, Sass, Vue, Svelte, PHP |
+| Shell                              | Bash, sh, zsh, PowerShell, Nushell, Windows batch, fish                   |
+| Programming                        | Python, Go, Rust, C, C++, C#, Java, Kotlin, Swift, Lua                    |
+| Data and configuration             | JSON, JSONC, YAML, TOML, INI, XML, SVG, Nix, HCL, Terraform               |
+| Queries and communication          | SQL, PostgreSQL, MySQL, SQLite, GraphQL, Protocol Buffers, HTTP           |
+| Build and operations               | Dockerfile, Makefile, Nginx configuration, diff, patch                    |
+| Documents and editor configuration | Markdown, Vim script, Emacs Lisp                                          |
 
 Slate accepts aliases such as `rb`, `js`, `yml`, `py`, `rs`, `cs`, `gql`, `proto`, `pwsh`, `nu`, and `cmd`.
 For JavaScript and TypeScript, it also recognizes MJS, CJS, MTS, and CTS.
@@ -384,11 +384,11 @@ Regular search, regular expressions, on-device search, and replace use the same 
 If you select **Current file only**, the open document takes precedence and Slate disables the path field.
 `path:` within the search terms is not a filter, and Slate searches for it as an ordinary string.
 
-| Syntax | Condition |
-| --- | --- |
-| `ext:md` | Extension. You can omit the leading `.` |
-| `tags:work` | The specified tag and tags under it, such as `work/team` |
-| `property:status` | The property exists |
+| Syntax                 | Condition                                                                                           |
+| ---------------------- | --------------------------------------------------------------------------------------------------- |
+| `ext:md`               | Extension. You can omit the leading `.`                                                             |
+| `tags:work`            | The specified tag and tags under it, such as `work/team`                                            |
+| `property:status`      | The property exists                                                                                 |
 | `property:status=done` | The property's value contains the text. For a value with spaces, use `property:title="weekly note"` |
 
 Regular expressions search the source with the RE2 engine, which the server and the device share.
@@ -460,12 +460,12 @@ The following operations start online after you confirm them.
 
 A request that has started remains after a reload, and you can use other documents while it waits for the result.
 
-| State | Behavior |
-| --- | --- |
-| Awaiting confirmation | Slate queries the result with the same request. |
-| Completed | If the display is waiting to be reloaded, Slate says so. It also offers the corresponding undo for operations that completed late. |
-| Rejected | Slate stops resending automatically. You can confirm again on the relevant screen. |
-| Partially completed | Slate reloads the list. Retrying does not undo changes that have already completed. |
+| State                 | Behavior                                                                                                                           |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Awaiting confirmation | Slate queries the result with the same request.                                                                                    |
+| Completed             | If the display is waiting to be reloaded, Slate says so. It also offers the corresponding undo for operations that completed late. |
+| Rejected              | Slate stops resending automatically. You can confirm again on the relevant screen.                                                 |
+| Partially completed   | Slate reloads the list. Retrying does not undo changes that have already completed.                                                |
 
 If the result of a change to the shared settings or shared property types is unknown, reload or retry on the settings screen. Slate does not automatically send the input after you close the screen.
 
@@ -534,10 +534,10 @@ If the pending operation is a folder creation, a copy, or a move to the trash, y
 If an offline move partially conflicts while it is being sent, Slate keeps all the original content and edits and stops later sends.
 With **Recover from a move conflict**, you specify a new folder directly under the vault root, and Slate copies the following content there.
 
-| Subfolder | Content kept |
-| --- | --- |
-| `before` | Content before the move |
-| `local` | The device's copy |
+| Subfolder | Content kept                        |
+| --------- | ----------------------------------- |
+| `before`  | Content before the move             |
+| `local`   | The device's copy                   |
 | `pending` | Unsent saves, drafts, and conflicts |
 
 Slate keeps the text format of ordinary files, binaries, the original bytes of links themselves, and empty folders.

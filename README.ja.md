@@ -29,14 +29,14 @@ Slate は、自分のサーバーにある Markdown や HTML のファイルを�
 
 ## 文書
 
-| 知りたいこと | 文書 |
-| --- | --- |
-| 対応する機能と対象外 | [機能契約と対応範囲](docs/implementation-status.ja.md) |
-| 保存・同期・競合時の動作 | [機能仕様](docs/feature-reference.ja.md) |
-| 設定・更新・バックアップ | [運用ガイド](docs/server-operations.ja.md) |
+| 知りたいこと               | 文書                                                                                               |
+| -------------------------- | -------------------------------------------------------------------------------------------------- |
+| 対応する機能と対象外       | [機能契約と対応範囲](docs/implementation-status.ja.md)                                             |
+| 保存・同期・競合時の動作   | [機能仕様](docs/feature-reference.ja.md)                                                           |
+| 設定・更新・バックアップ   | [運用ガイド](docs/server-operations.ja.md)                                                         |
 | ChatGPT などからの読み書き | [ChatGPT 接続ガイド](docs/chatgpt-private-mcp.ja.md)、[MCP リファレンス](docs/mcp-reference.ja.md) |
-| 開発環境・ビルド・テスト | [開発ガイド](docs/development.ja.md) |
-| 設計を選んだ理由 | [設計判断の記録（ADR、英語）](docs/ADR/) |
+| 開発環境・ビルド・テスト   | [開発ガイド](docs/development.ja.md)                                                               |
+| 設計を選んだ理由           | [設計判断の記録（ADR、英語）](docs/ADR/)                                                           |
 
 ## ライセンス
 
