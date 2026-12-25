@@ -6,7 +6,7 @@ import { afterEach } from "vitest";
 if (!Blob.prototype.stream) {
   Blob.prototype.stream = function () {
     const blob = this;
-    return new ReadableStream<Uint8Array>({
+    return new ReadableStream<Uint8Array<ArrayBuffer>>({
       start(controller) {
         const reader = new FileReader();
         reader.onload = () => {
