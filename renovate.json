@@ -41,6 +41,12 @@
       "groupSlug": "non-major-dependencies"
     },
     {
+      "description": "Biome minor updates can change formatting and lint rules repo-wide, so separate them to avoid blocking the grouped update.",
+      "matchPackageNames": ["@biomejs/biome"],
+      "groupName": "biome",
+      "groupSlug": "biome"
+    },
+    {
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pinDigest"],
       "groupName": "GitHub Actions",
