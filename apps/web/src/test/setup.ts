@@ -2,6 +2,24 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
 
+// jsdom's Blob does not provide stream(), which Shiki uses to load its WASM.
+if (!Blob.prototype.stream) {
+  Blob.prototype.stream = function () {
+    const blob = this;
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          controller.enqueue(new Uint8Array(reader.result as ArrayBuffer));
+          controller.close();
+        };
+        reader.onerror = () => controller.error(reader.error);
+        reader.readAsArrayBuffer(blob);
+      },
+    });
+  };
+}
+
 // Most tests look for the Japanese text. jsdom reports English.
 if (typeof navigator !== "undefined") {
   Object.defineProperty(navigator, "languages", {
